@@ -15,10 +15,19 @@ import 'package:buzz/shared/hosted/known_communities_provider.dart';
 import 'package:buzz/shared/hosted/organization_sign_in.dart';
 import 'package:buzz/features/channels/default_agent_launcher.dart';
 import 'package:buzz/features/agents/agents_page.dart';
+import 'package:buzz/features/activity/activity_provider.dart';
+import 'package:buzz/features/activity/feed_item.dart';
+import 'package:buzz/features/channels/channel_detail_page.dart';
+import 'package:buzz/features/channels/channel_sections/section_reorder_sheet.dart';
+import 'package:buzz/features/channels/conversation_row_icon.dart';
+import 'package:buzz/features/channels/me/me_page.dart';
+import 'package:buzz/shared/shortcuts/keyboard_shortcuts.dart';
 
 import 'package:nostr/nostr.dart' as nostr;
 import 'package:shared_preferences_platform_interface/shared_preferences_platform_interface.dart';
 import 'package:buzz/shared/read_state/read_state_storage.dart';
+import 'package:buzz/shared/read_state/read_state_format.dart';
+import 'package:buzz/shared/read_state/read_state_manager.dart';
 import 'package:buzz/features/home/home_page.dart';
 import 'package:buzz/shared/widgets/app_route_observer.dart';
 import 'package:buzz/features/pairing/pairing_provider.dart';
@@ -96,6 +105,7 @@ part 'channels_page_test/unread_readiness_tests.dart';
 part 'channels_page_test/filter_feedback_tests.dart';
 part 'channels_page_test/home_community_flight.dart';
 part 'channels_page_test/read_seed_journey.dart';
+part 'channels_page_test/messages_activity_journey.dart';
 
 Future<void> _chooseSectionOption(
   WidgetTester tester,
@@ -142,8 +152,10 @@ void main() {
     ValueChanged<double>? onSettingsTransitionProgress,
     _FakeProfileNotifier? profile,
     bool realHome = false,
+    bool messages = false,
     Widget? soloSliver,
     ConversationPaneController? pane,
+    ConversationStepperSlot? conversationStepper,
     SharedPreferences? prefs,
   }) {
     final channelsPage = ChannelsPage(
@@ -154,6 +166,8 @@ void main() {
           const Scaffold(body: Text('Appearance destination')),
       onSettingsTransitionProgress: onSettingsTransitionProgress ?? (_) {},
       soloSliver: soloSliver,
+      messagesActionsBuilder: messages ? (_, _) => [] : null,
+      conversationStepper: conversationStepper,
     );
     return ProviderScope(
       overrides: [
@@ -247,6 +261,86 @@ void main() {
     ),
   ];
 
+  _messagesActivityJourney(buildTestable, () => emptyPrefs, testChannels);
+
+  testWidgets('See all uses the portrait row throughout the route push', (
+    tester,
+  ) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
+    tester.view.physicalSize = const Size(669, 951);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    late BuildContext metrics;
+    await tester.pumpWidget(
+      ProviderScope(
+        child: IosNavigationMetricsHost(
+          child: MaterialApp(
+            home: Builder(
+              builder: (context) {
+                metrics = context;
+                return Scaffold(
+                  body: SectionShowMore(
+                    title: 'Team',
+                    channels: testChannels,
+                    buildRow: (channel, [onTap]) => Text(channel.name),
+                    buildDetail: (_) => const SizedBox(),
+                  ),
+                );
+              },
+            ),
+          ),
+        ),
+      ),
+    );
+    IosNavigationMetrics.updatePortraitHeader(metrics, [
+      669,
+      951,
+      0,
+      20,
+      535,
+      56,
+    ]);
+    await tester.pump();
+    await tester.tap(find.text('See all'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 80));
+    final header = find.byWidgetPredicate(
+      (widget) => widget is IosNavigationBar && widget.title == 'Team',
+    );
+    final bar = tester.widget<IosNavigationBar>(header);
+    expect(bar.centerTitleInPane, isTrue);
+    expect(bar.titleInsets.left, greaterThanOrEqualTo(48));
+    expect(bar.titleInsets.right - 134, bar.titleInsets.left);
+    expect(tester.getSize(header).width, 669);
+    expect(bar.leadingTitleRowTop, 26);
+    expect(bar.leading, isNull);
+    final field = find.byType(TextField);
+    final searchY = tester.getTopLeft(field).dy;
+    expect(searchY, greaterThanOrEqualTo(76 + Grid.gutter));
+    await tester.pumpAndSettle();
+    expect(tester.getTopLeft(field).dy, searchY);
+    await tester.tap(field);
+    await tester.pumpAndSettle();
+    expect(tester.getCenter(field).dy, closeTo(48, 1));
+    expect(
+      tester
+          .getRect(
+            find.byWidgetPredicate(
+              (w) =>
+                  w is IosGlassNavigationButton &&
+                  w.semanticLabel == 'Cancel search',
+            ),
+          )
+          .right,
+      lessThanOrEqualTo(535),
+    );
+    expect(header, findsNothing);
+    await tester.pumpWidget(const SizedBox());
+    debugDefaultTargetPlatformOverride = null;
+  });
+
   testWidgets('See all opens a searchable section page and selects a chat', (
     tester,
   ) async {
@@ -298,6 +392,15 @@ void main() {
         tester.getCenter(find.byType(EditableText)).dy,
         closeTo(center, 1),
       );
+      if (defaultTargetPlatform == TargetPlatform.android) {
+        final box = tester.widget<DecoratedBox>(
+          find.ancestor(of: field, matching: find.byType(DecoratedBox)).first,
+        );
+        final decoration = box.decoration as BoxDecoration;
+        expect(decoration.color, const Color(0xFFF5F5F6));
+        expect(decoration.border, isNotNull);
+        return;
+      }
       final surface = tester.widget<ConcentricSheetSurface>(
         find.byType(ConcentricSheetSurface),
       );
@@ -340,7 +443,19 @@ void main() {
     await tester.pumpAndSettle();
     final editable = tester.state<EditableTextState>(find.byType(EditableText));
     final idleTop = tester.getTopLeft(find.byType(TextField)).dy;
-    await tester.tap(find.byType(TextField));
+    if (defaultTargetPlatform == TargetPlatform.android) {
+      final capsule = tester.getRect(
+        find
+            .ancestor(
+              of: find.byType(TextField),
+              matching: find.byType(DecoratedBox),
+            )
+            .first,
+      );
+      await tester.tapAt(capsule.topCenter + const Offset(0, 2));
+    } else {
+      await tester.tap(find.byType(TextField));
+    }
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 80));
     final movingTop = tester.getTopLeft(find.byType(TextField)).dy;
@@ -472,6 +587,14 @@ void main() {
         buildTestable(
           realHome: true,
           overrides: [
+            channelFilterProvider.overrideWithValue(
+              _filterTestManager(
+                cached: ChannelFilterStore.empty().edit(
+                  'channels',
+                  ChannelFilterMode.all,
+                ),
+              ),
+            ),
             channelsProvider.overrideWith(() => _FakeNotifier(channels)),
           ],
         ),
@@ -4609,7 +4732,7 @@ void main() {
 
     expect(
       tester.widget<Text>(find.text('general')).style?.fontWeight,
-      FontWeight.w500,
+      FontWeight.w400,
     );
     expect(
       tester.widget<Text>(find.text('general')).style?.color,
@@ -4689,7 +4812,7 @@ void main() {
         await tester.pumpAndSettle();
         expect(
           tester.widget<Text>(find.text('general')).style?.fontWeight,
-          FontWeight.w500,
+          FontWeight.w400,
         );
         expect(
           find.byKey(const ValueKey('channel-attention-dot-1')),
@@ -4846,7 +4969,7 @@ void main() {
       if (!hiddenByUnreads) {
         expect(
           tester.widget<Text>(find.text('general')).style?.fontWeight,
-          bold ? FontWeight.w600 : FontWeight.w500,
+          bold ? FontWeight.w600 : FontWeight.w400,
         );
       }
       final attentionDot = find.byKey(

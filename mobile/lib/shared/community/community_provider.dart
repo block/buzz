@@ -17,10 +17,13 @@ import '../channels/channel_list_snapshot.dart';
 import '../channels/saved_message_store.dart';
 import '../diagnostics/diagnostic_reporter.dart';
 import '../profile/profile_snapshot.dart';
+import '../outbox/text_outbox_store.dart';
 import '../push/dev_push_lease.dart';
+import '../push/foreground_shown_recorder.dart';
 import '../push/push_bridge.dart';
 import '../push/push_lease_revocation_outbox.dart';
 import '../push/push_subscription.dart';
+import '../push/shown_message_store.dart';
 import '../relay/media_disk_cache.dart';
 import '../relay/nostr_models.dart';
 import '../relay/relay_session.dart';
@@ -187,7 +190,11 @@ Future<_PushLeaseTarget> _pushLeaseTarget(
   var installationId = community.pushLeaseInstallationId;
   if (installationId == null) {
     final matchingGrant = (await readBuzzPushEndpointGrants())
-        .where((grant) => grant.relayOrigin == descriptor.origin)
+        .where(
+          (grant) =>
+              grant.relayOrigin ==
+              canonicalBuzzPushRelayOrigin(community.relayUrl),
+        )
         .firstOrNull;
     _checkDeadline(deadline);
     if (matchingGrant == null) {
@@ -485,16 +492,32 @@ class CommunityListNotifier extends AsyncNotifier<List<Community>> {
           await account.localEditSubject() != subject) {
         throw AccountFailure.differentAccount;
       }
-      await storage.remove(
-        id,
-        accountSyncOwner: subject == null
-            ? null
-            : '${account.accountOrigin.origin}\n$subject',
-      );
+      final updatedList = current.where((w) => w.id != id).toList();
+      final outbox = ref.read(textOutboxStoreProvider);
+      outbox.beginRemoval(id);
+      try {
+        await storage.remove(
+          id,
+          accountSyncOwner: subject == null
+              ? null
+              : '${account.accountOrigin.origin}\n$subject',
+        );
+        state = AsyncData(updatedList);
+        try {
+          await outbox.removeCommunity(id);
+        } catch (error) {
+          // Membership is already gone. Startup retries orphan deletion before
+          // the outbox can replay under another identity.
+          developer.log(
+            'Message outbox cleanup failed: ${error.runtimeType}',
+            name: 'buzz.community',
+          );
+        }
+      } finally {
+        outbox.endRemoval(id);
+      }
       ref.read(knownCommunitySyncProvider)?.trigger();
 
-      final updatedList = current.where((w) => w.id != id).toList();
-      state = AsyncData(updatedList);
       await _removeOrphanChannelListSnapshots(updatedList);
       await syncCommunitySnapshot(ref, updatedList);
 
@@ -793,6 +816,16 @@ class CommunityListNotifier extends AsyncNotifier<List<Community>> {
         final cursor =
             pushState.generationCursor ?? pushState.acceptedGeneration ?? 0;
         pushState = pushState.withPendingTombstone(cursor + 1);
+      }
+      if (enabled) {
+        // Before the switch is saved, so no publication can start from the
+        // old record: the first wake would reach back into the time push was
+        // off and notify for messages sent then.
+        await recordAndroidPushBaseline(
+          ref.read(shownMessageStoreOpenerProvider),
+          id,
+          restart: true,
+        );
       }
       final updated = community.copyWith(
         pushNotificationsEnabled: enabled,

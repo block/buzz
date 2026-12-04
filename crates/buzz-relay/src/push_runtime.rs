@@ -1,5 +1,6 @@
 //! Durable NIP-PL event matcher and gateway delivery worker.
 
+use buzz_db::Scope;
 use std::{
     collections::HashSet,
     sync::Arc,
@@ -97,7 +98,7 @@ async fn matcher_loop(state: &AppState) {
     let mut last_reap = tokio::time::Instant::now();
     loop {
         if last_reap.elapsed() >= REAP_INTERVAL {
-            match state.db.reap_exhausted_push_matches().await {
+            match state.db.reap_exhausted_push_matches(Scope::Fleet).await {
                 Ok(reaped) if reaped > 0 => warn!(reaped, "reaped exhausted push match jobs"),
                 Ok(_) => {}
                 Err(e) => error!("push match reap failed: {e}"),
@@ -107,7 +108,7 @@ async fn matcher_loop(state: &AppState) {
         let until = Utc::now() + TimeDelta::seconds(CLAIM_SECS);
         match state
             .db
-            .claim_due_push_match_batch(MATCH_BATCH_LIMIT, until)
+            .claim_due_push_match_batch(Scope::Fleet, MATCH_BATCH_LIMIT, until)
             .await
         {
             Ok(Some(batch)) => {
@@ -141,7 +142,10 @@ async fn load_match_context(
     state: &AppState,
     batch: &buzz_db::push::ClaimedMatchBatch,
 ) -> anyhow::Result<MatchContext> {
-    let leases = state.db.active_push_match_leases(batch.community).await?;
+    let leases = state
+        .db
+        .active_push_match_leases(Scope::Community(batch.community))
+        .await?;
     let mut channels: Vec<uuid::Uuid> = batch
         .jobs
         .iter()
@@ -154,19 +158,22 @@ async fn load_match_context(
     authors.dedup();
     let memberships = state
         .db
-        .membership_pairs(batch.community, &channels, &authors)
+        .membership_pairs(
+            Scope::Channels(batch.community, channels.to_vec()),
+            &authors,
+        )
         .await?
         .into_iter()
         .collect();
     let named_only = NamedOnlyChannels::from_typed(
         state
             .db
-            .named_only_channels_among(batch.community, &channels)
+            .named_only_channels_among(Scope::Channels(batch.community, channels.to_vec()))
             .await?,
     );
     let listed = state
         .db
-        .listed_channels_among(batch.community, &channels)
+        .listed_channels_among(Scope::Channels(batch.community, channels.to_vec()))
         .await?
         .into_iter()
         .collect();
@@ -197,7 +204,7 @@ async fn process_match_batch(state: &AppState, batch: buzz_db::push::ClaimedMatc
             if let Err(e) = state
                 .db
                 .retry_push_match_batch(
-                    community,
+                    Scope::Community(community),
                     batch.claim_id,
                     &ids,
                     Utc::now() + TimeDelta::seconds(2),
@@ -251,7 +258,11 @@ async fn process_match_batch(state: &AppState, batch: buzz_db::push::ClaimedMatc
     // Duplicate outcomes are per-request non-errors; only a failed enqueue
     // transaction sends the contributing jobs back for an idempotent rematch
     // (the outbox dedup key absorbs any wakes that did commit elsewhere).
-    match state.db.enqueue_push_wakes(community, &wakes).await {
+    match state
+        .db
+        .enqueue_push_wakes(Scope::Community(community), &wakes)
+        .await
+    {
         Ok(outcomes) => {
             for outcome in outcomes {
                 let result = match outcome {
@@ -277,7 +288,7 @@ async fn process_match_batch(state: &AppState, batch: buzz_db::push::ClaimedMatc
     }
     if let Err(e) = state
         .db
-        .complete_push_match_batch(community, batch.claim_id, &completed)
+        .complete_push_match_batch(Scope::Community(community), batch.claim_id, &completed)
         .await
     {
         warn!(%community, "push match batch completion failed: {e}");
@@ -285,7 +296,7 @@ async fn process_match_batch(state: &AppState, batch: buzz_db::push::ClaimedMatc
     if let Err(e) = state
         .db
         .retry_push_match_batch(
-            community,
+            Scope::Community(community),
             batch.claim_id,
             &retry,
             Utc::now() + TimeDelta::seconds(2),
@@ -426,7 +437,7 @@ async fn channel_authorizes_wake(
 ) -> buzz_db::Result<bool> {
     if state
         .db
-        .is_member(wake.community, channel, &wake.author)
+        .is_member(Scope::Channel(wake.community, channel), &wake.author)
         .await?
     {
         return Ok(true);
@@ -439,14 +450,14 @@ async fn channel_authorizes_wake(
     };
     if !state
         .db
-        .push_author_admitted(wake.community, &wake.author, admission)
+        .push_author_admitted(author_scope(wake.community, &wake.author)?, admission)
         .await?
     {
         return Ok(false);
     }
     if state
         .db
-        .listed_channels_among(wake.community, &[channel])
+        .listed_channels_among(Scope::Channels(wake.community, [channel].to_vec()))
         .await?
         .is_empty()
     {
@@ -455,7 +466,7 @@ async fn channel_authorizes_wake(
     let author_hex = hex::encode(&wake.author);
     Ok(state
         .db
-        .get_event_by_id(wake.community, &wake.event_id)
+        .get_event_by_id(Scope::Channel(wake.community, channel), &wake.event_id)
         .await?
         .is_some_and(|stored| mentions_reader(&stored.event, &author_hex)))
 }
@@ -493,7 +504,7 @@ pub async fn run_delivery_worker(state: Arc<AppState>) {
 }
 
 async fn delivery_worker_loop(state: &AppState) {
-    let http = match reqwest::Client::builder()
+    let http = match buzz_core::http::client_builder()
         .timeout(state.config.push_gateway_timeout)
         .build()
     {
@@ -509,7 +520,11 @@ async fn delivery_worker_loop(state: &AppState) {
         let mut found = false;
         let mut after = None;
         loop {
-            let communities = match state.db.due_push_wake_communities(after).await {
+            let communities = match state
+                .db
+                .due_push_wake_communities(Scope::Fleet, after)
+                .await
+            {
                 Ok(communities) if communities.is_empty() => break,
                 Ok(communities) => communities,
                 Err(e) => {
@@ -522,7 +537,11 @@ async fn delivery_worker_loop(state: &AppState) {
             after = communities.last().copied();
             for community in communities {
                 let until = Utc::now() + TimeDelta::seconds(CLAIM_SECS);
-                match state.db.claim_due_push_wakes(community, 16, until).await {
+                match state
+                    .db
+                    .claim_due_push_wakes(Scope::Community(community), 16, until)
+                    .await
+                {
                     Ok(wakes) => {
                         for wake in wakes {
                             found = true;
@@ -554,14 +573,22 @@ async fn deliver_one(
 ) {
     let outcome = match state
         .db
-        .revalidate_push_wake(claimed.community, claimed.id, claimed.claim_id)
+        .revalidate_push_wake(
+            Scope::Community(claimed.community),
+            claimed.id,
+            claimed.claim_id,
+        )
         .await
     {
         Ok(buzz_db::push::RevalidateWakeOutcome::Deliver(wake)) => wake,
         Ok(buzz_db::push::RevalidateWakeOutcome::Suppressed) => {
             let _ = state
                 .db
-                .fail_push_wake(claimed.community, claimed.id, claimed.claim_id)
+                .fail_push_wake(
+                    Scope::Community(claimed.community),
+                    claimed.id,
+                    claimed.claim_id,
+                )
                 .await;
             record_delivery("suppressed");
             return;
@@ -586,7 +613,11 @@ async fn deliver_one(
             Ok(false) => {
                 let _ = state
                     .db
-                    .fail_push_wake(outcome.community, outcome.id, outcome.claim_id)
+                    .fail_push_wake(
+                        Scope::Community(outcome.community),
+                        outcome.id,
+                        outcome.claim_id,
+                    )
                     .await;
                 record_delivery("suppressed");
                 return;
@@ -596,7 +627,7 @@ async fn deliver_one(
                 let _ = state
                     .db
                     .retry_push_wake(
-                        outcome.community,
+                        Scope::Community(outcome.community),
                         outcome.id,
                         outcome.claim_id,
                         Utc::now() + TimeDelta::seconds(2),
@@ -611,14 +642,22 @@ async fn deliver_one(
     // fence as the final database operation before transport.
     let outcome = match state
         .db
-        .revalidate_push_wake(outcome.community, outcome.id, outcome.claim_id)
+        .revalidate_push_wake(
+            Scope::Community(outcome.community),
+            outcome.id,
+            outcome.claim_id,
+        )
         .await
     {
         Ok(buzz_db::push::RevalidateWakeOutcome::Deliver(wake)) => wake,
         Ok(buzz_db::push::RevalidateWakeOutcome::Suppressed) => {
             let _ = state
                 .db
-                .fail_push_wake(outcome.community, outcome.id, outcome.claim_id)
+                .fail_push_wake(
+                    Scope::Community(outcome.community),
+                    outcome.id,
+                    outcome.claim_id,
+                )
                 .await;
             record_delivery("suppressed");
             return;
@@ -641,7 +680,11 @@ async fn deliver_one(
             warn!(wake=%outcome.id, %error, "push delivery suppressed by community deletion fence");
             let _ = state
                 .db
-                .fail_push_wake(outcome.community, outcome.id, outcome.claim_id)
+                .fail_push_wake(
+                    Scope::Community(outcome.community),
+                    outcome.id,
+                    outcome.claim_id,
+                )
                 .await;
             record_delivery("suppressed");
             return;
@@ -692,14 +735,22 @@ async fn deliver_one(
             Ok(DeliveryResponse::Accepted) => {
                 let _ = state
                     .db
-                    .complete_push_wake(outcome.community, outcome.id, outcome.claim_id)
+                    .complete_push_wake(
+                        Scope::Community(outcome.community),
+                        outcome.id,
+                        outcome.claim_id,
+                    )
                     .await;
                 record_delivery("accepted");
             }
             _ => {
                 let _ = state
                     .db
-                    .fail_push_wake(outcome.community, outcome.id, outcome.claim_id)
+                    .fail_push_wake(
+                        Scope::Community(outcome.community),
+                        outcome.id,
+                        outcome.claim_id,
+                    )
                     .await;
                 record_delivery("failed");
             }
@@ -711,15 +762,12 @@ async fn deliver_one(
                     invalid_at,
                 }) => {
                     if generation == outcome.lease_generation {
-                        let _ = state
-                            .db
-                            .disable_push_endpoint(
-                                outcome.community,
-                                &outcome.author,
-                                &outcome.installation_id,
-                                generation,
-                            )
-                            .await;
+                        if let Ok(scope) = author_scope(outcome.community, &outcome.author) {
+                            let _ = state
+                                .db
+                                .disable_push_endpoint(scope, &outcome.installation_id, generation)
+                                .await;
+                        }
                     }
                     warn!(wake=%outcome.id, ?invalid_at, "push endpoint permanently invalid");
                 }
@@ -727,7 +775,11 @@ async fn deliver_one(
             }
             let _ = state
                 .db
-                .fail_push_wake(outcome.community, outcome.id, outcome.claim_id)
+                .fail_push_wake(
+                    Scope::Community(outcome.community),
+                    outcome.id,
+                    outcome.claim_id,
+                )
                 .await;
             record_delivery("invalid_endpoint");
         }
@@ -753,7 +805,11 @@ async fn deliver_one(
         Ok(r) if r.status() == reqwest::StatusCode::NOT_FOUND && outcome.attempt > 1 => {
             let _ = state
                 .db
-                .complete_push_wake(outcome.community, outcome.id, outcome.claim_id)
+                .complete_push_wake(
+                    Scope::Community(outcome.community),
+                    outcome.id,
+                    outcome.claim_id,
+                )
                 .await;
             record_delivery("replay_terminal");
         }
@@ -763,7 +819,11 @@ async fn deliver_one(
         _ => {
             let _ = state
                 .db
-                .fail_push_wake(outcome.community, outcome.id, outcome.claim_id)
+                .fail_push_wake(
+                    Scope::Community(outcome.community),
+                    outcome.id,
+                    outcome.claim_id,
+                )
                 .await;
             record_delivery("failed");
         }
@@ -800,6 +860,13 @@ async fn send_gateway_request(
         .await
 }
 
+/// The per-user scope of a lease author stored as raw pubkey bytes.
+fn author_scope(community: buzz_core::CommunityId, author: &[u8]) -> buzz_db::Result<Scope> {
+    let author = nostr::PublicKey::from_slice(author)
+        .map_err(|e| buzz_db::DbError::InvalidData(format!("push lease author: {e}")))?;
+    Ok(Scope::User(community, author))
+}
+
 fn record_delivery(outcome: &'static str) {
     metrics::counter!("buzz_push_deliveries_total", "outcome" => outcome).increment(1);
 }
@@ -812,7 +879,7 @@ async fn retry_or_fail(
     if wake.attempt >= MAX_ATTEMPTS {
         let _ = state
             .db
-            .fail_push_wake(wake.community, wake.id, wake.claim_id)
+            .fail_push_wake(Scope::Community(wake.community), wake.id, wake.claim_id)
             .await;
         "exhausted"
     } else {
@@ -820,7 +887,7 @@ async fn retry_or_fail(
         let _ = state
             .db
             .retry_push_wake(
-                wake.community,
+                Scope::Community(wake.community),
                 wake.id,
                 wake.claim_id,
                 Utc::now() + TimeDelta::seconds(secs),
@@ -1282,13 +1349,15 @@ mod shutdown_tests {
 #[cfg(test)]
 mod postgres_tests {
     use super::{channel_authorizes_wake, load_match_context, match_job};
+    use buzz_db::Scope;
     use nostr::{EventBuilder, Kind, Tag};
 
     /// Real workflow messages from `RelayActionSink` against mobile-shaped
     /// leases. The owner's attribution `p` tag wakes no one; a mention of the
     /// agent wakes only the agent; a mention of the owner wakes the owner.
     /// Mutation: match push filters against the event's raw tags → RED (the
-    /// owner wakes for every message).
+    /// owner wakes for every message). The batch's lease read returns both
+    /// authors' leases and both reach wake generation.
     #[tokio::test]
     #[ignore = "requires Postgres and Redis"]
     async fn workflow_messages_wake_whom_they_mention_not_their_owner() {
@@ -1301,7 +1370,7 @@ mod postgres_tests {
         let host = format!("push-workflow-{}.local", uuid::Uuid::new_v4().simple());
         let community = state
             .db
-            .ensure_configured_community(&host)
+            .ensure_configured_community(Scope::Fleet, &host)
             .await
             .expect("ensure community")
             .id;
@@ -1314,20 +1383,19 @@ mod postgres_tests {
         for (bytes, name) in [(&owner_bytes, "Kal"), (&agent_bytes, "Robby")] {
             state
                 .db
-                .ensure_user(community, bytes)
+                .ensure_user(Scope::Home(community), bytes)
                 .await
                 .expect("ensure user");
             state
                 .db
-                .update_user_profile(community, bytes, Some(name), None, None, None)
+                .update_user_profile(Scope::Home(community), bytes, Some(name), None, None, None)
                 .await
                 .expect("name user");
         }
         state
             .db
             .add_member(
-                community,
-                channel,
+                Scope::Channel(community, channel),
                 &agent_bytes,
                 buzz_core::channel::MemberRole::Bot,
                 Some(&owner_bytes),
@@ -1390,7 +1458,7 @@ mod postgres_tests {
             let stored = state
                 .db
                 .get_event_by_id(
-                    community,
+                    Scope::Community(community),
                     nostr::EventId::from_hex(&event_id).unwrap().as_bytes(),
                 )
                 .await
@@ -1409,6 +1477,20 @@ mod postgres_tests {
         let context = load_match_context(&state, &batch)
             .await
             .expect("match context");
+        // The Home lease read is cross-scope: it must return every author's
+        // lease, not only one user's, or a job completes with no wake.
+        let mut lease_authors: Vec<Vec<u8>> = context
+            .leases
+            .iter()
+            .map(|lease| lease.author.clone())
+            .collect();
+        lease_authors.sort_unstable();
+        let mut expected_authors = vec![owner_bytes.clone(), agent_bytes.clone()];
+        expected_authors.sort_unstable();
+        assert_eq!(
+            lease_authors, expected_authors,
+            "the matcher loads both authors' leases"
+        );
         let woken: Vec<Vec<Vec<u8>>> = batch
             .jobs
             .iter()
@@ -1430,11 +1512,14 @@ mod postgres_tests {
         // live matching: only the message that mentions the owner is theirs.
         let owner_mentions = state
             .db
-            .query_events(&buzz_db::EventQuery {
-                kinds: Some(vec![9]),
-                p_tag_hex: Some(owner.public_key().to_hex()),
-                ..buzz_db::EventQuery::for_community(community)
-            })
+            .query_events(
+                Scope::Community(community),
+                &buzz_db::EventQuery {
+                    kinds: Some(vec![9]),
+                    p_tag_hex: Some(owner.public_key().to_hex()),
+                    ..buzz_db::EventQuery::for_community(community)
+                },
+            )
             .await
             .expect("query owner mentions");
         assert_eq!(
@@ -1466,7 +1551,7 @@ mod postgres_tests {
         let host = format!("push-system-{}.local", uuid::Uuid::new_v4().simple());
         let community = state
             .db
-            .ensure_configured_community(&host)
+            .ensure_configured_community(Scope::Fleet, &host)
             .await
             .expect("ensure community")
             .id;
@@ -1526,7 +1611,7 @@ mod postgres_tests {
                 .expect("ingest message");
             let stored = state
                 .db
-                .get_event_by_id(community, id.as_bytes())
+                .get_event_by_id(Scope::Community(community), id.as_bytes())
                 .await
                 .expect("load message")
                 .expect("stored message");
@@ -1586,7 +1671,7 @@ mod postgres_tests {
         let host = format!("push-nonmember-{}.local", uuid::Uuid::new_v4().simple());
         let community = state
             .db
-            .ensure_configured_community(&host)
+            .ensure_configured_community(Scope::Fleet, &host)
             .await
             .expect("ensure community")
             .id;
@@ -1609,7 +1694,7 @@ mod postgres_tests {
         for channel in [open, unlisted, system] {
             let record = state
                 .db
-                .get_channel(community, channel)
+                .get_channel(Scope::Channel(community, channel))
                 .await
                 .expect("channel");
             assert_eq!(record.visibility, "open", "{channel}");
@@ -1665,7 +1750,7 @@ mod postgres_tests {
                 .expect("ingest message");
             let stored = state
                 .db
-                .get_event_by_id(community, id.as_bytes())
+                .get_event_by_id(Scope::Community(community), id.as_bytes())
                 .await
                 .expect("load message")
                 .expect("stored message");
@@ -1696,7 +1781,7 @@ mod postgres_tests {
         assert!(
             !state
                 .db
-                .is_member(community, open, &outsider_bytes)
+                .is_member(Scope::Channel(community, open), &outsider_bytes)
                 .await
                 .expect("membership"),
             "a mention does not add the non-member"

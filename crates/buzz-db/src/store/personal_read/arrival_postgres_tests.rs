@@ -1,7 +1,7 @@
 //! Read progress follows relay arrival (`received_at`), never author time.
 //! Each case sets every arrival explicitly: back-to-back inserts share a clock.
 use super::{postgres_tests::fixture, *};
-use crate::Db;
+use crate::{Db, Scope};
 use buzz_core::CommunityId;
 use nostr::{EventBuilder, Keys, Kind, Tag};
 use sqlx::PgPool;
@@ -38,7 +38,7 @@ async fn post(
         .custom_created_at(nostr::Timestamp::from(authored))
         .sign_with_keys(&Keys::generate())
         .unwrap();
-    db.insert_event(community, &event, Some(channel))
+    db.insert_event(Scope::Channel(community, channel), &event)
         .await
         .unwrap();
     arrive(pool, community, &event, arrived).await;
@@ -68,8 +68,7 @@ async fn reply(
 
 async fn sidebar(db: &Db, community: CommunityId, actor: &Keys) -> ChannelReadSummary {
     db.personal_read_sidebar(
-        community,
-        &actor.public_key(),
+        Scope::User(community, actor.public_key()),
         DEFAULT_RETENTION_SECONDS,
         20,
         None,
@@ -88,7 +87,7 @@ async fn counts(db: &Db, community: CommunityId, actor: &Keys) -> (bool, u32) {
 
 async fn apply(db: &Db, community: CommunityId, actor: &Keys, intent: ReadIntent) {
     let outcome = db
-        .apply_personal_read_intent(community, &actor.public_key(), &intent)
+        .apply_personal_read_intent(Scope::User(community, actor.public_key()), &intent)
         .await
         .unwrap();
     assert_eq!(outcome, IntentOutcome::Applied);
@@ -254,7 +253,7 @@ async fn mark_as_read_behind_fillers(fillers: u64) -> (bool, u32) {
             .custom_created_at(nostr::Timestamp::from(now - 500 + i))
             .sign_with_keys(&Keys::generate())
             .unwrap();
-        db.insert_event(community, &filler, Some(channel))
+        db.insert_event(Scope::Channel(community, channel), &filler)
             .await
             .unwrap();
         arrive(&pool, community, &filler, now - 50).await;
@@ -306,7 +305,7 @@ async fn latest_message_behind_a_full_probe_of_reactions_is_found() {
             .custom_created_at(nostr::Timestamp::from(now - 500 + i))
             .sign_with_keys(&Keys::generate())
             .unwrap();
-        db.insert_event(community, &filler, Some(channel))
+        db.insert_event(Scope::Channel(community, channel), &filler)
             .await
             .unwrap();
         arrive(&pool, community, &filler, now - 50).await;

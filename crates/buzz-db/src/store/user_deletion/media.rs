@@ -1,4 +1,5 @@
 //! Bounded upload evidence queries for user media cleanup.
+use crate::Scope;
 use crate::{Db, DbError, Result};
 use uuid::Uuid;
 
@@ -44,9 +45,16 @@ const CANDIDATES_SQL: &str = r#"WITH candidates AS MATERIALIZED (SELECT sha256 F
 
 impl Db {
     /// Fetch direct agent ownership per community on every invocation and retry.
-    pub async fn user_media_targets(&self, pubkey: &str) -> Result<UserDeletionTargets> {
+    ///
+    /// Scope: [`Scope::Fleet`].
+    pub async fn user_media_targets(
+        &self,
+        scope: Scope,
+        pubkey: &str,
+    ) -> Result<UserDeletionTargets> {
+        scope.fleet_key()?;
         let human = super::normalize_user_deletion_pubkey(pubkey)?;
-        let mut tx = self.pool().begin().await?;
+        let mut tx = self.pool.begin().await?;
         sqlx::query("SET LOCAL statement_timeout = '120s'")
             .execute(&mut *tx)
             .await?;
@@ -64,12 +72,16 @@ impl Db {
 
     /// Page through target upload hashes and classify sharing across all communities.
     /// An empty cursor starts the scan. Storage-only claims are discovered separately.
+    ///
+    /// Scope: [`Scope::Fleet`].
     pub async fn user_media_candidates(
         &self,
+        scope: Scope,
         targets: &UserDeletionTargets,
         after: &str,
         limit: u16,
     ) -> Result<Vec<(String, bool)>> {
+        scope.fleet_key()?;
         let keys = validate_keys(&targets.pubkeys())?;
         if !(1..=500).contains(&limit) {
             return Err(DbError::InvalidData(
@@ -79,7 +91,7 @@ impl Db {
         if !after.is_empty() {
             validate_hash(after)?;
         }
-        let mut tx = self.pool().begin().await?;
+        let mut tx = self.pool.begin().await?;
         sqlx::query("SET LOCAL statement_timeout = '120s'")
             .execute(&mut *tx)
             .await?;
@@ -101,11 +113,15 @@ impl Db {
 
     /// Return only candidate hashes with an uploader outside the target set in either DB source.
     /// Call this for storage-discovered candidates too, before deleting anything.
+    ///
+    /// Scope: [`Scope::Fleet`].
     pub async fn user_media_shared_hashes(
         &self,
+        scope: Scope,
         targets: &UserDeletionTargets,
         hashes: &[String],
     ) -> Result<Vec<String>> {
+        scope.fleet_key()?;
         validate_keys(&targets.pubkeys())?;
         if hashes.len() > 500 {
             return Err(DbError::InvalidData(
@@ -115,7 +131,7 @@ impl Db {
         for hash in hashes {
             validate_hash(hash)?;
         }
-        let mut tx = self.pool().begin().await?;
+        let mut tx = self.pool.begin().await?;
         sqlx::query("SET LOCAL statement_timeout = '120s'")
             .execute(&mut *tx)
             .await?;
@@ -142,11 +158,15 @@ impl Db {
 
     /// Remove the target set's ownership rows only after storage cleanup succeeds.
     /// Audit history and publication moderation records are retained.
+    ///
+    /// Scope: [`Scope::Fleet`].
     pub async fn remove_user_media_uploader(
         &self,
+        scope: Scope,
         targets: &UserDeletionTargets,
         hash: &str,
     ) -> Result<u64> {
+        scope.fleet_key()?;
         validate_keys(&targets.pubkeys())?;
         validate_hash(hash)?;
         Ok(sqlx::query(
@@ -157,7 +177,7 @@ impl Db {
         .bind(hash)
         .bind(targets.communities())
         .bind(targets.agent_keys()?)
-        .execute(self.pool())
+        .execute(&self.pool)
         .await?
         .rows_affected())
     }
@@ -243,13 +263,16 @@ mod postgres_tests {
         sqlx::query("INSERT INTO media_uploaders(community_id, sha256, pubkey) VALUES ($1, $2, decode($3, 'hex'))")
             .bind(community).bind(format!("{:064x}", 502)).bind(&bob)
             .execute(&pool).await.unwrap();
-        let keys = db.user_media_targets(&alice).await.unwrap();
-        let first = db.user_media_candidates(&keys, "", 500).await.unwrap();
+        let keys = db.user_media_targets(Scope::Fleet, &alice).await.unwrap();
+        let first = db
+            .user_media_candidates(Scope::Fleet, &keys, "", 500)
+            .await
+            .unwrap();
         assert_eq!(first.len(), 500);
         assert_eq!(first[0], (format!("{:064x}", 1), false));
         assert!(first[1].1);
         let second = db
-            .user_media_candidates(&keys, &first[499].0, 500)
+            .user_media_candidates(Scope::Fleet, &keys, &first[499].0, 500)
             .await
             .unwrap();
         assert_eq!(
@@ -260,7 +283,7 @@ mod postgres_tests {
             ]
         );
         assert!(db
-            .user_media_candidates(&keys, &second[1].0, 500)
+            .user_media_candidates(Scope::Fleet, &keys, &second[1].0, 500)
             .await
             .unwrap()
             .is_empty());
@@ -271,14 +294,17 @@ mod postgres_tests {
             .map(|i| format!("{i:064x}"))
             .collect();
         assert_eq!(
-            db.user_media_shared_hashes(&keys, &candidates)
+            db.user_media_shared_hashes(Scope::Fleet, &keys, &candidates)
                 .await
                 .unwrap(),
             candidates[1..]
         );
-        assert!(db.user_media_candidates(&keys, "", 501).await.is_err());
         assert!(db
-            .user_media_shared_hashes(&keys, &vec!["a".repeat(64); 501])
+            .user_media_candidates(Scope::Fleet, &keys, "", 501)
+            .await
+            .is_err());
+        assert!(db
+            .user_media_shared_hashes(Scope::Fleet, &keys, &vec!["a".repeat(64); 501])
             .await
             .is_err());
     }
@@ -328,7 +354,7 @@ mod postgres_tests {
             }
         }
         let keys = db
-            .user_media_targets(&alice_key.to_bech32().unwrap())
+            .user_media_targets(Scope::Fleet, &alice_key.to_bech32().unwrap())
             .await
             .unwrap();
         let mut expected = vec![alice.clone(), agent.clone()];
@@ -336,7 +362,10 @@ mod postgres_tests {
         assert_eq!(keys.pubkeys(), expected);
         assert_eq!(keys.agents.len(), 2); // Deactivated profiles retain ownership for retries.
         assert_eq!(
-            db.user_media_targets(&agent).await.unwrap().pubkeys(),
+            db.user_media_targets(Scope::Fleet, &agent)
+                .await
+                .unwrap()
+                .pubkeys(),
             vec![agent.clone()]
         );
         let hashes: Vec<_> = (1..=5).map(|n| format!("{n:064x}")).collect();
@@ -382,26 +411,28 @@ mod postgres_tests {
             hashes[4].clone(),
         ];
         assert_eq!(
-            db.user_media_candidates(&keys, "", 500).await.unwrap(),
+            db.user_media_candidates(Scope::Fleet, &keys, "", 500)
+                .await
+                .unwrap(),
             candidates
                 .iter()
                 .map(|h| (h.clone(), hashes[1..3].contains(h)))
                 .collect::<Vec<_>>()
         );
         assert_eq!(
-            db.user_media_shared_hashes(&keys, &candidates)
+            db.user_media_shared_hashes(Scope::Fleet, &keys, &candidates)
                 .await
                 .unwrap(),
             hashes[1..3]
         );
         assert_eq!(
-            db.remove_user_media_uploader(&keys, &hashes[0])
+            db.remove_user_media_uploader(Scope::Fleet, &keys, &hashes[0])
                 .await
                 .unwrap(),
             2
         );
         assert_eq!(
-            db.remove_user_media_uploader(&keys, &hashes[2])
+            db.remove_user_media_uploader(Scope::Fleet, &keys, &hashes[2])
                 .await
                 .unwrap(),
             1
@@ -415,19 +446,20 @@ mod postgres_tests {
         .unwrap();
         assert_eq!(remaining, vec![bob]);
         assert_eq!(
-            db.remove_user_media_uploader(&keys, &hashes[0])
+            db.remove_user_media_uploader(Scope::Fleet, &keys, &hashes[0])
                 .await
                 .unwrap(),
             0
         );
         // Retained upload history continues to support retries.
         assert!(db
-            .user_media_candidates(&keys, "", 500)
+            .user_media_candidates(Scope::Fleet, &keys, "", 500)
             .await
             .unwrap()
             .contains(&(hashes[0].clone(), false)));
         assert!(db
             .remove_user_media_uploader(
+                Scope::Fleet,
                 &UserDeletionTargets {
                     human: "invalid".into(),
                     agents: vec![]

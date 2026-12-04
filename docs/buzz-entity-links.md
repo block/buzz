@@ -1,16 +1,18 @@
 # Buzz Entity Links
 
-Status: **partially implemented**. Done on this branch:
+Status: **partially implemented**. The desktop slices below were built in the
+legacy desktop app, which has been removed from this repository; the desktop
+app now lives in [block/buzz-app](https://github.com/block/buzz-app). Done:
 
 - Slice 0 — HTTPS relay git clone URLs (`{relay-origin}/git/<pubkey>/<repo>`)
   render as Buzz repository preview cards in chat
-  (`desktop/src/shared/lib/linkPreview.ts`).
+  (`linkPreview.ts`).
 - Slice 1 — `buzz://pr|issue|repo|project` deep links: `entityLink.ts`
   builders/parser, preview cards with relay title enrichment (repo and
   project titles resolve from their announcement events), in-timeline click
   navigation to `/projects/$projectId`.
 - Slice 2 — OS-level deep links: the `repo`/`project`/`pr`/`issue` hosts in
-  `desktop/src-tauri/src/deep_link.rs` emit `deep-link-entity`, and
+  `deep_link.rs` emit `deep-link-entity`, and
   `useEntityDeepLinks` routes them through the same handler as in-timeline
   clicks.
 - Slice 3 (create-command part) — `crates/buzz-cli/src/links.rs`, `link`
@@ -28,17 +30,17 @@ Still unimplemented: `link` on get commands and the follow-ups in slice 4.
 When a message contains a GitHub URL, the desktop client renders a rich
 preview card ("GitHub · PR block/buzz #4020") below the message. Those cards
 are produced entirely client-side by URL parsing in
-`desktop/src/shared/lib/linkPreview.ts` and rendered by
-`desktop/src/shared/ui/link-preview-attachment.tsx`.
+`linkPreview.ts` and rendered by
+`link-preview-attachment.tsx`.
 
 Buzz-hosted entities have no equivalent. There is **no link format at all**
 for a Buzz repository, project, pull request, or issue:
 
 - The only rich deep link today is `buzz://message?channel=…&id=…`
-  (`desktop/src/features/messages/lib/messageLink.ts`), rendered as an inline
+  (`messageLink.ts`), rendered as an inline
   pill via `remarkMessageLinks.ts` + `MessageLinkPill.tsx`.
-- OS-level deep links (`desktop/src-tauri/src/deep_link.rs`,
-  `desktop/src/shared/deep-link.ts`) support `connect`, `join`,
+- OS-level deep links (`deep_link.rs`,
+  `deep-link.ts`) support `connect`, `join`,
   `add-community`, `message`, and `nostr-bind` — no git entities.
 - `buzz pr open` / `buzz issues create` return raw event ids; there is no URL
   in their output and no guidance in the agent base prompt
@@ -120,12 +122,32 @@ not a browsable page), so clone-URL cards and inline clone-URL anchors get
 the same in-app click navigation as explicit entity links, and both
 spellings of the same repository dedupe to one card.
 
-PRs, issues, and projects have no HTTPS page to link to (the web client has
-no such routes), which is why they use the `buzz://` scheme above: it is
+PRs, issues, and projects have no HTTPS page of their own (the web client has
+no such views), which is why they use the `buzz://` scheme above: it is
 community-relative by construction, matches the established `buzz://message`
 precedent, and requires no new relay surface. If web views land later, the
 desktop can additionally recognize those `{relay-origin}/…` URLs with the
 same card treatment.
+
+Places that drop custom schemes (GitHub and Slack markdown, terminals) can
+use the relay's HTTPS front instead: `{relay-origin}/open/<rest>` is a
+public page that opens `buzz://<rest>`, keeping the path and query byte for
+byte, and offers an **Open in Buzz** button and a download link if the app
+doesn't open. Desktop browsers open the app on load; phones and tablets wait
+for a tap on the button, since their browsers show an error for a scheme no
+app handles. It forwards only the navigation forms `message`, `channel`,
+`repo`, `pr` and `issue`; invite, authorization and install links get "This
+link doesn't work", and so do links missing a required field, such as a
+`message` link without its `id`. On a phone the button appears only for
+links Buzz mobile opens: `buzz://channel/<uuid>` with no query, and `message`
+links with no path, only the keys `channel`, `id` and `thread` (each once),
+a UUID `channel` and 64-character hex `id` and `thread`. Other links ask the
+visitor to open the link on a computer. For example,
+`https://relay.example/open/message?channel=<uuid>&id=<event>` opens
+`buzz://message?channel=<uuid>&id=<event>`. Like any `buzz://` navigation
+link, it opens in the community selected in the app. The page doesn't pass on
+which relay served it, because the apps don't read `relay=` yet and the mobile
+app rejects unknown query keys.
 
 ## Rendering in chat (desktop)
 
@@ -164,7 +186,7 @@ a nice-to-have and explicitly deferred to a follow-up.
 
 ### New module
 
-`desktop/src/shared/lib/entityLink.ts` (placed in `shared/lib` rather than
+`entityLink.ts` (placed in `shared/lib` rather than
 the projects feature so `linkPreview.ts` — also `shared/lib` — can import
 it without a feature→shared boundary violation):
 
@@ -203,7 +225,7 @@ If resolution fails (entity not visible in this community), show the same
 kind of toast fallback used for unresolvable message links.
 
 **OS-level** *(implemented)*: the `repo` / `project` / `pr` / `issue` hosts
-in `desktop/src-tauri/src/deep_link.rs` validate the link's canonical form
+in `deep_link.rs` validate the link's canonical form
 (so a malformed link does not raise and focus the window for a navigation
 that would then be declined), then emit `deep-link-entity` with the URL
 verbatim. `useEntityDeepLinks` — sibling to `useMessageDeepLinks.ts`, mounted

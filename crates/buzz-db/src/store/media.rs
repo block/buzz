@@ -1,4 +1,5 @@
 //! Fresh media reads use primary-database event and channel state.
+use crate::Scope;
 use crate::{Db, DbError, Result};
 use buzz_core::{kind, media::reference_hashes, CommunityId};
 use buzz_datastore_tracing::datastore_span;
@@ -59,13 +60,15 @@ impl Db {
     /// Read effective edit metadata using the normalized-target
     /// index. Channel membership, source liveness and edit selection share a
     /// repeatable-read primary snapshot; no replica or membership cache is used.
+    ///
+    /// Scope: [`Scope::Channel`].
     pub async fn message_edit_state(
         &self,
-        community: CommunityId,
-        channel: uuid::Uuid,
+        scope: Scope,
         target: &[u8],
         reader: &[u8],
     ) -> Result<Option<MessageEditState>> {
+        let (community, channel) = scope.channel_key()?;
         let mut tx = self.pool.begin().await?;
         sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
             .execute(&mut *tx)
@@ -111,13 +114,16 @@ impl Db {
 
     /// Record possession after the upload pipeline verified the actual bytes.
     /// Independent of optional audit and moderation records; admission fences deletion.
+    ///
+    /// Scope: [`Scope::Home`].
     #[datastore_span(name = "record_media_upload", system = "postgresql")]
     pub async fn record_media_upload(
         &self,
-        community: CommunityId,
+        scope: Scope,
         sha256: &str,
         pubkey: &[u8],
     ) -> Result<()> {
+        let community = scope.home_key()?;
         let mut tx = crate::begin_community_write_transaction(
             &self.pool,
             community,
@@ -132,11 +138,10 @@ impl Db {
 
     /// Record a sticky publication boundary before dispatch, even if the later
     /// command fails. This grants no read access and survives source purging.
-    pub async fn record_media_publications(
-        &self,
-        community: CommunityId,
-        hashes: Vec<String>,
-    ) -> Result<()> {
+    ///
+    /// Scope: [`Scope::Home`].
+    pub async fn record_media_publications(&self, scope: Scope, hashes: Vec<String>) -> Result<()> {
+        let community = scope.home_key()?;
         let mut tx = crate::begin_community_write_transaction(
             &self.pool,
             community,
@@ -153,11 +158,15 @@ impl Db {
     /// or read replica. A repeatable-read snapshot covers both indexed references
     /// and profile fallback, including the absence check for uploader previews.
     /// `visible` is the ordinary relay REQ visibility predicate.
+    ///
+    /// Scope: [`Scope::Community`] (lookup by media hash). It scans the
+    /// messages that reference the hash in every channel and checks the
+    /// reader's membership in those channels.
     #[allow(clippy::too_many_arguments)] // Complete tenant/media/reader authority stays explicit.
     #[datastore_span(name = "media_access", system = "postgresql")]
     pub async fn media_access(
         &self,
-        community: CommunityId,
+        scope: Scope,
         sha256: &str,
         ext: &str,
         base: &str,
@@ -165,6 +174,7 @@ impl Db {
         for_publication: bool,
         visible: fn(&nostr::Event, &[u8]) -> bool,
     ) -> Result<MediaAccess> {
+        let community = scope.whole_community_key()?;
         let _permit = tokio::time::timeout(
             std::time::Duration::from_millis(500),
             self.media_authorization_slots.acquire(),

@@ -1402,6 +1402,55 @@ void main() {
     unsubscribeSecond();
   });
 
+  test('a live event observer sees each delivery, and a throw in it costs '
+      'the subscriber nothing', () async {
+    final session = RelaySessionNotifier();
+    final delivered = <String>[];
+    final observed = <String>[];
+    var throwing = true;
+    final removeFirst = session.addLiveEventObserver((event) {
+      if (throwing) throw StateError('observer bug');
+    });
+    final remove = session.addLiveEventObserver((event) {
+      observed.add(event.id);
+    });
+
+    final subscribe = session.subscribe(
+      _channelFilter,
+      (event) => delivered.add(event.id),
+    );
+    session.debugHandleMessage(['EOSE', 'l-1']);
+    final unsubscribe = await subscribe;
+
+    final uncaught = <Object>[];
+    runZonedGuarded(() {
+      session.debugHandleMessage([
+        'EVENT',
+        'l-1',
+        _event(id: 'event-1').toJson(),
+      ]);
+      session.debugFlushEventBuffer();
+    }, (error, _) => uncaught.add(error));
+
+    expect(uncaught, [isA<StateError>()]);
+    expect(delivered, ['event-1']);
+    expect(observed, ['event-1']);
+
+    removeFirst();
+    remove();
+    throwing = false;
+    session.debugHandleMessage([
+      'EVENT',
+      'l-1',
+      _event(id: 'event-2').toJson(),
+    ]);
+    session.debugFlushEventBuffer();
+
+    expect(delivered, ['event-1', 'event-2']);
+    expect(observed, ['event-1']);
+    unsubscribe();
+  });
+
   test('flushes replay events before a post-EOSE query can begin', () async {
     final session = RelaySessionNotifier();
     final deliveryPhases = <bool>[];
@@ -2521,8 +2570,13 @@ void main() {
       final session = RelaySessionNotifier();
       session.debugAttachSocketForTest(_RecordingRelaySocket());
 
+      final publish = session.publish(_event(), timeout: Duration.zero);
+      // The session is never built, so it has no state for the connection
+      // check a timeout starts while the socket is up.
+      session.debugSetSessionStatus(SessionStatus.disconnected);
+
       await expectLater(
-        session.publish(_event(), timeout: Duration.zero),
+        publish,
         throwsA(
           isA<RelayAckTimeoutError>()
               .having((error) => error.call, 'call', RelayCall.publish)

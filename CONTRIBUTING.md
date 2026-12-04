@@ -85,8 +85,9 @@ We review as capacity allows — focused PRs that follow this guide move fastest
 | pnpm | 10+ | Required for desktop app commands and `just ci` |
 | Flutter | 3.47.9+ | Required for mobile app — install via [flutter.dev](https://docs.flutter.dev/get-started/install) |
 | Xcode | 27.1 recommended; 26 supported | Required for iOS builds; see [iOS toolchain setup](mobile/README.md#ios-toolchain) |
-| Docker | 24+ | For Postgres, Redis, MinIO |
+| Docker | 24+ | For Postgres, Redis, MinIO (and opt-in OpenSearch) |
 | `just` | latest | Task runner — `cargo install just` |
+| `cargo-nextest` | 0.9.136+ | Faster unit tests; required for `just test-postgres` and `just test-search` |
 | `lefthook` | 2.1.3 (Hermit-pinned) | Auto-installed by `just hooks` — no manual install needed |
 | `sqlx` migrations | workspace crate | `just migrate` applies embedded migrations from `migrations/` |
 
@@ -179,6 +180,13 @@ just relay        # terminal 1 — relay on ws://localhost:3000
 just desktop-dev  # terminal 2 — Vite dev server only (no Tauri shell)
 ```
 
+To also run the opt-in local OpenSearch message index (auto-starts the
+`buzz-opensearch` container on `:9200`):
+
+```bash
+just search=1 relay   # or `just search=1 dev`
+```
+
 ### Stopping / Resetting
 
 ```bash
@@ -202,8 +210,12 @@ locations and the local Docker volumes. It does not touch the installed app's
 just test-unit
 ```
 
-Unit tests are self-contained and run without Docker. They cover event
-parsing, filter matching, auth logic, workflow YAML parsing, and more.
+Unit tests are self-contained and run without Docker. `just test-unit` runs
+`cargo nextest run --workspace --profile unit-ci` (defined in
+`.config/nextest.toml`), so any new non-ignored `#[test]` in the root workspace
+runs in CI automatically. Tests that require PostgreSQL or external services
+must be marked `#[ignore]` and follow the `postgres_tests` / `postgres_*`
+naming convention.
 
 ### Integration Tests (requires running infrastructure)
 
@@ -264,11 +276,20 @@ Set `BUZZ_POSTGRES_ADMIN_URL` to that role's maintenance database, and set
 schema bootstrap. PostgreSQL client tools are resolved from `PATH` unless
 `PG_BIN_DIR` is set. Tests that use Redis read `REDIS_URL`.
 
-With native PostgreSQL and Redis running, the complete lane is below. The
-runner bounds compilation to the packages discovered from the current source
-tree and removes the run-scoped desired-state source database on exit.
-Per-test and source-database cleanup retries transient PostgreSQL disconnect
-races and emits a warning if all five attempts fail.
+Against the local Docker Compose stack, the `just` recipes auto-start the
+needed containers and set the local Postgres/OpenSearch environment variables
+for you (requires `cargo-nextest` and PostgreSQL client tools such as `psql` /
+`createdb` / `dropdb`):
+
+```bash
+just test-search                              # Postgres FTS + OpenSearch tests
+just test-postgres                            # full PostgreSQL-backed lane
+just test-postgres -p buzz-db --lib           # a single package or filter
+```
+
+Against native PostgreSQL and Redis (or CI), run the script directly after
+setting `BUZZ_POSTGRES_ADMIN_URL`, `PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD`,
+and `REDIS_URL`:
 
 ```bash
 ./scripts/postgres-test-run.sh
@@ -487,23 +508,20 @@ to existing clients.
 ## Ecosystem
 
 Buzz is developed across multiple repositories. This repo (`block/buzz`)
-is the open-source home for the relay, mobile app, CLI, and agent harness.
+is the open-source home for the relay, mobile app, and CLI.
 It also holds `desktop/`, the deprecated Buzz 0.X desktop app. The Buzz 1.0
 desktop and web app lives in [block/buzz-app](https://github.com/block/buzz-app),
 and all new desktop feature work goes there. Internal repositories handle
 enterprise-signed builds and infrastructure deployment.
 
-See [AGENTS.md § Ecosystem](AGENTS.md#ecosystem) for the full repo table and
-dependency diagram.
+See [AGENTS.md § Where Buzz lives](AGENTS.md#where-buzz-lives) for the full
+repo table.
 
 **External contributors:** Fork `block/buzz` (or `block/buzz-app` for
 desktop work), open a PR, and CI runs automatically. No special access is
 required.
 
-**Block team members:** See the internal
-[sprout-releases CONTRIBUTING.md](https://github.com/squareup/sprout-releases/blob/main/CONTRIBUTING.md)
-for team access setup, onboarding, and the full repo inventory. See
-[RELEASING.md](RELEASING.md) for the release process.
+See [RELEASING.md](RELEASING.md) for the release process.
 
 ---
 

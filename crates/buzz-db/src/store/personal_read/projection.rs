@@ -10,36 +10,42 @@ use std::cmp::Reverse;
 use std::collections::{hash_map::Entry, HashMap};
 use uuid::Uuid;
 
-use crate::{observability, Db, DbError, Result};
+use crate::{observability, Db, DbError, Result, Scope};
 
 impl Db {
     /// Read a bounded joined roster from the writer. One SQL statement projects
     /// channels, event evidence and read authority at a compatible MVCC cut.
     /// Callers must recheck admission/resource access before releasing this data.
+    ///
+    /// Scope: [`Scope::User`] naming the actor. A cross-scope read: it reads
+    /// the actor's memberships, then the events and thread metadata of each
+    /// joined channel.
     pub async fn personal_read_sidebar(
         &self,
-        community: CommunityId,
-        actor: &nostr::PublicKey,
+        scope: Scope,
         retention_seconds: u32,
         limit: usize,
         after: Option<Uuid>,
     ) -> Result<SidebarPage> {
+        let (community, actor) = scope.user_key()?;
         if !(1..=MAX_CHANNELS).contains(&limit) {
             return Err(DbError::InvalidData("invalid sidebar limit".into()));
         }
-        self.sidebar(community, actor, retention_seconds, limit, after, None)
+        self.sidebar(community, &actor, retention_seconds, limit, after, None)
             .await
     }
 
     /// Refresh specific joined channels in one snapshot. A requested channel
     /// absent from the result was not a joined, nondeleted channel at that cut.
+    ///
+    /// Scope: [`Scope::Channels`] naming the channels to refresh; `actor` is the reader.
     pub async fn personal_read_sidebar_channels(
         &self,
-        community: CommunityId,
+        scope: Scope,
         actor: &nostr::PublicKey,
         retention_seconds: u32,
-        channels: &[Uuid],
     ) -> Result<SidebarPage> {
+        let (community, channels) = scope.channels_key()?;
         let unique: std::collections::HashSet<_> = channels.iter().collect();
         if !(1..=MAX_CHANNELS).contains(&channels.len()) || unique.len() != channels.len() {
             return Err(DbError::InvalidData("invalid sidebar channels".into()));

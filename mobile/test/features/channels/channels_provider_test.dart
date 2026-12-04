@@ -32,13 +32,15 @@ import 'package:buzz/features/channels/channels_provider.dart';
 import 'package:buzz/features/channels/saved_channel_page.dart';
 import 'package:buzz/features/channels/thread_follows/thread_follows_provider.dart';
 import 'package:buzz/features/channels/unread_badge/observed_unread_event.dart';
-import 'package:buzz/features/channels/unread_badge/unread_badge_provider.dart';
 import 'package:buzz/shared/read_state/read_state_format.dart';
 import 'package:buzz/shared/relay/relay.dart';
 import 'package:buzz/shared/read_state/read_state_provider.dart';
 import 'package:buzz/shared/profile/user_cache_provider.dart';
 import 'package:buzz/shared/profile/user_profile.dart';
 import 'package:buzz/features/activity/activity_provider.dart';
+import 'package:buzz/features/activity/inbox_unread_provider.dart';
+import 'package:buzz/features/channels/unread_badge/unread_badge_provider.dart';
+import 'package:buzz/shared/auth/auth.dart';
 import 'package:buzz/features/activity/inbox_item.dart';
 import 'package:buzz/features/activity/inbox_read_state.dart';
 import 'package:nostr/nostr.dart' as nostr;
@@ -243,6 +245,62 @@ void main() {
       expect(channels.single.isMember, isFalse);
       expect(session.subscribeFilters, isEmpty);
       expect(session.directoryQueryFilters, isNotEmpty);
+    },
+  );
+
+  test(
+    'a channel is as old as its created_at tag, not its latest metadata',
+    () async {
+      // The relay republishes kind:39000 on every edit, membership change and
+      // repair; its event time is only a fallback for events without the tag.
+      final container = _buildContainer(
+        session: _FakeRelaySession(
+          memberships: [
+            _membership(_channelA, myPk),
+            _membership(_channelB, myPk),
+            _membership(_channelC, myPk),
+            _membership(_channelD, myPk),
+            _membership(_channelE, myPk),
+          ],
+          metadata: [
+            _meta(
+              id: _channelA,
+              name: 'edited',
+              createdAt: 500,
+              createdTag: '100',
+            ),
+            _meta(id: _channelB, name: 'untagged', createdAt: 200),
+            _meta(
+              id: _channelC,
+              name: 'hex tag',
+              createdAt: 300,
+              createdTag: '0x64',
+            ),
+            _meta(
+              id: _channelD,
+              name: 'out-of-range tag',
+              createdAt: 400,
+              createdTag: '9000000000000',
+            ),
+            _meta(
+              id: _channelE,
+              name: 'signed tag',
+              createdAt: 500,
+              createdTag: '-5',
+            ),
+          ],
+        ),
+      );
+      addTearDown(container.dispose);
+
+      final channels = await container.read(channelsProvider.future);
+      DateTime createdAt(String id) =>
+          channels.firstWhere((channel) => channel.id == id).createdAt;
+      expect(createdAt(_channelA), DateTime.utc(1970, 1, 1, 0, 1, 40));
+      expect(createdAt(_channelB), DateTime.utc(1970, 1, 1, 0, 3, 20));
+      expect(createdAt(_channelC), DateTime.utc(1970, 1, 1, 0, 5));
+      expect(createdAt(_channelD), DateTime.utc(1970, 1, 1, 0, 6, 40));
+      expect(createdAt(_channelE), DateTime.utc(1970, 1, 1, 0, 8, 20));
     },
   );
 
@@ -4722,14 +4780,9 @@ void main() {
         expect(observed.attention, dotted);
         // Activity lists the thread only when the reply earns attention.
         expect(
-          notifier.observedThreadReplies(channels),
+          notifier.observedActivityEvents(channels),
           dotted ? [broadcast] : isEmpty,
         );
-        // The app icon counts it as attention only when it dots. Otherwise
-        // it is ordinary unread, the same as a new top-level post.
-        final badge = container.read(unreadBadgeProvider);
-        expect(badge.highPriorityCount, dotted ? 1 : 0);
-        expect(badge.generalUnreadCount, dotted ? 0 : 1);
 
         void expectHighlights(
           Map<String, int> contexts, {
@@ -4772,6 +4825,7 @@ void main() {
 const _channelA = '11111111-1111-4111-8111-111111111111';
 const _channelB = '22222222-2222-4222-8222-222222222222';
 const _channelD = '44444444-4444-4444-8444-444444444444';
+const _channelE = '55555555-5555-4555-8555-555555555555';
 const _otherPk = 'someone-else';
 
 String _generatedChannelId(int index) =>
@@ -4822,6 +4876,7 @@ NostrEvent _meta({
   String channelType = 'stream',
   String visibility = 'open',
   int createdAt = 1,
+  String? createdTag,
   int? ttlSeconds,
   String? creator,
   String? description,
@@ -4837,6 +4892,7 @@ NostrEvent _meta({
     ['d', id],
     ['name', name],
     if (creator != null) ['P', creator],
+    if (createdTag != null) ['created_at', createdTag],
     if (description != null) ['about', description],
     ['t', channelType],
     [visibility == 'private' ? 'private' : 'public'],

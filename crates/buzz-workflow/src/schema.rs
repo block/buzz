@@ -125,7 +125,7 @@ pub enum ActionDef {
     },
     /// HTTP POST to an external URL.
     CallWebhook {
-        /// Target URL (must be a public HTTPS endpoint).
+        /// Public endpoint URL. HTTP requires the operator to opt in.
         url: String,
         /// HTTP method override (default: `"POST"`).
         #[serde(default)]

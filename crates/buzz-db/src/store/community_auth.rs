@@ -3,6 +3,7 @@
 //! Receipts are deployment-global and intentionally survive target deletion:
 //! an operation UUID must never acquire a new meaning after a lost response.
 
+use crate::Scope;
 use buzz_core::CommunityId;
 use buzz_datastore_tracing::datastore_span;
 use serde::Serialize;
@@ -165,10 +166,14 @@ impl Db {
     /// committing. The lock and row read MUST be separate READ COMMITTED
     /// statements: a snapshot from before lock acquisition is not a lease.
     /// Contention refuses immediately; it never leaves a server-side lock wait.
+    ///
+    /// Scope: [`Scope::Fleet`].
     pub async fn community_auth_policy_lease_for_host(
         &self,
+        scope: Scope,
         host: &str,
     ) -> Result<Option<CommunityAuthPolicy>> {
+        scope.fleet_key()?;
         let host = buzz_core::tenant::normalize_host(host);
         let connection = crate::observability::acquire_writer(
             &self.pool,
@@ -204,11 +209,15 @@ impl Db {
     /// Bind a serving host and its authentication policy from one writer row.
     /// A lifecycle transition between earlier checks and this lookup cannot
     /// supply a tenant with another snapshot's optional policy.
+    ///
+    /// Scope: [`Scope::Fleet`].
     #[datastore_span(name = "community_auth_binding_for_host", system = "postgresql")]
     pub async fn community_auth_binding_for_host(
         &self,
+        scope: Scope,
         host: &str,
     ) -> Result<Option<(crate::CommunityRecord, CommunityAuthPolicy)>> {
+        scope.fleet_key()?;
         let mut connection = crate::observability::acquire_writer(
             &self.pool,
             crate::observability::WriterOperation::TenantResolution,
@@ -235,11 +244,15 @@ impl Db {
     }
 
     /// Resolve active host policy in one writer read. No replica or cross-request cache.
+    ///
+    /// Scope: [`Scope::Fleet`].
     #[datastore_span(name = "community_auth_policy_for_host", system = "postgresql")]
     pub async fn community_auth_policy_for_host(
         &self,
+        scope: Scope,
         host: &str,
     ) -> Result<Option<CommunityAuthPolicy>> {
+        scope.fleet_key()?;
         let mut connection = crate::observability::acquire_writer(
             &self.pool,
             crate::observability::WriterOperation::Authorization,
@@ -252,11 +265,11 @@ impl Db {
     }
 
     /// Read current active-community policy from the writer, never a replica.
+    ///
+    /// Scope: [`Scope::Home`].
     #[datastore_span(name = "community_auth_policy", system = "postgresql")]
-    pub async fn community_auth_policy(
-        &self,
-        community: CommunityId,
-    ) -> Result<Option<CommunityAuthPolicy>> {
+    pub async fn community_auth_policy(&self, scope: Scope) -> Result<Option<CommunityAuthPolicy>> {
+        let community = scope.home_key()?;
         let mut connection = crate::observability::acquire_writer(
             &self.pool,
             crate::observability::WriterOperation::Authorization,
@@ -268,11 +281,15 @@ impl Db {
     }
 
     /// Recover any policy receipt for its original authenticated operator.
+    ///
+    /// Scope: [`Scope::Fleet`].
     pub async fn community_auth_policy_status(
         &self,
+        scope: Scope,
         operation: Uuid,
         operator: &str,
     ) -> Result<Option<PolicyRecord>> {
+        scope.fleet_key()?;
         let mut connection = crate::observability::acquire_writer(
             &self.pool,
             crate::observability::WriterOperation::Authorization,
@@ -286,11 +303,22 @@ impl Db {
     }
 
     /// Apply a compare-and-set policy intent; identical committed replay is read-only.
+    ///
+    /// Scope: [`Scope::Home`], for the community `request` names.
+    /// A cross-scope write: it locks and reads the operation id across all
+    /// communities, and writes a receipt keyed by that id alone, so an id
+    /// keeps one meaning across the deployment.
     pub async fn set_community_nip_fi_policy(
         &self,
+        scope: Scope,
         request: &PolicyRequest,
         configured_trust: std::result::Result<(), &'static str>,
     ) -> Result<PolicyOutcome> {
+        if *scope.home_key()?.as_uuid() != request.tuple.community_id {
+            return Err(crate::DbError::InvalidData(
+                "policy request community does not match its scope".into(),
+            ));
+        }
         let desired = request.requires_nip_fi;
         let expected_generation = request.expected_policy_generation;
         let expected_state = request.expected_requires_nip_fi;

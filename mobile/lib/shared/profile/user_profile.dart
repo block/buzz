@@ -1,3 +1,4 @@
+import 'package:characters/characters.dart';
 import 'package:flutter/foundation.dart';
 
 import '../relay/nostr_models.dart';
@@ -57,7 +58,9 @@ class UserProfile {
   /// First letter for fallback avatar.
   String get initial {
     final name = displayName?.trim();
-    if (name != null && name.isNotEmpty) return name[0].toUpperCase();
+    if (name != null && name.isNotEmpty) {
+      return name.characters.first.toUpperCase();
+    }
     // Hex-derived (not npub-derived) so unnamed identities keep distinct
     // initials instead of every npub rendering `N`.
     return pubkey.isNotEmpty ? pubkey[0].toUpperCase() : '?';

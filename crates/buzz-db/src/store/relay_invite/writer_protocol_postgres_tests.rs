@@ -2,6 +2,7 @@ use super::revocation_postgres_tests::{
     claim_relay_invite_outcome, fixture, named_pool, wait_for_lock,
 };
 use super::*;
+use crate::Scope;
 
 #[tokio::test]
 #[ignore = "requires Postgres"]
@@ -18,7 +19,7 @@ async fn authorization_owner_writer_waits_before_claim_owner_row_and_links_once(
     let (writer_pool, name) = named_pool().await;
     let setter = tokio::spawn(async move {
         Db::from_pool(writer_pool)
-            .set_agent_owner_for_authorization(community, &[2; 32], &[4; 32])
+            .set_agent_owner_for_authorization(Scope::Home(community), &[2; 32], &[4; 32])
             .await
     });
     wait_for_lock(&pool, &name, "advisory", &setter).await;
@@ -105,9 +106,15 @@ async fn linking_banned_owner_revokes_agent_invites_but_timeout_does_not() {
                 .await
                 .unwrap();
         }
-        let invite = mint_relay_invite(&pool, community, &issuer, 3600, Some(1))
-            .await
-            .unwrap();
+        let invite = crate::test_support::mint_issued_invite(
+            &pool,
+            community,
+            &issuer,
+            InviteExpiry::After(3600),
+            Some(1),
+        )
+        .await
+        .unwrap();
         if banned {
             crate::moderation::ban_member(&pool, community, &[4; 32], &[3; 32], None, None)
                 .await
@@ -189,9 +196,15 @@ async fn linking_banned_owner_revokes_agent_invites_but_timeout_does_not() {
 async fn marker_writers_serialize_before_rows_and_commit_revocation_with_marker() {
     for timeout in [false, true] {
         let (pool, community, issuer, _) = fixture().await;
-        let invite = mint_relay_invite(&pool, community, &issuer, 3600, None)
-            .await
-            .unwrap();
+        let invite = crate::test_support::mint_issued_invite(
+            &pool,
+            community,
+            &issuer,
+            InviteExpiry::After(3600),
+            None,
+        )
+        .await
+        .unwrap();
         for key in [[1; 32], [4; 32]] {
             crate::user::ensure_user(&pool, community, &key)
                 .await
@@ -200,9 +213,15 @@ async fn marker_writers_serialize_before_rows_and_commit_revocation_with_marker(
         crate::user::set_agent_owner(&pool, community, &[4; 32], &[1; 32])
             .await
             .unwrap();
-        let agent_invite = mint_relay_invite(&pool, community, &hex::encode([4; 32]), 3600, None)
-            .await
-            .unwrap();
+        let agent_invite = crate::test_support::mint_issued_invite(
+            &pool,
+            community,
+            &hex::encode([4; 32]),
+            InviteExpiry::After(3600),
+            None,
+        )
+        .await
+        .unwrap();
         if timeout {
             // A timeout must also repair revocation for an existing active ban,
             // rather than revoking invites for timeout-only principals.
@@ -340,7 +359,7 @@ async fn linked_authorization_owner_and_missing_agent_do_not_wait_on_admission()
     for owner in [[4; 32], [6; 32]] {
         assert!(!tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            db.set_agent_owner_for_authorization(community, &[2; 32], &owner)
+            db.set_agent_owner_for_authorization(Scope::Home(community), &[2; 32], &owner)
         )
         .await
         .unwrap()
@@ -349,7 +368,7 @@ async fn linked_authorization_owner_and_missing_agent_do_not_wait_on_admission()
     assert!(matches!(
         tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            db.set_agent_owner_for_authorization(community, &[7; 32], &[4; 32])
+            db.set_agent_owner_for_authorization(Scope::Home(community), &[7; 32], &[4; 32])
         )
         .await
         .unwrap(),

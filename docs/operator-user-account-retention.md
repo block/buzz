@@ -26,12 +26,12 @@ sessions need separate enforcement and verification.
 
 Profile rows, profile events, managed-agent definitions and archived identities
 belong to profile cleanup. Independent leftover-data verification and final
-coordinator wiring belong to the verifier change. The existing account command
-must keep reporting `account_erasure_complete: false` while those prerequisites
-and the remaining account work are incomplete.
+coordinator wiring belong to the verifier change. The account command reports completion for its supported scope.
 
-For supported selectors and runnable commands, see [offline account cleanup](operator-user-account-cleanup.md).
+For supported selectors and runnable commands, see [account cleanup](operator-user-account-cleanup.md).
 
-All deletion commands run offline with relay and external writers stopped.
+Never stop or restart a relay for user deletion, including rehearsals and production.
 Preview is read-only. A per-community invocation must not silently mutate
 deployment-global privileges or registrations.
+
+Shared canvas revision events (kind `40100`) retain their text and author public keys. The content result lists the count of retained revisions in `excluded_event_kinds` when present.

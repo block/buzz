@@ -59,7 +59,9 @@ jobs:
       SCCACHE_GHA_RW_MODE: ${{ (github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.number == 5224)) && 'READ_WRITE' || 'READ_ONLY' }}
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
-      - uses: cashapp/activate-hermit@cea9af7913204a965fd488637a8d1811bba2e616 # v1
+      - uses: $/.github/actions/setup
+        with:
+          cache-key: ${{ matrix.artifact }}
       # Reuse each artifact when none of its inputs changed (desktop-only PRs
       # hit this every time). The key covers everything they embed, including
       # migrations via sqlx migrate!.
@@ -121,6 +123,7 @@ jobs:
           cargo nextest archive \
             --cargo-profile ci \
             -p buzz-db \
+            -p buzz-deletion \
             -p buzz-pubsub \
             -p buzz-relay \
             -p buzz-relay-mesh \
@@ -219,7 +222,7 @@ jobs:
             --env OPENSEARCH_JAVA_OPTS="-Xms512m -Xmx512m" \
             opensearchproject/opensearch:2.19.3@sha256:e96cc6ae1500a073d973c0906f30f7cf4d9c461f32f855f9242a2da933660cdd
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
-      - uses: cashapp/activate-hermit@cea9af7913204a965fd488637a8d1811bba2e616 # v1
+      - uses: $/.github/actions/setup
       # pgschema has no --version; --help exits 0 once Hermit has fetched it.
       - name: Fetch Hermit tools
         run: scripts/ci-hermit-retry.sh ./bin/pgschema --help
@@ -477,7 +480,7 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
-      - uses: cashapp/activate-hermit@cea9af7913204a965fd488637a8d1811bba2e616 # v1
+      - uses: $/.github/actions/setup
       # pgschema has no --version; --help exits 0 once Hermit has fetched it.
       - name: Fetch Hermit tools
         run: scripts/ci-hermit-retry.sh ./bin/pgschema --help
@@ -581,6 +584,22 @@ jobs:
           cargo nextest run \
             --archive-file target/ci/backend-integration-tests.tar.zst \
             -E 'package(buzz-relay) and test(/api::admin::postgres_tests::external_infra_minio_tests::/)' \
+            --run-ignored ignored-only
+      - name: Community deletion executor regressions
+        # The executor tests need Redis and MinIO. Each test that changes the
+        # catalog builds its own scratch database.
+        env:
+          BUZZ_TEST_SCHEMA_MODE: desired
+          BUZZ_TEST_DATABASE_URL: postgres://buzz:${{ env.BUZZ_TEST_POSTGRES_PASSWORD }}@localhost:5432/buzz
+          BUZZ_TEST_REDIS_URL: redis://localhost:6379
+          BUZZ_TEST_S3_ENDPOINT: http://localhost:9000
+          BUZZ_TEST_S3_ACCESS_KEY: buzz_dev
+          BUZZ_TEST_S3_SECRET_KEY: buzz_dev_secret
+          BUZZ_TEST_S3_BUCKET: buzz-media
+        run: |
+          cargo nextest run \
+            --archive-file target/ci/backend-integration-tests.tar.zst \
+            -E 'package(buzz-deletion) and test(/^postgres_tests::external_infra_s3_tests::/)' \
             --run-ignored ignored-only
       - name: Media thumbnail regeneration regressions
         # The tests share one fixture image's storage keys, and nextest gives
@@ -693,7 +712,7 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
-      - uses: cashapp/activate-hermit@cea9af7913204a965fd488637a8d1811bba2e616 # v1
+      - uses: $/.github/actions/setup
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32
         with:
           save-if: ${{ github.event_name != 'pull_request' }}

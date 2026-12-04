@@ -1,6 +1,7 @@
 // Typing indicators (kind:20002) submitted through HTTP POST /events.
 use super::postgres_tests::bridge_handler_test_state;
 use super::*;
+use buzz_db::Scope;
 use nostr::{Event, EventBuilder, Keys, Kind, Tag};
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -23,7 +24,11 @@ impl Fixture {
             .await
             .unwrap();
         let host = format!("typing-{}.local", Uuid::new_v4());
-        state.db.ensure_configured_community(&host).await.unwrap();
+        state
+            .db
+            .ensure_configured_community(Scope::Fleet, &host)
+            .await
+            .unwrap();
         let community = crate::tenant::bind_community(&state.db, &host)
             .await
             .unwrap()
@@ -142,7 +147,7 @@ async fn timed_out_member_typing_is_rejected() {
     f.state
         .db
         .timeout_community_member(
-            f.community,
+            Scope::Home(f.community),
             f.member.public_key().as_bytes(),
             Keys::generate().public_key().as_bytes(),
             chrono::Utc::now() + chrono::Duration::hours(1),
@@ -189,7 +194,7 @@ async fn typing_ban_gate_uses_cached_restriction_row() {
     f.state
         .db
         .ban_community_member(
-            f.community,
+            Scope::Home(f.community),
             &member,
             Keys::generate().public_key().as_bytes(),
             None,

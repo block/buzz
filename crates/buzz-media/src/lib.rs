@@ -2,6 +2,9 @@
 //!
 //! Library crate — no Axum dependency for handlers. Axum handlers live in `buzz-relay`.
 
+// Test code may use the production bans in clippy.toml.
+#![cfg_attr(test, allow(clippy::disallowed_methods, clippy::disallowed_macros))]
+
 pub mod auth;
 pub mod bucket_index;
 pub mod config;

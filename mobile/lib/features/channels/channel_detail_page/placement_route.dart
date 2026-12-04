@@ -13,6 +13,10 @@ class ChannelDetailPage extends ConsumerWidget {
   final String? initialAssistant;
   final String? initialMessageId;
   final String? initialThreadRootId;
+
+  /// Reads targets only once the newest window is current, which usually
+  /// holds them, as for a Search hit. A page closed first reads nothing.
+  final bool targetsAwaitWindow;
   final InitialThreadRouteBehavior initialThreadRouteBehavior;
 
   const ChannelDetailPage({
@@ -23,6 +27,7 @@ class ChannelDetailPage extends ConsumerWidget {
     this.initialAssistant,
     this.initialMessageId,
     this.initialThreadRootId,
+    this.targetsAwaitWindow = false,
     this.initialThreadRouteBehavior = InitialThreadRouteBehavior.push,
   });
 
@@ -63,6 +68,7 @@ class ChannelDetailPage extends ConsumerWidget {
         initialAssistant: initialAssistant,
         initialMessageId: initialMessageId,
         initialThreadRootId: initialThreadRootId,
+        targetsAwaitWindow: targetsAwaitWindow,
         initialThreadRouteBehavior: initialThreadRouteBehavior,
       ),
     );

@@ -482,8 +482,12 @@ void main() {
         container.read(meMessagesProvider(_channelId)).value!.first.id,
         'older',
       );
+      // The flat timeline reads legacy history: the target sits above the
+      // unloaded pages until paging reaches it.
+      expect(notifier.isDetachedTarget('older'), isTrue);
       expect(await notifier.fetchOlder(), isTrue);
       expect(await notifier.fetchOlder(), isTrue);
+      expect(notifier.isDetachedTarget('older'), isFalse);
       expect(await notifier.fetchOlder(), isFalse);
       expect(container.read(meMessagesProvider(_channelId)).value!.length, 351);
     },
@@ -1596,6 +1600,205 @@ void main() {
       );
     },
   );
+
+  test('a failed first load keeps its error past a target lookup', () async {
+    final relaySession = _RecordingRelaySessionNotifier();
+    final container = _buildContainer(relaySession);
+    addTearDown(container.dispose);
+    final provider = channelMessagesProvider(_channelId);
+    container.listen(provider, (_, _) {});
+    await relaySession.subscribed;
+    final load = container.read(provider.notifier).loadEventsById(const [
+      'hit',
+    ]);
+    await _pumpEventQueue();
+    relaySession.failHistory(Exception('history failed'));
+    await _pumpEventQueue();
+    relaySession.completeTargetHistory([_event(id: 'hit', createdAt: 10)]);
+    await load;
+    await _pumpEventQueue();
+
+    // A target-only list would replace "Failed to load messages" and Retry.
+    expect(container.read(provider).hasError, isTrue);
+  });
+
+  List<NostrEvent> olderWindow() => [
+    _event(id: _paddedId('a100'), createdAt: 100),
+    _event(id: _paddedId('a50'), createdAt: 50),
+    _bounds(hasMore: true, cursorCreatedAt: 50, cursorId: _paddedId('a50')),
+  ];
+
+  test('a release ends only its own open\'s hold on a target', () async {
+    final target = _paddedId('a10');
+    final relaySession = _RecordingRelaySessionNotifier(
+      queryResults: [olderWindow()],
+    );
+    final container = _buildContainer(relaySession);
+    addTearDown(container.dispose);
+    final provider = channelMessagesProvider(_channelId);
+    container.listen(provider, (_, _) {});
+    await relaySession.subscribed;
+    await _pumpEventQueue();
+    final notifier = container.read(provider.notifier);
+    final first = notifier.loadEventsById([target]);
+    await _pumpEventQueue();
+    relaySession.completeTargetHistory([_event(id: target, createdAt: 10)]);
+    await first;
+    expect(notifier.isDetachedTarget(target), isTrue);
+    // A second page finds the target already shown, then closes.
+    await notifier.loadEventsById([target]);
+    notifier.releaseDeepLinkEvents([target]);
+
+    // The first page still holds it above the unloaded history.
+    expect(notifier.isDetachedTarget(target), isTrue);
+    notifier.releaseDeepLinkEvents([target]);
+    expect(notifier.isDetachedTarget(target), isFalse);
+
+    // A target released before its read lands is not pinned.
+    final closed = _paddedId('a20');
+    final abandoned = notifier.loadEventsById([closed]);
+    await _pumpEventQueue();
+    notifier.releaseDeepLinkEvents([closed]);
+    relaySession.completeTargetHistory([_event(id: closed, createdAt: 20)]);
+    await abandoned;
+    expect(notifier.isDetachedTarget(closed), isFalse);
+  });
+
+  test('pages opening one target share its read, and pages that joined '
+      'a failed read share one more', () async {
+    final target = _paddedId('a10');
+    final relaySession = _RecordingRelaySessionNotifier(
+      queryResults: [olderWindow()],
+    );
+    final container = _buildContainer(relaySession);
+    addTearDown(container.dispose);
+    final provider = channelMessagesProvider(_channelId);
+    container.listen(provider, (_, _) {});
+    await relaySession.subscribed;
+    await _pumpEventQueue();
+    final notifier = container.read(provider.notifier);
+    int idReads() => relaySession.historyFilters
+        .where((filter) => filter.ids != null)
+        .length;
+
+    final first = notifier.loadEventsById([target]);
+    final joiners = [
+      for (var tap = 0; tap < 3; tap++) notifier.loadEventsById([target]),
+    ];
+    await _pumpEventQueue();
+    expect(idReads(), 1);
+    // The first read may have used up its deadline before the others
+    // joined it, so they read once more, on a fresh deadline, together.
+    relaySession.failTargetHistory(Exception('timed out'));
+    await expectLater(first, throwsException);
+    await _pumpEventQueue();
+    expect(idReads(), 2);
+    // A new page joins that read rather than sending a third.
+    final later = notifier.loadEventsById([target]);
+    await _pumpEventQueue();
+    expect(idReads(), 2);
+    relaySession.completeTargetHistory([_event(id: target, createdAt: 10)]);
+    await Future.wait([...joiners, later]);
+    expect(notifier.isDetachedTarget(target), isTrue);
+    expect(idReads(), 2);
+
+    // A finished read is not joined: a target it did not return is read
+    // afresh on the next open.
+    final missing = _paddedId('a20');
+    final lost = notifier.loadEventsById([missing]);
+    await _pumpEventQueue();
+    relaySession.completeTargetHistory(const []);
+    await lost;
+    final reopen = notifier.loadEventsById([missing]);
+    await _pumpEventQueue();
+    expect(idReads(), 4);
+    relaySession.completeTargetHistory([_event(id: missing, createdAt: 20)]);
+    await reopen;
+    expect(notifier.isDetachedTarget(missing), isTrue);
+  });
+
+  test(
+    'a page opened while access was denied releases only its hold',
+    () async {
+      final target = _paddedId('a10');
+      final relaySession = _RecordingRelaySessionNotifier(
+        queryResults: [olderWindow(), olderWindow()],
+      );
+      final container = _buildContainer(relaySession);
+      addTearDown(container.dispose);
+      final provider = channelMessagesProvider(_channelId);
+      container.listen(provider, (_, _) {});
+      await relaySession.subscribed;
+      await _pumpEventQueue();
+      final notifier = container.read(provider.notifier);
+      Future<void> open() async {
+        final load = notifier.loadEventsById([target]);
+        await _pumpEventQueue();
+        relaySession.completeTargetHistory([_event(id: target, createdAt: 10)]);
+        await load;
+      }
+
+      await open(); // The first page holds the target through the denial.
+      relaySession.closeLive('restricted: not a channel member');
+      await _pumpEventQueue();
+      expect(notifier.isAccessDenied, isTrue);
+      // This open is refused, but its page still releases when it closes.
+      await notifier.loadEventsById([target]);
+      relaySession.setConnected(false);
+      relaySession.setConnected(true);
+      await _pumpEventQueue();
+      expect(notifier.isAccessDenied, isFalse);
+      await open();
+      expect(notifier.isDetachedTarget(target), isTrue);
+      // The refused page and the third close; the first still holds it.
+      notifier.releaseDeepLinkEvents([target]);
+      notifier.releaseDeepLinkEvents([target]);
+      expect(notifier.isDetachedTarget(target), isTrue);
+      notifier.releaseDeepLinkEvents([target]);
+      expect(notifier.isDetachedTarget(target), isFalse);
+    },
+  );
+
+  test('reports a deep-link target above unloaded history', () async {
+    const id = _paddedId;
+    String cursorKey(int createdAt, String eventId) =>
+        '${_channelId.toLowerCase()}:$createdAt:$eventId';
+    final relaySession = _RecordingRelaySessionNotifier(
+      queryResults: [
+        [
+          _event(id: id('a100'), createdAt: 100),
+          _event(id: id('a50'), createdAt: 50),
+          _bounds(hasMore: true, cursorCreatedAt: 50, cursorId: id('a50')),
+        ],
+        [
+          _event(id: id('a30'), createdAt: 30),
+          _bounds(dTag: cursorKey(50, id('a50'))),
+        ],
+      ],
+    );
+    final container = _buildContainer(relaySession);
+    addTearDown(container.dispose);
+    final provider = channelMessagesProvider(_channelId);
+    container.listen(provider, (_, _) {});
+    await relaySession.subscribed;
+    await _pumpEventQueue();
+    final notifier = container.read(provider.notifier);
+
+    final load = notifier.loadEventsById([id('a10'), id('a100')]);
+    await _pumpEventQueue();
+    relaySession.completeTargetHistory([
+      _event(id: id('a10'), createdAt: 10),
+      _event(id: id('a100'), createdAt: 100),
+    ]);
+    await load;
+    expect(notifier.isDetachedTarget(id('a10')), isTrue);
+    expect(notifier.isDetachedTarget(id('a100')), isFalse);
+    expect(notifier.isDetachedTarget(id('a50')), isFalse);
+
+    // Once history reaches the channel's start, nothing is above a gap.
+    expect(await notifier.fetchOlder(), isTrue);
+    expect(notifier.isDetachedTarget(id('a10')), isFalse);
+  });
 
   test(
     'keeps a deep-link target whose lookup was held until connect',
@@ -7172,6 +7375,10 @@ class _RecordingRelaySessionNotifier extends RelaySessionNotifier {
 
   void completeTargetHistory(List<NostrEvent> events) {
     _targetHistories.removeFirst().complete(events);
+  }
+
+  void failTargetHistory(Object error) {
+    _targetHistories.removeFirst().completeError(error);
   }
 
   void completeHistory(List<NostrEvent> events) {

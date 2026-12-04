@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 
+import '../relay/gif_capability.dart';
 import '../relay/relay.dart';
 import 'verified_profile.dart';
 import 'verified_profile_discovery_fetch.dart';
@@ -241,8 +242,11 @@ class VerifiedProfilesNotifier extends Notifier<Map<String, VerifiedProfile>> {
     _discoveryInFlight = true;
     final done = _discoveryDone = Completer<void>();
     try {
-      final result = await ref.read(verifiedProfileDiscoveryFetchProvider)();
+      final base = Uri.parse(ref.read(relayConfigProvider).baseUrl);
+      final document = await ref.read(verifiedProfileDiscoveryFetchProvider)();
       if (generation != _generation) return;
+      ref.read(gifCapabilityProvider(base)).update(document);
+      final result = parseVerifiedProfileDiscovery(document);
       _discoveryFresh = true;
       switch (result) {
         case VerifiedProfilesDisabled():

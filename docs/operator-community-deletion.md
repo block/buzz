@@ -16,6 +16,8 @@ pod overlap, `backoffLimit: 0` prevents Kubernetes Job retries, and the deletion
 store remains authoritative when a pod exits, reaches its deadline, or is
 replaced.
 
+For a request that starts with a **user's public key**, follow the [user deletion operator runbook](operator-user-deletion.md). It covers submission, read-only preview and independent approval. If that workflow creates a whole-community request, use the community ID and child request ID from the user's inspection to verify its scope and track it here.
+
 ## Enablement
 
 The CronJob is disabled by default. Production deployments should use an
@@ -48,7 +50,14 @@ operatorJobs:
 Set `s3.endpoint`, `s3.bucket`, `s3.region`, and `s3.addressingStyle` in chart
 values. The selected Secret must contain `DATABASE_URL` and `REDIS_URL`; it may
 contain `BUZZ_S3_ACCESS_KEY` and `BUZZ_S3_SECRET_KEY` when the object store uses
-static credentials. The pod receives only those connection values and the four
+static credentials. Deployments with OpenSearch message indexing enabled must
+also include `BUZZ_OPENSEARCH_URL` (and, as needed, `BUZZ_OPENSEARCH_USERNAME`,
+`BUZZ_OPENSEARCH_PASSWORD`, `BUZZ_OPENSEARCH_AWS_SIGV4_SERVICE`, and
+`BUZZ_OPENSEARCH_AWS_REGION`) in the Secret or process environment for
+`buzz-admin deletions`; the chart passes those five keys as optional
+`secretKeyRef` variables, and the executor fails closed if the database has a
+maintained search index and `BUZZ_OPENSEARCH_URL` is unset. The pod receives
+only those connection values and the four
 non-secret S3 settings. It does not receive `BUZZ_RELAY_PRIVATE_KEY`,
 `BUZZ_GIT_HOOK_HMAC_SECRET`, `RELAY_URL`, or the full Secret through `envFrom`.
 The pod also disables service-account token automounting and Kubernetes service
@@ -99,7 +108,10 @@ reports their objects with the `null` version id.
 5. Start one staffed manual run with
    `kubectl create job --from=cronjob/<cronjob-name> <job-name>`.
 6. Follow pod logs and re-run `buzz-admin deletions inspect <request-id>` to
-   verify lease, checkpoint, retry, blocked, and terminal state.
+   verify lease, checkpoint, retry, blocked, and terminal state. The logs are
+   JSON on stderr; by default each committed purge batch logs
+   `community deletion purge batch committed` with its `table`, `rows`, and
+   `elapsed_ms`. Setting `RUST_LOG` replaces the default filter.
 7. If a run fails or times out, fix the recorded dependency or permission
    failure. Do not add Kubernetes retries: the next scheduled drain consults the
    durable retry/checkpoint state and resumes only when the store allows it.
@@ -115,12 +127,13 @@ not learn why a pod went away. Two consequences matter when reading state:
 
 - A `DeadlineExceeded` Job is not recorded as a deletion retry. Shutdown
   releases the claim without recording one, so `retry_count` and `blocked_at`
-  do not advance. Only the object-store drain checkpoints per manifest chunk
-  and resumes mid-stage; every other stage restarts from its beginning on the
-  next run. A deadline that keeps landing inside one of those non-resumable
-  stages therefore repeats indefinitely: each run increments `attempts` and
-  burns the window again while the retry budget never moves and the request is
-  never blocked.
+  do not advance. The object-store drain checkpoints per manifest chunk, and
+  the PostgreSQL purge commits in batches of at most `PURGE_BATCH_ROWS` rows,
+  so both keep their progress and resume mid-stage. Every other stage restarts
+  from its beginning on the next run. A deadline that keeps landing inside one
+  of those non-resumable stages therefore repeats indefinitely: each run
+  increments `attempts` and burns the window again while the retry budget never
+  moves and the request is never blocked.
 - Diagnose this from both sides. `buzz-admin deletions inspect <request-id>`
   shows a rising `attempts` with a flat `retry_count` and no `last_error`;
   Kubernetes holds the reason. The chart labels the CronJob and the drain pods,

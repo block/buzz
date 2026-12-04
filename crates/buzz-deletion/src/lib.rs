@@ -2,11 +2,16 @@
 #![warn(missing_docs)]
 //! Shared durable whole-community deletion engine and store adapters.
 
+// Test code may use the production bans in clippy.toml.
+#![cfg_attr(test, allow(clippy::disallowed_methods, clippy::disallowed_macros))]
+
 /// Synthetic user-deletion request intake.
 pub mod user;
 
 /// Community submission and preparation shared by operator entry points.
 pub mod community;
+
+mod search_resweep;
 
 use std::future::Future;
 #[cfg(test)]
@@ -26,6 +31,7 @@ use buzz_media::{
     ObjectVersionRef,
 };
 use buzz_pubsub::{redis_connection, RedisConnection};
+use buzz_search::opensearch::{OpenSearchConfig, SearchIndex};
 use clap::Subcommand;
 use serde::Serialize;
 use tokio_util::sync::CancellationToken;
@@ -39,6 +45,14 @@ const DEFAULT_MANIFEST_CHUNK_KEYS: usize = 10_000;
 const SWEEP_UNKNOWN_KEY_SAMPLE: usize = 100;
 /// One S3 LIST page.
 const LIST_PAGE_SIZE: usize = 1000;
+/// Documents deleted per OpenSearch scan/bulk page during community purge.
+const SEARCH_PURGE_PAGE_SIZE: usize = 500;
+/// Settle window before accepting a zero count during community purge
+/// verification: covers a timed-out or lost-lease indexer bulk write still in
+/// flight on OpenSearch (`BULK_TIMEOUT` = 60s) plus margin (and Serverless
+/// write-to-searchable visibility lag, measured 0.7-19s, where `_refresh` is
+/// unavailable).
+const VERIFICATION_SETTLE_DELAY: Duration = Duration::from_secs(90);
 const RETRY_DELAY: Duration = Duration::from_secs(30);
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
 
@@ -200,6 +214,37 @@ async fn acquire_serving_write_with_heartbeat(
     let lease = store
         .acquire_serving_write_lease(community, operation, &owner, DEFAULT_LEASE_DURATION)
         .await?;
+    Ok(start_serving_write_guard(store, lease, heartbeat_period))
+}
+
+/// Register a media upload with its verified signer on the existing serving lease.
+/// The guard follows the ordinary serving lease lifetime.
+pub async fn acquire_media_upload(
+    db: &Db,
+    community: buzz_core::CommunityId,
+    actor: &nostr::PublicKey,
+) -> Result<ServingWriteGuard> {
+    let store = store(db);
+    let lease = store
+        .acquire_media_upload_lease(
+            community,
+            actor.as_bytes(),
+            &default_executor_id(),
+            DEFAULT_LEASE_DURATION,
+        )
+        .await?;
+    Ok(start_serving_write_guard(
+        store,
+        lease,
+        heartbeat_interval(),
+    ))
+}
+
+fn start_serving_write_guard(
+    store: DeletionStore,
+    lease: buzz_db::deletion::ServingWriteLease,
+    heartbeat_period: Duration,
+) -> ServingWriteGuard {
     let heartbeat_store = store.clone();
     let mut heartbeat_lease = lease.clone();
     let cancel = CancellationToken::new();
@@ -229,13 +274,13 @@ async fn acquire_serving_write_with_heartbeat(
             }
         }
     });
-    Ok(ServingWriteGuard {
+    ServingWriteGuard {
         store,
         lease,
         cancel,
         lost,
         finished: false,
-    })
+    }
 }
 
 /// CLI-only whole-community deletion commands.
@@ -342,6 +387,8 @@ struct Services {
     store: DeletionStore,
     media: Arc<MediaStorage>,
     redis: RedisConnection,
+    search: Option<SearchIndex>,
+    settle_delay: Duration,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -614,10 +661,16 @@ async fn connect_services_with_store(store: DeletionStore) -> Result<Services> {
     let media = Arc::new(MediaStorage::new(&media_config)?);
     let redis_url = required_env("REDIS_URL")?;
     let redis = redis_connection(&redis_url).context("create deletion Redis connection")?;
+    let search = match OpenSearchConfig::from_env().map_err(anyhow::Error::msg)? {
+        Some(config) => Some(SearchIndex::new(&config).context("create deletion search client")?),
+        None => None,
+    };
     Ok(Services {
         store,
         media,
         redis,
+        search,
+        settle_delay: VERIFICATION_SETTLE_DELAY,
     })
 }
 
@@ -705,7 +758,7 @@ async fn build_inventory(
     request: &DeletionRequest,
     heartbeat_lost: Option<&CancellationToken>,
 ) -> Result<FrozenInventory> {
-    let schema = store.inventory_schema(request.community_id).await?;
+    let schema = store.inventory_request_schema(request).await?;
     let storage = enumerate_tenant_prefixes(store, media, request, heartbeat_lost, None).await?;
     Ok(FrozenInventory { schema, storage })
 }
@@ -977,6 +1030,10 @@ async fn run_loop(
 ) -> Result<i32> {
     let shutdown = shutdown_token();
     let mut ran = false;
+    // Re-sweeps this drain has tried, so one that keeps failing cannot hold
+    // back the requests behind it.
+    let mut resweeps_tried = Vec::new();
+    let mut resweep_failed = false;
     loop {
         if shutdown.is_cancelled() {
             services
@@ -1009,12 +1066,36 @@ async fn run_loop(
             claim
         };
         let Some(mut claim) = claim else {
+            if mode == LoopMode::Drain && request_id.is_none() {
+                if let Some(resweep) = services
+                    .store
+                    .claim_search_index_resweep(
+                        None,
+                        &resweeps_tried,
+                        &executor_id,
+                        DEFAULT_LEASE_DURATION,
+                        search_resweep::SEARCH_INDEX_RESWEEP_DELAY,
+                    )
+                    .await?
+                {
+                    resweeps_tried.push(resweep.request.id);
+                    let output =
+                        search_resweep::resweep_search_index(&services, mode, resweep, &shutdown)
+                            .await?;
+                    print_json(&output)?;
+                    resweep_failed |= output.error.is_some();
+                    if shutdown.is_cancelled() {
+                        return Ok(i32::from(resweep_failed));
+                    }
+                    continue;
+                }
+            }
             if mode == LoopMode::Run && !ran {
                 anyhow::bail!(
                     "deletion request is not runnable, is blocked, or is leased by another executor"
                 );
             }
-            return Ok(0);
+            return Ok(i32::from(resweep_failed));
         };
         ran = true;
         if claim.request.stage == DeletionStage::Submitted {
@@ -1281,7 +1362,7 @@ async fn execute_claim(
             .await?;
         let stage_result = run_stage_with_heartbeat(services, mode, &claim, shutdown).await;
         match stage_result {
-            StageOutcome::Completed => {}
+            StageOutcome::Completed(()) => {}
             StageOutcome::Shutdown => {
                 stop_claim_executor(services, mode, &token).await?;
                 let request = services.store.get(token.request_id).await?;
@@ -1313,26 +1394,26 @@ async fn execute_claim(
     }
 }
 
-enum StageOutcome {
-    Completed,
+enum StageOutcome<T = ()> {
+    Completed(T),
     Shutdown,
     Failed(anyhow::Error),
 }
 
-async fn await_stage<F>(
+async fn await_stage<F, T>(
     stage: F,
     shutdown: &CancellationToken,
     heartbeat_error: &CancellationToken,
-) -> StageOutcome
+) -> StageOutcome<T>
 where
-    F: std::future::Future<Output = Result<()>>,
+    F: std::future::Future<Output = Result<T>>,
 {
     tokio::select! {
         biased;
         _ = shutdown.cancelled() => StageOutcome::Shutdown,
         _ = heartbeat_error.cancelled() => StageOutcome::Failed(DeletionLeaseLost.into()),
         result = stage => match result {
-            Ok(()) => StageOutcome::Completed,
+            Ok(output) => StageOutcome::Completed(output),
             Err(error) => StageOutcome::Failed(error),
         },
     }
@@ -1344,8 +1425,31 @@ async fn run_stage_with_heartbeat(
     claim: &ClaimedDeletion,
     shutdown: &CancellationToken,
 ) -> StageOutcome {
+    run_with_heartbeat(
+        services,
+        mode,
+        &claim.lease,
+        shutdown,
+        |heartbeat_lost| async move { execute_stage(services, claim, &heartbeat_lost).await },
+    )
+    .await
+}
+
+/// Run `operation` while a background task renews `lease`. The operation gets
+/// a token that is cancelled once a renewal fails.
+async fn run_with_heartbeat<F, Fut, T>(
+    services: &Services,
+    mode: LoopMode,
+    lease: &LeaseToken,
+    shutdown: &CancellationToken,
+    operation: F,
+) -> StageOutcome<T>
+where
+    F: FnOnce(CancellationToken) -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+{
     let heartbeat_services = services.clone();
-    let heartbeat_token = claim.lease.clone();
+    let heartbeat_token = lease.clone();
     let heartbeat_mode = mode.as_str();
     let heartbeat_shutdown = CancellationToken::new();
     let heartbeat_cancel = heartbeat_shutdown.clone();
@@ -1379,7 +1483,7 @@ async fn run_stage_with_heartbeat(
     });
 
     let stage = await_stage(
-        execute_stage(services, claim, &heartbeat_error),
+        operation(heartbeat_error.clone()),
         shutdown,
         &heartbeat_error,
     )
@@ -1421,12 +1525,12 @@ fn validate_approved_schema(
     live: &buzz_db::deletion::SchemaManifest,
     frozen: &FrozenInventory,
 ) -> Result<()> {
-    // The approved catalog binds exactly, with two bounded exceptions. An
-    // expand migration between approval and execution may add a table listed
-    // in APPROVAL_FORWARD_TABLES, which this binary purges and verifies. A
-    // contract migration may drop a table listed in RETIRING_SCOPED_TABLES, which
-    // this binary purges and verifies only while it exists. The frozen manifest
-    // and its digest are never rewritten.
+    // The approved catalog binds exactly, with two bounded exceptions. A table
+    // may join the catalog after approval if this binary purges and verifies
+    // it: a migration added it, or an older release that did not list it froze
+    // the approval. A contract migration may drop a table listed in
+    // RETIRING_SCOPED_TABLES, which this binary purges and verifies only while
+    // it exists. The frozen manifest and its digest are never rewritten.
     let frozen_tables = frozen
         .schema
         .scoped_tables
@@ -1439,9 +1543,12 @@ fn validate_approved_schema(
     let removed = frozen_tables
         .difference(&live_tables)
         .any(|table| !buzz_db::deletion::RETIRING_SCOPED_TABLES.contains(&table.as_str()));
-    let unlisted_addition = live_tables
-        .difference(&frozen_tables)
-        .any(|table| !buzz_db::deletion::APPROVAL_FORWARD_TABLES.contains(&table.as_str()));
+    let unlisted_addition = live_tables.difference(&frozen_tables).any(|table| {
+        !buzz_db::deletion::EXPECTED_SCOPED_TABLES
+            .iter()
+            .chain(buzz_db::deletion::PENDING_SCOPED_TABLES)
+            .any(|purged| purged == table)
+    });
     if removed || unlisted_addition {
         return Err(permanent(
             "approved structural catalog drifted before fencing",
@@ -1499,6 +1606,24 @@ async fn execute_stage(
                 },
             )
             .await?;
+
+            // Fail closed before fencing if this database maintains a search
+            // index but the executor has no OpenSearch configuration or cannot
+            // reach the cluster.
+            if let Some(search) = require_search_index_if_maintained(services).await? {
+                run_guarded_external_step(
+                    services,
+                    &token,
+                    DeletionStage::Approved,
+                    heartbeat_lost,
+                    || async {
+                        preflight_search_indexes(services, search)
+                            .await
+                            .context("OpenSearch preflight failed before fencing")
+                    },
+                )
+                .await?;
+            }
 
             // Approval binds immutable catalog + community-prefix ownership.
             // Live row counts and tenant binding keys are deliberately not
@@ -1632,13 +1757,32 @@ async fn execute_stage(
                 .verify_execution_token(&token, DeletionStage::PostgresPurged)
                 .await?;
             let deleted = purge_redis_namespace(&services.redis, request.community_id).await?;
+            let mut search_deleted = 0;
+            if let Some(search) = require_search_index_if_maintained(services).await? {
+                for index in search_index_targets(services, search).await? {
+                    search_deleted += purge_search_index(
+                        services,
+                        &index,
+                        &token,
+                        DeletionStage::PostgresPurged,
+                        heartbeat_lost,
+                    )
+                    .await?;
+                }
+            }
             services
                 .store
                 .verify_execution_token(&token, DeletionStage::PostgresPurged)
                 .await?;
             services
                 .store
-                .mark_cache_purged(&token, serde_json::json!({"deleted_keys": deleted}))
+                .mark_cache_purged(
+                    &token,
+                    serde_json::json!({
+                        "deleted_keys": deleted,
+                        "deleted_search_documents": search_deleted,
+                    }),
+                )
                 .await?;
         }
         DeletionStage::CachePurged => {
@@ -1648,11 +1792,26 @@ async fn execute_stage(
                 .await?;
             verify_storage_absence(services, request).await?;
             verify_redis_absence(&services.redis, request.community_id).await?;
+            let search_verified = match require_search_index_if_maintained(services).await? {
+                Some(search) => {
+                    for index in search_index_targets(services, search).await? {
+                        verify_search_index_absence(services, &index, &token, heartbeat_lost)
+                            .await?;
+                    }
+                    true
+                }
+                None => false,
+            };
             services
                 .store
                 .mark_logically_verified(
                     &token,
-                    serde_json::json!({"postgres": true, "object_store": true, "redis": true}),
+                    serde_json::json!({
+                        "postgres": true,
+                        "object_store": true,
+                        "redis": true,
+                        "search_index": search_verified,
+                    }),
                 )
                 .await?;
         }
@@ -1796,6 +1955,254 @@ async fn verify_redis_absence(
     }
 }
 
+async fn require_search_index_if_maintained(services: &Services) -> Result<Option<&SearchIndex>> {
+    if let Some(search) = services.search.as_ref() {
+        return Ok(Some(search));
+    }
+    if services.store.search_index_maintained().await? {
+        anyhow::bail!(
+            "this database has a maintained OpenSearch index; configure BUZZ_OPENSEARCH_URL \
+             on the community deletion executor before purging"
+        );
+    }
+    Ok(None)
+}
+
+/// Every index that may hold the community's documents. The recorded
+/// generations not yet retired (or the configured index while none is
+/// recorded) come first: a generation is marked retired only once the
+/// cluster answered that its index is gone. Every other index named like a
+/// message index is added, such as one a relay from before generations
+/// created again. A cluster that cannot list its indexes fails the step, so
+/// it retries rather than verifying absence over a partial list.
+async fn search_index_targets(
+    services: &Services,
+    search: &SearchIndex,
+) -> Result<Vec<SearchIndex>> {
+    let generations = services.store.search_index_generations().await?;
+    let mut targets: Vec<SearchIndex> = if generations.is_empty() {
+        vec![search.clone()]
+    } else {
+        generations
+            .iter()
+            .map(|generation| search.at(generation))
+            .collect()
+    };
+    let found = search
+        .message_indexes()
+        .await
+        .context("list OpenSearch message indexes")?;
+    for name in found {
+        if !targets.iter().any(|target| target.index_name() == name) {
+            targets.push(search.at_index(&name));
+        }
+    }
+    Ok(targets)
+}
+
+/// Check that the cluster answers for every index the purge will reach. The
+/// configured index is one of them once a generation is recorded only if it
+/// exists: its alias `{prefix}messages` then points at the recorded indexes.
+async fn preflight_search_indexes(services: &Services, search: &SearchIndex) -> Result<()> {
+    for index in search_index_targets(services, search).await? {
+        index.preflight().await?;
+    }
+    Ok(())
+}
+
+async fn purge_search_index(
+    services: &Services,
+    search: &SearchIndex,
+    token: &LeaseToken,
+    expected_stage: DeletionStage,
+    heartbeat_lost: &CancellationToken,
+) -> Result<u64> {
+    let missing =
+        run_guarded_external_step(services, token, expected_stage, heartbeat_lost, || async {
+            search.missing().await.map_err(anyhow::Error::from)
+        })
+        .await?;
+    if missing {
+        return Ok(0);
+    }
+    run_guarded_external_step(services, token, expected_stage, heartbeat_lost, || async {
+        search.prepare_purge().await.map_err(anyhow::Error::from)
+    })
+    .await?;
+    if !search.is_serverless() {
+        run_guarded_external_step(services, token, expected_stage, heartbeat_lost, || async {
+            search.refresh().await.map_err(anyhow::Error::from)
+        })
+        .await?;
+    }
+    let community = token.community_id;
+    let mut after: Option<[u8; 32]> = None;
+    let mut deleted: u64 = 0;
+    loop {
+        let event_ids =
+            run_guarded_external_step(services, token, expected_stage, heartbeat_lost, || async {
+                search
+                    .list_community_event_ids(community, after, SEARCH_PURGE_PAGE_SIZE)
+                    .await
+                    .map_err(anyhow::Error::from)
+            })
+            .await?;
+        if event_ids.is_empty() {
+            break;
+        }
+        let next_cursor = event_ids.last().copied();
+        let version = services.store.next_search_index_version().await?;
+        let outcome =
+            run_guarded_external_step(services, token, expected_stage, heartbeat_lost, || async {
+                search
+                    .write(community, &[], &event_ids, version)
+                    .await
+                    .map_err(anyhow::Error::from)
+            })
+            .await?;
+        // OpenSearch applies a bulk request item by item, so the items that
+        // did not fail are deleted even when the request as a whole failed.
+        // Record them first: they count as progress, and a later scan cannot
+        // see them to count them again.
+        let unapplied = outcome.failed.len() + outcome.rejected.len();
+        let applied = event_ids.len().saturating_sub(unapplied) as u64;
+        if applied > 0 {
+            services
+                .store
+                .record_search_index_purge_progress(token, expected_stage, applied)
+                .await?;
+        }
+        deleted += applied;
+        if outcome.throttled {
+            return Err(transient(
+                "search index throttled community purge bulk delete",
+            ));
+        }
+        if unapplied > 0 {
+            return Err(transient(format!(
+                "search index failed to delete {} documents ({} rejected) for community {} ({})",
+                outcome.failed.len(),
+                outcome.rejected.len(),
+                community,
+                outcome.reason.as_deref().unwrap_or("unknown"),
+            )));
+        }
+        if event_ids.len() < SEARCH_PURGE_PAGE_SIZE {
+            break;
+        }
+        after = next_cursor;
+    }
+    if deleted > 0 && !search.is_serverless() {
+        run_guarded_external_step(services, token, expected_stage, heartbeat_lost, || async {
+            search.refresh().await.map_err(anyhow::Error::from)
+        })
+        .await?;
+    }
+    services
+        .store
+        .complete_search_index_purge(token, expected_stage)
+        .await?;
+    Ok(deleted)
+}
+
+async fn sleep_while_leased(delay: Duration, heartbeat_lost: &CancellationToken) -> Result<()> {
+    if delay.is_zero() {
+        return Ok(());
+    }
+    tokio::select! {
+        biased;
+        _ = heartbeat_lost.cancelled() => Err(DeletionLeaseLost.into()),
+        () = tokio::time::sleep(delay) => Ok(()),
+    }
+}
+
+async fn verify_search_index_absence(
+    services: &Services,
+    search: &SearchIndex,
+    token: &LeaseToken,
+    heartbeat_lost: &CancellationToken,
+) -> Result<()> {
+    let missing = run_guarded_external_step(
+        services,
+        token,
+        DeletionStage::CachePurged,
+        heartbeat_lost,
+        || async { search.missing().await.map_err(anyhow::Error::from) },
+    )
+    .await?;
+    if missing {
+        return Ok(());
+    }
+    let community = token.community_id;
+
+    // Wait out any timed-out or lost-lease indexer bulk write still in flight
+    // on OpenSearch (plus Serverless write-to-searchable lag where `_refresh`
+    // is unavailable), then refresh if supported and re-purge. If any
+    // stragglers appear, retry so a zero count is only accepted after a full
+    // quiet settle window.
+    sleep_while_leased(services.settle_delay, heartbeat_lost).await?;
+    if !search.is_serverless() {
+        run_guarded_external_step(
+            services,
+            token,
+            DeletionStage::CachePurged,
+            heartbeat_lost,
+            || async { search.refresh().await.map_err(anyhow::Error::from) },
+        )
+        .await?;
+    }
+    let stragglers = purge_search_index(
+        services,
+        search,
+        token,
+        DeletionStage::CachePurged,
+        heartbeat_lost,
+    )
+    .await?;
+    if stragglers > 0 {
+        tracing::warn!(
+            %community,
+            deleted = stragglers,
+            "search index verification purged straggler documents after settle window; retrying"
+        );
+        return Err(transient(format!(
+            "logical verification purged {stragglers} late search documents for community {community}"
+        )));
+    }
+    let remaining = run_guarded_external_step(
+        services,
+        token,
+        DeletionStage::CachePurged,
+        heartbeat_lost,
+        || async {
+            search
+                .count_community_documents(community)
+                .await
+                .map_err(anyhow::Error::from)
+        },
+    )
+    .await?;
+    if remaining == 0 {
+        return Ok(());
+    }
+    tracing::warn!(
+        %community,
+        remaining,
+        "search index verification found documents remaining after community purge"
+    );
+    let _ = purge_search_index(
+        services,
+        search,
+        token,
+        DeletionStage::CachePurged,
+        heartbeat_lost,
+    )
+    .await;
+    Err(transient(format!(
+        "logical verification found {remaining} retained search documents for community {community}"
+    )))
+}
+
 fn sweep_object_cap() -> u64 {
     std::env::var("BUZZ_DELETION_SWEEP_MAX_OBJECTS")
         .ok()
@@ -1862,6 +2269,7 @@ fn print_json(value: &impl Serialize) -> Result<()> {
 #[cfg(test)]
 mod postgres_tests {
     use super::*;
+    use buzz_db::Scope;
 
     #[test]
     fn submit_host_prefers_explicit_host() {
@@ -1897,7 +2305,8 @@ mod postgres_tests {
 
     /// An approved catalog tolerates a retiring table vanishing before
     /// execution, and nothing else: any other frozen table that is gone, or a
-    /// table added after approval and not forward-listed, is still drift.
+    /// table added after approval that this binary does not purge, is still
+    /// drift.
     #[test]
     fn approved_schema_tolerates_only_retiring_tables_vanishing() {
         use buzz_db::deletion::{SchemaManifest, EXPECTED_SCOPED_TABLES, RETIRING_SCOPED_TABLES};
@@ -1958,7 +2367,7 @@ mod postgres_tests {
         assert!(validate_approved_schema(&manifest(&with_retiring), &without_retiring).is_err());
     }
 
-    fn empty_storage_manifest(community: buzz_core::CommunityId) -> StorageManifest {
+    pub(crate) fn empty_storage_manifest(community: buzz_core::CommunityId) -> StorageManifest {
         StorageManifest {
             version: 4,
             prefixes: tenant_prefixes(*community.as_uuid())
@@ -1979,7 +2388,7 @@ mod postgres_tests {
             .expect("BUZZ_TEST_DATABASE_URL or DATABASE_URL is required")
     }
 
-    async fn claimed_test_deletion(prefix: &str) -> (Db, Services, ClaimedDeletion) {
+    pub(crate) async fn claimed_test_deletion(prefix: &str) -> (Db, Services, ClaimedDeletion) {
         let pool = sqlx::PgPool::connect(&test_database_url())
             .await
             .expect("connect deletion engine test DB");
@@ -1993,6 +2402,94 @@ mod postgres_tests {
     /// A migrated database of its own, named `{prefix}_{uuid}`, for a test
     /// that changes the catalog: other tests would see the change as drift.
     /// Drop it with [`drop_scratch_test_db`].
+    /// An HTTP proxy in front of the test cluster that answers 403 to
+    /// `_cat/indices` while `refuse` is set, as a cluster whose access
+    /// policy denies listing does, and forwards every other request.
+    struct ListingGate {
+        url: String,
+        refuse: Arc<std::sync::atomic::AtomicBool>,
+        server: tokio::task::JoinHandle<()>,
+    }
+
+    impl ListingGate {
+        async fn start(upstream: String) -> Self {
+            let refuse = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let state = (refuse.clone(), reqwest::Client::new(), upstream);
+            let app = axum::Router::new()
+                .fallback(forward_unless_listing_refused)
+                .with_state(state);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind listing gate");
+            let url = format!("http://{}", listener.local_addr().expect("gate address"));
+            let server = tokio::spawn(async move {
+                axum::serve(listener, app)
+                    .await
+                    .expect("serve listing gate");
+            });
+            Self {
+                url,
+                refuse,
+                server,
+            }
+        }
+
+        fn refuse_listing(&self, refuse: bool) {
+            self.refuse
+                .store(refuse, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    impl Drop for ListingGate {
+        fn drop(&mut self) {
+            self.server.abort();
+        }
+    }
+
+    async fn forward_unless_listing_refused(
+        axum::extract::State((refuse, client, upstream)): axum::extract::State<(
+            Arc<std::sync::atomic::AtomicBool>,
+            reqwest::Client,
+            String,
+        )>,
+        request: axum::extract::Request,
+    ) -> axum::response::Response {
+        let (parts, body) = request.into_parts();
+        if parts.uri.path().starts_with("/_cat/indices")
+            && refuse.load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return axum::response::Response::builder()
+                .status(403)
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(
+                    r#"{"status":403,"error":{"reason":"403 Forbidden","type":"Forbidden"}}"#,
+                ))
+                .expect("refused listing");
+        }
+        let body = axum::body::to_bytes(body, usize::MAX)
+            .await
+            .expect("request body");
+        let path = parts.uri.path_and_query().map_or("/", |path| path.as_str());
+        let method =
+            reqwest::Method::from_bytes(parts.method.as_str().as_bytes()).expect("request method");
+        let mut forwarded = client.request(method, format!("{upstream}{path}"));
+        for (name, value) in &parts.headers {
+            if name != "host" && name != "content-length" {
+                forwarded = forwarded.header(name.as_str(), value.as_bytes());
+            }
+        }
+        let answer = forwarded.body(body).send().await.expect("forward request");
+        let mut response = axum::response::Response::builder().status(answer.status().as_u16());
+        if let Some(kind) = answer.headers().get("content-type") {
+            response = response.header("content-type", kind.as_bytes());
+        }
+        response
+            .body(axum::body::Body::from(
+                answer.bytes().await.expect("upstream body"),
+            ))
+            .expect("forwarded response")
+    }
+
     async fn scratch_test_db(prefix: &str) -> (Db, String) {
         let base_url = test_database_url();
         let name = format!("{prefix}_{}", Uuid::new_v4().simple());
@@ -2027,23 +2524,35 @@ mod postgres_tests {
     }
 
     async fn claimed_test_deletion_in(db: Db, prefix: &str) -> (Db, Services, ClaimedDeletion) {
+        claimed_test_deletion_with(db, prefix, |_| {}).await
+    }
+
+    /// [`claimed_test_deletion_in`], with `freeze` editing the inventory
+    /// before it is frozen and approved, for example to model an inventory
+    /// an older release built.
+    async fn claimed_test_deletion_with(
+        db: Db,
+        prefix: &str,
+        freeze: impl FnOnce(&mut FrozenInventory),
+    ) -> (Db, Services, ClaimedDeletion) {
         let store = db.deletion_store();
         let host = format!("{prefix}-{}.example", Uuid::new_v4().simple());
         let community = db
-            .ensure_configured_community(&host)
+            .ensure_configured_community(Scope::Fleet, &host)
             .await
             .expect("create deletion engine test community");
         let request = store
             .submit(Some(&host), "test", None, None)
             .await
             .expect("submit deletion request");
-        let inventory = FrozenInventory {
+        let mut inventory = FrozenInventory {
             schema: store
                 .inventory_schema(community.id)
                 .await
                 .expect("inventory schema"),
             storage: empty_storage_manifest(community.id),
         };
+        freeze(&mut inventory);
         store
             .freeze_inventory(request.id, &inventory)
             .await
@@ -2080,6 +2589,8 @@ mod postgres_tests {
             ),
             redis: redis_connection("redis://127.0.0.1:1")
                 .expect("construct unused Redis connection"),
+            search: None,
+            settle_delay: Duration::ZERO,
         };
         (db, services, claim)
     }
@@ -2101,14 +2612,14 @@ mod postgres_tests {
         let host = format!("{prefix}-{}.example", Uuid::new_v4().simple());
         let owner = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
         let buzz_db::CreateCommunityWithOwnerResult::Created(community) = db
-            .create_community_with_owner(&host, &owner, &nostr::Keys::generate())
+            .create_community_with_owner(Scope::Fleet, &host, &owner, &nostr::Keys::generate())
             .await
             .map(|write| write.outcome)
             .expect("create owner preparation community")
         else {
             panic!("expected fresh owner preparation community")
         };
-        db.archive_community_owned_by(&host, &owner, "protected.example")
+        db.archive_community_owned_by(Scope::Fleet, &host, &owner, "protected.example")
             .await
             .expect("archive owner preparation community")
             .expect("owned community");
@@ -2150,6 +2661,8 @@ mod postgres_tests {
             ),
             redis: redis_connection("redis://127.0.0.1:1")
                 .expect("construct unused Redis connection"),
+            search: None,
+            settle_delay: Duration::ZERO,
         };
         (db, services, *request, inventory)
     }
@@ -2174,7 +2687,7 @@ mod postgres_tests {
             owner_preparation_fixture("owner-preparation-dispatch").await;
         let approved_host = format!("approved-{}.example", Uuid::new_v4().simple());
         let approved_community = db
-            .ensure_configured_community(&approved_host)
+            .ensure_configured_community(Scope::Fleet, &approved_host)
             .await
             .expect("create approved community");
         let approved = services
@@ -2260,7 +2773,7 @@ mod postgres_tests {
         let (db, services, claim, inventory) =
             claimed_owner_preparation("owner-preparation-success").await;
         let operator_host = format!("manual-{}.example", Uuid::new_v4().simple());
-        db.ensure_configured_community(&operator_host)
+        db.ensure_configured_community(Scope::Fleet, &operator_host)
             .await
             .expect("create manual community");
         let manual = services
@@ -2521,7 +3034,8 @@ mod postgres_tests {
     }
 
     async fn approved_stage_allows_post_inventory_row_churn_before_fencing() {
-        let (db, services, claim) = claimed_test_deletion("deletion-row-churn").await;
+        let (db, mut services, claim) = claimed_test_deletion("deletion-row-churn").await;
+        services.media = deletion_test_media_storage();
         let frozen: FrozenInventory = serde_json::from_value(
             claim
                 .request
@@ -2531,9 +3045,14 @@ mod postgres_tests {
         )
         .expect("decode frozen inventory");
 
-        db.add_to_allowlist(claim.request.community_id, &[0x41; 32], &[0x42; 32], None)
-            .await
-            .expect("post-inventory serving write");
+        db.add_to_allowlist(
+            Scope::Home(claim.request.community_id),
+            &[0x41; 32],
+            &[0x42; 32],
+            None,
+        )
+        .await
+        .expect("post-inventory serving write");
         let live = services
             .store
             .inventory_schema(claim.request.community_id)
@@ -2593,25 +3112,21 @@ mod postgres_tests {
         validate_approved_schema(&dropped, &decoded)
             .expect("a dropped retiring table is not drift");
 
-        // Only a listed forward table may appear after approval. A required
-        // table the approval lacks is drift, and so is a removed frozen table.
-        let forward = buzz_db::deletion::APPROVAL_FORWARD_TABLES[0];
-        let mut expanded = live.clone();
-        expanded.scoped_tables.retain(|table| table != forward);
-        expanded.scoped_tables.push(forward.to_owned());
-        let mut approved_before_expand = decoded.clone();
-        approved_before_expand
-            .schema
-            .scoped_tables
-            .retain(|table| table != forward);
-        validate_approved_schema(&expanded, &approved_before_expand)
-            .expect("a listed forward table added after approval is not drift");
-        let mut lacks_required = decoded.clone();
-        lacks_required
-            .schema
-            .scoped_tables
-            .retain(|table| table != "workflows");
-        assert!(validate_approved_schema(&live, &lacks_required).is_err());
+        // A table this binary purges may appear after approval: an expand
+        // migration added it, or the approving release did not list it. A
+        // removed frozen table is drift.
+        for added in ["workflows", buzz_db::deletion::PENDING_SCOPED_TABLES[0]] {
+            let mut expanded = live.clone();
+            expanded.scoped_tables.retain(|table| table != added);
+            expanded.scoped_tables.push(added.to_owned());
+            let mut approved_before = decoded.clone();
+            approved_before
+                .schema
+                .scoped_tables
+                .retain(|table| table != added);
+            validate_approved_schema(&expanded, &approved_before)
+                .expect("a purged table added after approval is not drift");
+        }
         let mut removed = live.clone();
         removed.scoped_tables.retain(|table| table != "workflows");
         assert!(validate_approved_schema(&removed, &decoded).is_err());
@@ -2842,7 +3357,7 @@ mod postgres_tests {
         let db_permanent = anyhow::Error::from(buzz_db::DbError::DeletionSafety(
             "typed catalog drift".to_string(),
         ));
-        let db_transient = anyhow::Error::from(buzz_db::DbError::Sqlx(sqlx::Error::PoolTimedOut));
+        let db_transient = anyhow::Error::from(buzz_db::DbError::from(sqlx::Error::PoolTimedOut));
         assert!(is_permanent_error(&permanent_error));
         assert!(is_permanent_error(&nested));
         assert!(is_permanent_error(&db_permanent));
@@ -2922,11 +3437,13 @@ mod postgres_tests {
             .expect("empty tenant prefixes verify clean");
     }
 
-    /// A request approved before an expand migration adds the forward tables
+    /// A request approved before an expand migration adds the pending tables
     /// runs to completion through the executor: the target's rows in the added
-    /// tables are purged and verified and a bystander's survive. A table added
-    /// after approval that is not listed still stops the request before fencing.
-    /// A retiring table dropped after approval does not stop it.
+    /// tables are purged and verified and a bystander's survive. So does a
+    /// request whose inventory an older release froze without a table this
+    /// release requires. A table no list names is skipped and its rows stay.
+    /// A frozen table that is gone stops the request before fencing, unless it
+    /// is a retiring table.
     async fn approval_before_an_expand_migration_completes() {
         let redis_url = std::env::var("BUZZ_TEST_REDIS_URL")
             .or_else(|_| std::env::var("REDIS_URL"))
@@ -2940,49 +3457,89 @@ mod postgres_tests {
         // Each step changes the catalog, which a shared database would see.
         let (scratch, scratch_name) = scratch_test_db("deletion_expand").await;
 
-        // An unlisted addition fails before fencing.
+        // A table no list names does not stop the request, and its rows stay.
         let (db, services, claim) =
             claimed_test_deletion_in(scratch.clone(), "deletion-unlisted").await;
         let services = services_with_infra(services);
-        let request_id = claim.request.id;
+        let target = *claim.request.community_id.as_uuid();
         sqlx::query("CREATE TABLE deletion_unlisted_scoped (community_id UUID NOT NULL)")
             .execute(db.pool())
             .await
             .expect("create unlisted table");
+        sqlx::query("INSERT INTO deletion_unlisted_scoped (community_id) VALUES ($1)")
+            .bind(target)
+            .execute(db.pool())
+            .await
+            .expect("seed unlisted table");
         let outcome =
             execute_claim(&services, LoopMode::Run, claim, &CancellationToken::new()).await;
+        let unlisted_rows: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM deletion_unlisted_scoped")
+                .fetch_one(db.pool())
+                .await
+                .expect("count unlisted rows");
         sqlx::query("DROP TABLE deletion_unlisted_scoped")
             .execute(db.pool())
             .await
             .expect("drop unlisted table");
-        // The catalog check blocks it before the approval comparison runs.
-        let output = outcome.expect("run records the failure");
-        assert_eq!(output.stage, DeletionStage::Approved);
-        let blocked = output
-            .blocked_reason
-            .expect("an unlisted addition blocks the request");
-        assert!(
-            blocked.contains("unknown=deletion_unlisted_scoped"),
-            "{blocked}"
+        let output = outcome.expect("execute deletion");
+        assert_eq!(
+            output.stage,
+            DeletionStage::RetentionPending,
+            "{:?}",
+            output.blocked_reason.or(output.last_error)
+        );
+        assert_eq!(
+            unlisted_rows, 1,
+            "deletion does not touch an unlisted table"
+        );
+
+        // An older release froze the inventory without a table this release
+        // requires. This release purges that table, so the request runs on
+        // its original digest.
+        let (db, services, claim) =
+            claimed_test_deletion_with(scratch.clone(), "deletion-older", |inventory| {
+                inventory
+                    .schema
+                    .scoped_tables
+                    .retain(|table| table != "workflows");
+                inventory.schema.row_counts.remove("workflows");
+            })
+            .await;
+        let services = services_with_infra(services);
+        let request_id = claim.request.id;
+        let approved_digest = claim
+            .request
+            .inventory_digest
+            .clone()
+            .expect("approval froze an inventory digest");
+        let output = execute_claim(&services, LoopMode::Run, claim, &CancellationToken::new())
+            .await
+            .expect("execute deletion");
+        assert_eq!(
+            output.stage,
+            DeletionStage::RetentionPending,
+            "{:?}",
+            output.blocked_reason.or(output.last_error)
         );
         let request = db
             .deletion_store()
             .get(request_id)
             .await
             .expect("load request");
-        assert!(request.fence_generation.is_none());
+        assert_eq!(request.inventory_digest.as_deref(), Some(&*approved_digest));
 
-        // The forward tables appear after approval, with rows for the target
+        // The pending tables appear after approval, with rows for the target
         // and for a bystander.
         let (db, services, claim) =
             claimed_test_deletion_in(scratch.clone(), "deletion-straddle").await;
         let services = services_with_infra(services);
         let target = *claim.request.community_id.as_uuid();
         let bystander = *db
-            .ensure_configured_community(&format!(
-                "deletion-bystander-{}.example",
-                Uuid::new_v4().simple()
-            ))
+            .ensure_configured_community(
+                Scope::Fleet,
+                &format!("deletion-bystander-{}.example", Uuid::new_v4().simple()),
+            )
             .await
             .expect("bystander community")
             .id
@@ -2993,7 +3550,7 @@ mod postgres_tests {
             )))
             .execute(db.pool())
             .await
-            .expect("create forward table");
+            .expect("create pending table");
             for community in [target, bystander] {
                 sqlx::query(sqlx::AssertSqlSafe(format!(
                     "INSERT INTO {table} (community_id) VALUES ($1)"
@@ -3001,7 +3558,7 @@ mod postgres_tests {
                 .bind(community)
                 .execute(db.pool())
                 .await
-                .expect("seed forward table");
+                .expect("seed pending table");
             }
         }
         let output = execute_claim(&services, LoopMode::Run, claim, &CancellationToken::new())
@@ -3021,12 +3578,12 @@ mod postgres_tests {
                 .bind(community)
                 .fetch_one(db.pool())
                 .await
-                .expect("count forward rows");
+                .expect("count pending rows");
                 assert_eq!(rows, expected, "{table} {community}");
             }
         }
 
-        // An approval that froze the forward tables fails before fencing
+        // An approval that froze the pending tables fails before fencing
         // once they are gone.
         let (db, services, claim) =
             claimed_test_deletion_in(scratch.clone(), "deletion-removed").await;
@@ -3036,7 +3593,7 @@ mod postgres_tests {
             sqlx::query(sqlx::AssertSqlSafe(format!("DROP TABLE {table}")))
                 .execute(db.pool())
                 .await
-                .expect("drop forward table");
+                .expect("drop pending table");
         }
         let output = execute_claim(&services, LoopMode::Run, claim, &CancellationToken::new())
             .await
@@ -3231,10 +3788,10 @@ mod postgres_tests {
             db.migrate().await.expect("migrate serving guard test DB");
         }
         let community = db
-            .ensure_configured_community(&format!(
-                "serving-guard-{}.example",
-                Uuid::new_v4().simple()
-            ))
+            .ensure_configured_community(
+                Scope::Fleet,
+                &format!("serving-guard-{}.example", Uuid::new_v4().simple()),
+            )
             .await
             .expect("create test community")
             .id;
@@ -3356,9 +3913,494 @@ mod postgres_tests {
                 error.downcast_ref::<DeletionLeaseLost>().is_some(),
                 "heartbeat loss must stay typed"
             ),
-            StageOutcome::Completed | StageOutcome::Shutdown => {
+            StageOutcome::Completed(()) | StageOutcome::Shutdown => {
                 panic!("preexisting heartbeat loss must win")
             }
         }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Postgres and OpenSearch"]
+    async fn community_purge_deletes_and_verifies_opensearch_documents() {
+        let opensearch_url = std::env::var("BUZZ_TEST_OPENSEARCH_URL")
+            .unwrap_or_else(|_| "http://127.0.0.1:9200".to_string());
+        let (db, mut services, claim) = claimed_test_deletion("deletion-search-purge").await;
+        db.enable_search_outbox()
+            .await
+            .expect("enable search outbox");
+
+        // Fail closed: with a maintained search index and no OpenSearch client,
+        // community deletion refuses to proceed.
+        let missing_client_err = require_search_index_if_maintained(&services)
+            .await
+            .expect_err("maintained index without OpenSearch config must fail closed");
+        assert!(
+            missing_client_err
+                .to_string()
+                .contains("BUZZ_OPENSEARCH_URL"),
+            "unexpected error: {missing_client_err}"
+        );
+
+        let prefix = format!("buzz-test-{}-", Uuid::new_v4().simple());
+        let index = SearchIndex::new(&OpenSearchConfig {
+            url: opensearch_url,
+            basic_auth: None,
+            aws_sigv4: None,
+            index_prefix: prefix,
+        })
+        .expect("create OpenSearch test client");
+        index.ensure().await.expect("ensure test index");
+
+        let target = claim.request.community_id;
+        let bystander = buzz_core::CommunityId::from_uuid(Uuid::new_v4());
+        let make_doc = |id_byte: u8, text: &str| buzz_db::search_outbox::SearchDocument {
+            event_id: [id_byte; 32],
+            kind: 9,
+            pubkey: [0xaa; 32],
+            channel_id: None,
+            channel_type: None,
+            author_owner: None,
+            thread_root: None,
+            mentions: Vec::new(),
+            created_at: chrono::Utc::now(),
+            content: text.to_string(),
+        };
+        let version = services
+            .store
+            .next_search_index_version()
+            .await
+            .expect("version");
+        let target_docs = [
+            make_doc(1, "purgedeletealpha first"),
+            make_doc(2, "purgedeletealpha second"),
+            make_doc(3, "purgedeletealpha third"),
+        ];
+        let bystander_docs = [make_doc(4, "purgedeletealpha bystander")];
+        let outcome = index
+            .write(target, &target_docs, &[], version)
+            .await
+            .expect("index target docs");
+        assert!(outcome.failed.is_empty());
+        let outcome = index
+            .write(bystander, &bystander_docs, &[], version)
+            .await
+            .expect("index bystander doc");
+        assert!(outcome.failed.is_empty());
+        index.refresh().await.expect("refresh");
+        assert_eq!(
+            index
+                .count_community_documents(target)
+                .await
+                .expect("count target"),
+            3
+        );
+        assert_eq!(
+            index
+                .count_community_documents(bystander)
+                .await
+                .expect("count bystander"),
+            1
+        );
+
+        // Advance the request through PostgresPurged using the store directly
+        // (no S3/Redis side effects needed to exercise the OpenSearch purge &
+        // verification helpers under the real deletion lease/stage contract).
+        let heartbeat_lost = CancellationToken::new();
+        services
+            .store
+            .begin_quiescing(&claim.lease)
+            .await
+            .expect("quiesce");
+        let generation = services.store.fence(&claim.lease).await.expect("fence");
+        let token = LeaseToken {
+            fence_generation: Some(generation),
+            ..claim.lease.clone()
+        };
+        let manifest = empty_storage_manifest(target);
+        services
+            .store
+            .freeze_destructive_storage_manifest(&token, &manifest)
+            .await
+            .expect("freeze manifest");
+        services.store.mark_drained(&token).await.expect("drained");
+        services
+            .store
+            .mark_bindings_removed(&token, serde_json::json!({"deleted_keys": 0}))
+            .await
+            .expect("bindings removed");
+        services
+            .store
+            .purge_postgres(&token)
+            .await
+            .expect("purge postgres");
+
+        services.search = Some(index.clone());
+        let deleted = purge_search_index(
+            &services,
+            &index,
+            &token,
+            DeletionStage::PostgresPurged,
+            &heartbeat_lost,
+        )
+        .await
+        .expect("purge search index");
+        assert_eq!(deleted, 3);
+        assert_eq!(
+            index
+                .count_community_documents(target)
+                .await
+                .expect("count after purge"),
+            0
+        );
+        assert_eq!(
+            index
+                .count_community_documents(bystander)
+                .await
+                .expect("bystander intact"),
+            1
+        );
+
+        services
+            .store
+            .mark_cache_purged(
+                &token,
+                serde_json::json!({"deleted_keys": 0, "deleted_search_documents": deleted}),
+            )
+            .await
+            .expect("mark cache purged");
+
+        // Verification passes when zero documents remain.
+        verify_search_index_absence(&services, &index, &token, &heartbeat_lost)
+            .await
+            .expect("verify absence succeeds with zero remaining");
+
+        // If a straggler document appears (for example after an async refresh),
+        // verification fails with a transient error naming the remaining count,
+        // cleans up the straggler, and the subsequent verification passes.
+        let straggler_version = services
+            .store
+            .next_search_index_version()
+            .await
+            .expect("straggler version");
+        let outcome = index
+            .write(target, &[make_doc(9, "straggler")], &[], straggler_version)
+            .await
+            .expect("write straggler");
+        assert!(outcome.failed.is_empty());
+        index.refresh().await.expect("refresh straggler");
+
+        let err = verify_search_index_absence(&services, &index, &token, &heartbeat_lost)
+            .await
+            .expect_err("verification must fail when a document remains");
+        assert!(
+            err.to_string().contains("1 late search documents"),
+            "unexpected verification error: {err}"
+        );
+        assert!(
+            !is_permanent_error(&err),
+            "verification failure must be retryable"
+        );
+
+        // Next pass sees zero documents and succeeds.
+        verify_search_index_absence(&services, &index, &token, &heartbeat_lost)
+            .await
+            .expect("verification passes after straggler cleanup");
+        assert_eq!(
+            index
+                .count_community_documents(target)
+                .await
+                .expect("final target count"),
+            0
+        );
+        assert_eq!(
+            index
+                .count_community_documents(bystander)
+                .await
+                .expect("final bystander count"),
+            1
+        );
+
+        index.delete().await.expect("cleanup test index");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Postgres, Redis and OpenSearch"]
+    async fn execute_stage_wires_opensearch_preflight_purge_and_verification() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let opensearch_url = std::env::var("BUZZ_TEST_OPENSEARCH_URL")
+            .unwrap_or_else(|_| "http://127.0.0.1:9200".to_string());
+        let redis_url = std::env::var("BUZZ_TEST_REDIS_URL")
+            .or_else(|_| std::env::var("REDIS_URL"))
+            .unwrap_or_else(|_| "redis://127.0.0.1:6379".to_string());
+
+        // Minimal local S3 stub returning empty version listings so Approved,
+        // Fenced, and CachePurged run through `execute_stage` without external S3.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind stub S3 listener");
+        let s3_endpoint = format!("http://{}", listener.local_addr().expect("stub S3 addr"));
+        let s3_server = tokio::spawn(async move {
+            let body =
+                "<ListVersionsResult><Name>test</Name><IsTruncated>false</IsTruncated></ListVersionsResult>";
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = [0u8; 8192];
+                let _ = socket.read(&mut buf).await;
+                let _ = socket.write_all(response.as_bytes()).await;
+            }
+        });
+
+        // A database of its own: the recorded index generation below is
+        // deployment-wide, and other tests would purge through it.
+        let (scratch, scratch_name) = scratch_test_db("deletion_search_wiring").await;
+        let (db, mut services, mut claim) =
+            claimed_test_deletion_in(scratch, "deletion-search-stage-wiring").await;
+        db.enable_search_outbox()
+            .await
+            .expect("enable search outbox");
+        services.media = Arc::new(
+            MediaStorage::new(&buzz_media::MediaConfig {
+                s3_endpoint,
+                s3_access_key: "test".to_string(),
+                s3_secret_key: "test".to_string(),
+                s3_bucket: "test".to_string(),
+                s3_region: "us-east-1".to_string(),
+                s3_addressing_style: buzz_media::S3AddressingStyle::Path,
+                max_image_bytes: 1,
+                max_gif_bytes: 1,
+                max_video_bytes: 1,
+                max_file_bytes: 1,
+                public_base_url: "http://localhost/media".to_string(),
+                upload_records_enabled: false,
+                upload_ip_header: None,
+                upload_port_header: None,
+            })
+            .expect("construct stub media service"),
+        );
+        services.redis = redis_connection(&redis_url).expect("connect test Redis");
+
+        // W1: Approved fails closed on OpenSearch preflight before fencing.
+        let unreachable = buzz_search::opensearch::OpenSearchConfig::parse_parts(
+            Some("http://127.0.0.1:1".to_string()),
+            None,
+            None,
+        )
+        .expect("parse unreachable URL")
+        .expect("unreachable config");
+        services.search =
+            Some(SearchIndex::new(&unreachable).expect("construct unreachable search client"));
+        let preflight_err = execute_stage(&services, &claim, &CancellationToken::new())
+            .await
+            .expect_err("Approved must fail when OpenSearch preflight fails");
+        assert!(
+            preflight_err.to_string().contains("OpenSearch preflight"),
+            "unexpected preflight error: {preflight_err}"
+        );
+        let still_approved = services
+            .store
+            .get(claim.request.id)
+            .await
+            .expect("reload unfenced request");
+        assert_eq!(
+            still_approved.stage,
+            DeletionStage::Approved,
+            "community must remain unfenced when OpenSearch preflight fails"
+        );
+
+        // Wire real OpenSearch index with 2 target docs and 1 bystander doc.
+        // The documents live in a recorded generation, as after a rebuild:
+        // the alias `{prefix}messages` points at it, not at the configured
+        // index, and preflight, purge and verification must all follow it.
+        // One more target doc sits in an index nothing recorded, created
+        // under the configured name as a relay from before generations
+        // would: the sweep of indexes named like message indexes purges it.
+        let prefix = format!("buzz-deletion-wiring-{}-", Uuid::new_v4().simple());
+        let gate = ListingGate::start(opensearch_url).await;
+        let configured = SearchIndex::new(&OpenSearchConfig {
+            url: gate.url.clone(),
+            basic_auth: None,
+            aws_sigv4: None,
+            index_prefix: prefix,
+        })
+        .expect("construct SearchIndex");
+        let generation = buzz_db::search_index::register_first(
+            db.pool(),
+            configured.generation_names(1),
+            buzz_search::opensearch::MAPPING_VERSION as i32,
+            false,
+        )
+        .await
+        .expect("record an index generation");
+        let index = configured.at(&generation);
+
+        let target = claim.request.community_id;
+        let bystander = buzz_core::CommunityId::from_uuid(Uuid::new_v4());
+        let make_doc = |seed: u8, text: &str| buzz_db::search_outbox::SearchDocument {
+            event_id: [seed; 32],
+            kind: 9,
+            pubkey: [0x22; 32],
+            channel_id: None,
+            channel_type: None,
+            author_owner: None,
+            thread_root: None,
+            mentions: Vec::new(),
+            created_at: chrono::Utc::now(),
+            content: text.to_string(),
+        };
+        let target_docs = [make_doc(1, "target one"), make_doc(2, "target two")];
+        configured
+            .ensure()
+            .await
+            .expect("create the unrecorded index");
+        let v0 = services
+            .store
+            .next_search_index_version()
+            .await
+            .expect("unrecorded version");
+        assert!(configured
+            .write(target, &[make_doc(4, "target unrecorded")], &[], v0)
+            .await
+            .expect("write the unrecorded target doc")
+            .failed
+            .is_empty());
+        configured.refresh().await.expect("refresh unrecorded doc");
+        index.ensure().await.expect("ensure OpenSearch index");
+        let v1 = services
+            .store
+            .next_search_index_version()
+            .await
+            .expect("target version");
+        assert!(index
+            .write(target, &target_docs, &[], v1)
+            .await
+            .expect("write target docs")
+            .failed
+            .is_empty());
+        let v2 = services
+            .store
+            .next_search_index_version()
+            .await
+            .expect("bystander version");
+        assert!(index
+            .write(bystander, &[make_doc(3, "bystander")], &[], v2)
+            .await
+            .expect("write bystander doc")
+            .failed
+            .is_empty());
+        index.refresh().await.expect("refresh seeded docs");
+        services.search = Some(configured.clone());
+
+        // Step through Approved -> Fenced -> Drained -> BindingsRemoved -> PostgresPurged -> CachePurged.
+        // While the cluster refuses to list its indexes, the preflight and
+        // the purge each fail and keep their stage: going on with the
+        // recorded generations alone would leave the unrecorded target doc.
+        for expected_next in [
+            DeletionStage::Fenced,
+            DeletionStage::Drained,
+            DeletionStage::BindingsRemoved,
+            DeletionStage::PostgresPurged,
+            DeletionStage::CachePurged,
+            DeletionStage::LogicallyVerified,
+        ] {
+            if matches!(
+                claim.request.stage,
+                DeletionStage::Approved | DeletionStage::PostgresPurged
+            ) {
+                let stage = claim.request.stage;
+                gate.refuse_listing(true);
+                let refused = execute_stage(&services, &claim, &CancellationToken::new())
+                    .await
+                    .expect_err("a step that cannot list indexes must not advance");
+                gate.refuse_listing(false);
+                assert!(
+                    format!("{refused:#}").contains("list OpenSearch message indexes"),
+                    "unexpected error: {refused:#}"
+                );
+                let reloaded = services
+                    .store
+                    .get(claim.request.id)
+                    .await
+                    .expect("reload refused request");
+                assert_eq!(reloaded.stage, stage);
+                assert_eq!(
+                    configured
+                        .at_index(configured.index_name())
+                        .count_community_documents(target)
+                        .await
+                        .expect("unrecorded target count while listing is refused"),
+                    1
+                );
+            }
+            execute_stage(&services, &claim, &CancellationToken::new())
+                .await
+                .unwrap_or_else(|err| {
+                    panic!(
+                        "execute_stage failed advancing from {:?} to {:?}: {err:#}",
+                        claim.request.stage, expected_next
+                    )
+                });
+            claim.request = services
+                .store
+                .get(claim.request.id)
+                .await
+                .expect("reload request after stage advance");
+            assert_eq!(claim.request.stage, expected_next);
+        }
+
+        // W2 & W3: verify target purged, bystander intact, and checkpoints record search details.
+        assert_eq!(
+            configured
+                .at_index(configured.index_name())
+                .count_community_documents(target)
+                .await
+                .expect("unrecorded target count after execute_stage"),
+            0
+        );
+        assert_eq!(
+            index
+                .count_community_documents(target)
+                .await
+                .expect("target count after execute_stage"),
+            0
+        );
+        assert_eq!(
+            index
+                .count_community_documents(bystander)
+                .await
+                .expect("bystander count after execute_stage"),
+            1
+        );
+        let inspection = services
+            .store
+            .inspect(claim.request.id)
+            .await
+            .expect("inspect completed deletion");
+        let cache_checkpoint = inspection
+            .checkpoints
+            .iter()
+            .find(|cp| cp.unit_key == "purge_cache_namespace")
+            .expect("purge_cache_namespace checkpoint");
+        assert_eq!(
+            cache_checkpoint.detail["deleted_search_documents"],
+            serde_json::json!(3)
+        );
+        let verified_checkpoint = inspection
+            .checkpoints
+            .iter()
+            .find(|cp| cp.unit_key == "verify_cross_store_absence")
+            .expect("verify_cross_store_absence checkpoint");
+        assert_eq!(
+            verified_checkpoint.detail["search_index"],
+            serde_json::json!(true)
+        );
+
+        s3_server.abort();
+        index.delete().await.expect("cleanup test index");
+        configured.delete().await.expect("cleanup unrecorded index");
+        drop_scratch_test_db(db, &scratch_name).await;
     }
 }

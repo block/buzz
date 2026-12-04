@@ -1,5 +1,6 @@
 //! Deployment-global operator-listener mention registrations and delivery outbox.
 
+use crate::Scope;
 use std::collections::HashSet;
 
 use buzz_datastore_tracing::datastore_span;
@@ -9,7 +10,7 @@ use sqlx::{PgPool, Postgres, QueryBuilder, Row as _};
 use uuid::Uuid;
 
 use crate::error::Result;
-use crate::AdmittedTx;
+use crate::CommunityTx;
 use crate::{observability, CommunityId, Db};
 use buzz_core::StoredEvent;
 
@@ -91,7 +92,7 @@ fn event_targets(event: &Event) -> Vec<Vec<u8>> {
 /// Insert one outbox row for each registered listener matching the event's
 /// `p` tags. The caller owns the transaction and must commit it with the event.
 pub(crate) async fn enqueue_mentions_in_transaction(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     event: &Event,
 ) -> Result<u64> {
     let community_id = tx.community();
@@ -420,95 +421,137 @@ pub async fn reap_deliveries(pool: &PgPool) -> Result<u64> {
 
 impl Db {
     /// Register target pubkeys for one configured operator listener.
+    ///
+    /// Scope: [`Scope::Fleet`].
     #[datastore_span(name = "register_operator_listener_pubkeys", system = "postgresql")]
     pub async fn register_operator_listener_pubkeys(
         &self,
+        scope: Scope,
         listener_pubkey: &[u8],
         target_pubkeys: &[Vec<u8>],
     ) -> Result<u64> {
+        scope.fleet_key()?;
         register_pubkeys(&self.pool, listener_pubkey, target_pubkeys).await
     }
 
     /// Remove target pubkeys for one configured operator listener.
+    ///
+    /// Scope: [`Scope::Fleet`].
     #[datastore_span(name = "remove_operator_listener_pubkeys", system = "postgresql")]
     pub async fn remove_operator_listener_pubkeys(
         &self,
+        scope: Scope,
         listener_pubkey: &[u8],
         target_pubkeys: &[Vec<u8>],
     ) -> Result<u64> {
+        scope.fleet_key()?;
         remove_pubkeys(&self.pool, listener_pubkey, target_pubkeys).await
     }
 
     /// Claim due operator-listener deliveries.
+    ///
+    /// Scope: [`Scope::Fleet`].
     #[datastore_span(name = "claim_operator_listener_deliveries", system = "postgresql")]
     pub async fn claim_operator_listener_deliveries(
         &self,
+        scope: Scope,
         limit: i64,
         lease_until: DateTime<Utc>,
     ) -> Result<Vec<ClaimedDelivery>> {
+        scope.fleet_key()?;
         claim_deliveries(&self.pool, limit, lease_until).await
     }
 
     /// Load a claimed delivery's event if its target may still receive it.
+    ///
+    /// Scope: [`Scope::Fleet`].
     #[datastore_span(name = "load_operator_listener_delivery_event", system = "postgresql")]
     pub async fn load_operator_listener_delivery_event(
         &self,
+        scope: Scope,
         delivery: &ClaimedDelivery,
         admission: DeliveryAdmission,
     ) -> Result<Option<StoredEvent>> {
+        scope.fleet_key()?;
         load_deliverable_event(&self.pool, delivery, admission).await
     }
 
     /// Mark one operator-listener delivery successful.
+    ///
+    /// Scope: [`Scope::Fleet`].
     #[datastore_span(name = "complete_operator_listener_delivery", system = "postgresql")]
     pub async fn complete_operator_listener_delivery(
         &self,
+        scope: Scope,
         id: Uuid,
         claim_id: Uuid,
     ) -> Result<bool> {
+        scope.fleet_key()?;
         complete_delivery(&self.pool, id, claim_id).await
     }
 
     /// Retry one operator-listener delivery.
+    ///
+    /// Scope: [`Scope::Fleet`].
     #[datastore_span(name = "retry_operator_listener_delivery", system = "postgresql")]
     pub async fn retry_operator_listener_delivery(
         &self,
+        scope: Scope,
         id: Uuid,
         claim_id: Uuid,
         next: DateTime<Utc>,
     ) -> Result<bool> {
+        scope.fleet_key()?;
         retry_delivery(&self.pool, id, claim_id, next).await
     }
 
     /// Release a delivery claim that this pod cannot route.
+    ///
+    /// Scope: [`Scope::Fleet`].
     #[datastore_span(name = "release_operator_listener_delivery", system = "postgresql")]
     pub async fn release_operator_listener_delivery(
         &self,
+        scope: Scope,
         id: Uuid,
         claim_id: Uuid,
         next: DateTime<Utc>,
     ) -> Result<bool> {
+        scope.fleet_key()?;
         release_unroutable_delivery(&self.pool, id, claim_id, next).await
     }
 
     /// Delete one operator-listener delivery after terminal failure.
+    ///
+    /// Scope: [`Scope::Fleet`].
     #[datastore_span(name = "fail_operator_listener_delivery", system = "postgresql")]
-    pub async fn fail_operator_listener_delivery(&self, id: Uuid, claim_id: Uuid) -> Result<bool> {
+    pub async fn fail_operator_listener_delivery(
+        &self,
+        scope: Scope,
+        id: Uuid,
+        claim_id: Uuid,
+    ) -> Result<bool> {
+        scope.fleet_key()?;
         fail_delivery(&self.pool, id, claim_id).await
     }
 
     /// Reap stale deliveries.
+    ///
+    /// Scope: [`Scope::Fleet`].
     #[datastore_span(name = "reap_operator_listener_deliveries", system = "postgresql")]
-    pub async fn reap_operator_listener_deliveries(&self) -> Result<u64> {
+    pub async fn reap_operator_listener_deliveries(&self, scope: Scope) -> Result<u64> {
+        scope.fleet_key()?;
         reap_deliveries(&self.pool).await
     }
 
     /// Delete operator-listener registrations older than thirty days.
+    ///
+    /// Scope: [`Scope::Fleet`].
     #[datastore_span(
         name = "delete_expired_operator_listener_pubkeys",
         system = "postgresql"
     )]
-    pub async fn delete_expired_operator_listener_pubkeys(&self) -> Result<u64> {
+    pub async fn delete_expired_operator_listener_pubkeys(&self, scope: Scope) -> Result<u64> {
+        scope.fleet_key()?;
         delete_expired_pubkeys(&self.pool).await
     }
 }
@@ -778,7 +821,7 @@ mod postgres_tests {
 
         let mut tx = crate::begin_community_event_write_transaction(
             &pool,
-            CommunityId::from_uuid(community_id),
+            crate::WriteScope::Community(CommunityId::from_uuid(community_id)),
             crate::observability::WriterOperation::EventWrite,
         )
         .await

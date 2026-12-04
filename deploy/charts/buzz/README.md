@@ -138,8 +138,11 @@ bounded Job lifetime/history, `concurrencyPolicy: Forbid`, `backoffLimit: 0`,
 and no relay HTTP call. Postgres deletion requests, leases, retries, and
 checkpoints remain the execution authority.
 
-The pod receives only `DATABASE_URL`, `REDIS_URL`, and required S3
-configuration/credential variables. It does not receive the relay private key,
+The pod receives only `DATABASE_URL`, `REDIS_URL`, required S3
+configuration/credential variables, and optional OpenSearch settings from the
+Secret (`BUZZ_OPENSEARCH_URL`, `BUZZ_OPENSEARCH_USERNAME`,
+`BUZZ_OPENSEARCH_PASSWORD`, `BUZZ_OPENSEARCH_AWS_SIGV4_SERVICE`,
+`BUZZ_OPENSEARCH_AWS_REGION`). It does not receive the relay private key,
 git-hook secret, relay URL, service links, or a generic environment registry.
 The chart disables the ordinary Kubernetes API service-account token mount;
 platform workload-identity admission may still inject its own projected token
@@ -412,6 +415,35 @@ The pre-existing unlabelled `buzz_db_pool_*` (writer) and `buzz_db_read_pool_*`
 (reader) gauges are still exported unchanged for dashboard compatibility. The
 reader family remains absent when no read replica is configured; use
 `buzz_db_pool_configured{pool_role="reader"}` for the explicit signal.
+
+Writer, reader, and audit connections retire before `max_lifetime`
+(`BUZZ_DB_MAX_LIFETIME_SECS`, default 300s) at a random point in the
+preceding jitter window (`BUZZ_DB_MAX_LIFETIME_JITTER_SECS`, default 60s), the
+first time they are released past that point. While traffic keeps releasing
+them, connections opened together in a burst therefore close across the
+window rather than in one cliff at `max_lifetime`. Each such close increments
+one counter:
+
+| Metric | Type | Labels |
+|--------|------|--------|
+| `buzz_db_pool_lifetime_retired_total` | counter | `pool_role`: `writer`, `reader`, `audit` |
+
+Under steady load expect roughly pool size ÷ (lifetime − jitter/2) retirements
+per pod per second. A connection above the pool's floor
+(`BUZZ_DB_READ_POOL_MIN` for the reader, `min_connections` for the writer) is
+replaced only when a later checkout finds no idle connection, and that dial
+happens on the request path whenever demand calls for it; jitter changes when
+the old connection closes, not when or whether it is dialed again. Below the
+floor, sqlx dials the replacement in the background. Connections that are never released
+(an idle pool with no traffic) are closed by sqlx's reaper instead, all in one
+pass, which is not counted here. Set the jitter to `0` to restore a fixed
+lifetime; only the relay reads that variable.
+
+Jitter spreads retirement; it does not keep capacity warm. After a lull long
+enough for the surplus above the floor to retire, the next burst dials that
+surplus again on the request path, with or without jitter. To keep a burst's
+connections warm through lulls, raise the floor (`BUZZ_DB_READ_POOL_MIN` for
+the reader), within the replica's `max_connections` budget described below.
 
 Pool sizing and the aggregate connection budget across all four roles remain
 deployment configuration concerns. The relay does not enforce a combined

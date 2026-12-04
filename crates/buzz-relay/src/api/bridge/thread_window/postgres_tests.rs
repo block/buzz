@@ -8,6 +8,7 @@ use buzz_core::{
     channel::{ChannelType, ChannelVisibility},
     CommunityId,
 };
+use buzz_db::Scope;
 use nostr::{Event, EventBuilder, Keys, Kind, Tag, Timestamp};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
@@ -41,7 +42,7 @@ impl Fixture {
         let host = format!("tw-{}.local", Uuid::new_v4());
         let community = state
             .db
-            .ensure_configured_community(&host)
+            .ensure_configured_community(Scope::Fleet, &host)
             .await
             .unwrap()
             .id;
@@ -51,7 +52,7 @@ impl Fixture {
         let root = event(&keys, channel, 9, "root", None, Timestamp::now().as_secs());
         state
             .db
-            .insert_event(community, &root, Some(channel))
+            .insert_event(Scope::Channel(community, channel), &root)
             .await
             .unwrap();
         let pool = sqlx::PgPool::connect(&crate::test_support::database_url())
@@ -111,9 +112,8 @@ impl Fixture {
         self.state
             .db
             .insert_event_with_thread_metadata(
-                self.community,
+                Scope::Channel(self.community, self.channel),
                 &reply,
-                Some(self.channel),
                 Some(buzz_db::event::ThreadMetadataParams {
                     event_id: &reply.id.to_bytes(),
                     event_created_at: ts,
@@ -162,7 +162,7 @@ impl Fixture {
         );
         self.state
             .db
-            .insert_event(self.community, &aux, channel)
+            .insert_event(Scope::channel_or_home(self.community, channel), &aux)
             .await
             .unwrap();
         aux
@@ -215,8 +215,7 @@ async fn production_db_at(database_url: String, mut config: buzz_db::DbConfig) -
 
 async fn private_channel(db: &buzz_db::Db, community: CommunityId, channel: Uuid, owner: &Keys) {
     db.create_channel_with_id(
-        community,
-        channel,
+        Scope::Channel(community, channel),
         "thread-window",
         ChannelType::Stream,
         ChannelVisibility::Private,
@@ -377,7 +376,7 @@ async fn thread_window_real_query_denial_revocation_and_colliding_tenants() {
     let other = f
         .state
         .db
-        .ensure_configured_community(&other_host)
+        .ensure_configured_community(Scope::Fleet, &other_host)
         .await
         .unwrap()
         .id;
@@ -504,7 +503,7 @@ async fn thread_window_scope_roots_and_aggregate_budgets() {
         );
         f.state
             .db
-            .insert_event(f.community, &root, Some(channel))
+            .insert_event(Scope::Channel(f.community, channel), &root)
             .await
             .unwrap();
         f.aux(40003, &root, Some(f.channel)).await;
@@ -597,7 +596,7 @@ async fn private_deletions_reach_only_their_signer_through_windows_and_id_reads(
     ] {
         f.state
             .db
-            .insert_event(f.community, event, None)
+            .insert_event(Scope::Home(f.community), event)
             .await
             .unwrap();
     }

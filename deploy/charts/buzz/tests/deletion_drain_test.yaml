@@ -126,7 +126,7 @@ tests:
           path: spec.jobTemplate.spec.template.spec.containers[0].resources.limits.memory
           value: 1Gi
 
-  - it: exposes only database redis and deletion S3 configuration
+  - it: exposes only database redis deletion S3 and optional OpenSearch configuration
     set:
       relayUrl: wss://buzz.example.com
       ownerPubkey: "0000000000000000000000000000000000000000000000000000000000000000"
@@ -141,7 +141,7 @@ tests:
     asserts:
       - lengthEqual:
           path: spec.jobTemplate.spec.template.spec.containers[0].env
-          count: 8
+          count: 13
       - notExists:
           path: spec.jobTemplate.spec.template.spec.containers[0].envFrom
       - contains:
@@ -197,6 +197,51 @@ tests:
               secretKeyRef:
                 name: buzz-operator-secrets
                 key: BUZZ_S3_SECRET_KEY
+                optional: true
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env
+          content:
+            name: BUZZ_OPENSEARCH_URL
+            valueFrom:
+              secretKeyRef:
+                name: buzz-operator-secrets
+                key: BUZZ_OPENSEARCH_URL
+                optional: true
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env
+          content:
+            name: BUZZ_OPENSEARCH_USERNAME
+            valueFrom:
+              secretKeyRef:
+                name: buzz-operator-secrets
+                key: BUZZ_OPENSEARCH_USERNAME
+                optional: true
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env
+          content:
+            name: BUZZ_OPENSEARCH_PASSWORD
+            valueFrom:
+              secretKeyRef:
+                name: buzz-operator-secrets
+                key: BUZZ_OPENSEARCH_PASSWORD
+                optional: true
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env
+          content:
+            name: BUZZ_OPENSEARCH_AWS_SIGV4_SERVICE
+            valueFrom:
+              secretKeyRef:
+                name: buzz-operator-secrets
+                key: BUZZ_OPENSEARCH_AWS_SIGV4_SERVICE
+                optional: true
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env
+          content:
+            name: BUZZ_OPENSEARCH_AWS_REGION
+            valueFrom:
+              secretKeyRef:
+                name: buzz-operator-secrets
+                key: BUZZ_OPENSEARCH_AWS_REGION
                 optional: true
       - notContains:
           path: spec.jobTemplate.spec.template.spec.containers[0].env

@@ -39,20 +39,30 @@ class PushWakeFixture {
 
   /// A store as another isolate or process would open it: its own instance
   /// over the same files.
-  ShownMessageStore openStore() =>
-      DirectoryShownMessageStore(directory, now: () => pushWakeClock);
+  ShownMessageStore openStore({DateTime? at}) =>
+      DirectoryShownMessageStore(directory, now: () => at ?? pushWakeClock);
 
+  /// A wake at [at], [pushWakeClock] by default.
   Future<PushWakeResult> wake({
+    DateTime? at,
     ShownMessageStore? store,
     PushWakeTimeouts timeouts = const PushWakeTimeouts(),
     Future<List<Community>> Function()? loadCommunities,
+    Future<String?> Function(Community community)? relayMetadataKey,
   }) => resolvePushWake(
-    store: store ?? openStore(),
+    store: store ?? openStore(at: at),
     loadCommunities:
         loadCommunities ?? () async => [for (final r in relays) r.community],
+    // By default the phone knows each relay's key, as it does once enrolled.
+    relayMetadataKey:
+        relayMetadataKey ??
+        (community) async => relays
+            .firstWhere((relay) => relay.communityId == community.id)
+            .relayKey
+            .public,
     httpClient: client,
     timeouts: timeouts,
-    now: () => pushWakeClock,
+    now: () => at ?? pushWakeClock,
   );
 }
 
@@ -75,6 +85,9 @@ class FakePushRelay {
 
   final int index;
   final FakePerson me;
+
+  /// The key the relay signs its channel metadata with (NIP-11 `self`).
+  final nostr.Keys relayKey = nostr.Keys.generate();
   final events = <NostrEvent>[];
   final queries = <List<Map<String, dynamic>>>[];
   final _channels = <FakeChannel>[];
@@ -101,6 +114,10 @@ class FakePushRelay {
   /// any budget.
   bool slowProfiles = false;
 
+  /// Answers every filter as if it had no `authors`, as a relay that doesn't
+  /// honour them would.
+  bool ignoresAuthors = false;
+
   String get host => 'relay-$index.example.org';
   String get communityId => 'community-$index';
 
@@ -124,10 +141,14 @@ class FakePushRelay {
   );
 
   FakeChannel dmChannel() => _addChannel(isDm: true);
-  FakeChannel channel({bool forged = false}) =>
-      _addChannel(isDm: false, forged: forged);
+  FakeChannel channel({bool forged = false, nostr.Keys? signedBy}) =>
+      _addChannel(isDm: false, forged: forged, signedBy: signedBy);
 
-  FakeChannel _addChannel({required bool isDm, bool forged = false}) {
+  FakeChannel _addChannel({
+    required bool isDm,
+    bool forged = false,
+    nostr.Keys? signedBy,
+  }) {
     final id = const Uuid().v4();
     final channel = FakeChannel(id, 'room-${id.substring(0, 4)}', isDm: isDm);
     _channels.add(channel);
@@ -138,7 +159,7 @@ class FakePushRelay {
         ['name', channel.name],
       ],
       content: '',
-      author: nostr.Keys.generate(),
+      author: signedBy ?? relayKey,
     );
     events.add(forged ? _forge(metadata) : metadata);
     return channel;
@@ -263,7 +284,8 @@ class FakePushRelay {
   bool _matches(Map<String, dynamic> filter, NostrEvent event) {
     bool allows(String key, Object value) =>
         (filter[key] as List?)?.contains(value) ?? true;
-    if (!allows('authors', event.pubkey) || !allows('kinds', event.kind)) {
+    if ((!ignoresAuthors && !allows('authors', event.pubkey)) ||
+        !allows('kinds', event.kind)) {
       return false;
     }
     final since = filter['since'] as int?;
@@ -296,10 +318,17 @@ class SlowShownMessageStore implements ShownMessageStore {
   final Future<void>? newestGate;
 
   @override
-  Future<DateTime?> newestShown(String community) async {
+  Future<ShownRecordNewest?> newestShown(String community) async {
     await newestGate;
     return _inner.newestShown(community);
   }
+
+  @override
+  Future<void> recordBaseline(
+    String community,
+    DateTime at, {
+    bool restart = false,
+  }) => _inner.recordBaseline(community, at, restart: restart);
 
   @override
   Future<bool> claim(
@@ -310,6 +339,13 @@ class SlowShownMessageStore implements ShownMessageStore {
     await Future<void>.delayed(delay);
     return _inner.claim(community, eventId, createdAt);
   }
+
+  @override
+  Future<void> recordShown(
+    String community,
+    String eventId,
+    DateTime createdAt,
+  ) => _inner.recordShown(community, eventId, createdAt);
 }
 
 /// A store that holds the claim for [eventId] until [release] completes, then
@@ -329,8 +365,15 @@ class HeldClaimShownMessageStore implements ShownMessageStore {
   final _recorded = Completer<bool>();
 
   @override
-  Future<DateTime?> newestShown(String community) =>
+  Future<ShownRecordNewest?> newestShown(String community) =>
       _inner.newestShown(community);
+
+  @override
+  Future<void> recordBaseline(
+    String community,
+    DateTime at, {
+    bool restart = false,
+  }) => _inner.recordBaseline(community, at, restart: restart);
 
   @override
   Future<bool> claim(
@@ -347,6 +390,13 @@ class HeldClaimShownMessageStore implements ShownMessageStore {
     _recorded.complete(won);
     return won;
   }
+
+  @override
+  Future<void> recordShown(
+    String community,
+    String eventId,
+    DateTime createdAt,
+  ) => _inner.recordShown(community, eventId, createdAt);
 }
 
 /// A store whose claims for [community] fail after [succeed] of them, as when
@@ -359,8 +409,15 @@ class FailingShownMessageStore implements ShownMessageStore {
   int succeed;
 
   @override
-  Future<DateTime?> newestShown(String community) =>
+  Future<ShownRecordNewest?> newestShown(String community) =>
       _inner.newestShown(community);
+
+  @override
+  Future<void> recordBaseline(
+    String community,
+    DateTime at, {
+    bool restart = false,
+  }) => _inner.recordBaseline(community, at, restart: restart);
 
   @override
   Future<bool> claim(String community, String eventId, DateTime createdAt) {
@@ -369,6 +426,13 @@ class FailingShownMessageStore implements ShownMessageStore {
     }
     return _inner.claim(community, eventId, createdAt);
   }
+
+  @override
+  Future<void> recordShown(
+    String community,
+    String eventId,
+    DateTime createdAt,
+  ) => _inner.recordShown(community, eventId, createdAt);
 }
 
 /// A store whose claims for [community] never answer after [succeed] of them,
@@ -381,8 +445,15 @@ class StalledShownMessageStore implements ShownMessageStore {
   int succeed;
 
   @override
-  Future<DateTime?> newestShown(String community) =>
+  Future<ShownRecordNewest?> newestShown(String community) =>
       _inner.newestShown(community);
+
+  @override
+  Future<void> recordBaseline(
+    String community,
+    DateTime at, {
+    bool restart = false,
+  }) => _inner.recordBaseline(community, at, restart: restart);
 
   @override
   Future<bool> claim(String community, String eventId, DateTime createdAt) {
@@ -391,4 +462,11 @@ class StalledShownMessageStore implements ShownMessageStore {
     }
     return _inner.claim(community, eventId, createdAt);
   }
+
+  @override
+  Future<void> recordShown(
+    String community,
+    String eventId,
+    DateTime createdAt,
+  ) => _inner.recordShown(community, eventId, createdAt);
 }

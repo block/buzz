@@ -183,7 +183,7 @@ pub async fn handle_admitted_req(
         &pubkey_bytes,
         &filters,
         &accessible_channels,
-        Some(&cached_access),
+        &cached_access,
         token_channel_ids.as_deref(),
     )
     .await
@@ -606,7 +606,9 @@ pub async fn handle_admitted_req(
             |(idx, per_filter_channel, params)| {
                 let db = db.clone();
                 async move {
-                    let filter_events = db.query_events_routed("req_historical", &params).await;
+                    let filter_events = db
+                        .query_events_routed(params.scope(), "req_historical", &params)
+                        .await;
                     (idx, per_filter_channel, filter_events)
                 }
             },
@@ -663,7 +665,11 @@ pub async fn handle_admitted_req(
                     }
                     s.into_iter().collect()
                 };
-                let channel_communities = match state.db.communities_of_channels(&distinct).await {
+                let channel_communities = match state
+                    .db
+                    .communities_of_channels(buzz_db::Scope::Fleet, &distinct)
+                    .await
+                {
                     Ok(m) => m,
                     Err(e) => {
                         warn!(
@@ -854,7 +860,10 @@ pub(crate) async fn confirm_requested_channel_access(
     }
     let members: HashSet<uuid::Uuid> = state
         .db
-        .membership_pairs(community, &unconfirmed, &[pubkey.to_vec()])
+        .membership_pairs(
+            buzz_db::Scope::Channels(community, unconfirmed.to_vec()),
+            &[pubkey.to_vec()],
+        )
         .await?
         .into_iter()
         .map(|(channel_id, _)| channel_id)
@@ -1020,6 +1029,7 @@ async fn handle_search_req(
                 per_page: SEARCH_PAGE_SIZE,
                 mode: buzz_search::SearchMode::FullText,
                 sort: buzz_search::SearchSort::Relevance,
+                from: None,
             };
 
             let search_result = match state.search.search(&search_query).await {
@@ -1062,8 +1072,8 @@ async fn handle_search_req(
                 let events = match state
                     .db
                     .get_events_by_ids_at_routed(
+                        buzz_db::Scope::Community(tenant.community()),
                         "req_search_hydrate",
-                        tenant.community(),
                         &hit_keys,
                     )
                     .await
@@ -1119,18 +1129,21 @@ async fn handle_search_req(
                         }
                         s.into_iter().collect()
                     };
-                    let channel_communities =
-                        match state.db.communities_of_channels(&distinct).await {
-                            Ok(m) => m,
-                            Err(e) => {
-                                warn!(
-                                    sub_id = %sub_id,
-                                    error_kind = %e.kind(),
-                                    "conformance row-community lookup failed"
-                                );
-                                std::collections::HashMap::new()
-                            }
-                        };
+                    let channel_communities = match state
+                        .db
+                        .communities_of_channels(buzz_db::Scope::Fleet, &distinct)
+                        .await
+                    {
+                        Ok(m) => m,
+                        Err(e) => {
+                            warn!(
+                                sub_id = %sub_id,
+                                error_kind = %e.kind(),
+                                "conformance row-community lookup failed"
+                            );
+                            std::collections::HashMap::new()
+                        }
+                    };
                     crate::conformance::record_read_by_id_rows(
                         &state.tracer,
                         state_snap,
@@ -1663,7 +1676,10 @@ async fn handle_huddle_liveness_req(
     crate::nip_fi_test_hooks::before_liveness_query(conn.tenant.community());
     let linked_sessions = match state
         .db
-        .huddle_started_links(conn.tenant.community(), parent_channel_ids, &session_ids)
+        .huddle_started_links(
+            buzz_db::Scope::Channels(conn.tenant.community(), parent_channel_ids.to_vec()),
+            &session_ids,
+        )
         .await
     {
         Ok(links) => links,
@@ -1887,11 +1903,12 @@ fn history_read_closed_reason(e: &buzz_db::DbError) -> &'static str {
 /// (e.g. the read replica it queries is down).
 pub(crate) const SEARCH_FAILED_CLOSED: &str = "error: search failed";
 
-/// CLOSED reason for a failed NIP-50 search: a search cancelled by the search
-/// pool's statement timeout gets the stable timeout reason, like any other
-/// cancelled read; anything else is the retryable [`SEARCH_FAILED_CLOSED`].
+/// CLOSED reason for a failed NIP-50 search: a search that ran out of time
+/// (the Postgres statement timeout or an OpenSearch timeout) gets the stable
+/// timeout reason, like any other cancelled read; anything else is the
+/// retryable [`SEARCH_FAILED_CLOSED`].
 fn search_closed_reason(e: &buzz_search::SearchError) -> &'static str {
-    if e.is_statement_cancelled() {
+    if e.is_timeout() {
         QUERY_TIMED_OUT_CLOSED
     } else {
         SEARCH_FAILED_CLOSED
@@ -2179,6 +2196,46 @@ pub(crate) fn author_only_filters_authorized(filters: &[Filter], authed_pubkey_h
 mod tests {
     use super::*;
     use nostr::{Alphabet, Filter, SingleLetterTag};
+
+    /// Each channel pin on a history query maps to the scope that names it.
+    #[test]
+    fn channel_scoped_query_names_every_key_it_reads() {
+        let community = buzz_core::tenant::CommunityId::from_uuid(uuid::Uuid::new_v4());
+        let readable = uuid::Uuid::new_v4();
+        let unreadable = uuid::Uuid::new_v4();
+        let h = SingleLetterTag::lowercase(Alphabet::H);
+        let scoped = |filter: &Filter, accessible: &[uuid::Uuid]| {
+            let mut query = EventQuery::for_community(community);
+            apply_channel_scope_to_query(&mut query, filter, None, accessible);
+            query.scope()
+        };
+
+        // No #h, readable channels: those channels plus channel-less rows.
+        assert_eq!(
+            scoped(&Filter::new(), &[readable]),
+            buzz_db::Scope::Channels(community, vec![readable, buzz_db::HOME_CHANNEL_ID]),
+        );
+        // No #h, nothing readable: only channel-less rows.
+        assert_eq!(
+            scoped(&Filter::new(), &[]),
+            buzz_db::Scope::Channels(community, vec![buzz_db::HOME_CHANNEL_ID]),
+        );
+        // Explicit #h narrowed to nothing readable: no keys at all.
+        let only_unreadable = Filter::new().custom_tag(h, unreadable.to_string());
+        assert_eq!(
+            scoped(&only_unreadable, &[readable]),
+            buzz_db::Scope::Channels(community, Vec::new()),
+        );
+
+        // One pinned channel.
+        let mut query = EventQuery::for_community(community);
+        query.channel_id = Some(readable);
+        assert_eq!(query.scope(), buzz_db::Scope::Channel(community, readable));
+
+        // No pin at all: every channel in the community.
+        let query = EventQuery::for_community(community);
+        assert_eq!(query.scope(), buzz_db::Scope::Community(community));
+    }
 
     fn lifecycle_conn() -> (
         ConnectionState,
@@ -4853,7 +4910,7 @@ mod tests {
                 .sign_with_keys(&author)
                 .expect("sign bare");
             for event in [&root, &bare] {
-                db.insert_event(community, event, Some(channel))
+                db.insert_event(buzz_db::Scope::Channel(community, channel), event)
                     .await
                     .expect("insert event");
             }
@@ -4865,7 +4922,7 @@ mod tests {
                 .pubkeys([alice.public_key(), bob.public_key()]);
             let params = filter_to_query_params(&filter, Some(channel), community);
             let ids: Vec<_> = db
-                .query_events_routed("req_historical", &params)
+                .query_events_routed(params.scope(), "req_historical", &params)
                 .await
                 .expect("query")
                 .into_iter()

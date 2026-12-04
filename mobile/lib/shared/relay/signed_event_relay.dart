@@ -76,6 +76,48 @@ class SignedEventRelay {
   }
 }
 
+extension PublishExistingEvent on SignedEventRelay {
+  /// Whether the relay stores these exact signed bytes. The read is pinned to
+  /// the writer: a replica that has not caught up would miss an event the
+  /// relay already accepted. A deleted event misses too, so a miss alone
+  /// never proves the event was not delivered.
+  Future<bool> containsEvent(NostrEvent event) async {
+    final channel = event.tags
+        .where((tag) => tag.length > 1 && tag[0] == 'h')
+        .map((tag) => tag[1])
+        .firstOrNull;
+    final result = await _session.queryRelay([
+      NostrFilter(
+        ids: [event.id],
+        kinds: [event.kind],
+        tags: {
+          if (channel != null) '#h': [channel],
+        },
+        since: event.createdAt,
+        until: event.createdAt,
+        limit: 1,
+        extensions: const {'consistency': 'strong'},
+      ),
+    ]);
+    return result.any(
+      (candidate) =>
+          candidate.id == event.id &&
+          candidate.sig == event.sig &&
+          candidate.pubkey == event.pubkey,
+    );
+  }
+
+  Future<NostrEvent> publishExisting(
+    NostrEvent event, {
+    Future<bool> Function()? mayPublish,
+  }) {
+    if (event.pubkey != pubkey) {
+      throw StateError('Queued message belongs to another author.');
+    }
+    return _session.publish(event, mayPublish: mayPublish);
+  }
+}
+
 /// The EVENT went out on the socket but the relay's OK never came back, so the
 /// relay may or may not have stored it.
 class SignedEventUnacknowledged implements Exception {
@@ -106,6 +148,8 @@ Future<NostrEvent> submitSignedEventOnce({
   int? createdAt,
   Duration timeout = const Duration(seconds: 12),
   DateTime? deadline,
+  bool Function()? mayPublish,
+  RelaySocketFactory socketFactory = RelaySocket.new,
   Map<String, String> headers = const {},
   DiagnosticReporter diagnostics = const NoopDiagnosticReporter(),
 }) async {
@@ -137,7 +181,7 @@ Future<NostrEvent> submitSignedEventOnce({
   }
 
   late final RelaySocket socket;
-  socket = RelaySocket(
+  socket = socketFactory(
     wsUrl: wsUrl,
     nsec: nsec,
     onMessage: (message) {
@@ -174,6 +218,10 @@ Future<NostrEvent> submitSignedEventOnce({
     },
     onConnected: () {
       if (expired || result.isCompleted) return;
+      if (mayPublish?.call() == false) {
+        fail(StateError('Workspace change expired.'));
+        return;
+      }
       sent = true;
       socket.send(['EVENT', event.toJson()]);
     },

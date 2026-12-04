@@ -26,7 +26,7 @@ use buzz_core::CommunityId;
 
 use crate::error::{DbError, Result};
 use crate::store::reference_check;
-use crate::Db;
+use crate::{Db, Scope};
 use buzz_datastore_tracing::datastore_span;
 
 // -- Token hashing ------------------------------------------------------------
@@ -195,6 +195,17 @@ pub struct WorkflowRecord {
     pub created_at: DateTime<Utc>,
     /// When the workflow was last updated.
     pub updated_at: DateTime<Utc>,
+}
+
+impl WorkflowRecord {
+    /// The scope of this workflow's rows: its channel, or the community home
+    /// for a workflow with no channel.
+    pub fn scope(&self) -> Scope {
+        match self.channel_id {
+            Some(channel_id) => Scope::Channel(self.community_id, channel_id),
+            None => Scope::Home(self.community_id),
+        }
+    }
 }
 
 /// What caused a workflow run, recorded when the run is created.
@@ -915,7 +926,7 @@ pub async fn disable_workflows_for_owner_in_channel(
 /// so the disable executes on the fence's own connection, avoiding a second
 /// pool acquisition while the fence holds one connection.
 pub async fn disable_workflows_for_owner_in_channel_on_conn(
-    tx: &mut crate::AdmittedTx,
+    tx: &mut crate::CommunityTx,
     community_id: CommunityId,
     channel_id: Uuid,
     owner_pubkey: &[u8],
@@ -1140,8 +1151,6 @@ pub async fn update_workflow_run(
 
 /// Parameters for creating a new approval request.
 pub struct CreateApprovalParams<'a> {
-    /// Server-resolved community that owns the workflow/run this approval gates.
-    pub community_id: CommunityId,
     /// Raw approval token (will be hashed before storage).
     pub token: &'a str,
     /// The workflow this approval belongs to.
@@ -1165,9 +1174,12 @@ pub struct CreateApprovalParams<'a> {
 ///
 /// Both the workflow and the run must exist in `community_id`; otherwise this
 /// returns [`DbError::NotFound`] and writes nothing.
-pub async fn create_approval(pool: &PgPool, params: CreateApprovalParams<'_>) -> Result<()> {
+pub async fn create_approval(
+    pool: &PgPool,
+    community_id: CommunityId,
+    params: CreateApprovalParams<'_>,
+) -> Result<()> {
     let CreateApprovalParams {
-        community_id,
         token,
         workflow_id,
         run_id,
@@ -1466,17 +1478,26 @@ pub async fn find_by_owner_and_name(
 
 // -- Run and approval Db API --------------------------------------------------
 
+// Runs and approvals have no `channel_id` column, so calls keyed by a
+// workflow, run or approval id find their rows from the community alone.
+// They take any community scope: the caller passes the workflow's
+// [`Scope::Channel`] when it knows it, else [`Scope::Community`]. These are
+// cross-scope calls until a later change adds `channel_id` to those rows.
 impl Db {
     /// Create a new workflow run.
+    ///
+    /// Scope: any community scope (cross-scope lookup by workflow id; the run has no
+    /// channel column).
     #[datastore_span(name = "create_workflow_run", system = "postgresql")]
     pub async fn create_workflow_run(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         workflow_id: Uuid,
         trigger_event_id: Option<&[u8]>,
         trigger_context: Option<&serde_json::Value>,
         cause: &RunCause,
     ) -> Result<Uuid> {
+        let community_id = scope.community_key()?;
         crate::workflow::create_workflow_run(
             &self.pool,
             community_id,
@@ -1489,36 +1510,45 @@ impl Db {
     }
 
     /// Fetch a single workflow run, scoped to its community.
+    ///
+    /// Scope: any community scope (cross-scope lookup by run id).
     #[datastore_span(name = "get_workflow_run", system = "postgresql")]
     pub async fn get_workflow_run(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         id: Uuid,
     ) -> Result<crate::workflow::WorkflowRunRecord> {
+        let community_id = scope.community_key()?;
         crate::workflow::get_workflow_run(&self.pool, community_id, id).await
     }
 
     /// List runs for a workflow.
+    ///
+    /// Scope: any community scope (cross-scope lookup by workflow id).
     #[datastore_span(name = "list_workflow_runs", system = "postgresql")]
     pub async fn list_workflow_runs(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         workflow_id: Uuid,
         limit: i64,
     ) -> Result<Vec<crate::workflow::WorkflowRunRecord>> {
+        let community_id = scope.community_key()?;
         crate::workflow::list_workflow_runs(&self.pool, community_id, workflow_id, limit).await
     }
 
     /// List one keyset-paginated page of workflow runs.
+    ///
+    /// Scope: any community scope (cross-scope lookup by workflow id).
     #[datastore_span(name = "list_workflow_runs_page", system = "postgresql")]
     pub async fn list_workflow_runs_page(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         workflow_id: Uuid,
         before: Option<chrono::DateTime<chrono::Utc>>,
         before_id: Option<Uuid>,
         limit: i64,
     ) -> Result<Vec<crate::workflow::WorkflowRunRecord>> {
+        let community_id = scope.community_key()?;
         crate::workflow::list_workflow_runs_page(
             &self.pool,
             community_id,
@@ -1531,16 +1561,19 @@ impl Db {
     }
 
     /// Update a workflow run's status.
+    ///
+    /// Scope: any community scope (cross-scope lookup by run id).
     #[datastore_span(name = "update_workflow_run", system = "postgresql")]
     pub async fn update_workflow_run(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         id: Uuid,
         status: crate::workflow::RunStatus,
         current_step: i32,
         trace: &serde_json::Value,
         failure: Option<crate::workflow::WorkflowRunFailure<'_>>,
     ) -> Result<()> {
+        let community_id = scope.community_key()?;
         crate::workflow::update_workflow_run(
             &self.pool,
             community_id,
@@ -1554,55 +1587,72 @@ impl Db {
     }
 
     /// Create an approval request.
+    ///
+    /// Scope: any community scope (the workflow and run it gates fix the
+    /// community; the approval has no channel column).
     #[datastore_span(name = "create_approval", system = "postgresql")]
     pub async fn create_approval(
         &self,
+        scope: Scope,
         params: crate::workflow::CreateApprovalParams<'_>,
     ) -> Result<()> {
-        crate::workflow::create_approval(&self.pool, params).await
+        let community_id = scope.community_key()?;
+        crate::workflow::create_approval(&self.pool, community_id, params).await
     }
 
     /// Fetch an approval by raw token.
+    ///
+    /// Scope: any community scope (cross-scope lookup by token hash).
     #[datastore_span(name = "get_approval", system = "postgresql")]
     pub async fn get_approval(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         token: &str,
     ) -> Result<crate::workflow::ApprovalRecord> {
+        let community_id = scope.community_key()?;
         crate::workflow::get_approval(&self.pool, community_id, token).await
     }
 
     /// Fetch an approval by its already-hashed token (no re-hashing).
+    ///
+    /// Scope: any community scope (cross-scope lookup by token hash).
     #[datastore_span(name = "get_approval_by_stored_hash", system = "postgresql")]
     pub async fn get_approval_by_stored_hash(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         token_hash: &[u8],
     ) -> Result<crate::workflow::ApprovalRecord> {
+        let community_id = scope.community_key()?;
         crate::workflow::get_approval_by_stored_hash(&self.pool, community_id, token_hash).await
     }
 
     /// Fetch all approvals for a workflow run.
+    ///
+    /// Scope: any community scope (cross-scope lookup by workflow and run id).
     #[datastore_span(name = "get_run_approvals", system = "postgresql")]
     pub async fn get_run_approvals(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         workflow_id: uuid::Uuid,
         run_id: uuid::Uuid,
     ) -> Result<Vec<crate::workflow::ApprovalRecord>> {
+        let community_id = scope.community_key()?;
         crate::workflow::get_run_approvals(&self.pool, community_id, workflow_id, run_id).await
     }
 
     /// Update an approval's status.
+    ///
+    /// Scope: any community scope (cross-scope lookup by token hash).
     #[datastore_span(name = "update_approval", system = "postgresql")]
     pub async fn update_approval(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         token: &str,
         status: crate::workflow::ApprovalStatus,
         approver_pubkey: Option<&[u8]>,
         note: Option<&str>,
     ) -> Result<bool> {
+        let community_id = scope.community_key()?;
         crate::workflow::update_approval(
             &self.pool,
             community_id,
@@ -1615,15 +1665,18 @@ impl Db {
     }
 
     /// Update an approval by its already-hashed token (no re-hashing).
+    ///
+    /// Scope: any community scope (cross-scope lookup by token hash).
     #[datastore_span(name = "update_approval_by_stored_hash", system = "postgresql")]
     pub async fn update_approval_by_stored_hash(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         token_hash: &[u8],
         status: crate::workflow::ApprovalStatus,
         approver_pubkey: Option<&[u8]>,
         note: Option<&str>,
     ) -> Result<bool> {
+        let community_id = scope.community_key()?;
         crate::workflow::update_approval_by_stored_hash(
             &self.pool,
             community_id,
@@ -1640,16 +1693,21 @@ impl Db {
 
 impl Db {
     /// Create a new workflow.
+    ///
+    /// Scope: [`Scope::Channel`] for a workflow bound to a channel, or
+    /// [`Scope::Home`] for a workflow with no channel.
+    /// A cross-scope read: it also locks the owner's user row
+    /// ([`Scope::Home`]).
     #[datastore_span(name = "create_workflow", system = "postgresql")]
     pub async fn create_workflow(
         &self,
-        community_id: CommunityId,
-        channel_id: Option<Uuid>,
+        scope: Scope,
         owner_pubkey: &[u8],
         name: &str,
         definition_json: &str,
         definition_hash: &[u8],
     ) -> Result<Uuid> {
+        let (community_id, channel_id) = scope.channel_or_home_key()?;
         crate::workflow::create_workflow(
             &self.pool,
             community_id,
@@ -1663,18 +1721,24 @@ impl Db {
     }
 
     /// Insert or update a workflow using its NIP-33 `d`-tag UUID.
-    #[allow(clippy::too_many_arguments)]
+    ///
+    /// Scope: [`Scope::Channel`] for a workflow bound to a channel, or
+    /// [`Scope::Home`] for a workflow with no channel.
+    /// A cross-scope read: it also locks the owner's user row
+    /// ([`Scope::Home`]), and it checks the workflow id across the whole
+    /// community. An id already stored in another channel, or for another
+    /// owner, returns `AccessDenied` and leaves that row unchanged.
     #[datastore_span(name = "upsert_workflow", system = "postgresql")]
     pub async fn upsert_workflow(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         id: Uuid,
-        channel_id: Option<Uuid>,
         owner_pubkey: &[u8],
         name: &str,
         definition_json: &str,
         definition_hash: &[u8],
     ) -> Result<()> {
+        let (community_id, channel_id) = scope.channel_or_home_key()?;
         crate::workflow::upsert_workflow(
             &self.pool,
             community_id,
@@ -1689,41 +1753,57 @@ impl Db {
     }
 
     /// Fetch a single workflow by ID, scoped to its community.
+    ///
+    /// Scope: any community scope (cross-scope lookup by workflow id). The caller passes
+    /// the workflow's [`Scope::Channel`] when it knows it, else
+    /// [`Scope::Community`].
     #[datastore_span(name = "get_workflow", system = "postgresql")]
     pub async fn get_workflow(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         id: Uuid,
     ) -> Result<crate::workflow::WorkflowRecord> {
+        let community_id = scope.community_key()?;
         crate::workflow::get_workflow(&self.pool, community_id, id).await
     }
 
     /// List workflows for a channel.
+    ///
+    /// Scope: [`Scope::Channel`].
     #[datastore_span(name = "list_channel_workflows", system = "postgresql")]
     pub async fn list_channel_workflows(
         &self,
-        community_id: CommunityId,
-        channel_id: Uuid,
+        scope: Scope,
         limit: Option<i64>,
         offset: Option<i64>,
     ) -> Result<Vec<crate::workflow::WorkflowRecord>> {
+        let (community_id, channel_id) = scope.channel_key()?;
         crate::workflow::list_channel_workflows(&self.pool, community_id, channel_id, limit, offset)
             .await
     }
 
     /// List active, enabled workflows for a channel.
+    ///
+    /// Scope: [`Scope::Channel`].
     #[datastore_span(name = "list_enabled_channel_workflows", system = "postgresql")]
     pub async fn list_enabled_channel_workflows(
         &self,
-        community_id: CommunityId,
-        channel_id: Uuid,
+        scope: Scope,
     ) -> Result<Vec<crate::workflow::WorkflowRecord>> {
+        let (community_id, channel_id) = scope.channel_key()?;
         crate::workflow::list_enabled_channel_workflows(&self.pool, community_id, channel_id).await
     }
 
     /// List all active, enabled schedule-triggered workflows.
+    ///
+    /// Scope: [`Scope::Fleet`]. The cron scan reads every community until
+    /// per-shard due queues exist.
     #[datastore_span(name = "list_all_enabled_workflows", system = "postgresql")]
-    pub async fn list_all_enabled_workflows(&self) -> Result<Vec<crate::workflow::WorkflowRecord>> {
+    pub async fn list_all_enabled_workflows(
+        &self,
+        scope: Scope,
+    ) -> Result<Vec<crate::workflow::WorkflowRecord>> {
+        scope.fleet_key()?;
         crate::workflow::list_all_enabled_workflows(&self.pool).await
     }
 
@@ -1731,17 +1811,22 @@ impl Db {
     ///
     /// Returns `Some` only for the first pod to claim `(community_id,
     /// workflow_id, scheduled_for)`; all other pods must skip creating a run.
-    /// `community_id` is server provenance (the workflow row's own community
-    /// from the scheduler scan), never client-supplied — `workflows` is keyed
-    /// `(community_id, id)`, so the claim must bind both to avoid fanning
-    /// across communities that share the workflow UUID.
+    /// The scope's community is server provenance (the workflow row's own
+    /// community from the scheduler scan), never client-supplied — `workflows`
+    /// is keyed `(community_id, id)`, so the claim must bind both to avoid
+    /// fanning across communities that share the workflow UUID.
+    ///
+    /// Scope: any community scope (cross-scope lookup by workflow id). The caller passes
+    /// the workflow's [`Scope::Channel`] when it has one, else
+    /// [`Scope::Home`].
     #[datastore_span(name = "claim_scheduled_workflow_fire", system = "postgresql")]
     pub async fn claim_scheduled_workflow_fire(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         workflow_id: Uuid,
         scheduled_for: chrono::DateTime<chrono::Utc>,
     ) -> Result<Option<crate::workflow::ScheduledWorkflowFireClaim>> {
+        let community_id = scope.community_key()?;
         crate::workflow::claim_scheduled_workflow_fire(
             &self.pool,
             community_id,
@@ -1752,24 +1837,30 @@ impl Db {
     }
 
     /// Fetch the latest claimed schedule instant for interval trigger anchoring.
+    ///
+    /// Scope: any community scope (cross-scope lookup by workflow id).
     #[datastore_span(name = "latest_scheduled_workflow_fire", system = "postgresql")]
     pub async fn latest_scheduled_workflow_fire(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         workflow_id: Uuid,
     ) -> Result<Option<chrono::DateTime<chrono::Utc>>> {
+        let community_id = scope.community_key()?;
         crate::workflow::latest_scheduled_workflow_fire(&self.pool, community_id, workflow_id).await
     }
 
     /// Attach the workflow run id created from a won scheduled-fire claim.
+    ///
+    /// Scope: any community scope (cross-scope lookup by workflow id).
     #[datastore_span(name = "attach_scheduled_workflow_run", system = "postgresql")]
     pub async fn attach_scheduled_workflow_run(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         workflow_id: Uuid,
         scheduled_for: chrono::DateTime<chrono::Utc>,
         workflow_run_id: Uuid,
     ) -> Result<bool> {
+        let community_id = scope.community_key()?;
         crate::workflow::attach_scheduled_workflow_run(
             &self.pool,
             community_id,
@@ -1781,24 +1872,31 @@ impl Db {
     }
 
     /// Delete old scheduled workflow fire claims before a retention cutoff.
+    ///
+    /// Scope: [`Scope::Fleet`]. The prune spans every community.
     #[datastore_span(name = "prune_scheduled_workflow_fires_before", system = "postgresql")]
     pub async fn prune_scheduled_workflow_fires_before(
         &self,
+        scope: Scope,
         older_than: chrono::DateTime<chrono::Utc>,
     ) -> Result<u64> {
+        scope.fleet_key()?;
         crate::workflow::prune_scheduled_workflow_fires_before(&self.pool, older_than).await
     }
 
     /// Update a workflow's name, definition, and hash.
+    ///
+    /// Scope: any community scope (cross-scope lookup by workflow id).
     #[datastore_span(name = "update_workflow", system = "postgresql")]
     pub async fn update_workflow(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         id: Uuid,
         name: &str,
         definition_json: &str,
         definition_hash: &[u8],
     ) -> Result<()> {
+        let community_id = scope.community_key()?;
         crate::workflow::update_workflow(
             &self.pool,
             community_id,
@@ -1811,36 +1909,39 @@ impl Db {
     }
 
     /// Update a workflow's status.
+    ///
+    /// Scope: any community scope (cross-scope lookup by workflow id).
     #[datastore_span(name = "update_workflow_status", system = "postgresql")]
     pub async fn update_workflow_status(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         id: Uuid,
         status: crate::workflow::WorkflowStatus,
     ) -> Result<()> {
+        let community_id = scope.community_key()?;
         crate::workflow::update_workflow_status(&self.pool, community_id, id, status).await
     }
 
     /// Enable or disable a workflow.
+    ///
+    /// Scope: any community scope (cross-scope lookup by workflow id).
     #[datastore_span(name = "set_workflow_enabled", system = "postgresql")]
-    pub async fn set_workflow_enabled(
-        &self,
-        community_id: CommunityId,
-        id: Uuid,
-        enabled: bool,
-    ) -> Result<()> {
+    pub async fn set_workflow_enabled(&self, scope: Scope, id: Uuid, enabled: bool) -> Result<()> {
+        let community_id = scope.community_key()?;
         crate::workflow::set_workflow_enabled(&self.pool, community_id, id, enabled).await
     }
 
     /// Disable all of an owner's workflows in a channel (SEC-006, on
     /// membership loss). Returns the number of workflows disabled.
+    ///
+    /// Scope: [`Scope::Channel`].
     #[datastore_span(name = "disable_workflows_for_owner_in_channel", system = "postgresql")]
     pub async fn disable_workflows_for_owner_in_channel(
         &self,
-        community_id: CommunityId,
-        channel_id: Uuid,
+        scope: Scope,
         owner_pubkey: &[u8],
     ) -> Result<u64> {
+        let (community_id, channel_id) = scope.channel_key()?;
         crate::workflow::disable_workflows_for_owner_in_channel(
             &self.pool,
             community_id,
@@ -1852,13 +1953,17 @@ impl Db {
 
     /// Find a workflow by owner pubkey and name within a community. Used for
     /// NIP-09 a-tag deletion where the d-tag is the workflow name (not UUID).
+    ///
+    /// Scope: any community scope (cross-scope lookup by owner and name; the workflow's
+    /// channel is not known yet). The caller passes [`Scope::Community`].
     #[datastore_span(name = "find_workflow_by_owner_and_name", system = "postgresql")]
     pub async fn find_workflow_by_owner_and_name(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         owner_pubkey: &[u8],
         name: &str,
     ) -> Result<Option<crate::workflow::WorkflowRecord>> {
+        let community_id = scope.community_key()?;
         crate::workflow::find_by_owner_and_name(&self.pool, community_id, owner_pubkey, name).await
     }
 }
@@ -2921,7 +3026,7 @@ mod postgres_tests {
 
         crate::Db::from_pool(pool.clone())
             .delete_workflow_by_coordinate(
-                community_a,
+                Scope::Community(community_a),
                 &[0xb2; 32],
                 &shared_workflow_id.to_string(),
                 chrono::Utc::now().timestamp(),
@@ -2988,8 +3093,8 @@ mod postgres_tests {
         let expires = Utc::now() + chrono::Duration::hours(1);
         create_approval(
             &pool,
+            community_a,
             CreateApprovalParams {
-                community_id: community_a,
                 token,
                 workflow_id,
                 run_id: run_a,
@@ -3003,8 +3108,8 @@ mod postgres_tests {
         .expect("create approval A");
         create_approval(
             &pool,
+            community_b,
             CreateApprovalParams {
-                community_id: community_b,
                 token,
                 workflow_id,
                 run_id: run_b,
@@ -3149,5 +3254,49 @@ mod postgres_tests {
             enabled_b.iter().any(|w| w.id == wf_departing_b),
             "same owner's workflow in a different channel must be untouched"
         );
+    }
+
+    /// A call with the wrong scope kind fails with `InvalidData` before any
+    /// statement runs, so a pool that is never answered is enough.
+    #[tokio::test]
+    async fn workflow_calls_reject_the_wrong_scope_before_any_statement() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://u@127.0.0.1:1/db?sslmode=disable")
+            .expect("lazy pool");
+        pool.close().await;
+        let db = Db::from_pool(pool);
+        let community = CommunityId::from_uuid(Uuid::new_v4());
+
+        // A channel read needs a channel scope.
+        let home = db
+            .list_enabled_channel_workflows(Scope::Home(community))
+            .await;
+        assert!(matches!(home, Err(DbError::InvalidData(_))), "{home:?}");
+
+        // The cron scan reads every community, so it needs the fleet scope.
+        let community_scope = db.list_all_enabled_workflows(Scope::Home(community)).await;
+        assert!(
+            matches!(community_scope, Err(DbError::InvalidData(_))),
+            "{community_scope:?}"
+        );
+
+        // A workflow create takes a channel or home scope, not a list.
+        let channels = db
+            .create_workflow(
+                Scope::Channels(community, vec![Uuid::new_v4()]),
+                &[1u8; 32],
+                "wrong-scope",
+                "{}",
+                &[0u8; 32],
+            )
+            .await;
+        assert!(
+            matches!(channels, Err(DbError::InvalidData(_))),
+            "{channels:?}"
+        );
+
+        // A lookup by workflow id takes a community scope, never the fleet.
+        let fleet = db.get_workflow(Scope::Fleet, Uuid::new_v4()).await;
+        assert!(matches!(fleet, Err(DbError::InvalidData(_))), "{fleet:?}");
     }
 }

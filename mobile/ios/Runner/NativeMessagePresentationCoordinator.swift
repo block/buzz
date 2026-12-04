@@ -71,11 +71,20 @@ final class NativeMessagePresentationCoordinator: NSObject, UIAdaptivePresentati
         "requestId": data["requestId"] as? String ?? "", "emoji": emoji,
       ])
     }
-    controller.modalPresentationStyle = .pageSheet
+    // On an iPad the reactions open as a centered card, not a full-width sheet.
+    let regularWidth = parent.traitCollection.horizontalSizeClass == .regular
+      && parent.traitCollection.userInterfaceIdiom != .phone
+    controller.modalPresentationStyle = regularWidth ? .formSheet : .pageSheet
+    if regularWidth {
+      controller.preferredContentSize = CGSize(
+        width: 420,
+        height: min(560, max(320, parent.view.bounds.height - 96))
+      )
+    }
     if let presentation = controller.sheetPresentationController {
       presentation.overrideTraitCollection = UITraitCollection(userInterfaceStyle: controller.overrideUserInterfaceStyle)
-      presentation.detents = [.medium(), .large()]
-      presentation.prefersGrabberVisible = true
+      presentation.detents = regularWidth ? [.large()] : [.medium(), .large()]
+      presentation.prefersGrabberVisible = !regularWidth
       presentation.prefersScrollingExpandsWhenScrolledToEdge = true
     }
     controller.overrideUserInterfaceStyle = data["dark"] as? Bool == true ? .dark : .light

@@ -2,7 +2,7 @@ use super::*;
 use crate::{
     channel::{ChannelType, ChannelVisibility},
     user_deletion::ExecutionMode,
-    Db,
+    Db, Scope,
 };
 use nostr::{EventBuilder, Keys, Kind, Tag, Timestamp};
 
@@ -14,7 +14,7 @@ async fn preview_delete_and_retry_preserve_other_users_contributions() {
         .unwrap();
     let db = Db::from_pool(pool.clone());
     let community = db
-        .ensure_configured_community("content-ownership.example")
+        .ensure_configured_community(Scope::Fleet, "content-ownership.example")
         .await
         .unwrap()
         .id;
@@ -22,7 +22,7 @@ async fn preview_delete_and_retry_preserve_other_users_contributions() {
     let bob = Keys::generate();
     let agent = Keys::generate();
     for author in [&alice, &agent, &bob] {
-        db.ensure_user(community, author.public_key().as_bytes())
+        db.ensure_user(Scope::Home(community), author.public_key().as_bytes())
             .await
             .unwrap();
     }
@@ -35,7 +35,7 @@ async fn preview_delete_and_retry_preserve_other_users_contributions() {
         .unwrap();
     let channel = db
         .create_channel(
-            community,
+            Scope::Home(community),
             "content-ownership",
             ChannelType::Stream,
             ChannelVisibility::Private,
@@ -50,7 +50,7 @@ async fn preview_delete_and_retry_preserve_other_users_contributions() {
         .tags([Tag::parse(["h", &channel.to_string()]).unwrap()])
         .sign_with_keys(&alice)
         .unwrap();
-    db.insert_event(community, &original, Some(channel))
+    db.insert_event(Scope::Channel(community, channel), &original)
         .await
         .unwrap();
     let mut authored = vec![original.clone()];
@@ -67,7 +67,7 @@ async fn preview_delete_and_retry_preserve_other_users_contributions() {
                 .custom_created_at(Timestamp::from(original.created_at.as_secs() + 1))
                 .sign_with_keys(author)
                 .unwrap();
-            db.insert_event(community, &event, Some(channel))
+            db.insert_event(Scope::Channel(community, channel), &event)
                 .await
                 .unwrap();
             if kind == 7 {

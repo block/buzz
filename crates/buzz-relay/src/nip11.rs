@@ -1,5 +1,6 @@
 //! NIP-11 relay information document.
 
+use buzz_db::Scope;
 use serde::{Deserialize, Serialize};
 
 #[cfg(test)]
@@ -64,6 +65,11 @@ pub struct RelayInfo {
     pub software: String,
     /// Relay software version string.
     pub version: String,
+    /// Full source commit SHA the relay binary was built from. Absent when the
+    /// build did not record one (local builds), so a client can tell which
+    /// exact build answered without access to the internal status endpoint.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_sha: Option<String>,
     /// Protocol and resource limits advertised to clients.
     pub limitation: Option<RelayLimitation>,
     /// Public WebSocket URL of the dedicated NIP-AB device-pairing relay.
@@ -204,6 +210,14 @@ pub(crate) struct RelayCapabilityFlags {
     pub advertise_fi: bool,
 }
 
+/// The build's source SHA as NIP-11 advertises it: `None` unless the build
+/// recorded a full 40-hex commit SHA (`build_info` reports `unknown` when it
+/// recorded none, and a build arg can still be set empty).
+fn advertised_source_sha(sha: &str) -> Option<String> {
+    let full = sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit());
+    full.then(|| sha.to_owned())
+}
+
 impl RelayInfo {
     /// Builds the relay's NIP-11 information document.
     ///
@@ -262,12 +276,18 @@ impl RelayInfo {
             "nip-cl".to_string(),
             // Bridge `/query` search accepts `search_sort: "newest"`.
             "buzz-search-sort".to_string(),
+            // Bridge `/query` search accepts `search_from: "people" | "agents"`.
+            "buzz-search-from".to_string(),
             // kind:9002 `unlisted` (NOSTR.md, Unlisted channels). A relay
             // without it ignores the tag beside `visibility`, so a client
             // checks this before opening a channel as unlisted.
             "buzz-unlisted-channels".to_string(),
             // kind:9050 edits an existing Solo member's access.
             "buzz-solo-member-role".to_string(),
+            // kind:41011 `["history","agents"]`: agents join this DM in place,
+            // or nothing changes. A relay without it ignores or refuses the
+            // tag, so a client checks this before sending it.
+            "buzz-dm-agents".to_string(),
         ];
         let gif = gif_provider.map(|provider| {
             supported_extensions.push("buzz-gif".to_string());
@@ -325,6 +345,7 @@ impl RelayInfo {
             push: None,
             software: "https://github.com/block/buzz".to_string(),
             version: env!("CARGO_PKG_VERSION").to_string(),
+            source_sha: advertised_source_sha(crate::build_info::source_sha()),
             limitation: Some(relay_limitation(max_message_length, advertise_fi)),
             pairing_relay_url: pairing_relay_url.map(str::to_string),
             admin_api: admin_api.map(str::to_string),
@@ -481,6 +502,7 @@ pub(crate) async fn nip11_document(
     info.requires_nip_fi = policy.required;
     info.workflow_agent_mentions = state.config.workflow_agent_mentions;
     info.artifacts["incremental"] = crate::api::artifact_sync::capability();
+    info.artifacts["summary"] = serde_json::json!({ "version": 1 });
     if let Some(tenant) = tenant.as_ref() {
         if let Some(profile) = crate::verified_profiles::discovery(state, tenant).await {
             if let Some(fi) = info.federated_identity.as_mut() {
@@ -553,7 +575,7 @@ async fn workspace_icon_for_tenant(
 ) -> Option<String> {
     state
         .db
-        .get_community_icon(tenant.community())
+        .get_community_icon(Scope::Home(tenant.community()))
         .await
         .ok()
         .flatten()
@@ -751,6 +773,43 @@ mod tests {
     }
 
     #[test]
+    fn source_sha_is_advertised_only_when_the_build_recorded_one() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        assert_eq!(advertised_source_sha(sha).as_deref(), Some(sha));
+        let long = format!("{sha}0");
+        let non_hex = sha.replace('a', "g");
+        for bad in ["unknown", "", "0123456", long.as_str(), non_hex.as_str()] {
+            assert_eq!(advertised_source_sha(bad), None, "{bad:?}");
+        }
+
+        // The builder advertises exactly what this binary recorded. The SHA is
+        // a compile-time constant, so this pins the wiring, not a value.
+        let info = RelayInfo::build(
+            None,
+            None,
+            RelayCapabilityFlags::default(),
+            DEFAULT_MAX_FRAME_BYTES,
+            None,
+            None,
+            None,
+        );
+        let json = serde_json::to_value(&info).expect("serialize");
+        assert_eq!(
+            json.get("source_sha").and_then(|v| v.as_str()),
+            advertised_source_sha(crate::build_info::source_sha()).as_deref()
+        );
+
+        // A build without a recorded SHA serializes no field at all.
+        let mut info = info;
+        info.source_sha = None;
+        let json = serde_json::to_value(&info).expect("serialize");
+        assert!(json.get("source_sha").is_none());
+        info.source_sha = Some(sha.to_owned());
+        let json = serde_json::to_value(&info).expect("serialize");
+        assert_eq!(json["source_sha"], sha);
+    }
+
+    #[test]
     fn configured_pairing_relay_is_advertised_and_unset_value_is_omitted() {
         let info = RelayInfo::build(
             None,
@@ -836,8 +895,10 @@ mod tests {
         let extensions = info.supported_extensions.expect("extensions");
         assert!(extensions.contains(&"nip-cl".to_string()));
         assert!(extensions.contains(&"buzz-search-sort".to_string()));
+        assert!(extensions.contains(&"buzz-search-from".to_string()));
         assert!(extensions.contains(&"buzz-unlisted-channels".to_string()));
         assert!(extensions.contains(&"buzz-solo-member-role".to_string()));
+        assert!(extensions.contains(&"buzz-dm-agents".to_string()));
     }
 
     /// NIP-WP → NIP-11 mirror: a set workspace icon is served in the standard
