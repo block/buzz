@@ -500,7 +500,7 @@ pub enum GrantResult {
     NotFound,
     /// The member's role is not one the actor may change grants for.
     RoleNotAllowed,
-    /// The actor is not an owner or admin of the community.
+    /// The actor has no grant authority, or is banned in the community.
     ActorNotAllowed,
 }
 
@@ -559,6 +559,15 @@ pub async fn set_relay_member_grant(
     }
     let target_roles = grant_target_roles(actor_role.as_deref());
     if target_roles.is_empty() {
+        return commit_membership_write(tx, GrantResult::ActorNotAllowed, false, relay_keypair)
+            .await;
+    }
+    let actor_pubkey = hex::decode(actor)
+        .map_err(|_| DbError::InvalidData("invalid grant actor pubkey".to_string()))?;
+    if crate::moderation::restriction_state_on(tx.conn(), community, &actor_pubkey)
+        .await?
+        .banned
+    {
         return commit_membership_write(tx, GrantResult::ActorNotAllowed, false, relay_keypair)
             .await;
     }
@@ -1085,7 +1094,7 @@ pub async fn transfer_ownership(
 
     // 6. Demote all other owners to member (not admin), revoking their invites.
     let demoted: Vec<String> = sqlx::query_scalar(
-        "UPDATE relay_members SET role = 'member', updated_at = now() \
+        "UPDATE relay_members SET role = 'member', grants = '{}', updated_at = now() \
          WHERE community_id = $1 AND role = 'owner' AND pubkey <> $2 RETURNING pubkey",
     )
     .bind(community.as_uuid())
@@ -2194,6 +2203,50 @@ mod postgres_tests {
         );
     }
 
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn grant_writer_rejects_a_banned_admin() {
+        let pool = setup_pool().await;
+        let (community, owner) = owned_community(&pool).await;
+        let admin = test_pubkey();
+        let target = test_pubkey();
+        let keys = nostr::Keys::generate();
+        for (member, role) in [(&admin, "admin"), (&target, "member")] {
+            add_relay_member(&pool, community, member, role, None, &keys)
+                .await
+                .expect("add member");
+        }
+        crate::moderation::ban_member(
+            &pool,
+            community,
+            &hex::decode(&admin).expect("admin pubkey"),
+            &hex::decode(&owner).expect("owner pubkey"),
+            None,
+            None,
+        )
+        .await
+        .expect("ban admin");
+
+        let write = set_relay_member_grant(
+            &pool,
+            community,
+            &admin,
+            &target,
+            buzz_core::community::CommunityGrant::Maintainer,
+            true,
+            &keys,
+        )
+        .await
+        .expect("decide grant");
+        assert_eq!(write.outcome, GrantResult::ActorNotAllowed);
+        assert!(get_relay_member(&pool, community, &target)
+            .await
+            .expect("read target")
+            .expect("target remains a member")
+            .grants
+            .is_empty());
+    }
+
     /// An acceptance inserted concurrently with the removal holds the member
     /// row's key-share lock (taken by the acceptance writer's own member
     /// check; no foreign key takes it). Removal must wait for it at its row lock and then
@@ -2837,6 +2890,20 @@ mod postgres_tests {
         .map(|write| write.outcome)
         .expect("add member");
 
+        let keys = nostr::Keys::generate();
+        let grant = set_relay_member_grant(
+            &pool,
+            community,
+            &old_owner,
+            &existing_member,
+            buzz_core::community::CommunityGrant::Maintainer,
+            true,
+            &keys,
+        )
+        .await
+        .expect("grant maintainer");
+        assert_eq!(grant.outcome, GrantResult::Changed);
+
         let result = transfer_ownership(
             &pool,
             community,
@@ -2850,14 +2917,12 @@ mod postgres_tests {
 
         assert!(matches!(result, TransferResult::Transferred { .. }));
 
-        assert_eq!(
-            get_relay_member(&pool, community, &existing_member)
-                .await
-                .expect("get new owner")
-                .expect("exists")
-                .role,
-            "owner"
-        );
+        let new_owner = get_relay_member(&pool, community, &existing_member)
+            .await
+            .expect("read new owner")
+            .expect("new owner remains a member");
+        assert_eq!(new_owner.role, "owner");
+        assert_eq!(new_owner.grants, ["maintainer"]);
         assert_eq!(
             get_relay_member(&pool, community, &old_owner)
                 .await
@@ -2866,6 +2931,21 @@ mod postgres_tests {
                 .role,
             "member"
         );
+
+        let transfer_back =
+            transfer_ownership(&pool, community, &old_owner, &existing_member, &keys)
+                .await
+                .expect("transfer back to the original owner");
+        assert!(matches!(
+            transfer_back.outcome,
+            TransferResult::Transferred { .. }
+        ));
+        let former_owner = get_relay_member(&pool, community, &existing_member)
+            .await
+            .expect("read former owner")
+            .expect("former owner remains a member");
+        assert_eq!(former_owner.role, "member");
+        assert!(former_owner.grants.is_empty());
     }
 
     /// Transfer returns `OwnerConflict` when `expected_owner_pubkey` doesn't
