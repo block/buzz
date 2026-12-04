@@ -3,15 +3,17 @@ const OPEN_PREFIX = "/open/";
 type NavigationForm = {
   /**
    * `none`: nothing after the host; `ids`: a channel and an optional
-   * 64-character hex message id.
+   * 64-character hex message id; `new`: exactly the segment `new`.
    */
-  path: "none" | "ids";
+  path: "none" | "ids" | "new";
   /** Query keys that must appear exactly once. */
   required: readonly string[];
   /** Query keys that may appear at most once. */
   optional: readonly string[];
   /** Query keys whose value must be 64-character hex. */
   hex: readonly string[];
+  /** Query keys whose value must be lowercase 64-character hex. */
+  lowerHex?: readonly string[];
 };
 
 export type OpenLink = { href: string; opensInMobileApp: boolean };
@@ -22,6 +24,9 @@ export type OpenLink = { href: string; opensInMobileApp: boolean };
  * block/buzz-app src/features/navigation/buzz-links.ts and the navigation arms
  * of `handle_deep_link_url` in desktop/src-tauri/src/deep_link.rs.
  * `opensInMobileApp` mirrors mobile/lib/shared/deeplink/deep_link.dart.
+ * `dm/new` opens a New message draft addressed to `to` and sends nothing; only
+ * Buzz 1.0 (block/buzz-app) reads it, so the Buzz 0.X desktop app and mobile
+ * don't.
  */
 const NAVIGATION_HOSTS = new Map<string, NavigationForm>([
   [
@@ -61,11 +66,16 @@ const NAVIGATION_HOSTS = new Map<string, NavigationForm>([
       hex: ["owner", "id"],
     },
   ],
+  [
+    "dm",
+    { path: "new", required: ["to"], optional: [], hex: [], lowerHex: ["to"] },
+  ],
 ]);
 
 const UUID =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const HEX_64 = /^[0-9a-f]{64}$/i;
+const LOWER_HEX_64 = /^[0-9a-f]{64}$/;
 
 function decodedHex64(segment: string) {
   try {
@@ -76,6 +86,8 @@ function decodedHex64(segment: string) {
 }
 
 function pathFits(form: NavigationForm, segments: string[]) {
+  if (form.path === "new")
+    return segments.length === 1 && segments[0] === "new";
   if (form.path === "none")
     return segments.length === 0 || (segments.length === 1 && !segments[0]);
   const [channel, message] = segments;
@@ -107,12 +119,16 @@ function opensInMobileApp(host: string, segments: string[], search: string) {
 
 function queryFits(form: NavigationForm, search: string) {
   const params = new URLSearchParams(search);
+  const pattern = (key: string) =>
+    form.lowerHex?.includes(key)
+      ? LOWER_HEX_64
+      : form.hex.includes(key)
+        ? HEX_64
+        : null;
   const valid = (key: string) =>
     params
       .getAll(key)
-      .every(
-        (value) => value && (!form.hex.includes(key) || HEX_64.test(value)),
-      );
+      .every((value) => value && (pattern(key)?.test(value) ?? true));
   return (
     form.required.every(
       (key) => params.getAll(key).length === 1 && valid(key),
