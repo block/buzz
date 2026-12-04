@@ -692,6 +692,8 @@ mod postgres_tests {
             "operator_listener_outbox",
             "community_auth_upgrades",
             "search_index_generations",
+            "nip_fi_command_replays",
+            "nip_fi_disconnects",
         ] {
             if normalized[insert_pos..].contains(&format!("'{value}'")) {
                 globals.insert(value.to_owned());
@@ -1201,7 +1203,12 @@ mod postgres_tests {
         let mut migrations: Vec<_> = MIGRATOR.iter().collect();
         migrations.sort_by_key(|migration| migration.version);
 
-        assert_eq!(migrations.len(), 113);
+        assert_eq!(migrations.len(), 114);
+        assert_eq!(migrations[113].version, 114);
+        assert!(migrations[113]
+            .sql
+            .as_str()
+            .contains("CREATE TABLE IF NOT EXISTS nip_fi_disconnects"));
         assert_eq!(migrations[112].version, 113);
         assert!(strip_sql_comments(migrations[112].sql.as_str())
             .contains("CREATE TABLE search_index_generations"));
@@ -3986,6 +3993,8 @@ mod postgres_tests {
             "search_outbox",
             "search_backfill",
             "search_index_generations",
+            "nip_fi_command_replays",
+            "nip_fi_disconnects",
         ] {
             assert_eq!(
                 columns(&desired, table).await,
