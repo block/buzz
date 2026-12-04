@@ -1452,8 +1452,7 @@ async fn workflows_in_system_channels_follow_channel_access() {
             state
                 .db
                 .create_workflow(
-                    community,
-                    Some(channel),
+                    Scope::Channel(community, channel),
                     &owner_bytes,
                     &format!("wf-{}", channel.simple()),
                     "{}",

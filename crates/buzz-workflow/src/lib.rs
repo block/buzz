@@ -47,7 +47,6 @@ pub use schema::{ActionDef, Step, TriggerDef, WorkflowDef};
 /// the relay's default log filter shows it without enabling other workflow logs.
 pub const AGENT_MENTIONS_LOG_TARGET: &str = "buzz_relay::workflow_agent_mentions";
 
-use buzz_db::Scope;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::OnceLock;
@@ -55,7 +54,7 @@ use std::sync::OnceLock;
 use buzz_core::kind::{event_kind_u32, is_workflow_execution_kind, KIND_REACTION};
 use buzz_core::tenant::CommunityId;
 use buzz_db::workflow::RunStatus;
-use buzz_db::Db;
+use buzz_db::{Db, Scope};
 use chrono::{DateTime, Utc};
 use dashmap::DashMap;
 use tokio::sync::Semaphore;
@@ -326,7 +325,7 @@ impl WorkflowEngine {
                     if let Err(e) = self
                         .db
                         .update_workflow_run(
-                            community_id,
+                            Scope::Community(community_id),
                             run_id,
                             RunStatus::Failed,
                             step_count,
@@ -348,7 +347,7 @@ impl WorkflowEngine {
                     if let Err(e) = self
                         .db
                         .update_workflow_run(
-                            community_id,
+                            Scope::Community(community_id),
                             run_id,
                             RunStatus::Completed,
                             step_count,
@@ -372,7 +371,7 @@ impl WorkflowEngine {
                 if let Err(db_err) = self
                     .db
                     .update_workflow_run(
-                        community_id,
+                        Scope::Community(community_id),
                         run_id,
                         RunStatus::Failed,
                         progress.step_index as i32,
@@ -433,7 +432,7 @@ impl WorkflowEngine {
             None => {
                 let fresh = Arc::new(
                     self.db
-                        .list_enabled_channel_workflows(community_id, channel_id)
+                        .list_enabled_channel_workflows(Scope::Channel(community_id, channel_id))
                         .await
                         .map_err(WorkflowError::from)?,
                 );
@@ -491,7 +490,7 @@ impl WorkflowEngine {
             let run_id = match self
                 .db
                 .create_workflow_run(
-                    community_id,
+                    Scope::Channel(community_id, channel_id),
                     workflow.id,
                     Some(&trigger_event_id_bytes),
                     Some(&trigger_ctx_json),
@@ -588,7 +587,7 @@ impl WorkflowEngine {
     /// One pass of the cron loop at `now`: fire every enabled schedule
     /// workflow that is due, then prune the interval clock.
     pub(crate) async fn cron_tick(self: &Arc<Self>, now: DateTime<Utc>) {
-        let workflows = match self.db.list_all_enabled_workflows().await {
+        let workflows = match self.db.list_all_enabled_workflows(Scope::Fleet).await {
             Ok(wf) => wf,
             Err(e) => {
                 tracing::error!("Cron tick: failed to load workflows: {e}");
@@ -654,7 +653,7 @@ impl WorkflowEngine {
                         Some(t) => Some(*t),
                         None => match self
                             .db
-                            .latest_scheduled_workflow_fire(community_id, workflow.id)
+                            .latest_scheduled_workflow_fire(workflow.scope(), workflow.id)
                             .await
                         {
                             Ok(anchor) => anchor,
@@ -714,7 +713,7 @@ impl WorkflowEngine {
             // community claims independently.
             match self
                 .db
-                .claim_scheduled_workflow_fire(community_id, workflow.id, scheduled_for)
+                .claim_scheduled_workflow_fire(workflow.scope(), workflow.id, scheduled_for)
                 .await
             {
                 Ok(Some(_)) => {}
@@ -758,7 +757,7 @@ impl WorkflowEngine {
             let run_id = match self
                 .db
                 .create_workflow_run(
-                    community_id,
+                    workflow.scope(),
                     workflow.id,
                     None, // no trigger event for cron
                     trigger_ctx_json.as_ref(),
@@ -785,7 +784,7 @@ impl WorkflowEngine {
             // claim row already guarantees dedupe; this is best-effort.
             if let Err(e) = self
                 .db
-                .attach_scheduled_workflow_run(community_id, workflow.id, scheduled_for, run_id)
+                .attach_scheduled_workflow_run(workflow.scope(), workflow.id, scheduled_for, run_id)
                 .await
             {
                 tracing::warn!(
@@ -2161,8 +2160,7 @@ steps:
         .to_string();
         let workflow_id = db
             .create_workflow(
-                community,
-                Some(channel_id),
+                Scope::Channel(community, channel_id),
                 &member,
                 "sec006-event",
                 &def_json,
@@ -2179,7 +2177,7 @@ steps:
             .await
             .expect("on_event while member");
         let runs = db
-            .list_workflow_runs(community, workflow_id, 10)
+            .list_workflow_runs(Scope::Community(community), workflow_id, 10)
             .await
             .expect("list runs");
         assert_eq!(runs.len(), 1, "member owner's workflow must fire");
@@ -2195,7 +2193,7 @@ steps:
             .await
             .expect("on_event after removal");
         let runs = db
-            .list_workflow_runs(community, workflow_id, 10)
+            .list_workflow_runs(Scope::Community(community), workflow_id, 10)
             .await
             .expect("list runs after removal");
         assert_eq!(
@@ -2226,8 +2224,7 @@ steps:
         .to_string();
         let workflow_id = db
             .create_workflow(
-                community,
-                Some(channel_id),
+                Scope::Channel(community, channel_id),
                 &member,
                 "ban-event",
                 &def_json,
@@ -2237,7 +2234,7 @@ steps:
             .expect("create workflow");
         let engine = Arc::new(WorkflowEngine::new(db.clone(), WorkflowConfig::default()));
         let run_count = || async {
-            db.list_workflow_runs(community, workflow_id, 10)
+            db.list_workflow_runs(Scope::Community(community), workflow_id, 10)
                 .await
                 .expect("list runs")
                 .len()
@@ -2293,8 +2290,7 @@ steps:
         // Same definition, two owners: plain member vs channel owner.
         let wf_member = db
             .create_workflow(
-                community,
-                Some(channel_id),
+                Scope::Channel(community, channel_id),
                 &member,
                 "hook-member",
                 &def_json,
@@ -2304,8 +2300,7 @@ steps:
             .expect("create member workflow");
         let wf_owner = db
             .create_workflow(
-                community,
-                Some(channel_id),
+                Scope::Channel(community, channel_id),
                 &creator,
                 "hook-owner",
                 &def_json,
@@ -2321,7 +2316,7 @@ steps:
             .expect("on_event");
 
         let member_runs = db
-            .list_workflow_runs(community, wf_member, 10)
+            .list_workflow_runs(Scope::Community(community), wf_member, 10)
             .await
             .expect("member runs");
         assert!(
@@ -2329,7 +2324,7 @@ steps:
             "plain member's call_webhook workflow must not fire"
         );
         let owner_runs = db
-            .list_workflow_runs(community, wf_owner, 10)
+            .list_workflow_runs(Scope::Community(community), wf_owner, 10)
             .await
             .expect("owner runs");
         assert_eq!(
@@ -2431,8 +2426,7 @@ steps:
         ] {
             let id = db
                 .create_workflow(
-                    community,
-                    Some(channel_id),
+                    Scope::Channel(community, channel_id),
                     owner,
                     name,
                     &schedule_def(name),
@@ -2448,7 +2442,7 @@ steps:
         let run_count = |workflow_id| {
             let db = db.clone();
             async move {
-                db.list_workflow_runs(community, workflow_id, 10)
+                db.list_workflow_runs(Scope::Community(community), workflow_id, 10)
                     .await
                     .expect("list runs")
                     .len()
@@ -2519,8 +2513,7 @@ steps:
         .to_string();
         let workflow_id = db
             .create_workflow(
-                community,
-                Some(channel_id),
+                Scope::Channel(community, channel_id),
                 &member,
                 "lookup-fails",
                 &def_json,
@@ -2552,7 +2545,7 @@ steps:
             WorkflowConfig::default(),
         ));
         let run_count = || async {
-            db.list_workflow_runs(community, workflow_id, 10)
+            db.list_workflow_runs(Scope::Community(community), workflow_id, 10)
                 .await
                 .expect("list runs")
                 .len()
@@ -2626,7 +2619,13 @@ steps:
             .to_string();
             let hash = [workflow_ids.len() as u8; 32];
             let id = db
-                .create_workflow(community, Some(channel_id), &member, name, &def, &hash)
+                .create_workflow(
+                    Scope::Channel(community, channel_id),
+                    &member,
+                    name,
+                    &def,
+                    &hash,
+                )
                 .await
                 .expect("create workflow");
             workflow_ids.push(id);
@@ -2654,7 +2653,7 @@ steps:
         let run = tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {
                 let runs = db
-                    .list_workflow_runs(community, step_wf, 10)
+                    .list_workflow_runs(Scope::Community(community), step_wf, 10)
                     .await
                     .expect("list runs");
                 if let Some(run) = runs.into_iter().find(|r| r.status == RunStatus::Failed) {
@@ -2666,7 +2665,7 @@ steps:
         .await
         .expect("the step-condition run must fail");
         let filter_runs = db
-            .list_workflow_runs(community, filter_wf, 10)
+            .list_workflow_runs(Scope::Community(community), filter_wf, 10)
             .await
             .expect("list filter runs");
         assert!(
@@ -2749,8 +2748,7 @@ steps:
             });
             let id = db
                 .create_workflow(
-                    community,
-                    Some(channel_id),
+                    Scope::Channel(community, channel_id),
                     &owner_bytes,
                     name,
                     &def.to_string(),
@@ -2774,7 +2772,7 @@ steps:
         let latest_cause = |workflow_id| {
             let db = db.clone();
             async move {
-                db.list_workflow_runs(community, workflow_id, 10)
+                db.list_workflow_runs(Scope::Community(community), workflow_id, 10)
                     .await
                     .expect("list runs")
                     .into_iter()

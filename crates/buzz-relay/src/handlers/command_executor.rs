@@ -1084,7 +1084,11 @@ async fn handle_workflow_def(
     let mut definition_json: serde_json::Value = serde_json::from_str(&definition_json_str)
         .map_err(|e| IngestError::Internal(format!("error: json parse of definition: {e}")))?;
 
-    let existing_workflow = match state.db.get_workflow(tenant.community(), workflow_id).await {
+    let existing_workflow = match state
+        .db
+        .get_workflow(Scope::Community(tenant.community()), workflow_id)
+        .await
+    {
         Ok(workflow) => {
             if workflow.owner_pubkey != self_bytes || workflow.channel_id != Some(channel_id) {
                 return Err(IngestError::Rejected(
@@ -1160,9 +1164,8 @@ async fn handle_workflow_def(
     state
         .db
         .upsert_workflow(
-            community_id,
+            Scope::Channel(community_id, channel_id),
             workflow_id,
-            Some(channel_id),
             &self_bytes,
             &workflow_name,
             &definition_json_final,
@@ -1229,7 +1232,7 @@ async fn handle_workflow_trigger(
     let community_id = tenant.community();
     let workflow = state
         .db
-        .get_workflow(community_id, workflow_id)
+        .get_workflow(Scope::Community(community_id), workflow_id)
         .await
         .map_err(|_| IngestError::Rejected(WORKFLOW_NOT_FOUND.into()))?;
 
@@ -1307,7 +1310,7 @@ async fn handle_workflow_trigger(
     let run_id = state
         .db
         .create_workflow_run(
-            community_id,
+            workflow.scope(),
             workflow_id,
             Some(&event_id_bytes),
             trigger_ctx_json.as_ref(),
@@ -1333,7 +1336,7 @@ async fn handle_workflow_trigger(
                 tracing::error!("workflow_trigger: failed to parse definition: {e}");
                 if let Err(db_err) = db
                     .update_workflow_run(
-                        community_id,
+                        Scope::Community(community_id),
                         run_id,
                         RunStatus::Failed,
                         0,
@@ -1432,7 +1435,7 @@ async fn handle_approval_grant(
     // 2. Look up the approval record
     let approval = state
         .db
-        .get_approval_by_stored_hash(tenant.community(), &token_hash)
+        .get_approval_by_stored_hash(Scope::Community(tenant.community()), &token_hash)
         .await
         .map_err(|_| IngestError::Rejected("invalid: approval not found".into()))?;
 
@@ -1474,7 +1477,7 @@ async fn handle_approval_grant(
     let updated = state
         .db
         .update_approval_by_stored_hash(
-            tenant.community(),
+            Scope::Community(tenant.community()),
             &token_hash,
             ApprovalStatus::Granted,
             Some(&self_bytes),
@@ -1543,7 +1546,7 @@ async fn handle_approval_deny(
     // 2. Look up the approval record
     let approval = state
         .db
-        .get_approval_by_stored_hash(tenant.community(), &token_hash)
+        .get_approval_by_stored_hash(Scope::Community(tenant.community()), &token_hash)
         .await
         .map_err(|_| IngestError::Rejected("invalid: approval not found".into()))?;
 
@@ -1585,7 +1588,7 @@ async fn handle_approval_deny(
     let updated = state
         .db
         .update_approval_by_stored_hash(
-            tenant.community(),
+            Scope::Community(tenant.community()),
             &token_hash,
             ApprovalStatus::Denied,
             Some(&self_bytes),
@@ -1612,7 +1615,10 @@ async fn handle_approval_deny(
     let db = state.db.clone();
 
     tokio::spawn(async move {
-        let run = match db.get_workflow_run(community_id, run_id).await {
+        let run = match db
+            .get_workflow_run(Scope::Community(community_id), run_id)
+            .await
+        {
             Ok(r) => r,
             Err(e) => {
                 tracing::error!("approval_deny: failed to fetch run {run_id}: {e}");
@@ -1631,7 +1637,7 @@ async fn handle_approval_deny(
         let cancel_msg = format!("workflow cancelled: approval denied by {pubkey_hex}");
         if let Err(e) = db
             .update_workflow_run(
-                community_id,
+                Scope::Community(community_id),
                 run_id,
                 RunStatus::Cancelled,
                 run.current_step,
@@ -1670,7 +1676,10 @@ pub(crate) async fn resume_workflow_after_approval(
     workflow_id: Uuid,
     resume_index: usize,
 ) {
-    let run = match db.get_workflow_run(community_id, run_id).await {
+    let run = match db
+        .get_workflow_run(Scope::Community(community_id), run_id)
+        .await
+    {
         Ok(r) => r,
         Err(e) => {
             tracing::error!("resume_workflow: failed to fetch run {run_id}: {e}");
@@ -1687,7 +1696,10 @@ pub(crate) async fn resume_workflow_after_approval(
         return;
     }
 
-    let workflow = match db.get_workflow(community_id, workflow_id).await {
+    let workflow = match db
+        .get_workflow(Scope::Community(community_id), workflow_id)
+        .await
+    {
         Ok(w) => w,
         Err(e) => {
             tracing::error!("resume_workflow: failed to fetch workflow {workflow_id}: {e}");
@@ -1702,7 +1714,7 @@ pub(crate) async fn resume_workflow_after_approval(
             tracing::error!("resume_workflow: failed to parse workflow definition: {e}");
             if let Err(db_err) = db
                 .update_workflow_run(
-                    community_id,
+                    workflow.scope(),
                     run_id,
                     RunStatus::Failed,
                     run.current_step,
