@@ -44,9 +44,17 @@ Future<bool?> openConversationListDetails(
 /// A Solo chat row. It opens as a personal chat in whichever sidebar
 /// section the chat is filed.
 class SoloChatTile extends ConsumerWidget {
-  const SoloChatTile({super.key, required this.channel, this.onTap});
+  const SoloChatTile({
+    super.key,
+    required this.channel,
+    this.onTap,
+    this.hasActivityTarget = false,
+  });
   final VoidCallback? onTap;
   final Channel channel;
+
+  /// The row represents a mention or reply in Messages.
+  final bool hasActivityTarget;
 
   static void showActions(
     BuildContext context,
@@ -68,6 +76,7 @@ class SoloChatTile extends ConsumerWidget {
     final isUnread = ref.watch(
       meUnreadChannelIdsProvider.select((ids) => ids.contains(channel.id)),
     );
+    final canMarkRead = isUnread || hasActivityTarget;
     final pane = ConversationPaneScope.maybeOf(context);
     final selected = pane?.selectedId == channel.id;
     return IosConversationMenuRow(
@@ -76,7 +85,7 @@ class SoloChatTile extends ConsumerWidget {
         channel,
         viewer,
         personal: channel.isPersonalChat(viewer, legacyChannels),
-        isUnread: isUnread,
+        isUnread: canMarkRead,
         nativeSession: session,
       ),
       child: markMessagesRow(
@@ -96,6 +105,7 @@ class SoloChatTile extends ConsumerWidget {
               ),
             Semantics(
               selected: selected,
+              value: hasActivityTarget ? 'Needs your attention' : null,
               child: _MeChatRow(
                 channelId: channel.id,
                 name: channel.name,
@@ -105,7 +115,7 @@ class SoloChatTile extends ConsumerWidget {
                   channel,
                   viewer,
                   personal: channel.isPersonalChat(viewer, legacyChannels),
-                  isUnread: isUnread,
+                  isUnread: canMarkRead,
                 ),
                 onTap:
                     onTap ??
@@ -146,6 +156,7 @@ class _MeChatRow extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final color = channelNavigationForeground(context, unread: isUnread);
+    final messages = MessagesSectionOptions.active(context);
     final working = ref.watch(meWorkingAgentsProvider(channelId));
     final status = working.isEmpty ? '' : ', ${working.join(', ')} working';
     return Semantics(
@@ -171,10 +182,13 @@ class _MeChatRow extends ConsumerWidget {
                 width: Grid.inventoryIconSize,
                 child: Align(
                   alignment: Alignment.centerLeft,
-                  child: Icon(
-                    BuzzIcons.messageCircle,
+                  child: ConversationRowIcon(
+                    glyph: BuzzIcons.messageCircle,
                     size: Grid.inventoryIconSize,
-                    color: navigationRowIconForeground(context),
+                    color: messages && isUnread
+                        ? color
+                        : navigationRowIconForeground(context),
+                    emphasized: messages && isUnread,
                   ),
                 ),
               ),

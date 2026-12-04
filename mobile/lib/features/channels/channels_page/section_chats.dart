@@ -48,6 +48,19 @@ SectionChatContent _watchSectionChats(
     readState: read,
     channelsNotifier: ref.watch(channelsProvider.notifier),
   );
+  if (messages) {
+    final targets = ref.watch(messagesActivityTargetsProvider);
+    final soloUnread = rows.any(solo)
+        ? ref.watch(meUnreadChannelIdsProvider)
+        : const <String>{};
+    ordered.removeWhere((channel) {
+      final id = channel.id;
+      return targets.containsKey(id) ||
+          soloUnread.contains(id) ||
+          highlights.rowUnread.contains(id) ||
+          highlights.attention.contains(id);
+    });
+  }
   final section = key.startsWith('group:')
       ? layout.section(key.substring(6))
       : null;

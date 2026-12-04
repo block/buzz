@@ -11,6 +11,8 @@ import '../channel_sort/channel_sort_storage.dart';
 import '../channel_filter/channel_filter_provider.dart';
 import '../channel_filter/channel_filter_store.dart';
 import '../channels_page/filters.dart';
+import '../channels_page/messages_activity.dart';
+import '../conversation_row_icon.dart';
 
 import 'package:buzz/shared/widgets/feedback_snackbar.dart';
 import 'package:buzz/shared/widgets/adaptive_conversation_pane.dart';
@@ -484,10 +486,20 @@ class _SoloFilterSection extends HookConsumerWidget {
     );
     final sortMode = display.sort ?? sectionSortMode;
     final limit = display.limitFor(manager?.store, group);
+    final targets = display.messages
+        ? ref.watch(messagesActivityTargetsProvider)
+        : const <String, MessagesActivityTarget>{};
+    final sectionChats = chats
+        .where(
+          (c) =>
+              !display.messages ||
+              !(unread.contains(c.id) || targets.containsKey(c.id)),
+        )
+        .toList();
     final orderedChats =
         display.sort != null || sortMode == ChannelSortMode.alpha
-        ? sortChannelsForList(chats.toList(), sortMode)
-        : chats.toList();
+        ? sortChannelsForList(sectionChats, sortMode)
+        : sectionChats;
     for (final chat in orderedChats) {
       final activity = mode == ChannelFilterMode.active
           ? ref
@@ -543,6 +555,12 @@ class _SoloFilterSection extends HookConsumerWidget {
           channels: orderedChats,
           buildDetail: buildDetail,
           liveContent: (routeRef) {
+            final targets = display.messages
+                ? routeRef.watch(messagesActivityTargetsProvider)
+                : const <String, MessagesActivityTarget>{};
+            final unread = display.messages
+                ? routeRef.watch(meUnreadChannelIdsProvider)
+                : const <String>{};
             final organization = routeRef.watch(meGroupsProvider).value;
             final layout = routeRef.watch(sidebarLayoutProvider);
             final list =
@@ -563,7 +581,11 @@ class _SoloFilterSection extends HookConsumerWidget {
               title: label,
               channels: sortChannelsForList(
                 list.where((c) {
-                  if (!c.isMember || c.isArchived || !c.isSoloChat(legacy)) {
+                  if (!c.isMember ||
+                      c.isArchived ||
+                      !c.isSoloChat(legacy) ||
+                      targets.containsKey(c.id) ||
+                      unread.contains(c.id)) {
                     return false;
                   }
                   if (group == 'solo') {
@@ -589,6 +611,9 @@ class _SoloFilterSection extends HookConsumerWidget {
           },
         ),
       );
+    }
+    if (sectionChats.isEmpty && chats.isNotEmpty) {
+      return const SliverToBoxAdapter();
     }
     return MeSection(
       compactHeaderGap: MessagesSectionOptions.active(context),
