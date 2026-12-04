@@ -2212,7 +2212,7 @@ mod postgres_tests {
         let target = test_pubkey();
         let keys = nostr::Keys::generate();
         for (member, role) in [(&admin, "admin"), (&target, "member")] {
-            add_relay_member(&pool, community, member, role, None, &keys)
+            let _ = add_relay_member(&pool, community, member, role, None, &keys)
                 .await
                 .expect("add member");
         }
