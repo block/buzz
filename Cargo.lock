@@ -1573,6 +1573,7 @@ version = "0.1.0"
 dependencies = [
  "buzz-core",
  "buzz-datastore-tracing",
+ "buzz-migration-lint",
  "chrono",
  "futures-util",
  "hex",
@@ -1710,6 +1711,10 @@ dependencies = [
  "tokio",
  "uuid",
 ]
+
+[[package]]
+name = "buzz-migration-lint"
+version = "0.1.0"
 
 [[package]]
 name = "buzz-pair-relay"

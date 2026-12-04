@@ -74,49 +74,6 @@ same per-instance rules, treating unqueried siblings as unknown.
 
 ## Regression evidence
 
-- `desktop/src-tauri/src/commands/profile_presence_tests.rs`: actual command
-  against loopback HTTP; empty success versus auth/rate-limit/storage/malformed
-  response and transport failure, with authenticated kind-20001 requests.
-- `UnifiedAgentsSectionCardTarget.test.mjs`: three card types use one request
-  and one polling observer, reordered while the snapshot is in flight; exact-key
-  live updates, failed warm-cache poll, retry, changed author set and unmount.
-- `agent-availability.spec.ts`: real Agents/Members surfaces request-count check;
-  failure uses the native string rejection shape, not a fabricated success.
-
-- `desktop/src/features/agents/lib/useAgentAvailability.test.mjs`: successful,
-  missing, unavailable, and disconnected presence; lifecycle routing and badges.
-- `desktop/tests/e2e/agent-availability.spec.ts`: deployed/offline profile and
-  card, stopped/Online and Away presence, disabled keyboard/click Start in
-  profile and member menu, restored Offline startup, running-but-Offline,
-  live updates and disconnected-state behavior. Its real hover-popover journey
-  holds the single-key IPC read pending, then distinguishes successful omission
-  and explicit Offline from failed cached Online and disconnection, checking
-  visible badges plus accessible names and screen-reader status text. Restoring
-  the popover's Offline fallback must fail this regression.
-- `desktop/src/features/agents/ui/UnifiedAgentsSectionCardTarget.test.mjs`:
-  mounted persona/custom/unknown cards, exact-key versus other-key presence,
-  Online/Away/offline/missing transitions and actual Start callback activation.
-- `desktop/tests/e2e/agents.spec.ts`: Start badge animation and avatar continuity,
-  runtime-only negative control, then authored Online presence.
-- `desktop/tests/e2e/profile.spec.ts`: created-agent initial Online snapshot and
-  live Offline/Online transitions alongside independent Stop/Start controls.
-- `desktop/tests/e2e/onboarding.spec.ts`: Welcome kickoff stays pending after
-  runtime start alone, then greets the owner and addresses Honey/Pollen only
-  after the scenario publishes their explicit presence. Healthy-team scenarios
-  use `tests/helpers/welcomeTeam.ts`, without changing the product readiness wait.
-
-Mock create/start/stop only model runtime bookkeeping. Scenarios that require
-availability use `__BUZZ_E2E_EMIT_MOCK_PRESENCE__` to seed the snapshot and emit
-kind 20001 with the agent as author. Updating a directory row or posting a chat
-message is not presence. Mock browser tests do not certify native relay TTL,
-provider termination, or substrate health.
-
-- `managedAgentDeletionAvailability.test.mjs`: mounted production Agents and
-  profile deletion hooks through safe mock IPC, including failed/disconnected
-  cached Online **and Offline**, pending, genuine missing/Offline, Online/Away,
-  channel-discovery suspension, unqueried persona siblings, successful in-flight
-  refetch, shutdown failure/ordering/cancel, no-channel and local delegation.
-- `agent-availability.spec.ts`: real profile Delete dialog/action with failed or
-  disconnected cached Online and failed cached Offline. A rejected shutdown
-  retains the record; retry orders shutdown → deletion → membership removal.
-  Genuine Offline preserves no-request deletion. All destructive IPC is mocked.
+The client regression tests for this contract covered the legacy desktop app
+and were removed with it. The desktop app, and its tests, now live in
+[block/buzz-app](https://github.com/block/buzz-app).

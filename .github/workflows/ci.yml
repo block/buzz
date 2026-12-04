@@ -34,7 +34,7 @@ jobs:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
           fetch-depth: 2
-      - uses: cashapp/activate-hermit@cea9af7913204a965fd488637a8d1811bba2e616 # v1
+      - uses: $/.github/actions/setup
       # The first call of each Hermit tool downloads it. A stalled Node download
       # hung the selection step until this job's cap cancelled every gate. One
       # invocation fetches both tools, so its worst case (under 6 minutes)
@@ -74,6 +74,7 @@ jobs:
               - 'deny.toml'
               - '.github/workflows/ci.yml'
               - '.github/workflows/_ci-*.yml'
+              - '.github/actions/**'
               - 'docker-compose.yml'
               - 'docker-compose.ci.yml'
               - 'scripts/run-tests.sh'
@@ -103,6 +104,8 @@ jobs:
             web:
               - '.github/workflows/ci.yml'
               - '.github/workflows/_ci-clients.yml'
+              - '.github/actions/**'
+              - 'scripts/ci-hermit-retry.sh'
               - 'scripts/ci-apt-retry.sh'
               - 'Justfile'
               - 'web/**'
@@ -221,7 +224,7 @@ jobs:
     name: Rust
     needs: [changes]
     if: github.event_name == 'push' || needs.changes.outputs.rust == 'true' || needs.changes.outputs.desktop-rust == 'true'
-    uses: ./.github/workflows/_ci-rust.yml
+    uses: $/.github/workflows/_ci-rust.yml
     with:
       rust: ${{ needs.changes.outputs.rust == 'true' }}
       desktop_rust: ${{ needs.changes.outputs.desktop-rust == 'true' }}
@@ -231,7 +234,7 @@ jobs:
     name: Rust Cross-Compile
     needs: [changes]
     if: github.event_name == 'push' || needs.changes.outputs.rust == 'true'
-    uses: ./.github/workflows/_ci-rust.yml
+    uses: $/.github/workflows/_ci-rust.yml
     with:
       rust: ${{ needs.changes.outputs.rust == 'true' }}
       desktop_rust: ${{ needs.changes.outputs.desktop-rust == 'true' }}
@@ -241,7 +244,7 @@ jobs:
     name: Desktop Domain
     needs: [changes]
     if: github.event_name == 'push' || needs.changes.outputs.desktop == 'true' || needs.changes.outputs.desktop-rust == 'true' || needs.changes.outputs.rust == 'true'
-    uses: ./.github/workflows/_ci-desktop.yml
+    uses: $/.github/workflows/_ci-desktop.yml
     with:
       rust: ${{ needs.changes.outputs.rust == 'true' }}
       desktop: ${{ needs.changes.outputs.desktop == 'true' }}
@@ -251,7 +254,7 @@ jobs:
     name: Relay Artifact Producer
     needs: [changes]
     if: github.event_name == 'push' || needs.changes.outputs.desktop == 'true' || needs.changes.outputs.desktop-rust == 'true' || needs.changes.outputs.rust == 'true'
-    uses: ./.github/workflows/_ci-relay.yml
+    uses: $/.github/workflows/_ci-relay.yml
     with:
       rust: ${{ needs.changes.outputs.rust == 'true' }}
       desktop: ${{ needs.changes.outputs.desktop == 'true' }}
@@ -262,7 +265,7 @@ jobs:
     name: PostgreSQL Domain
     needs: [changes, relay-artifacts-domain]
     if: github.event_name == 'push' || needs.changes.outputs.rust == 'true'
-    uses: ./.github/workflows/_ci-relay.yml
+    uses: $/.github/workflows/_ci-relay.yml
     with:
       rust: ${{ needs.changes.outputs.rust == 'true' }}
       desktop: ${{ needs.changes.outputs.desktop == 'true' }}
@@ -273,7 +276,7 @@ jobs:
     name: Desktop macOS Domain
     needs: [changes]
     if: github.event_name == 'push' || needs.changes.outputs.desktop == 'true' || needs.changes.outputs.desktop-rust == 'true' || needs.changes.outputs.rust == 'true'
-    uses: ./.github/workflows/_ci-desktop-macos.yml
+    uses: $/.github/workflows/_ci-desktop-macos.yml
     with:
       rust: ${{ needs.changes.outputs.rust == 'true' }}
       desktop: ${{ needs.changes.outputs.desktop == 'true' }}
@@ -283,7 +286,7 @@ jobs:
     name: Relay and PostgreSQL
     needs: [changes, relay-artifacts-domain]
     if: github.event_name == 'push' || needs.changes.outputs.desktop == 'true' || needs.changes.outputs.desktop-rust == 'true' || needs.changes.outputs.rust == 'true'
-    uses: ./.github/workflows/_ci-relay.yml
+    uses: $/.github/workflows/_ci-relay.yml
     with:
       rust: ${{ needs.changes.outputs.rust == 'true' }}
       desktop: ${{ needs.changes.outputs.desktop == 'true' }}
@@ -294,7 +297,7 @@ jobs:
     name: Clients
     needs: [changes]
     if: github.event_name == 'push' || needs.changes.outputs.web == 'true' || needs.changes.outputs.mobile == 'true'
-    uses: ./.github/workflows/_ci-clients.yml
+    uses: $/.github/workflows/_ci-clients.yml
     with:
       web: ${{ needs.changes.outputs.web == 'true' }}
       mobile: ${{ needs.changes.outputs.mobile == 'true' }}
@@ -304,7 +307,7 @@ jobs:
     name: Mobile Swift Domain
     needs: [changes]
     if: needs.changes.outputs.mobile == 'true'
-    uses: ./.github/workflows/_ci-clients.yml
+    uses: $/.github/workflows/_ci-clients.yml
     with:
       web: ${{ needs.changes.outputs.web == 'true' }}
       mobile: ${{ needs.changes.outputs.mobile == 'true' }}
@@ -320,13 +323,13 @@ jobs:
   flake-check:
     name: Flake Check
     if: github.event_name == 'pull_request'
-    uses: ./.github/workflows/_ci-flake.yml
+    uses: $/.github/workflows/_ci-flake.yml
 
   security-domain:
     name: Security Domain
     needs: [changes]
     if: github.event_name == 'push' || needs.changes.outputs.rust == 'true'
-    uses: ./.github/workflows/_ci-security.yml
+    uses: $/.github/workflows/_ci-security.yml
     with:
       rust: ${{ needs.changes.outputs.rust == 'true' }}
 

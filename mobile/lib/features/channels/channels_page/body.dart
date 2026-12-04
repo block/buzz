@@ -455,26 +455,31 @@ class _SliverChannelsList extends HookConsumerWidget {
         teamId,
       _ => null,
     };
-    Widget row(Channel channel, String key, [VoidCallback? onTap]) =>
-        isSoloRow(channel)
-        ? SoloChatTile(
-            key: ValueKey(channel.id),
-            channel: channel,
-            hasActivityTarget: targets.containsKey(channel.id),
-            onTap: onTap,
-          )
-        : _ChannelTile(
-            key: ValueKey(channel.id),
-            channel: channel,
-            isUnread: unreadChannelIds.contains(channel.id),
-            boldUnread: rowUnreadChannelIds.contains(channel.id),
-            hasAttention: attentionChannelIds.contains(channel.id),
-            hasActivityTarget: targets.containsKey(channel.id),
-            isMuted: mutedChannelIds.contains(channel.id),
-            currentPubkey: currentPubkey,
-            onTap: onTap ?? () => openFilteredChannel(channel),
-            sectionId: key.startsWith('group:') ? teamIdOf(key) : null,
-          );
+    Widget row(Channel channel, String key, [VoidCallback? onTap]) {
+      final unreadThread =
+          targets[channel.id]?.section == MessagesActivitySection.threads;
+      return isSoloRow(channel)
+          ? SoloChatTile(
+              key: ValueKey(channel.id),
+              channel: channel,
+              hasActivityTarget: targets.containsKey(channel.id),
+              unreadThread: unreadThread,
+              onTap: onTap,
+            )
+          : _ChannelTile(
+              key: ValueKey(channel.id),
+              channel: channel,
+              isUnread: unreadChannelIds.contains(channel.id),
+              boldUnread:
+                  unreadThread || rowUnreadChannelIds.contains(channel.id),
+              hasAttention: attentionChannelIds.contains(channel.id),
+              hasActivityTarget: targets.containsKey(channel.id),
+              isMuted: mutedChannelIds.contains(channel.id),
+              currentPubkey: currentPubkey,
+              onTap: onTap ?? () => openFilteredChannel(channel),
+              sectionId: key.startsWith('group:') ? teamIdOf(key) : null,
+            );
+    }
 
     // [layoutId] keys the workspace's saved filter; it differs from the Team
     // section's ID when a Solo project shares that ID.

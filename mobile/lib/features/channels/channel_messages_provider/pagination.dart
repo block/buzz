@@ -28,6 +28,98 @@ extension _ChannelHistoryPagination on ChannelMessagesNotifier {
     },
   );
 
+  void _releaseDeepLinkHolds(Iterable<String> eventIds) {
+    for (final id in eventIds.toSet()) {
+      final holds = (_deepLinkHolds[id] ?? 0) - 1;
+      if (holds > 0) {
+        _deepLinkHolds[id] = holds;
+      } else if (_deepLinkHolds.remove(id) != null) {
+        _deepLinkEvents.remove(id);
+      }
+    }
+  }
+
+  /// Reads targets [ids], joining a read already in flight for any of them.
+  Future<void> _readDeepLinkEvents(Set<String> ids) async {
+    final joined = ids.where(_deepLinkReads.containsKey).toSet();
+    final shared = {for (final id in joined) _deepLinkReads[id]!};
+    final own = ids.difference(joined);
+    var sharedFailed = false;
+    await Future.wait([
+      if (own.isNotEmpty) _startDeepLinkRead(own),
+      for (final read in shared)
+        read.catchError((Object _) {
+          sharedFailed = true;
+        }),
+    ]);
+    if (!sharedFailed || !_summaryMounted || _accessDenial != null) return;
+    // A joined read's deadline may have started before this call joined, so
+    // read the targets still held and missing once more. Another joiner's
+    // retry, or any read started since, began after the failure: share it.
+    final missing = {
+      for (final id in joined)
+        if (_deepLinkHolds.containsKey(id) && !_deepLinkEvents.containsKey(id))
+          id,
+    };
+    final retry = missing.where((id) => !_deepLinkReads.containsKey(id));
+    await Future.wait([
+      if (retry.isNotEmpty) _startDeepLinkRead(retry.toSet()),
+      for (final read in {for (final id in missing) ?_deepLinkReads[id]})
+        read.catchError((Object _) {}),
+    ]);
+  }
+
+  /// Starts one read of [ids] that later callers can join until it ends.
+  Future<void> _startDeepLinkRead(Set<String> ids) {
+    late final Future<void> read;
+    read = _pinDeepLinkEvents(ids).whenComplete(
+      () => _deepLinkReads.removeWhere((_, value) => identical(value, read)),
+    );
+    _deepLinkReads.addAll({for (final id in ids) id: read});
+    return read;
+  }
+
+  /// Reads targets [ids] by ID and pins those still held, publishing once.
+  Future<void> _pinDeepLinkEvents(Set<String> ids) async {
+    final events = await _summarySession.fetchHistory(
+      NostrFilter(
+        kinds: EventKind.channelTimelineContentKinds,
+        ids: ids.toList(),
+        limit: ids.length,
+      ),
+    );
+    // The session holds a read sent while disconnected and answers it after
+    // authentication, past the connect's re-init. Only a denial retires it.
+    if (!_summaryMounted || _accessDenial != null) return;
+    final pinned = [
+      for (final event in events)
+        if (event.channelId == channelId &&
+            _deepLinkHolds.containsKey(event.id))
+          _deepLinkEvents[event.id] = event,
+    ];
+    // Let the initial history load publish the complete timeline once it
+    // finishes, and keep a failed load's Retry: a target-only list would
+    // spend the one-shot jump against a provisional ordering.
+    if (pinned.isEmpty || _initInFlight || _historyState.hasError) return;
+    final merged = _withDeepLinkEvents(
+      _historyState.value ?? _lastKnownMessages ?? const [],
+    );
+    _lastKnownMessages = merged;
+    _reconcileRetainedSummaryPayloads(pinned);
+    _historyState = AsyncData(merged);
+  }
+
+  bool _isDetachedTarget(String eventId) {
+    final event = _deepLinkEvents[eventId];
+    final floor = _usingChannelWindow
+        ? channelWindowFloor(_windowStore)
+        : _legacyHistoryCursor;
+    return event != null &&
+        floor != null &&
+        !_reachedOldest &&
+        isOlderThanChannelCursor(event, floor);
+  }
+
   Future<bool> _fetchOlder() async {
     if (_reachedOldest || _initInFlight || _accessDenial != null) return false;
     final initVersion = _initVersion;
