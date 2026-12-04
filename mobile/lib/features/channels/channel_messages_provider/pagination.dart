@@ -54,13 +54,19 @@ extension _ChannelHistoryPagination on ChannelMessagesNotifier {
     ]);
     if (!sharedFailed || !_summaryMounted || _accessDenial != null) return;
     // A joined read's deadline may have started before this call joined, so
-    // read the targets still held and missing once more, on its own.
+    // read the targets still held and missing once more. Another joiner's
+    // retry, or any read started since, began after the failure: share it.
     final missing = {
       for (final id in joined)
         if (_deepLinkHolds.containsKey(id) && !_deepLinkEvents.containsKey(id))
           id,
     };
-    if (missing.isNotEmpty) await _startDeepLinkRead(missing);
+    final retry = missing.where((id) => !_deepLinkReads.containsKey(id));
+    await Future.wait([
+      if (retry.isNotEmpty) _startDeepLinkRead(retry.toSet()),
+      for (final read in {for (final id in missing) ?_deepLinkReads[id]})
+        read.catchError((Object _) {}),
+    ]);
   }
 
   /// Starts one read of [ids] that later callers can join until it ends.

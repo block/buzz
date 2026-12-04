@@ -83,8 +83,17 @@ void main() {
       targetsAwaitWindow: true,
     );
 
-    // A cold open of a recent hit waits for the window, which holds it.
+    // A cold open of a recent hit waits for the window, which holds it,
+    // through a failed first load and its Retry.
+    relay.failQuery(
+      (filter) => filter['top_level'] == true,
+      body: '{"error":"query timed out"}',
+    );
     await show(hit(recentHit));
+    await tester.pumpAndSettle();
+    expect(find.text('Failed to load messages'), findsOneWidget);
+    expect(idReads(), 0);
+    await tester.tap(find.text('Retry'));
     await tester.pumpAndSettle();
     expect(find.text('recent hit'), findsOneWidget);
     expect(idReads(), 0);

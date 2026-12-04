@@ -1664,8 +1664,8 @@ void main() {
     expect(notifier.isDetachedTarget(closed), isFalse);
   });
 
-  test('pages opening one target share its read, and a page that joined '
-      'a failed read reads it once more on its own', () async {
+  test('pages opening one target share its read, and pages that joined '
+      'a failed read share one more', () async {
     final target = _paddedId('a10');
     final relaySession = _RecordingRelaySessionNotifier(
       queryResults: [olderWindow()],
@@ -1682,28 +1682,25 @@ void main() {
         .length;
 
     final first = notifier.loadEventsById([target]);
-    final second = notifier.loadEventsById([target]);
-    final third = notifier.loadEventsById([target]);
+    final joiners = [
+      for (var tap = 0; tap < 3; tap++) notifier.loadEventsById([target]),
+    ];
     await _pumpEventQueue();
     expect(idReads(), 1);
     // The first read may have used up its deadline before the others
-    // joined it, so each reads again once, on its own deadline, rather than
-    // joining another read that may share the fate.
+    // joined it, so they read once more, on a fresh deadline, together.
     relaySession.failTargetHistory(Exception('timed out'));
     await expectLater(first, throwsException);
     await _pumpEventQueue();
-    expect(idReads(), 3);
-    relaySession.failTargetHistory(Exception('timed out'));
-    await expectLater(second, throwsException);
-    // The failed read leaves the third's read registered, so a new page
-    // joins it rather than sending a fourth.
-    final fourth = notifier.loadEventsById([target]);
+    expect(idReads(), 2);
+    // A new page joins that read rather than sending a third.
+    final later = notifier.loadEventsById([target]);
     await _pumpEventQueue();
-    expect(idReads(), 3);
+    expect(idReads(), 2);
     relaySession.completeTargetHistory([_event(id: target, createdAt: 10)]);
-    await Future.wait([third, fourth]);
+    await Future.wait([...joiners, later]);
     expect(notifier.isDetachedTarget(target), isTrue);
-    expect(idReads(), 3);
+    expect(idReads(), 2);
 
     // A finished read is not joined: a target it did not return is read
     // afresh on the next open.
@@ -1714,7 +1711,7 @@ void main() {
     await lost;
     final reopen = notifier.loadEventsById([missing]);
     await _pumpEventQueue();
-    expect(idReads(), 5);
+    expect(idReads(), 4);
     relaySession.completeTargetHistory([_event(id: missing, createdAt: 20)]);
     await reopen;
     expect(notifier.isDetachedTarget(missing), isTrue);

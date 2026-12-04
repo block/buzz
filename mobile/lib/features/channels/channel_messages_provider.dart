@@ -143,9 +143,10 @@ class ChannelMessagesNotifier extends Notifier<AsyncValue<List<NostrEvent>>>
   bool get isCatchingUp => _initInFlight && hasLoadedMessages;
 
   /// Whether a read of the newest window is running or still to come, as
-  /// while offline or before a detached chat rebuilds.
+  /// while offline, before a detached chat rebuilds or behind Retry.
   bool get windowRefreshDue =>
       _initInFlight ||
+      state.hasError ||
       _liveDetached ||
       ref.read(relaySessionProvider).status != SessionStatus.connected;
 
