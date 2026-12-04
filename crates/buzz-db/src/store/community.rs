@@ -770,6 +770,7 @@ impl Db {
     /// Required creation needs issuers.
     ///
     /// Scope: [`Scope::Fleet`].
+    #[allow(clippy::too_many_arguments)]
     #[datastore_span(
         name = "create_community_with_owner_and_nip_fi_policy",
         system = "postgresql"
