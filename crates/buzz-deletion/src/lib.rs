@@ -2269,6 +2269,7 @@ fn print_json(value: &impl Serialize) -> Result<()> {
 #[cfg(test)]
 mod postgres_tests {
     use super::*;
+    use buzz_db::Scope;
 
     #[test]
     fn submit_host_prefers_explicit_host() {
@@ -2537,7 +2538,7 @@ mod postgres_tests {
         let store = db.deletion_store();
         let host = format!("{prefix}-{}.example", Uuid::new_v4().simple());
         let community = db
-            .ensure_configured_community(&host)
+            .ensure_configured_community(Scope::Fleet, &host)
             .await
             .expect("create deletion engine test community");
         let request = store
@@ -2611,14 +2612,14 @@ mod postgres_tests {
         let host = format!("{prefix}-{}.example", Uuid::new_v4().simple());
         let owner = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
         let buzz_db::CreateCommunityWithOwnerResult::Created(community) = db
-            .create_community_with_owner(&host, &owner, &nostr::Keys::generate())
+            .create_community_with_owner(Scope::Fleet, &host, &owner, &nostr::Keys::generate())
             .await
             .map(|write| write.outcome)
             .expect("create owner preparation community")
         else {
             panic!("expected fresh owner preparation community")
         };
-        db.archive_community_owned_by(&host, &owner, "protected.example")
+        db.archive_community_owned_by(Scope::Fleet, &host, &owner, "protected.example")
             .await
             .expect("archive owner preparation community")
             .expect("owned community");
@@ -2686,7 +2687,7 @@ mod postgres_tests {
             owner_preparation_fixture("owner-preparation-dispatch").await;
         let approved_host = format!("approved-{}.example", Uuid::new_v4().simple());
         let approved_community = db
-            .ensure_configured_community(&approved_host)
+            .ensure_configured_community(Scope::Fleet, &approved_host)
             .await
             .expect("create approved community");
         let approved = services
@@ -2772,7 +2773,7 @@ mod postgres_tests {
         let (db, services, claim, inventory) =
             claimed_owner_preparation("owner-preparation-success").await;
         let operator_host = format!("manual-{}.example", Uuid::new_v4().simple());
-        db.ensure_configured_community(&operator_host)
+        db.ensure_configured_community(Scope::Fleet, &operator_host)
             .await
             .expect("create manual community");
         let manual = services
@@ -3044,9 +3045,14 @@ mod postgres_tests {
         )
         .expect("decode frozen inventory");
 
-        db.add_to_allowlist(claim.request.community_id, &[0x41; 32], &[0x42; 32], None)
-            .await
-            .expect("post-inventory serving write");
+        db.add_to_allowlist(
+            Scope::Home(claim.request.community_id),
+            &[0x41; 32],
+            &[0x42; 32],
+            None,
+        )
+        .await
+        .expect("post-inventory serving write");
         let live = services
             .store
             .inventory_schema(claim.request.community_id)
@@ -3530,10 +3536,10 @@ mod postgres_tests {
         let services = services_with_infra(services);
         let target = *claim.request.community_id.as_uuid();
         let bystander = *db
-            .ensure_configured_community(&format!(
-                "deletion-bystander-{}.example",
-                Uuid::new_v4().simple()
-            ))
+            .ensure_configured_community(
+                Scope::Fleet,
+                &format!("deletion-bystander-{}.example", Uuid::new_v4().simple()),
+            )
             .await
             .expect("bystander community")
             .id
@@ -3782,10 +3788,10 @@ mod postgres_tests {
             db.migrate().await.expect("migrate serving guard test DB");
         }
         let community = db
-            .ensure_configured_community(&format!(
-                "serving-guard-{}.example",
-                Uuid::new_v4().simple()
-            ))
+            .ensure_configured_community(
+                Scope::Fleet,
+                &format!("serving-guard-{}.example", Uuid::new_v4().simple()),
+            )
             .await
             .expect("create test community")
             .id;

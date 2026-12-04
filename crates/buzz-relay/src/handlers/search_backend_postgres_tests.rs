@@ -116,7 +116,7 @@ impl Fixture {
         let id = self
             .state
             .db
-            .ensure_configured_community(&host)
+            .ensure_configured_community(Scope::Fleet, &host)
             .await
             .expect("ensure community")
             .id;
@@ -900,7 +900,7 @@ async fn outbox_gauges_follow_a_paused_and_resumed_indexer() {
     // Paused indexer: two queued changes, the older from 90 s ago.
     let db = buzz_db::Db::from_pool(pool.clone());
     let community = *db
-        .ensure_configured_community("outbox-gauges.local")
+        .ensure_configured_community(Scope::Fleet, "outbox-gauges.local")
         .await
         .expect("community")
         .id

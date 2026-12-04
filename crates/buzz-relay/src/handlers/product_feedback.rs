@@ -1,5 +1,6 @@
 //! Product-feedback event validation and sidecar persistence.
 
+use buzz_db::Scope;
 use std::sync::Arc;
 
 use buzz_core::tenant::TenantContext;
@@ -41,7 +42,7 @@ pub async fn handle(
     state
         .db
         .insert_product_feedback(
-            tenant.community(),
+            Scope::Home(tenant.community()),
             NewProductFeedback {
                 event_id: event.id.as_bytes(),
                 submitter_pubkey: &event.pubkey.to_bytes(),

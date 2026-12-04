@@ -41,7 +41,7 @@ async fn private_dm_snapshot_cleanup_checks_subject_signer_and_resumes_without_s
     let (db, community, channel, alice, bob) = setup().await;
     let relay = Keys::generate();
     let agent = Keys::generate();
-    db.ensure_user(community, agent.public_key().as_bytes())
+    db.ensure_user(Scope::Home(community), agent.public_key().as_bytes())
         .await
         .unwrap();
     sqlx::query("UPDATE users SET agent_owner_pubkey=$2 WHERE community_id=$1 AND pubkey=$3")
@@ -52,7 +52,10 @@ async fn private_dm_snapshot_cleanup_checks_subject_signer_and_resumes_without_s
         .await
         .unwrap();
     let other = db
-        .ensure_configured_community(&format!("private-state-{}.example", Uuid::new_v4()))
+        .ensure_configured_community(
+            Scope::Fleet,
+            &format!("private-state-{}.example", Uuid::new_v4()),
+        )
         .await
         .unwrap()
         .id;

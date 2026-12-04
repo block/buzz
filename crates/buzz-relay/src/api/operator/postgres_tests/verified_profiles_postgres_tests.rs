@@ -71,6 +71,7 @@ mod postgres_tests {
         let community = state
             .db
             .create_community_with_owner_and_nip_fi_policy(
+                buzz_db::Scope::Fleet,
                 TEST_HOST,
                 &member.public_key().to_hex(),
                 &[TEST_ISSUER.to_owned()],
@@ -139,7 +140,10 @@ mod postgres_tests {
 
         let before_member = state
             .db
-            .get_relay_member(community, &member.public_key().to_hex())
+            .get_relay_member(
+                buzz_db::Scope::Home(community),
+                &member.public_key().to_hex(),
+            )
             .await
             .unwrap()
             .unwrap()
@@ -204,7 +208,10 @@ mod postgres_tests {
         assert_eq!(
             state
                 .db
-                .get_relay_member(community, &member.public_key().to_hex())
+                .get_relay_member(
+                    buzz_db::Scope::Home(community),
+                    &member.public_key().to_hex()
+                )
                 .await
                 .unwrap()
                 .unwrap()
@@ -391,7 +398,10 @@ mod postgres_tests {
         assert_eq!(result["status"], "not_written");
         assert!(state
             .db
-            .get_relay_member(community, &outsider.public_key().to_hex())
+            .get_relay_member(
+                buzz_db::Scope::Home(community),
+                &outsider.public_key().to_hex()
+            )
             .await
             .unwrap()
             .is_none());

@@ -1547,7 +1547,7 @@ async fn validate_edit_ownership(
         // Allow the owning human to edit messages authored by their agent.
         let is_owner = state
             .db
-            .is_agent_owner(community_id, &author, &actor)
+            .is_agent_owner(buzz_db::Scope::Home(community_id), &author, &actor)
             .await
             .map_err(|e| format!("db error checking agent ownership: {e}"))?;
         if !is_owner {
@@ -2406,7 +2406,11 @@ async fn author_type_label(
     let is_agent = match cached {
         Some(v) => v,
         None => {
-            let v = match state.db.get_agent_channel_policy(key.0, &key.1).await {
+            let v = match state
+                .db
+                .get_agent_channel_policy(buzz_db::Scope::Home(key.0), &key.1)
+                .await
+            {
                 Ok(Some((_, owner))) => owner.is_some(),
                 Ok(None) | Err(_) => false,
             };
@@ -3091,7 +3095,11 @@ async fn ingest_event_inner(
         // remove_relay_member handles both the NotFound and IsOwner cases atomically.
         let write = state
             .db
-            .remove_relay_member(tenant.community(), &sender_hex, &state.relay_keypair)
+            .remove_relay_member(
+                buzz_db::Scope::Home(tenant.community()),
+                &sender_hex,
+                &state.relay_keypair,
+            )
             .await
             .map_err(|e| IngestError::Internal(format!("database error: {e}")))?;
 
@@ -3301,7 +3309,11 @@ async fn ingest_event_inner(
         let owner_bytes = hex::decode(owner_hex).expect("hex validated above");
         let is_owner = state
             .db
-            .is_agent_owner(tenant.community(), &agent_bytes, &owner_bytes)
+            .is_agent_owner(
+                buzz_db::Scope::Home(tenant.community()),
+                &agent_bytes,
+                &owner_bytes,
+            )
             .await
             .map_err(|e| {
                 IngestError::Internal(format!(
@@ -4383,14 +4395,14 @@ mod postgres_tests {
         let host = format!("emoji-entry-{}.test", Uuid::new_v4().simple());
         let community = state
             .db
-            .ensure_configured_community(&host)
+            .ensure_configured_community(buzz_db::Scope::Fleet, &host)
             .await
             .expect("community")
             .id;
         for k in keys {
             state
                 .db
-                .ensure_user(community, k.public_key().as_bytes())
+                .ensure_user(buzz_db::Scope::Home(community), k.public_key().as_bytes())
                 .await
                 .expect("ensure user");
         }
@@ -4688,7 +4700,7 @@ mod postgres_tests {
 
         let host = format!("lane3-fence-{}.example", Uuid::new_v4().simple());
         let community = db
-            .ensure_configured_community(&host)
+            .ensure_configured_community(buzz_db::Scope::Fleet, &host)
             .await
             .expect("community")
             .id;
@@ -6864,7 +6876,7 @@ mod postgres_tests {
         // ── Provision a fresh community so the deletion fence allows writes ──
         let host = format!("canvas-ts-guard-{}.test", Uuid::new_v4().simple());
         let community = db
-            .ensure_configured_community(&host)
+            .ensure_configured_community(buzz_db::Scope::Fleet, &host)
             .await
             .expect("ensure community")
             .id;
@@ -7227,7 +7239,7 @@ mod postgres_tests {
             let host = format!("archive-lookup-{}.test", Uuid::new_v4().simple());
             let community = healthy
                 .db
-                .ensure_configured_community(&host)
+                .ensure_configured_community(buzz_db::Scope::Fleet, &host)
                 .await
                 .map_err(|e| sqlx::Error::Protocol(e.to_string()))?
                 .id;
@@ -7343,7 +7355,7 @@ mod postgres_tests {
             let host = format!("artifact-move-{}.test", Uuid::new_v4().simple());
             let community = healthy
                 .db
-                .ensure_configured_community(&host)
+                .ensure_configured_community(buzz_db::Scope::Fleet, &host)
                 .await
                 .map_err(db_err)?
                 .id;
@@ -7445,7 +7457,7 @@ mod postgres_tests {
         let host = format!("canvas-cas-wiring-{}.test", Uuid::new_v4().simple());
         let community = state
             .db
-            .ensure_configured_community(&host)
+            .ensure_configured_community(buzz_db::Scope::Fleet, &host)
             .await
             .expect("ensure community")
             .id;
@@ -7577,7 +7589,7 @@ mod postgres_tests {
         let host = format!("scoped-deletion-{}.test", Uuid::new_v4().simple());
         let community = state
             .db
-            .ensure_configured_community(&host)
+            .ensure_configured_community(buzz_db::Scope::Fleet, &host)
             .await
             .expect("ensure community")
             .id;
@@ -7745,6 +7757,7 @@ mod postgres_tests {
             .state
             .db
             .publish_verified_profile(
+                buzz_db::Scope::Home(f.tenant.community()),
                 ProfileVerification {
                     community: f.tenant.community(),
                     issuer: "https://issuer.test",
@@ -7860,7 +7873,7 @@ mod postgres_tests {
             let host = format!("{label}-{}.test", Uuid::new_v4().simple());
             let community = state
                 .db
-                .ensure_configured_community(&host)
+                .ensure_configured_community(buzz_db::Scope::Fleet, &host)
                 .await
                 .expect("ensure community")
                 .id;
@@ -8180,7 +8193,7 @@ mod postgres_tests {
         let host = format!("{label}-{}.test", Uuid::new_v4().simple());
         let community = state
             .db
-            .ensure_configured_community(&host)
+            .ensure_configured_community(buzz_db::Scope::Fleet, &host)
             .await
             .expect("ensure community")
             .id;
@@ -8188,14 +8201,17 @@ mod postgres_tests {
         for keys in [&owner, &agent] {
             state
                 .db
-                .ensure_user(community, keys.public_key().as_bytes())
+                .ensure_user(
+                    buzz_db::Scope::Home(community),
+                    keys.public_key().as_bytes(),
+                )
                 .await
                 .expect("ensure user");
         }
         assert!(state
             .db
             .set_agent_owner(
-                community,
+                buzz_db::Scope::Home(community),
                 agent.public_key().as_bytes(),
                 owner.public_key().as_bytes(),
             )
@@ -8224,7 +8240,7 @@ mod postgres_tests {
         state
             .db
             .timeout_community_member(
-                tenant.community(),
+                buzz_db::Scope::Home(tenant.community()),
                 owner.public_key().as_bytes(),
                 owner.public_key().as_bytes(),
                 Utc::now() + chrono::Duration::hours(1),
@@ -8278,7 +8294,13 @@ mod postgres_tests {
         let owner_bytes = owner.public_key().to_bytes();
         state
             .db
-            .ban_community_member(tenant.community(), &owner_bytes, &owner_bytes, None, None)
+            .ban_community_member(
+                buzz_db::Scope::Home(tenant.community()),
+                &owner_bytes,
+                &owner_bytes,
+                None,
+                None,
+            )
             .await
             .expect("ban owner");
 
@@ -8299,7 +8321,11 @@ mod postgres_tests {
 
         state
             .db
-            .unban_community_member(tenant.community(), &owner_bytes, &owner_bytes)
+            .unban_community_member(
+                buzz_db::Scope::Home(tenant.community()),
+                &owner_bytes,
+                &owner_bytes,
+            )
             .await
             .expect("unban owner");
         // As the unban command does: drops the community's rows, the
@@ -8321,7 +8347,13 @@ mod postgres_tests {
         let owner_bytes = owner.public_key().to_bytes();
         state
             .db
-            .ban_community_member(tenant.community(), &owner_bytes, &owner_bytes, None, None)
+            .ban_community_member(
+                buzz_db::Scope::Home(tenant.community()),
+                &owner_bytes,
+                &owner_bytes,
+                None,
+                None,
+            )
             .await
             .expect("ban owner");
 
@@ -8350,7 +8382,11 @@ mod postgres_tests {
 
         state
             .db
-            .unban_community_member(tenant.community(), &owner_bytes, &owner_bytes)
+            .unban_community_member(
+                buzz_db::Scope::Home(tenant.community()),
+                &owner_bytes,
+                &owner_bytes,
+            )
             .await
             .expect("unban owner");
         // As the unban command does on its own pod.
@@ -8384,7 +8420,7 @@ mod postgres_tests {
         let host = format!("{label}-{}.test", Uuid::new_v4().simple());
         let community = state
             .db
-            .ensure_configured_community(&host)
+            .ensure_configured_community(buzz_db::Scope::Fleet, &host)
             .await
             .expect("ensure community")
             .id;
@@ -8392,7 +8428,7 @@ mod postgres_tests {
         state
             .db
             .add_relay_member(
-                community,
+                buzz_db::Scope::Home(community),
                 &owner.public_key().to_hex(),
                 "member",
                 None,
@@ -8456,7 +8492,7 @@ mod postgres_tests {
         assert!(state
             .db
             .is_agent_owner(
-                tenant.community(),
+                buzz_db::Scope::Home(tenant.community()),
                 agent.public_key().as_bytes(),
                 owner.public_key().as_bytes()
             )
@@ -8466,7 +8502,7 @@ mod postgres_tests {
         state
             .db
             .remove_relay_member(
-                tenant.community(),
+                buzz_db::Scope::Home(tenant.community()),
                 &owner.public_key().to_hex(),
                 &nostr::Keys::generate(),
             )
@@ -8496,7 +8532,7 @@ mod postgres_tests {
         state
             .db
             .timeout_community_member(
-                tenant.community(),
+                buzz_db::Scope::Home(tenant.community()),
                 owner.public_key().as_bytes(),
                 owner.public_key().as_bytes(),
                 Utc::now() + chrono::Duration::hours(1),
@@ -8529,7 +8565,7 @@ mod postgres_tests {
             state
                 .db
                 .add_relay_member(
-                    tenant.community(),
+                    buzz_db::Scope::Home(tenant.community()),
                     &agent.public_key().to_hex(),
                     "member",
                     None,
@@ -8541,7 +8577,13 @@ mod postgres_tests {
             let owner_bytes = owner.public_key().to_bytes();
             state
                 .db
-                .ban_community_member(tenant.community(), &owner_bytes, &owner_bytes, None, None)
+                .ban_community_member(
+                    buzz_db::Scope::Home(tenant.community()),
+                    &owner_bytes,
+                    &owner_bytes,
+                    None,
+                    None,
+                )
                 .await
                 .expect("ban owner");
 
@@ -8571,14 +8613,17 @@ mod postgres_tests {
         for keys in [&agent, &prior] {
             state
                 .db
-                .ensure_user(tenant.community(), keys.public_key().as_bytes())
+                .ensure_user(
+                    buzz_db::Scope::Home(tenant.community()),
+                    keys.public_key().as_bytes(),
+                )
                 .await
                 .expect("ensure user");
         }
         assert!(state
             .db
             .set_agent_owner(
-                tenant.community(),
+                buzz_db::Scope::Home(tenant.community()),
                 agent.public_key().as_bytes(),
                 prior.public_key().as_bytes(),
             )
@@ -8731,7 +8776,7 @@ mod postgres_tests {
         state
             .db
             .ban_community_member(
-                community,
+                buzz_db::Scope::Home(community),
                 owner.public_key().as_bytes(),
                 bystander.public_key().as_bytes(),
                 None,

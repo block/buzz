@@ -3019,7 +3019,7 @@ pub async fn workflow_webhook(
 
     let workflow = state
         .db
-        .get_workflow(community_id, id)
+        .get_workflow(Scope::Community(community_id), id)
         .await
         .map_err(|_| not_found("workflow not found"))?;
 
@@ -3104,7 +3104,7 @@ pub async fn workflow_webhook(
     let run_id = state
         .db
         .create_workflow_run(
-            community_id,
+            workflow.scope(),
             id,
             None,
             trigger_ctx_json.as_ref(),
@@ -3117,6 +3117,7 @@ pub async fn workflow_webhook(
     let engine = Arc::clone(&state.workflow_engine);
     let db = state.db.clone();
     let def_value = workflow.definition.clone();
+    let workflow_scope = workflow.scope();
     let trigger_ctx_clone = trigger_ctx.clone();
     tokio::spawn(async move {
         let def: buzz_workflow::WorkflowDef = match serde_json::from_value(def_value) {
@@ -3125,7 +3126,7 @@ pub async fn workflow_webhook(
                 tracing::error!("webhook: failed to parse definition: {e}");
                 if let Err(db_err) = db
                     .update_workflow_run(
-                        community_id,
+                        workflow_scope,
                         run_id,
                         buzz_db::workflow::RunStatus::Failed,
                         0,
@@ -3428,7 +3429,7 @@ pub async fn moderation_reports(
     match state
         .db
         .list_moderation_reports(
-            tenant.community(),
+            Scope::Home(tenant.community()),
             q.status.as_deref(),
             clamp_limit(q.limit),
         )
@@ -3468,7 +3469,7 @@ pub async fn moderation_audit(
     };
     match state
         .db
-        .list_moderation_actions(tenant.community(), clamp_limit(q.limit))
+        .list_moderation_actions(Scope::Home(tenant.community()), clamp_limit(q.limit))
         .await
     {
         Ok(rows) => Json(Value::Array(rows.iter().map(action_json).collect())).into_response(),
@@ -3491,7 +3492,7 @@ pub async fn moderation_restricted(
         };
     match state
         .db
-        .list_community_restrictions(tenant.community())
+        .list_community_restrictions(Scope::Home(tenant.community()))
         .await
     {
         Ok(rows) => Json(Value::Array(rows.iter().map(ban_json).collect())).into_response(),
@@ -5327,21 +5328,20 @@ pub(crate) mod postgres_tests {
         let host = format!("channelless-{}.local", uuid::Uuid::new_v4().simple());
         let community = state
             .db
-            .ensure_configured_community(&host)
+            .ensure_configured_community(Scope::Fleet, &host)
             .await
             .expect("ensure community")
             .id;
         let owner = Keys::generate();
         state
             .db
-            .ensure_user(community, owner.public_key().as_bytes())
+            .ensure_user(Scope::Home(community), owner.public_key().as_bytes())
             .await
             .expect("ensure user");
         let workflow = state
             .db
             .create_workflow(
-                community,
-                None,
+                Scope::Home(community),
                 owner.public_key().as_bytes(),
                 "channelless",
                 "{}",
@@ -5427,7 +5427,7 @@ pub(crate) mod postgres_tests {
         // Provision a fresh community so bind_community succeeds.
         let host = {
             let h = format!("bridge-test-{}.local", uuid::Uuid::new_v4().simple());
-            rt.block_on(state.db.ensure_configured_community(&h))
+            rt.block_on(state.db.ensure_configured_community(Scope::Fleet, &h))
                 .expect("ensure community");
             h
         };
@@ -5482,7 +5482,7 @@ pub(crate) mod postgres_tests {
 
         let host = {
             let h = format!("bridge-test-{}.local", uuid::Uuid::new_v4().simple());
-            rt.block_on(state.db.ensure_configured_community(&h))
+            rt.block_on(state.db.ensure_configured_community(Scope::Fleet, &h))
                 .expect("ensure community");
             h
         };
@@ -5557,7 +5557,7 @@ pub(crate) mod postgres_tests {
                 "canvas-ingest-wiring-{}.local",
                 uuid::Uuid::new_v4().simple()
             );
-            rt.block_on(state.db.ensure_configured_community(&h))
+            rt.block_on(state.db.ensure_configured_community(Scope::Fleet, &h))
                 .expect("ensure community");
             h
         };
@@ -5649,7 +5649,7 @@ pub(crate) mod postgres_tests {
             let h = format!("canvas-cas-409-wiring-{}.local", Uuid::new_v4().simple());
             let community = state
                 .db
-                .ensure_configured_community(&h)
+                .ensure_configured_community(Scope::Fleet, &h)
                 .await
                 .expect("ensure community");
             let creator_keys = Keys::generate();
@@ -5779,7 +5779,7 @@ pub(crate) mod postgres_tests {
         let host = format!("window-aux-bound-{}.local", uuid::Uuid::new_v4().simple());
         let community = state
             .db
-            .ensure_configured_community(&host)
+            .ensure_configured_community(Scope::Fleet, &host)
             .await
             .expect("ensure community");
         let author = Keys::generate();
@@ -6022,7 +6022,7 @@ pub(crate) mod postgres_tests {
 
         let host = {
             let h = format!("bridge-attr-{}.local", uuid::Uuid::new_v4().simple());
-            rt.block_on(state.db.ensure_configured_community(&h))
+            rt.block_on(state.db.ensure_configured_community(Scope::Fleet, &h))
                 .expect("ensure community");
             h
         };
@@ -6074,7 +6074,7 @@ pub(crate) mod postgres_tests {
 
         let host = {
             let h = format!("bridge-attr-{}.local", uuid::Uuid::new_v4().simple());
-            rt.block_on(state.db.ensure_configured_community(&h))
+            rt.block_on(state.db.ensure_configured_community(Scope::Fleet, &h))
                 .expect("ensure community");
             h
         };
@@ -6479,7 +6479,7 @@ pub(crate) mod postgres_tests {
         let host = format!("auth-line-{}.local", uuid::Uuid::new_v4().simple());
         state
             .db
-            .ensure_configured_community(&host)
+            .ensure_configured_community(Scope::Fleet, &host)
             .await
             .expect("ensure community");
         host
@@ -6522,7 +6522,7 @@ pub(crate) mod postgres_tests {
         let host = format!("owner-query-{}.local", uuid::Uuid::new_v4().simple());
         let community = state
             .db
-            .ensure_configured_community(&host)
+            .ensure_configured_community(Scope::Fleet, &host)
             .await
             .expect("ensure community")
             .id;
@@ -6571,7 +6571,7 @@ pub(crate) mod postgres_tests {
         assert!(state
             .db
             .is_agent_owner(
-                community,
+                Scope::Home(community),
                 agent.public_key().as_bytes(),
                 owner.public_key().as_bytes()
             )
@@ -6594,14 +6594,14 @@ pub(crate) mod postgres_tests {
         for keys in [&conflicted, &other_owner] {
             state
                 .db
-                .ensure_user(community, keys.public_key().as_bytes())
+                .ensure_user(Scope::Home(community), keys.public_key().as_bytes())
                 .await
                 .expect("ensure user");
         }
         assert!(state
             .db
             .set_agent_owner(
-                community,
+                Scope::Home(community),
                 conflicted.public_key().as_bytes(),
                 other_owner.public_key().as_bytes(),
             )
@@ -7183,7 +7183,7 @@ pub(crate) mod postgres_tests {
             panic!("local Postgres not reachable");
         };
         let host = format!("nip-fi-seam-{}.local", uuid::Uuid::new_v4().simple());
-        rt.block_on(state.db.ensure_configured_community(&host))
+        rt.block_on(state.db.ensure_configured_community(Scope::Fleet, &host))
             .expect("ensure community");
 
         let keys = Keys::generate();
@@ -7242,7 +7242,7 @@ pub(crate) mod postgres_tests {
             panic!("local Postgres not reachable");
         };
         let host = format!("nip-fi-seam-{}.local", uuid::Uuid::new_v4().simple());
-        rt.block_on(state.db.ensure_configured_community(&host))
+        rt.block_on(state.db.ensure_configured_community(Scope::Fleet, &host))
             .expect("ensure community");
 
         let keys = Keys::generate();
@@ -7301,7 +7301,7 @@ pub(crate) mod postgres_tests {
             panic!("local Postgres not reachable");
         };
         let host = format!("nip-fi-seam-{}.local", uuid::Uuid::new_v4().simple());
-        rt.block_on(state.db.ensure_configured_community(&host))
+        rt.block_on(state.db.ensure_configured_community(Scope::Fleet, &host))
             .expect("ensure community");
 
         let keys = Keys::generate();
@@ -7377,7 +7377,7 @@ pub(crate) mod postgres_tests {
             panic!("local Postgres not reachable");
         };
         let host = format!("nip-fi-seam-{}.local", uuid::Uuid::new_v4().simple());
-        rt.block_on(state.db.ensure_configured_community(&host))
+        rt.block_on(state.db.ensure_configured_community(Scope::Fleet, &host))
             .expect("ensure community");
 
         let keys = Keys::generate();
@@ -7453,7 +7453,7 @@ pub(crate) mod postgres_tests {
             panic!("local Postgres not reachable");
         };
         let host = format!("nip-fi-seam-{}.local", uuid::Uuid::new_v4().simple());
-        rt.block_on(state.db.ensure_configured_community(&host))
+        rt.block_on(state.db.ensure_configured_community(Scope::Fleet, &host))
             .expect("ensure community");
 
         let keys = Keys::generate();
@@ -7528,7 +7528,7 @@ pub(crate) mod postgres_tests {
             panic!("local Postgres not reachable");
         };
         let host = format!("nip-fi-seam-{}.local", uuid::Uuid::new_v4().simple());
-        rt.block_on(state.db.ensure_configured_community(&host))
+        rt.block_on(state.db.ensure_configured_community(Scope::Fleet, &host))
             .expect("ensure community");
 
         let workflow_id = uuid::Uuid::new_v4();
@@ -7600,7 +7600,7 @@ pub(crate) mod postgres_tests {
             "nip-fi-gif-positive-{}.local",
             uuid::Uuid::new_v4().simple()
         );
-        rt.block_on(state.db.ensure_configured_community(&host))
+        rt.block_on(state.db.ensure_configured_community(Scope::Fleet, &host))
             .expect("ensure community");
 
         // `nip_fi_enforce_test_state` pins `config.klipy = None`.
@@ -7661,7 +7661,7 @@ pub(crate) mod postgres_tests {
             uuid::Uuid::new_v4().simple()
         );
         let community = rt
-            .block_on(state.db.ensure_configured_community(&host))
+            .block_on(state.db.ensure_configured_community(Scope::Fleet, &host))
             .expect("ensure community")
             .id;
 
@@ -7743,7 +7743,11 @@ pub(crate) mod postgres_tests {
             uuid::Uuid::new_v4().simple()
         );
         let community = rt
-            .block_on(advertised.db.ensure_configured_community(&host))
+            .block_on(
+                advertised
+                    .db
+                    .ensure_configured_community(Scope::Fleet, &host),
+            )
             .expect("ensure community")
             .id;
         let subject = Keys::generate();
@@ -7759,6 +7763,7 @@ pub(crate) mod postgres_tests {
         let now = chrono::Utc::now();
         let verified = rt
             .block_on(advertised.db.publish_verified_profile(
+                buzz_db::Scope::Home(community),
                 buzz_db::verified_profiles::ProfileVerification {
                     community,
                     issuer: "https://issuer.test",
@@ -7831,7 +7836,7 @@ pub(crate) mod postgres_tests {
             "nip-fi-mod-positive-{}.local",
             uuid::Uuid::new_v4().simple()
         );
-        rt.block_on(state.db.ensure_configured_community(&host))
+        rt.block_on(state.db.ensure_configured_community(Scope::Fleet, &host))
             .expect("ensure community");
 
         // The caller holds no moderation role (`ensure_user` creates a member
@@ -7842,12 +7847,14 @@ pub(crate) mod postgres_tests {
             state
                 .db
                 .ensure_user(
-                    state
-                        .db
-                        .ensure_configured_community(&host)
-                        .await
-                        .expect("community")
-                        .id,
+                    Scope::Home(
+                        state
+                            .db
+                            .ensure_configured_community(Scope::Fleet, &host)
+                            .await
+                            .expect("community")
+                            .id,
+                    ),
                     keys.public_key().as_bytes(),
                 )
                 .await
@@ -7918,7 +7925,7 @@ pub(crate) mod postgres_tests {
             panic!("local Postgres not reachable");
         };
         let host = format!("nip-fi-wf-positive-{}.local", uuid::Uuid::new_v4().simple());
-        rt.block_on(state.db.ensure_configured_community(&host))
+        rt.block_on(state.db.ensure_configured_community(Scope::Fleet, &host))
             .expect("ensure community");
 
         let workflow_id = uuid::Uuid::new_v4();
@@ -7969,7 +7976,7 @@ pub(crate) mod postgres_tests {
             "nip-fi-gif-mismatch-{}.local",
             uuid::Uuid::new_v4().simple()
         );
-        rt.block_on(state.db.ensure_configured_community(&host))
+        rt.block_on(state.db.ensure_configured_community(Scope::Fleet, &host))
             .expect("ensure community");
 
         // key_nip98: signs the NIP-98 Authorization header.
@@ -8096,7 +8103,7 @@ pub(crate) mod postgres_tests {
             let host = format!("agent-typ-{}.local", uuid::Uuid::new_v4().simple());
             state
                 .db
-                .ensure_configured_community(&host)
+                .ensure_configured_community(Scope::Fleet, &host)
                 .await
                 .expect("ensure community");
             let body = br#"[{"kinds":[1],"limit":1}]"#.as_slice();
@@ -8142,7 +8149,7 @@ pub(crate) mod postgres_tests {
             let host = format!("token-owner-{case}-{}.local", uuid::Uuid::new_v4().simple());
             let community = state
                 .db
-                .ensure_configured_community(&host)
+                .ensure_configured_community(Scope::Fleet, &host)
                 .await
                 .expect("ensure community")
                 .id;
@@ -8150,7 +8157,7 @@ pub(crate) mod postgres_tests {
             state
                 .db
                 .add_relay_member(
-                    community,
+                    Scope::Home(community),
                     &owner.public_key().to_hex(),
                     "member",
                     None,
@@ -8166,14 +8173,14 @@ pub(crate) mod postgres_tests {
                     for key in [&agent, &prior] {
                         state
                             .db
-                            .ensure_user(community, key.public_key().as_bytes())
+                            .ensure_user(Scope::Home(community), key.public_key().as_bytes())
                             .await
                             .expect("ensure user");
                     }
                     assert!(state
                         .db
                         .set_agent_owner(
-                            community,
+                            Scope::Home(community),
                             agent.public_key().as_bytes(),
                             prior.public_key().as_bytes(),
                         )
@@ -8184,7 +8191,13 @@ pub(crate) mod postgres_tests {
                     let owner_bytes = owner.public_key().to_bytes();
                     state
                         .db
-                        .ban_community_member(community, &owner_bytes, &owner_bytes, None, None)
+                        .ban_community_member(
+                            Scope::Home(community),
+                            &owner_bytes,
+                            &owner_bytes,
+                            None,
+                            None,
+                        )
                         .await
                         .expect("ban owner");
                 }
@@ -8329,7 +8342,7 @@ pub(crate) mod postgres_tests {
             let host = format!("owner-routes-{}.local", uuid::Uuid::new_v4().simple());
             let community = state
                 .db
-                .ensure_configured_community(&host)
+                .ensure_configured_community(Scope::Fleet, &host)
                 .await
                 .expect("ensure community")
                 .id;
@@ -8338,7 +8351,7 @@ pub(crate) mod postgres_tests {
                 state
                     .db
                     .add_relay_member(
-                        community,
+                        Scope::Home(community),
                         &key.public_key().to_hex(),
                         "member",
                         None,
@@ -8353,13 +8366,17 @@ pub(crate) mod postgres_tests {
                 for key in [agent.public_key(), other] {
                     state
                         .db
-                        .ensure_user(community, key.as_bytes())
+                        .ensure_user(Scope::Home(community), key.as_bytes())
                         .await
                         .expect("ensure user");
                 }
                 assert!(state
                     .db
-                    .set_agent_owner(community, agent.public_key().as_bytes(), other.as_bytes())
+                    .set_agent_owner(
+                        Scope::Home(community),
+                        agent.public_key().as_bytes(),
+                        other.as_bytes()
+                    )
                     .await
                     .expect("seed another stored owner"));
             }
@@ -8367,7 +8384,13 @@ pub(crate) mod postgres_tests {
                 let owner_bytes = owner.public_key().to_bytes();
                 state
                     .db
-                    .ban_community_member(community, &owner_bytes, &owner_bytes, None, None)
+                    .ban_community_member(
+                        Scope::Home(community),
+                        &owner_bytes,
+                        &owner_bytes,
+                        None,
+                        None,
+                    )
                     .await
                     .expect("ban owner");
             }
@@ -8588,7 +8611,7 @@ pub(crate) mod postgres_tests {
                 let host = format!("ban-reread-{}.local", uuid::Uuid::new_v4().simple());
                 let community = state
                     .db
-                    .ensure_configured_community(&host)
+                    .ensure_configured_community(Scope::Fleet, &host)
                     .await
                     .expect("ensure community")
                     .id;
@@ -8596,7 +8619,7 @@ pub(crate) mod postgres_tests {
                 state
                     .db
                     .add_relay_member(
-                        community,
+                        Scope::Home(community),
                         &owner.public_key().to_hex(),
                         "member",
                         None,
@@ -8613,13 +8636,25 @@ pub(crate) mod postgres_tests {
                 let refuse = tokio::spawn(async move {
                     arrived.await.expect("ban reread reached");
                     if case == "banned" {
-                        db.ban_community_member(community, &agent_bytes, &owner_bytes, None, None)
-                            .await
-                            .expect("ban agent");
+                        db.ban_community_member(
+                            Scope::Home(community),
+                            &agent_bytes,
+                            &owner_bytes,
+                            None,
+                            None,
+                        )
+                        .await
+                        .expect("ban agent");
                     } else if case == "owner_banned" {
-                        db.ban_community_member(community, &owner_bytes, &owner_bytes, None, None)
-                            .await
-                            .expect("ban owner");
+                        db.ban_community_member(
+                            Scope::Home(community),
+                            &owner_bytes,
+                            &owner_bytes,
+                            None,
+                            None,
+                        )
+                        .await
+                        .expect("ban owner");
                     } else {
                         db.pool().close().await;
                     }
@@ -8735,7 +8770,7 @@ pub(crate) mod postgres_tests {
             let host = format!("publish-ban-{}.local", uuid::Uuid::new_v4().simple());
             let community = state
                 .db
-                .ensure_configured_community(&host)
+                .ensure_configured_community(Scope::Fleet, &host)
                 .await
                 .expect("ensure community")
                 .id;
@@ -8743,7 +8778,7 @@ pub(crate) mod postgres_tests {
             state
                 .db
                 .add_relay_member(
-                    community,
+                    Scope::Home(community),
                     &owner.public_key().to_hex(),
                     "member",
                     None,
@@ -8758,13 +8793,13 @@ pub(crate) mod postgres_tests {
                 let owner_bytes = owner.public_key().to_bytes();
                 state
                     .db
-                    .ensure_user(community, agent.public_key().as_bytes())
+                    .ensure_user(Scope::Home(community), agent.public_key().as_bytes())
                     .await
                     .expect("ensure agent");
                 state
                     .db
                     .timeout_community_member(
-                        community,
+                        Scope::Home(community),
                         agent.public_key().as_bytes(),
                         &owner_bytes,
                         chrono::Utc::now() + chrono::Duration::hours(1),
@@ -8794,7 +8829,13 @@ pub(crate) mod postgres_tests {
                         for key in banned {
                             state
                                 .db
-                                .ban_community_member(community, &key, &actor, None, None)
+                                .ban_community_member(
+                                    Scope::Home(community),
+                                    &key,
+                                    &actor,
+                                    None,
+                                    None,
+                                )
                                 .await
                                 .expect("ban");
                         }
@@ -8935,7 +8976,7 @@ pub(crate) mod postgres_tests {
         let host = format!("bffv1-{}.local", uuid::Uuid::new_v4().simple());
         state
             .db
-            .ensure_configured_community(&host)
+            .ensure_configured_community(Scope::Fleet, &host)
             .await
             .expect("ensure community");
         let url = format!("https://{host}{path}");
@@ -9110,7 +9151,7 @@ pub(crate) mod postgres_tests {
             "nip-fi-mod-mismatch-{}.local",
             uuid::Uuid::new_v4().simple()
         );
-        rt.block_on(state.db.ensure_configured_community(&host))
+        rt.block_on(state.db.ensure_configured_community(Scope::Fleet, &host))
             .expect("ensure community");
 
         let key_nip98 = Keys::generate();
@@ -9161,7 +9202,7 @@ pub(crate) mod postgres_tests {
             panic!("local Postgres not reachable");
         };
         let host = format!("nip-fi-wf-mismatch-{}.local", uuid::Uuid::new_v4().simple());
-        rt.block_on(state.db.ensure_configured_community(&host))
+        rt.block_on(state.db.ensure_configured_community(Scope::Fleet, &host))
             .expect("ensure community");
 
         let key_nip98 = Keys::generate();
@@ -9223,7 +9264,7 @@ pub(crate) mod postgres_tests {
             panic!("local Postgres not reachable");
         };
         let host = format!("nip-fi-seam-{}.local", uuid::Uuid::new_v4().simple());
-        rt.block_on(state.db.ensure_configured_community(&host))
+        rt.block_on(state.db.ensure_configured_community(Scope::Fleet, &host))
             .expect("ensure community");
 
         // X-Pubkey dev-mode auth: passes verify_bridge_auth (require_auth_token=false
@@ -9308,14 +9349,14 @@ pub(crate) mod postgres_tests {
 
         let host = format!("t2-seam-{}.local", uuid::Uuid::new_v4().simple());
         let community = rt
-            .block_on(state.db.ensure_configured_community(&host))
+            .block_on(state.db.ensure_configured_community(Scope::Fleet, &host))
             .expect("ensure community");
 
         // Seed the test actor as "owner" so moderation authz passes.
         let actor_keys = Keys::generate();
         let actor_hex = actor_keys.public_key().to_hex();
         rt.block_on(state.db.add_relay_member(
-            community.id,
+            Scope::Home(community.id),
             &actor_hex,
             "owner",
             None,
@@ -9453,7 +9494,7 @@ pub(crate) mod postgres_tests {
             panic!("local Postgres not reachable");
         };
         let host = format!("nip-fi-seam-{}.local", uuid::Uuid::new_v4().simple());
-        rt.block_on(state.db.ensure_configured_community(&host))
+        rt.block_on(state.db.ensure_configured_community(Scope::Fleet, &host))
             .expect("ensure community");
 
         // The request carries a valid NIP-98 event signed for the community's
@@ -9644,7 +9685,7 @@ pub(crate) mod postgres_tests {
         let state = Arc::new(state);
 
         let host = format!("nip-fi-seam-{}.local", uuid::Uuid::new_v4().simple());
-        rt.block_on(state.db.ensure_configured_community(&host))
+        rt.block_on(state.db.ensure_configured_community(Scope::Fleet, &host))
             .expect("ensure community");
 
         // ── 3. Build a structurally valid but cryptographically invalid token ─
@@ -9835,8 +9876,12 @@ pub(crate) mod postgres_tests {
             panic!("local Postgres not reachable");
         };
         let host = format!("nip-fi-cardinality-{}.local", uuid::Uuid::new_v4().simple());
-        rt.block_on(off_state.db.ensure_configured_community(&host))
-            .expect("ensure community");
+        rt.block_on(
+            off_state
+                .db
+                .ensure_configured_community(Scope::Fleet, &host),
+        )
+        .expect("ensure community");
 
         let keys = Keys::generate();
         let url = format!("https://{host}/query");
@@ -10016,8 +10061,12 @@ pub(crate) mod postgres_tests {
             "nip-fi-cardinality-enf-{}.local",
             uuid::Uuid::new_v4().simple()
         );
-        rt.block_on(enforce_state.db.ensure_configured_community(&host2))
-            .expect("ensure community");
+        rt.block_on(
+            enforce_state
+                .db
+                .ensure_configured_community(Scope::Fleet, &host2),
+        )
+        .expect("ensure community");
 
         // Mint a valid signed assertion for an arbitrary test pubkey.
         let assertion_pubkey_hex = nostr::Keys::generate().public_key().to_hex();
@@ -10238,7 +10287,7 @@ pub(crate) mod postgres_tests {
             let h = format!("canvas-cas-log-{}.local", Uuid::new_v4().simple());
             let community = state
                 .db
-                .ensure_configured_community(&h)
+                .ensure_configured_community(Scope::Fleet, &h)
                 .await
                 .expect("ensure community");
             let creator_keys = nostr::Keys::generate();
@@ -11593,7 +11642,11 @@ pub(crate) mod postgres_tests {
             .await
             .expect("local Postgres and Redis");
         let host = format!("owner-link-{}.local", uuid::Uuid::new_v4());
-        state.db.ensure_configured_community(&host).await.unwrap();
+        state
+            .db
+            .ensure_configured_community(Scope::Fleet, &host)
+            .await
+            .unwrap();
         let tenant = crate::tenant::bind_community(&state.db, &host)
             .await
             .unwrap();
@@ -11712,7 +11765,7 @@ pub(crate) mod postgres_tests {
             async move {
                 state
                     .db
-                    .is_agent_owner(community, agent.as_bytes(), owner.as_bytes())
+                    .is_agent_owner(Scope::Home(community), agent.as_bytes(), owner.as_bytes())
                     .await
                     .expect("owner lookup")
             }
@@ -11737,14 +11790,17 @@ pub(crate) mod postgres_tests {
         for keys in [&conflicted, &other_owner] {
             state
                 .db
-                .ensure_user(tenant.community(), keys.public_key().as_bytes())
+                .ensure_user(
+                    Scope::Home(tenant.community()),
+                    keys.public_key().as_bytes(),
+                )
                 .await
                 .expect("ensure user");
         }
         assert!(state
             .db
             .set_agent_owner(
-                tenant.community(),
+                Scope::Home(tenant.community()),
                 conflicted.public_key().as_bytes(),
                 other_owner.public_key().as_bytes(),
             )
@@ -11886,7 +11942,7 @@ pub(crate) mod postgres_tests {
                 state
                     .db
                     .is_agent_owner(
-                        tenant.community(),
+                        Scope::Home(tenant.community()),
                         agent.public_key().as_bytes(),
                         owner.public_key().as_bytes(),
                     )
@@ -11900,7 +11956,7 @@ pub(crate) mod postgres_tests {
                 "ban" => state
                     .db
                     .ban_community_member(
-                        tenant.community(),
+                        Scope::Home(tenant.community()),
                         owner.public_key().as_bytes(),
                         &[9u8; 32],
                         None,
@@ -11924,7 +11980,7 @@ pub(crate) mod postgres_tests {
                     state
                         .db
                         .remove_relay_member(
-                            tenant.community(),
+                            Scope::Home(tenant.community()),
                             &owner_hex,
                             &nostr::Keys::generate(),
                         )

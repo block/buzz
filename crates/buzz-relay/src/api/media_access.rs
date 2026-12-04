@@ -2,6 +2,7 @@
 use super::media::MediaDenial;
 use crate::state::AppState;
 use buzz_core::TenantContext;
+use buzz_db::Scope;
 use buzz_media::{auth::BlossomStrictness, MediaError};
 
 /// Startup-selected rollout policy. Off preserves the current community gate.
@@ -75,7 +76,7 @@ pub(super) async fn enforce_read(
     let result = state
         .db
         .media_access(
-            tenant.community(),
+            Scope::Community(tenant.community()),
             hash,
             &meta.ext,
             &base,

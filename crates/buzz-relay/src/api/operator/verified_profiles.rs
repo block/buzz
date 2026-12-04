@@ -93,7 +93,7 @@ pub async fn publish_verified_profile(
     let community = CommunityId::from_uuid(request.community_id);
     let host = state
         .db
-        .lookup_community_host(community)
+        .lookup_community_host(buzz_db::Scope::Fleet, community)
         .await
         .map_err(|error| unavailable(&slot, AuthReason::AuthorizationUnavailable, error))?
         .filter(|host| host == &request.expected_host)
@@ -200,6 +200,7 @@ pub async fn publish_verified_profile(
     let event = state
         .db
         .publish_verified_profile(
+            buzz_db::Scope::Home(community),
             ProfileVerification {
                 community,
                 issuer: &policy.issuer,
