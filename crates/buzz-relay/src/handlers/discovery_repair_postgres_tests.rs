@@ -301,3 +301,85 @@ async fn the_sweep_repairs_official_labels_after_marking_and_unmarking() {
         }
     }
 }
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn the_sweep_repairs_official_labels_after_archive_transitions() {
+    let state = state().await;
+    let tenant = community(&state, "discovery-archive-sweep").await;
+    let owner = Keys::generate();
+    let channel = create_channel(&state, &tenant, &owner, &[]).await;
+    let community_id = tenant.community();
+    state
+        .db
+        .update_channel(
+            community_id,
+            channel,
+            ChannelUpdate {
+                official: Some(true),
+                ..Default::default()
+            },
+            owner.public_key().to_bytes().as_slice(),
+        )
+        .await
+        .expect("mark channel Official");
+    super::side_effects::emit_group_discovery_events(&tenant, &state, channel)
+        .await
+        .expect("publish the initial Official label");
+    let label = vec![
+        "l".to_owned(),
+        "official".to_owned(),
+        "buzz.community".to_owned(),
+    ];
+
+    for (archived, expired) in [(true, false), (false, false), (true, true)] {
+        backdate(&state, &tenant, channel, 60).await;
+        // Leave the previous discovery event stored across each committed transition.
+        if expired {
+            sqlx::query(
+                "UPDATE channels SET ttl_seconds = 60, ttl_deadline = NOW() - INTERVAL '1 second'
+                 WHERE community_id = $1 AND id = $2",
+            )
+            .bind(community_id.as_uuid())
+            .bind(channel)
+            .execute(state.db.pool())
+            .await
+            .expect("expire the channel");
+            let reaped = state
+                .db
+                .reap_expired_ephemeral_channels()
+                .await
+                .expect("reap");
+            assert!(reaped.iter().any(|event| event.channel_id == channel));
+        } else if archived {
+            state
+                .db
+                .archive_channel(community_id, channel)
+                .await
+                .expect("archive");
+        } else {
+            state
+                .db
+                .unarchive_channel(community_id, channel)
+                .await
+                .expect("restore");
+        }
+        let tags = group_state_tags(&state, &tenant, channel, 39000).await;
+        assert_eq!(tags.contains(&label), archived);
+
+        sqlx::query(
+            "UPDATE channels SET updated_at = updated_at - INTERVAL '2 minutes'
+             WHERE community_id = $1 AND id = $2",
+        )
+        .bind(community_id.as_uuid())
+        .bind(channel)
+        .execute(state.db.pool())
+        .await
+        .expect("advance past the edit grace period");
+        reconcile_missing_channel_discovery_paged(&state, chrono::Duration::minutes(30), 1)
+            .await
+            .expect("sweep");
+        let tags = group_state_tags(&state, &tenant, channel, 39000).await;
+        assert_eq!(tags.contains(&label), !archived);
+    }
+}

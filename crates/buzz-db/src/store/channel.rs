@@ -1743,10 +1743,10 @@ async fn set_archived_on(w: &mut ChannelSettingsWriter<'_>, archive: bool) -> Re
     }
 
     let sql = if archive {
-        "UPDATE channels SET archived_at = NOW() \
+        "UPDATE channels SET archived_at = NOW(), updated_at = NOW() \
          WHERE community_id = $1 AND id = $2 AND deleted_at IS NULL AND archived_at IS NULL"
     } else {
-        "UPDATE channels SET archived_at = NULL, \
+        "UPDATE channels SET archived_at = NULL, updated_at = NOW(), \
              ttl_deadline = CASE \
                  WHEN ttl_seconds IS NOT NULL THEN NOW() + (ttl_seconds || ' seconds')::interval \
                  ELSE ttl_deadline \
@@ -2121,7 +2121,7 @@ pub async fn reap_expired_ephemeral_channels(pool: &PgPool) -> Result<Vec<Reaped
             // deleted meanwhile is skipped, and a join that held the row
             // commits first. Do not split this into a read and a write.
             let rows = sqlx::query(
-                "UPDATE channels AS ch SET archived_at = NOW() \
+                "UPDATE channels AS ch SET archived_at = NOW(), updated_at = NOW() \
                  FROM communities AS c \
                  WHERE ch.community_id = $1 AND ch.community_id = c.id \
                    AND ch.ttl_seconds IS NOT NULL AND ch.ttl_deadline < NOW() \
