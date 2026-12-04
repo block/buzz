@@ -45,6 +45,7 @@ pub fn test_pool_options() -> PgPoolOptions {
 #[derive(Debug, Clone)]
 pub struct SearchStore {
     pool: PgPool,
+    writer: Option<PgPool>,
 }
 
 impl SearchStore {
@@ -57,21 +58,34 @@ impl SearchStore {
             .read_database_url
             .as_deref()
             .unwrap_or(&config.database_url);
-        let pool = pool_options()
-            .acquire_timeout(std::time::Duration::from_secs(config.acquire_timeout_secs))
-            .connect_lazy(url)?;
-        Ok(Self { pool })
+        let connect = |options: PgPoolOptions, url: &str| {
+            options
+                .acquire_timeout(std::time::Duration::from_secs(config.acquire_timeout_secs))
+                .connect_lazy(url)
+        };
+        let pool = connect(pool_options(), url)?;
+        let writer = config
+            .read_database_url
+            .as_ref()
+            .map(|_| connect(pool_options().max_connections(2), &config.database_url))
+            .transpose()?;
+        Ok(Self { pool, writer })
     }
 
     /// Create a handle over an existing pool. For tests.
     #[cfg(any(test, feature = "test-support"))]
     pub fn from_pool(pool: PgPool) -> Self {
-        Self { pool }
+        Self { pool, writer: None }
     }
 
-    /// Pool utilisation, for the relay's pool metrics.
+    /// Utilization of the ordinary search pool.
     pub fn pool_stats(&self) -> DbPoolStats {
         DbPoolStats::from_pool(&self.pool)
+    }
+
+    /// Utilization of the dedicated primary search pool, when configured.
+    pub fn primary_pool_stats(&self) -> Option<DbPoolStats> {
+        self.writer.as_ref().map(DbPoolStats::from_pool)
     }
 
     /// Execute a community-scoped FTS query.
@@ -96,7 +110,22 @@ impl SearchStore {
     /// `community_id = $ctx` is the first predicate and is non-negotiable. There
     /// is no code path through this method that omits it.
     pub async fn search(&self, query: &SearchQuery) -> Result<SearchResult> {
-        search(&self.pool, query).await
+        search(&self.pool, query, None).await
+    }
+
+    /// Search on a primary connection so repository bindings and membership
+    /// are current. Keep these searches off the application writer pool.
+    pub async fn search_git_visible(
+        &self,
+        query: &SearchQuery,
+        reader: crate::git_visibility::Reader,
+    ) -> Result<SearchResult> {
+        search(
+            self.writer.as_ref().unwrap_or(&self.pool),
+            query,
+            Some(reader),
+        )
+        .await
     }
 
     /// Find people whose current kind:0 `name` or `display_name` matches `q`,
@@ -482,7 +511,11 @@ pub fn normalized_search_text(q: &str) -> Option<String> {
 
 /// Implements [`SearchStore::search`].
 #[datastore_span(name = "search", system = "postgresql", pool = "search")]
-pub(crate) async fn search(pool: &PgPool, query: &SearchQuery) -> Result<SearchResult> {
+pub(crate) async fn search(
+    pool: &PgPool,
+    query: &SearchQuery,
+    git_reader: Option<crate::git_visibility::Reader>,
+) -> Result<SearchResult> {
     let profile_only = query.kinds.as_deref() == Some(&[0][..]);
     let Some(search_text) = normalized_search_text(&query.q) else {
         return Ok(SearchResult {
@@ -614,6 +647,10 @@ pub(crate) async fn search(pool: &PgPool, query: &SearchQuery) -> Result<SearchR
         qb.push(" AND created_at <= to_timestamp(");
         qb.push_bind(until);
         qb.push(")");
+    }
+
+    if let Some(reader) = git_reader {
+        crate::git_visibility::push_filter(&mut qb, "events", &reader);
     }
 
     if let Some(window) = rank_window {
@@ -918,6 +955,15 @@ mod tests {
         };
         let store = SearchStore::connect(&config).expect("lazy construction must not dial");
         assert_eq!(store.pool.connect_options().get_host(), "192.0.2.1");
+        assert_eq!(
+            store
+                .writer
+                .as_ref()
+                .unwrap()
+                .options()
+                .get_max_connections(),
+            2
+        );
         assert_eq!(
             store.pool.options().get_acquire_timeout(),
             std::time::Duration::from_secs(config.acquire_timeout_secs),

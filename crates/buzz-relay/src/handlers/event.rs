@@ -236,6 +236,35 @@ async fn check_fanout_access(
         matches
     };
 
+    let matches = if buzz_db::git_visibility::KINDS.contains(&(kind as i32)) {
+        let ids: std::collections::HashSet<_> = matches.iter().map(|(id, _)| *id).collect();
+        let recipients: Vec<_> = ids
+            .into_iter()
+            .filter_map(|id| state.conn_manager.git_subscription_reader(id))
+            .collect();
+        let relay = state.relay_keypair.public_key().to_bytes();
+        let allowed = match state
+            .db
+            .git_metadata_recipients(community_id, stored_event, &recipients, &relay)
+            .await
+        {
+            Ok(ids) => ids.into_iter().collect::<std::collections::HashSet<_>>(),
+            Err(error) => {
+                warn!(error_kind = %error.kind(), "Git metadata access lookup failed");
+                return FanoutAccess {
+                    allowed: Vec::new(),
+                    unverified: matches,
+                };
+            }
+        };
+        matches
+            .into_iter()
+            .filter(|(id, _)| allowed.contains(id))
+            .collect()
+    } else {
+        matches
+    };
+
     let Some(channel_id) = stored_event.channel_id else {
         return verified(matches);
     };

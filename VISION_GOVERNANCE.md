@@ -119,6 +119,14 @@ Public contributions stay portable, and your reputation on open projects travels
 
 ## Honest Edges
 
+**Private repo metadata follows the current channel.** Buzz resolves the repo
+when it serves or delivers NIP-34 events. Local private bindings require active
+channel membership. Foreign-repo discussions remain visible. Announcing a repo
+into a private channel restricts earlier discussions of that repo on this
+relay. Copies already delivered stay with their recipients, and name reservation
+and discussion readback can reveal that a private coordinate exists. An
+operator-enforced private-only publishing policy is a separate feature.
+
 **Signatures are not an audit.** Signatures establish who signed. Chained records make alteration detectable against a trusted checkpoint. Retention, completeness, and recovery still need operating controls, and an auditor will ask about those.
 
 **Corporate revocation is as fast as the voucher.** An issuer-backed community trades instant revocation of corporate identity for a stateless front desk with no identity registry. A deployment that needs a tighter bound shortens how long a voucher can live. The time from your directory to your issuer is the issuer's promise, not ours.
