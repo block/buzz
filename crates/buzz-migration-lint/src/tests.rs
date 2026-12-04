@@ -373,10 +373,12 @@ const LOCK: &str = "SET LOCAL lock_timeout = '5s';\n";
 #[test]
 fn lint_reports_planted_violations_and_honors_each_cutoff() {
     type Plant = fn(&Fixture);
+    /// `(prefix, fragment)` of the one expected violation, or `None`.
+    type Expected = Option<(&'static str, &'static str)>;
     const GATEWAY: &str = "crates/buzz-push-gateway/migrations";
     const FOREIGN_KEY: &str = "ALTER TABLE push_gateway_delegations ADD COLUMN planted UUID \
          REFERENCES push_gateway_installations (id);";
-    let cases: [(&str, Plant, Option<(&str, &str)>); 18] = [
+    let cases: [(&str, Plant, Expected); 18] = [
         ("unchanged", |_| {}, None),
         (
             "function in 0104 is exempt",
