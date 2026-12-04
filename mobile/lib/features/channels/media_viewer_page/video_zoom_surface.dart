@@ -102,6 +102,12 @@ class _VideoZoomSurface extends HookWidget {
     final pinching = useRef(false);
     final snapped = useRef(false);
     final fingers = useRef(<int>{});
+    void cancelPageDrag() {
+      if (!paging.value) return;
+      paging.value = false;
+      onSwipe?.call(0);
+    }
+
     if (onFillChanged != null) {
       return Semantics(
         container: pagingSemanticsActions != null,
@@ -119,6 +125,7 @@ class _VideoZoomSurface extends HookWidget {
             fingers.value.add(event.pointer);
             if (fingers.value.length > 1) {
               pinching.value = true;
+              cancelPageDrag();
               onDismissCancel();
             }
           },
@@ -131,16 +138,13 @@ class _VideoZoomSurface extends HookWidget {
             onTap: onTap,
             onScaleStart: (details) {
               displacement.value = Offset.zero;
-
+              cancelPageDrag();
               onInteractionStart();
               if (!pinching.value) onDismissStart();
             },
             onScaleUpdate: (details) {
               if (details.pointerCount > 1) {
-                if (paging.value) {
-                  onPageDrag?.call(0);
-                  paging.value = false;
-                }
+                cancelPageDrag();
                 if (!pinching.value) onDismissCancel();
                 pinching.value = true;
                 if (!snapped.value &&
@@ -168,6 +172,7 @@ class _VideoZoomSurface extends HookWidget {
               onInteractionEnd();
               final delta = displacement.value;
               if (pinching.value) {
+                cancelPageDrag();
                 onDismissCancel();
               } else if (paging.value || delta.dx.abs() > delta.dy.abs()) {
                 onDismissCancel();

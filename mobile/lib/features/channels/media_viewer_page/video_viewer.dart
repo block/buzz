@@ -4,7 +4,6 @@ class MediaVideoViewerPage extends HookConsumerWidget {
   final ValueChanged<int>? onSwipe;
   final ValueChanged<double>? onPageDrag;
   final Map<CustomSemanticsAction, VoidCallback>? pagingSemanticsActions;
-  final bool active;
   final double pageOpacity;
   final String videoUrl;
   final String? posterUrl;
@@ -20,7 +19,6 @@ class MediaVideoViewerPage extends HookConsumerWidget {
     this.onSwipe,
     this.onPageDrag,
     this.pagingSemanticsActions,
-    this.active = true,
     this.pageOpacity = 1,
     this.posterUrl,
     this.onReply,
@@ -36,12 +34,6 @@ class MediaVideoViewerPage extends HookConsumerWidget {
     // even when the async chain is suspended waiting for the initialized event
     // or for play() to return.
     final pendingController = useRef<VideoPlayerController?>(null);
-    final activePage = useRef(active)..value = active;
-    useEffect(() {
-      final player = controller.value;
-      if (player != null) unawaited(active ? player.play() : player.pause());
-      return null;
-    }, [active]);
     final videoFile = useRef<File?>(null);
     final downloadRequestAbort = useRef<Completer<void>?>(null);
     final downloadSubscription = useRef<StreamSubscription<List<int>>?>(null);
@@ -188,7 +180,7 @@ class MediaVideoViewerPage extends HookConsumerWidget {
               await deleteVideoFile();
               return;
             }
-            if (activePage.value) await localController.play();
+            await localController.play();
             if (disposed) {
               pendingController.value = null;
               await localController.dispose();
@@ -436,13 +428,11 @@ class MediaVideoViewerPage extends HookConsumerWidget {
                                     ? screen
                                     : inset.deflateRect(screen);
                                 final source = Size(ratio, 1);
-                                final fit = landscape
-                                    ? Size(ratio * screen.height, screen.height)
-                                    : applyBoxFit(
-                                        BoxFit.contain,
-                                        source,
-                                        frame.size,
-                                      ).destination;
+                                final fit = applyBoxFit(
+                                  BoxFit.contain,
+                                  source,
+                                  frame.size,
+                                ).destination;
                                 final scale =
                                     screen.width / ratio > screen.height
                                     ? screen.width / ratio
@@ -635,7 +625,13 @@ String _videoFileExtension(Uri uri) {
 class _VideoLoadingPoster extends StatelessWidget {
   final String? posterUrl;
 
-  const _VideoLoadingPoster({required this.posterUrl});
+  final bool loading;
+
+  const _VideoLoadingPoster({
+    required this.posterUrl,
+    this.loading = true,
+    super.key,
+  });
 
   @override
   Widget build(BuildContext context) {
@@ -653,13 +649,14 @@ class _VideoLoadingPoster extends StatelessWidget {
           else
             _videoPlaceholder(context),
           const ColoredBox(color: Color.fromRGBO(0, 0, 0, 0.24)),
-          const Center(
-            child: BuzzLoadingIndicator(
-              size: 44,
-              color: Colors.white,
-              semanticLabel: 'Loading video',
+          if (loading)
+            const Center(
+              child: BuzzLoadingIndicator(
+                size: 44,
+                color: Colors.white,
+                semanticLabel: 'Loading video',
+              ),
             ),
-          ),
         ],
       ),
     );
@@ -735,34 +732,44 @@ class _AndroidVideoCarousel extends HookWidget {
                   initialIndex.toDouble()) -
               index;
           final active = selected.value == index;
-          return ExcludeSemantics(
-            excluding: !active,
-            child: MediaVideoViewerPage(
-              key: ValueKey(index),
-              videoUrl: videos[index].url,
-              posterUrl: videos[index].poster,
-              active: active,
-              pageOpacity: (1 - 2 * distance.abs()).clamp(0.0, 1.0),
-              onReply: onReply,
-              onPageDrag: (dx) {
-                if (settling.value || index != selected.value) return;
-                final position = pages.position;
-                final width = position.viewportDimension;
-                final offset = index * width - dx.clamp(1 - width, width - 1);
-                pages.jumpTo(
-                  offset.clamp(
-                    position.minScrollExtent,
-                    position.maxScrollExtent,
+          if (!active) {
+            return ExcludeSemantics(
+              child: ColoredBox(
+                color: Colors.black,
+                child: Center(
+                  child: _VideoLoadingPoster(
+                    key: ValueKey(videos[index].url),
+                    posterUrl: videos[index].poster,
+                    loading: false,
                   ),
-                );
-              },
-              onSwipe: settle,
-              pagingSemanticsActions: {
-                if (index > 0) _previousVideo: () => unawaited(settle(-1)),
-                if (index < videos.length - 1)
-                  _nextVideo: () => unawaited(settle(1)),
-              },
-            ),
+                ),
+              ),
+            );
+          }
+          return MediaVideoViewerPage(
+            key: ValueKey(index),
+            videoUrl: videos[index].url,
+            posterUrl: videos[index].poster,
+            pageOpacity: (1 - 2 * distance.abs()).clamp(0.0, 1.0),
+            onReply: onReply,
+            onPageDrag: (dx) {
+              if (settling.value || index != selected.value) return;
+              final position = pages.position;
+              final width = position.viewportDimension;
+              final offset = index * width - dx.clamp(1 - width, width - 1);
+              pages.jumpTo(
+                offset.clamp(
+                  position.minScrollExtent,
+                  position.maxScrollExtent,
+                ),
+              );
+            },
+            onSwipe: settle,
+            pagingSemanticsActions: {
+              if (index > 0) _previousVideo: () => unawaited(settle(-1)),
+              if (index < videos.length - 1)
+                _nextVideo: () => unawaited(settle(1)),
+            },
           );
         },
       ),

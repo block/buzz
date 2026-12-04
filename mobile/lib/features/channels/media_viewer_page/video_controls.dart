@@ -142,13 +142,6 @@ class _VideoTransportBar extends HookConsumerWidget {
         speed: measure('0.75×', speedStyle),
       );
     }, [totalTime, timeStyle, speedStyle, textScaler, textDirection]);
-    Widget timestamp(Text text) => android
-        ? _VideoViewerChrome(
-            visible: scrubPosition.value == null,
-            dragOpacity: 1,
-            child: text,
-          )
-        : text;
     final timeline = Expanded(
       child: SliderTheme(
         data: SliderTheme.of(context).copyWith(
@@ -286,24 +279,20 @@ class _VideoTransportBar extends HookConsumerWidget {
                         size: 20,
                       ),
                     ),
-                  timestamp(
-                    Text(
-                      currentTime,
-                      key: const ValueKey(
-                        'message-media-video-viewer-current-time',
-                      ),
-                      style: timeStyle,
+                  Text(
+                    currentTime,
+                    key: const ValueKey(
+                      'message-media-video-viewer-current-time',
                     ),
+                    style: timeStyle,
                   ),
                   timeline,
-                  timestamp(
-                    Text(
-                      totalTime,
-                      key: const ValueKey(
-                        'message-media-video-viewer-total-time',
-                      ),
-                      style: timeStyle.copyWith(color: Colors.white70),
+                  Text(
+                    totalTime,
+                    key: const ValueKey(
+                      'message-media-video-viewer-total-time',
                     ),
+                    style: timeStyle.copyWith(color: Colors.white70),
                   ),
                 ],
               ),

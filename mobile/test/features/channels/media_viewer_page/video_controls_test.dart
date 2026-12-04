@@ -299,6 +299,11 @@ void main() {
       await tester.pump();
       await tester.pump(const Duration(seconds: 4));
       expect(_opacity(tester), 1);
+      for (final key in ['current-time', 'total-time']) {
+        final label = find.byKey(ValueKey('message-media-video-viewer-$key'));
+        expect(label.hitTestable(), findsOneWidget);
+        expect(tester.widget<Text>(label).data, isNot('0:00'));
+      }
       expect(
         player.seeks,
         0,
@@ -959,6 +964,12 @@ void main() {
     expect(bounds.bottom, closeTo(440, 0.01));
     expect(bounds.center.dx, closeTo(956 / 2, 0.01));
     expect(bounds.width / bounds.height, closeTo(1600 / 1000, 0.001));
+    tester.view.physicalSize = const Size(600, 440);
+    await tester.pumpAndSettle();
+    expect(
+      tester.getRect(find.byType(VideoPlayer)),
+      const Rect.fromLTWH(0, 32.5, 600, 375),
+    );
     await _disposeVideo(tester);
   });
 

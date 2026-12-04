@@ -38,7 +38,7 @@ final class NativePhotoZoomCoordinator {
               let args = call.arguments as? [String: Any], let path = args["path"] as? String,
               FileManager.default.fileExists(atPath: path) else { result("unavailable"); return }
         let controller = AVPlayerViewController()
-        controller.modalPresentationStyle = .fullScreen
+        controller.modalPresentationStyle = .overFullScreen
         controller.allowsPictureInPicturePlayback = false
         controller.player = AVPlayer(url: URL(fileURLWithPath: path))
         let lifetime = VideoPresentationLifetime()

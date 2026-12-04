@@ -274,16 +274,32 @@ void stackJourneyTests() {
     await drag.moveBy(Offset(-width * 0.3, 0));
     await tester.pump();
     final pages = find.byType(MediaVideoViewerPage);
-    expect(pages, findsNWidgets(2));
+    expect(pages, findsOneWidget);
     final outgoing = tester.getRect(pages.first);
-    final incoming = tester.getRect(pages.last);
+    final incoming = tester.getRect(
+      find.byKey(const ValueKey('https://example.com/second.mov')),
+    );
     expect(outgoing.right, inExclusiveRange(0, width));
     expect(incoming.left, closeTo(outgoing.right, 0.01));
     expect(
       tester.widget<MediaVideoViewerPage>(pages.first).pageOpacity,
       inExclusiveRange(0, 1),
     );
+    expect(requested, isNot(contains('https://example.com/second.mov')));
+    await drag.moveBy(Offset(-width * 0.25, 0));
+    await tester.pump();
+    final secondFinger = await tester.startGesture(Offset(width * 0.4, 80));
+    await tester.pump();
+    await secondFinger.up();
     await drag.up();
+    await tester.pumpAndSettle();
+    expect(tester.getRect(pages).left, closeTo(0, 0.01));
+    expect(tester.widget<MediaVideoViewerPage>(pages).pageOpacity, 1);
+    expect(requested, isNot(contains('https://example.com/second.mov')));
+    await tester.dragFrom(
+      tester.getCenter(surface) + const Offset(0, 60),
+      Offset(-width * 0.4, 0),
+    );
     await tester.pumpAndSettle();
     expect(
       tester
