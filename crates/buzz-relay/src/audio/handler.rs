@@ -9786,8 +9786,8 @@ mod tests {
 
             let child_channel_id = Uuid::new_v4();
             sqlx::query(
-                "INSERT INTO channels (id, community_id, name, channel_type, visibility, created_by) \
-                 VALUES ($1, $2, 'f2c-child', 'stream', 'open', $3)",
+                "INSERT INTO channels (id, community_id, name, channel_type, visibility, created_by, ttl_seconds, ttl_deadline) \
+                 VALUES ($1, $2, 'f2c-child', 'stream', 'private', $3, 3600, NOW() + INTERVAL '1 hour')",
             )
             .bind(child_channel_id)
             .bind(community_uuid)
@@ -10505,8 +10505,8 @@ mod tests {
             let parent_channel_id = channel_id; // reuse the existing channel as parent
             let child_channel_id = Uuid::new_v4();
             sqlx::query(
-                "INSERT INTO channels (id, community_id, name, channel_type, visibility, created_by) \
-                 VALUES ($1, $2, 'cw5-child-channel', 'stream', 'open', $3)",
+                "INSERT INTO channels (id, community_id, name, channel_type, visibility, created_by, ttl_seconds, ttl_deadline) \
+                 VALUES ($1, $2, 'cw5-child-channel', 'stream', 'private', $3, 3600, NOW() + INTERVAL '1 hour')",
             )
             .bind(child_channel_id)
             .bind(community_uuid)
