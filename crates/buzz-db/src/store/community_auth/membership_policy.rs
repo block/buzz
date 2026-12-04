@@ -26,11 +26,13 @@ impl Db {
     /// Every flip bumps `policy_generation` so cached snapshots are ordered.
     /// Closing drains outstanding host leases before commit, so every fill
     /// after commit observes the closed policy. Closing requires an owner.
+    /// The locked row's host must equal `expected_host`.
     ///
     /// Scope: [`Scope::Home`].
     pub async fn set_community_require_relay_membership(
         &self,
         scope: Scope,
+        expected_host: &str,
         desired: bool,
     ) -> Result<MembershipPolicyOutcome> {
         let community = scope.home_key()?;
@@ -56,6 +58,9 @@ impl Db {
         else {
             return Ok(MembershipPolicyOutcome::Refused("community_not_found"));
         };
+        if row.try_get::<String, _>("host")? != expected_host {
+            return Ok(MembershipPolicyOutcome::Refused("host_conflict"));
+        }
         if !row.try_get::<bool, _>("active")? {
             return Ok(MembershipPolicyOutcome::Refused("lifecycle_conflict"));
         }

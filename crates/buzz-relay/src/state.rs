@@ -127,6 +127,9 @@ pub(crate) struct CommunityConnectionControl {
     pubkey: Arc<std::sync::OnceLock<[u8; 32]>>,
     /// Owner of an admitted agent; revoking the owner closes this socket.
     owner: Arc<std::sync::OnceLock<[u8; 32]>>,
+    /// Owner proven by this session's own NIP-OA `auth` tag, never a stored
+    /// link or a NIP-FI token owner; members-only retention reads only this.
+    nip_oa_owner: Arc<std::sync::OnceLock<[u8; 32]>>,
     /// Shadow-mode observation of this socket; no enforce path reads it.
     nip_fi_shadow: Arc<std::sync::OnceLock<Arc<crate::nip_fi_shadow_session::ShadowSession>>>,
     /// A shadow upgrade would-deny's line, owned by the connection task.
@@ -147,6 +150,7 @@ impl CommunityConnectionControl {
             terminal_frame_tx: Arc::new(std::sync::Mutex::new(None)),
             pubkey: Arc::default(),
             owner: Arc::default(),
+            nip_oa_owner: Arc::default(),
             nip_fi_shadow: Arc::default(),
             nip_fi_line: Arc::default(),
             nip_fi_enforce: Arc::default(),
@@ -231,6 +235,12 @@ impl CommunityConnectionControl {
     /// socket without a database lookup.
     pub(crate) fn bind_owner(&self, owner: [u8; 32]) {
         let _ = self.owner.set(owner);
+    }
+
+    /// Record the owner this session proved with a NIP-OA `auth` tag. Bound
+    /// before the pubkey, so a scan that sees the pubkey sees this too.
+    pub(crate) fn bind_nip_oa_owner(&self, owner: [u8; 32]) {
+        let _ = self.nip_oa_owner.set(owner);
     }
 
     fn matches_revocation(&self, pubkey: &[u8], unowned_only: bool) -> bool {
@@ -619,7 +629,7 @@ impl CommunityConnectionRegistry {
                 Some(LivePrincipal {
                     id: *entry.key(),
                     pubkey: pubkey.to_vec(),
-                    owner: control.owner.get().copied(),
+                    nip_oa_owner: control.nip_oa_owner.get().copied(),
                     token_owner,
                 })
             })
@@ -877,12 +887,12 @@ where
 }
 
 /// A socket's authenticated pubkey and its admission-recorded owner.
-/// A live socket's authenticated principal, its admission-recorded owner
-/// (NIP-OA or stored), and the owner its NIP-FI token asserted, if any.
+/// A live socket's authenticated principal, the owner its own NIP-OA tag
+/// proved, and the owner its NIP-FI token asserted, if any.
 struct LivePrincipal {
     id: Uuid,
     pubkey: Vec<u8>,
-    owner: Option<[u8; 32]>,
+    nip_oa_owner: Option<[u8; 32]>,
     token_owner: Option<[u8; 32]>,
 }
 
@@ -1116,7 +1126,7 @@ impl ConnectionManager {
                 Some(LivePrincipal {
                     id: *entry.key(),
                     pubkey,
-                    owner: entry.admitted_owner.get().copied(),
+                    nip_oa_owner: entry.community_control.nip_oa_owner.get().copied(),
                     token_owner,
                 })
             })
@@ -2889,7 +2899,7 @@ impl AppState {
             .chain(&audio)
             .flat_map(|live| {
                 std::iter::once(hex::encode(&live.pubkey))
-                    .chain(live.owner.map(hex::encode))
+                    .chain(live.nip_oa_owner.map(hex::encode))
                     .chain(live.token_owner.map(hex::encode))
             })
             .collect();
@@ -2902,14 +2912,16 @@ impl AppState {
         let is_member = |key: &[u8]| members.contains(&hex::encode(key));
         // Each socket keeps access only as a fresh AUTH would grant it
         // (`check_membership`): as a member, through its NIP-FI token's
-        // owner, or, with NIP-OA auth on, through its recorded owner.
+        // owner, or, with NIP-OA auth on, through the owner its tag proved.
         let allow_nip_oa = self.config.allow_nip_oa_auth;
         let denied = |live: &Vec<LivePrincipal>| -> Vec<Uuid> {
             live.iter()
                 .filter(|live| {
                     let via_owner = match live.token_owner {
                         Some(token_owner) => is_member(&token_owner),
-                        None => allow_nip_oa && live.owner.is_some_and(|owner| is_member(&owner)),
+                        None => {
+                            allow_nip_oa && live.nip_oa_owner.is_some_and(|owner| is_member(&owner))
+                        }
                     };
                     !is_member(&live.pubkey) && !via_owner
                 })

@@ -249,6 +249,55 @@ mod postgres_tests {
 
     #[tokio::test]
     #[ignore = "requires Postgres and Redis"]
+    async fn closing_keeps_an_agent_only_through_its_own_nip_oa_tag() {
+        let (state, operator) = relay_state(true).await;
+        let owner = nostr::Keys::generate();
+        let host = format!("nip-oa-close-{}.example", uuid::Uuid::new_v4());
+        let buzz_db::CreateCommunityWithOwnerResult::Created(community) = state
+            .db
+            .create_community_with_owner(Scope::Fleet, &host, &owner.public_key().to_hex(), &owner)
+            .await
+            .unwrap()
+            .outcome
+        else {
+            panic!("community")
+        };
+        let member = nostr::Keys::generate();
+        state
+            .db
+            .add_relay_member(
+                Scope::Home(community.id),
+                &member.public_key().to_hex(),
+                "member",
+                None,
+                &owner,
+            )
+            .await
+            .map(|write| write.outcome)
+            .unwrap();
+        let (tagged, linked) = (nostr::Keys::generate(), nostr::Keys::generate());
+        let (addr, server) = serve(&state).await;
+
+        // `linked` stores its owner link once, then reconnects without a tag,
+        // so only the stored link names its owner.
+        let mut first = admitted(addr, &host, &linked, Some(&nip_oa(&member, &linked))).await;
+        first.close(None).await.unwrap();
+        let mut linked_socket = admitted(addr, &host, &linked, None).await;
+        let mut tagged_socket =
+            admitted(addr, &host, &tagged, Some(&nip_oa(&member, &tagged))).await;
+
+        // A fresh tagless AUTH would be refused, so the linked agent drops;
+        // the agent whose own tag proved a member owner stays.
+        set_policy(&state, &operator, community.id, &host, true).await;
+        dropped(&mut linked_socket).await;
+        alive(&mut tagged_socket).await;
+        refused(addr, &host, &linked).await;
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Postgres and Redis"]
     async fn closed_community_admits_only_members_beside_an_open_neighbor() {
         let (state, operator) = relay_state(true).await;
 
@@ -351,11 +400,21 @@ mod postgres_tests {
         let mut stranger_open = admitted(addr, &open_host, &stranger, None).await;
         assert_eq!(state.revalidate_live_communities().await, 0);
 
+        // The writer refuses a host that no longer names the locked row.
+        assert!(matches!(
+            state
+                .db
+                .set_community_require_relay_membership(Scope::Home(open.id), &closed_host, true)
+                .await
+                .unwrap(),
+            buzz_db::community_auth::MembershipPolicyOutcome::Refused("host_conflict")
+        ));
+
         // Another pod's close reaches this pod only through the periodic
         // sweep: a direct write, then revalidation, drops the stranger.
         state
             .db
-            .set_community_require_relay_membership(Scope::Home(open.id), true)
+            .set_community_require_relay_membership(Scope::Home(open.id), &open_host, true)
             .await
             .unwrap();
         alive(&mut stranger_open).await;

@@ -100,6 +100,7 @@ pub async fn set_community_membership_policy(
         .db
         .set_community_require_relay_membership(
             Scope::Home(CommunityId::from_uuid(request.community_id)),
+            &host,
             request.require_relay_membership,
         )
         .await

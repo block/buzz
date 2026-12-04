@@ -897,6 +897,9 @@ pub async fn handle_auth(event: nostr::Event, conn: Arc<ConnectionState>, state:
                 state
                     .conn_manager
                     .set_admitted_owner(conn_id, owner.to_bytes());
+                if token_owner.is_none() {
+                    conn.community_control.bind_nip_oa_owner(owner.to_bytes());
+                }
             }
             // The bind carries the admitting NIP-FI issuer and agent owner, so
             // a concurrent `disconnect_nip_fi` scan that sees the pubkey also
