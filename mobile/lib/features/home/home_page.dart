@@ -394,11 +394,11 @@ class HomePage extends HookConsumerWidget {
     final destinations = IndexedStack(
       index: homeSelected ? 1 : 0,
       children: [
-        PauseWhenCovered(enabled: true, child: messages),
+        PauseWhenCovered(enabled: !homeSelected, child: messages),
         if (strip != null && !wide)
           const SizedBox.shrink()
         else
-          // A cover pauses Home only while it shows, so hidden Home's
+          // A cover pauses each tab only while it shows, so the hidden one's
           // consumers don't rebuild on every conversation open and close.
           PauseWhenCovered(
             enabled: homeSelected,
@@ -585,12 +585,15 @@ class HomePage extends HookConsumerWidget {
                                     (!homeSelected &&
                                         (strip == null || wide)) ||
                                     !showWorkspaceNavigation,
-                                child: BestieTranscriptionControl(
-                                  key: ValueKey(voiceScope.cacheKey),
-                                  scope: voiceScope.cacheKey,
-                                  recipient: null,
-                                  recoveryOnly: true,
-                                  child: const SizedBox.shrink(),
+                                child: PauseWhenCovered(
+                                  enabled: true,
+                                  child: BestieTranscriptionControl(
+                                    key: ValueKey(voiceScope.cacheKey),
+                                    scope: voiceScope.cacheKey,
+                                    recipient: null,
+                                    recoveryOnly: true,
+                                    child: const SizedBox.shrink(),
+                                  ),
                                 ),
                               ),
                             ),
