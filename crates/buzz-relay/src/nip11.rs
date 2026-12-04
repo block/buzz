@@ -285,6 +285,10 @@ impl RelayInfo {
             // relay without it ignores the tag, so any member could still add
             // people; a client checks this before turning it on.
             "buzz-admin-adds".to_string(),
+            // `channel_type = group` (NOSTR.md, Groups). A relay without it
+            // refuses the type on create, and returns no groups to
+            // `#t:["group"]`.
+            "buzz-groups".to_string(),
             // kind:9050 edits an existing Solo member's access.
             "buzz-solo-member-role".to_string(),
             // kind:41011 `["history","agents"]`: agents join this DM in place,
@@ -901,6 +905,7 @@ mod tests {
         assert!(extensions.contains(&"buzz-search-from".to_string()));
         assert!(extensions.contains(&"buzz-unlisted-channels".to_string()));
         assert!(extensions.contains(&"buzz-admin-adds".to_string()));
+        assert!(extensions.contains(&"buzz-groups".to_string()));
         assert!(extensions.contains(&"buzz-solo-member-role".to_string()));
         assert!(extensions.contains(&"buzz-dm-agents".to_string()));
     }

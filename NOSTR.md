@@ -58,6 +58,7 @@ PGPASSWORD=buzz_dev psql -h localhost -U buzz -d buzz -c \
 | **Group deletion (kind:9008)** | ✅ | Owner only. |
 | **Leave group (kind:9022)** | ✅ | Any member. Last-owner guard prevents orphaned groups. |
 | **Group metadata (kind:39000)** | ✅ | Relay-signed; always `d`, `name`, `t`, `P`, `created_at`, `join_role`; `public` or `private`; `restricted` and `closed` per the access flags below; `unlisted` when the channel is unlisted; `admin_adds` when only owners and admins can add people; `about` only if description non-empty; `hidden` for DM channels and private system channels; `auto_join` while the channel is a default channel |
+| **Groups** | ✅ | kind:9007 `["channel_type", "group"]`: a named list of people, always open, only owners and admins add people, and never agents. Read only by name or with `#t:["group"]`. See [Groups](#groups). |
 | **Unlisted channels** | ✅ | kind:9002 `["unlisted", "true"\|"false"]`, owner/admin, or at creation on kind:9007. An unlisted open channel is left out of every read that does not name it, for non-members: channel lists, kind:39000 without `#d`, messages, COUNT, NIP-50 search and artifact queries. Naming it by `#h` (or `#d` on 39000–39003) reads it, and kind:9021 joins it, as for any open channel. See [Unlisted channels](#unlisted-channels). |
 | **Admin-only adds** | ✅ | kind:9002 `["admin_adds", "true"\|"false"]`, owner/admin, or at creation on kind:9007. While it is on, only owners and admins can add people (kind:9000) or change roles, and nobody joins on their own (kind:9021). See [Admin-only adds](#admin-only-adds). |
 | **Group admins (kind:39001)** | ✅ | Relay-signed; `d`, channel type `t` and creator `P` tags + `p` tags with roles (`owner`, `admin`) |
@@ -233,10 +234,11 @@ setting is `admin_adds` on the channel, off by default.
   setting that wins.
 - kind:39000 carries a bare `["admin_adds"]` flag while it is on, and NIP-29
   `restricted` and `closed`.
-- Only stream and forum channels take it. Other types, such as DMs, admit
-  people in ways that never read it, so a kind:9007 or kind:9002 that would
-  leave one with `admin_adds` on is refused: `admin_adds is only available
-  on stream and forum channels`.
+- Only stream, forum and group channels take it (a group always has it
+  on). Other types, such as DMs, admit people in ways that never read it,
+  so a kind:9007 or kind:9002 that would leave one with `admin_adds` on is
+  refused: `admin_adds is only available on stream, forum and group
+  channels`.
 - It is refused on a starter channel: an open, unarchived stream named
   `general` or `welcome-everyone` (trimmed, ignoring case). Released apps
   join every invitee to those by kind:9021 and retry a refusal, so the
@@ -313,6 +315,70 @@ later is joined on each person's next admission. Agents are skipped: an AUTH
 with a NIP-OA owner, a NIP-FI agent token, or a stored agent owner joins
 nothing. A membership write that fails leaves no row, so the next admission
 tries that channel again.
+
+### Groups
+
+A **group** is a named list of people, for example "design reviewers". Other
+features can then refer to the list instead of to each person. A group is a
+channel of type `group` (kind:9007 `["channel_type", "group"]`), and the
+relay always keeps three rules for it:
+
+- **Open.** Anyone in the community can read its name, description and
+  members (kind:39000–39002). A create or edit that would make it private is
+  refused (`invalid: a group is always open`), and so is one that would make
+  it unlisted (`["unlisted", "true"]`) or give it a `ttl`, since either would
+  hide the group from people who are not members.
+- **Only owners and admins add people.** `admin_adds` is always on, so
+  nobody else can add anyone or change a role, and nobody can join on their
+  own (kind:9021). A create without the tag gets it, and a create or edit
+  with `["admin_adds", "false"]` is refused. Members can still leave
+  (kind:9022), and owners and admins remove people with kind:9001.
+- **People only.** A group's members are people, never agents. The relay
+  refuses a kind:9007 group create from an agent or naming an agent in a `p`
+  tag, and refuses each person a kind:9000 names who is an agent or asks for
+  the `bot` role, with `a group's members must be people, not agents`. An
+  agent here is a pubkey with a recorded owner (`users.agent_owner_pubkey`),
+  which the relay records when the agent authenticates with a NIP-OA owner
+  attestation or a NIP-FI agent token. The check runs when someone is added,
+  so a key added before its owner is first recorded counts as a person and
+  stays in the group.
+
+Anyone can create a group and becomes its owner. A group is a list, not a
+chat. It is open, so anything stored in it could be read by anyone who names
+it, and the relay takes only the kinds that manage it: kind:5, 9000, 9001,
+9002, 9005, 9007, 9008, 9021 and 9022. Anything else naming a group, such as
+a message, forum post, canvas or huddle event, is refused with `invalid: a
+group is a list of people and takes no posts`. A reaction takes its channel
+from its target, so one on a group event gets the reaction's own refusal,
+`invalid: reaction target event not found`.
+
+Group names are unique among groups, ignoring case:
+`invalid: a group named "<name>" already exists`. An archived group keeps
+its name. A group may still share a name with a stream or forum.
+
+Owners and admins can also archive a group or set `["join_role", "guest"]`,
+as on any channel. While a group is archived, nobody can be added or
+removed, but members can still leave, and a kind:9002 can unarchive it.
+`join_role` is only the role a person gets when the kind:9000 that adds
+them names none.
+
+Groups are **named-only**, like system channels
+([NIP-CL](docs/nips/NIP-CL.md#groups)): every read that does not name them
+leaves them out, so they never show up as chats in clients that do not know
+about them. To find them:
+
+| To find | Filter |
+| --- | --- |
+| All groups | `{"kinds": [39000], "#t": ["group"]}` |
+| My groups | `{"kinds": [39002], "#p": ["<me>"], "#t": ["group"]}`, then their kind:39000 by `#d` |
+| One group, and its members | `{"kinds": [39000, 39002], "#d": ["<group id>"]}` |
+
+The label `group` is reserved, so `#t:["group"]` matches only groups on a
+relay with this feature. A channel created before then may carry the label,
+so a client still reads the type from the first `t` tag.
+
+Relays that support groups advertise `buzz-groups` in NIP-11
+`supported_extensions`. An older relay refuses `channel_type=group`.
 
 ### Group Discovery
 

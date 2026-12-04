@@ -659,9 +659,10 @@ pub async fn validate_admin_event(
     // Its initial members get the third-party add check a kind:9000 would.
     if kind == 9007 {
         let members = initial_members(event)?;
+        let group = create_channel_type(event)? == buzz_db::channel::ChannelType::Group;
         // Ingest confirms a resend of a stored create without writing anything,
         // so a policy changed since then must not refuse it.
-        if members.is_empty()
+        if (members.is_empty() && !group)
             || state
                 .db
                 .get_event_by_id_for_event_write(
@@ -674,6 +675,13 @@ pub async fn validate_admin_event(
             return Ok(());
         }
         let actor_bytes = event.pubkey.to_bytes().to_vec();
+        if group {
+            // The creator becomes the group's owner, so they must be a
+            // person too.
+            let mut people = members.clone();
+            people.push(actor_bytes.clone());
+            super::groups::require_people(state, tenant.community(), &people).await?;
+        }
         for member in members {
             if let Some((policy, owner)) = state
                 .db
@@ -919,6 +927,14 @@ pub async fn validate_admin_event(
             // Validate label (`t`) values before storage.
             if let Some(labels) = channel_labels_from_tags(event) {
                 labels.map_err(|e| anyhow::anyhow!("{e}"))?;
+            }
+
+            // A group stays open, listed and permanent with admin_adds on.
+            // Its type never changes, so this needs no lock.
+            if super::groups::is_group(&channel.channel_type) {
+                if let Some(error) = super::groups::tag_error(event) {
+                    anyhow::bail!(error);
+                }
             }
 
             // name/about/archived/visibility/ttl/labels/join_role/unlisted/
@@ -1983,12 +1999,14 @@ pub(crate) async fn validate_put_user(
         .await?;
     let join_role = buzz_db::channel::ChannelJoinRole::parse_fail_closed(&channel.join_role);
     let admin_adds = channel.admin_adds;
+    let group = super::groups::is_group(&channel.channel_type);
 
     // A third-party add also checks the target's channel_add_policy. Read
-    // every third party's policy in one query, before deciding anyone.
+    // every third party's policy in one query, before deciding anyone. A
+    // group also reads everyone's, since nobody in it may be an agent.
     let policy_keys: Vec<Vec<u8>> = targets
         .iter()
-        .filter(|target| target.pubkey != actor_bytes)
+        .filter(|target| group || target.pubkey != actor_bytes)
         .map(|target| target.pubkey.clone())
         .collect();
     let policies = state
@@ -2005,6 +2023,15 @@ pub(crate) async fn validate_put_user(
     // elevated role.
     let mut checked = Vec::with_capacity(targets.len());
     for target in targets {
+        if group {
+            let owner = policies
+                .get(&target.pubkey)
+                .and_then(|(_, owner)| owner.as_deref());
+            if let Some(error) = super::groups::put_error(target.role, owner) {
+                checked.push((target, Some(error.to_owned())));
+                continue;
+            }
+        }
         let actor_role: Option<MemberRole> = members
             .iter()
             .find(|m| m.pubkey == actor_bytes)
@@ -2652,6 +2679,31 @@ pub(crate) fn channel_labels_from_tags(
     }
 }
 
+/// The channel type a kind:9007 asks for: `stream` without a `channel_type`
+/// tag. Ingest, the pre-storage checks and the create all read the type
+/// here, so they cannot disagree about it; a bare or repeated `channel_type`
+/// tag is refused rather than read one way in one place and another way in
+/// the next (a group create that one check took for a stream would skip the
+/// group rules).
+pub(crate) fn create_channel_type(event: &Event) -> anyhow::Result<buzz_db::channel::ChannelType> {
+    let mut tags = event
+        .tags
+        .iter()
+        .filter(|tag| tag.kind().to_string() == "channel_type");
+    let Some(tag) = tags.next() else {
+        return Ok(buzz_db::channel::ChannelType::Stream);
+    };
+    if tags.next().is_some() {
+        anyhow::bail!("a channel create may carry only one channel_type tag");
+    }
+    let value = tag
+        .content()
+        .ok_or_else(|| anyhow::anyhow!("channel_type tag must have a value"))?;
+    value
+        .parse()
+        .map_err(|_| anyhow::anyhow!("unknown channel_type: {value}"))
+}
+
 /// A kind:9007 `["<name>", "true"|"false"]` setting, such as `unlisted`
 /// (whether a new channel starts out of channel listings for non-members) or
 /// `admin_adds` (whether only owners and admins may add people). A missing
@@ -2767,11 +2819,7 @@ async fn handle_create_group(
 ) -> anyhow::Result<()> {
     let name =
         extract_tag_value(event, "name").ok_or_else(|| anyhow::anyhow!("missing name tag"))?;
-    let channel_type_str =
-        extract_tag_value(event, "channel_type").unwrap_or_else(|| "stream".to_string());
-    let channel_type: buzz_db::channel::ChannelType = channel_type_str
-        .parse()
-        .map_err(|_| anyhow::anyhow!("invalid channel_type: {channel_type_str}"))?;
+    let channel_type = create_channel_type(event)?;
     let visibility: buzz_db::channel::ChannelVisibility =
         match extract_tag_value(event, "visibility") {
             Some(visibility_str) => visibility_str
@@ -2788,7 +2836,12 @@ async fn handle_create_group(
         .map_err(|e| anyhow::anyhow!("{e}"))?
         .unwrap_or_default();
     let unlisted = create_flag_from_tags(event, "unlisted")?;
-    let admin_adds = create_flag_from_tags(event, "admin_adds")?;
+    let admin_adds = super::groups::create_admin_adds(
+        channel_type,
+        event,
+        create_flag_from_tags(event, "admin_adds")?,
+    )
+    .map_err(|e| anyhow::anyhow!(e))?;
 
     // Ingest already created the channel named by the h tag, in the same
     // commit as this event. Fetch it rather than creating a duplicate.
