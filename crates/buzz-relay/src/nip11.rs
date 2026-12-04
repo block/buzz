@@ -483,7 +483,9 @@ pub(crate) async fn nip11_document(
     let members_only = match tenant.as_ref() {
         Some(tenant) => crate::members_only::for_tenant(state, tenant)
             .await
-            .unwrap_or(state.config.require_relay_membership),
+            .map_err(|_| {
+                crate::nip_fi_core::http_denial(buzz_auth::DenialClass::AuthorizationUnavailable)
+            })?,
         None => state.config.require_relay_membership,
     };
     let (relay_self, advertise_nip43) = nip11_facts(state, members_only);

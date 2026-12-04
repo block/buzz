@@ -2842,7 +2842,17 @@ impl AppState {
                         metrics::counter!("buzz_community_auth_policy_disconnects_total").increment(closed as u64);
                     }
                     if policy.members_only(self.config.require_relay_membership) {
-                        closed += self.disconnect_non_members(community_id).await?;
+                        // Bounded like the policy read, so one slow roster
+                        // read cannot stall the sequential sweep.
+                        match tokio::time::timeout(
+                            crate::nip_fi_policy::POLICY_READ_BUDGET,
+                            self.disconnect_non_members(community_id),
+                        )
+                        .await
+                        {
+                            Ok(dropped) => closed += dropped?,
+                            Err(_) => tracing::warn!(%community_id, "members-only roster read timed out; retaining sockets until next tick"),
+                        }
                     }
                     return Ok(closed);
                 }
