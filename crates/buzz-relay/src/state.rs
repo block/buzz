@@ -611,9 +611,27 @@ impl CommunityConnectionRegistry {
             .filter_map(|entry| {
                 let control = &entry.value().1;
                 let pubkey = control.pubkey.get()?;
-                Some((pubkey.to_vec(), control.owner.get().copied()))
+                let token_owner = control
+                    .proven_identity
+                    .read()
+                    .ok()
+                    .and_then(|identity| identity.as_ref()?.nip_fi.as_ref()?.owner());
+                Some(LivePrincipal {
+                    id: *entry.key(),
+                    pubkey: pubkey.to_vec(),
+                    owner: control.owner.get().copied(),
+                    token_owner,
+                })
             })
             .collect()
+    }
+
+    /// Revokes the access of each listed socket still registered.
+    fn revoke_connections(&self, ids: &[Uuid]) -> usize {
+        ids.iter()
+            .filter_map(|id| self.connections.get(id))
+            .map(|entry| entry.value().1.revoke_access())
+            .count()
     }
 
     /// Returns the distinct communities with live sockets on this pod.
@@ -859,7 +877,14 @@ where
 }
 
 /// A socket's authenticated pubkey and its admission-recorded owner.
-type LivePrincipal = (Vec<u8>, Option<[u8; 32]>);
+/// A live socket's authenticated principal, its admission-recorded owner
+/// (NIP-OA or stored), and the owner its NIP-FI token asserted, if any.
+struct LivePrincipal {
+    id: Uuid,
+    pubkey: Vec<u8>,
+    owner: Option<[u8; 32]>,
+    token_owner: Option<[u8; 32]>,
+}
 
 /// Tracks active Nostr WebSocket connections and provides message routing by connection ID.
 pub struct ConnectionManager {
@@ -1083,9 +1108,35 @@ impl ConnectionManager {
             .filter(|entry| entry.community_id == community)
             .filter_map(|entry| {
                 let pubkey = entry.authenticated_pubkey.read().ok()?.clone()?;
-                Some((pubkey, entry.admitted_owner.get().copied()))
+                let token_owner = entry
+                    .nip_fi
+                    .read()
+                    .ok()
+                    .and_then(|session| session.as_ref()?.owner());
+                Some(LivePrincipal {
+                    id: *entry.key(),
+                    pubkey,
+                    owner: entry.admitted_owner.get().copied(),
+                    token_owner,
+                })
             })
             .collect()
+    }
+
+    /// Closes each listed connection still registered, sending `reason` in a
+    /// final `OK false` frame first, as [`Self::disconnect_pubkey`] does.
+    fn close_connections(&self, ids: &[Uuid], event_id: &str, reason: &str) -> usize {
+        let frame = crate::protocol::RelayMessage::ok(event_id, false, reason);
+        ids.iter()
+            .filter_map(|id| self.connections.get(id))
+            .map(|entry| {
+                let _ = entry
+                    .ctrl_tx
+                    .try_send(WsMessage::Text(frame.clone().into()));
+                entry.community_control.claim_removed();
+                entry.cancel.cancel();
+            })
+            .count()
     }
 
     /// Disconnect every live connection authenticated as `pubkey`, or
@@ -2818,19 +2869,18 @@ impl AppState {
         &self,
         community_id: CommunityId,
     ) -> Result<usize, buzz_db::DbError> {
-        let live: Vec<LivePrincipal> = self
-            .conn_manager
-            .live_principals(community_id)
-            .into_iter()
-            .chain(self.community_connections.live_principals(community_id))
-            .collect();
-        if live.is_empty() {
+        let sockets = self.conn_manager.live_principals(community_id);
+        let audio = self.community_connections.live_principals(community_id);
+        if sockets.is_empty() && audio.is_empty() {
             return Ok(0);
         }
-        let mut keys: Vec<String> = live
+        let mut keys: Vec<String> = sockets
             .iter()
-            .flat_map(|(pubkey, owner)| {
-                std::iter::once(hex::encode(pubkey)).chain(owner.map(hex::encode))
+            .chain(&audio)
+            .flat_map(|live| {
+                std::iter::once(hex::encode(&live.pubkey))
+                    .chain(live.owner.map(hex::encode))
+                    .chain(live.token_owner.map(hex::encode))
             })
             .collect();
         keys.sort_unstable();
@@ -2840,33 +2890,31 @@ impl AppState {
             .relay_members_among_writer(community_id, &keys)
             .await?;
         let is_member = |key: &[u8]| members.contains(&hex::encode(key));
-        // Per denied principal: whether another of its sockets was admitted
-        // through a member owner, which must stay open.
-        let mut denied: HashMap<Vec<u8>, bool> = HashMap::new();
-        for (pubkey, owner) in &live {
-            if !is_member(pubkey) && !owner.is_some_and(|owner| is_member(&owner)) {
-                denied.entry(pubkey.clone()).or_insert(false);
-            }
-        }
-        for (pubkey, owner) in &live {
-            if let Some(keep_owned) = denied.get_mut(pubkey) {
-                *keep_owned |= owner.is_some_and(|owner| is_member(&owner));
-            }
-        }
+        // Each socket keeps access only as a fresh AUTH would grant it
+        // (`check_membership`): as a member, through its NIP-FI token's
+        // owner, or, with NIP-OA auth on, through its recorded owner.
+        let allow_nip_oa = self.config.allow_nip_oa_auth;
+        let denied = |live: &Vec<LivePrincipal>| -> Vec<Uuid> {
+            live.iter()
+                .filter(|live| {
+                    let via_owner = match live.token_owner {
+                        Some(token_owner) => is_member(&token_owner),
+                        None => allow_nip_oa && live.owner.is_some_and(|owner| is_member(&owner)),
+                    };
+                    !is_member(&live.pubkey) && !via_owner
+                })
+                .map(|live| live.id)
+                .collect()
+        };
         // No client event triggered this close; label the `OK` like a ban.
         let event_id = "0".repeat(64);
-        Ok(denied
-            .into_iter()
-            .map(|(pubkey, keep_owned)| {
-                self.disconnect_pubkey_local(
-                    community_id,
-                    &pubkey,
-                    &event_id,
-                    "restricted: not a member of this community",
-                    keep_owned,
-                )
-            })
-            .sum())
+        Ok(self.conn_manager.close_connections(
+            &denied(&sockets),
+            &event_id,
+            "restricted: not a member of this community",
+        ) + self
+            .community_connections
+            .revoke_connections(&denied(&audio)))
     }
 
     /// Get accessible channel IDs with a 10-second cache. Falls back to DB on miss.

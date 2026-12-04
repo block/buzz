@@ -154,13 +154,12 @@ mod postgres_tests {
         buzz_sdk::nip_oa::compute_auth_tag(owner, &agent.public_key(), "").unwrap()
     }
 
-    #[tokio::test]
-    #[ignore = "requires Postgres and Redis"]
-    async fn closed_community_admits_only_members_beside_an_open_neighbor() {
+    /// A relay with the operator route on, returning its operator key.
+    async fn relay_state(allow_nip_oa_auth: bool) -> (Arc<AppState>, nostr::Keys) {
         let base = real_db_state().await.unwrap();
         let mut configured = (*base).clone();
         let config = Arc::make_mut(&mut configured.config);
-        config.allow_nip_oa_auth = true;
+        config.allow_nip_oa_auth = allow_nip_oa_auth;
         let operator = nostr::Keys::generate();
         config.relay_operator_pubkeys = vec![operator.public_key().to_hex()];
         config.relay_operator_api_origin = Some(format!("http://{OPERATOR_HOST}"));
@@ -170,7 +169,88 @@ mod postgres_tests {
             buzz_pubsub::rate_limiter::RedisRateLimiter::new(redis.clone()),
         );
         configured.nip98_replay = Arc::new(buzz_pubsub::RedisNip98ReplayGuard::new(redis));
-        let state = Arc::new(configured);
+        (Arc::new(configured), operator)
+    }
+
+    async fn serve(state: &Arc<AppState>) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = build_router(state.clone())
+            .into_make_service_with_connect_info::<std::net::SocketAddr>();
+        (
+            addr,
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() }),
+        )
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Postgres and Redis"]
+    async fn closing_keeps_each_socket_only_as_a_fresh_auth_would_admit_it() {
+        let (state, operator) = relay_state(false).await;
+        let owner = nostr::Keys::generate();
+        let host = format!("closing-{}.example", uuid::Uuid::new_v4());
+        let buzz_db::CreateCommunityWithOwnerResult::Created(community) = state
+            .db
+            .create_community_with_owner(Scope::Fleet, &host, &owner.public_key().to_hex(), &owner)
+            .await
+            .unwrap()
+            .outcome
+        else {
+            panic!("community")
+        };
+        let (member, stranger) = (nostr::Keys::generate(), nostr::Keys::generate());
+        let (member_agent, rostered_agent) = (nostr::Keys::generate(), nostr::Keys::generate());
+        for key in [&member, &rostered_agent] {
+            state
+                .db
+                .add_relay_member(
+                    Scope::Home(community.id),
+                    &key.public_key().to_hex(),
+                    "member",
+                    None,
+                    &owner,
+                )
+                .await
+                .map(|write| write.outcome)
+                .unwrap();
+        }
+        let (addr, server) = serve(&state).await;
+
+        // While open, every socket is admitted, each agent with its owner.
+        let mut member_socket = admitted(addr, &host, &member, None).await;
+        let mut member_agent_socket = admitted(
+            addr,
+            &host,
+            &member_agent,
+            Some(&nip_oa(&member, &member_agent)),
+        )
+        .await;
+        let mut rostered_agent_socket = admitted(
+            addr,
+            &host,
+            &rostered_agent,
+            Some(&nip_oa(&stranger, &rostered_agent)),
+        )
+        .await;
+        let mut stranger_socket = admitted(addr, &host, &stranger, None).await;
+
+        // With NIP-OA auth off, a member's agent could not AUTH into the
+        // closed community, so it is dropped; a rostered agent stays even
+        // though its owner, a non-member, is dropped.
+        set_policy(&state, &operator, community.id, &host, true).await;
+        dropped(&mut stranger_socket).await;
+        dropped(&mut member_agent_socket).await;
+        for client in [&mut member_socket, &mut rostered_agent_socket] {
+            alive(client).await;
+        }
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Postgres and Redis"]
+    async fn closed_community_admits_only_members_beside_an_open_neighbor() {
+        let (state, operator) = relay_state(true).await;
 
         let owner = nostr::Keys::generate();
         let (member, stranger) = (nostr::Keys::generate(), nostr::Keys::generate());
@@ -222,11 +302,7 @@ mod postgres_tests {
             .map(|write| write.outcome)
             .unwrap();
 
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let app = build_router(state.clone())
-            .into_make_service_with_connect_info::<std::net::SocketAddr>();
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (addr, server) = serve(&state).await;
 
         // NIP-11 advertises NIP-43 only where membership is enforced.
         for (host, advertised) in [(&closed_host, true), (&open_host, false)] {
