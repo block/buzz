@@ -761,15 +761,20 @@ class ThreadDetailPage extends HookConsumerWidget {
     final readStateReady = ref.watch(
       readStateProvider.select((state) => state.isReady),
     );
-    // A sheet over the page, such as the message actions, leaves its rows
-    // shown, so a mark unread made from it holds.
-    final pageShown =
-        threadViewportVisible &&
-        !accessDenied &&
-        readStateReady &&
-        appInUse &&
-        TickerMode.valuesOf(context).enabled;
-    final clearCovered = useClearsCoveredUnread(ref, active: pageShown);
+    final route = ModalRoute.of(context);
+    final pageReadable =
+        threadViewportVisible && !accessDenied && readStateReady && appInUse;
+    final readingActive =
+        pageReadable &&
+        (route?.isCurrent ?? true) &&
+        ConversationPaneScope.isActiveOf(context);
+    // The page's own message actions sheet leaves its rows shown, so a mark
+    // unread made from it holds after it closes.
+    final clearCovered = useClearsCoveredUnread(
+      ref,
+      active:
+          readingActive || (pageReadable && isMessageActionsSheetOpen(route)),
+    );
     void readVisibleReplies() {
       final readState = ref.read(readStateProvider);
       if (!context.mounted ||
@@ -845,10 +850,7 @@ class ThreadDetailPage extends HookConsumerWidget {
 
     useReadingDwell(
       positions: itemPositionsListener.itemPositions,
-      active:
-          pageShown &&
-          (ModalRoute.of(context)?.isCurrent ?? true) &&
-          ConversationPaneScope.isActiveOf(context),
+      active: readingActive,
       onDwell: readVisibleReplies,
       keys: [
         threadHead.id,
