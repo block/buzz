@@ -239,8 +239,9 @@ class PushWakeTimeouts {
 
   /// How long after this pass starts the native handler shows its generic
   /// notification, or null when it shows none. A notification that answers
-  /// after that posts silently beside it, so the avatar read never runs past
-  /// it.
+  /// after that posts silently beside it, so the avatar read ends
+  /// [pushWakeAnswerMargin] before it, and is skipped from then on for the
+  /// rest of the run, even once it is past (negative).
   final Duration? untilGeneric;
 
   /// The part of [total] the avatar read leaves, so a wake that joined the
@@ -388,8 +389,10 @@ class _WakeRun {
 
   /// How long an avatar read may take now: at most
   /// [PushWakeTimeouts.avatars], ending [pushWakeAnswerMargin] before the
-  /// generic notification while it is still ahead, and leaving the reserve
-  /// and its margin. Zero or less skips the read.
+  /// advertised generic notification, and leaving the reserve and its margin.
+  /// Zero or less skips the read, so from the margin before the advertised
+  /// generic notification onward no pass reads avatars: the real timer may
+  /// fire a little after it.
   Duration avatarTime(PushWakeTimeouts timeouts) {
     final elapsed = _clock.elapsed;
     var left = timeouts.avatars;
@@ -401,7 +404,7 @@ class _WakeRun {
           : timeouts.total - elapsed - timeouts.reserve - pushWakeAnswerMargin,
     );
     final generic = timeouts.untilGeneric;
-    if (generic != null && elapsed < generic) {
+    if (generic != null) {
       left = lower(generic - elapsed - pushWakeAnswerMargin);
     }
     return left;

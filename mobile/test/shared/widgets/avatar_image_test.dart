@@ -592,6 +592,7 @@ void main() {
       return http.Response.bytes(_pngBytes, 200);
     });
     final writer = _RecordingWriter(Future.value(directory));
+    addTearDown(writer.dispose);
     await tester.pumpWidget(
       ProviderScope(
         overrides: [
@@ -646,6 +647,8 @@ void main() {
     );
     expect(thumbnail, isNotNull);
     expect(thumbnail!.sublist(1, 4), 'PNG'.codeUnits);
+    // The idle eviction timer runs in the fake clock, which must have no
+    // pending timer when the body ends, before tear-down runs.
     writer.dispose();
   });
 }

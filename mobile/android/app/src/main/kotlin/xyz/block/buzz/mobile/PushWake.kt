@@ -105,6 +105,9 @@ internal object PushWake {
         private var answered = false
         private var genericShown = false
         private var finished = false
+        // Uptime the generic notification is scheduled for; Dart is told the
+        // time left until this same instant.
+        private var genericAt = 0L
         private val genericCheck = Runnable {
             if (!answered) {
                 log("generic_after_${GENERIC_AFTER_MS}ms")
@@ -125,7 +128,8 @@ internal object PushWake {
         fun start() {
             log("wake")
             notifier.createChannels()
-            main.postDelayed(genericCheck, GENERIC_AFTER_MS)
+            genericAt = SystemClock.uptimeMillis() + GENERIC_AFTER_MS
+            main.postAtTime(genericCheck, genericAt)
             main.postDelayed(watchdog, WATCHDOG_MS)
             try {
                 val engine = FlutterEngine(context).also { engine = it }
@@ -166,7 +170,7 @@ internal object PushWake {
             // Dart keeps its avatar read inside the time before the generic
             // notification, while one is still to come.
             if (!answered && !genericShown) {
-                arguments["genericMillis"] = (GENERIC_AFTER_MS - elapsed).coerceAtLeast(0)
+                arguments["genericMillis"] = (genericAt - SystemClock.uptimeMillis()).coerceAtLeast(0)
             }
             channel!!.invokeMethod(
                 "wake",

@@ -556,10 +556,10 @@ void main() {
         }, minimumPass: minimumPass);
         relay.message(dm, friend, 'three');
         final fetch = relay.hold = Completer<void>();
-        // The generic notification is near too, so the rerun's read is short.
+        // No generic notification is coming, so only the reserve keeps the
+        // held read from taking the rerun's time.
         final first = runner.wake(
           remaining: minimumPass + pushWakeAnswerMargin,
-          untilGeneric: pushWakeAnswerMargin * 1.5,
         );
         await started.future.timeout(const Duration(seconds: 1));
         final four = relay.message(dm, friend, 'four');
@@ -579,6 +579,39 @@ void main() {
         expect(avatarOf(await fixture.wake(), 'Friend'), 'thumb:png');
       },
     );
+
+    test('from the generic notification on, a wake reads no avatars', () async {
+      final relay = fixture.addCommunity();
+      final dm = relay.dmChannel();
+      final picture = 'data:image/png;base64,${base64.encode(bytes('png'))}';
+      final friend = relay.person('Friend', picture: picture);
+      await PushAvatarCache(
+        fixture.avatarDirectory(relay.community),
+      ).write(picture, bytes('thumb:png'));
+
+      // Due now, or already past: the real timer may fire a little after the
+      // time native code gave, so the read never starts.
+      for (final untilGeneric in [
+        Duration.zero,
+        const Duration(milliseconds: -500),
+      ]) {
+        final message = relay.message(dm, friend, '$untilGeneric');
+        final reads = fixture.cacheReads;
+        final result = await fixture.wake(
+          timeouts: PushWakeTimeouts(untilGeneric: untilGeneric),
+        );
+        expect(fixture.cacheReads, reads);
+        expect(result.notifications.single.eventId, message.id);
+        expect(avatarOf(result, 'Friend'), isNull);
+      }
+
+      // With no generic notification coming, the read runs.
+      relay.message(dm, friend, 'later');
+      final reads = fixture.cacheReads;
+      final result = await fixture.wake();
+      expect(fixture.cacheReads, reads + 1);
+      expect(avatarOf(result, 'Friend'), 'thumb:png');
+    });
   });
 
   test('a direct message does not wait for the relay key', () async {

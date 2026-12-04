@@ -51,7 +51,7 @@ void main() {
     final avatars = fixture.avatarDirectory(relay.community);
     final picture = 'https://cdn.example.org/friend.png#still';
     final loaded = await _png(400, 300);
-    final writer = PushAvatarWriter(Future.value(avatars));
+    final writer = _writer(Future.value(avatars));
 
     await writer.save(sender: 'friend', picture: picture, image: loaded);
     final file = saved(avatars).single;
@@ -77,7 +77,7 @@ void main() {
       final avatars = fixture.avatarDirectory(relay.community);
       const picture = 'https://cdn.example.org/friend.png';
       final loaded = await _png(80, 80);
-      await PushAvatarWriter(
+      await _writer(
         Future.value(avatars),
       ).save(sender: 'friend', picture: picture, image: loaded);
       final file = saved(avatars).single;
@@ -85,7 +85,7 @@ void main() {
       // Still fresh: a new session leaves it alone.
       final fresh = DateTime.now().subtract(const Duration(days: 1));
       file.setLastModifiedSync(fresh);
-      await PushAvatarWriter(
+      await _writer(
         Future.value(avatars),
       ).save(sender: 'friend', picture: picture, image: loaded);
       expect(file.lastModifiedSync(), fresh);
@@ -96,7 +96,7 @@ void main() {
           PushAvatarCache.defaultMaxAge + const Duration(days: 1),
         ),
       );
-      await PushAvatarWriter(
+      await _writer(
         Future.value(avatars),
       ).save(sender: 'friend', picture: picture, image: loaded);
       expect(file.lastModifiedSync().isAfter(fresh), isTrue);
@@ -108,7 +108,7 @@ void main() {
       'and bytes that do not decode save nothing', () async {
     final relay = fixture.addCommunity();
     final avatars = fixture.avatarDirectory(relay.community);
-    final writer = PushAvatarWriter(Future.value(avatars), self: 'me');
+    final writer = _writer(Future.value(avatars), self: 'me');
     final image = await _png(8, 8);
     await writer.save(
       sender: 'friend',
@@ -144,7 +144,7 @@ void main() {
     final relay = fixture.addCommunity();
     final avatars = fixture.avatarDirectory(relay.community);
     final opened = Completer<Directory?>();
-    final writer = PushAvatarWriter(opened.future);
+    final writer = _writer(opened.future);
     final image = await _png(8, 8);
     String picture(int i) => 'https://cdn.example.org/$i.png';
     final queued = [
@@ -206,7 +206,7 @@ void main() {
     setUp(() async {
       final relay = fixture.addCommunity();
       avatars = fixture.avatarDirectory(relay.community);
-      writer = PushAvatarWriter(
+      writer = _writer(
         Future.value(avatars),
         cache: (directory) => PushAvatarCache(directory, maxFiles: maxFiles),
         // Only [PushAvatarWriter.flush] stands for a pause here.
@@ -214,7 +214,6 @@ void main() {
       );
       image = await _png(8, 8);
     });
-    tearDown(() => writer.dispose());
 
     Future<void> save(int i) => writer.save(
       sender: 'friend',
@@ -267,4 +266,21 @@ void main() {
       expect(saved(avatars), hasLength(maxFiles));
     });
   });
+}
+
+/// A writer disposed when the test ends.
+PushAvatarWriter _writer(
+  Future<Directory?> directory, {
+  String? self,
+  PushAvatarCache Function(Directory)? cache,
+  Duration idleEviction = PushAvatarWriter.defaultIdleEviction,
+}) {
+  final writer = PushAvatarWriter(
+    directory,
+    self: self,
+    cache: cache,
+    idleEviction: idleEviction,
+  );
+  addTearDown(writer.dispose);
+  return writer;
 }

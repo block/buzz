@@ -168,13 +168,7 @@ class PushAvatarWriter {
     if (key == null || !_tried.add(key)) return Future.value();
     final save = _Save(key, image);
     _queue.add(save);
-    _idle?.cancel();
-    _idle = Timer(idleEviction, () {
-      _idle = null;
-      if (_disposed || _sinceEviction == 0) return;
-      _evictionDue = true;
-      _startDrain();
-    });
+    _armIdle();
     _startDrain();
     return save.done.future;
   }
@@ -183,10 +177,10 @@ class PushAvatarWriter {
   /// done, and leaves no timer pending.
   @visibleForTesting
   Future<void> flush() async {
+    await _draining;
     _idle?.cancel();
     _idle = null;
-    await _draining;
-    if (_sinceEviction == 0) return;
+    if (_disposed || _sinceEviction == 0) return;
     _evictionDue = true;
     _startDrain();
     await _draining;
@@ -197,6 +191,17 @@ class PushAvatarWriter {
     _disposed = true;
     _idle?.cancel();
     _idle = null;
+  }
+
+  /// Starts (or restarts) the idle eviction.
+  void _armIdle() {
+    _idle?.cancel();
+    _idle = Timer(idleEviction, () {
+      _idle = null;
+      if (_disposed || _sinceEviction == 0) return;
+      _evictionDue = true;
+      _startDrain();
+    });
   }
 
   void _startDrain() {
@@ -221,6 +226,15 @@ class PushAvatarWriter {
     }
     final cache = _cache;
     while (_queue.isNotEmpty || _evictionDue) {
+      if (_disposed) {
+        // Queued saves are dropped, but their futures still complete.
+        for (final save in _queue) {
+          save.done.complete();
+        }
+        _queue.clear();
+        _evictionDue = false;
+        return;
+      }
       if (_queue.isEmpty) {
         await _evict();
         continue;
@@ -244,6 +258,9 @@ class PushAvatarWriter {
         save.done.complete();
       }
     }
+    // A write the drain finished after the last save's timer fired still
+    // gets its idle eviction.
+    if (!_disposed && _sinceEviction > 0 && _idle == null) _armIdle();
   }
 }
 
