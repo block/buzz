@@ -3,12 +3,14 @@ package xyz.block.buzz.mobile
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Bundle
 import androidx.core.app.NotificationChannelCompat
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.app.Person
+import androidx.core.graphics.drawable.IconCompat
 
 /** Where a notification's tap leads: the arguments of the app's message deep link. */
 internal object NotificationOpen {
@@ -66,6 +68,8 @@ internal data class WakeNotification(
     val conversationTitle: String?,
     val category: WakeCategory,
     val target: Map<String, String>,
+    /** The sender's avatar as a PNG, or null for the letter placeholder. */
+    val avatar: ByteArray? = null,
 ) {
     companion object {
         fun fromDart(value: Any?): WakeNotification {
@@ -85,6 +89,7 @@ internal data class WakeNotification(
                 target = target.entries.associate { (key, value) ->
                     key as String to value as String
                 },
+                avatar = map["avatar"] as? ByteArray,
             )
         }
     }
@@ -159,7 +164,7 @@ internal class WakeNotifier(private val context: Context) {
                     NotificationCompat.MessagingStyle.Message(
                         message.body,
                         message.createdAtMillis,
-                        Person.Builder().setName(message.title).setKey(message.title).build(),
+                        sender(message),
                     ).also { it.extras.putString(EVENT_ID_EXTRA, message.eventId) },
                 )
             }
@@ -185,6 +190,19 @@ internal class WakeNotifier(private val context: Context) {
                 .build()
             AgeRestriction.unlessRestricted { manager.notify(tag, CONVERSATION_ID, notification) }
         }
+    }
+
+    /**
+     * The message's sender, with the avatar Dart sent as its icon. An avatar
+     * that doesn't decode leaves the letter, since the notification must post.
+     */
+    private fun sender(message: WakeNotification): Person {
+        val builder = Person.Builder().setName(message.title).setKey(message.title)
+        message.avatar?.let { png ->
+            BitmapFactory.decodeByteArray(png, 0, png.size)
+                ?.let { builder.setIcon(IconCompat.createWithBitmap(it)) }
+        }
+        return builder.build()
     }
 
     /**

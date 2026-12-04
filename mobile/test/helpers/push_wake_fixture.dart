@@ -1,9 +1,12 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:buzz/shared/community/community.dart';
+import 'package:buzz/shared/push/push_avatar_cache.dart';
 import 'package:buzz/shared/push/push_subscription.dart';
+import 'package:buzz/shared/push/push_wake_avatars.dart';
 import 'package:buzz/shared/push/push_wake_resolver.dart';
 import 'package:buzz/shared/push/shown_message_store.dart';
 import 'package:buzz/shared/relay/nostr_models.dart';
@@ -25,10 +28,43 @@ class PushWakeFixture {
   final Directory directory;
   final relays = <FakePushRelay>[];
 
+  /// A host that is not a relay, where people keep pictures.
+  final web = FakeWebHost();
+
   late final http.Client client = MockClient(
-    (request) => relays
-        .firstWhere((relay) => relay.host == request.url.host)
-        .handle(request),
+    (request) => request.url.host == web.host
+        ? web.handle(request)
+        : relays
+              .firstWhere((relay) => relay.host == request.url.host)
+              .handle(request),
+  );
+
+  /// The images the native thumbnailer was asked to make a thumbnail of.
+  final thumbnailed = <Uint8List>[];
+
+  /// How long the native thumbnailer takes, as a slow phone would.
+  Duration thumbnailDelay = Duration.zero;
+
+  /// The community's avatar cache, which sits under [directory].
+  Directory avatarDirectory(Community community) =>
+      PushAvatarCache.directoryFor(
+        Directory('${directory.path}/caches'),
+        community.id,
+        community.pubkey!,
+      );
+
+  /// The native step, in the fake: bytes that start with `bad` are not an
+  /// image, and any other image becomes `thumb:` followed by itself, so a
+  /// notification shows which picture it was made from.
+  late final avatars = PushWakeAvatars(
+    cacheDirectory: (community) async => avatarDirectory(community),
+    thumbnail: (image) async {
+      thumbnailed.add(image);
+      await Future<void>.delayed(thumbnailDelay);
+      return utf8.decode(image.take(3).toList(), allowMalformed: true) == 'bad'
+          ? null
+          : Uint8List.fromList([...utf8.encode('thumb:'), ...image]);
+    },
   );
 
   FakePushRelay addCommunity() {
@@ -49,6 +85,7 @@ class PushWakeFixture {
     PushWakeTimeouts timeouts = const PushWakeTimeouts(),
     Future<List<Community>> Function()? loadCommunities,
     Future<String?> Function(Community community)? relayMetadataKey,
+    Map<String, String> relayHeaders = const {},
   }) => resolvePushWake(
     store: store ?? openStore(at: at),
     loadCommunities:
@@ -60,10 +97,27 @@ class PushWakeFixture {
             .firstWhere((relay) => relay.communityId == community.id)
             .relayKey
             .public,
+    relayHeaders: (_) async => relayHeaders,
+    avatars: avatars,
     httpClient: client,
     timeouts: timeouts,
     now: () => at ?? pushWakeClock,
   );
+}
+
+/// A web host that serves pictures to anyone, and records who asked.
+class FakeWebHost {
+  String get host => 'cdn.example.org';
+  final images = <String, Uint8List>{};
+  final requests = <http.Request>[];
+
+  Future<http.Response> handle(http.Request request) async {
+    requests.add(request);
+    final bytes = images[request.url.path];
+    return bytes == null
+        ? http.Response('', 404)
+        : http.Response.bytes(bytes, 200);
+  }
 }
 
 class FakeChannel {
@@ -99,6 +153,18 @@ class FakePushRelay {
 
   /// Never answers.
   bool silent = false;
+
+  /// What `GET /media/...` returns, by path. A path not here is a 404.
+  final media = <String, Uint8List>{};
+
+  /// The media reads this relay saw, in order.
+  final mediaRequests = <http.Request>[];
+
+  /// Answers media reads with this status instead, as a failing relay would.
+  int? mediaStatus;
+
+  /// Withholds media answers until completed, as a slow link would.
+  Completer<void>? mediaHold;
 
   /// Refuses connections.
   bool unreachable = false;
@@ -169,12 +235,12 @@ class FakePushRelay {
 
   /// A person with a profile. A [forged] profile carries a signature that
   /// isn't its author's, as an untrusted relay could serve.
-  FakePerson person(String name, {bool forged = false}) {
+  FakePerson person(String name, {bool forged = false, String? picture}) {
     final person = FakePerson(name);
     final profile = _sign(
       kind: 0,
       tags: const [],
-      content: jsonEncode({'display_name': name}),
+      content: jsonEncode({'display_name': name, 'picture': ?picture}),
       author: person.keys,
     );
     events.add(forged ? _forge(profile) : profile);
@@ -243,6 +309,16 @@ class FakePushRelay {
   );
 
   Future<http.Response> handle(http.Request request) async {
+    if (request.method == 'GET' && request.url.path.startsWith('/media/')) {
+      mediaRequests.add(request);
+      await mediaHold?.future;
+      final bytes = media[request.url.path];
+      return mediaStatus != null
+          ? http.Response('', mediaStatus!)
+          : bytes == null
+          ? http.Response('', 404)
+          : http.Response.bytes(bytes, 200);
+    }
     if (unreachable || queries.length >= (unreachableAfter ?? 1 << 30)) {
       throw const SocketException('connection refused');
     }

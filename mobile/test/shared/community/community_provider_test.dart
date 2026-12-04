@@ -24,6 +24,7 @@ import 'package:buzz/shared/community/community_storage.dart';
 import 'package:buzz/shared/diagnostics/diagnostic_reporter.dart';
 import 'package:buzz/shared/push/android_push_authority.dart';
 import 'package:buzz/shared/push/dev_push_lease.dart' show BuzzPushLeaseState;
+import 'package:buzz/shared/push/push_avatar_cache.dart';
 import 'package:buzz/shared/push/push_bridge.dart';
 import 'package:buzz/shared/push/push_subscription.dart';
 import 'package:buzz/shared/push/foreground_shown_recorder.dart';
@@ -922,6 +923,9 @@ void main() {
         final oldMedia = await seedMedia(
           MediaDiskCache.directoryFor(mediaRoot, community.id, oldKeys.public),
         );
+        final oldAvatars = await seedMedia(
+          PushAvatarCache.directoryFor(mediaRoot, community.id, oldKeys.public),
+        );
         final orphanMedia = await seedMedia(
           MediaDiskCache.communityDirectory(mediaRoot, 'restored'),
         );
@@ -938,6 +942,7 @@ void main() {
         expect(await cache.write(restoredToken, snapshot), isFalse);
         expect(await eventuallyExists(orphanMedia), isFalse);
         expect(await oldMedia.exists(), isTrue);
+        expect(await oldAvatars.exists(), isTrue);
         expect(await oldDirectory.exists(), isTrue);
 
         await communityStorage.saveActiveId(community.id);
@@ -948,6 +953,7 @@ void main() {
         expect(prefs.getKeys(), {'unrelated'});
         expect(await cache.write(oldToken, snapshot), isFalse);
         expect(await eventuallyExists(oldMedia), isFalse);
+        expect(await eventuallyExists(oldAvatars), isFalse);
         expect(await eventuallyExists(oldDirectory), isFalse);
         expect(
           await eventuallyExists(

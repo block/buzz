@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:http/http.dart' as http;
 import 'package:nostr/nostr.dart' as nostr;
@@ -7,6 +8,8 @@ import 'package:nostr/nostr.dart' as nostr;
 import '../community/community.dart';
 import '../community/community_storage.dart';
 import '../crypto/event_signing.dart' show verifySchnorrHex;
+import '../http/app_http_client.dart';
+import '../relay/media_auth.dart';
 import '../relay/nostr_models.dart';
 import '../relay/relay_call_error.dart' show RelayCall;
 import '../relay/relay_client.dart' show RelayException;
@@ -17,6 +20,7 @@ import '../relay/relay_session.dart' show buildNip98AuthHeader;
 import '../relay/thread_reference.dart' show isBroadcastReply;
 import '../utils/string_utils.dart';
 import 'notification_body.dart';
+import 'push_wake_avatars.dart';
 import 'push_wake_eligibility.dart';
 import 'shown_message_store.dart';
 
@@ -98,6 +102,7 @@ class PushWakeNotification {
     this.conversationTitle,
     required this.category,
     required this.target,
+    this.avatar,
   });
 
   final String eventId;
@@ -117,17 +122,26 @@ class PushWakeNotification {
   final PushWakeCategory category;
   final PushWakeTarget target;
 
-  PushWakeNotification named({String? title, String? conversationTitle}) =>
-      PushWakeNotification(
-        eventId: eventId,
-        createdAt: createdAt,
-        title: title ?? this.title,
-        body: body,
-        conversationId: conversationId,
-        conversationTitle: conversationTitle,
-        category: category,
-        target: target,
-      );
+  /// The sender's profile picture as a bounded, circular PNG, or null when the
+  /// sender has none or it was not ready in time. Never filled in after the
+  /// wake returns.
+  final Uint8List? avatar;
+
+  PushWakeNotification named({
+    String? title,
+    String? conversationTitle,
+    Uint8List? avatar,
+  }) => PushWakeNotification(
+    eventId: eventId,
+    createdAt: createdAt,
+    title: title ?? this.title,
+    body: body,
+    conversationId: conversationId,
+    conversationTitle: conversationTitle,
+    category: category,
+    target: target,
+    avatar: avatar,
+  );
 }
 
 /// What a wake found.
@@ -194,6 +208,7 @@ class PushWakeTimeouts {
   const PushWakeTimeouts({
     this.request = const Duration(seconds: 3),
     this.metadata = const Duration(milliseconds: 1500),
+    this.avatar = const Duration(seconds: 1),
     this.total = const Duration(seconds: 5),
   });
 
@@ -204,6 +219,11 @@ class PushWakeTimeouts {
   /// the messages are fetched and recorded, so [request] plus this stays
   /// inside [total], and a slow lookup costs only the names.
   final Duration metadata;
+
+  /// Longest the lookup of sender avatars may take, after the names. Like
+  /// [metadata], a slow lookup costs only the avatars, and the notification
+  /// shows the sender's letter. It never extends [total].
+  final Duration avatar;
 
   /// Longest the whole wake may take, from the moment it starts, reading the
   /// community list included. At this point it returns what it has, after a
@@ -223,7 +243,8 @@ class PushWakeTimeouts {
 /// organization relay requires. [relayMetadataKey] says which key a community's
 /// relay signs its channel metadata with (NIP-11 `self`); channel titles come
 /// only from that key's events, so a community whose key it doesn't know (or
-/// that has none) gets no titles.
+/// that has none) gets no titles. With [avatars], each notification also gets
+/// its sender's profile picture, within [PushWakeTimeouts.avatar].
 ///
 /// It runs headless, with no UI and no Riverpod state, so it is safe to run
 /// in a background engine. Callers run it one at a time per process; see
@@ -234,6 +255,7 @@ Future<PushWakeResult> resolvePushWake({
   http.Client? httpClient,
   Future<Map<String, String>> Function(Community community)? relayHeaders,
   Future<String?> Function(Community community)? relayMetadataKey,
+  PushWakeAvatars? avatars,
   PushWakeTimeouts timeouts = const PushWakeTimeouts(),
   DateTime Function()? now,
 }) async {
@@ -243,6 +265,11 @@ Future<PushWakeResult> resolvePushWake({
   final deadline = Completer<void>();
   final timer = Timer(timeouts.total, deadline.complete);
   final client = RelayHttpQueryClient(client: httpClient);
+  // Avatars come from many hosts, so they get their own media connection pool
+  // unless the caller supplied the client.
+  final avatarClient = avatars == null
+      ? null
+      : httpClient ?? newAppHttpClient(HttpTraffic.media);
   try {
     final communities = await Future.any<List<Community>?>([
       (loadCommunities ?? CommunityStorage().loadAll)(),
@@ -268,6 +295,8 @@ Future<PushWakeResult> resolvePushWake({
           client: client,
           relayHeaders: relayHeaders,
           relayMetadataKey: relayMetadataKey,
+          avatars: avatars,
+          avatarClient: avatarClient,
           timeouts: timeouts,
           clock: clock,
         ).catchError((Object _) {
@@ -307,6 +336,7 @@ Future<PushWakeResult> resolvePushWake({
     // The caller may be in a long-lived process, and a request that outlived
     // the budget must not keep holding the connection.
     client.close();
+    if (httpClient == null) avatarClient?.close();
   }
 }
 
@@ -350,6 +380,8 @@ Future<void> _resolveCommunity(
   required Future<Map<String, String>> Function(Community community)?
   relayHeaders,
   required Future<String?> Function(Community community)? relayMetadataKey,
+  required PushWakeAvatars? avatars,
+  required http.Client? avatarClient,
   required PushWakeTimeouts timeouts,
   required DateTime Function() clock,
 }) async {
@@ -625,6 +657,7 @@ Future<void> _resolveCommunity(
     // hiding a message that is already recorded as shown.
     final kept = capPushWakeNotifications(claimed);
     var names = <String, String>{};
+    var pictures = <String, String>{};
     var channels = <String, String>{};
     final metadataBudget = timeouts.metadata < run.remaining(timeouts)
         ? timeouts.metadata
@@ -666,11 +699,47 @@ Future<void> _resolveCommunity(
                       event.pubkey.toLowerCase() == titleKey),
             )
             .toList();
-        names = _profileNames(verified);
+        final profiles = _profiles(verified);
+        names = {
+          for (final MapEntry(:key, :value) in profiles.entries)
+            if (value.name != null) key: value.name!,
+        };
+        pictures = {
+          for (final MapEntry(:key, :value) in profiles.entries)
+            if (value.picture != null) key: value.picture!,
+        };
         channels = _channelNames(verified);
       } on Object {
         // Keep the fallback labels.
       }
+    }
+    // Avatars are looked up for the senders that will show, newest first, and
+    // only with what is left of the wake's budget: a slow lookup or a failed
+    // download leaves the sender's letter, and nothing is added later.
+    var thumbnails = const <String, Uint8List>{};
+    final avatarBudget = timeouts.avatar < run.remaining(timeouts)
+        ? timeouts.avatar
+        : run.remaining(timeouts);
+    if (avatars != null &&
+        avatarClient != null &&
+        pictures.isNotEmpty &&
+        avatarBudget > Duration.zero) {
+      thumbnails = await loadPushAvatars(
+        pictures: {
+          for (final n in kept)
+            senders[n.eventId]!: ?pictures[senders[n.eventId]],
+        },
+        avatars: avatars,
+        community: community,
+        mediaAuth: MediaGetAuthService(
+          baseUrl: community.relayUrl,
+          nsec: nsec,
+          pubkey: mine,
+        ),
+        relayHeaders: extraHeaders,
+        client: avatarClient,
+        budget: avatarBudget,
+      );
     }
     run.notifications.addAll([
       for (final n in kept)
@@ -679,6 +748,7 @@ Future<void> _resolveCommunity(
           conversationTitle: n.category == PushWakeCategory.directMessage
               ? null
               : channels[n.target.channelId],
+          avatar: thumbnails[senders[n.eventId]],
         ),
     ]);
     run.claimed.remove(community.id);
@@ -707,7 +777,12 @@ bool _hasValidIdAndSignature(NostrEvent event) {
   }
 }
 
-Map<String, String> _profileNames(List<NostrEvent> events) {
+/// The name and picture each author's newest profile (kind 0) gives, by
+/// pubkey. Both are untrusted text: the name is capped, and the picture is
+/// checked when it is fetched.
+Map<String, ({String? name, String? picture})> _profiles(
+  List<NostrEvent> events,
+) {
   final newest = <String, NostrEvent>{};
   for (final event in events) {
     if (event.kind != EventKind.profile) continue;
@@ -716,20 +791,28 @@ Map<String, String> _profileNames(List<NostrEvent> events) {
       newest[event.pubkey.toLowerCase()] = event;
     }
   }
-  final names = <String, String>{};
+  final profiles = <String, ({String? name, String? picture})>{};
   for (final MapEntry(:key, :value) in newest.entries) {
     try {
       final meta = jsonDecode(value.content);
       if (meta is! Map) continue;
       final name = (meta['display_name'] ?? meta['name'])?.toString().trim();
-      if (name != null && name.isNotEmpty) {
-        names[key] = name.length > 100 ? name.substring(0, 100) : name;
-      }
+      final picture = meta['picture'];
+      profiles[key] = (
+        name: name == null || name.isEmpty
+            ? null
+            : name.length > 100
+            ? name.substring(0, 100)
+            : name,
+        picture: picture is String && picture.trim().isNotEmpty
+            ? picture
+            : null,
+      );
     } on FormatException {
       continue;
     }
   }
-  return names;
+  return profiles;
 }
 
 Map<String, String> _channelNames(List<NostrEvent> events) {

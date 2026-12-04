@@ -1,3 +1,4 @@
+import 'dart:io';
 import 'dart:ui';
 
 import 'package:flutter/services.dart';
@@ -8,9 +9,12 @@ import '../hosted/builderlab_account.dart';
 import '../http/app_http_client.dart';
 import '../hosted/hosted_relay_auth.dart';
 import '../hosted/organization_environment.dart';
+import '../relay/media_disk_cache.dart' show resolveMediaCacheRoot;
 import '../relay/relay_provider.dart';
 import 'android_push_authority.dart';
 import 'push_lease_revocation_outbox.dart' show canonicalBuzzPushRelayOrigin;
+import 'push_avatar_cache.dart';
+import 'push_wake_avatars.dart';
 import 'push_wake_resolver.dart';
 import 'push_wake_runner.dart';
 import 'shown_message_store.dart';
@@ -21,6 +25,10 @@ import 'shown_message_store.dart';
 const androidPushWakeChannel = MethodChannel('buzz/push_wake');
 const wakeReadyMethod = 'ready';
 const wakeMethod = 'wake';
+
+/// The call Dart makes to the native handler to turn an avatar's image bytes
+/// into a bounded circular PNG, or null when they don't decode.
+const avatarThumbnailMethod = 'thumbnail';
 
 /// The time the native handler has left for a wake's lookup, which it sends
 /// as `remainingMillis`, or null when it sends none.
@@ -49,6 +57,7 @@ Map<String, Object?> pushWakeChannelPayload(PushWakeResult result) => {
         'conversationTitle': ?notification.conversationTitle,
         'category': notification.category.name,
         'target': notification.target.toMap(),
+        'avatar': ?notification.avatar,
       },
   ],
   'incomplete': result.incomplete,
@@ -92,6 +101,7 @@ Future<void> runAndroidPushWake() async {
         store: store,
         relayHeaders: relayHeaders,
         relayMetadataKey: _enrolledRelayMetadataKey(),
+        avatars: _nativeAvatars(),
         timeouts: PushWakeTimeouts(total: budget),
       ),
     ),
@@ -152,4 +162,26 @@ Future<String?> Function(Community) _enrolledRelayMetadataKey() {
     keys ??= readAndroidPushRelayMetadataKeys(store, gatewayUrl: gatewayUrl);
     return (await keys!)[origin];
   };
+}
+
+/// Avatars for the wake: thumbnails are made by the native handler, and kept
+/// under the community's directory in the app's caches, which removing the
+/// community deletes (see `MediaDiskCache.removeOrphans`).
+PushWakeAvatars _nativeAvatars() {
+  Future<Directory?>? root;
+  return PushWakeAvatars(
+    cacheDirectory: (community) async {
+      final signer =
+          (pubkeyFromNsec(community.nsec?.trim()) ?? community.pubkey)
+              ?.toLowerCase();
+      if (signer == null) return null;
+      final caches = await (root ??= resolveMediaCacheRoot());
+      if (caches == null) return null;
+      return PushAvatarCache.directoryFor(caches, community.id, signer);
+    },
+    thumbnail: (image) => androidPushWakeChannel.invokeMethod<Uint8List>(
+      avatarThumbnailMethod,
+      image,
+    ),
+  );
 }

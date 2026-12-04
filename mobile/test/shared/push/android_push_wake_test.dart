@@ -1,5 +1,7 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:buzz/shared/push/android_push_wake.dart';
 import 'package:buzz/shared/push/push_wake_resolver.dart';
@@ -23,7 +25,12 @@ void main() {
     test('carries each notification with where its tap leads', () async {
       final relay = fixture.addCommunity();
       final room = relay.channel();
-      final friend = relay.person('Friend');
+      // The sender's picture goes to the handler as the finished thumbnail.
+      final friend = relay.person(
+        'Friend',
+        picture: 'data:image/png;base64,${base64.encode(utf8.encode('png'))}',
+      );
+      final avatar = Uint8List.fromList(utf8.encode('thumb:png'));
       final dm = relay.dmChannel();
       final mention = relay.message(room, friend, 'look', mention: relay.me);
       final direct = relay.message(dm, friend, 'hello');
@@ -47,6 +54,7 @@ void main() {
             'channelId': dm.id,
             'eventId': direct.id,
           },
+          'avatar': avatar,
         },
         {
           'eventId': mention.id,
@@ -61,6 +69,7 @@ void main() {
             'channelId': room.id,
             'eventId': mention.id,
           },
+          'avatar': avatar,
         },
       ]);
     });
