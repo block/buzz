@@ -181,6 +181,9 @@ HTTP API.
   apply. Direct signer authority does not depend on an optional owner's channel
   membership. A stored agent-owner relationship is an ownership lookup, not a
   live delegation credential.
+- The community plugin store (§Community plugin store) has no channel: GET
+  requires community membership, and POST requires the current community
+  owner role, with no maintainer, agent-owner or delegated path.
 - Authorization is **admission-time**: later membership/maintainer removal,
   rebinding or archival does not cancel an already admitted write. This is
   narrower than the vision's instantaneous-revocation aspiration. The shared
@@ -204,6 +207,84 @@ else's later decision. A conflict is exit code 5.
 Deploy relay support **before** using an updated CLI against that relay. This
 requires no schema migration and changes no live repository merely by deploying.
 See the [CLI examples](../crates/buzz-cli/README.md#default-branch).
+
+### Community plugin store
+
+Every community has one relay-owned repository, `plugin-store`, for the
+community's plugins. Members propose a plugin by pushing a branch and opening a
+NIP-34 pull request (kind:1618) against it. The community owner approves it by
+moving the default branch, which is what apps list as the community's plugins.
+Implementation: `crates/buzz-relay/src/api/git/plugin_store.rs`.
+
+**Identity.** The relay announces the store with a kind:30617 signed by the
+relay key, so its coordinate is `30617:<relay pubkey>:plugin-store` and its Git
+path is `/git/<relay pubkey>/plugin-store`. Its tags, in order:
+
+```json
+[
+  ["d", "plugin-store"],
+  ["name", "Plugin store"],
+  ["description", "Plugins for this community. ..."],
+  ["maintainers", "<community owner pubkey>"],
+  ["buzz-protect", "refs/heads/main", "push:owner", "no-force-push", "no-delete"]
+]
+```
+
+There is no `buzz-channel` tag, and no `clone`, `web`, `relays`, `actor` or `p`
+tag. Clients derive the clone URL from the community host as for any repository.
+An `actor` or `p` tag must never be added: on a relay-signed event the relay
+treats that pubkey as the effective author, which would let it delete the store.
+A community with no owner gets no `maintainers` tag. The tag mirrors the live
+owner for clients; authority always comes from the current `relay_members` role.
+
+**Reserved name.** Ingest rejects any client kind:30617 whose `d` is
+`plugin-store`. Because the store's address is the relay's, nobody else can
+replace it, and a kind:5 deleting it (by `a` or `e` tag) is refused for every
+key, the community owner's included, by the ordinary authorship check.
+
+**Permissions.** These come from community roles because there is no channel:
+
+| Action | Who |
+|--------|-----|
+| Read (clone, fetch, `default-branch` GET) | Unbanned community members with their own `relay_members` row, or anyone the transport admits on a relay that does not require membership |
+| Push a branch, fast-forward it | Every reader, as `Member` |
+| Update `main` or the default branch | The community owner, as `Owner` |
+| Force-push or delete `main` | Nobody |
+| Set the default branch | The current community owner |
+
+Admins push as `Member`. There is no archived-channel check, no repo-owner or
+managed-agent shortcut, and no delegation. An agent that the transport admits
+only through its NIP-OA owner's membership can neither read nor push: an agent
+reaches a repository through its own membership, never its owner's
+(VISION_GOVERNANCE.md). Because the default branch is the approved content
+whichever branch it names, the push hook also applies an owner-only rule to the
+branch the published manifest's `HEAD` names, for pushers other than the owner.
+
+**Creation.** The relay ensures the store, idempotently, when it provisions a
+community, after an operator ownership transfer, and at startup: a
+single-community relay checks its community, and a multi-community relay sweeps
+every active community whose store is missing, unreserved, or announced without
+naming every current owner (`list_communities_needing_relay_repo`). Ensuring
+reserves the name for the relay, seeds the Git pointer, emits kind:30618, and
+stores the announcement, signing a new one with a later `created_at` when the
+owners changed. This is how existing communities get the store: the first relay
+start with this code creates it, and that start or a later one repairs a store
+whose maintainers are stale. A failure on the provisioning or transfer path is
+logged and counted (`buzz_plugin_store_ensure_failures_total`); the missing or
+stale store is itself the retry record, found by the next startup sweep.
+
+**A held name.** If a member already reserved `plugin-store` before this
+existed, the relay logs a warning and leaves that repository alone. Deleting a
+repository's announcement does not release its name, so that community has no
+plugin store until an operator removes the member's `git_repo_names` row; the
+next relay start then creates the store. The sweep does not list such a
+community, so it does not retry every start. The ensure on provisioning and
+transfer still logs the warning each time it runs for that community.
+
+**Rollout.** During a rolling deploy, a relay running older code treats the
+store as an unbound repository and refuses to serve it, and it would still accept
+a member's `plugin-store` announcement, which then holds the name as above. No
+schema migration is required.
 
 ## Axioms
 

@@ -977,6 +977,33 @@ pub async fn transfer_community(
         }
     };
 
+    // Re-sign the plugin store so its `maintainers` tag names the new owner.
+    // Authority never depends on the tag (it reads the live owner role), and
+    // the next relay start repairs a stale tag, so a failure here is logged and
+    // does not turn the committed transfer into an error. `already_owner`
+    // re-runs it, so re-sending the transfer with the new owner as expected
+    // owner refreshes the tag on demand.
+    match state
+        .db
+        .lookup_community_host(Scope::Fleet, community)
+        .await
+    {
+        Ok(Some(host)) => {
+            crate::api::git::plugin_store::ensure_plugin_store_logged(
+                &state,
+                &TenantContext::resolved(community, host),
+                "transfer",
+            )
+            .await;
+        }
+        Ok(None) => {}
+        Err(error) => tracing::warn!(
+            community = %community,
+            error = %error,
+            "ownership transferred but the community host lookup for the plugin store failed"
+        ),
+    }
+
     let response = TransferCommunityResponse {
         community_id: request.community_id,
         new_owner_pubkey,

@@ -285,10 +285,27 @@ async fn authorize_management(
     auth: &SettingsAuth,
     repo: &nostr::Event,
 ) -> Result<(), Response> {
+    let community = auth.tenant.community();
+    // The plugin store's default branch is its approved content: only the
+    // live community owner may move it. The `maintainers` tag only mirrors
+    // that role, so a tag left stale by a missed re-sign grants nothing, and
+    // a delegated agent credential does not inherit the authority.
+    if super::plugin_store::is_plugin_store(repo, &state.relay_keypair.public_key()) {
+        return if super::plugin_store::is_community_owner(state, community, &auth.caller)
+            .await
+            .map_err(backend)?
+        {
+            Ok(())
+        } else {
+            Err(error(
+                StatusCode::FORBIDDEN,
+                "only the community owner may change the plugin store's default branch",
+            ))
+        };
+    }
     let RepoBinding::Bound(channel) = resolve_repo_binding(repo) else {
         return Err(error(StatusCode::NOT_FOUND, "repository not found"));
     };
-    let community = auth.tenant.community();
     let bound = state
         .db
         .get_channel(Scope::Channel(community, channel))
@@ -363,6 +380,8 @@ async fn get_default_branch(
     let auth = authenticate(&state, &slot, &headers, &path, None).await?;
     authorize_git_read(
         &state.db,
+        &state.relay_keypair.public_key(),
+        !state.config.require_relay_membership,
         auth.tenant.community(),
         &auth.caller,
         &owner,
@@ -386,6 +405,8 @@ async fn set_default_branch(
     let auth = authenticate(&state, &slot, &headers, &path, Some(&body)).await?;
     let announcement = authorize_git_read(
         &state.db,
+        &state.relay_keypair.public_key(),
+        !state.config.require_relay_membership,
         auth.tenant.community(),
         &auth.caller,
         &owner,

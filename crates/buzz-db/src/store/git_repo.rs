@@ -205,7 +205,108 @@ pub async fn release_repo_name(
     Ok(result.rows_affected())
 }
 
+/// An active community whose relay-owned repository needs (re)publishing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommunityNeedingRelayRepo {
+    /// The community.
+    pub community_id: CommunityId,
+    /// Its canonical host.
+    pub host: String,
+}
+
+// Active communities where `$2` (repo id) is either unreserved, or reserved by
+// the relay (`$3`, hex) with no live relay-signed (`$4`, bytes) kind:30617
+// that names every current owner in a `maintainers` tag. A name reserved by
+// anyone else is left alone. The event probe uses `idx_events_parameterized`;
+// the relay signs after reserving, so the reservation time bounds the event's
+// `created_at` from below and prunes the monthly partitions at run time. The
+// hour of slack covers a relay clock behind the database's.
+const LIST_COMMUNITIES_NEEDING_RELAY_REPO_SQL: &str = "
+SELECT c.id, c.host
+  FROM communities c
+ WHERE c.archived_at IS NULL
+   AND c.deleted_at IS NULL
+   AND c.deletion_state = 'active'
+   AND c.id > $1
+   AND (
+        NOT EXISTS (
+            SELECT 1 FROM git_repo_names n
+             WHERE n.community_id = c.id AND n.repo_id = $2)
+     OR EXISTS (
+            SELECT 1 FROM git_repo_names n
+             WHERE n.community_id = c.id AND n.repo_id = $2 AND n.owner_pubkey = $3
+               AND NOT EXISTS (
+                   SELECT 1 FROM events e
+                    WHERE e.community_id = c.id
+                      AND e.kind = 30617
+                      AND e.pubkey = $4
+                      AND e.d_tag = $2
+                      AND e.deleted_at IS NULL
+                      AND e.created_at >= n.created_at - INTERVAL '1 hour'
+                      AND NOT EXISTS (
+                          SELECT 1 FROM relay_members m
+                           WHERE m.community_id = c.id AND m.role = 'owner'
+                             AND NOT e.tags @> jsonb_build_array(
+                                 jsonb_build_array('maintainers', m.pubkey)))))
+   )
+ ORDER BY c.id
+ LIMIT $5";
+
+/// One page, in id order, of active communities whose relay-owned repository
+/// `repo_id` is missing or stale (see the SQL above for the exact test).
+///
+/// `after` is the previous page's last community id; a page shorter than
+/// `limit` is the last one. This is an internal cross-community maintenance
+/// read: callers must keep each row's community when publishing for it.
+pub async fn list_communities_needing_relay_repo(
+    pool: &PgPool,
+    repo_id: &str,
+    relay_pubkey: &[u8],
+    after: Option<CommunityId>,
+    limit: i64,
+) -> Result<Vec<CommunityNeedingRelayRepo>> {
+    let mut connection = crate::observability::acquire_writer(
+        pool,
+        crate::observability::WriterOperation::Maintenance,
+    )
+    .await?;
+    let after = after.map_or_else(uuid::Uuid::nil, |id| *id.as_uuid());
+    let rows = sqlx::query(LIST_COMMUNITIES_NEEDING_RELAY_REPO_SQL)
+        .bind(after)
+        .bind(repo_id)
+        .bind(hex::encode(relay_pubkey))
+        .bind(relay_pubkey)
+        .bind(limit)
+        .fetch_all(&mut *connection)
+        .await?;
+    rows.into_iter()
+        .map(|row| {
+            Ok(CommunityNeedingRelayRepo {
+                community_id: CommunityId::from_uuid(row.try_get("id")?),
+                host: row.try_get("host")?,
+            })
+        })
+        .collect()
+}
+
 impl Db {
+    /// One page of active communities whose relay-owned repository `repo_id`
+    /// is missing or stale. See [`list_communities_needing_relay_repo`].
+    ///
+    /// Scope: [`Scope::Fleet`]; the page spans every community.
+    #[datastore_span(name = "list_communities_needing_relay_repo", system = "postgresql")]
+    pub async fn list_communities_needing_relay_repo(
+        &self,
+        scope: Scope,
+        repo_id: &str,
+        relay_pubkey: &[u8],
+        after: Option<CommunityId>,
+        limit: i64,
+    ) -> Result<Vec<CommunityNeedingRelayRepo>> {
+        scope.fleet_key()?;
+        list_communities_needing_relay_repo(&self.pool, repo_id, relay_pubkey, after, limit).await
+    }
+
     /// Return the current owner of git repo name `repo_id` in `community`, or
     /// `None` if unreserved. See [`repo_name_owner`].
     ///
@@ -456,5 +557,103 @@ mod postgres_tests {
                 .expect("owner in B"),
             Some(owner_b)
         );
+    }
+
+    /// Every community id the sweep lists for `repo` on behalf of `relay`.
+    async fn listed(pool: &PgPool, repo: &str, relay: &nostr::Keys) -> Vec<CommunityId> {
+        let relay_bytes = relay.public_key().to_bytes();
+        let mut ids = Vec::new();
+        let mut after = None;
+        loop {
+            let page = list_communities_needing_relay_repo(pool, repo, &relay_bytes, after, 500)
+                .await
+                .expect("list page");
+            ids.extend(page.iter().map(|row| row.community_id));
+            match page.last() {
+                Some(last) if page.len() == 500 => after = Some(last.community_id),
+                _ => return ids,
+            }
+        }
+    }
+
+    fn relay_announcement(relay: &nostr::Keys, repo: &str, maintainer: &str) -> nostr::Event {
+        nostr::EventBuilder::new(nostr::Kind::Custom(30617), "")
+            .tags([
+                nostr::Tag::parse(["d", repo]).expect("d"),
+                nostr::Tag::parse(["maintainers", maintainer]).expect("maintainers"),
+            ])
+            .sign_with_keys(relay)
+            .expect("sign")
+    }
+
+    /// The sweep lists a community whose relay repository is unreserved, or
+    /// reserved by the relay without a live announcement naming every
+    /// current owner; it skips a current one and a name another key holds.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn sweep_lists_missing_and_stale_relay_repositories() {
+        let pool = setup_pool().await;
+        let relay = nostr::Keys::generate();
+        let relay_hex = relay.public_key().to_hex();
+        let repo = format!("relay-repo-{}", Uuid::new_v4().simple());
+        let mut communities = Vec::new();
+        for _ in 0..5 {
+            communities.push(make_test_community(&pool).await);
+        }
+        let [missing, reserved_only, current, stale, taken] =
+            <[CommunityId; 5]>::try_from(communities).expect("five communities");
+
+        for community in [reserved_only, current, stale] {
+            reserve_repo_name(&pool, community, &repo, &relay_hex)
+                .await
+                .expect("relay reservation");
+        }
+        reserve_repo_name(&pool, taken, &repo, &pk())
+            .await
+            .expect("member reservation");
+        for community in [current, stale] {
+            crate::relay_members::bootstrap_owner(&pool, community, &pk(), &relay)
+                .await
+                .map(|write| write.outcome)
+                .expect("owner");
+        }
+        let current_owner = crate::relay_members::community_owners(&pool, current)
+            .await
+            .expect("owners")
+            .pop()
+            .expect("current has an owner");
+        assert_eq!(
+            crate::relay_members::community_owners(&pool, missing)
+                .await
+                .expect("no owners"),
+            Vec::<String>::new()
+        );
+        crate::event::insert_event(
+            &pool,
+            current,
+            &relay_announcement(&relay, &repo, &current_owner),
+            None,
+        )
+        .await
+        .expect("current announcement");
+        crate::event::insert_event(
+            &pool,
+            stale,
+            &relay_announcement(&relay, &repo, &pk()),
+            None,
+        )
+        .await
+        .expect("stale announcement");
+
+        let ids = listed(&pool, &repo, &relay).await;
+        for (community, expected, why) in [
+            (missing, true, "unreserved"),
+            (reserved_only, true, "reserved with no announcement"),
+            (stale, true, "announcement names a former owner"),
+            (current, false, "announcement names the current owner"),
+            (taken, false, "the name belongs to another key"),
+        ] {
+            assert_eq!(ids.contains(&community), expected, "{why}");
+        }
     }
 }
