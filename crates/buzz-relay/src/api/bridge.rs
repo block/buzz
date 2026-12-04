@@ -2250,6 +2250,7 @@ async fn query_member_events(
         if crate::handlers::req::filter_can_match_shared_gated_kinds(filter) {
             query.shared_gated_reader = Some(pubkey_bytes.clone());
         }
+        query.author_only_reader = Some(pubkey_bytes.clone());
 
         match extract_before_id(raw) {
             BeforeId::Malformed => {
@@ -2650,6 +2651,7 @@ async fn count_member_events(
             if needs_shared_gate_filtering {
                 query.shared_gated_reader = Some(pubkey_bytes.clone());
             }
+            query.author_only_reader = Some(pubkey_bytes.clone());
             let author_is_self = filter.authors.as_ref().is_some_and(|authors| {
                 !authors.is_empty()
                     && authors
@@ -2726,6 +2728,7 @@ async fn count_member_events(
             if needs_shared_gate_filtering {
                 query.shared_gated_reader = Some(pubkey_bytes.clone());
             }
+            query.author_only_reader = Some(pubkey_bytes.clone());
 
             let author_is_self = filter.authors.as_ref().is_some_and(|authors| {
                 !authors.is_empty()
