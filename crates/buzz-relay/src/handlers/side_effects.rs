@@ -2795,7 +2795,7 @@ async fn handle_create_group(
         extract_h_tag_channel(event).ok_or_else(|| anyhow::anyhow!("missing or invalid h tag"))?;
     let channel = state
         .db
-        .get_channel_for_event_write(tenant.community(), channel_id)
+        .get_channel_for_event_write(Scope::Channel(tenant.community(), channel_id))
         .await?;
     let actor_bytes = event.pubkey.to_bytes();
 
