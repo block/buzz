@@ -68,8 +68,9 @@ class ChannelMessagesNotifier extends Notifier<AsyncValue<List<NostrEvent>>>
   bool _noticeFillAgain = false;
   final Set<String> _liveSummaryRootsDuringInitialWindowQuery = {};
   final Map<String, NostrEvent> _deepLinkEvents = {};
-  final Set<String> _retainedDeepLinkEventIds = {};
-  final Map<String, Object> _deepLinkLookups = {}; // Each ID's newest lookup.
+  final Map<String, int> _deepLinkHolds = {}; // Pages holding each target.
+  final Map<String, Future<void>> _deepLinkReads = {}; // One read per target.
+  Iterable<String> get _retainedDeepLinkEventIds => _deepLinkHolds.keys;
   final Map<String, String> _localReplyRoots = {};
   final Map<String, ChannelWindowThreadSummary> _queryThreadSummaries = {};
   final Map<String, ChannelWindowThreadSummary> _overflowFloors = {};
@@ -1121,53 +1122,51 @@ class ChannelMessagesNotifier extends Notifier<AsyncValue<List<NostrEvent>>>
 
   /// Loads specific deep-link targets that may fall outside the newest window.
   /// Targets in [hints] are read only when the newest window lacks them.
+  /// Each call holds its targets until a matching [releaseDeepLinkEvents].
   Future<void> loadEventsById(
     Iterable<String> eventIds, {
     Iterable<NostrEvent> hints = const [],
   }) async {
-    if (_accessDenial != null) return;
     final ids = eventIds.where((id) => id.isNotEmpty).toSet();
-    if (ids.isEmpty) return;
-    _retainedDeepLinkEventIds.addAll(ids);
-    final lookup = Object();
-    _deepLinkLookups.addAll({for (final id in ids) id: lookup});
+    for (final id in ids) {
+      _deepLinkHolds.update(id, (holds) => holds + 1, ifAbsent: () => 1);
+    }
+    if (_accessDenial != null || ids.isEmpty) return;
 
     final existing = state.value ?? const <NostrEvent>[];
     for (final event in existing) {
       if (ids.contains(event.id)) _deepLinkEvents[event.id] = event;
     }
     ids.removeAll(_deepLinkEvents.keys);
-    if (ids.isEmpty) return;
-
-    final events = await _targetEvents(ids, hints, lookup);
-    // The session answers a read sent offline after the connect's re-init.
-    if (!ref.mounted || _accessDenial != null || events.isEmpty) return;
-    for (final event in events) {
-      if (event.channelId == channelId &&
-          _retainedDeepLinkEventIds.contains(event.id)) {
-        _deepLinkEvents[event.id] = event;
-      }
+    // A target another page is already reading lands for both.
+    final reads = {for (final id in ids) ?_deepLinkReads[id]};
+    ids.removeAll(_deepLinkReads.keys);
+    if (ids.isNotEmpty) {
+      late final Future<void> read;
+      read = () async {
+        try {
+          await _pinDeepLinkEvents(ids, hints);
+        } finally {
+          _deepLinkReads.removeWhere((_, pending) => identical(pending, read));
+        }
+      }();
+      _deepLinkReads.addAll({for (final id in ids) id: read});
+      reads.add(read);
     }
-
-    // Leave the initial load to publish the timeline, or keep its Retry: a
-    // target-only list would spend the one-shot jump on a provisional order.
-    if (_initInFlight || state.hasError) return;
-    final merged = _withDeepLinkEvents(
-      state.value ?? _lastKnownMessages ?? const [],
-    );
-    _lastKnownMessages = merged;
-    _reconcileRetainedSummaryPayloads(events);
-    state = AsyncData(merged);
+    await Future.wait(reads);
   }
 
-  /// Stops pinning deep-link-only events into subsequent window rebuilds.
+  /// Ends one [loadEventsById] hold; a target unpins once nothing holds it.
   void releaseDeepLinkEvents(Iterable<String> eventIds) {
-    for (final id in eventIds) {
-      _retainedDeepLinkEventIds.remove(id);
-      _deepLinkEvents.remove(id);
-      _deepLinkLookups.remove(id);
+    for (final id in eventIds.toSet()) {
+      final holds = (_deepLinkHolds[id] ?? 0) - 1;
+      if (holds > 0) {
+        _deepLinkHolds[id] = holds;
+      } else if (_deepLinkHolds.remove(id) != null) {
+        _deepLinkEvents.remove(id);
+      }
     }
-    _settleInit(); // A lookup parked for these IDs wakes and retires.
+    _settleInit(); // A read parked for unheld targets wakes and retires.
   }
 
   List<NostrEvent> _withDeepLinkEvents(List<NostrEvent> events) {

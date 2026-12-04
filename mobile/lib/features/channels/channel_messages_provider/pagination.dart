@@ -28,26 +28,54 @@ extension _ChannelHistoryPagination on ChannelMessagesNotifier {
     },
   );
 
+  /// Reads targets [ids] and pins those still held, publishing once.
+  Future<void> _pinDeepLinkEvents(
+    Set<String> ids,
+    Iterable<NostrEvent> hints,
+  ) async {
+    final events = await _targetEvents(ids, hints);
+    // The session answers a read sent offline after the connect's re-init.
+    if (!_summaryMounted || _accessDenial != null) return;
+    final pinned = [
+      for (final event in events)
+        if (event.channelId == channelId &&
+            _deepLinkHolds.containsKey(event.id))
+          _deepLinkEvents[event.id] = event,
+    ];
+    if (pinned.isEmpty) return;
+
+    // Leave the initial load to publish the timeline, or keep its Retry: a
+    // target-only list would spend the one-shot jump on a provisional order.
+    if (_initInFlight || _historyState.hasError) return;
+    final merged = _withDeepLinkEvents(
+      _historyState.value ?? _lastKnownMessages ?? const [],
+    );
+    _lastKnownMessages = merged;
+    _reconcileRetainedSummaryPayloads(pinned);
+    _historyState = AsyncData(merged);
+  }
+
   /// Reads deep-link targets [ids] by ID. A caller's copy in [hints] may be
   /// stale, deleted since, so it is never shown: its target is first looked
   /// for in the newest window, which already leaves deleted rows out. An ID
-  /// released or taken by a newer [lookup] while waiting is left to that.
+  /// no page holds by then is not read.
   Future<List<NostrEvent>> _targetEvents(
     Set<String> ids,
     Iterable<NostrEvent> hints,
-    Object lookup,
   ) async {
     final window = <NostrEvent>[];
     if (hints.any((event) => ids.contains(event.id))) {
-      bool owned(String id) => identical(_deepLinkLookups[id], lookup);
+      bool held(String id) => _deepLinkHolds.containsKey(id);
       while (_summaryMounted &&
           _accessDenial == null &&
           _windowRefreshDue &&
-          ids.any(owned)) {
+          ids.any(held)) {
         await _initSettled.future;
       }
       if (!_summaryMounted || _accessDenial != null) return const [];
-      ids.retainWhere(owned);
+      // An unheld ID leaves this read, so a later open reads it afresh.
+      _deepLinkReads.removeWhere((id, _) => ids.contains(id) && !held(id));
+      ids.retainWhere(held);
       for (final event in _historyState.value ?? const <NostrEvent>[]) {
         if (ids.remove(event.id)) window.add(event);
       }
