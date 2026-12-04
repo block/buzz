@@ -61,6 +61,12 @@ pub use buzz_db::search::{
 };
 pub use error::SearchError;
 
+/// Why `query` runs on Postgres whatever [`SEARCH_BACKEND_FLAG`] says, if it
+/// must: `"unindexed_kinds"` or `"unsupported_syntax"`; see [`backend`].
+pub fn postgres_only_reason(query: &SearchQuery) -> Option<&'static str> {
+    backend::postgres_only(query)
+}
+
 use std::sync::Arc;
 
 use buzz_db::SearchStore;

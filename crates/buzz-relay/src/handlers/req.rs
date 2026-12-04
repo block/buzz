@@ -944,6 +944,10 @@ async fn handle_search_req(
     }
 
     let mut seen_ids: HashSet<nostr::EventId> = HashSet::new();
+    let mut searches = crate::search_log::SearchRequest::new(
+        "ws",
+        state.config.search_log_query_text_retention_days,
+    );
 
     for filter in filters {
         let search_text = match &filter.search {
@@ -1025,13 +1029,7 @@ async fn handle_search_req(
             sort: buzz_search::SearchSort::Relevance,
             from: None,
         };
-        let mut search_log = crate::search_log::SearchLog::start(
-            "ws",
-            state,
-            reader_pubkey_bytes,
-            &search_query,
-            limit,
-        );
+        let mut search_log = searches.start(reader_pubkey_bytes, &search_query, limit);
 
         for page in 1..=MAX_SEARCH_PAGES {
             if emitted >= limit {
@@ -1055,6 +1053,7 @@ async fn handle_search_req(
                     );
                     access.error("search_failed");
                     search_log.error("search_failed");
+                    searches.failed();
                     super::close::close_if_owner(
                         sub_id,
                         owner,
@@ -1095,6 +1094,7 @@ async fn handle_search_req(
                         warn!(sub_id = %sub_id, "NIP-50 batch fetch timed out");
                         access.error("query_timed_out");
                         search_log.error("query_timed_out");
+                        searches.failed();
                         close_timed_out_subscription(sub_id, owner, conn, state).await;
                         return;
                     }
@@ -1110,6 +1110,7 @@ async fn handle_search_req(
                         );
                         access.error("database_error");
                         search_log.error("database_error");
+                        searches.failed();
                         super::close::close_if_owner(
                             sub_id,
                             owner,
@@ -1213,10 +1214,11 @@ async fn handle_search_req(
                 break;
             }
         }
-        search_log.served();
+        searches.finish(search_log);
     }
 
     if super::close::send_if_owner(sub_id, owner, RelayMessage::eose(sub_id), conn).await {
+        searches.served();
         access.served();
     }
 }
@@ -4875,21 +4877,30 @@ mod tests {
         /// searcher, backend, scope, query shape, and the ids it sent, in the
         /// order sent. Text reaches the log only on its own target, when the
         /// deployment set a retention. Mutations: drop `search_log.returned`
-        /// → `hit_ids` empty → RED; drop `search_log.served()` → `aborted`
-        /// → RED; log `query.q` on the search line → text check RED.
+        /// → `hit_ids` empty → RED; drop `searches.served()` → `aborted`
+        /// → RED; serve searches before the EOSE is queued → the replaced
+        /// subscription's step RED; log `query.q` on the search line → text
+        /// check RED.
         #[tokio::test]
         #[ignore = "requires Postgres"]
         async fn ws_search_logs_shape_and_sent_hit_ids_without_text() {
             use crate::search_log::{test_support, TARGET, TEXT_TARGET};
             let fx = test_support::Seeded::new().await;
             let reader = fx.reader.public_key().to_bytes();
-            let search = |state: Arc<AppState>, q: &'static str| {
+            // Runs a REQ for `q`; `replaced` replaces its subscription before
+            // the search runs, as a typeahead client's next REQ does.
+            let search = |state: Arc<AppState>, q: &'static str, replaced: bool| {
                 let (tenant, channel) = (fx.tenant.clone(), fx.channel);
                 async move {
                     let (conn, mut send_rx) = lifecycle_conn();
                     let owner = claim_search_subscription("s", &conn, &state)
                         .await
                         .expect("claim");
+                    if replaced {
+                        claim_search_subscription("s", &conn, &state)
+                            .await
+                            .expect("replace");
+                    }
                     let filters = vec![Filter::new().kind(nostr::Kind::Custom(9)).search(q)];
                     let mut access = crate::access::ReadLog::req(&conn, "s", &filters);
                     handle_search_req(
@@ -4920,8 +4931,8 @@ mod tests {
             };
 
             let (guard, out) = crate::access::tests::capture_scoped();
-            let sent = search(fx.state.clone(), "needle").await;
-            let missed = search(fx.state.clone(), "nothing matches").await;
+            let sent = search(fx.state.clone(), "needle", false).await;
+            let missed = search(fx.state.clone(), "nothing matches", false).await;
             drop(guard);
             assert_eq!(sent.len(), 2, "both needles are sent");
             assert!(missed.is_empty());
@@ -4958,6 +4969,9 @@ mod tests {
             assert_eq!(miss["word_count"], 2, "{miss}");
             assert_eq!(miss["hit_ids"], "", "{miss}");
             assert_ne!(hit["search_id"], miss["search_id"]);
+            assert!(hit["request_id"].is_string(), "{hit}");
+            assert_ne!(hit["request_id"], miss["request_id"]);
+            assert!(hit.get("postgres_only").is_none(), "{hit}");
             let raw = out.raw();
             assert!(
                 !raw.contains("needle") && !raw.contains("nothing matches"),
@@ -4965,8 +4979,17 @@ mod tests {
             );
             assert!(test_support::lines(&out, TEXT_TARGET).is_empty());
 
+            // A replaced subscription never gets its EOSE, so its search is
+            // not a served zero-result search.
             let (guard, out) = crate::access::tests::capture_scoped();
-            search(fx.with_text_retention(7), "needle").await;
+            search(fx.state.clone(), "nothing matches", true).await;
+            drop(guard);
+            let lines = test_support::lines(&out, TARGET);
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            assert_eq!(lines[0]["outcome"], "aborted", "{}", lines[0]);
+
+            let (guard, out) = crate::access::tests::capture_scoped();
+            search(fx.with_text_retention(7), "needle", false).await;
             drop(guard);
             let (lines, texts) = (
                 test_support::lines(&out, TARGET),

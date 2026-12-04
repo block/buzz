@@ -2,8 +2,9 @@
 //! across backends: how often a search returns nothing, and how often the
 //! same searcher searches again moments later.
 //!
-//! Every line goes to the [`TARGET`] tracing target with `event="search"`
-//! and a fresh `search_id`. It records who searched (`searcher`,
+//! Every line goes to the [`TARGET`] tracing target with `event="search"`,
+//! a fresh `search_id` and the `request_id` it shares with the other
+//! searches of its request ([`SearchRequest`]). It records who searched (`searcher`,
 //! `community`), on which `backend`, how (`transport`, `mode`, `sort`,
 //! `page`, `limit` and the kind, author, `from`, time and channel filters), what came
 //! back (`result_count` and, in order, the first [`HIT_IDS_MAX`] `hit_ids`
@@ -18,8 +19,8 @@
 //! not expire what it writes to stdout.
 //!
 //! `buzz_relay::search=off` in `RUST_LOG` turns off both lines. Lines are
-//! built only when the target is on, and written after the search finishes,
-//! so logging never fails or delays a search. See `docs/search-logging.md`.
+//! built only when the target is on, and written when the request ends, so
+//! logging never fails a search. See `docs/search-logging.md`.
 
 use buzz_core::CommunityId;
 use buzz_search::{AuthorKind, ChannelScope, SearchMode, SearchQuery, SearchSort};
@@ -52,6 +53,74 @@ enum Outcome {
     Error(&'static str),
 }
 
+/// The searches of one request, a WebSocket `REQ` or a `POST /query`, which
+/// share a `request_id`. A search that has done its own work waits here for
+/// the rest of the request: it logs `served` once the searcher has every
+/// result ([`SearchRequest::served`]), `other_filter_failed` if another of
+/// the request's searches fails ([`SearchRequest::failed`]), and `aborted`
+/// if the request ends any other way.
+pub(crate) struct SearchRequest {
+    transport: &'static str,
+    /// Days to keep logged search text; `None` logs no text.
+    text_retention_days: Option<u32>,
+    /// Drawn when the first logged search starts.
+    request_id: Option<Uuid>,
+    finished: Vec<SearchLog>,
+}
+
+impl SearchRequest {
+    /// The searches of one request over `transport` (`"ws"` or `"http"`),
+    /// logging search text kept for `text_retention_days`, if set.
+    pub(crate) fn new(transport: &'static str, text_retention_days: Option<u32>) -> Self {
+        Self {
+            transport,
+            text_retention_days,
+            request_id: None,
+            finished: Vec::new(),
+        }
+    }
+
+    /// Start the line for `query`, sent by `searcher` (a 32-byte pubkey)
+    /// asking for `limit` results.
+    pub(crate) fn start(&mut self, searcher: &[u8], query: &SearchQuery, limit: u32) -> SearchLog {
+        if !tracing::enabled!(target: TARGET, tracing::Level::INFO) {
+            return SearchLog(None);
+        }
+        let request_id = *self.request_id.get_or_insert_with(Uuid::new_v4);
+        SearchLog(Some(Box::new(Line::new(
+            request_id,
+            self.transport,
+            self.text_retention_days,
+            searcher,
+            query,
+            limit,
+        ))))
+    }
+
+    /// `search` has done its own work: `duration_ms` stops here, and its
+    /// outcome waits on the rest of the request.
+    pub(crate) fn finish(&mut self, mut search: SearchLog) {
+        if let Some(line) = &mut search.0 {
+            line.duration.get_or_insert_with(|| line.started.elapsed());
+            self.finished.push(search);
+        }
+    }
+
+    /// The searcher has every result of the request.
+    pub(crate) fn served(&mut self) {
+        for search in &mut self.finished {
+            search.served();
+        }
+    }
+
+    /// Another of the request's searches failed, so the request failed.
+    pub(crate) fn failed(&mut self) {
+        for search in &mut self.finished {
+            search.error("other_filter_failed");
+        }
+    }
+}
+
 /// What a search asked for and got, logged when it is dropped. One per
 /// search filter the relay sends to the backend, however many backend pages
 /// that filter reads.
@@ -59,6 +128,7 @@ pub(crate) struct SearchLog(Option<Box<Line>>);
 
 struct Line {
     search_id: Uuid,
+    request_id: Uuid,
     transport: &'static str,
     community: CommunityId,
     searcher: String,
@@ -76,6 +146,8 @@ struct Line {
     until: Option<i64>,
     channel_scope: &'static str,
     channel_count: usize,
+    /// Why the search runs on Postgres whatever the backend flag says.
+    postgres_only: Option<&'static str>,
     shape: QueryShape,
     /// The search text and its retention, when the deployment logs text.
     text: Option<(String, u32)>,
@@ -84,23 +156,20 @@ struct Line {
     result_count: usize,
     hit_ids: Vec<[u8; 32]>,
     started: std::time::Instant,
-    /// Set by [`SearchLog::stop_clock`]; otherwise the line times to its drop.
+    /// Set by [`SearchRequest::finish`]; otherwise the line times to its
+    /// drop.
     duration: Option<std::time::Duration>,
 }
 
-impl SearchLog {
-    /// Start the line for `query`, sent over `transport` (`"ws"` or
-    /// `"http"`) by `searcher` (a 32-byte pubkey) asking for `limit` results.
-    pub(crate) fn start(
+impl Line {
+    fn new(
+        request_id: Uuid,
         transport: &'static str,
-        state: &crate::state::AppState,
+        text_retention_days: Option<u32>,
         searcher: &[u8],
         query: &SearchQuery,
         limit: u32,
     ) -> Self {
-        if !tracing::enabled!(target: TARGET, tracing::Level::INFO) {
-            return Self(None);
-        }
         let kinds = query.kinds.as_deref().unwrap_or_default();
         let (channel_scope, channel_count) = match &query.channel_scope {
             ChannelScope::Any => ("any", 0),
@@ -108,13 +177,12 @@ impl SearchLog {
             ChannelScope::Channels(ids) => ("channels", ids.len()),
             ChannelScope::ChannelsOrChannelLess(ids) => ("channels_or_channel_less", ids.len()),
         };
-        let text = state
-            .config
-            .search_log_query_text_retention_days
+        let text = text_retention_days
             .filter(|_| tracing::enabled!(target: TEXT_TARGET, tracing::Level::INFO))
             .map(|days| (query.q.chars().take(QUERY_TEXT_MAX_CHARS).collect(), days));
-        Self(Some(Box::new(Line {
+        Self {
             search_id: Uuid::new_v4(),
+            request_id,
             transport,
             community: query.community,
             searcher: hex::encode(searcher),
@@ -147,6 +215,7 @@ impl SearchLog {
             until: query.until,
             channel_scope,
             channel_count,
+            postgres_only: buzz_search::postgres_only_reason(query),
             shape: QueryShape::of(&query.q),
             text,
             outcome: Outcome::Aborted,
@@ -155,9 +224,11 @@ impl SearchLog {
             hit_ids: Vec::new(),
             started: std::time::Instant::now(),
             duration: None,
-        })))
+        }
     }
+}
 
+impl SearchLog {
     /// `engine` answered (or failed) the search; the first page's engine
     /// is the one logged.
     pub(crate) fn answered_by(&mut self, engine: &'static str) {
@@ -183,16 +254,8 @@ impl SearchLog {
         }
     }
 
-    /// This search's own work is done, though its outcome waits on the rest
-    /// of the request: `duration_ms` stops here.
-    pub(crate) fn stop_clock(&mut self) {
-        if let Some(line) = &mut self.0 {
-            line.duration.get_or_insert_with(|| line.started.elapsed());
-        }
-    }
-
     /// Every result was sent.
-    pub(crate) fn served(&mut self) {
+    fn served(&mut self) {
         if let Some(line) = &mut self.0 {
             line.outcome = Outcome::Served;
         }
@@ -226,6 +289,7 @@ impl Drop for SearchLog {
             target: TARGET,
             event = "search",
             search_id = %line.search_id,
+            request_id = %line.request_id,
             transport = line.transport,
             community = %line.community,
             searcher = line.searcher.as_str(),
@@ -242,6 +306,7 @@ impl Drop for SearchLog {
             until = line.until,
             channel_scope = line.channel_scope,
             channel_count = line.channel_count,
+            postgres_only = line.postgres_only,
             word_count = line.shape.word_count,
             quoted = line.shape.quoted,
             has_url = line.shape.has_url,
@@ -389,6 +454,52 @@ pub(crate) mod test_support {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A line lists at most [`HIT_IDS_MAX`] ids and [`KINDS_MAX`] kinds
+    /// while counting all of them, and logs at most
+    /// [`QUERY_TEXT_MAX_CHARS`] characters of text. Mutations: drop any cap
+    /// → RED.
+    #[test]
+    fn lines_bound_what_they_list() {
+        let query = SearchQuery {
+            community: CommunityId::from_uuid(Uuid::new_v4()),
+            q: "é".repeat(QUERY_TEXT_MAX_CHARS + 10),
+            channel_scope: ChannelScope::Any,
+            kinds: Some((1..=12).collect()),
+            authors: None,
+            since: None,
+            until: None,
+            page: 1,
+            per_page: 100,
+            mode: SearchMode::FullText,
+            sort: SearchSort::Relevance,
+            from: None,
+        };
+        let (guard, out) = crate::access::tests::capture_scoped();
+        let mut searches = SearchRequest::new("http", Some(1));
+        let mut search = searches.start(&[7; 32], &query, 500);
+        for i in 0..=HIT_IDS_MAX {
+            search.returned([i as u8; 32]);
+        }
+        searches.finish(search);
+        searches.served();
+        drop(searches);
+        drop(guard);
+
+        let lines = test_support::lines(&out, TARGET);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        let line = &lines[0];
+        assert_eq!(line["outcome"], "served", "{line}");
+        assert_eq!(line["result_count"], HIT_IDS_MAX + 1, "{line}");
+        let hit_ids = line["hit_ids"].as_str().expect("hit_ids");
+        assert_eq!(hit_ids.split(',').count(), HIT_IDS_MAX, "{line}");
+        assert_eq!(line["kind_count"], 12, "{line}");
+        assert_eq!(line["kinds"], "1,2,3,4,5,6,7,8,9,10", "{line}");
+        let texts = test_support::lines(&out, TEXT_TARGET);
+        assert_eq!(texts.len(), 1, "{texts:?}");
+        let text = texts[0]["query"].as_str().expect("query");
+        assert_eq!(text.chars().count(), QUERY_TEXT_MAX_CHARS);
+    }
 
     #[test]
     fn query_shape_counts_words_quotes_and_urls() {

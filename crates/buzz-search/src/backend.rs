@@ -223,7 +223,7 @@ impl OpenSearchBackend {
 }
 
 /// Why `query` must run on Postgres whatever the setting, if it must.
-fn postgres_only(query: &SearchQuery) -> Option<&'static str> {
+pub(crate) fn postgres_only(query: &SearchQuery) -> Option<&'static str> {
     if !index_holds_kinds(query) {
         Some("unindexed_kinds")
     } else if query.mode == SearchMode::FullText && uses_search_syntax(&query.q) {

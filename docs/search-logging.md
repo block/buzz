@@ -18,6 +18,7 @@ Every line has `event="search"` and these fields:
 | Field | Meaning |
 | --- | --- |
 | `search_id` | A random UUID for this search. |
+| `request_id` | A random UUID shared by the searches of one WebSocket `REQ` or `POST /query`. |
 | `transport` | `ws` or `http`. |
 | `community`, `searcher` | The community id and the searcher's hex pubkey. |
 | `backend` | The engine that answered: `postgres` or `opensearch`. A search OpenSearch only shadows, or one that stays on Postgres whatever the `buzz.relay.search.backend` flag says, logs `postgres`. Absent if no engine answered before the search ended. |
@@ -31,41 +32,49 @@ Every line has `event="search"` and these fields:
 | `word_count` | Whitespace-separated words in the search text. |
 | `quoted` | Whether the text contains `"`. |
 | `has_url` | Whether a word contains `://` or starts with `www.`. |
+| `postgres_only` | Why the search runs on Postgres whatever the backend flag says, when it must: `unindexed_kinds` (it names no kinds, or one the index does not hold) or `unsupported_syntax` (a full-text `"phrase"`, `-word` exclusion or `or`). |
 | `outcome`, `reason` | `served`, `error` or `aborted`; see below. |
 | `backend_hits` | Hits the backend returned, before access checks. |
 | `result_count` | Events the searcher received, after access checks. |
 | `hit_ids` | The first 100 of those event ids, comma-separated, in the order sent. |
 | `duration_ms` | Time from the first backend query to the end of this search's own work. |
 
-`outcome` says whether the searcher got the results:
+`outcome` says whether the searcher got the results. A search's outcome
+waits for the rest of its request: the end of stored events (`EOSE`) on a
+WebSocket, or the response on `POST /query`.
 
-- `served`: they were sent.
+- `served`: the searcher got every result of the request.
 - `error`: the relay failed, and `reason` says where: `search_failed` (the
-  backend), `query_timed_out` or `database_error` (loading the hits), or, on
-  `POST /query`, `other_filter_failed` (another search filter in the same
-  request failed, so the response was an error).
-- `aborted`: the search ended before its results were sent. The client went
-  away, or a newer search replaced it: a superseded `POST /query` typeahead
-  search, or a WebSocket subscription the client replaced or closed.
+  backend), `query_timed_out` or `database_error` (loading the hits), or
+  `other_filter_failed` (another search in the same request failed, so the
+  request ended in an error).
+- `aborted`: the request ended before its results were delivered. The client
+  went away, or a newer search replaced it: a superseded `POST /query`
+  typeahead search, or a WebSocket subscription the client replaced or
+  closed.
 
-The line is built only while the target is on. It is written after the
-search ends, so logging never fails a search or delays its results.
+The line is built only while the target is on, and written when the request
+ends, so logging never fails a search. Lines go to stdout at `INFO` level
+through the same writer as the relay's other logs, so a `RUST_LOG` that
+drops `INFO` for `buzz_relay` drops them too.
 
 ## What you can measure
 
 Use lines with `outcome="served"` and `page=1`, grouped by `backend`. Later
-pages are the same search read further, not new searches.
+pages are the same search read further, not new searches. Count the lines of
+one `request_id` as one search, with the sum of their `result_count`: a
+request sends each event once, so when two of its filters match an event,
+only the first counts it.
 
-- **Zero-result rate:** the share of lines with `result_count=0`.
-- **Repeated searches:** the share of lines followed by another line from the
-  same `searcher` in the same `community` within 30 seconds. Compare like with
-  like by `mode`: typeahead (`prefix`) searches again on every typing pause.
+- **Zero-result rate:** the share of requests with no results.
+- **Repeated searches:** the share of requests followed, within 30 seconds,
+  by another served request from the same `searcher` in the same `community`.
+  Compare like with like by `mode`: typeahead (`prefix`) searches again on
+  every typing pause.
 
-A request with several search filters writes one line per filter, all within
-milliseconds, with the same `searcher` and `transport`. Count them as one
-search, or they read as repeats. Such a request also sends each event once:
-an event that two of its filters match counts toward the first, so the
-second can show `result_count=0` though it matched.
+To compare engines like for like, leave out lines with `postgres_only`:
+OpenSearch never serves those, so at every flag setting they log
+`backend=postgres`.
 
 ## Turning it off
 

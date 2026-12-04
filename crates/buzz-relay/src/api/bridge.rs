@@ -2829,14 +2829,12 @@ async fn handle_bridge_search(
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let mut events: Vec<Value> = Vec::new();
     let mut seen_ids: std::collections::HashSet<[u8; 32]> = std::collections::HashSet::new();
-    // Searches that finished, served only once the whole response is: a
-    // later filter's failure means the searcher got none of them.
-    let mut finished: Vec<crate::search_log::SearchLog> = Vec::new();
-    let fail_finished = |finished: &mut Vec<crate::search_log::SearchLog>| {
-        finished
-            .iter_mut()
-            .for_each(|log| log.error("other_filter_failed"));
-    };
+    // A filter's failure fails the whole response, so no search is served
+    // until every one has finished.
+    let mut searches = crate::search_log::SearchRequest::new(
+        "http",
+        state.config.search_log_query_text_retention_days,
+    );
 
     for (raw, filter) in raw_filters.iter().zip(filters) {
         let search_mode = extract_search_mode(raw);
@@ -2914,23 +2912,19 @@ async fn handle_bridge_search(
             mode: search_mode,
             sort: extract_search_sort(raw),
             from: extract_search_from(raw, filter)
-                .map_err(|message| {
-                    fail_finished(&mut finished);
-                    api_error(StatusCode::BAD_REQUEST, message)
-                })?
+                .map_err(|message| api_error(StatusCode::BAD_REQUEST, message))?
                 .map(|kind| buzz_search::AuthorFilter {
                     kind,
                     relay: state.relay_keypair.public_key().to_bytes(),
                 }),
         };
 
-        let mut search_log =
-            crate::search_log::SearchLog::start("http", state, pubkey_bytes, &search_query, limit);
+        let mut search_log = searches.start(pubkey_bytes, &search_query, limit);
         let (engine, search_result) = state.search.search_with_engine(&search_query).await;
         search_log.answered_by(engine);
         let search_result = search_result.map_err(|e| {
             search_log.error("search_failed");
-            fail_finished(&mut finished);
+            searches.failed();
             search_read_error("search error", &e)
         })?;
         search_log.backend_hits(search_result.hits.len());
@@ -2944,8 +2938,7 @@ async fn handle_bridge_search(
             .collect();
 
         if hit_keys.is_empty() {
-            search_log.stop_clock();
-            finished.push(search_log);
+            searches.finish(search_log);
             continue;
         }
 
@@ -2963,7 +2956,7 @@ async fn handle_bridge_search(
                 } else {
                     "database_error"
                 });
-                fail_finished(&mut finished);
+                searches.failed();
                 db_read_error("search fetch error", &e)
             })?;
 
@@ -3000,13 +2993,10 @@ async fn handle_bridge_search(
                 search_log.returned(*id_array);
             }
         }
-        search_log.stop_clock();
-        finished.push(search_log);
+        searches.finish(search_log);
     }
 
-    finished
-        .iter_mut()
-        .for_each(crate::search_log::SearchLog::served);
+    searches.served();
     Ok(Json(Value::Array(events)))
 }
 
@@ -3740,6 +3730,10 @@ pub(crate) mod postgres_tests {
         assert_eq!(miss["quoted"], true, "{miss}");
         assert_eq!(miss["has_url"], true, "{miss}");
         assert_eq!(miss["from"], "people", "{miss}");
+        assert_eq!(miss["postgres_only"], "unsupported_syntax", "{miss}");
+        assert!(hit.get("postgres_only").is_none(), "{hit}");
+        assert!(hit["request_id"].is_string(), "{hit}");
+        assert_eq!(hit["request_id"], miss["request_id"], "one request");
         assert!(hit.get("from").is_none(), "{hit}");
         assert!(!out.raw().contains("needle"), "{}", out.raw());
 
