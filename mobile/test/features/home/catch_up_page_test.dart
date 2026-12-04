@@ -926,7 +926,7 @@ void main() {
     expect(chat.center.dx, feed.center.dx);
     final back = find.byKey(const ValueKey('duo-toolbar-Back'));
     expect(back, findsOneWidget);
-    expect(tester.getCenter(back), const Offset(951 - 76 / 2 - 6, 110 + 22));
+    expect(tester.getCenter(back), const Offset(951 - 76 / 2 - 6, 118 + 22));
     expect(opacity(), 1);
     expect(
       tester

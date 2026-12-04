@@ -325,7 +325,8 @@ void main() {
       );
       final newPosition = tester.getCenter(railPlus);
       expect(newPosition.dx, 951 - 76 / 2 - 6);
-      expect(controlsAtRest.dx, newPosition.dx);
+      expect(controlsAtRest, Offset(newPosition.dx, 118 + 22));
+      expect(newPosition.dy, controlsAtRest.dy + 60);
       tabs.selectTab(MobileTab.home);
       await tester.pumpAndSettle();
       final home = find.byType(CatchUpPage);
@@ -345,6 +346,12 @@ void main() {
         (w) => w is IosMessageCreateButton && w.accessibilityLabel == 'New',
       );
       expect(tester.getCenter(homeNew), newPosition);
+      final community = find.byWidgetPredicate(
+        (w) =>
+            w is IosMessageCreateButton &&
+            w.accessibilityLabel == 'Community menu',
+      );
+      expect(tester.getCenter(community), controlsAtRest);
       tabs.selectTab(MobileTab.messages);
       await tester.pumpAndSettle();
       tabs.selectTab(MobileTab.home);

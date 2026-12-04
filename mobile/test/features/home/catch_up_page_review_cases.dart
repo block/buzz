@@ -2,7 +2,7 @@ part of 'catch_up_page_test.dart';
 
 void _reviewRegressionTests() {
   testWidgets(
-    'Home opens a channel marked unread without a message preview and preserves the Messages selection on the cover',
+    'Opening a Home recap on the cover preserves the Messages selection',
     (tester) async {
       tester.view.devicePixelRatio = 1;
       tester.view.physicalSize = const Size(466, 678);
@@ -13,13 +13,7 @@ void _reviewRegressionTests() {
       addTearDown(pane.dispose);
       pane.open('previous', (_) => const Text('Previous conversation'));
       await _openHome(tester, pane: pane, inbox: const []);
-      final container = ProviderScope.containerOf(
-        tester.element(find.byType(CatchUpPage)),
-      );
-      final reads = container.read(readStateProvider.notifier) as _Reads;
-      reads.forceChannelUnread('mobile');
-      await tester.pumpAndSettle();
-      final row = find.text('Unread channel');
+      final row = find.text('Update in Walkthrough prep');
       await tester.scrollUntilVisible(
         row,
         260,

@@ -392,24 +392,16 @@ class HomePage extends HookConsumerWidget {
               communitySurfaceProgress.value != 0) {
             return const SizedBox.shrink();
           }
-          final metrics = IosNavigationMetrics.of(context);
-          final top = metrics.windowSize == window
-              ? metrics.railTopClearance
-              : null;
-          final clearance = top != null
-              ? top + 12
-              : strip.isClearanceEstimated && wide
-              ? duoInnerDisplayEstimatedRailClearance
-              : strip.topClearance;
+          final anchor = duoRailAnchor(
+            window,
+            strip,
+            IosNavigationMetrics.of(context),
+          );
           return Transform.translate(
-            offset: Offset(
-              metrics.railCenter(window, strip.rect.center.dx) -
-                  strip.rect.center.dx,
-              0,
-            ),
+            offset: Offset(anchor.dx - strip.rect.center.dx, 0),
             child: Padding(
               padding: EdgeInsets.only(
-                top: clearance,
+                top: anchor.dy - strip.rect.top,
                 bottom: strip.bottomClearance + Grid.xs,
               ),
               child: Column(

@@ -32,28 +32,7 @@ class _FeedCard extends HookConsumerWidget {
     final item = ref
         .watch(_feedIndexProvider.select((index) => _SelectedEntry(index[id])))
         .entry;
-    if (item == null) {
-      final channel = ref.watch(
-        catchUpUnreadChannelsProvider.select((channels) => channels[id]),
-      );
-      if (channel == null) return const SizedBox.shrink();
-      return Card(
-        key: anchor,
-        color: cardColor,
-        child: ListTile(
-          title: Text('#${channel.name}'),
-          subtitle: const Text('Unread channel'),
-          onTap: () {
-            Widget chat(BuildContext _) => ChannelDetailPage(channel: channel);
-            if (duoRoute) {
-              openDuoRoute(chat);
-            } else {
-              openConversationPane(context, channel.id, chat);
-            }
-          },
-        ),
-      );
-    }
+    if (item == null) return const SizedBox.shrink();
     final community = ref.watch(relayConfigProvider);
     final viewer = ref.watch(myPubkeyProvider);
     final entrance = useState<_ReactionEntrance?>(null);
@@ -493,8 +472,6 @@ final _feedLayoutProvider = Provider(
   (ref) => _FeedLayout([
     for (final item in ref.watch(catchUpFeedProvider))
       (id: item.id, section: item.section),
-    for (final id in ref.watch(catchUpUnreadChannelsProvider).keys)
-      (id: id, section: 'Channels'),
   ]),
 );
 

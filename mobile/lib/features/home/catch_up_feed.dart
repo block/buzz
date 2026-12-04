@@ -17,8 +17,6 @@ import '../activity/inbox_item.dart';
 import '../activity/inbox_local_state_provider.dart';
 import '../activity/inbox_read_state.dart';
 import '../channels/channel.dart';
-import '../channels/channel_unread.dart';
-import '../channels/channel_mutes/channel_mutes_provider.dart';
 import '../../shared/relay/thread_reference.dart';
 import '../channels/channels_provider.dart';
 import '../channels/unread_badge/observed_unread_event.dart';
@@ -325,39 +323,6 @@ final catchUpCountReadyProvider = Provider<bool>((ref) {
       ref.watch(readStateProvider).isReady;
 });
 
-/// Channel-level unread evidence can outlive its message preview, for example
-/// after a manual unread mark. Keep those channels reachable from Home.
-final catchUpUnreadChannelsProvider = Provider<Map<String, Channel>>((ref) {
-  final represented = ref
-      .watch(catchUpFeedProvider)
-      .map((entry) => entry.channel.id)
-      .toSet();
-  final channels = (ref.watch(channelsProvider).asData?.value ?? <Channel>[])
-      .where(
-        (c) =>
-            c.isMember &&
-            !c.isArchived &&
-            !c.isDm &&
-            !represented.contains(c.id),
-      )
-      .toList();
-  if (channels.isEmpty) return <String, Channel>{};
-  final reads = ref.watch(readStateProvider);
-  final highlights = computeChannelListHighlights(
-    channels: channels,
-    readState: reads,
-    channelsNotifier: ref.read(channelsProvider.notifier),
-  );
-  final mutes = ref.watch(channelMutesProvider).store.channels;
-  return {
-    for (final c in channels)
-      if (mutes[c.id]?.muted != true &&
-          (highlights.rowUnread.contains(c.id) ||
-              highlights.attention.contains(c.id)))
-        'unread:${c.id}': c,
-  };
-});
-
 final catchUpCountProvider = Provider<int?>((ref) {
   final pubkey = ref.watch(myPubkeyProvider);
   if (pubkey == null) return null;
@@ -369,16 +334,12 @@ final catchUpCountProvider = Provider<int?>((ref) {
   final prefs = ref.watch(savedPrefsProvider);
   final cached = prefs.getInt(key);
   final ready = ref.watch(catchUpCountReadyProvider);
-  final int count = ref.watch(
+  final count = ref.watch(
     catchUpFeedProvider.select((entries) => entries.length),
   );
-  final int missing = ref.watch(
-    catchUpUnreadChannelsProvider.select((channels) => channels.length),
-  );
-  final total = count + missing;
-  if (!ready) return total > 0 ? total : cached;
-  if (total != cached) unawaited(prefs.setInt(key, total));
-  return total;
+  if (!ready) return count > 0 ? count : cached;
+  if (count != cached) unawaited(prefs.setInt(key, count));
+  return count;
 });
 
 final _homeInboxProvider = Provider(
