@@ -124,37 +124,40 @@ class MessagesNavigationBar extends HookWidget {
       capsule: true,
       child: Material(
         type: MaterialType.transparency,
-        child: Stack(
-          children: [
-            Positioned.fill(
-              child: AnimatedAlign(
-                alignment: selectedTab == MobileTab.home
-                    ? AlignmentDirectional.centerStart
-                    : AlignmentDirectional.centerEnd,
-                duration: _reduceShortcutMotion(context)
-                    ? Duration.zero
-                    : const Duration(milliseconds: 180),
-                curve: Curves.easeOutCubic,
-                child: FractionallySizedBox(
-                  widthFactor: 0.5,
-                  heightFactor: 1,
-                  child: DecoratedBox(
-                    decoration: ShapeDecoration(
-                      shape: const StadiumBorder(),
-                      color: context.colors.onSurface.withValues(alpha: 0.1),
+        child: Padding(
+          padding: const EdgeInsets.all(2),
+          child: Stack(
+            children: [
+              Positioned.fill(
+                child: AnimatedAlign(
+                  alignment: selectedTab == MobileTab.home
+                      ? AlignmentDirectional.centerStart
+                      : AlignmentDirectional.centerEnd,
+                  duration: _reduceShortcutMotion(context)
+                      ? Duration.zero
+                      : const Duration(milliseconds: 180),
+                  curve: Curves.easeOutCubic,
+                  child: FractionallySizedBox(
+                    widthFactor: 0.5,
+                    heightFactor: 1,
+                    child: DecoratedBox(
+                      decoration: ShapeDecoration(
+                        shape: const StadiumBorder(),
+                        color: context.colors.onSurface.withValues(alpha: 0.1),
+                      ),
                     ),
                   ),
                 ),
               ),
-            ),
-            Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                tab('Home', BuzzIcons.house300, MobileTab.home),
-                tab('Messages', BuzzIcons.messageCircle, MobileTab.messages),
-              ],
-            ),
-          ],
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  tab('Home', BuzzIcons.house300, MobileTab.home),
+                  tab('Messages', BuzzIcons.messageCircle, MobileTab.messages),
+                ],
+              ),
+            ],
+          ),
         ),
       ),
     );
