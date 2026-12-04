@@ -77,11 +77,34 @@ class SignedEventRelay {
 }
 
 extension PublishExistingEvent on SignedEventRelay {
+  /// Whether the relay stores these exact signed bytes. The read is pinned to
+  /// the writer: a replica that has not caught up would miss an event the
+  /// relay already accepted. A deleted event misses too, so a miss alone
+  /// never proves the event was not delivered.
   Future<bool> containsEvent(NostrEvent event) async {
+    final channel = event.tags
+        .where((tag) => tag.length > 1 && tag[0] == 'h')
+        .map((tag) => tag[1])
+        .firstOrNull;
     final result = await _session.queryRelay([
-      NostrFilter(kinds: [event.kind], ids: [event.id]),
+      NostrFilter(
+        ids: [event.id],
+        kinds: [event.kind],
+        tags: {
+          if (channel != null) '#h': [channel],
+        },
+        since: event.createdAt,
+        until: event.createdAt,
+        limit: 1,
+        extensions: const {'consistency': 'strong'},
+      ),
     ]);
-    return result.any((candidate) => candidate.id == event.id);
+    return result.any(
+      (candidate) =>
+          candidate.id == event.id &&
+          candidate.sig == event.sig &&
+          candidate.pubkey == event.pubkey,
+    );
   }
 
   Future<NostrEvent> publishExisting(
