@@ -132,9 +132,11 @@ async fn open_dm(
 }
 
 /// Reopening a DM whose roster is missing publishes it again, with both
-/// people, and a reopen of a healthy DM publishes nothing.
+/// people, and leaves its live metadata and admins as they were; a reopen
+/// of a healthy DM publishes nothing.
 /// Mutations: drop the reopen repair → no live kind:39002 → RED; republish
-/// unconditionally → the healthy reopen replaces kind:39000 → RED.
+/// unconditionally → the healthy reopen replaces kind:39000 → RED; republish
+/// every kind when one is missing → the repair replaces kind:39000 → RED.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn reopening_a_dm_republishes_its_missing_roster() {
@@ -171,14 +173,18 @@ async fn reopening_a_dm_republishes_its_missing_roster() {
         .get(&39002)
         .expect("the reopen republishes the roster");
     assert_eq!(members, &people, "the roster names both people");
-    assert!(repaired.contains_key(&39000) && repaired.contains_key(&39001));
+    for kind in [39000, 39001] {
+        assert_eq!(repaired[&kind], healthy[&kind], "kind:{kind} is untouched");
+    }
 }
 
-/// The sweep republishes every channel in its window that lacks any
-/// discovery kind, across pages, and leaves healthy, too-old and in-flight
-/// channels alone.
+/// The sweep republishes the missing discovery kinds of every channel in its
+/// window, across pages, keeps their live ones, and leaves healthy, too-old
+/// and in-flight channels alone.
 /// Mutations: check only kind:39000, or count deleted events as live → the
-/// partial channel stays without a roster → RED; stop after the first page →
+/// partial channel stays without a roster → RED; republish every kind of a
+/// partial channel → its kind:39000 is replaced → RED; stop after the first
+/// page →
 /// a later channel stays broken → RED; start the scan before the lookback or
 /// drop the grace bound → the old or the in-flight channel is republished →
 /// RED.
@@ -204,6 +210,7 @@ async fn the_sweep_republishes_recent_channels_missing_any_discovery_kind() {
     drop_discovery(&state, &tenant, bare, &[39000, 39001, 39002]).await;
     drop_discovery(&state, &tenant, too_old, &[39002]).await;
     drop_discovery(&state, &tenant, in_flight, &[39002]).await;
+    let partial_metadata = live_discovery(&state, &tenant, partial).await[&39000].clone();
     let healthy_before = live_discovery(&state, &tenant, healthy).await;
 
     // One channel per page, so each repaired channel is on its own page.
@@ -223,6 +230,11 @@ async fn the_sweep_republishes_recent_channels_missing_any_discovery_kind() {
             "the roster names the owner"
         );
     }
+    assert_eq!(
+        live_discovery(&state, &tenant, partial).await[&39000],
+        partial_metadata,
+        "the partial channel keeps its live metadata"
+    );
     assert_eq!(
         live_discovery(&state, &tenant, healthy).await,
         healthy_before
