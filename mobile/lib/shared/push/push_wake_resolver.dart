@@ -143,7 +143,7 @@ class PushWakeNotification {
     conversationTitle: conversationTitle,
     category: category,
     target: target,
-    sender: sender,
+    sender: sender ?? this.sender,
     avatar: avatar,
   );
 }
@@ -214,6 +214,8 @@ class PushWakeTimeouts {
     this.metadata = const Duration(milliseconds: 1500),
     this.total = const Duration(seconds: 5),
     this.avatars = const Duration(milliseconds: 300),
+    this.untilGeneric,
+    this.reserve = Duration.zero,
   });
 
   /// Longest one HTTP request to a relay may take, including its body.
@@ -229,12 +231,27 @@ class PushWakeTimeouts {
   /// short grace for claims already running.
   final Duration total;
 
-  /// Longest a community's read of its saved avatars may take, cut to what
-  /// is left of [total]. Short, so slow storage costs only the pictures: the
-  /// notifications still return well before the native handler's generic
-  /// alert, and a wake that joined the run still gets its pass.
+  /// Longest a community's read of its saved avatars may take. Short, so
+  /// slow storage costs only the pictures. It is also cut to end
+  /// [pushWakeAnswerMargin] before [untilGeneric], and to leave [reserve] of
+  /// [total], and skipped when that leaves nothing.
   final Duration avatars;
+
+  /// How long after this pass starts the native handler shows its generic
+  /// notification, or null when it shows none. A notification that answers
+  /// after that posts silently beside it, so the avatar read never runs past
+  /// it.
+  final Duration? untilGeneric;
+
+  /// The part of [total] the avatar read leaves, so a wake that joined the
+  /// run still gets its pass (see `PushWakeRunner.minimumPass`).
+  final Duration reserve;
 }
+
+/// The time an answer needs to reach the native handler, which the avatar
+/// read leaves before the generic notification and before [PushWakeTimeouts]'s
+/// reserve.
+const pushWakeAnswerMargin = Duration(milliseconds: 100);
 
 /// Reads the configured communities and returns every eligible message not
 /// yet shown, claiming each in [store] before returning it.
@@ -367,6 +384,27 @@ class _WakeRun {
   Duration remaining(PushWakeTimeouts timeouts) {
     final left = timeouts.total - _clock.elapsed;
     return left.isNegative ? Duration.zero : left;
+  }
+
+  /// How long an avatar read may take now: at most
+  /// [PushWakeTimeouts.avatars], ending [pushWakeAnswerMargin] before the
+  /// generic notification while it is still ahead, and leaving the reserve
+  /// and its margin. Zero or less skips the read.
+  Duration avatarTime(PushWakeTimeouts timeouts) {
+    final elapsed = _clock.elapsed;
+    var left = timeouts.avatars;
+    Duration lower(Duration other) => other < left ? other : left;
+    // No reserve (a single wake) needs no margin for one.
+    left = lower(
+      timeouts.reserve == Duration.zero
+          ? timeouts.total - elapsed
+          : timeouts.total - elapsed - timeouts.reserve - pushWakeAnswerMargin,
+    );
+    final generic = timeouts.untilGeneric;
+    if (generic != null && elapsed < generic) {
+      left = lower(generic - elapsed - pushWakeAnswerMargin);
+    }
+    return left;
   }
 }
 
@@ -627,10 +665,12 @@ Future<void> _resolveCommunity(
       // recorded so it is not looked at again.
       if (body.isEmpty) continue;
       final channelId = event.channelId!;
-      senders[event.id] = event.pubkey.toLowerCase();
+      final sender = senders[event.id] = event.pubkey.toLowerCase();
       claimed.add(
         PushWakeNotification(
           eventId: event.id,
+          // Set now, so a wake cut short before naming still keys the sender.
+          sender: sender,
           createdAt: createdAt,
           title: shortPubkey(event.pubkey),
           body: body,
@@ -728,8 +768,7 @@ Future<void> _resolveCommunity(
     // most [PushWakeTimeouts.avatars], so a picture never holds a
     // notification up.
     Map<String, Uint8List>? thumbnails;
-    final remaining = run.remaining(timeouts);
-    final left = remaining < timeouts.avatars ? remaining : timeouts.avatars;
+    final left = run.avatarTime(timeouts);
     if (avatars != null &&
         pictures.isNotEmpty &&
         !run.expired(timeouts) &&

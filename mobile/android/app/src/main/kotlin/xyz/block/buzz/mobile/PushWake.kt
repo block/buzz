@@ -160,10 +160,17 @@ internal object PushWake {
 
         private fun requestWake() {
             outstanding++
-            val remaining = WATCHDOG_MS - RESULT_RESERVE_MS - (SystemClock.elapsedRealtime() - startedAt)
+            val elapsed = SystemClock.elapsedRealtime() - startedAt
+            val remaining = WATCHDOG_MS - RESULT_RESERVE_MS - elapsed
+            val arguments = mutableMapOf<String, Any>("remainingMillis" to remaining.coerceAtLeast(0))
+            // Dart keeps its avatar read inside the time before the generic
+            // notification, while one is still to come.
+            if (!answered && !genericShown) {
+                arguments["genericMillis"] = (GENERIC_AFTER_MS - elapsed).coerceAtLeast(0)
+            }
             channel!!.invokeMethod(
                 "wake",
-                mapOf("remainingMillis" to remaining.coerceAtLeast(0)),
+                arguments,
                 object : MethodChannel.Result {
                     override fun success(result: Any?) = answer { handleResult(result) }
                     override fun error(code: String, message: String?, details: Any?) =

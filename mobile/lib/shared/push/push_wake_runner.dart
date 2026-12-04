@@ -20,8 +20,10 @@ class PushWakeRunner {
     this.minimumPass = const Duration(seconds: 1),
   });
 
-  /// Runs one pass within the time it is given.
-  final Future<PushWakeResult> Function(Duration budget) _resolve;
+  /// Runs one pass within [PushWakeTimeouts.total], which also says when the
+  /// generic notification shows and how much of the pass to leave for a
+  /// rerun.
+  final Future<PushWakeResult> Function(PushWakeTimeouts timeouts) _resolve;
 
   /// The longest a run may take, over all its passes.
   final Duration budget;
@@ -37,7 +39,9 @@ class PushWakeRunner {
   /// handler's watchdog runs from the push, not from when this engine became
   /// ready). A new run takes the shorter of it and [budget]; a joined call
   /// changes nothing, since the run in progress already ends inside it.
-  Future<PushWakeResult> wake({Duration? remaining}) {
+  /// [untilGeneric] is how long the caller waits before its generic
+  /// notification, which a pass's avatar read never runs past.
+  Future<PushWakeResult> wake({Duration? remaining, Duration? untilGeneric}) {
     final running = _running;
     if (running != null) {
       _rerun = true;
@@ -46,10 +50,13 @@ class PushWakeRunner {
     final runBudget = remaining != null && remaining < budget
         ? remaining
         : budget;
-    return _running = _loop(runBudget).whenComplete(() => _running = null);
+    return _running = _loop(
+      runBudget,
+      untilGeneric,
+    ).whenComplete(() => _running = null);
   }
 
-  Future<PushWakeResult> _loop(Duration budget) async {
+  Future<PushWakeResult> _loop(Duration budget, Duration? untilGeneric) async {
     final elapsed = Stopwatch()..start();
     final notifications = <PushWakeNotification>[];
     final failed = <String>{};
@@ -61,7 +68,17 @@ class PushWakeRunner {
       _rerun = false;
       final PushWakeResult result;
       try {
-        result = await _resolve(budget - elapsed.elapsed);
+        final total = budget - elapsed.elapsed;
+        result = await _resolve(
+          PushWakeTimeouts(
+            total: total,
+            untilGeneric: untilGeneric == null
+                ? null
+                : untilGeneric - elapsed.elapsed,
+            // Only a pass a rerun could follow keeps time for one.
+            reserve: total > minimumPass ? minimumPass : Duration.zero,
+          ),
+        );
       } on Object {
         // A rerun that fails must not discard what earlier passes claimed,
         // since those messages are already recorded as shown. The run is

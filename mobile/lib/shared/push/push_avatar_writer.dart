@@ -94,32 +94,59 @@ Future<Uint8List?> pushAvatarThumbnail(Uint8List image) async {
 /// without a request of its own.
 ///
 /// It only uses bytes the app already loaded. Saves run one at a time from a
-/// bounded queue, with one eviction pass once the queue drains, so a fling
-/// through many new avatars costs the UI thread little. Each picture is
-/// queued at most once per session, and saved only when its thumbnail is
-/// missing or older than [PushAvatarCache.maxAge].
+/// bounded queue. The cache is scanned for eviction with the session's first
+/// write (so files a process left before its idle pass don't build up), after
+/// every [evictEvery] writes, and once saves have been idle for [idleEviction],
+/// all inside the one serial drain, so the directory holds at most
+/// [PushAvatarCache.maxFiles] plus [evictEvery] files and a fling through new
+/// avatars doesn't scan it per row. Each picture is queued at most once per
+/// session, and written only when its thumbnail is missing or older than
+/// [PushAvatarCache.maxAge].
 class PushAvatarWriter {
-  PushAvatarWriter(this._directory, {this.self});
+  PushAvatarWriter(
+    this._directory, {
+    this.self,
+    PushAvatarCache Function(Directory directory)? cache,
+    this.idleEviction = defaultIdleEviction,
+  }) : _cacheFor = cache ?? PushAvatarCache.new;
 
   /// The community's avatar directory, or null when there is none.
   final Future<Directory?> _directory;
+  final PushAvatarCache Function(Directory directory) _cacheFor;
 
   /// The account's own pubkey, whose avatar never notifies it.
   final String? self;
 
   /// Most saves waiting at once. A picture dropped for a full queue is not
-  /// marked as tried, so its next load queues it again.
+  /// marked as tried, so a later load of it this session queues it again; an
+  /// image the app already decoded doesn't load again, so that may be the
+  /// next session.
   static const maxQueued = 16;
 
-  /// Longest inline (`data:`) picture saved. It is checked before anything
-  /// else, so a large one costs a mount only a length check.
-  static const maxInlinePicture = 64 * 1024;
+  /// Longest picture saved, checked before anything else, so a large inline
+  /// (`data:`) one costs a mount only a length check. A URL is far shorter.
+  static const maxInlinePicture = pushAvatarMaxDataPicture;
+
+  /// Writes between eviction passes.
+  static const evictEvery = 8;
+
+  /// How long saves must pause before an eviction pass covers the writes
+  /// since the last one.
+  final Duration idleEviction;
+  static const defaultIdleEviction = Duration(seconds: 1);
 
   /// The cache keys queued this session. They are at most a short URL or a
   /// small inline picture, so they are kept as they are, not hashed.
   final _tried = <String>{};
   final _queue = <_Save>[];
   Future<void>? _draining;
+  PushAvatarCache? _cache;
+  bool _opened = false;
+  bool _wroteThisSession = false;
+  int _sinceEviction = 0;
+  bool _evictionDue = false;
+  Timer? _idle;
+  bool _disposed = false;
 
   /// Queues a thumbnail of [image], the bytes the app showed for [sender]'s
   /// profile [picture]. The future completes once it is saved or skipped, and
@@ -129,10 +156,11 @@ class PushAvatarWriter {
     required String picture,
     required Uint8List image,
   }) {
-    if (sender.toLowerCase() == self ||
+    if (_disposed ||
+        picture.length > maxInlinePicture ||
+        sender.toLowerCase() == self ||
         image.isEmpty ||
         image.length > pushAvatarMaxSourceBytes ||
-        (picture.startsWith('data:') && picture.length > maxInlinePicture) ||
         _queue.length >= maxQueued) {
       return Future.value();
     }
@@ -140,39 +168,81 @@ class PushAvatarWriter {
     if (key == null || !_tried.add(key)) return Future.value();
     final save = _Save(key, image);
     _queue.add(save);
-    _draining ??= _drain().whenComplete(() => _draining = null);
+    _idle?.cancel();
+    _idle = Timer(idleEviction, () {
+      _idle = null;
+      if (_disposed || _sinceEviction == 0) return;
+      _evictionDue = true;
+      _startDrain();
+    });
+    _startDrain();
     return save.done.future;
   }
 
+  /// Runs the eviction pass the idle timer would, now, once queued saves are
+  /// done, and leaves no timer pending.
+  @visibleForTesting
+  Future<void> flush() async {
+    _idle?.cancel();
+    _idle = null;
+    await _draining;
+    if (_sinceEviction == 0) return;
+    _evictionDue = true;
+    _startDrain();
+    await _draining;
+  }
+
+  /// Stops saving, and cancels the idle eviction.
+  void dispose() {
+    _disposed = true;
+    _idle?.cancel();
+    _idle = null;
+  }
+
+  void _startDrain() {
+    _draining ??= _drain().whenComplete(() => _draining = null);
+  }
+
+  Future<void> _evict() async {
+    _sinceEviction = 0;
+    _evictionDue = false;
+    await _cache?.evict();
+  }
+
   Future<void> _drain() async {
-    PushAvatarCache? cache;
-    var wrote = false;
-    try {
-      final directory = await _directory;
-      if (directory != null) cache = PushAvatarCache(directory);
-    } catch (error) {
-      debugPrint('[PushAvatarWriter] no cache: ${error.runtimeType}');
+    if (!_opened) {
+      _opened = true;
+      try {
+        final directory = await _directory;
+        if (directory != null) _cache = _cacheFor(directory);
+      } catch (error) {
+        debugPrint('[PushAvatarWriter] no cache: ${error.runtimeType}');
+      }
     }
-    while (_queue.isNotEmpty) {
+    final cache = _cache;
+    while (_queue.isNotEmpty || _evictionDue) {
+      if (_queue.isEmpty) {
+        await _evict();
+        continue;
+      }
       final save = _queue.removeAt(0);
       try {
         if (cache != null && !await cache.isFresh(save.key)) {
           final thumbnail = await pushAvatarThumbnail(save.image);
           if (thumbnail != null) {
             await cache.write(save.key, thumbnail, evict: false);
-            wrote = true;
+            _sinceEviction++;
+            if (!_wroteThisSession || _sinceEviction >= evictEvery) {
+              _wroteThisSession = true;
+              await _evict();
+            }
           }
         }
       } catch (error) {
         debugPrint('[PushAvatarWriter] save failed: ${error.runtimeType}');
+      } finally {
+        save.done.complete();
       }
-      // Evict before the batch's last save reports done, so a caller that
-      // awaits it sees the cache within its limits.
-      if (_queue.isEmpty && wrote) {
-        wrote = false;
-        await cache!.evict();
-      }
-      save.done.complete();
     }
   }
 }
@@ -199,7 +269,7 @@ final pushAvatarWriterProvider = Provider<PushAvatarWriter?>((ref) {
   );
   if (communityId == null || signer == null) return null;
   final self = signer.toLowerCase();
-  return PushAvatarWriter(
+  final writer = PushAvatarWriter(
     ref
         .watch(mediaCacheRootProvider.future)
         .then(
@@ -209,4 +279,6 @@ final pushAvatarWriterProvider = Provider<PushAvatarWriter?>((ref) {
         ),
     self: self,
   );
+  ref.onDispose(writer.dispose);
+  return writer;
 });

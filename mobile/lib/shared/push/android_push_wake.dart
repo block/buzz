@@ -33,6 +33,13 @@ Duration? wakeRemaining(Object? arguments) {
   return millis is int ? Duration(milliseconds: millis < 0 ? 0 : millis) : null;
 }
 
+/// How long until the native handler shows its generic notification, as it
+/// sends it in `genericMillis`, or null when it will show none.
+Duration? wakeUntilGeneric(Object? arguments) {
+  final millis = arguments is Map ? arguments['genericMillis'] : null;
+  return millis is int ? Duration(milliseconds: millis < 0 ? 0 : millis) : null;
+}
+
 /// What a wake sends the native handler.
 ///
 /// The handler may ask for another wake while one runs. [PushWakeRunner] folds
@@ -87,8 +94,11 @@ class PushWakeChannelHandler {
 
   /// Runs a wake, or joins the one in progress, within [remaining] when the
   /// handler sends it.
-  Future<Map<String, Object?>> wake({Duration? remaining}) {
-    final run = _runner.wake(remaining: remaining);
+  Future<Map<String, Object?>> wake({
+    Duration? remaining,
+    Duration? untilGeneric,
+  }) {
+    final run = _runner.wake(remaining: remaining, untilGeneric: untilGeneric);
     // The runner hands every caller of one run the same future.
     if (identical(run, _latest)) return run.then((_) => joinedWake);
     _latest = run;
@@ -111,18 +121,21 @@ Future<void> runAndroidPushWake() async {
   final relayHeaders = _headlessRelayHeaders();
   final handler = PushWakeChannelHandler(
     PushWakeRunner(
-      (budget) => resolvePushWake(
+      (timeouts) => resolvePushWake(
         store: store,
         relayHeaders: relayHeaders,
         relayMetadataKey: _enrolledRelayMetadataKey(),
         avatars: _savedAvatars(),
-        timeouts: PushWakeTimeouts(total: budget),
+        timeouts: timeouts,
       ),
     ),
   );
   androidPushWakeChannel.setMethodCallHandler(
     (call) => switch (call.method) {
-      wakeMethod => handler.wake(remaining: wakeRemaining(call.arguments)),
+      wakeMethod => handler.wake(
+        remaining: wakeRemaining(call.arguments),
+        untilGeneric: wakeUntilGeneric(call.arguments),
+      ),
       _ => throw MissingPluginException('Unknown ${call.method}'),
     },
   );

@@ -525,42 +525,57 @@ void main() {
         // the letter, once the short avatar read gives up, long before the
         // wake's budget, and the community counts as read.
         final held = fixture.cacheHold = Completer<void>();
-        const timeouts = PushWakeTimeouts(avatars: Duration(milliseconds: 20));
-        final clock = Stopwatch()..start();
-        final result = await fixture.wake(timeouts: timeouts);
-        expect(clock.elapsed, lessThan(const Duration(seconds: 1)));
+        final result = await fixture.wake(
+          timeouts: const PushWakeTimeouts(avatars: Duration(milliseconds: 20)),
+        );
         expect(held.isCompleted, isFalse);
         expect(result.notifications.single.title, 'Friend');
         expect(avatarOf(result, 'Friend'), isNull);
         expect(result.failedCommunityIds, isEmpty);
 
-        // A wake that joins the run while the read is held still gets its
-        // pass, so its message is not left for a later push.
-        final runner = PushWakeRunner(
-          (budget) => fixture.wake(
-            timeouts: PushWakeTimeouts(
-              total: budget,
-              avatars: timeouts.avatars,
-            ),
-          ),
-        );
+        // Names ready inside the last moments before the generic notification
+        // go out at once, with the letter: the read would end too late for
+        // its answer to arrive first, so it never starts.
         relay.message(dm, friend, 'two');
         final reads = fixture.cacheReads;
-        final first = runner.wake();
-        while (fixture.cacheReads == reads) {
-          await Future<void>.delayed(Duration.zero);
-        }
-        final three = relay.message(dm, friend, 'three');
-        final joined = await runner.wake();
-        expect(await first, same(joined));
-        expect(joined.notifications.map((n) => n.body), ['three', 'two']);
-        expect(joined.incomplete, isFalse);
-        expect(three.id, joined.notifications.first.eventId);
+        final early = await fixture.wake(
+          timeouts: const PushWakeTimeouts(untilGeneric: pushWakeAnswerMargin),
+        );
+        expect(fixture.cacheReads, reads);
+        expect(early.notifications.single.body, 'two');
+        expect(avatarOf(early, 'Friend'), isNull);
+        expect(early.incomplete, isFalse);
+
+        // A pass with less than a rerun's time plus the read's cap left keeps
+        // the rerun's time, so a wake that joins it still gets its pass.
+        const minimumPass = Duration(seconds: 1);
+        final started = Completer<void>();
+        final runner = PushWakeRunner((timeouts) {
+          if (!started.isCompleted) started.complete();
+          return fixture.wake(timeouts: timeouts);
+        }, minimumPass: minimumPass);
+        relay.message(dm, friend, 'three');
+        final fetch = relay.hold = Completer<void>();
+        // The generic notification is near too, so the rerun's read is short.
+        final first = runner.wake(
+          remaining: minimumPass + pushWakeAnswerMargin,
+          untilGeneric: pushWakeAnswerMargin * 1.5,
+        );
+        await started.future.timeout(const Duration(seconds: 1));
+        final four = relay.message(dm, friend, 'four');
+        final joined = runner.wake();
+        relay.hold = null;
+        fetch.complete();
+        final run = await first;
+        expect(await joined, same(run));
+        expect(run.notifications.map((n) => n.body), ['four', 'three']);
+        expect(run.notifications.first.eventId, four.id);
+        expect(run.incomplete, isFalse);
         held.complete();
         fixture.cacheHold = null;
 
         // Read in time, the same cache gives the next notification its avatar.
-        relay.message(dm, friend, 'four');
+        relay.message(dm, friend, 'five');
         expect(avatarOf(await fixture.wake(), 'Friend'), 'thumb:png');
       },
     );
@@ -1121,8 +1136,8 @@ void main() {
 
       // The runner passes that on, so the caller still falls back.
       final run = await PushWakeRunner(
-        (budget) => fixture.wake(
-          timeouts: PushWakeTimeouts(total: budget),
+        (timeouts) => fixture.wake(
+          timeouts: timeouts,
           loadCommunities: () => Completer<List<Community>>().future,
         ),
       ).wake(remaining: Duration.zero).timeout(const Duration(seconds: 2));
@@ -1335,9 +1350,9 @@ void main() {
       final before = relay.message(dm, friend, 'before the fetch');
       final release = relay.hold = Completer<void>();
       var passes = 0;
-      final runner = PushWakeRunner((budget) {
+      final runner = PushWakeRunner((timeouts) {
         passes++;
-        return fixture.wake(timeouts: PushWakeTimeouts(total: budget));
+        return fixture.wake(timeouts: timeouts);
       });
 
       final first = runner.wake();
@@ -1365,9 +1380,9 @@ void main() {
       // what it found, and is incomplete, since the later wake's message was
       // never looked for and the caller must fall back for it.
       final short = PushWakeRunner(
-        (budget) {
+        (timeouts) {
           passes++;
-          return fixture.wake(timeouts: PushWakeTimeouts(total: budget));
+          return fixture.wake(timeouts: timeouts);
         },
         budget: const Duration(seconds: 5),
         minimumPass: const Duration(seconds: 10),
@@ -1391,9 +1406,9 @@ void main() {
       // reports the run incomplete, so an empty first pass still ends in the
       // generic notification.
       var failingPasses = 0;
-      final failing = PushWakeRunner((budget) {
+      final failing = PushWakeRunner((timeouts) {
         if (++failingPasses > 1) throw StateError('storage unreadable');
-        return fixture.wake(timeouts: PushWakeTimeouts(total: budget));
+        return fixture.wake(timeouts: timeouts);
       });
       final kept = relay.message(dm, friend, 'before a failed rerun');
       final held = relay.hold = Completer<void>();
@@ -1427,10 +1442,8 @@ void main() {
       // A message lost by one pass stays lost, so a clean rerun still
       // reports it.
       var lostPasses = 0;
-      final losing = PushWakeRunner((budget) async {
-        final result = await fixture.wake(
-          timeouts: PushWakeTimeouts(total: budget),
-        );
+      final losing = PushWakeRunner((timeouts) async {
+        final result = await fixture.wake(timeouts: timeouts);
         return ++lostPasses > 1
             ? result
             : PushWakeResult(

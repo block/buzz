@@ -624,13 +624,15 @@ void main() {
       ),
     );
     // Both sizes' loads decode, each reporting its bytes once, and the saves
-    // they queued finish. The writer runs in the test's zone, so it is pumped
-    // until then rather than awaited.
+    // they queued finish. The writer runs in the test's fake-async zone, whose
+    // microtasks only pumping runs, so awaiting its futures in `runAsync`
+    // would never return; it is pumped until they finish, for up to a few
+    // seconds of real time, so a slow disk doesn't fail it.
     var saved = false;
-    for (var i = 0; i < 200 && !saved; i++) {
+    for (var i = 0; i < 1000 && !saved; i++) {
       if (writer.saves.length == 2 && writer.done == 2) saved = true;
       await tester.runAsync(
-        () => Future<void>.delayed(const Duration(milliseconds: 1)),
+        () => Future<void>.delayed(const Duration(milliseconds: 5)),
       );
       await tester.pump();
     }
@@ -644,6 +646,7 @@ void main() {
     );
     expect(thumbnail, isNotNull);
     expect(thumbnail!.sublist(1, 4), 'PNG'.codeUnits);
+    writer.dispose();
   });
 }
 

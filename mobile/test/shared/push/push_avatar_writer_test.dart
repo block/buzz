@@ -125,12 +125,17 @@ void main() {
       picture: 'https://cdn.example.org/me.png',
       image: image,
     );
+    final oversized =
+        'data:image/png;base64,${'A' * PushAvatarWriter.maxInlinePicture}';
+    await writer.save(sender: 'friend', picture: oversized, image: image);
+    // Padding in front doesn't get one past the limit.
     await writer.save(
       sender: 'friend',
       picture:
-          'data:image/png;base64,${'A' * PushAvatarWriter.maxInlinePicture}',
+          '   ${oversized.substring(0, PushAvatarWriter.maxInlinePicture - 2)}',
       image: image,
     );
+    expect(pushAvatarCacheKey('  $oversized'), isNull);
     expect(saved(avatars), isEmpty);
   });
 
@@ -190,5 +195,76 @@ void main() {
     expect(await cache.read('first'), thumb);
     expect(await cache.read('third'), thumb);
     expect(await cache.read('second'), isNull);
+  });
+
+  group('eviction', () {
+    late Directory avatars;
+    late PushAvatarWriter writer;
+    late Uint8List image;
+    const maxFiles = 4;
+
+    setUp(() async {
+      final relay = fixture.addCommunity();
+      avatars = fixture.avatarDirectory(relay.community);
+      writer = PushAvatarWriter(
+        Future.value(avatars),
+        cache: (directory) => PushAvatarCache(directory, maxFiles: maxFiles),
+        // Only [PushAvatarWriter.flush] stands for a pause here.
+        idleEviction: const Duration(hours: 1),
+      );
+      image = await _png(8, 8);
+    });
+    tearDown(() => writer.dispose());
+
+    Future<void> save(int i) => writer.save(
+      sender: 'friend',
+      picture: 'https://cdn.example.org/$i.png',
+      image: image,
+    );
+
+    test('spaced saves are scanned with the session\'s first write and then '
+        'every few writes, not one by one', () async {
+      // The session's first write clears what an earlier one left.
+      final cache = PushAvatarCache(avatars);
+      for (var i = 0; i < maxFiles + 3; i++) {
+        await cache.write('left $i', Uint8List.fromList([i + 1]), evict: false);
+      }
+      await save(0);
+      expect(saved(avatars), hasLength(maxFiles));
+
+      // Each later save arrives after the one before it finished.
+      for (var i = 1; i < PushAvatarWriter.evictEvery; i++) {
+        await save(i);
+      }
+      expect(
+        saved(avatars),
+        hasLength(maxFiles + PushAvatarWriter.evictEvery - 1),
+      );
+      await save(PushAvatarWriter.evictEvery);
+      expect(saved(avatars), hasLength(maxFiles));
+
+      // Once saves pause, one pass covers the writes since the last.
+      await save(PushAvatarWriter.evictEvery + 1);
+      expect(saved(avatars), hasLength(maxFiles + 1));
+      await writer.flush();
+      expect(saved(avatars), hasLength(maxFiles));
+    });
+
+    test('a sustained stream stays within the limit plus one batch', () async {
+      var most = 0;
+      for (var round = 0; round < 4; round++) {
+        final batch = [
+          for (var i = 0; i < PushAvatarWriter.maxQueued; i++)
+            save(round * PushAvatarWriter.maxQueued + i).then((_) {
+              final count = saved(avatars).length;
+              if (count > most) most = count;
+            }),
+        ];
+        await Future.wait(batch);
+      }
+      expect(most, lessThanOrEqualTo(maxFiles + PushAvatarWriter.evictEvery));
+      await writer.flush();
+      expect(saved(avatars), hasLength(maxFiles));
+    });
   });
 }

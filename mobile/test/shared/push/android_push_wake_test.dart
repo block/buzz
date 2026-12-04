@@ -179,9 +179,9 @@ void main() {
       fixture.addCommunity();
       final budgets = <Duration>[];
       final handler = PushWakeChannelHandler(
-        PushWakeRunner((budget) {
-          budgets.add(budget);
-          return fixture.wake(timeouts: PushWakeTimeouts(total: budget));
+        PushWakeRunner((timeouts) {
+          budgets.add(timeouts.total);
+          return fixture.wake(timeouts: timeouts);
         }),
       );
       // A slow engine start leaves less than the runner's own budget; a sent
@@ -203,6 +203,35 @@ void main() {
         );
       }
     });
+  });
+
+  test('each pass knows how long until the generic notification', () async {
+    fixture.addCommunity();
+    final generics = <Duration?>[];
+    final handler = PushWakeChannelHandler(
+      PushWakeRunner((timeouts) {
+        generics.add(timeouts.untilGeneric);
+        return fixture.wake(timeouts: timeouts);
+      }),
+    );
+    for (final (arguments, expected) in [
+      ({'genericMillis': 1500}, const Duration(milliseconds: 1500)),
+      ({'genericMillis': -5}, Duration.zero),
+      (<String, Object?>{}, null),
+    ]) {
+      generics.clear();
+      await handler.wake(untilGeneric: wakeUntilGeneric(arguments));
+      final sent = generics.single;
+      if (expected == null) {
+        expect(sent, isNull);
+      } else {
+        expect(
+          (expected - sent!).inMilliseconds,
+          inInclusiveRange(0, 100),
+          reason: '$arguments',
+        );
+      }
+    }
   });
 
   test('a wake sends the relay the headers the community needs', () async {

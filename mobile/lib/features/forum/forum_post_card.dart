@@ -356,6 +356,7 @@ class _PostAvatar extends StatelessWidget {
 
     return AvatarImage(
       imageUrl: avatarUrl,
+      notificationSender: pubkey,
       radius: 14,
       backgroundColor: context.controlSurface,
       fallback: Text(

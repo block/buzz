@@ -16,8 +16,9 @@ const pushAvatarMaxThumbnailBytes = 256 * 1024;
 /// Longest a picture URL may be.
 const _maxSourceLength = 2048;
 
-/// Longest a `data:` picture may be.
-const _maxDataSourceLength = 3 * 1024 * 1024;
+/// Longest a `data:` picture whose avatar is kept may be, so neither the app
+/// nor a wake hashes a larger key.
+const pushAvatarMaxDataPicture = 64 * 1024;
 
 /// The key a profile `picture` is cached under, or null when it is not one
 /// whose avatar is kept: an http(s) URL with no credentials, without its
@@ -27,7 +28,7 @@ const _maxDataSourceLength = 3 * 1024 * 1024;
 String? pushAvatarCacheKey(String picture) {
   final trimmed = picture.trim();
   if (trimmed.startsWith('data:')) {
-    if (trimmed.length > _maxDataSourceLength) return null;
+    if (trimmed.length > pushAvatarMaxDataPicture) return null;
     final comma = trimmed.indexOf(',');
     if (comma < 0) return null;
     const allowed = {
