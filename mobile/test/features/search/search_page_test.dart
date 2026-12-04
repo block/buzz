@@ -1207,6 +1207,7 @@ void main() {
                 () => _FakeSearchNotifier(
                   SearchState(
                     query: 'deploy',
+                    channelResults: [channel],
                     messageResults: [
                       SearchHit(
                         eventId: 'hit-1',
@@ -1254,7 +1255,7 @@ void main() {
         expect(page.channel.id, 'ops');
         expect(page.initialMessageId, messageId);
         expect(page.initialThreadRootId, threadRootId);
-        expect(page.targetsAwaitWindow, isTrue);
+        expect(page.targetsAwaitWindow, messageId != null);
         // On a phone the thread replaces the channel, except for a
         // non-member, whose channel keeps Join beneath the thread.
         expect(
@@ -1281,6 +1282,22 @@ void main() {
                 .initialThreadRouteBehavior,
             InitialThreadRouteBehavior.push,
           );
+        }
+        if (messageId != null && !wide && member) {
+          // The channel result opens without a target, so its unread anchor
+          // reads at once rather than after the window.
+          await tester.pageBack();
+          await tester.pumpAndSettle();
+          await tester.tap(
+            find.byKey(const ValueKey('search-channel-row-ops')),
+          );
+          await tester.pump();
+          await tester.pump();
+          final channelPage = tester.widget<ChannelDetailPage>(
+            find.byType(ChannelDetailPage),
+          );
+          expect(channelPage.initialMessageId, isNull);
+          expect(channelPage.targetsAwaitWindow, isFalse);
         }
         await tester.pumpWidget(const SizedBox.shrink());
       });

@@ -811,7 +811,8 @@ Future<void> _openSearchChannel(
         channel: channel,
         initialMessageId: messageId,
         initialThreadRootId: threadRootId,
-        targetsAwaitWindow: true,
+        // A channel result's unread anchor reads at once, as on main.
+        targetsAwaitWindow: messageId != null,
         initialThreadRouteBehavior: threadRouteBehavior,
       ),
       reopen: messageId != null,
