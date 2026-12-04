@@ -7783,7 +7783,7 @@ void main() {
         required List<ChannelMember> members,
         String? answer,
         Iterable<String> prompt = const [],
-        Future<RelayInformation?>? relay,
+        Future<RelayInformation>? relay,
         MediaUploadService? uploadService,
         Object? sendFailure,
       }) async {
@@ -7818,9 +7818,6 @@ void main() {
           await tester.pumpAndSettle();
         }
         await _selectAndSendAgentMention(tester);
-        // Past the send's wait for relay information that never answers.
-        await tester.pump(const Duration(seconds: 5));
-        await tester.pumpAndSettle();
         if (answer == null) {
           expect(find.text('Mention agents outside this DM?'), findsNothing);
           return (recipients: recipients, tags: tags);
@@ -7870,7 +7867,7 @@ void main() {
       /// [read], counting reads in the returned getter.
       Future<int Function()> mountDm(
         WidgetTester tester, {
-        required Future<RelayInformation?> Function() read,
+        required Future<RelayInformation> Function() read,
         required _DmAgentAdds actions,
         void Function()? onSend,
       }) async {
@@ -7907,7 +7904,7 @@ void main() {
 
       testWidgets('offers Invite when relay information is still loading at '
           'send', (tester) async {
-        final relay = Completer<RelayInformation?>();
+        final relay = Completer<RelayInformation>();
         final actions = _DmAgentAdds();
         await mountDm(tester, read: () => relay.future, actions: actions);
         await _selectAndSendAgentMention(tester);
@@ -7924,7 +7921,7 @@ void main() {
       ) async {
         // Picked offline, so the first read fails; the reconnect's read is
         // still loading at send.
-        final reconnected = Completer<RelayInformation?>();
+        final reconnected = Completer<RelayInformation>();
         final actions = _DmAgentAdds();
         late final int Function() reads;
         reads = await mountDm(
@@ -7970,7 +7967,7 @@ void main() {
 
         // The app restarts with the draft saved, so nothing is picked again.
         await tester.pumpWidget(const SizedBox());
-        final relay = Completer<RelayInformation?>();
+        final relay = Completer<RelayInformation>();
         final reads = await mountDm(
           tester,
           read: () => relay.future,
@@ -7991,13 +7988,88 @@ void main() {
         expect(find.widgetWithText(TextButton, 'Invite'), findsOneWidget);
       });
 
+      testWidgets('a relay that never answers fails the send, keeping the '
+          'draft', (tester) async {
+        var sends = 0;
+        final actions = _DmAgentAdds();
+        await mountDm(
+          tester,
+          read: () => Completer<RelayInformation>().future,
+          actions: actions,
+          onSend: () => sends++,
+        );
+        await _selectAndSendAgentMention(tester);
+        await tester.pump(const Duration(seconds: 5));
+        await tester.pump();
+
+        expect(
+          find.text('Not sent. Couldn’t check if agents can join.'),
+          findsOneWidget,
+        );
+        expect(find.text('Mention agents outside this DM?'), findsNothing);
+        expect(sends, 0);
+        expect(actions.calls, isEmpty);
+        expect(
+          tester.widget<TextField>(find.byType(TextField)).controller!.text,
+          startsWith('hello @Helper Bot'),
+        );
+      });
+
+      testWidgets('Retry reads a failed relay lookup again', (tester) async {
+        final actions = _DmAgentAdds();
+        late final int Function() reads;
+        reads = await mountDm(
+          tester,
+          read: () => reads() == 1
+              ? Future.error(const SocketException('offline'))
+              : Future.value(addsAgents),
+          actions: actions,
+        );
+        await _selectAndSendAgentMention(tester);
+        expect(
+          find.text('Not sent. Couldn’t check if agents can join.'),
+          findsOneWidget,
+        );
+        expect(find.text('Mention agents outside this DM?'), findsNothing);
+
+        await tester.tap(find.text('Retry'));
+        await tester.pumpAndSettle();
+        expect(reads(), 2);
+        expect(find.widgetWithText(TextButton, 'Invite'), findsOneWidget);
+      });
+
+      testWidgets('an edit while the relay lookup is pending sends nothing and '
+          'asks nothing', (tester) async {
+        var sends = 0;
+        final relay = Completer<RelayInformation>();
+        final actions = _DmAgentAdds();
+        await mountDm(
+          tester,
+          read: () => relay.future,
+          actions: actions,
+          onSend: () => sends++,
+        );
+        await _selectAndSendAgentMention(tester);
+        final field = tester.widget<TextField>(find.byType(TextField));
+        field.controller!.text = '${field.controller!.text}more';
+        await tester.pump();
+
+        relay.complete(addsAgents);
+        await tester.pumpAndSettle();
+        expect(find.text('Mention agents outside this DM?'), findsNothing);
+        expect(find.text('Not sent. Message changed.'), findsOneWidget);
+        expect(sends, 0);
+        expect(actions.calls, isEmpty);
+        expect(field.controller!.text, endsWith('more'));
+      });
+
       testWidgets('a send without an outside agent never reads the relay', (
         tester,
       ) async {
         var sends = 0;
         final reads = await mountDm(
           tester,
-          read: () => Completer<RelayInformation?>().future,
+          read: () => Completer<RelayInformation>().future,
           actions: _DmAgentAdds(),
           onSend: () => sends++,
         );
@@ -8369,14 +8441,14 @@ void main() {
       });
 
       for (final (state, relay) in [
-        ('does not add agents', Future<RelayInformation?>.value(null)),
+        (
+          'advertises no extensions',
+          const RelayInformation(author: null, extensions: {}),
+        ),
         (
           'advertises other extensions only',
-          Future<RelayInformation?>.value(
-            const RelayInformation(author: null, extensions: {'nip-cl'}),
-          ),
+          const RelayInformation(author: null, extensions: {'nip-cl'}),
         ),
-        ('never answers', Completer<RelayInformation?>().future),
       ]) {
         testWidgets('is a reference where the relay $state', (tester) async {
           final actions = _DmAgentAdds();
@@ -8385,7 +8457,7 @@ void main() {
             actions: actions,
             members: [me()],
             answer: 'Send anyway',
-            relay: relay,
+            relay: Future.value(relay),
             prompt: ['You can’t add agents to this DM.'],
           );
 

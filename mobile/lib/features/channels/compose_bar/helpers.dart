@@ -780,6 +780,21 @@ Future<void> _addMentionedAgentsToDm(
   }
 }
 
+/// Reports that a send's member checks failed with [error]. Nothing was sent
+/// and the draft is untouched, so [retry] sends it again.
+void _reportScanFailed(
+  BuildContext context,
+  Object error, {
+  required Future<void> Function() retry,
+}) => showBuzzToast(
+  context,
+  error is _DmAgentCheckFailed
+      ? 'Not sent. Couldn’t check if agents can join.'
+      : 'Not sent. Couldn’t check members.',
+  kind: ToastKind.error,
+  onRetry: () => unawaited(retry()),
+);
+
 /// Reports that the draft changed after it was sent, so nothing was sent.
 void _reportDraftChanged(
   ScaffoldMessengerState? messenger,
@@ -937,50 +952,6 @@ Future<_NonMemberMentionScan> _scanNonMemberMentions(
               await _dmAddsAgentsInPlace(ref, memberPubkeys),
     isDm: channel.isDm,
   );
-}
-
-/// Starts reading the relay's information once [candidate], an agent
-/// outside the DM [channel], is picked, so the send usually finds it loaded:
-/// see [relayInformationProvider] and [_dmAddsAgentsInPlace].
-void _loadDmRelayInformation(
-  WidgetRef ref,
-  Channel? channel,
-  MentionCandidate candidate,
-  AsyncValue<List<ChannelMember>> members,
-) {
-  if (channel?.isDm != true || !candidate.isAgent) return;
-  final pubkey = candidate.pubkey.toLowerCase();
-  final known = members.asData?.value ?? const <ChannelMember>[];
-  if (known.any((member) => member.pubkey.toLowerCase() == pubkey)) return;
-  final relayUrl = ref.read(relayConfigProvider).baseUrl;
-  ref.read(relayInformationProvider(relayUrl).future).ignore();
-}
-
-/// How long a send that would ask about an outside agent waits for relay
-/// information it hasn't loaded yet, as after a restored draft or a reconnect.
-const _dmRelayInformationWait = Duration(seconds: 5);
-
-/// Whether this community's relay adds agents to a DM of [memberPubkeys] in
-/// place. Waits for relay information still loading, up to
-/// [_dmRelayInformationWait]; none in time, or a failed read, means no.
-/// The relay's moderation DM only carries its notices, so nobody joins it.
-Future<bool> _dmAddsAgentsInPlace(
-  WidgetRef ref,
-  Set<String> memberPubkeys,
-) async {
-  final relayUrl = ref.read(relayConfigProvider).baseUrl;
-  RelayInformation? info;
-  try {
-    info = await ref
-        .read(relayInformationProvider(relayUrl).future)
-        .timeout(_dmRelayInformationWait);
-  } catch (_) {
-    info = null;
-  }
-  final author = info?.author;
-  return info != null &&
-      info.addsAgentsToDm &&
-      (author == null || !memberPubkeys.contains(author.toLowerCase()));
 }
 
 /// The p-tags and `mention` reference tags an outgoing message should carry.

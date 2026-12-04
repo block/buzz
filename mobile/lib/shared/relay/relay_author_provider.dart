@@ -37,10 +37,11 @@ class RelayInformation {
   bool get addsAgentsToDm => extensions.contains('buzz-dm-agents');
 }
 
-/// [relayUrl]'s NIP-11 document, read once per connection. A failed read is
-/// nothing advertised, and is not retried until the next reconnect.
+/// [relayUrl]'s NIP-11 document, read once per connection. A read that
+/// fails, or finds no document, throws: nothing is known about the relay. It
+/// is not retried until the next reconnect or invalidation.
 final relayInformationProvider =
-    FutureProvider.family<RelayInformation?, String>((ref, relayUrl) async {
+    FutureProvider.family<RelayInformation, String>((ref, relayUrl) async {
       ref.listen(relaySessionProvider, (previous, next) {
         if (next.status == SessionStatus.connected &&
             previous?.status != SessionStatus.connected) {
@@ -51,7 +52,9 @@ final relayInformationProvider =
         ref.watch(relayInformationClientProvider),
         relayUrl,
       );
-      if (info is! Map) return null;
+      if (info is! Map) {
+        throw const FormatException('No relay information document');
+      }
       final advertised = info['supported_extensions'];
       return RelayInformation(
         author: _relayAuthor(info),

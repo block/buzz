@@ -607,17 +607,15 @@ class ComposeBar extends HookConsumerWidget {
           draftMembers: draftMembers,
           queuesOffline: onQueueText != null && attachments.value.isEmpty,
         );
-      } catch (_) {
-        // Nothing was sent and the draft is untouched, so Retry sends it again.
-        if (context.mounted) {
-          showBuzzToast(
-            context,
-            'Not sent. Couldn’t check members.',
-            kind: ToastKind.error,
-            onRetry: () => unawaited(send()),
-          );
-        }
+      } catch (error) {
+        if (context.mounted) _reportScanFailed(context, error, retry: send);
         return;
+      }
+      // The scan can wait on the network. A draft changed meanwhile is kept
+      // unsent, so no prompt below can act on content that's gone.
+      if (!context.mounted) return;
+      if (draftRevision.value != submittedDraftRevision) {
+        return _reportDraftChanged(messenger, outgoing);
       }
 
       // Anyone outside the channel prompts "Invite" / "Do nothing" (portable
@@ -628,7 +626,6 @@ class ComposeBar extends HookConsumerWidget {
           if (!asked.contains(candidate)) candidate.pubkey,
       ]);
       if (asked.isNotEmpty) {
-        if (!context.mounted) return;
         final choice = await _promptNonMemberMention(
           context,
           names: [for (final candidate in asked) candidate.label],

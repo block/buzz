@@ -11,7 +11,7 @@ void main() {
   const relayUrl = 'wss://relay.example';
   final author = 'a' * 64;
 
-  Future<RelayInformation?> read(ProviderContainer container) async {
+  Future<RelayInformation> read(ProviderContainer container) async {
     final subscription = container.listen(
       relayInformationProvider(relayUrl),
       (_, _) {},
@@ -54,8 +54,26 @@ void main() {
       );
       addTearDown(container.dispose);
       final loaded = await read(container);
-      expect(loaded?.author, author);
-      expect(loaded?.addsAgentsToDm, addsAgents);
+      expect(loaded.author, author);
+      expect(loaded.addsAgentsToDm, addsAgents);
+    }
+  });
+
+  test('a read that finds no document fails', () async {
+    for (final response in [
+      http.Response('missing', 404),
+      http.Response('busy', 503),
+      http.Response(jsonEncode(['not', 'a', 'document']), 200),
+    ]) {
+      final container = ProviderContainer(
+        overrides: [
+          relayInformationClientProvider.overrideWithValue(
+            MockClient((_) async => response),
+          ),
+        ],
+      );
+      addTearDown(container.dispose);
+      await expectLater(read(container), throwsA(isA<FormatException>()));
     }
   });
 
@@ -89,7 +107,7 @@ void main() {
 
     session.status = SessionStatus.reconnecting;
     session.status = SessionStatus.connected;
-    expect((await read(container))?.addsAgentsToDm, isTrue);
+    expect((await read(container)).addsAgentsToDm, isTrue);
     expect(reads, 2);
   });
 }
