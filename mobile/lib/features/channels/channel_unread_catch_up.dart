@@ -231,7 +231,7 @@ extension _UnreadCatchUp on ChannelsNotifier {
           }
           continue;
         }
-        if (!_recordUnreadEvent(channel, event, myPk)) continue;
+        if (!_recordUnreadEvent(channel, event, myPk).recorded) continue;
         recordedAtByChannel[channelId] = max(
           recordedAtByChannel[channelId] ?? 0,
           event.createdAt,
@@ -251,7 +251,7 @@ extension _UnreadCatchUp on ChannelsNotifier {
           quiet,
           myPk,
           countQuiet: true,
-        )) {
+        ).recorded) {
           recordedAtByChannel[channelId] = quiet.createdAt;
         }
       }

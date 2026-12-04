@@ -117,14 +117,16 @@ extension _ThreadSummaryState on ChannelMessagesNotifier {
       final incoming = parseChannelWindowThreadSummary(event);
       // Rejected payloads must not regain authority when a later page clears
       // the query overlay (zero-count page summaries are omitted by the relay).
-      _windowStore = ChannelWindowStore(
-        pages: _windowStore.pages,
-        liveOverlay: _windowStore.liveOverlay,
-        liveAux: _windowStore.liveAux,
-        liveThreadSummaries: {
-          for (final entry in _windowStore.liveThreadSummaries.entries)
-            if (entry.key != root) entry.key: entry.value,
-        },
+      _updateWindowStore(
+        (store) => ChannelWindowStore(
+          pages: store.pages,
+          liveOverlay: store.liveOverlay,
+          liveAux: store.liveAux,
+          liveThreadSummaries: {
+            for (final entry in store.liveThreadSummaries.entries)
+              if (entry.key != root) entry.key: entry.value,
+          },
+        ),
       );
       if (incoming.replyCount != exact.replyCount ||
           incoming.descendantCount != exact.descendantCount) {
