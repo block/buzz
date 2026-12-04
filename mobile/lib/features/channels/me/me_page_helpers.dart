@@ -200,6 +200,7 @@ class _MeChatRow extends ConsumerWidget {
                   overflow: TextOverflow.ellipsis,
                   style: navigationChatTitleTextStyle.copyWith(
                     color: color,
+                    leadingDistribution: TextLeadingDistribution.even,
                     fontWeight: isUnread ? FontWeight.w600 : FontWeight.w400,
                   ),
                 ),

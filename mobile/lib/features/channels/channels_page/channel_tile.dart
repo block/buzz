@@ -44,7 +44,7 @@ class _ChannelTile extends ConsumerWidget {
             ));
     final contentColor = isMuted
         ? navigationMetadataForeground(context)
-        : channelNavigationForeground(context);
+        : channelNavigationForeground(context, unread: boldUnread);
 
     final selected =
         ConversationPaneScope.maybeOf(context)?.selectedId == channel.id;
@@ -132,34 +132,25 @@ class _ChannelTile extends ConsumerWidget {
                         const SizedBox(width: _kChannelLabelGap),
                       ],
                       Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              ref.watch(
-                                identityNameSourcesProvider.select(
-                                  (names) => resolveDmChannelDisplayLabel(
-                                    channel,
-                                    currentPubkey: currentPubkey,
-                                    names: names,
-                                  ),
-                                ),
-                              ),
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: navigationChatTitleTextStyle.copyWith(
-                                color: isMuted
-                                    ? contentColor
-                                    : channelNavigationForeground(
-                                        context,
-                                        unread: boldUnread,
-                                      ),
-                                fontWeight: boldUnread
-                                    ? FontWeight.w600
-                                    : FontWeight.w400,
+                        child: Text(
+                          ref.watch(
+                            identityNameSourcesProvider.select(
+                              (names) => resolveDmChannelDisplayLabel(
+                                channel,
+                                currentPubkey: currentPubkey,
+                                names: names,
                               ),
                             ),
-                          ],
+                          ),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: navigationChatTitleTextStyle.copyWith(
+                            color: contentColor,
+                            leadingDistribution: TextLeadingDistribution.even,
+                            fontWeight: boldUnread
+                                ? FontWeight.w600
+                                : FontWeight.w400,
+                          ),
                         ),
                       ),
                       ConstrainedBox(

@@ -181,7 +181,7 @@ class ChannelsPage extends HookConsumerWidget {
   /// Filled with how the keyboard steps through this list's conversations.
   final ConversationStepperSlot? conversationStepper;
 
-  /// Opens global search from the header.
+  /// Opens global search from the header or the Messages list.
   final VoidCallback? onSearch;
 
   /// Opens the conversation inbox above the channel sections.
@@ -653,6 +653,7 @@ class ChannelsPage extends HookConsumerWidget {
         optionsKey: messages ? optionsKey : null,
         soloSliver: soloSliver,
         onInbox: onInbox,
+        onSearch: messages ? onSearch : null,
         onReadyChanged: (ready) => bodyReady.value = ready,
         channels: channels,
         channelsAsync: channelsAsync,
