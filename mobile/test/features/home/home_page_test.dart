@@ -602,8 +602,30 @@ void main() {
         ),
         findsOneWidget,
       );
+      final pill = find.descendant(
+        of: selection,
+        matching: find.byType(DecoratedBox),
+      );
+      final messagesX = tester.getCenter(pill).dx;
+      final clicks = <Object?>[];
+      final messenger = tester.binding.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+        if (call.method == 'HapticFeedback.vibrate') clicks.add(call.arguments);
+        return null;
+      });
+      addTearDown(
+        () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
+      );
       await tester.tap(find.byIcon(BuzzIcons.house300));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 60));
+      final movingX = tester.getCenter(pill).dx;
       await tester.pumpAndSettle();
+      expect(movingX, inExclusiveRange(tester.getCenter(pill).dx, messagesX));
+      expect(clicks, ['HapticFeedbackType.selectionClick']);
+      await tester.tapAt(tester.getCenter(pill));
+      await tester.pumpAndSettle();
+      expect(clicks, hasLength(1));
       await tester.tap(find.byTooltip('Community menu'));
       await tester.pumpAndSettle();
       expect(find.text('Switch community'), findsOneWidget);
@@ -625,8 +647,15 @@ void main() {
         ),
         findsOneWidget,
       );
+      clicks.clear();
+      final homeX = tester.getCenter(pill).dx;
       await tester.tap(find.byIcon(BuzzIcons.messageCircle));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 60));
+      expect(tester.getCenter(pill).dx, inExclusiveRange(homeX, messagesX));
       await tester.pumpAndSettle();
+      expect(tester.getCenter(pill).dx, messagesX);
+      expect(clicks, ['HapticFeedbackType.selectionClick']);
       expect(find.text('General'), findsOneWidget);
       await pumpMessages(tester, await buildHome(longSolo: true));
       await tester.pumpAndSettle();

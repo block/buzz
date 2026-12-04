@@ -99,7 +99,12 @@ class MessagesNavigationBar extends HookWidget {
       MobileTab destination,
     ) {
       final selected = selectedTab == destination;
-      void select() => selectTab(destination);
+      void select() {
+        if (selected) return;
+        unawaited(HapticFeedback.selectionClick());
+        selectTab(destination);
+      }
+
       return Semantics(
         label: label,
         selected: selected,
