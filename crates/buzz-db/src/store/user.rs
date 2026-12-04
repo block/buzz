@@ -1,6 +1,7 @@
 //! User CRUD operations.
 
 use crate::error::Result;
+use crate::CommunityTx;
 use crate::Db;
 use crate::Scope;
 use buzz_core::CommunityId;
@@ -414,26 +415,40 @@ async fn set_agent_owner_with_operation(
         "agent owner user",
     )
     .await?;
-    // First mint wins: the locked read above saw no owner, and the lock keeps
-    // it that way until this transaction ends.
-    sqlx::query(
-        r#"UPDATE users SET agent_owner_pubkey = $1 WHERE community_id = $2 AND pubkey = $3 AND agent_owner_pubkey IS NULL"#,
+    let linked = write_personal_owner_in_transaction(&mut tx, agent_pubkey, owner_pubkey).await?;
+    tx.commit().await?;
+    Ok(linked)
+}
+
+/// Record the first personal owner and its side effects under the admission lock.
+/// Callers validate the claim and ensure both users exist before writing.
+pub(super) async fn write_personal_owner_in_transaction(
+    tx: &mut CommunityTx,
+    agent_pubkey: &[u8],
+    owner_pubkey: &[u8],
+) -> Result<bool> {
+    let community = tx.community();
+    let updated = sqlx::query(
+        "UPDATE users SET agent_owner_pubkey = $3 \
+         WHERE community_id = $1 AND pubkey = $2 AND agent_owner_pubkey IS NULL",
     )
-    .bind(owner_pubkey)
-    .bind(community_id.as_uuid())
+    .bind(community.as_uuid())
     .bind(agent_pubkey)
+    .bind(owner_pubkey)
     .execute(tx.conn())
-    .await?;
+    .await?
+    .rows_affected();
+    if updated == 0 {
+        return Ok(false);
+    }
     crate::relay_invite::revoke_restricted_agent_invites(
         tx.conn(),
-        community_id,
+        community,
         agent_pubkey,
         owner_pubkey,
     )
     .await?;
-    crate::search_outbox::enqueue_author_in_transaction(tx.conn(), community_id, agent_pubkey)
-        .await?;
-    tx.commit().await?;
+    crate::search_outbox::enqueue_author_in_transaction(tx.conn(), community, agent_pubkey).await?;
     Ok(true)
 }
 
