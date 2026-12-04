@@ -1272,10 +1272,9 @@ impl ChannelUpdate {
             && self.auto_join.is_none()
     }
 
-    /// True when the update changes a setting that decides admission:
-    /// visibility or `join_role`.
+    /// True when the update can change who may enter or share the channel.
     pub fn changes_admission(&self) -> bool {
-        self.visibility.is_some() || self.join_role.is_some()
+        self.visibility.is_some() || self.join_role.is_some() || self.ttl_seconds == Some(None)
     }
 }
 
@@ -1353,6 +1352,8 @@ pub(crate) struct ChannelSettingsWriter<'tx> {
     admission: bool,
     ttl: TtlLock,
     previous_visibility: String,
+    creator: Vec<u8>,
+    ephemeral: bool,
     archived: bool,
     listed: bool,
 }
@@ -1464,9 +1465,9 @@ async fn lock_channel_row(
     // every other settings write and a huddle join, but not against a
     // `KEY SHARE` lock on the channel (`insert_auto_membership`'s channel
     // check).
-    let (previous_visibility, archived, listed): (String, bool, bool) =
+    let (previous_visibility, creator, ephemeral, archived, listed): (String, Vec<u8>, bool, bool, bool) =
         sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "SELECT visibility::text, archived_at IS NOT NULL, {LISTED_CHANNEL_SQL} FROM channels \
+            "SELECT visibility::text, created_by, ttl_seconds IS NOT NULL, archived_at IS NOT NULL, {LISTED_CHANNEL_SQL} FROM channels \
              WHERE community_id = $1 AND id = $2 AND deleted_at IS NULL FOR NO KEY UPDATE"
         )))
         .bind(community_id.as_uuid())
@@ -1480,6 +1481,8 @@ async fn lock_channel_row(
         admission,
         ttl,
         previous_visibility,
+        creator,
+        ephemeral,
         archived,
         listed,
     })
@@ -1964,15 +1967,22 @@ pub(crate) async fn apply_channel_metadata_event(
     }
     // Read now, under the policy lock; the actor's authority is decided at
     // commit with the other community-authority checks.
-    let creation_policy = match edit.community_authority_relay {
-        Some(_)
-            if locked.previous_visibility() != ChannelVisibility::Open.as_str()
-                && edit.columns.visibility.as_deref() == Some(ChannelVisibility::Open.as_str()) =>
-        {
-            crate::relay_members::channel_creation_policy_on(locked.tx()).await?
+    let mut creation_policy = buzz_core::community::ChannelCreationPolicy::Members;
+    if edit.community_authority_relay.is_some()
+        && locked.previous_visibility() == ChannelVisibility::Private.as_str()
+    {
+        let opens_channel =
+            edit.columns.visibility.as_deref() == Some(ChannelVisibility::Open.as_str());
+        let keeps_shared_channel = if locked.ephemeral && edit.columns.ttl_seconds == Some(None) {
+            let creator = locked.creator.clone();
+            has_member_besides_person_and_agents(locked.tx(), channel_id, &creator).await?
+        } else {
+            false
+        };
+        if opens_channel || keeps_shared_channel {
+            creation_policy = crate::relay_members::channel_creation_policy_on(locked.tx()).await?;
         }
-        _ => buzz_core::community::ChannelCreationPolicy::Members,
-    };
+    }
     crate::insert_mentions_in_transaction(locked.tx(), event, Some(channel_id)).await?;
 
     let ChannelMetadataEdit {

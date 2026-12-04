@@ -3689,6 +3689,11 @@ async fn commit_participant_join(
         .await?;
 
         if still_absent {
+            if !membership.is_ephemeral(channel_id).await? {
+                retire_shadow();
+                let _ = tx.rollback().await;
+                return Err(JoinCommitError::MembershipLost);
+            }
             membership
                 .insert_auto_membership(channel_id, pubkey_bytes, channel_created_by.as_slice())
                 .await?;

@@ -291,6 +291,72 @@ async fn restricted_creation_gates_converting_personal_channels() {
     )
     .await
     .expect("a maintainer may open");
+
+    let private_ephemeral = &[&["visibility", "private"][..], &["ttl", "3600"][..]];
+    let personal = create(&state, &tenant, &member, private_ephemeral)
+        .await
+        .expect("personal ephemeral channel");
+    edit_channel(&state, &tenant, &member, personal, &[&["ttl", ""]])
+        .await
+        .expect("personal channels may become permanent");
+
+    let shared = create(&state, &tenant, &member, private_ephemeral)
+        .await
+        .expect("ephemeral backing channel");
+    let mut tx = state
+        .db
+        .begin_event_write_transaction(buzz_db::WriteScope::Community(tenant.community()))
+        .await
+        .expect("begin huddle membership fixture");
+    let mut membership = buzz_db::channel_members::lock_channel_memberships_in_transaction(
+        &mut tx,
+        &[personal, shared],
+    )
+    .await
+    .expect("lock huddle membership");
+    assert!(!membership
+        .is_ephemeral(personal)
+        .await
+        .expect("personal lifetime"));
+    assert!(membership
+        .is_ephemeral(shared)
+        .await
+        .expect("huddle lifetime"));
+    membership
+        .insert_auto_membership(
+            shared,
+            friend.public_key().as_bytes(),
+            member.public_key().as_bytes(),
+        )
+        .await
+        .expect("add parent-authorized huddle participant");
+    tx.commit().await.expect("commit huddle membership fixture");
+
+    assert!(is_refusal(
+        &edit_channel(&state, &tenant, &member, shared, &[&["ttl", ""]]).await
+    ));
+    let scope = Scope::Channel(tenant.community(), shared);
+    assert!(state
+        .db
+        .get_channel(scope.clone())
+        .await
+        .expect("channel")
+        .ttl_seconds
+        .is_some());
+
+    set_grant(&state, &tenant, &owner, &member, "maintainer", true)
+        .await
+        .expect("appoint the backing channel owner");
+    edit_channel(&state, &tenant, &member, shared, &[&["ttl", ""]])
+        .await
+        .expect("a maintainer may keep the channel");
+    assert!(state
+        .db
+        .get_channel(scope)
+        .await
+        .expect("channel")
+        .ttl_seconds
+        .is_none());
 }
 
 #[tokio::test]

@@ -229,6 +229,20 @@ impl ChannelMembershipLocks<'_> {
         }
     }
 
+    /// Whether the channel still allows an ephemeral membership admission.
+    pub async fn is_ephemeral(&mut self, channel_id: Uuid) -> Result<bool> {
+        self.check_covers(channel_id)?;
+        let community_id = self.tx.community();
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM channels WHERE community_id = $1 AND id = $2 \
+             AND deleted_at IS NULL AND ttl_seconds IS NOT NULL)",
+        )
+        .bind(community_id.as_uuid())
+        .bind(channel_id)
+        .fetch_one(self.tx.conn())
+        .await?)
+    }
+
     /// Auto-add a member (for ephemeral-channel admission).
     ///
     /// Inserts or reactivates the membership row at `Member` role with the

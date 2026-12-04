@@ -294,8 +294,8 @@ operation produces, never a label, and refuses with `restricted: only
 community owners, admins and maintainers may create shared channels`:
 
 - kind:9007 that would create a shared channel;
-- kind:9002 that would open a personal channel, decided under the channel row
-  lock on the visibility the event leaves behind;
+- kind:9002 that would open a personal channel or make a shared private
+  ephemeral channel permanent, decided under the channel settings locks;
 - kind:9000 that would successfully add an outside reader to a personal
   channel, decided under the channel membership lock.
 
