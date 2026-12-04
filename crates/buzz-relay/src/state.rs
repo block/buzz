@@ -1,5 +1,6 @@
 //! Shared application state — Arc-wrapped, shared across all connections.
 
+use buzz_db::Scope;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
@@ -701,6 +702,18 @@ impl AdmissionOutcome {
             Self::CheckError => "check_error",
         }
     }
+}
+
+/// The [`Scope::User`] for a pubkey held as bytes.
+///
+/// Checks only that `pubkey` is 32 bytes and copies them unchanged, so the
+/// cache and database keys stay the same. It does not check that the bytes
+/// are a valid x-only key; authentication checks signatures before a caller
+/// gets here. Other lengths fail with `InvalidData`.
+pub(crate) fn user_scope(community: CommunityId, pubkey: &[u8]) -> Result<Scope, buzz_db::DbError> {
+    nostr::PublicKey::from_slice(pubkey)
+        .map(|pubkey| Scope::User(community, pubkey))
+        .map_err(|_| buzz_db::DbError::InvalidData("pubkey is not a valid key".into()))
 }
 
 fn record_admission_check(outcome: AdmissionOutcome) {
@@ -1865,8 +1878,7 @@ impl AppState {
         let audit_enabled = audit_arc.is_some();
         // Build NIP-FI components before moving config into the state Arc.
         let (nip_fi_verifier, nip_fi_jwks_source) = build_nip_fi_components(&config);
-        let shared_read_wait =
-            db.pool().options().get_acquire_timeout() + SHARED_READ_STATEMENT_WAIT;
+        let shared_read_wait = db.acquire_timeout() + SHARED_READ_STATEMENT_WAIT;
         let state = Self {
             config: Arc::new(config),
             db,
@@ -2089,6 +2101,7 @@ impl AppState {
         channel_id: Uuid,
         pubkey: &[u8],
     ) -> Result<bool, buzz_db::DbError> {
+        let user = user_scope(community_id, pubkey)?;
         self.membership_cache
             .contains(
                 (community_id, pubkey.to_vec()),
@@ -2097,8 +2110,7 @@ impl AppState {
                     // Database futures are large in debug builds. Allocate
                     // only on a miss, without inflating every caller's stack.
                     Box::pin(self.db.get_active_membership_ids_read_at(
-                        community_id,
-                        pubkey,
+                        user,
                         (crate::membership_cache::MAX_MEMBERSHIPS + 1) as u32,
                     ))
                     .await
@@ -2106,7 +2118,11 @@ impl AppState {
                 async {
                     // Keep the fallback query out of every caller's future
                     // layout, and allocate it only when a point check is needed.
-                    Box::pin(self.db.is_member(community_id, channel_id, pubkey)).await
+                    Box::pin(
+                        self.db
+                            .is_member(Scope::Channel(community_id, channel_id), pubkey),
+                    )
+                    .await
                 },
             )
             .await
@@ -2128,7 +2144,7 @@ impl AppState {
                 pubkeys,
                 |pubkeys| async move {
                     Box::pin(self.db.get_active_membership_ids_bulk_read_at(
-                        community_id,
+                        Scope::Community(community_id),
                         &pubkeys,
                         (crate::membership_cache::MAX_MEMBERSHIPS + 1) as u32,
                     ))
@@ -2136,8 +2152,7 @@ impl AppState {
                 },
                 |pubkeys| async move {
                     let pairs = Box::pin(self.db.membership_pairs(
-                        community_id,
-                        &[channel_id],
+                        Scope::Channels(community_id, [channel_id].to_vec()),
                         &pubkeys,
                     ))
                     .await?;
@@ -2790,16 +2805,18 @@ impl AppState {
         community_id: CommunityId,
         pubkey: &[u8],
     ) -> Result<ChannelAccess, buzz_db::DbError> {
+        let user = user_scope(community_id, pubkey)?;
         let member = self
             .member_channels(
                 (community_id, pubkey.to_vec()),
-                self.db.get_member_channels_read_at(community_id, pubkey),
+                self.db.get_member_channels_read_at(user),
             )
             .await?;
         let open = self
             .open_channels(
                 community_id,
-                self.db.get_listed_open_channels_read_at(community_id),
+                self.db
+                    .get_listed_open_channels_read_at(Scope::Home(community_id)),
             )
             .await?;
         let mut implicit = member.implicit.clone();
@@ -2992,7 +3009,7 @@ impl AppState {
             Some(row) => row.visibility.clone(),
             None => {
                 self.db
-                    .get_channel(community_id, channel_id)
+                    .get_channel(Scope::Channel(community_id, channel_id))
                     .await?
                     .visibility
             }
@@ -3132,12 +3149,12 @@ async fn log_audit_entry(audit: &buzz_audit::AuditService, entry: buzz_audit::Ne
 /// Admission refusal (`AccessDenied`) is terminal: a quiescing or fenced
 /// community refuses for good.
 fn is_retryable_append_failure(error: &buzz_audit::AuditError) -> bool {
-    let database_error = match error {
-        buzz_audit::AuditError::Database(sqlx::Error::Database(e))
-        | buzz_audit::AuditError::Admission(buzz_db::DbError::Sqlx(sqlx::Error::Database(e))) => e,
-        _ => return false,
-    };
-    matches!(database_error.code().as_deref(), Some("55P03" | "57014"))
+    match error {
+        buzz_audit::AuditError::Database(e) | buzz_audit::AuditError::Admission(e) => {
+            e.is_lock_timeout() || e.is_statement_cancelled()
+        }
+        _ => false,
+    }
 }
 
 impl std::fmt::Debug for AppState {
@@ -3155,6 +3172,26 @@ pub(crate) mod tests {
     use crate::connection::{AuthState, ConnectionState};
     use std::collections::HashMap;
     use tokio::sync::Mutex;
+
+    /// The cache key conversion keeps all 32 bytes and checks only length.
+    #[test]
+    fn user_scope_keeps_the_pubkey_bytes_and_rejects_other_lengths() {
+        let community = CommunityId::from_uuid(uuid::Uuid::new_v4());
+        let keys = nostr::Keys::generate();
+        let bytes = keys.public_key().to_bytes();
+        match user_scope(community, &bytes).expect("32 bytes") {
+            Scope::User(got_community, pubkey) => {
+                assert_eq!(got_community, community);
+                assert_eq!(pubkey.to_bytes(), bytes);
+            }
+            other => panic!("expected a user scope, got {other:?}"),
+        }
+
+        for len in [0, 31, 33] {
+            let err = user_scope(community, &[1u8; 33][..len]).expect_err("wrong length");
+            assert!(matches!(err, buzz_db::DbError::InvalidData(_)), "{err:?}");
+        }
+    }
 
     #[test]
     fn fi_components_exist_only_in_evaluating_modes() {
@@ -3856,9 +3893,9 @@ pub(crate) mod tests {
                 .await
                 .expect("pubsub manager"),
         );
-        let audit = buzz_audit::AuditService::new(pool.clone());
+        let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
         let auth = buzz_auth::AuthService::new(config.auth.clone());
-        let search = buzz_search::SearchService::new(pool.clone());
+        let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),
             buzz_workflow::WorkflowConfig::default(),
@@ -3972,7 +4009,7 @@ pub(crate) mod tests {
             detail: serde_json::json!({"test": "lock-timeout-retry"}),
         };
 
-        // Mirrors buzz_audit::service::AUDIT_LOCK_NAMESPACE.
+        // Mirrors buzz_db::audit_log::AUDIT_LOCK_NAMESPACE.
         let lock_key = format!("buzz_audit:{community_id}");
         let mut holder = observer.acquire().await.expect("acquire lock holder");
         match held {
@@ -3993,7 +4030,7 @@ pub(crate) mod tests {
         }
         .expect("hold lock");
 
-        let audit = Arc::new(AuditService::new(audit_pool));
+        let audit = Arc::new(AuditService::new(buzz_db::AuditLog::from_pool(audit_pool)));
         let worker = tokio::spawn({
             let audit = Arc::clone(&audit);
             async move { log_audit_entry(&audit, entry).await }
@@ -4206,7 +4243,9 @@ pub(crate) mod tests {
                     reader
                         .open_channels(
                             community,
-                            reader.db.get_listed_open_channels_read_at(community),
+                            reader
+                                .db
+                                .get_listed_open_channels_read_at(Scope::Home(community)),
                         )
                         .await
                 }
@@ -4365,7 +4404,9 @@ pub(crate) mod tests {
                             state
                                 .open_channels(
                                     community,
-                                    state.db.get_listed_open_channels_read_at(community),
+                                    state
+                                        .db
+                                        .get_listed_open_channels_read_at(Scope::Home(community)),
                                 )
                                 .await
                         })
@@ -4491,8 +4532,7 @@ pub(crate) mod tests {
                 writer_pod
                     .db
                     .create_channel_with_id(
-                        community,
-                        channel,
+                        Scope::Channel(community, channel),
                         &format!("open-set-{channel}"),
                         ChannelType::Stream,
                         ChannelVisibility::Open,
@@ -5057,7 +5097,9 @@ pub(crate) mod tests {
                         state
                             .open_channels(
                                 community,
-                                state.db.get_listed_open_channels_read_at(community),
+                                state
+                                    .db
+                                    .get_listed_open_channels_read_at(Scope::Home(community)),
                             )
                             .await
                     })
@@ -5501,7 +5543,7 @@ pub(crate) mod tests {
         }
         assert_eq!(not_run_count(Ok(false)).await, 1, "inactive arm");
         assert_eq!(
-            not_run_count(Err(buzz_db::DbError::Sqlx(sqlx::Error::PoolTimedOut))).await,
+            not_run_count(Err(buzz_db::DbError::from(sqlx::Error::PoolTimedOut))).await,
             1,
             "check-error arm"
         );
@@ -5552,7 +5594,7 @@ pub(crate) mod tests {
                         Uuid::new_v4(),
                         community,
                         CommunityConnectionControl::new(error_cancel.clone()),
-                        || async { Err(buzz_db::DbError::Sqlx(sqlx::Error::PoolTimedOut)) },
+                        || async { Err(buzz_db::DbError::from(sqlx::Error::PoolTimedOut)) },
                         move |_| async move { started.store(true, Ordering::SeqCst) },
                         || async {},
                     )

@@ -26,6 +26,7 @@ mod communities;
 mod deletions;
 mod nip_fi;
 mod nip_fi_policy;
+mod search_index;
 mod user_deletions;
 
 use std::future::Future;
@@ -37,14 +38,13 @@ use anyhow::Result;
 use buzz_core::tenant::{relay_url_authority, TenantContext};
 use buzz_db::{
     partition::{PartitionAuditOutcome, PartitionAuditReport},
-    Db, DbConfig,
+    Db, DbConfig, Scope, SessionIdentity,
 };
 use buzz_media::{BucketSnapshot, MediaConfig, MediaStorage, S3AddressingStyle, SweepError};
 use buzz_pubsub::{EventTopic, PubSubManager};
 use clap::{Parser, Subcommand};
 use nostr::{EventBuilder, Keys, Kind, Tag};
 use serde::Serialize;
-use sqlx::Row;
 use tracing::warn;
 
 #[derive(Parser)]
@@ -134,6 +134,11 @@ enum Command {
     Deletions {
         #[command(subcommand)]
         command: deletions::DeletionsCommand,
+    },
+    /// Replace or retire the deployment's OpenSearch message index generation.
+    SearchIndex {
+        #[command(subcommand)]
+        command: search_index::SearchIndexCommand,
     },
     /// Preview real user memberships or manage synthetic user-deletion requests.
     UserDeletions {
@@ -242,6 +247,7 @@ async fn run(cli: Cli) -> Result<i32> {
         Command::Communities { command } => communities::run(command).await,
         Command::Deletions { command } => deletions::run(command).await,
         Command::UserDeletions { command } => user_deletions::run(command).await,
+        Command::SearchIndex { command } => search_index::run(command).await,
         Command::NipFi { command } => nip_fi::run(command).await,
         // Retain transport/file causes for this operator command without changing
         // the diagnostics of other admin commands. Key parse errors are redacted.
@@ -403,15 +409,6 @@ fn storage_config_from_env() -> Result<MediaConfig> {
 }
 
 #[derive(Serialize)]
-struct PartitionAuditIdentity {
-    database: String,
-    user: String,
-    schema: String,
-    default_transaction_read_only: bool,
-    transaction_read_only: bool,
-}
-
-#[derive(Serialize)]
 struct PartitionAuditOutput {
     schema_version: u32,
     mode: &'static str,
@@ -420,7 +417,7 @@ struct PartitionAuditOutput {
     build_url: &'static str,
     outcome: PartitionAuditOutcome,
     months_ahead: u32,
-    identity: PartitionAuditIdentity,
+    identity: SessionIdentity,
     report: PartitionAuditReport,
 }
 
@@ -435,30 +432,13 @@ async fn cmd_partition_audit(months_ahead: u32) -> Result<i32> {
         default_transaction_read_only: true,
         ..DbConfig::default()
     };
-    let pool = Db::connect_writer_pool(&config).await?;
-    let row = sqlx::query(
-        "SELECT current_database() AS database, current_user AS user, \
-                current_schema() AS schema, \
-                current_setting('default_transaction_read_only') = 'on' \
-                    AS default_transaction_read_only, \
-                current_setting('transaction_read_only') = 'on' AS transaction_read_only",
-    )
-    .fetch_one(&pool)
-    .await?;
-    let identity = PartitionAuditIdentity {
-        database: row.try_get("database")?,
-        user: row.try_get("user")?,
-        schema: row.try_get("schema")?,
-        default_transaction_read_only: row.try_get("default_transaction_read_only")?,
-        transaction_read_only: row.try_get("transaction_read_only")?,
-    };
-    if !identity.default_transaction_read_only || !identity.transaction_read_only {
+    let db = Db::new(&config).await?;
+    let identity = db.session_identity().await?;
+    if !identity.is_read_only() {
         anyhow::bail!("partition-audit connection is not read-only");
     }
 
-    let report = Db::from_pool(pool)
-        .audit_partitions_report(months_ahead)
-        .await;
+    let report = db.audit_partitions_report(months_ahead).await;
     let outcome = report.outcome();
     let code = partition_audit_exit_code(outcome);
     println!(
@@ -849,13 +829,14 @@ async fn reconcile_channels(
         .map_err(|e| anyhow::anyhow!("invalid --channel UUID: {e}"))?;
     let channels = if let Some(target) = target_channel {
         vec![db
-            .get_channel(tenant.community(), target)
+            .get_channel(Scope::Channel(tenant.community(), target))
             .await
             .map_err(|_| {
                 anyhow::anyhow!("channel {target} not found in community {}", tenant.host())
             })?]
     } else {
-        db.list_channels(tenant.community(), None).await?
+        db.list_channels(Scope::Home(tenant.community()), None)
+            .await?
     };
     if channels.is_empty() {
         println!("No channels in database.");
@@ -870,12 +851,15 @@ async fn reconcile_channels(
 
         // Check if kind:39000 already exists
         let existing = db
-            .query_events(&EventQuery {
-                kinds: Some(vec![39000]),
-                d_tag: Some(channel_id_str.clone()),
-                limit: Some(1),
-                ..EventQuery::for_community(tenant.community())
-            })
+            .query_events(
+                Scope::Community(tenant.community()),
+                &EventQuery {
+                    kinds: Some(vec![39000]),
+                    d_tag: Some(channel_id_str.clone()),
+                    limit: Some(1),
+                    ..EventQuery::for_community(tenant.community())
+                },
+            )
             .await
             .unwrap_or_default();
 
@@ -884,7 +868,9 @@ async fn reconcile_channels(
             continue;
         }
 
-        let members = db.get_members(tenant.community(), channel.id).await?;
+        let members = db
+            .get_members(Scope::Channel(tenant.community(), channel.id))
+            .await?;
 
         // A targeted repair is deliberately roster-only. kind:39000 metadata
         // is richer than this legacy backfill builder, and kind:39001 is not
@@ -902,8 +888,11 @@ async fn reconcile_channels(
                     .tags(tags)
                     .sign_with_keys(&relay_keys)
                     .map_err(|e| anyhow::anyhow!("sign kind:39000: {e}"))?;
-                db.replace_addressable_event(tenant.community(), &event, Some(channel.id))
-                    .await?;
+                db.replace_addressable_event(
+                    Scope::Channel(tenant.community(), channel.id),
+                    &event,
+                )
+                .await?;
             }
 
             // kind:39001 — admins
@@ -917,8 +906,11 @@ async fn reconcile_channels(
                     .tags(tags)
                     .sign_with_keys(&relay_keys)
                     .map_err(|e| anyhow::anyhow!("sign kind:39001: {e}"))?;
-                db.replace_addressable_event(tenant.community(), &event, Some(channel.id))
-                    .await?;
+                db.replace_addressable_event(
+                    Scope::Channel(tenant.community(), channel.id),
+                    &event,
+                )
+                .await?;
             }
         }
 
@@ -933,7 +925,7 @@ async fn reconcile_channels(
                 .tags(tags)
                 .sign_with_keys(&relay_keys)
                 .map_err(|e| anyhow::anyhow!("sign kind:39002: {e}"))?;
-            db.replace_addressable_event(tenant.community(), &event, Some(channel.id))
+            db.replace_addressable_event(Scope::Channel(tenant.community(), channel.id), &event)
                 .await?;
         }
 

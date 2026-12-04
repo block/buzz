@@ -1,5 +1,5 @@
 //! Which engine answers a message search, chosen for the whole relay by the
-//! `search.backend` flag, and the shadow comparison between the two.
+//! `buzz.relay.search.backend` flag, and the shadow comparison between the two.
 //!
 //! | Flag value | Setting | Who serves | OpenSearch |
 //! |---|---|---|---|
@@ -33,11 +33,12 @@ use tracing::info;
 use buzz_db::search_outbox::SEARCHABLE_KINDS;
 
 use crate::opensearch::SearchIndex;
-use crate::{SearchError, SearchMode, SearchQuery, SearchResult};
+use crate::target::IndexTarget;
+use crate::{ChannelScope, SearchError, SearchMode, SearchQuery, SearchResult, SearchSort};
 
 /// Integer flag choosing the search backend for the relay; see the module
-/// docs. Environment form: `BUZZ_FEATURE_FLAG_SEARCH_BACKEND`.
-pub const SEARCH_BACKEND_FLAG: IntegerFlag = IntegerFlag::new("search.backend", 0);
+/// docs. Environment form: `BUZZ_FEATURE_FLAG_BUZZ_RELAY_SEARCH_BACKEND`.
+pub const SEARCH_BACKEND_FLAG: IntegerFlag = IntegerFlag::new("buzz.relay.search.backend", 0);
 
 /// Longest a shadow OpenSearch query may run before it is abandoned and
 /// counted as a timeout.
@@ -50,7 +51,7 @@ pub const SHADOW_MAX_IN_FLIGHT: usize = 32;
 /// How many top hits the shadow overlap compares.
 pub const OVERLAP_TOP: usize = 10;
 
-/// What the relay's `search.backend` value asks for.
+/// What the relay's `buzz.relay.search.backend` value asks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackendSetting {
     /// Postgres serves; OpenSearch is not queried (0, and unknown values).
@@ -117,7 +118,7 @@ impl Selection {
 /// The OpenSearch side of a [`crate::SearchService`].
 #[derive(Debug, Clone)]
 pub(crate) struct OpenSearchBackend {
-    index: SearchIndex,
+    index: IndexTarget,
     selection: Selection,
     shadow_deadline: Duration,
     shadow_slots: Arc<Semaphore>,
@@ -139,20 +140,30 @@ impl Engine {
     }
 }
 
+/// Most `pg_only` event IDs logged on a shadow anomaly.
+const MAX_LOGGED_ANOMALY_IDS: usize = 3;
+
+/// What Postgres returned to the shadow comparison, along with how long
+/// Postgres took. `hits` is `None` when Postgres failed.
+pub(crate) struct PostgresObservation {
+    pub(crate) hits: Option<Vec<([u8; 32], i64)>>,
+    pub(crate) elapsed: Duration,
+}
+
 /// What the routed search should do.
 pub(crate) enum Route<'a> {
     /// Serve from Postgres.
     Postgres,
-    /// Serve from this OpenSearch index.
-    OpenSearch(&'a SearchIndex),
+    /// Serve from the OpenSearch index this target resolves to.
+    OpenSearch(&'a IndexTarget),
     /// Serve from Postgres and hand its result to the shadow comparison.
-    Shadow(oneshot::Sender<Option<Vec<[u8; 32]>>>),
+    Shadow(oneshot::Sender<PostgresObservation>),
 }
 
 impl OpenSearchBackend {
     pub(crate) fn new(index: SearchIndex, selection: Selection) -> Self {
         Self {
-            index,
+            index: IndexTarget::Fixed(Box::new(index)),
             selection,
             shadow_deadline: SHADOW_DEADLINE,
             shadow_slots: Arc::new(Semaphore::new(SHADOW_MAX_IN_FLIGHT)),
@@ -163,9 +174,15 @@ impl OpenSearchBackend {
         self.shadow_deadline = deadline;
     }
 
+    /// Search the active generation recorded in `store` instead of the
+    /// configured index.
+    pub(crate) fn use_index_registry(&mut self, store: buzz_db::search_index::SearchIndexStore) {
+        self.index = IndexTarget::recorded(self.index.base().clone(), store);
+    }
+
     /// The index serving `query`, if the setting is OpenSearch and the
     /// index can serve it.
-    pub(crate) fn serving(&self, query: &SearchQuery) -> Option<&SearchIndex> {
+    pub(crate) fn serving(&self, query: &SearchQuery) -> Option<&IndexTarget> {
         (self.selection.setting() == BackendSetting::OpenSearch && postgres_only(query).is_none())
             .then_some(&self.index)
     }
@@ -255,58 +272,266 @@ pub(crate) async fn primary(
 }
 
 /// The shadow OpenSearch search: run it under its deadline, wait for
-/// Postgres' hits (`None` if Postgres failed or the caller went away), then
-/// record and log the comparison.
+/// Postgres' observation, then record and log the comparison. If the caller
+/// drops the primary search before Postgres finishes (for example, a
+/// superseded typeahead request), the in-flight shadow search is cancelled
+/// and its slot released immediately.
 async fn shadow(
-    index: SearchIndex,
+    index: IndexTarget,
     query: SearchQuery,
     deadline: Duration,
-    postgres: oneshot::Receiver<Option<Vec<[u8; 32]>>>,
+    mut postgres: oneshot::Receiver<PostgresObservation>,
     permit: OwnedSemaphorePermit,
 ) {
+    enum ShadowStep {
+        SearchDone {
+            outcome: Result<Result<SearchResult, SearchError>, tokio::time::error::Elapsed>,
+            elapsed: Duration,
+        },
+        BothDone {
+            outcome: Result<Result<SearchResult, SearchError>, tokio::time::error::Elapsed>,
+            elapsed: Duration,
+            obs: PostgresObservation,
+        },
+        Cancelled,
+    }
+
     let started = Instant::now();
-    let outcome = tokio::time::timeout(deadline, index.search(&query, deadline)).await;
-    let elapsed = started.elapsed();
-    // The slot bounds OpenSearch queries in flight, not Postgres: free it
-    // before waiting for Postgres' hits.
+    let step = {
+        let mut search = std::pin::pin!(tokio::time::timeout(deadline, async {
+            index.resolve().await?.search(&query, deadline).await
+        }));
+        tokio::select! {
+            outcome = &mut search => ShadowStep::SearchDone {
+                outcome,
+                elapsed: started.elapsed(),
+            },
+            received = &mut postgres => match received {
+                Ok(obs) => {
+                    let outcome = search.await;
+                    ShadowStep::BothDone {
+                        outcome,
+                        elapsed: started.elapsed(),
+                        obs,
+                    }
+                }
+                Err(_) => ShadowStep::Cancelled,
+            },
+        }
+    };
+    // Both `search` (including any timed-out inner OpenSearch request) and
+    // `permit` are dropped before waiting for Postgres.
     drop(permit);
-    let (opensearch_outcome, opensearch_hits, error_kind) = match outcome {
-        Ok(Ok(result)) => (hits_outcome(&query, &result), Some(top_ids(&result)), None),
+
+    let (outcome, elapsed, postgres_obs) = match step {
+        ShadowStep::SearchDone { outcome, elapsed } => (outcome, elapsed, None),
+        ShadowStep::BothDone {
+            outcome,
+            elapsed,
+            obs,
+        } => (outcome, elapsed, Some(obs)),
+        ShadowStep::Cancelled => return,
+    };
+
+    let (opensearch_outcome, opensearch_page_ids, error_kind) = match outcome {
+        Ok(Ok(result)) => (
+            hits_outcome(&query, &result),
+            Some(
+                result
+                    .hits
+                    .iter()
+                    .map(|hit| hit.event_id)
+                    .collect::<Vec<_>>(),
+            ),
+            None,
+        ),
         Ok(Err(error)) if error.is_timeout() => ("timeout", None, Some(error.kind())),
         Ok(Err(error)) => ("error", None, Some(error.kind())),
         Err(_) => ("timeout", None, None),
     };
 
-    let postgres_hits = postgres.await.ok().flatten();
+    // Record the completed OpenSearch shadow request before waiting on
+    // Postgres so a late primary cancellation does not drop a real OpenSearch
+    // latency, error, or timeout sample.
     record(Engine::OpenSearch, "shadow", elapsed, opensearch_outcome);
-    let overlap = match (&postgres_hits, &opensearch_hits) {
-        (Some(postgres), Some(opensearch)) => overlap(postgres, opensearch),
+
+    let Some(postgres_obs) = (match postgres_obs {
+        Some(obs) => Some(obs),
+        None => postgres.await.ok(),
+    }) else {
+        return;
+    };
+
+    let mode = mode_label(query.mode);
+    let sort = sort_label(query.sort);
+    let postgres_hits = postgres_obs.hits;
+    let postgres_top_ids: Option<Vec<[u8; 32]>> = postgres_hits
+        .as_ref()
+        .map(|hits| hits.iter().map(|(id, _)| *id).collect());
+    let opensearch_top_ids: Option<&[[u8; 32]]> = opensearch_page_ids
+        .as_deref()
+        .map(|ids| &ids[..ids.len().min(OVERLAP_TOP)]);
+
+    let comparison_outcome =
+        shadow_comparison_outcome(opensearch_outcome, &postgres_top_ids, opensearch_top_ids);
+    metrics::counter!(
+        "buzz_search_shadow_comparison_total",
+        "outcome" => comparison_outcome,
+        "mode" => mode,
+        "sort" => sort,
+    )
+    .increment(1);
+
+    let overlap = match (postgres_top_ids.as_deref(), opensearch_top_ids) {
+        (Some(pg), Some(os)) => overlap(pg, os),
         _ => None,
     };
     if let Some(overlap) = overlap {
-        metrics::histogram!("buzz_search_shadow_overlap_ratio").record(overlap);
+        metrics::histogram!(
+            "buzz_search_shadow_overlap_ratio",
+            "mode" => mode,
+            "sort" => sort,
+        )
+        .record(overlap);
     }
+
+    let recall_at_page = match (postgres_top_ids.as_deref(), opensearch_page_ids.as_deref()) {
+        (Some(pg), Some(os)) => recall_at_page(pg, os),
+        _ => None,
+    };
+
+    let log_anomaly = comparison_outcome == "pg_only"
+        || (query.sort == SearchSort::Newest && overlap.is_some_and(|ratio| ratio < 1.0));
+    let (pg_only_ids, min_pg_only_age_secs) = if log_anomaly {
+        match (postgres_hits.as_deref(), opensearch_page_ids.as_deref()) {
+            (Some(pg), Some(os)) => anomaly_details(pg, os, chrono::Utc::now().timestamp()),
+            _ => (None, None),
+        }
+    } else {
+        (None, None)
+    };
+
+    let (word_count, last_word_len) = query_shape(&query.q);
     info!(
         community = %query.community,
         page = query.page,
-        postgres_hits = postgres_hits.as_ref().map(Vec::len),
-        opensearch_hits = opensearch_hits.as_ref().map(Vec::len),
+        mode,
+        sort,
+        outcome = comparison_outcome,
+        postgres_hits = postgres_top_ids.as_ref().map(Vec::len),
+        opensearch_hits = opensearch_top_ids.map(<[[u8; 32]]>::len),
         overlap,
+        recall_at_page,
+        postgres_ms = postgres_obs.elapsed.as_millis() as u64,
         opensearch_ms = elapsed.as_millis() as u64,
         opensearch_outcome,
         error_kind,
+        channel_scope_count = channel_scope_count(&query.channel_scope),
+        word_count,
+        last_word_len,
+        pg_only_ids,
+        min_pg_only_age_secs,
         "search shadow comparison"
     );
 }
 
-/// The ids of a result's top [`OVERLAP_TOP`] hits, in order.
-pub(crate) fn top_ids(result: &SearchResult) -> Vec<[u8; 32]> {
+/// The ids and creation timestamps of a result's top [`OVERLAP_TOP`] hits, in order.
+pub(crate) fn top_hits(result: &SearchResult) -> Vec<([u8; 32], i64)> {
     result
         .hits
         .iter()
         .take(OVERLAP_TOP)
-        .map(|hit| hit.event_id)
+        .map(|hit| (hit.event_id, hit.created_at))
         .collect()
+}
+
+fn mode_label(mode: SearchMode) -> &'static str {
+    match mode {
+        SearchMode::FullText => "fulltext",
+        SearchMode::Prefix => "prefix",
+    }
+}
+
+fn sort_label(sort: SearchSort) -> &'static str {
+    match sort {
+        SearchSort::Relevance => "relevance",
+        SearchSort::Newest => "newest",
+    }
+}
+
+fn channel_scope_count(scope: &ChannelScope) -> usize {
+    match scope {
+        ChannelScope::Any | ChannelScope::ChannelLessOnly => 0,
+        ChannelScope::Channels(ids) | ChannelScope::ChannelsOrChannelLess(ids) => ids.len(),
+    }
+}
+
+fn query_shape(q: &str) -> (usize, usize) {
+    let mut words = q.split_whitespace();
+    let mut count = 0usize;
+    let mut last_len = 0usize;
+    for word in &mut words {
+        count += 1;
+        last_len = word.chars().count();
+    }
+    (count, last_len)
+}
+
+fn shadow_comparison_outcome(
+    opensearch_outcome: &str,
+    postgres_hits: &Option<Vec<[u8; 32]>>,
+    opensearch_hits: Option<&[[u8; 32]]>,
+) -> &'static str {
+    match (opensearch_outcome, postgres_hits, opensearch_hits) {
+        ("timeout", _, _) => "os_timeout",
+        ("error", _, _) => "os_failed",
+        (_, None, _) => "pg_failed",
+        (_, Some(pg), Some(os)) => match (pg.is_empty(), os.is_empty()) {
+            (true, true) => "both_empty",
+            (false, false) => "both_hits",
+            (false, true) => "pg_only",
+            (true, false) => "os_only",
+        },
+        _ => "os_failed",
+    }
+}
+
+/// Share of Postgres' top hits found anywhere in OpenSearch's returned page;
+/// `None` when Postgres returned no hits.
+fn recall_at_page(postgres_top: &[[u8; 32]], opensearch_page: &[[u8; 32]]) -> Option<f64> {
+    if postgres_top.is_empty() {
+        return None;
+    }
+    let os: HashSet<_> = opensearch_page.iter().collect();
+    let found = postgres_top.iter().filter(|id| os.contains(id)).count();
+    Some(found as f64 / postgres_top.len() as f64)
+}
+
+/// Up to [`MAX_LOGGED_ANOMALY_IDS`] hex event IDs present in `postgres_top`
+/// but absent from `opensearch_top`, plus the age in seconds of the newest
+/// missed hit (to separate refresh lag from real missing docs).
+fn anomaly_details(
+    postgres_top: &[([u8; 32], i64)],
+    opensearch_top: &[[u8; 32]],
+    now: i64,
+) -> (Option<String>, Option<i64>) {
+    let os: HashSet<_> = opensearch_top.iter().collect();
+    let mut missed_ids = Vec::with_capacity(MAX_LOGGED_ANOMALY_IDS);
+    let mut newest_missed_created_at: Option<i64> = None;
+    for &(id, created_at) in postgres_top {
+        if !os.contains(&id) {
+            if missed_ids.len() < MAX_LOGGED_ANOMALY_IDS {
+                missed_ids.push(hex::encode(id));
+            }
+            newest_missed_created_at =
+                Some(newest_missed_created_at.map_or(created_at, |prev| prev.max(created_at)));
+        }
+    }
+    if missed_ids.is_empty() {
+        return (None, None);
+    }
+    let min_age = newest_missed_created_at.map(|ts| now.saturating_sub(ts).max(0));
+    (Some(missed_ids.join(",")), min_age)
 }
 
 /// Shared ids over the larger top list; `None` when both are empty.
@@ -413,5 +638,148 @@ mod tests {
             overlap(&[id(1), id(2), id(3), id(4)], &[id(4), id(9)]),
             Some(0.25)
         );
+    }
+
+    #[test]
+    fn shadow_comparison_outcome_classifies_all_cases() {
+        let id = |n: u8| [n; 32];
+        let some_hit = Some(vec![id(1)]);
+        let empty = Some(vec![]);
+        let os_hit = [id(1)];
+        let os_empty: [[u8; 32]; 0] = [];
+
+        assert_eq!(
+            shadow_comparison_outcome("timeout", &some_hit, None),
+            "os_timeout"
+        );
+        assert_eq!(
+            shadow_comparison_outcome("error", &some_hit, None),
+            "os_failed"
+        );
+        assert_eq!(
+            shadow_comparison_outcome("hits", &None, Some(&os_hit)),
+            "pg_failed"
+        );
+        assert_eq!(
+            shadow_comparison_outcome("zero_results", &empty, Some(&os_empty)),
+            "both_empty"
+        );
+        assert_eq!(
+            shadow_comparison_outcome("hits", &some_hit, Some(&os_hit)),
+            "both_hits"
+        );
+        assert_eq!(
+            shadow_comparison_outcome("zero_results", &some_hit, Some(&os_empty)),
+            "pg_only"
+        );
+        assert_eq!(
+            shadow_comparison_outcome("hits", &empty, Some(&os_hit)),
+            "os_only"
+        );
+    }
+
+    #[test]
+    fn recall_at_page_finds_hits_ranked_past_top_ten() {
+        let id = |n: u8| [n; 32];
+        assert_eq!(recall_at_page(&[], &[id(1)]), None);
+        assert_eq!(recall_at_page(&[id(1), id(2)], &[]), Some(0.0));
+        // PG top-2 hits appear at positions 11 and 12 in OS's returned page.
+        let mut os_page: Vec<[u8; 32]> = (10..20).map(id).collect();
+        os_page.push(id(1));
+        os_page.push(id(2));
+        assert_eq!(overlap(&[id(1), id(2)], &os_page[..10]), Some(0.0));
+        assert_eq!(recall_at_page(&[id(1), id(2)], &os_page), Some(1.0));
+    }
+
+    #[test]
+    fn anomaly_details_caps_ids_and_reports_newest_missed_age() {
+        let id = |n: u8| [n; 32];
+        let now = 1_800_000_100;
+        let pg = vec![
+            (id(1), now - 500),
+            (id(2), now - 15),
+            (id(3), now - 300),
+            (id(4), now - 400),
+            (id(5), now - 50),
+        ];
+        // id(2) is present in OS; newest *missed* hit is id(5) at 50s ago.
+        let (ids, min_age) = anomaly_details(&pg, &[id(2)], now);
+        let ids = ids.expect("missed ids");
+        let parts: Vec<&str> = ids.split(',').collect();
+        assert_eq!(parts.len(), MAX_LOGGED_ANOMALY_IDS);
+        assert_eq!(parts[0], hex::encode(id(1)));
+        assert_eq!(parts[1], hex::encode(id(3)));
+        assert_eq!(parts[2], hex::encode(id(4)));
+        assert_eq!(min_age, Some(50));
+
+        // When OS contains every PG hit, anomaly details are empty.
+        let all: Vec<[u8; 32]> = pg.iter().map(|(id, _)| *id).collect();
+        assert_eq!(anomaly_details(&pg, &all, now), (None, None));
+    }
+
+    #[test]
+    fn query_shape_counts_words_and_last_word_chars() {
+        assert_eq!(query_shape(""), (0, 0));
+        assert_eq!(query_shape("   "), (0, 0));
+        assert_eq!(query_shape("deploy"), (1, 6));
+        assert_eq!(query_shape("  deploy   café "), (2, 4));
+    }
+
+    #[tokio::test]
+    async fn dropping_primary_search_cancels_shadow_and_frees_slot() {
+        // Bind a TCP listener that accepts connections and never replies.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind local listener");
+        let addr = listener.local_addr().expect("listener addr");
+        let server = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                held.push(stream);
+            }
+        });
+
+        let config = crate::opensearch::OpenSearchConfig {
+            url: format!("http://{addr}"),
+            basic_auth: None,
+            aws_sigv4: None,
+            index_prefix: "test-".into(),
+        };
+        let index = SearchIndex::new(&config).expect("index client");
+        let mut backend = OpenSearchBackend::new(index, Selection::Fixed(BackendSetting::Shadow));
+        backend.set_shadow_deadline(Duration::from_secs(30));
+
+        let query = SearchQuery {
+            community: buzz_core::CommunityId::from_uuid(uuid::Uuid::nil()),
+            q: "deploy".into(),
+            channel_scope: ChannelScope::Any,
+            kinds: Some(vec![9]),
+            authors: None,
+            since: None,
+            until: None,
+            page: 1,
+            per_page: 10,
+            mode: SearchMode::FullText,
+            sort: SearchSort::Relevance,
+            from: None,
+        };
+
+        let route = backend.route(&query);
+        assert_eq!(
+            backend.shadow_slots.available_permits(),
+            SHADOW_MAX_IN_FLIGHT - 1
+        );
+        // Dropping the sender simulates a cancelled/superseded primary search.
+        drop(route);
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while backend.shadow_slots.available_permits() < SHADOW_MAX_IN_FLIGHT {
+            assert!(
+                Instant::now() < deadline,
+                "shadow slot was not released after primary search dropped"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        server.abort();
     }
 }

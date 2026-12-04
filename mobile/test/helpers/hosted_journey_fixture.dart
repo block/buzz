@@ -68,7 +68,10 @@ class HostedJourneyFixture {
   /// Binding these pubkeys answers [bindStatus]; [challengeStatus] fails the
   /// challenge first.
   final rejectedBindings = <String>{};
-  int bindStatus = 409;
+  int bindStatus = 422;
+
+  /// The error code a rejected binding's body carries.
+  String bindReason = 'pubkey_retired';
   int? challengeStatus;
   int starterFailures = 0;
   final policyResponses = <http.Response>[];
@@ -275,7 +278,13 @@ class HostedJourneyFixture {
           jsonDecode(jsonDecode(request.body)['signed_payload'] as String)
               as Map;
       if (rejectedBindings.contains(event['pubkey'])) {
-        return http.Response('{}', bindStatus);
+        return http.Response(
+          jsonEncode({
+            'error': {'code': bindReason, 'message': 'Rejected.'},
+            'correlation_id': 'journey',
+          }),
+          bindStatus,
+        );
       }
       bound = event['pubkey'] as String;
       result = {

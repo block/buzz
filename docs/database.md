@@ -93,15 +93,23 @@ including fleet sweeps (one community at a time), is admitted by
 `DeletionStore::guard_transaction`, which takes the shared community deletion
 lock and refuses a community that is not `active`. Most writers open their
 transaction with `begin_community_write_transaction` or one of its variants
-(`crates/buzz-db/src/runtime/mod.rs`), which returns an `AdmittedTx`
-(`crates/buzz-db/src/runtime/admitted_tx.rs`). One exception is deliberate:
+(`crates/buzz-db/src/runtime/mod.rs`), which returns a `CommunityTx`
+(`crates/buzz-db/src/runtime/community_tx.rs`). One exception is deliberate:
 a write that finishes under an already-admitted serving lease
 (`insert_event_with_serving_write_guard`, through
-`AdmittedTx::admit_with_serving_lease`) is checked by
+`CommunityTx::admit_with_serving_lease`) is checked by
 `guard_transaction_with_serving_lease`, which lets that exact unexpired lease
 complete while the community is `quiescing`. Keep it.
 
-Helpers that take `&mut AdmittedTx` reject a raw transaction at compile time,
+A `CommunityTx` records the `WriteScope` it was admitted for: one channel, one
+user, the community's home, or the whole community. `WriteScope` has no fleet
+or channel-list variant, so a write transaction always names one community.
+Event writes open with the scope of the event they write: its channel, or
+the home for an event with no channel. Writers that have not moved to a
+narrower scope yet record `WriteScope::Community`: the transaction may write
+any channel. Admission is still enforced by community.
+
+Helpers that take `&mut CommunityTx` reject a raw transaction at compile time,
 but crate code can still bypass the type, and no table has a database fence
 backstop (ARCHITECTURE.md § *Supported Writer Contract*). Every serving writer
 of a tenant table goes through admission.
@@ -127,7 +135,7 @@ All in the PR that adds the table:
 
 - [ ] Every writer of the table goes through community admission
       (`begin_community_write_transaction` or another constructor that returns
-      `AdmittedTx`). Nothing writes the table outside it.
+      `CommunityTx`). Nothing writes the table outside it.
 - [ ] No fence trigger in the migration.
 - [ ] The table in `EXPECTED_SCOPED_TABLES` (`crates/buzz-db/src/store/deletion.rs`).
 - [ ] The table in `PURGE_SCOPED_TABLES` in the same file, ordered child
@@ -471,8 +479,9 @@ foreign keys on `events` and `delivery_log`, apply `0104`.
 
 ### 6. Bound every lock and statement
 
-- Every migration MUST start with `SET LOCAL lock_timeout`, and SHOULD set
-  `SET LOCAL statement_timeout` when a statement can scan. A migration that
+- Every migration MUST start with `SET LOCAL lock_timeout` (enforced by a
+  `buzz-db` test after `0066`, and after `0006` for push gateway), and SHOULD
+  set `SET LOCAL statement_timeout` when a statement can scan. A migration that
   cannot get its lock fails and is retried. It MUST NOT queue behind
   traffic on a hot table.
 - With `BUZZ_AUTO_MIGRATE` on, migrations are the whole upgrade procedure, so

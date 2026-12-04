@@ -4,6 +4,11 @@ import 'package:buzz/shared/widgets/duo_toolbar.dart';
 import 'package:buzz/shared/widgets/buzz_action_tile.dart';
 import 'package:buzz/shared/widgets/ios_glass_navigation_button.dart';
 import 'package:buzz/features/activity/activity_page.dart';
+import 'package:buzz/features/activity/activity_provider.dart';
+import 'package:buzz/features/activity/feed_item.dart';
+import 'package:buzz/features/activity/inbox_item.dart';
+import 'package:buzz/features/channels/channels_page.dart';
+import 'package:buzz/features/home/home_page.dart';
 import 'package:buzz/shared/drafts/compose_drafts_provider.dart';
 import 'package:buzz/shared/widgets/ios_navigation_bar.dart';
 import 'package:buzz/shared/widgets/adaptive_conversation_pane.dart';
@@ -20,6 +25,8 @@ import 'package:buzz/features/channels/bestie_welcome.dart';
 import 'package:buzz/features/channels/bestie_welcome_storage.dart';
 import 'package:buzz/shared/me/default_agent.dart';
 import 'package:buzz/features/channels/compose_bar.dart';
+import 'package:buzz/features/channels/solo_follow_ups.dart';
+import 'package:buzz/features/channels/solo_queue_store.dart';
 import 'package:buzz/features/channels/send_message_provider.dart';
 import 'package:buzz/features/channels/agent_reply_handoff.dart';
 import 'package:buzz/features/channels/me/me_messages_provider.dart';
@@ -4051,6 +4058,194 @@ void main() {
       expect(readState.state.isForcedUnread('msg:shown'), isFalse);
     });
 
+    testWidgets(
+      'Mark unread from the message sheet holds after it closes',
+      (tester) async {
+        final readState = _SynchronousReadStateNotifier(
+          const ReadStateState(
+            isReady: true,
+            pubkey: 'self',
+            contexts: {_channelId: 1200},
+            version: 0,
+          ),
+        );
+        final pane = ConversationPaneController();
+        addTearDown(pane.dispose);
+        await tester.pumpWidget(
+          _buildTestable(
+            messages: [
+              _textMsg(
+                id: threadIdRoot,
+                pubkey: 'alice',
+                content: 'Root',
+                createdAt: 1000,
+              ),
+              _textMsg(
+                id: threadIdR1,
+                pubkey: 'bob',
+                content: 'Answer',
+                createdAt: 1100,
+                extraTags: const [
+                  ['e', threadIdRoot, '', 'reply'],
+                ],
+              ),
+            ],
+            readStateNotifier: readState,
+            // On iOS the sheet opens on the root navigator, over the pane.
+            home: AdaptiveConversationPane(
+              controller: pane,
+              list: const SizedBox(),
+            ),
+          ),
+        );
+        pane.open(_channelId, (_) => ChannelDetailPage(channel: _testChannel));
+        await tester.pumpAndSettle();
+
+        Future<void> markUnread(Finder page, String text) async {
+          await tester.longPress(
+            find.descendant(of: page, matching: findRichText(text)),
+          );
+          await tester.pumpAndSettle();
+          await tester.tap(find.text('Mark unread'));
+          await tester.pumpAndSettle();
+          await tester.pump(const Duration(milliseconds: 300));
+        }
+
+        await markUnread(find.byType(ChannelDetailPage), 'Root');
+        expect(readState.state.isForcedUnread('msg:$threadIdRoot'), isTrue);
+
+        await tester.tap(
+          find.byKey(const ValueKey('thread-summary-$threadIdRoot')),
+        );
+        await tester.pumpAndSettle();
+        await markUnread(find.byType(ThreadDetailPage), 'Answer');
+        expect(readState.state.isForcedUnread('msg:$threadIdR1'), isTrue);
+      },
+      variant: TargetPlatformVariant({
+        TargetPlatform.android,
+        TargetPlatform.iOS,
+      }),
+    );
+
+    testWidgets(
+      'returning from full-screen Activity clears a mark on a displayed message',
+      (tester) async {
+        // Wide Android Home: Activity is a full-screen route that is not
+        // opaque, so the conversation under it stays mounted and ticking.
+        tester.view.devicePixelRatio = 1;
+        tester.view.physicalSize = const Size(1000, 760);
+        addTearDown(tester.view.resetDevicePixelRatio);
+        addTearDown(tester.view.resetPhysicalSize);
+        final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+        final inbox = _SeededInbox(const {});
+        final readState = _SynchronousReadStateNotifier(
+          ReadStateState(
+            isReady: true,
+            pubkey: 'self',
+            contexts: {_channelId: now},
+            version: 0,
+          ),
+        );
+        await tester.pumpWidget(
+          _buildTestable(
+            messages: [
+              for (var index = 0; index < 8; index++)
+                _textMsg(
+                  id: 'older$index',
+                  pubkey: 'carol',
+                  content: List.filled(8, 'Older message $index').join('\n\n'),
+                  createdAt: now - 70 + index,
+                ),
+              _textMsg(
+                id: 'shown',
+                pubkey: 'alice',
+                content: 'Back to this message',
+                createdAt: now - 50,
+                extraTags: const [
+                  ['p', 'self'],
+                ],
+              ),
+              for (var index = 0; index < 8; index++)
+                _textMsg(
+                  id: 'later$index',
+                  pubkey: 'alice',
+                  content: List.filled(8, 'Later message $index').join('\n\n'),
+                  createdAt: now - 40 + index,
+                ),
+            ],
+            readStateNotifier: readState,
+            inboxLocalState: inbox,
+            extraOverrides: [
+              inboxItemsProvider.overrideWithValue(
+                buildInboxItems([
+                  FeedItem(
+                    id: 'shown',
+                    kind: 9,
+                    pubkey: 'alice',
+                    content: 'Back to this message',
+                    createdAt: now - 50,
+                    channelId: _channelId,
+                    channelName: _testChannel.name,
+                    tags: const [
+                      ['p', 'self'],
+                    ],
+                    category: 'mention',
+                  ),
+                ]),
+              ),
+            ],
+            home: HomePage(
+              settingsPageBuilder: (_) => const SizedBox(),
+              onAgents: (_) {},
+              defaultAgentBuilder: (_) => const SizedBox(),
+              openBestieConversation: (_, _, _) async {},
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        ConversationPaneScope.maybeOf(
+          tester.element(find.byType(ChannelsPage)),
+        )!.open(_channelId, (_) => ChannelDetailPage(channel: _testChannel));
+        await tester.pumpAndSettle();
+        // Scrolled up, so catch-up at the live bottom can't clear the mark.
+        tester
+            .widget<ScrollablePositionedList>(
+              find.byKey(const ValueKey('channel-message-list')),
+            )
+            .itemScrollController!
+            .jumpTo(index: 8, alignment: 0.55);
+        await tester.pumpAndSettle();
+        await tester.pump(const Duration(milliseconds: 300));
+        final row = find.descendant(
+          of: find.byType(ChannelDetailPage),
+          matching: findRichText('Back to this message'),
+        );
+        expect(row.hitTestable(), findsOneWidget);
+
+        await tester.tap(find.byTooltip('Activity'));
+        await tester.pumpAndSettle();
+        await tester.longPress(find.byKey(const ValueKey('inbox-row-shown')));
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.descendant(
+            of: find.byType(BottomSheet),
+            matching: find.text('Mark unread'),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(inbox.state.unreadBaselines, contains('shown'));
+
+        Navigator.of(tester.element(find.byType(ActivityPage))).pop();
+        await tester.pumpAndSettle();
+        await tester.pump(const Duration(milliseconds: 300));
+        expect(row.hitTestable(), findsOneWidget);
+        // Displayed again after the trip, so the mark ends.
+        expect(inbox.state.unreadBaselines, isNot(contains('shown')));
+        expect(find.byTooltip('Activity, unread items'), findsNothing);
+      },
+      variant: const TargetPlatformVariant({TargetPlatform.android}),
+    );
+
     testWidgets('displaying a message ends its Inbox mark unread', (
       tester,
     ) async {
@@ -8058,6 +8253,238 @@ void main() {
       );
     });
 
+    testWidgets('existing Solo with no agent keeps its landscape picker', (
+      tester,
+    ) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(844, 390);
+
+      addTearDown(tester.view.reset);
+      await tester.pumpWidget(
+        _buildTestable(personalChat: true, messages: [], members: []),
+      );
+      await tester.pumpAndSettle();
+      final header = tester.element(find.byType(FrostedAppBar));
+      await tester.tap(find.byKey(const ValueKey('collapsed-composer-input')));
+      await tester.pumpAndSettle();
+      final field = find.byType(TextField).first;
+      for (final keyboard in [224.0, 273.0]) {
+        tester.view.viewInsets = FakeViewPadding(bottom: keyboard);
+        await tester.enterText(field, 'Sounds good');
+        await tester.pumpAndSettle();
+        final editor = find.byType(EditableText).first;
+        await tester.tapAt(
+          tester.getRect(editor).centerLeft + const Offset(1, 0),
+        );
+        expect(
+          tester.widget<EditableText>(editor).controller.selection.extentOffset,
+          0,
+        );
+        expect(find.byType(FrostedAppBar), findsNothing);
+        expect(
+          tester.element(find.byType(FrostedAppBar, skipOffstage: false)),
+          same(header),
+        );
+        expect(find.byTooltip('Send').hitTestable(), findsOneWidget);
+      }
+      void pressSend() => tester
+          .widget<IosGlassNavigationButton>(
+            find.byWidgetPredicate(
+              (w) => w is IosGlassNavigationButton && w.semanticLabel == 'Send',
+            ),
+          )
+          .onPressed!();
+      pressSend();
+      await tester.pumpAndSettle();
+      final picker = find.byType(MeAssistantPickerSheet);
+      expect(picker, findsOneWidget);
+      Navigator.of(tester.element(picker)).pop();
+      await tester.pumpAndSettle();
+      if (find.byType(TextField).evaluate().isEmpty) {
+        await tester.tap(
+          find.byKey(const ValueKey('collapsed-composer-input')),
+        );
+        await tester.pumpAndSettle();
+      }
+      expect(tester.widget<TextField>(field).controller!.text, 'Sounds good');
+      tester.view.viewInsets = FakeViewPadding.zero;
+      await tester.pumpAndSettle();
+      expect(tester.element(find.byType(FrostedAppBar)), same(header));
+
+      final queue = find.byType(SoloFollowUps);
+      final store = ProviderScope.containerOf(
+        tester.element(queue),
+      ).read(soloQueueStore(tester.widget<SoloFollowUps>(queue).scope));
+      store.rows.add({
+        'text': 'Queued follow-up',
+        'agent': 'departed-agent',
+        'mentions': <String>[],
+        'media': <List<String>>[],
+      });
+      store.changed();
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Queued follow-up'));
+      await tester.pumpAndSettle();
+      await tester.enterText(field, 'Revised follow-up');
+      await tester.pumpAndSettle();
+      pressSend();
+      await tester.pumpAndSettle();
+      expect(picker, findsNothing);
+      expect(store.editing, isNull);
+      expect(store.rows.single['text'], 'Revised follow-up');
+      expect(store.rows.single['agent'], 'departed-agent');
+
+      for (final text in ['Second follow-up', 'Third follow-up']) {
+        store.rows.add({...store.rows.first, 'text': text});
+      }
+      store.changed();
+      await tester.pumpAndSettle();
+      final collapsed = find.byKey(const ValueKey('collapsed-composer-input'));
+      if (collapsed.evaluate().isNotEmpty) await tester.tap(collapsed);
+      await tester.pumpAndSettle();
+      await tester.enterText(field, 'Next message');
+      for (final height in [224.0, 273.0]) {
+        tester.view.viewInsets = FakeViewPadding(bottom: height);
+        await tester.pumpAndSettle();
+        final send = find.byTooltip('Send');
+        expect(tester.getRect(send).bottom, lessThanOrEqualTo(390 - height));
+        expect(send.hitTestable(), findsOneWidget);
+      }
+      pressSend();
+      await tester.pumpAndSettle();
+      expect(picker, findsOneWidget);
+    }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+
+    for (final (size, inset) in [
+      (const Size(667, 375), 0.0),
+      (const Size(800, 500), 200.0),
+      (const Size(1024, 596), 336.0),
+    ]) {
+      testWidgets('long landscape draft stays below the header at $size', (
+        tester,
+      ) async {
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.reset);
+        tester.view.physicalSize = size;
+        tester.view.viewInsets = FakeViewPadding(bottom: inset);
+        await tester.pumpWidget(_buildTestable(messages: []));
+        await tester.pumpAndSettle();
+        final collapsed = find.byKey(
+          const ValueKey('collapsed-composer-input'),
+        );
+        if (collapsed.evaluate().isNotEmpty) await tester.tap(collapsed);
+        await tester.pumpAndSettle();
+        await tester.enterText(
+          find.byType(TextField).first,
+          'long draft ' * 85,
+        );
+        await tester.pumpAndSettle();
+        final editor = find.byType(EditableText).first;
+        final header = find.byType(FrostedAppBar).last;
+        expect(
+          tester.getRect(editor).top,
+          greaterThanOrEqualTo(tester.getRect(header).bottom),
+        );
+        expect(find.byTooltip('Send').hitTestable(), findsOneWidget);
+      }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+    }
+
+    for (final host in ['channel', 'thread', 'forum']) {
+      testWidgets(
+        'landscape keyboard leaves the $host draft caret and Send reachable',
+        (tester) async {
+          tester.view.devicePixelRatio = 1;
+          tester.view.physicalSize = const Size(844, 390);
+          addTearDown(tester.view.reset);
+          final messages = [
+            _textMsg(
+              id: 'root',
+              pubkey: 'author',
+              content: 'Opening post',
+              createdAt: 1,
+            ),
+          ];
+          final timeline = formatTimeline(messages, currentPubkey: 'self');
+          await tester.pumpWidget(
+            _buildTestable(
+              messages: messages,
+              channel: host == 'forum'
+                  ? Channel.fromJson({
+                      ..._testChannel.toJson(),
+                      'channel_type': 'forum',
+                    })
+                  : null,
+              home: host == 'thread'
+                  ? ThreadDetailPage(
+                      threadHead: timeline.first,
+                      allMessages: timeline,
+                      channelId: _channelId,
+                      currentPubkey: null,
+                      isMember: true,
+                      isArchived: false,
+                    )
+                  : null,
+            ),
+          );
+          await tester.pumpAndSettle();
+          if (host == 'forum') {
+            await tester.tap(find.byTooltip('New post'));
+            await tester.pumpAndSettle();
+          }
+          await tester.tap(
+            find.byKey(const ValueKey('collapsed-composer-input')),
+          );
+          await tester.pumpAndSettle();
+          final header = tester.element(find.byType(FrostedAppBar).last);
+          final field = find.byType(TextField).first;
+          for (final withPhoto in [false, true]) {
+            if (withPhoto) {
+              tester
+                  .widget<TextField>(field)
+                  .contentInsertionConfiguration!
+                  .onContentInserted(
+                    KeyboardInsertedContent(
+                      mimeType: 'image/png',
+                      uri: 'content://clipboard/photo.png',
+                      data: _transparentPng,
+                    ),
+                  );
+              await tester.pumpAndSettle();
+              expect(find.byTooltip('Remove attachment'), findsOneWidget);
+            }
+            for (final inset in [210.0, 224.0, 273.0]) {
+              await tester.enterText(field, 'Sounds good');
+              tester.view.viewInsets = FakeViewPadding(bottom: inset);
+              await tester.pumpAndSettle();
+              expect(header.mounted, isTrue);
+              expect(
+                find.byType(FrostedAppBar).evaluate(),
+                isNot(contains(header)),
+              );
+              final editor = find.byType(EditableText).first;
+              await tester.tapAt(
+                tester.getRect(editor).centerLeft + const Offset(1, 0),
+              );
+              await tester.pumpAndSettle();
+              expect(
+                tester
+                    .widget<EditableText>(editor)
+                    .controller
+                    .selection
+                    .extentOffset,
+                0,
+              );
+              expect(find.byTooltip('Send').hitTestable(), findsOneWidget);
+            }
+          }
+          tester.view.viewInsets = FakeViewPadding.zero;
+          await tester.pumpAndSettle();
+          expect(find.byType(FrostedAppBar).evaluate(), contains(header));
+        },
+        variant: TargetPlatformVariant.only(TargetPlatform.iOS),
+      );
+    }
+
     testWidgets(
       'keeps the followed tail anchored through composer and keyboard resize',
       (tester) async {
@@ -8115,7 +8542,12 @@ void main() {
         }
         await tester.pumpAndSettle();
 
-        expect(tester.getSize(composerDock).height, equals(compactDockHeight));
+        expect(
+          tester.getSize(composerDock).height,
+          defaultTargetPlatform == TargetPlatform.iOS
+              ? greaterThan(compactDockHeight)
+              : equals(compactDockHeight),
+        );
         expect(
           tester.getBottomLeft(latestMessage).dy,
           closeTo(tester.getTopLeft(composerDock).dy, 1),
@@ -8156,15 +8588,7 @@ void main() {
         );
         if (defaultTargetPlatform == TargetPlatform.iOS) {
           final originalBottom = tester.getBottomLeft(latestMessage).dy;
-          tester
-              .widget<IosGlassNavigationButton>(
-                find.byWidgetPredicate(
-                  (widget) =>
-                      widget is IosGlassNavigationButton &&
-                      widget.semanticLabel == 'Add attachment',
-                ),
-              )
-              .onPressed!();
+          await tester.tap(find.byTooltip('Add attachment'));
           await tester.pump();
           for (var frame = 0; frame < 14; frame++) {
             await tester.pump(const Duration(milliseconds: 16));
@@ -16877,9 +17301,7 @@ void main() {
       expect(
         payload()['titleMaxWidth'],
         closeTo(
-          tester
-                  .getSize(find.byKey(const ValueKey('ios-composer-controls')))
-                  .width *
+          tester.getSize(find.byKey(const ValueKey('composer-surface'))).width *
               2 /
               3,
           0.5,
@@ -17114,9 +17536,7 @@ void main() {
           payload['titleMaxWidth'],
           closeTo(
             tester
-                    .getSize(
-                      find.byKey(const ValueKey('ios-composer-controls')),
-                    )
+                    .getSize(find.byKey(const ValueKey('composer-surface')))
                     .width *
                 2 /
                 3,
@@ -18925,6 +19345,19 @@ void main() {
       expect(find.byType(ThreadDetailPage), findsOneWidget);
       expect(find.byType(ChannelDetailPage), findsNothing);
       expect(relaySession.visibleChannels, [_testChannel.id]);
+      final navigator = Navigator.of(
+        tester.element(find.byType(ThreadDetailPage)),
+      );
+      unawaited(
+        navigator.push(
+          MaterialPageRoute<void>(builder: (_) => const Text('Covering page')),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(relaySession.visibleChannels, isEmpty);
+      navigator.pop();
+      await tester.pumpAndSettle();
+      expect(relaySession.visibleChannels, [_testChannel.id]);
 
       await tester.pageBack();
       await tester.pumpAndSettle();
@@ -18932,6 +19365,33 @@ void main() {
       expect(find.text('Open activity thread'), findsOneWidget);
       expect(find.byType(ChannelDetailPage), findsNothing);
       expect(relaySession.visibleChannels, isEmpty);
+    });
+
+    testWidgets('a covered page does not count as showing its chat', (
+      tester,
+    ) async {
+      final relaySession = _TrackingRelaySession();
+      await tester.pumpWidget(
+        _buildTestable(messages: const [], relaySessionNotifier: relaySession),
+      );
+      await tester.pumpAndSettle();
+      expect(relaySession.showsChannel(_testChannel.id), isTrue);
+
+      // Channel details or a DM opened from a profile cover the chat.
+      final navigator = Navigator.of(
+        tester.element(find.byType(ChannelDetailPage)),
+      );
+      unawaited(
+        navigator.push(
+          MaterialPageRoute<void>(builder: (_) => const Text('Covering page')),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(relaySession.showsChannel(_testChannel.id), isFalse);
+
+      navigator.pop();
+      await tester.pumpAndSettle();
+      expect(relaySession.showsChannel(_testChannel.id), isTrue);
     });
   });
 
@@ -23409,6 +23869,17 @@ class _SynchronousReadStateNotifier extends ReadStateNotifier {
   /// Marks [contextId] unread on this device, as the message action does.
   void force(String contextId) =>
       _setForced({...state.forcedUnreadContexts, contextId: _channelId});
+
+  @override
+  bool markContextUnread(
+    String contextId, {
+    required String channelId,
+    String? threadRootId,
+    bool channelCatchUp = false,
+  }) {
+    force(contextId);
+    return true;
+  }
 
   void _setForced(Map<String, String> forced) => state = ReadStateState(
     isReady: state.isReady,

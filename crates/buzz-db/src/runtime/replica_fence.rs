@@ -93,7 +93,7 @@ pub const CREATED_AT_FLOOR_SECS: i64 = 960;
 /// commit hook, candidate tracking or ordering against TTL refresh is needed.
 /// NULL-channel rows never enter covered channel windows and need no query.
 pub(crate) async fn guard_event_created_at_floor(
-    tx: &mut crate::AdmittedTx,
+    tx: &mut crate::CommunityTx,
     created_at: DateTime<Utc>,
     channel_id: Option<Uuid>,
 ) -> crate::Result<()> {
@@ -525,9 +525,9 @@ impl crate::error::DatastoreSpanError for ProbeError {
         }
     }
 
-    fn span_sqlx_error(&self) -> Option<&sqlx::Error> {
+    fn span_driver_error(&self) -> Option<crate::error::SpanDriverError<'_>> {
         match self {
-            Self::Writer(e) => Some(e),
+            Self::Writer(e) => e.span_driver_error(),
             _ => None,
         }
     }

@@ -78,6 +78,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 part 'compose_bar_test/exact_mention_tests.dart';
 part 'compose_bar_test/ios_controls_tests.dart';
+part 'compose_bar_test/voice_note_preview_tests.dart';
 part 'compose_bar_test/mixed_gallery_tests.dart';
 part 'compose_bar_test/solo_draft_tests.dart';
 part 'compose_bar_test/durable_mention_tests.dart';
@@ -238,6 +239,7 @@ Widget _buildComposeBar({
   String? hintText,
   required MediaUploadService uploadService,
   required ComposeBarOnSend onSend,
+  ComposeBarOnQueueText? onQueueText,
   List<ChannelMember>? draftMembers,
   ValueChanged<bool>? onSendingChanged,
   List<ChannelMember> members = const <ChannelMember>[],
@@ -292,6 +294,7 @@ Widget _buildComposeBar({
               onFocusRequested: onFocusRequested,
               prefillScopeMessages: prefillScopeMessages,
               onSend: onSend,
+              onQueueText: onQueueText,
             );
             if (viewPadding == null) return composeBar;
             return MediaQuery(
@@ -542,53 +545,6 @@ class _DelayedVoiceNoteRecorder extends _FakeVoiceNoteRecorder {
   Future<VoiceNoteRecording> stop() async {
     stopCalled = true;
     return super.stop();
-  }
-}
-
-class _FakeVoiceNotePlayer extends VoiceNotePlayerController {
-  VoiceNotePlaybackState _state = const VoiceNotePlaybackState(
-    duration: Duration(seconds: 3),
-  );
-
-  @override
-  VoiceNotePlaybackState get state => _state;
-  double speed = 1;
-
-  @override
-  Future<void> loadLocal(
-    String path, {
-    required Duration fallbackDuration,
-  }) async {
-    _state = VoiceNotePlaybackState(duration: fallbackDuration);
-    notifyListeners();
-  }
-
-  @override
-  Future<void> loadRemote(
-    String url, {
-    required FutureOr<Map<String, String>> Function() headers,
-    required Duration fallbackDuration,
-  }) => loadLocal(url, fallbackDuration: fallbackDuration);
-
-  @override
-  Future<void> pause() async {
-    _state = _state.copyWith(isPlaying: false);
-    notifyListeners();
-  }
-
-  @override
-  Future<void> seek(Duration position) async {
-    _state = _state.copyWith(position: position);
-    notifyListeners();
-  }
-
-  @override
-  Future<void> setSpeed(double value) async => speed = value;
-
-  @override
-  Future<void> toggle() async {
-    _state = _state.copyWith(isPlaying: !_state.isPlaying);
-    notifyListeners();
   }
 }
 
@@ -849,6 +805,7 @@ void main() {
   }
 
   iosControlsTests();
+  voiceNotePreviewTests();
   _mixedGalleryTests();
   soloDraftTests();
   exactMentionTests();
@@ -1021,12 +978,9 @@ void main() {
                       BorderRadius.circular(24),
             ),
           );
-          final surface = find
-              .descendant(
-                of: find.byKey(const ValueKey('ios-composer-controls')),
-                matching: find.byType(IosGlassNavigationButton),
-              )
-              .last;
+          final surface = find.byKey(
+            const ValueKey('composer-ios-concentric-surface'),
+          );
           expect(
             tester.getTopRight(pill).dx,
             closeTo(tester.getTopRight(surface).dx, .01),
@@ -1538,6 +1492,10 @@ void main() {
         await tester.pumpWidget(
           _buildComposeBar(
             uploadService: _testUploadService(nostr.Keys.generate().nsec),
+            overrides: [relaySessionProvider.overrideWith(_ConnectedRelay.new)],
+            onQueueText: (_, _, _, _, _, {possiblySent}) async {
+              fail('A connected send should use the optimistic timeline.');
+            },
             onSend:
                 (
                   content,
@@ -1581,10 +1539,200 @@ void main() {
           '',
         );
 
-        delivery.complete();
+        delivery.completeError(
+          const RelayEventRejectedException('blocked: channel is archived'),
+        );
         await tester.pumpAndSettle();
+        expect(
+          tester.widget<TextField>(find.byType(TextField)).controller!.text,
+          draft,
+        );
+        expect(find.textContaining('Not sent'), findsOneWidget);
       },
     );
+
+    testWidgets('queued text clears only after a durable commit', (
+      tester,
+    ) async {
+      var write = Completer<void>();
+      var relay = _ConnectedRelay(status: SessionStatus.disconnected);
+      final ids = <String>[];
+      final viewer = 'f' * 64;
+      final agent = 'a' * 64;
+      var scope = <TimelineMessage>[];
+      ComposeDraft? savedDraft() =>
+          ProviderScope.containerOf(tester.element(find.byType(ComposeBar)))
+              .read(composeDraftsProvider.notifier)
+              .draftFor(composeDraftKey('channel-1'));
+      Widget composeBar() => _buildComposeBar(
+        overrides: [relaySessionProvider.overrideWith(() => relay)],
+        currentPubkey: viewer,
+        channels: [_makeCurrentChannel()],
+        members: [
+          ChannelMember(
+            pubkey: agent,
+            displayName: 'Scout',
+            role: 'bot',
+            joinedAt: DateTime(2025),
+          ),
+        ],
+        prefillScopeMessages: scope,
+        uploadService: _testUploadService(nostr.Keys.generate().nsec),
+        onSend: (_, _, {mediaTags = const []}) async {
+          fail('Plain text should use the queue.');
+        },
+        onQueueText: (id, text, content, recipients, tags, {possiblySent}) {
+          expect(text, scope.isEmpty ? 'keep this draft' : '@Scout ');
+          expect(content, text.trim());
+          expect(recipients, scope.isEmpty ? isEmpty : [agent]);
+          expect(savedDraft()?.outboxId, id);
+          expect(
+            savedDraft()?.mentions.map((mention) => mention.pubkey),
+            scope.isEmpty ? isEmpty : [agent],
+          );
+          expect(tags, isEmpty);
+          ids.add(id);
+          return write.future;
+        },
+      );
+      await tester.pumpWidget(composeBar());
+      await _expandComposer(tester);
+      final field = find.byType(TextField);
+      await tester.enterText(field, 'keep this draft');
+      await tester.pumpAndSettle();
+      await tester.tap(find.byIcon(BuzzIcons.arrowUp));
+      await tester.pump();
+      await tester.pump();
+      expect(ids, hasLength(1));
+      expect(
+        tester.widget<TextField>(field).controller!.text,
+        'keep this draft',
+      );
+
+      write.completeError(StateError('local storage unavailable'));
+      await tester.pumpAndSettle();
+      expect(
+        tester.widget<TextField>(field).controller!.text,
+        'keep this draft',
+      );
+
+      final messenger = tester.state<ScaffoldMessengerState>(
+        find.byType(ScaffoldMessenger),
+      );
+      messenger.removeCurrentSnackBar();
+      await tester.pumpAndSettle();
+      write = Completer<void>();
+      relay.setStatus(SessionStatus.connected);
+      await tester.tap(find.byIcon(BuzzIcons.arrowUp));
+      await tester.pump();
+      await tester.pump();
+      expect(ids, [ids.first, ids.first]);
+      write.complete();
+      await tester.pumpAndSettle();
+      expect(tester.widget<TextField>(field).controller!.text, isEmpty);
+
+      // A prefill appears without saving a draft when opening a conversation.
+      scope = [
+        TimelineMessage(
+          id: 'latest',
+          pubkey: viewer,
+          createdAt: 20,
+          content: '@Scout',
+          tags: [
+            const ['h', 'channel-1'],
+            ['p', agent],
+          ],
+        ),
+      ];
+      await tester.pumpWidget(const SizedBox.shrink());
+      relay = _ConnectedRelay(status: SessionStatus.disconnected);
+      await tester.pumpWidget(composeBar());
+      await tester.pumpAndSettle();
+      expect(savedDraft(), isNull);
+      await _expandComposer(tester);
+      expect(tester.widget<TextField>(field).controller!.text, '@Scout ');
+      expect(savedDraft(), isNull);
+
+      write = Completer<void>();
+      await tester.tap(find.byIcon(BuzzIcons.arrowUp));
+      await tester.pump();
+      await tester.pump();
+      expect(ids, hasLength(3));
+      expect(ids.last, isNot(ids.first));
+      expect(tester.widget<TextField>(field).controller!.text, '@Scout ');
+      write.complete();
+      await tester.pumpAndSettle();
+      expect(tester.widget<TextField>(field).controller!.text, isEmpty);
+      expect(ids, hasLength(3));
+      expect(savedDraft(), isNull);
+    });
+
+    testWidgets('an offline mention without a roster queues it addressed', (
+      tester,
+    ) async {
+      final agent = 'e' * 64;
+      final queued = <(List<String>, List<List<String>>)>[];
+      await tester.pumpWidget(
+        _buildComposeBar(
+          uploadService: _testUploadService(nostr.Keys.generate().nsec),
+          overrides: [
+            relaySessionProvider.overrideWith(
+              () => _ConnectedRelay(status: SessionStatus.disconnected),
+            ),
+          ],
+          relayAgents: [_testAgent(agent)],
+          // A cold offline start has read no roster yet.
+          channels: [_makeCurrentChannel(), _makeSharedMemberChannel()],
+          onSend: (_, _, {mediaTags = const []}) async {
+            fail('Offline text should use the queue.');
+          },
+          onQueueText: (_, _, _, recipients, tags, {possiblySent}) async {
+            queued.add((recipients, tags));
+          },
+        ),
+      );
+
+      await _selectAndSendAgentMention(tester);
+
+      expect(find.byType(AlertDialog), findsNothing);
+      expect(queued.single.$1, [agent]);
+      expect(queued.single.$2, isEmpty);
+    });
+
+    testWidgets('an offline image with a mention still asks about it', (
+      tester,
+    ) async {
+      final agent = 'e' * 64;
+      await tester.pumpWidget(
+        _buildComposeBar(
+          uploadService: MediaUploadService(
+            baseUrl: 'https://relay.example',
+            nsec: nostr.Keys.generate().nsec,
+            pickGalleryImage: () async =>
+                XFile.fromData(_pngBytes, name: 'offline.png'),
+            pickGalleryVideo: () async => null,
+          ),
+          overrides: [
+            relaySessionProvider.overrideWith(
+              () => _ConnectedRelay(status: SessionStatus.disconnected),
+            ),
+          ],
+          relayAgents: [_testAgent(agent)],
+          channels: [_makeCurrentChannel(), _makeSharedMemberChannel()],
+          onSend: (_, _, {mediaTags = const []}) async {},
+          onQueueText: (_, _, _, _, _, {possiblySent}) async {
+            fail('An image is not queued.');
+          },
+        ),
+      );
+
+      await _openSystemPhotoPicker(tester);
+      await tester.pumpAndSettle();
+      await _selectAndSendAgentMention(tester);
+
+      // Only queued text skips the check; an image sends now.
+      expect(find.byType(AlertDialog), findsOneWidget);
+    });
 
     testWidgets('a failed send restores an untouched cleared draft', (
       tester,
@@ -3318,6 +3466,54 @@ void main() {
         }
       }
 
+      testWidgets('desktop formatting chords wrap the selection', (
+        tester,
+      ) async {
+        final controller = await pumpComposer(tester);
+        for (final (keys, expected) in [
+          ([LogicalKeyboardKey.keyB], '**hi**'),
+          ([LogicalKeyboardKey.keyI], '_hi_'),
+          ([LogicalKeyboardKey.shiftLeft, LogicalKeyboardKey.keyX], '~~hi~~'),
+          ([LogicalKeyboardKey.keyE], '`hi`'),
+          ([LogicalKeyboardKey.shiftLeft, LogicalKeyboardKey.keyC], '`hi`'),
+          (
+            [LogicalKeyboardKey.altLeft, LogicalKeyboardKey.keyC],
+            '```\nhi\n```',
+          ),
+        ]) {
+          await tester.enterText(find.byType(TextField), 'hi');
+          controller.selection = const TextSelection(
+            baseOffset: 0,
+            extentOffset: 2,
+          );
+          await tester.pump();
+          // The test platform is Android, so Mod is Control.
+          await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+          for (final key in keys.take(keys.length - 1)) {
+            await tester.sendKeyDownEvent(key);
+          }
+          await tester.sendKeyEvent(keys.last);
+          for (final key in keys.take(keys.length - 1).toList().reversed) {
+            await tester.sendKeyUpEvent(key);
+          }
+          await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+          await tester.pump();
+          expect(controller.text, expected, reason: '$keys');
+        }
+        // Command is not Mod off Apple platforms; it leaves the draft alone.
+        await tester.enterText(find.byType(TextField), 'hi');
+        controller.selection = const TextSelection(
+          baseOffset: 0,
+          extentOffset: 2,
+        );
+        await tester.sendKeyDownEvent(LogicalKeyboardKey.metaLeft);
+        await tester.sendKeyEvent(LogicalKeyboardKey.keyB);
+        await tester.sendKeyUpEvent(LogicalKeyboardKey.metaLeft);
+        await tester.pump();
+        expect(controller.text, 'hi');
+        expect(sent, isEmpty);
+      });
+
       testWidgets('Tab and Enter accept the top mention suggestion', (
         tester,
       ) async {
@@ -3634,7 +3830,7 @@ void main() {
           final controller = await pumpComposer(tester);
           await tester.enterText(find.byType(TextField), 'hello');
           await tester.pumpAndSettle();
-          await tester.tap(find.byIcon(BuzzIcons.smilePlus));
+          await tester.tap(find.byTooltip('Emoji'));
           await tester.pumpAndSettle();
           expect(presented, isTrue);
           for (final key in [
@@ -8930,7 +9126,7 @@ Future<void> _tapComposerControl(
   if (native.evaluate().isNotEmpty) {
     tester.widget<IosGlassNavigationButton>(native.at(index)).onPressed?.call();
   } else {
-    await tester.tap(find.byTooltip(semanticLabel));
+    await tester.tap(find.byTooltip(semanticLabel).at(index));
   }
 }
 
@@ -8973,6 +9169,23 @@ class _CountingCustomEmojiList extends ListBase<CustomEmoji> {
     iterations += 1;
     return super.iterator;
   }
+}
+
+class _ConnectedRelay extends RelaySessionNotifier {
+  _ConnectedRelay({this.status = SessionStatus.connected});
+
+  final SessionStatus status;
+
+  @override
+  SessionState build() => SessionState(status: status);
+
+  @override
+  Future<List<NostrEvent>> fetchHistory(
+    NostrFilter filter, {
+    Duration timeout = const Duration(seconds: 8),
+  }) async => const [];
+
+  void setStatus(SessionStatus status) => state = SessionState(status: status);
 }
 
 Future<void> _formatAndroidSelection(WidgetTester tester, String style) async {

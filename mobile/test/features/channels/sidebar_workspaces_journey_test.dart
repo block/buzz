@@ -1,6 +1,10 @@
 import 'dart:async';
+import 'dart:convert';
+
+import 'package:buzz/features/channels/channel_sections/channel_sections_manager.dart';
 
 import 'package:buzz/features/channels/channel.dart';
+import 'package:buzz/features/channels/channel_sections/channel_sections_provider.dart';
 import 'package:buzz/features/channels/channel_filter/channel_filter_activity.dart';
 import 'package:buzz/features/channels/channel_sections/section_reorder_sheet.dart';
 import 'package:buzz/features/channels/channel_stars/channel_stars_provider.dart';
@@ -31,9 +35,7 @@ import 'sidebar_sync_fixture.dart';
 /// order, its filings across team and Solo rows, and no edits mobile can't
 /// save.
 void main() {
-  testWidgets('Home follows desktop workspaces and keeps them read-only', (
-    tester,
-  ) async {
+  testWidgets('Home renders workspaces and files Solo chats', (tester) async {
     tester.view.physicalSize = const Size(1170, 6000);
     tester.view.devicePixelRatio = 3;
     addTearDown(tester.view.reset);
@@ -61,6 +63,7 @@ void main() {
       }, now - 60),
     );
 
+    late ValueNotifier<VoidCallback?> newChat;
     await tester.pumpWidget(
       ProviderScope(
         retry: (_, _) => null,
@@ -105,7 +108,7 @@ void main() {
             openBestieConversation: (_, _, _) async {},
             mePageBuilder: (_, chat, project) => MePage(
               sliver: true,
-              newChatAction: chat,
+              newChatAction: newChat = chat,
               newWorkspaceAction: project,
             ),
           ),
@@ -504,6 +507,135 @@ void main() {
     final rendered = labels.keys.toList()
       ..sort((a, b) => top(labels[a]!).compareTo(top(labels[b]!)));
     expect(rendered, visibleOrder);
+    newChat.value!();
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('Choose workspace'));
+    await tester.pumpAndSettle();
+    await tester.tap(
+      find.widgetWithText(CheckedPopupMenuItem<String>, 'Later'),
+    );
+    await tester.pumpAndSettle();
+    expect(find.byTooltip('Workspace: Later'), findsOneWidget);
+    expect(relay.published, isEmpty);
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+
+    final base = relay.stored.firstWhere(
+      (e) => e.getTagValue('d') == 'channel-workspaces',
+    );
+    final concurrent = relay.decrypt(base) as Map;
+    concurrent['assignments']['design-crit'] = 'later';
+    relay.stored.add(
+      relay.event('channel-workspaces', concurrent, base.createdAt + 1),
+    );
+    await tester.longPress(inList('solo-plan'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Change workspace'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Later').last);
+    await tester.pumpAndSettle();
+    final saved = relay.decrypt(relay.published.last) as Map;
+    expect(saved['assignments'], {
+      'design-crit': 'later',
+      'solo-plan': 'later',
+    });
+    expect(saved['legacyImportClosed'], true);
+    expect(
+      relay.writerQueries.where((c) => c == 'channel-workspaces'),
+      hasLength(2),
+    );
+    final reads = relay.writerQueries.length;
+    final writes = relay.published.length;
+    await tester.longPress(inList('solo-plan'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Change workspace'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Later').last);
+    await tester.pumpAndSettle();
+    expect(relay.writerQueries, hasLength(reads));
+    expect(relay.published, hasLength(writes));
+    await container
+        .read(channelSectionsProvider.notifier)
+        .rememberFiling('solo-scratch', 'later');
+    await tester.pumpAndSettle();
+    expect(
+      (relay.decrypt(relay.published.last)
+          as Map)['assignments']['solo-scratch'],
+      'later',
+    );
+    expect(container.read(channelSectionsProvider).pendingFilings, isEmpty);
+    // The relay accepted the move, but its confirmation read failed.
+    relay.replaceNextPublish = (event) {
+      relay.writerFailures = 1;
+      return event;
+    };
+    await container
+        .read(channelSectionsProvider.notifier)
+        .rememberFiling('ack-lost', 'later');
+    await tester.pumpAndSettle();
+    final sent = relay.published.last;
+    final journalKey = prefs.getKeys().singleWhere(
+      (key) => key.startsWith('workspace-filings:'),
+    );
+    final crypto = ChannelSectionsCrypto(relay.keys.nsec, relay.pubkey);
+    final journal =
+        jsonDecode(crypto.decrypt(prefs.getString(journalKey)!)) as Map;
+    expect(journal['ack-lost']['mayHavePublished'], true);
+    journal['ack-lost']['retryAt'] = 0;
+    // An unsent intent also needs to respect a later desktop move.
+    journal['solo-scratch'] = {
+      'token': 'unsent',
+      'previous': 'later',
+      'target': 'launch',
+      'mayHavePublished': false,
+    };
+    await prefs.setString(journalKey, crypto.encrypt(jsonEncode(journal)));
+    final desktop = relay.decrypt(sent) as Map;
+    desktop['assignments'].remove('solo-scratch');
+    desktop['assignments'].remove('ack-lost');
+    relay.stored.add(
+      relay.event('channel-workspaces', desktop, sent.createdAt + 1),
+    );
+    container.invalidate(channelSectionsProvider);
+    await tester.pumpAndSettle();
+    expect(relay.published.last.id, sent.id);
+    expect(container.read(channelSectionsProvider).pendingFilings, isEmpty);
+    expect(
+      container.read(channelSectionsProvider).filingErrors.keys,
+      containsAll(['ack-lost', 'solo-scratch']),
+    );
+
+    const chat = '12345678-1234-1234-1234-123456789abc';
+    const origin = 'https://relay.example';
+    const legacy = MeGroups(
+      groups: [
+        {'id': 'later', 'name': 'Later', 'defaultTemplateId': ''},
+      ],
+      assignments: {chat: 'later'},
+    );
+    relay.stored.add(
+      relay.event(
+        MeGroups.coordinate(origin),
+        jsonDecode(legacy.encode(origin)),
+        sent.createdAt + 2,
+      ),
+    );
+    relay.stored.add(
+      relay.event('channel-workspaces', {
+        'version': 1,
+        'sections': [
+          {'id': 'launch', 'name': 'Launch', 'order': 0},
+        ],
+        'assignments': {chat: 'launch'},
+        'sectionOrder': ['group:launch'],
+        'unifiedOnly': 'Ag',
+      }, sent.createdAt + 2),
+    );
+    await container
+        .read(channelSectionsProvider.notifier)
+        .fileSoloChat(chat, null, 'launch');
+    final unfiled = relay.decrypt(relay.published.last) as Map;
+    expect(unfiled['unfiled'], contains(chat));
     await tester.pumpWidget(const SizedBox());
   });
 }

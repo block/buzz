@@ -1,5 +1,6 @@
 //! NIP-CW thread-mode bridge adapter. Legacy thread and channel-window code stays separate.
 
+use buzz_db::Scope;
 use std::{collections::HashSet, time::Duration};
 
 use axum::{http::StatusCode, Json};
@@ -56,15 +57,15 @@ fn database_error(context: &str, error: buzz_db::DbError) -> Error {
     if let buzz_db::DbError::ThreadWindowBudgetExceeded(_) = &error {
         return unavailable(&format!("{error}; reduce window work before retrying"));
     }
-    // Pool acquisition and PostgreSQL's statement/lock budgets may expire
-    // before the outer HTTP deadline. They are retryable, not internal faults.
-    let timed_out = match &error {
-        buzz_db::DbError::Sqlx(sqlx::Error::PoolTimedOut) => true,
-        buzz_db::DbError::Sqlx(sqlx::Error::Database(error)) => {
-            matches!(error.code().as_deref(), Some("57014" | "55P03"))
-        }
-        _ => false,
-    };
+    // An unreachable database and PostgreSQL's statement/lock budgets may
+    // expire before the outer HTTP deadline. They are retryable, not internal
+    // faults.
+    let timed_out = matches!(
+        error,
+        buzz_db::DbError::Unavailable(_)
+            | buzz_db::DbError::Cancelled(_)
+            | buzz_db::DbError::LockTimeout(_)
+    );
     if timed_out {
         tracing::warn!(%error, context, "thread window database timeout");
         unavailable("thread database timeout; retry window")
@@ -97,7 +98,7 @@ async fn access_sets(
 ) -> Result<(Vec<uuid::Uuid>, Vec<uuid::Uuid>), Error> {
     let implicit = state
         .db
-        .get_accessible_channel_ids(tenant.community(), &reader.to_bytes())
+        .get_accessible_channel_ids(Scope::User(tenant.community(), *reader))
         .await
         .map_err(|e| database_error(context, e))?;
     let mut named: Vec<uuid::Uuid> = requests
@@ -110,7 +111,7 @@ async fn access_sets(
     let system = if !named.is_empty() {
         state
             .db
-            .get_readable_named_only_channels(tenant.community(), &reader.to_bytes(), &named)
+            .get_readable_named_only_channels(Scope::User(tenant.community(), *reader), &named)
             .await
             .map_err(|e| database_error(context, e))?
             .into_iter()
@@ -172,7 +173,11 @@ async fn query(
 ) -> Result<Vec<Value>, Error> {
     let (window, mut session) = state
         .db
-        .get_thread_window_with_session(tenant.community(), request, &mut budget.scan)
+        .get_thread_window_with_session(
+            Scope::Channel(tenant.community(), request.channel),
+            request,
+            &mut budget.scan,
+        )
         .await
         .map_err(|e| database_error("window", e))?;
     // An unsupported, missing or out-of-scope root is not a served window.
@@ -296,3 +301,29 @@ async fn query(
 
 #[cfg(test)]
 mod postgres_tests;
+
+#[cfg(test)]
+mod tests {
+    use super::database_error;
+
+    #[test]
+    fn unreachable_database_is_a_retryable_timeout() {
+        // Any unreachable-database failure is retryable, not only an acquire
+        // timeout. The PostgreSQL statement-timeout case runs against a real
+        // server in `postgres_tests`.
+        for error in [
+            sqlx::Error::PoolTimedOut,
+            sqlx::Error::PoolClosed,
+            sqlx::Error::Io(std::io::Error::from(std::io::ErrorKind::ConnectionReset)),
+        ] {
+            let (status, body) = database_error("pool", buzz_db::DbError::from(error));
+            assert_eq!(status, axum::http::StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(
+                body.0,
+                serde_json::json!({"error":"thread database timeout; retry window"})
+            );
+        }
+        let (status, _) = database_error("pool", buzz_db::DbError::from(sqlx::Error::RowNotFound));
+        assert_eq!(status, axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+    }
+}

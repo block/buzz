@@ -8,13 +8,131 @@
 //!
 //! See conformance row 50.
 
+use sqlx::postgres::PgPoolOptions;
 use sqlx::{PgPool, QueryBuilder, Row};
 use uuid::Uuid;
 
 use buzz_core::CommunityId;
 use buzz_datastore_tracing::datastore_span;
 
-use crate::error::SearchError;
+use crate::{DbConfig, DbPoolStats, Result};
+
+pub mod cancel;
+
+/// Options for the search pool: every new connection's session
+/// `statement_timeout` is lowered to the event-read deadline
+/// ([`crate::event::READ_STATEMENT_TIMEOUT`]) unless it is already tighter.
+/// Searches cancel their statement when abandoned (see [`cancel`]); this
+/// bounds the ones a cancel cannot reach.
+pub(crate) fn pool_options() -> PgPoolOptions {
+    PgPoolOptions::new().after_connect(|conn, _meta| {
+        Box::pin(crate::event::tighten_session_read_statement_timeout(conn))
+    })
+}
+
+/// The search pool's options, for test fixtures that build their own search
+/// pool the way [`SearchStore::connect`] does.
+#[cfg(any(test, feature = "test-support"))]
+pub fn test_pool_options() -> PgPoolOptions {
+    pool_options()
+}
+
+/// Handle to Postgres full-text message and profile search, over its own
+/// pool. Clone is cheap.
+///
+/// The search pool is separate from the serving pools, so slow searches
+/// cannot take connections that event reads and writes need.
+#[derive(Debug, Clone)]
+pub struct SearchStore {
+    pool: PgPool,
+}
+
+impl SearchStore {
+    /// Build the search pool from `pool_options`: on the reader when
+    /// `config` has one, else the writer, with the writer's acquire timeout,
+    /// so a dead reader fails a search within the same bound. The pool
+    /// connects lazily: this never dials.
+    pub fn connect(config: &DbConfig) -> Result<Self> {
+        let url = config
+            .read_database_url
+            .as_deref()
+            .unwrap_or(&config.database_url);
+        let pool = pool_options()
+            .acquire_timeout(std::time::Duration::from_secs(config.acquire_timeout_secs))
+            .connect_lazy(url)?;
+        Ok(Self { pool })
+    }
+
+    /// Create a handle over an existing pool. For tests.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn from_pool(pool: PgPool) -> Self {
+        Self { pool }
+    }
+
+    /// Pool utilisation, for the relay's pool metrics.
+    pub fn pool_stats(&self) -> DbPoolStats {
+        DbPoolStats::from_pool(&self.pool)
+    }
+
+    /// Execute a community-scoped FTS query.
+    ///
+    /// The mode-specific tsquery is resolved first and bound as a value, so the
+    /// planner estimates its selectivity instead of assuming a rare match. The
+    /// search itself is a one-shot statement, planned for that value every time.
+    ///
+    /// SQL shape:
+    /// ```sql
+    /// SELECT id, kind, pubkey, channel_id, EXTRACT(EPOCH FROM created_at)::bigint AS created_at_s,
+    ///        ts_rank_cd(search_tsv, $q) AS rank
+    /// FROM events            -- prefix relevance: the newest PREFIX_RANK_WINDOW matches
+    /// WHERE community_id = $ctx
+    ///   AND deleted_at IS NULL
+    ///   AND search_tsv @@ $q
+    ///   [+ channel scope, kinds, authors, since, until]
+    /// ORDER BY rank DESC, created_at DESC, id   -- SearchSort::Newest: created_at DESC, id
+    /// LIMIT $per_page OFFSET (($page - 1) * $per_page)
+    /// ```
+    ///
+    /// `community_id = $ctx` is the first predicate and is non-negotiable. There
+    /// is no code path through this method that omits it.
+    pub async fn search(&self, query: &SearchQuery) -> Result<SearchResult> {
+        search(&self.pool, query).await
+    }
+
+    /// Find people whose current kind:0 `name` or `display_name` matches `q`,
+    /// or, with `verified_by`, whose current verified profile does.
+    ///
+    /// Matching is the NIP-50 [`SearchMode::Prefix`] rule (every completed query
+    /// word must equal a word, the last may be a prefix, in any order), applied to
+    /// name fields only. For kind:0 these are `name` and `display_name`; other
+    /// profile fields, such as `picture` data URLs, `about` and `nip05`, cannot
+    /// satisfy a word, and the existing `search_tsv` index stays the access path.
+    /// With `verified_by`, a current kind:30382 event signed by that key matches
+    /// on its `display_name`, `username` and `full_name` tags; its `d` tag names
+    /// the person.
+    ///
+    /// Order is per person, by their best match: a name equal to the query, then
+    /// a name that starts with it, then a name with a word that starts with it,
+    /// then any other match. The query and names are compared lower-cased with
+    /// whitespace collapsed, both normalized by the same SQL. Ties go by
+    /// relevance of the query to the names (`ts_rank_cd` over the names alone,
+    /// not the whole event), then newest first, then pubkey, so pages are stable.
+    /// Pages are 1-based, like [`SearchQuery::page`], and count people.
+    ///
+    /// Each person yields their current kind:0, when they have one, then, with
+    /// `verified_by`, their current verified profile, when they have one,
+    /// whichever of the two matched.
+    pub async fn search_profile_names(
+        &self,
+        community: CommunityId,
+        q: &str,
+        verified_by: Option<[u8; 32]>,
+        page: u32,
+        per_page: u32,
+    ) -> Result<SearchResult> {
+        search_profile_names(&self.pool, community, q, verified_by, page, per_page).await
+    }
+}
 
 /// Channel-scope filter for a community-scoped FTS query.
 ///
@@ -69,8 +187,8 @@ pub enum SearchMode {
     /// the newest 1000 matches. It does not change the access boundary. A
     /// trailing token that yields a lexeme shorter than three characters
     /// returns no hits unless the query is kind:0-only (see `PREFIX_MIN_CHARS`).
-    /// These limits are Postgres's: OpenSearch completes a trailing token of
-    /// two characters or more and ranks every match.
+    /// These limits are Postgres's: OpenSearch matches whole words, stems and
+    /// typos without prefix expansion, and ranks every match.
     Prefix,
 }
 
@@ -188,7 +306,7 @@ pub struct ScoreParts {
 /// A hit with the parts of its score.
 #[derive(Debug, Clone)]
 pub struct ScoredHit {
-    /// The hit, as [`SearchService::search`](crate::SearchService::search)
+    /// The hit, as `buzz_search::SearchService::search`
     /// returns it.
     pub hit: SearchHit,
     /// How its rank was made.
@@ -316,17 +434,18 @@ fn push_tsquery(
 }
 /// The page a [`SearchQuery`] asks for, clamped the same way by every
 /// backend.
-pub(crate) struct PageBounds {
+pub struct PageBounds {
     /// 1-indexed page, at most [`PAGE_MAX`].
-    pub(crate) page: u32,
+    pub page: u32,
     /// Hits per page: `per_page` clamped to `1..=PER_PAGE_MAX`, or the
     /// default when it is 0.
-    pub(crate) per_page: u32,
+    pub per_page: u32,
     /// Hits before this page.
-    pub(crate) offset: i64,
+    pub offset: i64,
 }
 
-pub(crate) fn page_bounds(query: &SearchQuery) -> PageBounds {
+/// The page `query` asks for, clamped; see [`PageBounds`].
+pub fn page_bounds(query: &SearchQuery) -> PageBounds {
     let per_page = if query.per_page == 0 {
         PER_PAGE_DEFAULT
     } else {
@@ -340,7 +459,9 @@ pub(crate) fn page_bounds(query: &SearchQuery) -> PageBounds {
     }
 }
 
-pub(crate) fn normalized_search_text(q: &str) -> Option<String> {
+/// The search text every backend matches: trimmed, NUL bytes replaced, and
+/// capped in length; `None` when nothing is left to search.
+pub fn normalized_search_text(q: &str) -> Option<String> {
     let trimmed = q.trim();
     if trimmed.is_empty() {
         return None;
@@ -359,29 +480,9 @@ pub(crate) fn normalized_search_text(q: &str) -> Option<String> {
     }
 }
 
-/// Execute a community-scoped FTS query.
-///
-/// The mode-specific tsquery is resolved first and bound as a value, so the
-/// planner estimates its selectivity instead of assuming a rare match. The
-/// search itself is a one-shot statement, planned for that value every time.
-///
-/// SQL shape:
-/// ```sql
-/// SELECT id, kind, pubkey, channel_id, EXTRACT(EPOCH FROM created_at)::bigint AS created_at_s,
-///        ts_rank_cd(search_tsv, $q) AS rank
-/// FROM events            -- prefix relevance: the newest PREFIX_RANK_WINDOW matches
-/// WHERE community_id = $ctx
-///   AND deleted_at IS NULL
-///   AND search_tsv @@ $q
-///   [+ channel scope, kinds, authors, since, until]
-/// ORDER BY rank DESC, created_at DESC, id   -- SearchSort::Newest: created_at DESC, id
-/// LIMIT $per_page OFFSET (($page - 1) * $per_page)
-/// ```
-///
-/// `community_id = $ctx` is the first predicate and is non-negotiable. There
-/// is no code path through this function that omits it.
+/// Implements [`SearchStore::search`].
 #[datastore_span(name = "search", system = "postgresql", pool = "search")]
-pub async fn search(pool: &PgPool, query: &SearchQuery) -> Result<SearchResult, SearchError> {
+pub(crate) async fn search(pool: &PgPool, query: &SearchQuery) -> Result<SearchResult> {
     let profile_only = query.kinds.as_deref() == Some(&[0][..]);
     let Some(search_text) = normalized_search_text(&query.q) else {
         return Ok(SearchResult {
@@ -538,7 +639,7 @@ pub async fn search(pool: &PgPool, query: &SearchQuery) -> Result<SearchResult, 
 
     // Not a cached prepared statement: after five runs Postgres may switch a
     // cached statement to a generic plan, which cannot see the tsquery.
-    let rows = crate::cancel::fetch_all(pool, conn, qb.build().persistent(false)).await?;
+    let rows = cancel::fetch_all(pool, conn, qb.build().persistent(false)).await?;
 
     let mut hits = Vec::with_capacity(rows.len());
     for row in rows {
@@ -571,41 +672,19 @@ fn tier_name(column: &str) -> String {
     format!("{}{column}{}", TIER_TEXT[0], TIER_TEXT[1])
 }
 
-/// Largest page size [`search_profile_names`] accepts.
+/// Largest page size [`SearchStore::search_profile_names`] accepts.
 pub const PROFILE_NAMES_PER_PAGE_MAX: u32 = 100;
 
-/// Find people whose current kind:0 `name` or `display_name` matches `q`,
-/// or, with `verified_by`, whose current verified profile does.
-///
-/// Matching is the NIP-50 [`SearchMode::Prefix`] rule (every completed query
-/// word must equal a word, the last may be a prefix, in any order), applied to
-/// name fields only. For kind:0 these are `name` and `display_name`; other
-/// profile fields, such as `picture` data URLs, `about` and `nip05`, cannot
-/// satisfy a word, and the existing `search_tsv` index stays the access path.
-/// With `verified_by`, a current kind:30382 event signed by that key matches
-/// on its `display_name`, `username` and `full_name` tags; its `d` tag names
-/// the person.
-///
-/// Order is per person, by their best match: a name equal to the query, then
-/// a name that starts with it, then a name with a word that starts with it,
-/// then any other match. The query and names are compared lower-cased with
-/// whitespace collapsed, both normalized by the same SQL. Ties go by
-/// relevance of the query to the names (`ts_rank_cd` over the names alone,
-/// not the whole event), then newest first, then pubkey, so pages are stable.
-/// Pages are 1-based, like [`SearchQuery::page`], and count people.
-///
-/// Each person yields their current kind:0, when they have one, then, with
-/// `verified_by`, their current verified profile, when they have one,
-/// whichever of the two matched.
+/// Implements [`SearchStore::search_profile_names`].
 #[datastore_span(name = "search_profile_names", system = "postgresql", pool = "search")]
-pub async fn search_profile_names(
+pub(crate) async fn search_profile_names(
     pool: &PgPool,
     community: CommunityId,
     q: &str,
     verified_by: Option<[u8; 32]>,
     page: u32,
     per_page: u32,
-) -> Result<SearchResult, SearchError> {
+) -> Result<SearchResult> {
     let page = page.clamp(1, PAGE_MAX);
     let Some(search_text) = normalized_search_text(q) else {
         return Ok(SearchResult {
@@ -712,7 +791,7 @@ pub async fn search_profile_names(
          people.person, ev.kind",
     );
 
-    let rows = crate::cancel::fetch_all(pool, pool.acquire().await?, qb.build()).await?;
+    let rows = cancel::fetch_all(pool, pool.acquire().await?, qb.build()).await?;
     let mut hits = Vec::with_capacity(rows.len());
     for row in rows {
         let id_bytes: Vec<u8> = row.try_get("id")?;
@@ -830,6 +909,22 @@ fn push_name_columns(qb: &mut QueryBuilder<sqlx::Postgres>, fields: &[&str]) {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn search_pool_is_lazy_prefers_the_reader_and_bounds_acquire() {
+        // Unroutable per RFC 5737 TEST-NET-1: construction must not dial it.
+        let config = DbConfig {
+            read_database_url: Some("postgres://u:p@192.0.2.1:5432/none".to_owned()), // sadscan:disable np.postgres.1
+            ..DbConfig::default()
+        };
+        let store = SearchStore::connect(&config).expect("lazy construction must not dial");
+        assert_eq!(store.pool.connect_options().get_host(), "192.0.2.1");
+        assert_eq!(
+            store.pool.options().get_acquire_timeout(),
+            std::time::Duration::from_secs(config.acquire_timeout_secs),
+            "a dead reader must fail a search within the writer's acquire bound"
+        );
+    }
+
     #[test]
     fn normalized_search_text_trims_and_rejects_empty() {
         assert_eq!(
@@ -852,5 +947,38 @@ mod tests {
         let long = "x".repeat(SEARCH_TEXT_MAX_CHARS + 10);
         let cleaned = normalized_search_text(&long).expect("non-empty");
         assert_eq!(cleaned.chars().count(), SEARCH_TEXT_MAX_CHARS);
+    }
+}
+
+#[cfg(test)]
+mod postgres_tests {
+    use super::*;
+
+    /// Every connection the production constructor opens gets the read
+    /// statement timeout, which bounds a search that a cancel cannot reach.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn search_store_bounds_every_statement() {
+        let store = SearchStore::connect(&DbConfig {
+            database_url: crate::test_support::database_url(),
+            ..DbConfig::default()
+        })
+        .expect("build search store");
+        let mut conns = Vec::new();
+        for _ in 0..2 {
+            let mut conn = store.pool.acquire().await.expect("search connection");
+            let timeout: String = sqlx::query_scalar("SHOW statement_timeout")
+                .fetch_one(&mut *conn)
+                .await
+                .expect("read statement_timeout");
+            assert_eq!(
+                timeout,
+                crate::event::READ_STATEMENT_TIMEOUT,
+                "every search connection is bounded"
+            );
+            conns.push(conn);
+        }
+        drop(conns);
+        store.pool.close().await;
     }
 }

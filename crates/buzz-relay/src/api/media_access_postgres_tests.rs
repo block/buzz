@@ -14,6 +14,7 @@ use axum::{
 };
 use base64::Engine;
 use buzz_db::channel::{ChannelType, ChannelVisibility, MemberRole};
+use buzz_db::Scope;
 use nostr::{EventBuilder, JsonUtil, Keys, Kind, Tag, Timestamp};
 use sha2::{Digest, Sha256};
 use std::{
@@ -122,9 +123,9 @@ async fn fixture(endpoint: &str, mode: super::media_access::MediaReadMode) -> Ar
             .await
             .unwrap(),
     );
-    let audit = buzz_audit::AuditService::new(pool.clone());
+    let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
     let auth = buzz_auth::AuthService::new(config.auth.clone());
-    let search = buzz_search::SearchService::new(pool);
+    let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool));
     let workflow = Arc::new(buzz_workflow::WorkflowEngine::new(
         db.clone(),
         buzz_workflow::WorkflowConfig::default(),
@@ -209,7 +210,7 @@ async fn private_media_revocation_http_journey() {
     let channel = state
         .db
         .create_channel(
-            tenant.community(),
+            Scope::Home(tenant.community()),
             "private-media",
             ChannelType::Stream,
             ChannelVisibility::Private,
@@ -224,8 +225,7 @@ async fn private_media_revocation_http_journey() {
         state
             .db
             .add_member(
-                tenant.community(),
-                channel,
+                Scope::Channel(tenant.community(), channel),
                 keys.public_key().as_bytes(),
                 MemberRole::Member,
                 Some(owner.public_key().as_bytes()),
@@ -356,7 +356,7 @@ async fn private_media_revocation_http_journey() {
     );
     state
         .db
-        .insert_event(tenant.community(), &message, Some(channel))
+        .insert_event(Scope::Channel(tenant.community(), channel), &message)
         .await
         .unwrap();
     // A normal channel view can request attachments and avatars in parallel.
@@ -401,8 +401,7 @@ async fn private_media_revocation_http_journey() {
     state
         .db
         .remove_member(
-            tenant.community(),
-            channel,
+            Scope::Channel(tenant.community(), channel),
             member.public_key().as_bytes(),
             owner.public_key().as_bytes(),
         )
@@ -482,7 +481,7 @@ async fn private_media_revocation_http_journey() {
     let open = state
         .db
         .create_channel(
-            tenant.community(),
+            Scope::Home(tenant.community()),
             "open-media",
             ChannelType::Stream,
             ChannelVisibility::Open,
@@ -546,8 +545,7 @@ async fn private_media_revocation_http_journey() {
     state
         .db
         .add_member(
-            tenant.community(),
-            channel,
+            Scope::Channel(tenant.community(), channel),
             agent.public_key().as_bytes(),
             MemberRole::Member,
             Some(owner.public_key().as_bytes()),
@@ -566,8 +564,7 @@ async fn private_media_revocation_http_journey() {
     state
         .db
         .remove_member(
-            tenant.community(),
-            channel,
+            Scope::Channel(tenant.community(), channel),
             agent.public_key().as_bytes(),
             owner.public_key().as_bytes(),
         )
@@ -730,7 +727,7 @@ async fn private_media_revocation_http_journey() {
         .unwrap();
     state
         .db
-        .insert_event(tenant.community(), &shared, Some(open))
+        .insert_event(Scope::Channel(tenant.community(), open), &shared)
         .await
         .unwrap();
     assert_eq!(

@@ -52,6 +52,15 @@ const _reminderPreviewLength = 100;
 // were already down when another selection started dismissing the sheet.
 final _selectedMessageActionRoutes = Expando<bool>();
 
+// Message actions sheets open over each page's route. The page keeps its
+// rows counted as already shown while one is up, so a mark unread made from
+// the sheet holds after it closes.
+final _openMessageActionSheets = Expando<int>();
+
+/// Whether a message actions sheet launched from [route] is still open.
+bool isMessageActionsSheetOpen(ModalRoute<dynamic>? route) =>
+    route != null && (_openMessageActionSheets[route] ?? 0) > 0;
+
 bool _selectMessageAction(BuildContext context) {
   final route = ModalRoute.of(context);
   if (route == null ||
@@ -98,7 +107,14 @@ Future<void> showMessageActions({
   final restoreFocusOnCancel = composerFocusNode?.hasFocus ?? false;
   composerFocusNode?.unfocus();
 
-  final selectedAction = await showBuzzModalBottomSheet<bool>(
+  // Counted before the push, so the rebuild that sees the page's route stop
+  // being current also sees the sheet open.
+  final launchingRoute = ModalRoute.of(context);
+  if (launchingRoute != null) {
+    _openMessageActionSheets[launchingRoute] =
+        (_openMessageActionSheets[launchingRoute] ?? 0) + 1;
+  }
+  final sheet = showBuzzModalBottomSheet<bool>(
     context: context,
     nativeIosBarrier: true,
     isScrollControlled: true,
@@ -242,6 +258,12 @@ Future<void> showMessageActions({
       ),
     ),
   );
+  final selectedAction = await sheet.whenComplete(() {
+    if (launchingRoute != null) {
+      _openMessageActionSheets[launchingRoute] =
+          _openMessageActionSheets[launchingRoute]! - 1;
+    }
+  });
   if (selectedAction != true && restoreFocusOnCancel && context.mounted) {
     restoreComposerFocus?.call();
   }
@@ -741,7 +763,7 @@ class _MessageQuickActionsRow extends ConsumerWidget {
       if (!ownMessage &&
           ref.watch(readStateProvider.select((state) => state.isReady)))
         _MarkReadUnreadTile(message: message, channelId: channelId),
-      if (!ownMessage && messages != null && startsThreads)
+      if (messages != null && startsThreads)
         _MessageQuickActionTile(
           icon: BuzzIcons.messageSquareReply,
           label: 'Reply',
