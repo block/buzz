@@ -164,6 +164,7 @@ pub(super) async fn wanting(
     only_roots: Option<&[Vec<u8>]>,
 ) -> Result<Wanting> {
     let mut wanting = Wanting::default();
+    // scope-lint: manual: cm, c, h on community_id = $1; channel_wanting() probes key on c.community_id
     let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         r#"SELECT c.id FROM channel_members cm
             JOIN channels c ON c.community_id = cm.community_id AND c.id = cm.channel_id
@@ -185,6 +186,7 @@ pub(super) async fn wanting(
     for row in rows {
         wanting.channels.push(row.try_get("id")?);
     }
+    // scope-lint: manual: f, cm, c, h on community_id = $1; thread_wanting() probes bind community_id = $1
     let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         r#"SELECT f.channel_id, f.root_id FROM (
                 SELECT f.channel_id, f.root_id,
@@ -359,6 +361,7 @@ impl Db {
         let mut warmed = Warmed::default();
         let mut after: Option<Uuid> = None;
         loop {
+            // scope-lint: manual: c, h on community_id = $1; channel_wanting() probes key on c.community_id
             let channels: Vec<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
                 "SELECT c.id FROM channels c \
                  LEFT JOIN channel_heads h ON h.community_id = c.community_id \
@@ -391,6 +394,7 @@ impl Db {
             let to = (from + chrono::Duration::hours(WARM_WINDOW_HOURS)).min(now);
             let mut after: Option<Vec<u8>> = None;
             loop {
+                // scope-lint: manual: tm, h on community_id = $1; thread_wanting() probes bind community_id = $1
                 let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
                     "SELECT DISTINCT ON (tm.root_event_id) tm.channel_id, tm.root_event_id \
                      FROM thread_metadata tm \
@@ -513,6 +517,7 @@ async fn fill_channels(
     community: CommunityId,
     channels: &[Uuid],
 ) -> Result<()> {
+    // scope-lint: manual: inserts community_id $1; events, thread_metadata reads bind community_id = $1; upsert on (community_id, channel_id)
     let sql = format!(
         r#"INSERT INTO channel_heads AS h (community_id, channel_id, head_id, head_created_at,
                 head_received_at, head_pubkey, head_text, head_edit_at, head_edit_id, seen_at,
@@ -577,6 +582,7 @@ async fn fill_threads(
     channels: &[Uuid],
     roots: &[Vec<u8>],
 ) -> Result<()> {
+    // scope-lint: manual: inserts community_id $1; thread_metadata, events, channels bind community_id = $1; upsert on (community_id, root_id)
     let sql = format!(
         r#"INSERT INTO thread_heads AS h (community_id, root_id, channel_id, activity_at,
                 activity_id, activity_created_at, activity_pubkey, activity_text,

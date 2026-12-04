@@ -834,6 +834,7 @@ async fn write(
     )
     .await?;
     // A reader rebuilding a row holds it; do not queue the batch behind it.
+    // scope-lint: manual: SET LOCAL timeouts from constants; touches no table
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "SET LOCAL lock_timeout = '{WRITE_LOCK_TIMEOUT}'; \
          SET LOCAL statement_timeout = '{WRITE_STATEMENT_TIMEOUT}'"
@@ -1095,6 +1096,7 @@ async fn apply_one(
         // previews of the messages it erases, and a write that arrives after
         // it must not bring them back. A head that is gone is no head, so
         // only `seen` moves.
+        // scope-lint: manual: inserts community_id $1; LIVE and the edit read bind community_id = $1; upsert on (community_id, channel_id)
         let sql = format!(
             "INSERT INTO channel_heads AS h (community_id, channel_id, head_id, \
                 head_created_at, head_received_at, head_pubkey, head_text, head_edit_at, \
@@ -1136,6 +1138,7 @@ async fn apply_one(
         // so an edit stored while a fill runs is never lost. Within one
         // second the higher edit id wins, as in the timeline. An edit that
         // was deleted or erased since is not applied.
+        // scope-lint: manual: inserts community_id $1, upsert on (community_id, channel_id); EDIT_LIVE binds community_id = $1
         sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO channel_heads AS h (community_id, channel_id, updated_at) \
              VALUES ($1, $2, clock_timestamp()) \
@@ -1157,6 +1160,7 @@ async fn apply_one(
     }
     for (root, thread) in &staged.threads {
         // The newest reply only while it is still live, as for a head.
+        // scope-lint: manual: inserts community_id $1; REPLY_LIVE binds community_id = $1; upsert on (community_id, root_id)
         let sql = format!(
             "INSERT INTO thread_heads AS h (community_id, root_id, channel_id, activity_at, \
                 activity_id, activity_created_at, activity_pubkey, activity_text, \
