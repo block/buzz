@@ -5,11 +5,14 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use buzz_core::TenantContext;
+use buzz_db::channel::ChannelUpdate;
 use nostr::{EventBuilder, Keys, Kind, Tag};
 use uuid::Uuid;
 
 use super::discovery_repair::reconcile_missing_channel_discovery_paged;
-use super::group_state_postgres_tests::{community, create_channel, http_auth, state};
+use super::group_state_postgres_tests::{
+    community, create_channel, group_state_tags, http_auth, state,
+};
 use crate::handlers::ingest::ingest_event;
 use crate::state::AppState;
 
@@ -89,7 +92,8 @@ async fn soft_delete_discovery(
 /// apply to it.
 async fn backdate(state: &AppState, tenant: &TenantContext, channel: Uuid, minutes: i32) {
     sqlx::query(
-        "UPDATE channels SET created_at = NOW() - make_interval(mins => $3)
+        "UPDATE channels SET created_at = NOW() - make_interval(mins => $3),
+                         updated_at = NOW() - make_interval(mins => $3)
          WHERE community_id = $1 AND id = $2",
     )
     .bind(tenant.community().as_uuid())
@@ -234,5 +238,62 @@ async fn the_sweep_republishes_recent_channels_missing_any_discovery_kind() {
                 .contains_key(&39002),
             "{channel} is outside the window"
         );
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn the_sweep_repairs_official_labels_after_marking_and_unmarking() {
+    let state = state().await;
+    let tenant = community(&state, "discovery-official-sweep").await;
+    let owner = Keys::generate();
+    let channel = create_channel(&state, &tenant, &owner, &[]).await;
+    backdate(&state, &tenant, channel, 60).await;
+    let labels = [
+        vec!["L".to_owned(), "buzz.community".to_owned()],
+        vec![
+            "l".to_owned(),
+            "official".to_owned(),
+            "buzz.community".to_owned(),
+        ],
+    ];
+    for official in [true, false] {
+        // Commit the metadata change with the previous discovery events still
+        // present, as if the post-commit emission did not run.
+        state
+            .db
+            .update_channel(
+                tenant.community(),
+                channel,
+                ChannelUpdate {
+                    official: Some(official),
+                    ..Default::default()
+                },
+                owner.public_key().to_bytes().as_slice(),
+            )
+            .await
+            .expect("change designation");
+        sqlx::query(
+            "UPDATE channels SET updated_at = NOW() - INTERVAL '10 minutes'
+             WHERE community_id = $1 AND id = $2",
+        )
+        .bind(tenant.community().as_uuid())
+        .bind(channel)
+        .execute(state.db.pool())
+        .await
+        .expect("backdate the edit past the in-flight grace period");
+        let before = live_discovery(&state, &tenant, channel).await;
+        assert_eq!(before.len(), 3);
+        let tags = group_state_tags(&state, &tenant, channel, 39000).await;
+        for label in &labels {
+            assert_eq!(tags.contains(label), !official);
+        }
+        reconcile_missing_channel_discovery_paged(&state, chrono::Duration::minutes(30), 1)
+            .await
+            .expect("sweep");
+        let tags = group_state_tags(&state, &tenant, channel, 39000).await;
+        for label in &labels {
+            assert_eq!(tags.contains(label), official);
+        }
     }
 }
