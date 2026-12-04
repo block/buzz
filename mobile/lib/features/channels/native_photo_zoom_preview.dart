@@ -7,6 +7,7 @@ import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 
 import '../../shared/relay/media_image.dart';
+import '../../shared/widgets/app_route_observer.dart';
 import '../../shared/widgets/ios_navigation_metrics.dart';
 
 /// Message-scoped actions shared with the Flutter gallery.
@@ -52,9 +53,9 @@ class NativePhotoZoomPreview {
     Future<String?> Function(int)? loadVideo,
   }) async {
     if (!enabled || defaultTargetPlatform != TargetPlatform.iOS) return true;
+    final isVideo = videoIndices.contains(initialIndex);
     // Metadata wins over the extension (e.g. a GIF served at a .jpg URL).
-    for (var i = 0; i < urls.length; i++) {
-      if (videoIndices.contains(initialIndex)) break;
+    for (var i = 0; !isVideo && i < urls.length; i++) {
       if (videoIndices.contains(i)) continue;
       final mime = mimeTypes?[i]?.split(';').first.trim().toLowerCase();
       final path = Uri.tryParse(urls[i])?.path.toLowerCase() ?? '';
@@ -80,30 +81,38 @@ class NativePhotoZoomPreview {
     if (_presenting) return false;
     _presenting = true;
     final session = ++_session;
+    final sourceRoutes = isVideo
+        ? _containingRoutes(context)
+        : const <ModalRoute<dynamic>>[];
     _PhotoWindow? window;
     try {
-      if (await channel.invokeMethod<bool>('isSupported') != true) return true;
-      if (!context.mounted) return false;
-      if (videoIndices.contains(initialIndex)) {
-        final route = ModalRoute.of(context);
+      final supported = await channel.invokeMethod<bool>('isSupported');
+      if (!context.mounted || !_routesAreCurrent(sourceRoutes)) return false;
+      if (supported != true) return true;
+      if (isVideo) {
         final path = await _loadTappedVideo(
           context,
+          sourceRoutes,
           () async => loadVideo?.call(initialIndex),
         );
-        if (!context.mounted || route?.isCurrent == false || path == null) {
+        if (path == null ||
+            !context.mounted ||
+            !_routesAreCurrent(sourceRoutes)) {
           return false;
         }
         final key = sourceKeys[initialIndex];
         final reduceMotion = MediaQuery.disableAnimationsOf(context);
         final thumbnail = reduceMotion ? null : await _snapshot(key);
-        if (!context.mounted || route?.isCurrent == false) return false;
+        if (!context.mounted || !_routesAreCurrent(sourceRoutes)) return false;
         final result = await channel.invokeMethod<String>('presentVideo', {
           ...?_geometry(key),
           'bytes': thumbnail,
           'path': path,
           'reduceMotion': reduceMotion,
         });
-        return result != 'closed';
+        return result != 'closed' &&
+            context.mounted &&
+            _routesAreCurrent(sourceRoutes);
       }
       final configuration = createLocalImageConfiguration(context);
       final reduceMotion = MediaQuery.disableAnimationsOf(context);
@@ -196,7 +205,7 @@ class NativePhotoZoomPreview {
       return result == null || result == 'unavailable';
     } catch (_) {
       // Preserve the established gallery and its error handling on bridge failure.
-      return context.mounted;
+      return context.mounted && _routesAreCurrent(sourceRoutes);
     } finally {
       window?.dispose();
       channel.setMethodCallHandler(null);
@@ -204,19 +213,43 @@ class NativePhotoZoomPreview {
     }
   }
 
+  // A chat can remain current in its detail navigator while Search or Activity
+  // covers the entire workspace on an enclosing navigator.
+  static List<ModalRoute<dynamic>> _containingRoutes(BuildContext context) {
+    final routes = <ModalRoute<dynamic>>[];
+    for (var route = ModalRoute.of(context); route != null;) {
+      routes.add(route);
+      final navigator = route.navigator;
+      route = navigator == null ? null : ModalRoute.of(navigator.context);
+    }
+    return routes;
+  }
+
+  static bool _routesAreCurrent(List<ModalRoute<dynamic>> routes) =>
+      routes.every((route) => route.isCurrent);
+
   // Keep fast opens direct. For slower downloads the dialog can be dismissed
   // while the caller disposes the request and its temporary file.
   static Future<String?> _loadTappedVideo(
     BuildContext context,
+    List<ModalRoute<dynamic>> sourceRoutes,
     Future<String?> Function() load,
   ) async {
-    final source = ModalRoute.of(context);
     final navigator = Navigator.of(context);
     final cancelled = Completer<String?>();
+    void cancel() {
+      if (!cancelled.isCompleted) cancelled.complete(null);
+    }
+
+    final routeObserver = _VideoSourceRouteObserver(cancel);
+    // The loading dialog covers the nearest route itself.
+    for (final route in sourceRoutes.skip(1)) {
+      appRouteObserver.subscribe(routeObserver, route);
+    }
     DialogRoute<void>? progress;
     final timer = Timer(const Duration(milliseconds: 250), () {
-      if (!context.mounted || source?.isCurrent == false) {
-        cancelled.complete(null);
+      if (!context.mounted || !_routesAreCurrent(sourceRoutes)) {
+        cancel();
         return;
       }
       final dialog = DialogRoute<void>(
@@ -232,16 +265,13 @@ class NativePhotoZoomPreview {
         ),
       );
       progress = dialog;
-      unawaited(
-        navigator.push(dialog).then((_) {
-          if (!cancelled.isCompleted) cancelled.complete(null);
-        }),
-      );
+      unawaited(navigator.push(dialog).then((_) => cancel()));
     });
     String? path;
     try {
       path = await Future.any([load(), cancelled.future]);
     } finally {
+      appRouteObserver.unsubscribe(routeObserver);
       timer.cancel();
       final dialog = progress;
       if (dialog != null && dialog.isActive) navigator.removeRoute(dialog);
@@ -249,7 +279,7 @@ class NativePhotoZoomPreview {
     if (path == null &&
         !cancelled.isCompleted &&
         context.mounted &&
-        source?.isCurrent != false) {
+        _routesAreCurrent(sourceRoutes)) {
       ScaffoldMessenger.maybeOf(context)?.showSnackBar(
         const SnackBar(
           content: Text('Video could not load. Tap the video to retry.'),
@@ -293,6 +323,18 @@ class NativePhotoZoomPreview {
       'angle': direction.direction,
     };
   }
+}
+
+class _VideoSourceRouteObserver extends RouteAware {
+  _VideoSourceRouteObserver(this.cancel);
+
+  final VoidCallback cancel;
+
+  @override
+  void didPushNext() => cancel();
+
+  @override
+  void didPop() => cancel();
 }
 
 // At most five nearby photos, at preview and full resolution. Moving the window

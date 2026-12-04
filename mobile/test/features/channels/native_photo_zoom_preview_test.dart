@@ -6,6 +6,7 @@ import 'dart:ui' as ui;
 import 'package:flutter/services.dart';
 
 import 'package:buzz/features/channels/native_photo_zoom_preview.dart';
+import 'package:buzz/shared/widgets/app_route_observer.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -638,6 +639,68 @@ void main() {
     await tester.tap(find.byType(TextButton));
     await tester.pumpAndSettle();
     expect(await opening, isFalse);
+    download.complete('/temporary/clip.mp4');
+    await tester.pump();
+    expect(calls, ['isSupported']);
+    debugDefaultTargetPlatformOverride = null;
+  }, skip: !NativePhotoZoomPreview.enabled);
+
+  testWidgets('covering the workspace cancels a video in its nested route', (
+    tester,
+  ) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+    final rootNavigator = GlobalKey<NavigatorState>();
+    final thumbnail = GlobalKey();
+    await tester.pumpWidget(
+      MaterialApp(
+        navigatorKey: rootNavigator,
+        navigatorObservers: [appRouteObserver],
+        home: Navigator(
+          onGenerateRoute: (_) => MaterialPageRoute<void>(
+            builder: (_) => Scaffold(body: SizedBox(key: thumbnail)),
+          ),
+        ),
+      ),
+    );
+    final calls = <String>[];
+    messenger.setMockMethodCallHandler(NativePhotoZoomPreview.channel, (
+      call,
+    ) async {
+      calls.add(call.method);
+      return call.method == 'isSupported' ? true : 'closed';
+    });
+    final source = thumbnail.currentContext!;
+    final route = ModalRoute.of(source)!;
+    final download = Completer<String?>();
+    final opening = NativePhotoZoomPreview.open(
+      context: source,
+      sourceKeys: [thumbnail],
+      providers: [provider],
+      urls: ['clip.mp4'],
+      labels: ['Clip'],
+      initialIndex: 0,
+      videoIndices: {0},
+      loadVideo: (_) => download.future,
+      onSelect: (_) async {},
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    await tester.pumpAndSettle();
+    expect(find.text('Loading video…'), findsOneWidget);
+
+    bool? needsFallback;
+    unawaited(opening.then((result) => needsFallback = result));
+    unawaited(
+      rootNavigator.currentState!.push(
+        MaterialPageRoute<void>(
+          builder: (_) => const Scaffold(body: Text('Search')),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('Search'), findsOneWidget);
+    expect(source.mounted && route.isCurrent, isTrue);
+    expect(needsFallback, isFalse, reason: 'Cancel before the download ends');
     download.complete('/temporary/clip.mp4');
     await tester.pump();
     expect(calls, ['isSupported']);
