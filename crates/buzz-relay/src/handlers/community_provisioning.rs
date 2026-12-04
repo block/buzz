@@ -5,7 +5,7 @@
 //! Community creation spans tenants. The operator HTTP handler verifies the
 //! NIP-98 request and requires an explicit deployment operator grant before
 //! passing the authorized signer to provisioning.
-
+//!
 //! ## Request shape
 //!
 //! ```json
