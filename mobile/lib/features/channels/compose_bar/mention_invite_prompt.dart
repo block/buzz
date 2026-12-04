@@ -165,3 +165,73 @@ class _NonMemberMentionPrompt extends HookWidget {
     );
   }
 }
+
+/// Checks [selectedMentions] against the channel and asks about anyone
+/// outside it, resolving [outgoing]. Null when the send stops: the check
+/// failed (offering [retry]), the composer closed, [draftChanged] says the
+/// draft moved on, or the prompt was dismissed. [onScanned] runs once the
+/// check is done, before any prompt.
+Future<_NonMemberMentionScan?> _checkOutsideMentions(
+  BuildContext context,
+  WidgetRef ref, {
+  required String channelId,
+  required List<MentionCandidate> selectedMentions,
+  required String? currentPubkey,
+  required List<ChannelMember>? draftMembers,
+  required bool queuesOffline,
+  required _OutgoingMentions outgoing,
+  required ChannelActions channelActions,
+  required bool Function() draftChanged,
+  required ScaffoldMessengerState? messenger,
+  required Future<void> Function() retry,
+  required VoidCallback onScanned,
+}) async {
+  final _NonMemberMentionScan scan;
+  try {
+    scan = await _scanNonMemberMentions(
+      ref,
+      channelId: channelId,
+      selectedMentions: selectedMentions,
+      currentPubkey: currentPubkey,
+      draftMembers: draftMembers,
+      queuesOffline: queuesOffline,
+    );
+  } catch (error) {
+    if (context.mounted) _reportScanFailed(context, error, retry: retry);
+    return null;
+  }
+  onScanned();
+  // The scan can wait on the network. A draft changed meanwhile is kept
+  // unsent, so no prompt below can act on content that's gone.
+  if (!context.mounted) return null;
+  if (draftChanged()) {
+    _reportDraftChanged(messenger, outgoing);
+    return null;
+  }
+
+  // Anyone outside the channel prompts "Invite" / "Do nothing" (portable
+  // mention rules, section 7). A DM asks only about agents.
+  final asked = scan.asked;
+  outgoing.demote([
+    for (final candidate in scan.outside)
+      if (!asked.contains(candidate)) candidate.pubkey,
+  ]);
+  if (asked.isEmpty) return scan;
+  final choice = await _promptNonMemberMention(
+    context,
+    names: [for (final candidate in asked) candidate.label],
+    canInvite: scan.canAddMembers,
+    isDm: scan.isDm,
+    invite: scan.isDm && scan.canAddMembers
+        ? (mayPublish) => outgoing.inviteToDm(channelActions, scan, mayPublish)
+        : null,
+    messenger: messenger,
+  );
+  if (choice == null) return null; // Dismissed: keep the draft, send nothing.
+  if (draftChanged()) {
+    _reportDraftChanged(messenger, outgoing);
+    return null;
+  }
+  outgoing.resolveOutsideChoice(choice, asked);
+  return scan;
+}

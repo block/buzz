@@ -8,6 +8,7 @@ import 'package:buzz/shared/emoji/emoji_data.dart';
 import 'package:buzz/shared/emoji/emoji_data_provider.dart';
 import 'package:buzz/shared/emoji/emoji_picker.dart';
 import 'package:buzz/shared/relay/gif_capability.dart';
+import 'package:buzz/shared/widgets/buzz_loading_indicator.dart';
 import 'package:buzz/shared/widgets/concentric_sheet_surface.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:buzz/shared/widgets/ios_glass_navigation_button.dart';
@@ -7902,18 +7903,50 @@ void main() {
         return () => reads;
       }
 
+      /// Picks the outside agent and taps Send, leaving the send's check
+      /// pending: settling would run it past its wait.
+      Future<void> pickAndTapSend(WidgetTester tester) async {
+        await _expandComposer(tester);
+        await tester.enterText(find.byType(TextField), 'hello @hel');
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Helper Bot'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byIcon(BuzzIcons.arrowUp));
+        await tester.pump();
+      }
+
       testWidgets('offers Invite when relay information is still loading at '
           'send', (tester) async {
         final relay = Completer<RelayInformation>();
         final actions = _DmAgentAdds();
         await mountDm(tester, read: () => relay.future, actions: actions);
-        await _selectAndSendAgentMention(tester);
+        await pickAndTapSend(tester);
         expect(find.text('Mention agents outside this DM?'), findsNothing);
+        // The check shows as sending and owns the composer, which stays
+        // editable; another tap or Enter asks nothing more.
+        expect(find.byType(BuzzLoadingIndicator), findsOneWidget);
+        expect(
+          tester.widget<TextField>(find.byType(TextField)).readOnly,
+          isFalse,
+        );
+        await tester.tap(find.byTooltip('Send'), warnIfMissed: false);
+        await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+        await tester.pump();
 
         relay.complete(addsAgents);
         await tester.pumpAndSettle();
         expect(find.text('Mention agents outside this DM?'), findsOneWidget);
         expect(find.widgetWithText(TextButton, 'Invite'), findsOneWidget);
+
+        // Dismissing the prompt releases the composer to send again.
+        await tester.binding.handlePopRoute();
+        await tester.pumpAndSettle();
+        expect(find.text('Mention agents outside this DM?'), findsNothing);
+        expect(find.byType(BuzzLoadingIndicator), findsNothing);
+        await tester.tap(find.byIcon(BuzzIcons.arrowUp));
+        await tester.pumpAndSettle();
+        expect(find.text('Mention agents outside this DM?'), findsOneWidget);
+        expect(actions.calls, isEmpty);
       });
 
       testWidgets('offers Invite once a reconnect rereads relay information', (
@@ -8049,10 +8082,12 @@ void main() {
           actions: actions,
           onSend: () => sends++,
         );
-        await _selectAndSendAgentMention(tester);
+        await pickAndTapSend(tester);
         final field = tester.widget<TextField>(find.byType(TextField));
         field.controller!.text = '${field.controller!.text}more';
         await tester.pump();
+        // The edit releases the check's hold, so the new draft can send.
+        expect(find.byType(BuzzLoadingIndicator), findsNothing);
 
         relay.complete(addsAgents);
         await tester.pumpAndSettle();
