@@ -315,7 +315,11 @@ async fn authorize_management(
     if named_manager(&auth.caller)
         || state
             .db
-            .is_agent_owner(community, repo.pubkey.as_bytes(), auth.caller.as_bytes())
+            .is_agent_owner(
+                Scope::Home(community),
+                repo.pubkey.as_bytes(),
+                auth.caller.as_bytes(),
+            )
             .await
             .map_err(backend)?
     {
@@ -331,7 +335,11 @@ async fn authorize_management(
             && (named_manager(principal)
                 || state
                     .db
-                    .is_agent_owner(community, repo.pubkey.as_bytes(), principal.as_bytes())
+                    .is_agent_owner(
+                        Scope::Home(community),
+                        repo.pubkey.as_bytes(),
+                        principal.as_bytes(),
+                    )
                     .await
                     .map_err(backend)?)
         {
@@ -433,7 +441,11 @@ async fn set_default_branch(
             .map_err(backend)?;
             let (stored, inserted) = state
                 .db
-                .insert_event_with_serving_write_guard(serving_write.lease(), &event, None)
+                .insert_event_with_serving_write_guard(
+                    buzz_db::Scope::Home(serving_write.lease().community_id),
+                    serving_write.lease(),
+                    &event,
+                )
                 .await
                 .map_err(backend)?;
             if inserted {

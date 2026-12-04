@@ -51,7 +51,7 @@ pub async fn handle_command(
     let pubkey_bytes = auth.pubkey().to_bytes().to_vec();
     match state
         .db
-        .ensure_user(tenant.community(), &pubkey_bytes)
+        .ensure_user(Scope::Home(tenant.community()), &pubkey_bytes)
         .await
     {
         Ok(true) => {
@@ -533,7 +533,7 @@ async fn dm_agents(
 ) -> Result<HashMap<Vec<u8>, (String, Vec<u8>)>, IngestError> {
     let policies = state
         .db
-        .get_agent_channel_policies(tenant.community(), pubkeys)
+        .get_agent_channel_policies(Scope::Home(tenant.community()), pubkeys)
         .await
         .map_err(|e| IngestError::Internal(format!("error: agent lookup: {e}")))?;
     Ok(policies
@@ -1790,7 +1790,7 @@ mod postgres_tests {
         }
         let host = format!("workflow-cas-{}.example", Uuid::new_v4().simple());
         let community = db
-            .ensure_configured_community(&host)
+            .ensure_configured_community(Scope::Fleet, &host)
             .await
             .expect("create workflow persistence test community")
             .id;

@@ -190,7 +190,7 @@ pub async fn resolve_report_decision_only(
     let resolved = state
         .db
         .resolve_report_decision_atomic(
-            community_id,
+            Scope::Home(community_id),
             report_id,
             terminal_status,
             audit_action,
@@ -285,7 +285,7 @@ pub async fn resolve_report_with_enforcement(
     let action_record = match state
         .db
         .claim_report_for_enforcement(
-            community_id,
+            Scope::Home(community_id),
             report_id,
             request_id,
             actor_pubkey,
@@ -424,13 +424,13 @@ async fn drive_enforcement(
         if rec.state == "pending" {
             let advanced = state
                 .db
-                .begin_enforcing_action(action_id)
+                .begin_enforcing_action(Scope::Fleet, action_id)
                 .await
                 .map_err(ResolutionError::from)?;
             if !advanced {
                 rec = state
                     .db
-                    .get_admin_action(action_id)
+                    .get_admin_action(Scope::Fleet, action_id)
                     .await
                     .map_err(ResolutionError::from)?
                     .ok_or_else(|| {
@@ -441,7 +441,7 @@ async fn drive_enforcement(
             // Re-read the updated record so step_marker check below is correct.
             rec = state
                 .db
-                .get_admin_action(action_id)
+                .get_admin_action(Scope::Fleet, action_id)
                 .await
                 .map_err(ResolutionError::from)?
                 .ok_or_else(|| {
@@ -464,7 +464,7 @@ async fn drive_enforcement(
                 let lease_until = chrono::Utc::now() + chrono::Duration::seconds(60);
                 let lease = state
                     .db
-                    .acquire_admin_action_lease(action_id, lease_until)
+                    .acquire_admin_action_lease(Scope::Fleet, action_id, lease_until)
                     .await
                     .map_err(ResolutionError::from)?;
 
@@ -485,7 +485,7 @@ async fn drive_enforcement(
                         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                         rec = state
                             .db
-                            .get_admin_action(action_id)
+                            .get_admin_action(Scope::Fleet, action_id)
                             .await
                             .map_err(ResolutionError::from)?
                             .ok_or_else(|| {
@@ -499,7 +499,7 @@ async fn drive_enforcement(
                         // Action reached a terminal state concurrently. Reload.
                         rec = state
                             .db
-                            .get_admin_action(action_id)
+                            .get_admin_action(Scope::Fleet, action_id)
                             .await
                             .map_err(ResolutionError::from)?
                             .ok_or_else(|| {
@@ -536,7 +536,7 @@ async fn drive_enforcement(
             if let Err(e) = &mutation_result {
                 match state
                     .db
-                    .record_action_failure(action_id, lease_token, &e.to_string())
+                    .record_action_failure(Scope::Fleet, action_id, lease_token, &e.to_string())
                     .await
                 {
                     Ok(true) => {}
@@ -560,7 +560,7 @@ async fn drive_enforcement(
             if held_lease.is_none() {
                 let _ = state
                     .db
-                    .release_admin_action_lease(action_id, lease_token)
+                    .release_admin_action_lease(Scope::Fleet, action_id, lease_token)
                     .await;
             }
 
@@ -571,7 +571,7 @@ async fn drive_enforcement(
                     // convergence point below (after the is_none block).
                     rec = state
                         .db
-                        .get_admin_action(action_id)
+                        .get_admin_action(Scope::Fleet, action_id)
                         .await
                         .map_err(ResolutionError::from)?
                         .ok_or_else(|| {
@@ -701,8 +701,8 @@ async fn drive_enforcement(
         let finalized = state
             .db
             .finalize_action_success(
+                Scope::Home(community_id),
                 action_id,
-                community_id,
                 report_id,
                 "resolved",
                 actor_pubkey,
@@ -719,7 +719,7 @@ async fn drive_enforcement(
         if !finalized {
             rec = state
                 .db
-                .get_admin_action(action_id)
+                .get_admin_action(Scope::Fleet, action_id)
                 .await
                 .map_err(ResolutionError::from)?
                 .ok_or_else(|| {
@@ -778,9 +778,9 @@ async fn run_atomic_mutation(
             state
                 .db
                 .execute_ban_with_marker(
+                    Scope::Home(ctx.community_id),
                     action_id,
                     lease_token,
-                    ctx.community_id,
                     target,
                     ctx.actor_pubkey,
                     ctx.reason,
@@ -798,9 +798,9 @@ async fn run_atomic_mutation(
             state
                 .db
                 .execute_timeout_with_marker(
+                    Scope::Home(ctx.community_id),
                     action_id,
                     lease_token,
-                    ctx.community_id,
                     target,
                     ctx.actor_pubkey,
                     until,
@@ -819,10 +819,9 @@ async fn run_atomic_mutation(
             match state
                 .db
                 .execute_kick_with_marker(
+                    Scope::Channel(ctx.community_id, ch),
                     action_id,
                     lease_token,
-                    ctx.community_id,
-                    ch,
                     target,
                     ctx.actor_pubkey,
                 )
@@ -850,9 +849,9 @@ async fn run_atomic_mutation(
             let (committed, pin_list) = state
                 .db
                 .execute_delete_with_marker(
+                    Scope::Community(ctx.community_id),
                     action_id,
                     lease_token,
-                    ctx.community_id,
                     target,
                     parent_id.as_deref(),
                     root_id.as_deref(),
@@ -887,7 +886,7 @@ async fn run_atomic_mutation(
             // will take over after expiry).
             let rec = state
                 .db
-                .get_admin_action(action_id)
+                .get_admin_action(Scope::Fleet, action_id)
                 .await
                 .map_err(|e| anyhow::anyhow!("classify mutation result: {e}"))?;
             match rec {

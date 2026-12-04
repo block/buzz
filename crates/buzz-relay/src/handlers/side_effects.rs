@@ -461,7 +461,7 @@ pub(crate) async fn authorized_standard_deletion_target(
     let authorized = author == actor
         || state
             .db
-            .is_agent_owner(tenant.community(), &author, actor)
+            .is_agent_owner(Scope::Home(tenant.community()), &author, actor)
             .await?;
     Ok(authorized.then_some(target))
 }
@@ -503,7 +503,7 @@ async fn may_delete_channel_event(
         actor,
     ) || state
         .db
-        .is_agent_owner(tenant.community(), author, actor)
+        .is_agent_owner(Scope::Home(tenant.community()), author, actor)
         .await?)
 }
 
@@ -543,7 +543,11 @@ pub async fn validate_standard_deletion_event(
         if target_pubkey_bytes != actor_bytes
             && !state
                 .db
-                .is_agent_owner(tenant.community(), &target_pubkey_bytes, &actor_bytes)
+                .is_agent_owner(
+                    Scope::Home(tenant.community()),
+                    &target_pubkey_bytes,
+                    &actor_bytes,
+                )
                 .await?
         {
             return Err(anyhow::anyhow!(DELETION_TARGET_DENIED));
@@ -635,7 +639,7 @@ async fn actor_owns_any_owner_agent(
     for owner in members.iter().filter(|m| m.role == "owner") {
         if state
             .db
-            .is_agent_owner(community_id, &owner.pubkey, actor_bytes)
+            .is_agent_owner(Scope::Home(community_id), &owner.pubkey, actor_bytes)
             .await?
         {
             return Ok(true);
@@ -677,7 +681,7 @@ pub async fn validate_admin_event(
         for member in members {
             if let Some((policy, owner)) = state
                 .db
-                .get_agent_channel_policy(tenant.community(), &member)
+                .get_agent_channel_policy(Scope::Home(tenant.community()), &member)
                 .await?
             {
                 channel_authz::decide_channel_add_policy(&policy, owner.as_deref(), &actor_bytes)?;
@@ -715,11 +719,15 @@ pub async fn validate_admin_event(
         if target != actor_bytes
             && !state
                 .db
-                .is_agent_owner(tenant.community(), &target, &actor_bytes)
+                .is_agent_owner(Scope::Home(tenant.community()), &target, &actor_bytes)
                 .await?
             && !state
                 .db
-                .may_remove_agent_from_dm(tenant.community(), channel_id, &target, &actor_bytes)
+                .may_remove_agent_from_dm(
+                    Scope::Channel(tenant.community(), channel_id),
+                    &target,
+                    &actor_bytes,
+                )
                 .await?
         {
             return Err(anyhow::anyhow!(DM_MEMBERSHIP_REFUSAL));
@@ -750,7 +758,11 @@ pub async fn validate_admin_event(
                         if channel.channel_type == "dm"
                             || state
                                 .db
-                                .is_agent_owner(tenant.community(), &target_pubkey, &actor_bytes)
+                                .is_agent_owner(
+                                    Scope::Home(tenant.community()),
+                                    &target_pubkey,
+                                    &actor_bytes,
+                                )
                                 .await?
                         {
                             Ok(())
@@ -875,7 +887,7 @@ pub async fn validate_admin_event(
             if sets_auto_join {
                 let relay_role = state
                     .db
-                    .get_relay_member(tenant.community(), &event.pubkey.to_hex())
+                    .get_relay_member(Scope::Home(tenant.community()), &event.pubkey.to_hex())
                     .await?
                     .map(|m| m.role);
                 if !matches!(relay_role.as_deref(), Some("owner" | "admin")) {
@@ -1782,7 +1794,7 @@ async fn handle_agent_profile(
     let pubkey_bytes = event.pubkey.to_bytes().to_vec();
     if state
         .db
-        .ensure_user(tenant.community(), &pubkey_bytes)
+        .ensure_user(Scope::Home(tenant.community()), &pubkey_bytes)
         .await?
     {
         metrics::counter!(
@@ -1793,7 +1805,7 @@ async fn handle_agent_profile(
     }
     state
         .db
-        .set_channel_add_policy(tenant.community(), &pubkey_bytes, policy)
+        .set_channel_add_policy(Scope::Home(tenant.community()), &pubkey_bytes, policy)
         .await?;
 
     info!(pubkey = %hex::encode(&pubkey_bytes), policy, "kind:10100 channel_add_policy updated");
@@ -1840,7 +1852,7 @@ async fn handle_kind0_profile(
 
     if state
         .db
-        .ensure_user(tenant.community(), &pubkey_bytes)
+        .ensure_user(Scope::Home(tenant.community()), &pubkey_bytes)
         .await?
     {
         metrics::counter!(
@@ -1857,7 +1869,7 @@ async fn handle_kind0_profile(
     let result = state
         .db
         .update_user_profile(
-            tenant.community(),
+            Scope::Home(tenant.community()),
             &pubkey_bytes,
             Some(display_name),
             Some(avatar_url),
@@ -1874,7 +1886,7 @@ async fn handle_kind0_profile(
             state
                 .db
                 .update_user_profile(
-                    tenant.community(),
+                    Scope::Home(tenant.community()),
                     &pubkey_bytes,
                     Some(display_name),
                     Some(avatar_url),
@@ -1990,7 +2002,7 @@ pub(crate) async fn validate_put_user(
         .collect();
     let policies = state
         .db
-        .get_agent_channel_policies(tenant.community(), &policy_keys)
+        .get_agent_channel_policies(Scope::Home(tenant.community()), &policy_keys)
         .await?;
 
     // Authorization policy — visibility gate, elevated-grant gate,
@@ -3118,13 +3130,13 @@ async fn finish_default_channel_joins(
         Some(_) => {
             state
                 .db
-                .pending_default_channel_join_routed(tenant.community(), pubkey_hex)
+                .pending_default_channel_join_routed(Scope::Home(tenant.community()), pubkey_hex)
                 .await?
         }
         None => {
             state
                 .db
-                .pending_default_channel_join(tenant.community(), pubkey_hex)
+                .pending_default_channel_join(Scope::Home(tenant.community()), pubkey_hex)
                 .await?
         }
     };
@@ -3142,7 +3154,7 @@ async fn finish_default_channel_joins(
     if let Some(actor) = actor.as_deref().filter(|actor| *actor != pubkey.as_slice()) {
         if let Some((policy, owner)) = state
             .db
-            .get_agent_channel_policy(tenant.community(), &pubkey)
+            .get_agent_channel_policy(Scope::Home(tenant.community()), &pubkey)
             .await?
         {
             if let Err(denied) =
@@ -3151,7 +3163,11 @@ async fn finish_default_channel_joins(
                 info!(member = %pubkey_hex, error = %denied, "default-channel add refused by member policy");
                 state
                     .db
-                    .finish_default_channel_join(tenant.community(), pubkey_hex, admission.token)
+                    .finish_default_channel_join(
+                        Scope::Home(tenant.community()),
+                        pubkey_hex,
+                        admission.token,
+                    )
                     .await?;
                 return Ok(());
             }
@@ -3187,7 +3203,7 @@ async fn finish_default_channel_joins(
     }
     state
         .db
-        .finish_default_channel_join(tenant.community(), pubkey_hex, admission.token)
+        .finish_default_channel_join(Scope::Home(tenant.community()), pubkey_hex, admission.token)
         .await?;
     Ok(())
 }
@@ -4087,45 +4103,48 @@ pub(crate) async fn handle_git_repo_announcement_inner(
     // concurrency (create-only `put_pointer(IfNoneMatchStar)`; a `LostRace` on
     // the same empty digest is success, a different non-empty pointer is a
     // hard error). So re-announce *ensures* the pointer rather than assuming it.
-    let outcome =
-        if let Some(existing_owner) = state.db.repo_name_owner(community, &repo_id).await? {
-            if existing_owner != owner_hex {
+    let outcome = if let Some(existing_owner) = state
+        .db
+        .repo_name_owner(Scope::Home(community), &repo_id)
+        .await?
+    {
+        if existing_owner != owner_hex {
+            return Err(anyhow::anyhow!(
+                "repo name '{repo_id}' already taken by another owner"
+            ));
+        }
+        // Same owner: the reservation already exists (this attempt did not
+        // create it), so it must never be rolled back by this attempt, and the
+        // per-pubkey quota is unchanged (re-announce never grows the count).
+        ReserveOutcome::AlreadyOwned
+    } else {
+        // Not yet owned by anyone we saw: enforce the per-pubkey quota, then
+        // claim the name atomically. The `ON CONFLICT` guard resolves a
+        // concurrent announce even though the peek above missed it —
+        // `Reserved` means *this attempt* won the insert, `AlreadyOwned` means
+        // a same-owner sibling won it, `TakenByOther` is a cross-owner
+        // collision.
+        let limit = state.config.git_max_repos_per_pubkey as i64;
+        let owned = state
+            .db
+            .count_repos_for_owner(Scope::Home(community), &owner_hex)
+            .await?;
+        if owned >= limit {
+            return Err(anyhow::anyhow!("repo limit exceeded: {owned} >= {limit}"));
+        }
+        match state
+            .db
+            .reserve_repo_name(Scope::Home(community), &repo_id, &owner_hex)
+            .await?
+        {
+            outcome @ (ReserveOutcome::Reserved | ReserveOutcome::AlreadyOwned) => outcome,
+            ReserveOutcome::TakenByOther => {
                 return Err(anyhow::anyhow!(
                     "repo name '{repo_id}' already taken by another owner"
                 ));
             }
-            // Same owner: the reservation already exists (this attempt did not
-            // create it), so it must never be rolled back by this attempt, and the
-            // per-pubkey quota is unchanged (re-announce never grows the count).
-            ReserveOutcome::AlreadyOwned
-        } else {
-            // Not yet owned by anyone we saw: enforce the per-pubkey quota, then
-            // claim the name atomically. The `ON CONFLICT` guard resolves a
-            // concurrent announce even though the peek above missed it —
-            // `Reserved` means *this attempt* won the insert, `AlreadyOwned` means
-            // a same-owner sibling won it, `TakenByOther` is a cross-owner
-            // collision.
-            let limit = state.config.git_max_repos_per_pubkey as i64;
-            let owned = state
-                .db
-                .count_repos_for_owner(community, &owner_hex)
-                .await?;
-            if owned >= limit {
-                return Err(anyhow::anyhow!("repo limit exceeded: {owned} >= {limit}"));
-            }
-            match state
-                .db
-                .reserve_repo_name(community, &repo_id, &owner_hex)
-                .await?
-            {
-                outcome @ (ReserveOutcome::Reserved | ReserveOutcome::AlreadyOwned) => outcome,
-                ReserveOutcome::TakenByOther => {
-                    return Err(anyhow::anyhow!(
-                        "repo name '{repo_id}' already taken by another owner"
-                    ));
-                }
-            }
-        };
+        }
+    };
 
     // Only a genuinely fresh claim by *this* attempt may be rolled back on a
     // pointer failure. An `AlreadyOwned` outcome means the row is owned by some
@@ -4197,7 +4216,7 @@ pub(crate) async fn handle_git_repo_announcement_inner(
         if reserved_by_this_attempt {
             if let Err(release_err) = state
                 .db
-                .release_repo_name(community, &repo_id, &owner_hex)
+                .release_repo_name(Scope::Home(community), &repo_id, &owner_hex)
                 .await
             {
                 warn!(
@@ -4411,7 +4430,11 @@ async fn emit_initial_ref_state(
         .map_err(|e| anyhow::anyhow!("build_ref_state_event: {e}"))?;
     let (stored, was_inserted) = state
         .db
-        .insert_event_with_serving_write_guard(lease, &event, None)
+        .insert_event_with_serving_write_guard(
+            buzz_db::Scope::Home(lease.community_id),
+            lease,
+            &event,
+        )
         .await
         .map_err(|e| anyhow::anyhow!("insert kind:30618: {e}"))?;
     if was_inserted {
@@ -4714,7 +4737,10 @@ pub async fn publish_nipia_archival_list(
     // replacing it. Rebuild from canonical state on rejection so an older snapshot
     // can never strand the final archive set.
     for _ in 0..MAX_REPLACEMENT_ATTEMPTS {
-        let archived = state.db.list_archived(tenant.community()).await?;
+        let archived = state
+            .db
+            .list_archived(Scope::Home(tenant.community()))
+            .await?;
         // Test-only barrier: lets a test hold a stale publisher here — after it
         // has read canonical state, before it replaces the head — so the
         // stale-read/late-write ordering the drift check must catch is
@@ -4762,7 +4788,10 @@ pub async fn publish_nipia_archival_list(
             continue;
         }
 
-        let current_archived = state.db.list_archived(tenant.community()).await?;
+        let current_archived = state
+            .db
+            .list_archived(Scope::Home(tenant.community()))
+            .await?;
         let snapshot_is_current =
             archived
                 .iter()

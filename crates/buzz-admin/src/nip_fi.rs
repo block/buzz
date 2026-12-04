@@ -8,6 +8,7 @@
 
 use anyhow::{Context, Result};
 use buzz_auth::ProvisionBindingPolicy;
+use buzz_db::Scope;
 use buzz_db::{Db, NipFiUnbind};
 use clap::Subcommand;
 use serde::Serialize;
@@ -123,7 +124,12 @@ pub(crate) async fn backfill(db: &Db, policy: &ProvisionBindingPolicy) -> Result
     let mut after = String::new();
     loop {
         let page = db
-            .list_unbound_nip_fi_communities(policy.host_suffix(), &after, BACKFILL_PAGE)
+            .list_unbound_nip_fi_communities(
+                Scope::Fleet,
+                policy.host_suffix(),
+                &after,
+                BACKFILL_PAGE,
+            )
             .await?;
         let Some(last) = page.last() else { break };
         after.clone_from(&last.host);
@@ -133,7 +139,7 @@ pub(crate) async fn backfill(db: &Db, policy: &ProvisionBindingPolicy) -> Result
             .map(|community| community.id)
             .collect();
         rows_bound += db
-            .bind_nip_fi_issuers_to_active(&bindable, policy.authorized_issuers())
+            .bind_nip_fi_issuers_to_active(Scope::Fleet, &bindable, policy.authorized_issuers())
             .await?;
     }
 
@@ -141,7 +147,12 @@ pub(crate) async fn backfill(db: &Db, policy: &ProvisionBindingPolicy) -> Result
     let mut after = String::new();
     loop {
         let page = db
-            .list_unbound_nip_fi_communities(policy.host_suffix(), &after, BACKFILL_PAGE)
+            .list_unbound_nip_fi_communities(
+                Scope::Fleet,
+                policy.host_suffix(),
+                &after,
+                BACKFILL_PAGE,
+            )
             .await?;
         let Some(last) = page.last() else { break };
         after.clone_from(&last.host);
@@ -158,11 +169,11 @@ async fn bind(db: &Db, policy: &ProvisionBindingPolicy, host: &str, issuer: &str
     let host = normalize_host_authority(host).map_err(anyhow::Error::msg)?;
     policy.check_bind(&host, issuer)?;
     let community = db
-        .lookup_community_by_host_for_management(&host)
+        .lookup_community_by_host_for_management(Scope::Fleet, &host)
         .await?
         .context("no community has this host")?;
     let inserted = db
-        .bind_nip_fi_issuers(community.id, &[issuer.to_string()])
+        .bind_nip_fi_issuers(Scope::Home(community.id), &[issuer.to_string()])
         .await?;
     Ok(json!({"host": community.host, "issuer": issuer, "bound": inserted > 0}))
 }
@@ -178,12 +189,12 @@ async fn unbind(
 ) -> Result<Value> {
     let host = normalize_host_authority(host).map_err(anyhow::Error::msg)?;
     let community = db
-        .lookup_community_by_host_for_management(&host)
+        .lookup_community_by_host_for_management(Scope::Fleet, &host)
         .await?
         .context("no community has this host")?;
     let allow_last = policy.is_some_and(|policy| !policy.is_bindable(&community.host));
     let removed = match db
-        .unbind_nip_fi_issuer(community.id, issuer, allow_last)
+        .unbind_nip_fi_issuer(Scope::Home(community.id), issuer, allow_last)
         .await?
     {
         NipFiUnbind::Removed => true,
@@ -331,7 +342,7 @@ mod postgres_tests {
     }
 
     async fn issuers(db: &Db, host: &str) -> Vec<String> {
-        db.lookup_nip_fi_binding_by_host(host)
+        db.lookup_nip_fi_binding_by_host(Scope::Fleet, host)
             .await
             .expect("lookup")
             .expect("community")
@@ -348,7 +359,9 @@ mod postgres_tests {
         let reserved = format!("cmd.{suffix}");
         let nested = format!("a.b.{suffix}");
         for host in [&bindable, &reserved, &nested] {
-            db.ensure_configured_community(host).await.expect("seed");
+            db.ensure_configured_community(Scope::Fleet, host)
+                .await
+                .expect("seed");
         }
 
         let report = backfill(&db, &policy).await.expect("backfill");
@@ -380,11 +393,11 @@ mod postgres_tests {
         let deleting = format!("deleting.{suffix}");
         let control = format!("control.{suffix}");
         let deleting_id = db
-            .ensure_configured_community(&deleting)
+            .ensure_configured_community(Scope::Fleet, &deleting)
             .await
             .expect("seed")
             .id;
-        db.ensure_configured_community(&control)
+        db.ensure_configured_community(Scope::Fleet, &control)
             .await
             .expect("seed");
         quiesce(deleting_id).await;
@@ -406,8 +419,12 @@ mod postgres_tests {
         let policy = policy(&suffix);
         let nested = format!("a.b.{suffix}");
         let host = format!("acme.{suffix}");
-        db.ensure_configured_community(&nested).await.expect("seed");
-        db.ensure_configured_community(&host).await.expect("seed");
+        db.ensure_configured_community(Scope::Fleet, &nested)
+            .await
+            .expect("seed");
+        db.ensure_configured_community(Scope::Fleet, &host)
+            .await
+            .expect("seed");
 
         let refused = bind(&db, &policy, &nested, ISS)
             .await
@@ -429,9 +446,13 @@ mod postgres_tests {
 
         // A reserved host's binding must be removable, since startup refuses it.
         let reserved = format!("cmd.{suffix}");
-        db.ensure_configured_community_with_nip_fi_issuers(&reserved, &[ISS.to_string()])
-            .await
-            .expect("seed raw reserved binding");
+        db.ensure_configured_community_with_nip_fi_issuers(
+            Scope::Fleet,
+            &reserved,
+            &[ISS.to_string()],
+        )
+        .await
+        .expect("seed raw reserved binding");
         unbind(&db, Some(&policy), &reserved, ISS)
             .await
             .expect("unbind a reserved host's last issuer");

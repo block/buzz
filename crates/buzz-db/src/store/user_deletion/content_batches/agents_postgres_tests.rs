@@ -28,12 +28,12 @@ async fn owned_agents_share_bounded_batches_and_preserve_other_owners_and_commun
         .unwrap();
     let db = Db::from_pool(pool.clone());
     let a = db
-        .ensure_configured_community("agent-content-a.example")
+        .ensure_configured_community(Scope::Fleet, "agent-content-a.example")
         .await
         .unwrap()
         .id;
     let b = db
-        .ensure_configured_community("agent-content-b.example")
+        .ensure_configured_community(Scope::Fleet, "agent-content-b.example")
         .await
         .unwrap()
         .id;
@@ -54,7 +54,7 @@ async fn owned_agents_share_bounded_batches_and_preserve_other_owners_and_commun
     ];
     for community in [a, b] {
         for author in authors {
-            db.ensure_user(community, author.public_key().as_bytes())
+            db.ensure_user(Scope::Home(community), author.public_key().as_bytes())
                 .await
                 .unwrap();
         }
@@ -389,12 +389,12 @@ async fn target_discovery_handles_no_agents_and_rejects_overflow_without_output(
         .unwrap();
     let db = Db::from_pool(pool.clone());
     let community = db
-        .ensure_configured_community("agent-content-limit.example")
+        .ensure_configured_community(Scope::Fleet, "agent-content-limit.example")
         .await
         .unwrap()
         .id;
     let alice = Keys::generate();
-    db.ensure_user(community, alice.public_key().as_bytes())
+    db.ensure_user(Scope::Home(community), alice.public_key().as_bytes())
         .await
         .unwrap();
     let options = ContentBatchOptions {

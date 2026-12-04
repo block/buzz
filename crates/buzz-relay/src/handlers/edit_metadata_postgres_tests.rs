@@ -408,7 +408,7 @@ async fn auto_join_is_relay_admin_only_and_advertised_while_effective() {
     state
         .db
         .add_relay_member(
-            tenant.community(),
+            Scope::Home(tenant.community()),
             &admin.public_key().to_hex(),
             "admin",
             None,
@@ -546,7 +546,7 @@ async fn auto_join_is_relay_admin_only_and_advertised_while_effective() {
     state
         .db
         .add_relay_member(
-            tenant.community(),
+            Scope::Home(tenant.community()),
             &owner.public_key().to_hex(),
             "owner",
             None,
@@ -659,7 +659,7 @@ async fn every_default_channel_is_listed() {
     state
         .db
         .add_relay_member(
-            tenant.community(),
+            Scope::Home(tenant.community()),
             &admin.public_key().to_hex(),
             "admin",
             None,
@@ -859,14 +859,17 @@ async fn seed_agent(
     for user in [agent, owner] {
         state
             .db
-            .ensure_user(tenant.community(), user.public_key().to_bytes().as_slice())
+            .ensure_user(
+                Scope::Home(tenant.community()),
+                user.public_key().to_bytes().as_slice(),
+            )
             .await
             .expect("ensure user");
     }
     assert!(state
         .db
         .set_agent_owner(
-            tenant.community(),
+            Scope::Home(tenant.community()),
             agent.public_key().to_bytes().as_slice(),
             owner.public_key().to_bytes().as_slice(),
         )

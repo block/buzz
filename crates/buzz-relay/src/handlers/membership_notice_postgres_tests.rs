@@ -30,7 +30,7 @@ async fn fixture() -> (Arc<AppState>, TenantContext) {
     let host = format!("membership-notices-{}.local", Uuid::new_v4().simple());
     let community = state
         .db
-        .ensure_configured_community(&host)
+        .ensure_configured_community(Scope::Fleet, &host)
         .await
         .expect("ensure community")
         .id;

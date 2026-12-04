@@ -2170,7 +2170,8 @@ impl AppState {
     ) -> Result<bool, buzz_db::DbError> {
         self.community_active
             .get(community_id, || {
-                self.db.is_community_active_read_at(community_id)
+                self.db
+                    .is_community_active_read_at(Scope::Home(community_id))
             })
             .await
     }
@@ -2188,7 +2189,7 @@ impl AppState {
         self.restriction_cache
             .get((community_id, pubkey.to_vec()), || {
                 self.db
-                    .moderation_restriction_state_read_at(community_id, pubkey)
+                    .moderation_restriction_state_read_at(Scope::Home(community_id), pubkey)
             })
             .await
     }
@@ -2441,7 +2442,7 @@ impl AppState {
     ) -> Result<usize, String> {
         let agents = self
             .db
-            .list_agents_for_owner(tenant.community(), owner)
+            .list_agents_for_owner(Scope::Home(tenant.community()), owner)
             .await
             .map_err(|e| e.to_string())?;
         Ok(agents
@@ -2553,7 +2554,7 @@ impl AppState {
     ) -> anyhow::Result<usize> {
         let closed = self
             .db
-            .with_community_archive_fence(tenant.community(), archived_at, || {
+            .with_community_archive_fence(Scope::Home(tenant.community()), archived_at, || {
                 self.community_connections
                     .disconnect_archived_community(tenant.community())
             })
@@ -2663,7 +2664,7 @@ impl AppState {
         match archived_at {
             Some(archived_at) => {
                 self.db
-                    .with_community_archive_fence(community_id, archived_at, || {
+                    .with_community_archive_fence(Scope::Home(community_id), archived_at, || {
                         self.community_connections
                             .disconnect_archived_community(community_id)
                     })
@@ -2691,7 +2692,7 @@ impl AppState {
         community_id: CommunityId,
     ) -> Result<Option<usize>, buzz_db::DbError> {
         self.db
-            .with_inactive_community_fence(community_id, |archived_at| {
+            .with_inactive_community_fence(Scope::Home(community_id), |archived_at| {
                 if archived_at.is_some() {
                     self.community_connections
                         .disconnect_archived_community(community_id)
@@ -2716,7 +2717,7 @@ impl AppState {
                 if mode.evaluates() {
                     let policy = match tokio::time::timeout(
                         crate::nip_fi_policy::POLICY_READ_BUDGET,
-                        self.db.community_auth_policy(community_id),
+                        self.db.community_auth_policy(Scope::Home(community_id)),
                     )
                     .await
                     {
@@ -2761,7 +2762,7 @@ impl AppState {
                         metrics::counter!("buzz_community_auth_policy_disconnects_total").increment(closed as u64);
                         return Ok(closed);
                     }
-                } else if self.db.is_community_active(community_id).await? {
+                } else if self.db.is_community_active(Scope::Home(community_id)).await? {
                     // Off and repair mode retain their existing lifecycle-only behavior.
                     return Ok(0);
                 }
@@ -4187,7 +4188,7 @@ pub(crate) mod tests {
             let host = format!("pool-wait-{}.local", Uuid::new_v4());
             let community = state
                 .db
-                .ensure_configured_community(&host)
+                .ensure_configured_community(Scope::Fleet, &host)
                 .await
                 .unwrap()
                 .id;
@@ -4309,7 +4310,12 @@ pub(crate) mod tests {
             let community = |label: &str| {
                 let db = state.db.clone();
                 let host = format!("{label}-{}.local", Uuid::new_v4());
-                async move { db.ensure_configured_community(&host).await.unwrap().id }
+                async move {
+                    db.ensure_configured_community(Scope::Fleet, &host)
+                        .await
+                        .unwrap()
+                        .id
+                }
             };
 
             let applied = community("archive-applied").await;
@@ -4365,7 +4371,10 @@ pub(crate) mod tests {
             let admin = sqlx::PgPool::connect(&database_url).await.unwrap();
             let community = state
                 .db
-                .ensure_configured_community(&format!("open-set-sf-{}.local", Uuid::new_v4()))
+                .ensure_configured_community(
+                    Scope::Fleet,
+                    &format!("open-set-sf-{}.local", Uuid::new_v4()),
+                )
                 .await
                 .unwrap()
                 .id;
@@ -4506,7 +4515,10 @@ pub(crate) mod tests {
             let pool = sqlx::PgPool::connect(&database_url).await.unwrap();
             let community = writer_pod
                 .db
-                .ensure_configured_community(&format!("open-set-{}.local", Uuid::new_v4()))
+                .ensure_configured_community(
+                    Scope::Fleet,
+                    &format!("open-set-{}.local", Uuid::new_v4()),
+                )
                 .await
                 .unwrap()
                 .id;

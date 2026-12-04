@@ -138,7 +138,10 @@ mod postgres_tests {
             .unwrap();
         let db = Db::from_pool(pool.clone());
         let community = db
-            .ensure_configured_community(&format!("mvcc-{}.local", uuid::Uuid::new_v4().simple()))
+            .ensure_configured_community(
+                Scope::Fleet,
+                &format!("mvcc-{}.local", uuid::Uuid::new_v4().simple()),
+            )
             .await
             .unwrap()
             .id;
@@ -243,7 +246,10 @@ mod postgres_tests {
             .unwrap();
         let db = Db::from_pool(pool.clone());
         let community = db
-            .ensure_configured_community(&format!("bytes-{}.local", uuid::Uuid::new_v4().simple()))
+            .ensure_configured_community(
+                Scope::Fleet,
+                &format!("bytes-{}.local", uuid::Uuid::new_v4().simple()),
+            )
             .await
             .unwrap()
             .id;

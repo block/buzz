@@ -13,14 +13,17 @@ pub(super) async fn setup() -> (Db, CommunityId, Uuid, Keys, Keys) {
         .unwrap();
     let db = Db::from_pool(pool);
     let community = db
-        .ensure_configured_community(&format!("content-scrub-{}.example", Uuid::new_v4()))
+        .ensure_configured_community(
+            Scope::Fleet,
+            &format!("content-scrub-{}.example", Uuid::new_v4()),
+        )
         .await
         .unwrap()
         .id;
     let alice = Keys::generate();
     let bob = Keys::generate();
     for k in [&alice, &bob] {
-        db.ensure_user(community, k.public_key().as_bytes())
+        db.ensure_user(Scope::Home(community), k.public_key().as_bytes())
             .await
             .unwrap();
     }

@@ -2,6 +2,7 @@
 use super::ingest::IngestError;
 use crate::{api::media_access::MediaReadMode, state::AppState};
 use buzz_core::TenantContext;
+use buzz_db::Scope;
 use nostr::Event;
 
 pub(crate) async fn validate_media_references(
@@ -36,7 +37,10 @@ pub(crate) async fn validate_media_references(
             // publication boundary batch for accepted shadow events.
             if state
                 .db
-                .record_media_publications(tenant.community(), hashes.into_iter().collect())
+                .record_media_publications(
+                    Scope::Home(tenant.community()),
+                    hashes.into_iter().collect(),
+                )
                 .await
                 .is_err()
             {
@@ -70,7 +74,7 @@ pub(crate) async fn validate_media_references(
             let access = state
                 .db
                 .media_access(
-                    tenant.community(),
+                    Scope::Community(tenant.community()),
                     hash,
                     &meta.ext,
                     &base,
@@ -118,7 +122,10 @@ pub(crate) async fn validate_media_references(
     if !hashes.is_empty()
         && state
             .db
-            .record_media_publications(tenant.community(), hashes.into_iter().collect())
+            .record_media_publications(
+                Scope::Home(tenant.community()),
+                hashes.into_iter().collect(),
+            )
             .await
             .is_err()
     {
