@@ -338,7 +338,10 @@ async fn member_snapshot_event_floor_rejects_old_and_accepts_fresh() {
         now - chrono::Duration::seconds(CREATED_AT_FLOOR_SECS + 60),
     );
     let mut snapshot = db
-        .lock_member_snapshot(community, channel, &keys.public_key().to_bytes())
+        .lock_member_snapshot(
+            Scope::Channel(community, channel),
+            &keys.public_key().to_bytes(),
+        )
         .await
         .expect("snapshot");
     rejected(snapshot.replace_member_event(&old).await);

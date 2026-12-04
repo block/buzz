@@ -687,9 +687,13 @@ mod postgres_tests {
         crate::event::insert_event(pool, community, &event, channel_id)
             .await
             .expect("insert feed event");
-        crate::runtime::insert_mentions(pool, community, &event, channel_id)
-            .await
-            .expect("insert mentions");
+        crate::runtime::insert_mentions(
+            pool,
+            crate::Scope::channel_or_home(community, channel_id),
+            &event,
+        )
+        .await
+        .expect("insert mentions");
         event
     }
 

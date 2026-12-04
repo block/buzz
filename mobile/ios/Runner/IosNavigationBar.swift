@@ -172,6 +172,7 @@ private final class IosNavigationBarView: NSObject, FlutterPlatformView {
   private var titleInsetLeft: CGFloat = 0
   private var titleInsetRight: CGFloat = 0
   private var leadingTitleRowTop: CGFloat?
+  private var compactTitleClearance: CGFloat?
   private var leadingTitleTopPadding: CGFloat = 24
   private var alignCollapsedTitleToLeading = false
   private var alwaysFrosted = false
@@ -374,7 +375,13 @@ private final class IosNavigationBarView: NSObject, FlutterPlatformView {
         let rightEdge = container.bounds.width - titleInsetRight - 20 - trailingWidth
         availableWidth = max(0, min(center - leftEdge, rightEdge - center) * 2 - 16)
       }
-      var size = title.sizeThatFits(CGSize(width: availableWidth, height: 44))
+      if let clearance = compactTitleClearance, title === compactTitleContainer, !alignCollapsedTitleToLeading {
+        availableWidth = min(availableWidth, max(0, titleWidth - 2 * clearance - 16))
+      }
+      // A hand-framed stack view's sizeThatFits returns its current bounds,
+      // so a zero-width first pass would stick. Measure the label instead.
+      let measured: UIView = title === compactTitleContainer ? compactTitle : title
+      var size = measured.sizeThatFits(CGSize(width: availableWidth, height: 44))
       size.width = min(size.width, availableWidth)
       title.frame = CGRect(x: alignCollapsedTitleToLeading
                            ? navigation.navigationBar.layoutMargins.left
@@ -530,6 +537,7 @@ private final class IosNavigationBarView: NSObject, FlutterPlatformView {
     paneTitle?.removeFromSuperview()
     paneTitle = nil
     leadingTitleRowTop = args["leadingTitleRowTop"] as? CGFloat
+    compactTitleClearance = args["compactTitleClearance"] as? CGFloat
     leadingTitleTopPadding = (args["leadingTitleTopPadding"] as? NSNumber)?.doubleValue ?? 24
     alignCollapsedTitleToLeading = args["alignCollapsedTitleToLeading"] as? Bool == true
     headerLeading?.removeFromSuperview()

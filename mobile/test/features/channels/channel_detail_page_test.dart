@@ -4,6 +4,11 @@ import 'package:buzz/shared/widgets/duo_toolbar.dart';
 import 'package:buzz/shared/widgets/buzz_action_tile.dart';
 import 'package:buzz/shared/widgets/ios_glass_navigation_button.dart';
 import 'package:buzz/features/activity/activity_page.dart';
+import 'package:buzz/features/activity/activity_provider.dart';
+import 'package:buzz/features/activity/feed_item.dart';
+import 'package:buzz/features/activity/inbox_item.dart';
+import 'package:buzz/features/channels/channels_page.dart';
+import 'package:buzz/features/home/home_page.dart';
 import 'package:buzz/shared/drafts/compose_drafts_provider.dart';
 import 'package:buzz/shared/widgets/ios_navigation_bar.dart';
 import 'package:buzz/shared/widgets/adaptive_conversation_pane.dart';
@@ -4051,6 +4056,194 @@ void main() {
       // Hidden, then back: displayed again, so it is read.
       expect(readState.state.isForcedUnread('msg:shown'), isFalse);
     });
+
+    testWidgets(
+      'Mark unread from the message sheet holds after it closes',
+      (tester) async {
+        final readState = _SynchronousReadStateNotifier(
+          const ReadStateState(
+            isReady: true,
+            pubkey: 'self',
+            contexts: {_channelId: 1200},
+            version: 0,
+          ),
+        );
+        final pane = ConversationPaneController();
+        addTearDown(pane.dispose);
+        await tester.pumpWidget(
+          _buildTestable(
+            messages: [
+              _textMsg(
+                id: threadIdRoot,
+                pubkey: 'alice',
+                content: 'Root',
+                createdAt: 1000,
+              ),
+              _textMsg(
+                id: threadIdR1,
+                pubkey: 'bob',
+                content: 'Answer',
+                createdAt: 1100,
+                extraTags: const [
+                  ['e', threadIdRoot, '', 'reply'],
+                ],
+              ),
+            ],
+            readStateNotifier: readState,
+            // On iOS the sheet opens on the root navigator, over the pane.
+            home: AdaptiveConversationPane(
+              controller: pane,
+              list: const SizedBox(),
+            ),
+          ),
+        );
+        pane.open(_channelId, (_) => ChannelDetailPage(channel: _testChannel));
+        await tester.pumpAndSettle();
+
+        Future<void> markUnread(Finder page, String text) async {
+          await tester.longPress(
+            find.descendant(of: page, matching: findRichText(text)),
+          );
+          await tester.pumpAndSettle();
+          await tester.tap(find.text('Mark unread'));
+          await tester.pumpAndSettle();
+          await tester.pump(const Duration(milliseconds: 300));
+        }
+
+        await markUnread(find.byType(ChannelDetailPage), 'Root');
+        expect(readState.state.isForcedUnread('msg:$threadIdRoot'), isTrue);
+
+        await tester.tap(
+          find.byKey(const ValueKey('thread-summary-$threadIdRoot')),
+        );
+        await tester.pumpAndSettle();
+        await markUnread(find.byType(ThreadDetailPage), 'Answer');
+        expect(readState.state.isForcedUnread('msg:$threadIdR1'), isTrue);
+      },
+      variant: TargetPlatformVariant({
+        TargetPlatform.android,
+        TargetPlatform.iOS,
+      }),
+    );
+
+    testWidgets(
+      'returning from full-screen Activity clears a mark on a displayed message',
+      (tester) async {
+        // Wide Android Home: Activity is a full-screen route that is not
+        // opaque, so the conversation under it stays mounted and ticking.
+        tester.view.devicePixelRatio = 1;
+        tester.view.physicalSize = const Size(1000, 760);
+        addTearDown(tester.view.resetDevicePixelRatio);
+        addTearDown(tester.view.resetPhysicalSize);
+        final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+        final inbox = _SeededInbox(const {});
+        final readState = _SynchronousReadStateNotifier(
+          ReadStateState(
+            isReady: true,
+            pubkey: 'self',
+            contexts: {_channelId: now},
+            version: 0,
+          ),
+        );
+        await tester.pumpWidget(
+          _buildTestable(
+            messages: [
+              for (var index = 0; index < 8; index++)
+                _textMsg(
+                  id: 'older$index',
+                  pubkey: 'carol',
+                  content: List.filled(8, 'Older message $index').join('\n\n'),
+                  createdAt: now - 70 + index,
+                ),
+              _textMsg(
+                id: 'shown',
+                pubkey: 'alice',
+                content: 'Back to this message',
+                createdAt: now - 50,
+                extraTags: const [
+                  ['p', 'self'],
+                ],
+              ),
+              for (var index = 0; index < 8; index++)
+                _textMsg(
+                  id: 'later$index',
+                  pubkey: 'alice',
+                  content: List.filled(8, 'Later message $index').join('\n\n'),
+                  createdAt: now - 40 + index,
+                ),
+            ],
+            readStateNotifier: readState,
+            inboxLocalState: inbox,
+            extraOverrides: [
+              inboxItemsProvider.overrideWithValue(
+                buildInboxItems([
+                  FeedItem(
+                    id: 'shown',
+                    kind: 9,
+                    pubkey: 'alice',
+                    content: 'Back to this message',
+                    createdAt: now - 50,
+                    channelId: _channelId,
+                    channelName: _testChannel.name,
+                    tags: const [
+                      ['p', 'self'],
+                    ],
+                    category: 'mention',
+                  ),
+                ]),
+              ),
+            ],
+            home: HomePage(
+              settingsPageBuilder: (_) => const SizedBox(),
+              onAgents: (_) {},
+              defaultAgentBuilder: (_) => const SizedBox(),
+              openBestieConversation: (_, _, _) async {},
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        ConversationPaneScope.maybeOf(
+          tester.element(find.byType(ChannelsPage)),
+        )!.open(_channelId, (_) => ChannelDetailPage(channel: _testChannel));
+        await tester.pumpAndSettle();
+        // Scrolled up, so catch-up at the live bottom can't clear the mark.
+        tester
+            .widget<ScrollablePositionedList>(
+              find.byKey(const ValueKey('channel-message-list')),
+            )
+            .itemScrollController!
+            .jumpTo(index: 8, alignment: 0.55);
+        await tester.pumpAndSettle();
+        await tester.pump(const Duration(milliseconds: 300));
+        final row = find.descendant(
+          of: find.byType(ChannelDetailPage),
+          matching: findRichText('Back to this message'),
+        );
+        expect(row.hitTestable(), findsOneWidget);
+
+        await tester.tap(find.byTooltip('Activity'));
+        await tester.pumpAndSettle();
+        await tester.longPress(find.byKey(const ValueKey('inbox-row-shown')));
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.descendant(
+            of: find.byType(BottomSheet),
+            matching: find.text('Mark unread'),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(inbox.state.unreadBaselines, contains('shown'));
+
+        Navigator.of(tester.element(find.byType(ActivityPage))).pop();
+        await tester.pumpAndSettle();
+        await tester.pump(const Duration(milliseconds: 300));
+        expect(row.hitTestable(), findsOneWidget);
+        // Displayed again after the trip, so the mark ends.
+        expect(inbox.state.unreadBaselines, isNot(contains('shown')));
+        expect(find.byTooltip('Activity, unread items'), findsNothing);
+      },
+      variant: const TargetPlatformVariant({TargetPlatform.android}),
+    );
 
     testWidgets('displaying a message ends its Inbox mark unread', (
       tester,
@@ -23623,6 +23816,17 @@ class _SynchronousReadStateNotifier extends ReadStateNotifier {
   /// Marks [contextId] unread on this device, as the message action does.
   void force(String contextId) =>
       _setForced({...state.forcedUnreadContexts, contextId: _channelId});
+
+  @override
+  bool markContextUnread(
+    String contextId, {
+    required String channelId,
+    String? threadRootId,
+    bool channelCatchUp = false,
+  }) {
+    force(contextId);
+    return true;
+  }
 
   void _setForced(Map<String, String> forced) => state = ReadStateState(
     isReady: state.isReady,

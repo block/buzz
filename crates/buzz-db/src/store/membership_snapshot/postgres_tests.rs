@@ -1,4 +1,5 @@
 use super::*;
+use crate::Scope;
 use nostr::Keys;
 use sqlx::{postgres::PgPoolOptions, PgPool};
 use std::time::Duration;
@@ -9,7 +10,10 @@ async fn fixture(count: usize) -> (Db, PgPool, CommunityId, Keys, Vec<Uuid>) {
         .unwrap();
     let db = Db::from_pool(pool.clone());
     let community = db
-        .ensure_configured_community(&format!("membership-{}.local", Uuid::new_v4().simple()))
+        .ensure_configured_community(
+            Scope::Fleet,
+            &format!("membership-{}.local", Uuid::new_v4().simple()),
+        )
         .await
         .unwrap()
         .id;
@@ -108,7 +112,7 @@ async fn membership_snapshot_scope_roles_types_archive_hidden_and_overflow() {
     dead.close().await;
     let routed = Db::from_pools(pool.clone(), dead);
     let cut = routed
-        .membership_snapshot(community, &viewer.public_key(), &all_types())
+        .membership_snapshot(Scope::User(community, viewer.public_key()), &all_types())
         .await
         .unwrap();
     assert_eq!(cut.channels.len(), 5);
@@ -124,23 +128,32 @@ async fn membership_snapshot_scope_roles_types_archive_hidden_and_overflow() {
         assert_eq!(row.archived, i == 1);
     }
     let systems = db
-        .membership_snapshot(community, &viewer.public_key(), &["system".into()])
+        .membership_snapshot(
+            Scope::User(community, viewer.public_key()),
+            &["system".into()],
+        )
         .await
         .unwrap();
     assert_eq!(systems.channels.len(), 1);
     assert_ne!(cut.snapshot_id, systems.snapshot_id);
     let other = db
-        .membership_snapshot(community, &Keys::generate().public_key(), &all_types())
+        .membership_snapshot(
+            Scope::User(community, Keys::generate().public_key()),
+            &all_types(),
+        )
         .await
         .unwrap();
     assert!(other.channels.is_empty());
     let other_tenant = db
-        .ensure_configured_community(&format!("other-{}.local", Uuid::new_v4().simple()))
+        .ensure_configured_community(
+            Scope::Fleet,
+            &format!("other-{}.local", Uuid::new_v4().simple()),
+        )
         .await
         .unwrap()
         .id;
     assert!(db
-        .membership_snapshot(other_tenant, &viewer.public_key(), &all_types())
+        .membership_snapshot(Scope::User(other_tenant, viewer.public_key()), &all_types())
         .await
         .unwrap()
         .channels
@@ -172,7 +185,7 @@ async fn membership_snapshot_scope_roles_types_archive_hidden_and_overflow() {
         .bind(community.as_uuid()).bind(shared_id).bind(viewer.public_key().to_bytes().to_vec())
         .execute(&pool).await.unwrap();
     let collision_cut = db
-        .membership_snapshot(community, &viewer.public_key(), &all_types())
+        .membership_snapshot(Scope::User(community, viewer.public_key()), &all_types())
         .await
         .unwrap();
     let entries: Vec<_> = collision_cut
@@ -186,12 +199,15 @@ async fn membership_snapshot_scope_roles_types_archive_hidden_and_overflow() {
     assert_eq!(entries[0].role, "guest");
     assert!(!entries[0].archived);
     assert!(db
-        .membership_snapshot(community, &viewer.public_key(), &["unknown".into()])
+        .membership_snapshot(
+            Scope::User(community, viewer.public_key()),
+            &["unknown".into()]
+        )
         .await
         .is_err());
     let (db, _, community, viewer, _) = fixture(MAX_CHANNELS + 1).await;
     assert!(matches!(
-        db.membership_snapshot(community, &viewer.public_key(), &all_types())
+        db.membership_snapshot(Scope::User(community, viewer.public_key()), &all_types())
             .await,
         Err(DbError::MembershipSnapshotTooLarge)
     ));
@@ -202,7 +218,7 @@ async fn membership_snapshot_scope_roles_types_archive_hidden_and_overflow() {
 async fn membership_snapshot_468_channels_size_independent_of_other_members_and_index_plan() {
     let (db, pool, community, viewer, ids) = fixture(468).await;
     let before = db
-        .membership_snapshot(community, &viewer.public_key(), &all_types())
+        .membership_snapshot(Scope::User(community, viewer.public_key()), &all_types())
         .await
         .unwrap();
     let bytes = serde_json::to_vec(&before.channels).unwrap().len();
@@ -249,7 +265,7 @@ async fn membership_snapshot_468_channels_size_independent_of_other_members_and_
         .unwrap();
     let start = std::time::Instant::now();
     let after = db
-        .membership_snapshot(community, &viewer.public_key(), &all_types())
+        .membership_snapshot(Scope::User(community, viewer.public_key()), &all_types())
         .await
         .unwrap();
     assert_eq!(before.channels, after.channels);
@@ -319,7 +335,7 @@ async fn cluster_global_membership_snapshot_role_and_removal_commit_during_state
 {
     let (db, pool, community, viewer, ids) = fixture(4).await;
     let before = db
-        .membership_snapshot(community, &viewer.public_key(), &all_types())
+        .membership_snapshot(Scope::User(community, viewer.public_key()), &all_types())
         .await
         .unwrap();
     // A private view pauses the REAL production query without changing its SQL.
@@ -358,7 +374,7 @@ async fn cluster_global_membership_snapshot_role_and_removal_commit_during_state
     let pubkey = viewer.public_key();
     let pending = tokio::spawn(async move {
         reader
-            .membership_snapshot(community, &pubkey, &all_types())
+            .membership_snapshot(Scope::User(community, pubkey), &all_types())
             .await
     });
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -416,7 +432,7 @@ async fn cluster_global_membership_snapshot_role_and_removal_commit_during_state
     assert_eq!(cut.channels, before.channels);
     assert_eq!(cut.snapshot_id, before.snapshot_id);
     let next = snapshot_db
-        .membership_snapshot(community, &viewer.public_key(), &all_types())
+        .membership_snapshot(Scope::User(community, viewer.public_key()), &all_types())
         .await
         .unwrap();
     assert_eq!(next.channels.len(), 2);
@@ -478,7 +494,7 @@ async fn public_memberships_exclude_private_unlisted_removed_deleted_and_other_t
         .unwrap();
     let types = vec!["forum".into(), "stream".into(), "workflow".into()];
     let snapshot = db
-        .public_memberships(community, &subject.public_key(), &types)
+        .public_memberships(Scope::User(community, subject.public_key()), &types)
         .await
         .unwrap();
     let mut expected = vec![ids[0], ids[7], ids[8]];
@@ -502,17 +518,20 @@ async fn public_memberships_exclude_private_unlisted_removed_deleted_and_other_t
     assert_eq!(snapshot.snapshot_id, hex::encode(Sha256::digest(identity)));
     assert_ne!(
         snapshot.snapshot_id,
-        db.membership_snapshot(community, &subject.public_key(), &types)
+        db.membership_snapshot(Scope::User(community, subject.public_key()), &types)
             .await
             .unwrap()
             .snapshot_id
     );
     assert!(db
-        .public_memberships(community, &subject.public_key(), &all_types())
+        .public_memberships(Scope::User(community, subject.public_key()), &all_types())
         .await
         .is_err());
     assert!(db
-        .public_memberships(community, &Keys::generate().public_key(), &types)
+        .public_memberships(
+            Scope::User(community, Keys::generate().public_key()),
+            &types
+        )
         .await
         .unwrap()
         .channels

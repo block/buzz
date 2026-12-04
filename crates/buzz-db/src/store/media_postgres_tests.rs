@@ -14,7 +14,7 @@ async fn allowed(
     keys: &Keys,
 ) -> MediaAccess {
     db.media_access(
-        community,
+        Scope::Community(community),
         hash,
         "bin",
         base,
@@ -61,16 +61,20 @@ async fn edits_deletion_legacy_profiles_and_publication_boundaries() {
         .unwrap();
     let db = Db::from_pool(pool);
     let host = format!("media-db-{}.example", uuid::Uuid::new_v4());
-    let community = db.ensure_configured_community(&host).await.unwrap().id;
+    let community = db
+        .ensure_configured_community(Scope::Fleet, &host)
+        .await
+        .unwrap()
+        .id;
     let base = format!("https://{host}/media");
     let owner = Keys::generate();
     let outsider = Keys::generate();
-    db.ensure_user(community, owner.public_key().as_bytes())
+    db.ensure_user(Scope::Home(community), owner.public_key().as_bytes())
         .await
         .unwrap();
     let channel = db
         .create_channel(
-            community,
+            Scope::Home(community),
             "media",
             ChannelType::Stream,
             ChannelVisibility::Private,
@@ -83,7 +87,7 @@ async fn edits_deletion_legacy_profiles_and_publication_boundaries() {
         .id;
     let a = "a".repeat(64);
     let b = "b".repeat(64);
-    db.record_media_upload(community, &a, owner.public_key().as_bytes())
+    db.record_media_upload(Scope::Home(community), &a, owner.public_key().as_bytes())
         .await
         .unwrap();
     assert_eq!(
@@ -96,7 +100,7 @@ async fn edits_deletion_legacy_profiles_and_publication_boundaries() {
     );
     let now = Timestamp::now().as_secs();
     let original = attachment(&owner, &a, channel, 9, None, now);
-    db.record_media_publications(community, vec![a.clone(), b.clone()])
+    db.record_media_publications(Scope::Home(community), vec![a.clone(), b.clone()])
         .await
         .unwrap();
     db.insert_event(Scope::Channel(community, channel), &original)
@@ -243,7 +247,10 @@ async fn edits_deletion_legacy_profiles_and_publication_boundaries() {
     }
     // A tenant never borrows another tenant's proof or publication.
     let other = db
-        .ensure_configured_community(&format!("other-{}.example", uuid::Uuid::new_v4()))
+        .ensure_configured_community(
+            Scope::Fleet,
+            &format!("other-{}.example", uuid::Uuid::new_v4()),
+        )
         .await
         .unwrap()
         .id;
@@ -261,16 +268,20 @@ async fn popular_media_prefers_live_readable_references_and_bounds_work() {
         .unwrap();
     let db = Db::from_pool(pool);
     let host = format!("popular-media-{}.example", uuid::Uuid::new_v4());
-    let community = db.ensure_configured_community(&host).await.unwrap().id;
+    let community = db
+        .ensure_configured_community(Scope::Fleet, &host)
+        .await
+        .unwrap()
+        .id;
     let base = format!("https://{host}/media");
     let owner = Keys::generate();
     let reader = Keys::generate();
-    db.ensure_user(community, owner.public_key().as_bytes())
+    db.ensure_user(Scope::Home(community), owner.public_key().as_bytes())
         .await
         .unwrap();
     let channel = db
         .create_channel(
-            community,
+            Scope::Home(community),
             "popular",
             ChannelType::Stream,
             ChannelVisibility::Private,
@@ -326,7 +337,7 @@ async fn popular_media_prefers_live_readable_references_and_bounds_work() {
     // older partition before the real image-position reference.
     let open = db
         .create_channel(
-            community,
+            Scope::Home(community),
             "preview-decoys",
             ChannelType::Stream,
             ChannelVisibility::Open,
@@ -368,7 +379,7 @@ async fn popular_media_prefers_live_readable_references_and_bounds_work() {
         .unwrap();
     assert_eq!(
         db.media_access(
-            community,
+            Scope::Community(community),
             &snapshot_hash,
             "png",
             &base,
@@ -409,7 +420,7 @@ async fn popular_media_prefers_live_readable_references_and_bounds_work() {
         .bind(community.as_uuid()).bind(serde_json::Value::Array(profiles)).execute(db.pool()).await.unwrap();
     let private_denial = db
         .media_access(
-            community,
+            Scope::Community(community),
             &snapshot_hash,
             "png",
             &base,
@@ -420,7 +431,7 @@ async fn popular_media_prefers_live_readable_references_and_bounds_work() {
         .await;
     let absent = db
         .media_access(
-            community,
+            Scope::Community(community),
             &"1".repeat(64),
             "bin",
             &base,
@@ -450,7 +461,7 @@ async fn popular_media_prefers_live_readable_references_and_bounds_work() {
         db.insert_event(Scope::Home(community), &profile)
             .await
             .unwrap();
-        db.record_media_publications(community, vec![canonical_hash.clone()])
+        db.record_media_publications(Scope::Home(community), vec![canonical_hash.clone()])
             .await
             .unwrap();
         assert_eq!(
@@ -480,7 +491,7 @@ async fn popular_media_prefers_live_readable_references_and_bounds_work() {
         .unwrap();
     let error = db
         .media_access(
-            community,
+            Scope::Community(community),
             &huge_hash,
             "bin",
             &base,
@@ -500,7 +511,7 @@ async fn popular_media_prefers_live_readable_references_and_bounds_work() {
         .unwrap();
     let error = db
         .media_access(
-            community,
+            Scope::Community(community),
             &hash,
             "bin",
             &base,
@@ -517,7 +528,7 @@ async fn popular_media_prefers_live_readable_references_and_bounds_work() {
     // Poll until the request is queued, then release capacity without a delay.
     let reader_pubkey = reader.public_key();
     let waiting = db.media_access(
-        community,
+        Scope::Community(community),
         &hash,
         "bin",
         &base,
@@ -672,7 +683,7 @@ async fn media_reference_full_query_plans() {
     let production_started = std::time::Instant::now();
     let access = db
         .media_access(
-            community,
+            Scope::Community(community),
             &url_hash,
             "bin",
             "https://plan.example/media",

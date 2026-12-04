@@ -19,6 +19,7 @@
 //! Token format, key derivation, and security trade-offs live in
 //! [`crate::invite_token`].
 
+use buzz_db::Scope;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
@@ -430,7 +431,7 @@ pub(crate) async fn admit_invite_caller(
             .check(
                 state
                     .db
-                    .get_relay_member(tenant.community(), &pubkey.to_hex())
+                    .get_relay_member(Scope::Home(tenant.community()), &pubkey.to_hex())
                     .await,
                 |_| AuthResult::Denied(AuthReason::AuthorizationUnavailable),
             )
@@ -481,7 +482,12 @@ async fn mint_invite_inner(
     // Mint a v2 opaque, database-backed invite.
     let invite = state
         .db
-        .mint_relay_invite_as_admin(tenant.community(), &sender_hex, expiry, max_uses)
+        .mint_relay_invite_as_admin(
+            Scope::Home(tenant.community()),
+            &sender_hex,
+            expiry,
+            max_uses,
+        )
         .await
         .map_err(map_mint_error)?;
 
@@ -592,7 +598,7 @@ async fn claim_invite_authed(
         let write = state
             .db
             .claim_relay_invite_with_owner(
-                tenant.community(),
+                Scope::Home(tenant.community()),
                 &token_hash,
                 &claimer_hex,
                 state
@@ -687,7 +693,7 @@ async fn claim_invite_authed(
     let write = state
         .db
         .claim_relay_membership_with_owner(
-            tenant.community(),
+            Scope::Home(tenant.community()),
             &claimer_hex,
             &payload.r,
             state
@@ -917,7 +923,9 @@ mod postgres_tests {
 
         let pool = sqlx::PgPool::connect(&database_url).await.ok()?;
         let db = buzz_db::Db::from_pool(pool.clone());
-        db.ensure_configured_community(host).await.ok()?;
+        db.ensure_configured_community(Scope::Fleet, host)
+            .await
+            .ok()?;
 
         let redis_pool = buzz_pubsub::redis_connection(&config.redis_url).ok()?;
         let pubsub = Arc::new(
@@ -1139,14 +1147,14 @@ mod postgres_tests {
             .expect("requires reachable Postgres and relay test state");
         let community = state
             .db
-            .lookup_community_by_host(&host)
+            .lookup_community_by_host(Scope::Fleet, &host)
             .await
             .expect("lookup")
             .expect("community exists");
         let _ = state
             .db
             .add_relay_member(
-                community.id,
+                Scope::Home(community.id),
                 &owner.public_key().to_hex(),
                 "owner",
                 None,
@@ -1207,14 +1215,14 @@ mod postgres_tests {
             .expect("requires reachable Postgres and relay test state");
         let community = state
             .db
-            .lookup_community_by_host(&host)
+            .lookup_community_by_host(Scope::Fleet, &host)
             .await
             .expect("lookup")
             .expect("community exists");
         let _ = state
             .db
             .add_relay_member(
-                community.id,
+                Scope::Home(community.id),
                 &owner.public_key().to_hex(),
                 "owner",
                 None,
@@ -1323,14 +1331,14 @@ mod postgres_tests {
             .expect("requires reachable Postgres and relay test state");
         let community = state
             .db
-            .lookup_community_by_host(&host)
+            .lookup_community_by_host(Scope::Fleet, &host)
             .await
             .expect("lookup")
             .expect("community exists");
         state
             .db
             .add_relay_member(
-                community.id,
+                Scope::Home(community.id),
                 &owner.public_key().to_hex(),
                 "owner",
                 None,
@@ -1522,7 +1530,10 @@ mod postgres_tests {
             roles.push(
                 state
                     .db
-                    .get_member_role(community, *channel_id, &keys.public_key().to_bytes())
+                    .get_member_role(
+                        Scope::Channel(community, *channel_id),
+                        &keys.public_key().to_bytes(),
+                    )
                     .await
                     .expect("member role"),
             );
@@ -1590,7 +1601,7 @@ mod postgres_tests {
             .expect("requires reachable Postgres and relay test state");
         let community = state
             .db
-            .lookup_community_by_host(&host)
+            .lookup_community_by_host(Scope::Fleet, &host)
             .await
             .expect("lookup")
             .expect("community exists")
@@ -1599,7 +1610,7 @@ mod postgres_tests {
         state
             .db
             .add_relay_member(
-                community,
+                Scope::Home(community),
                 &owner.public_key().to_hex(),
                 "owner",
                 None,
@@ -1778,7 +1789,7 @@ mod postgres_tests {
             .expect("requires reachable Postgres and relay test state");
         let community = state
             .db
-            .lookup_community_by_host(&host)
+            .lookup_community_by_host(Scope::Fleet, &host)
             .await
             .expect("lookup")
             .expect("community exists")
@@ -1789,7 +1800,7 @@ mod postgres_tests {
         let _ = state
             .db
             .add_relay_member(
-                community,
+                Scope::Home(community),
                 &owner.public_key().to_hex(),
                 "owner",
                 None,
@@ -1800,7 +1811,7 @@ mod postgres_tests {
         let _ = state
             .db
             .add_relay_member_with_default_channels(
-                community,
+                Scope::Home(community),
                 &joiner_hex,
                 "member",
                 &joiner_hex,
@@ -1886,7 +1897,7 @@ mod postgres_tests {
             .expect("requires reachable Postgres and relay test state");
         let community = state
             .db
-            .lookup_community_by_host(&host)
+            .lookup_community_by_host(Scope::Fleet, &host)
             .await
             .expect("lookup")
             .expect("community exists")
@@ -1895,7 +1906,7 @@ mod postgres_tests {
         state
             .db
             .add_relay_member(
-                community,
+                Scope::Home(community),
                 &owner.public_key().to_hex(),
                 "owner",
                 None,
@@ -1984,14 +1995,14 @@ mod postgres_tests {
         let state = invite_test_state(&host).await.expect("local Postgres");
         let community = state
             .db
-            .lookup_community_by_host(&host)
+            .lookup_community_by_host(Scope::Fleet, &host)
             .await
             .expect("lookup")
             .expect("community exists");
         let _ = state
             .db
             .add_relay_member(
-                community.id,
+                Scope::Home(community.id),
                 &owner.public_key().to_hex(),
                 "owner",
                 None,
@@ -2053,7 +2064,7 @@ mod postgres_tests {
         let state = invite_test_state(&host).await.expect("local Postgres");
         let community = state
             .db
-            .lookup_community_by_host(&host)
+            .lookup_community_by_host(Scope::Fleet, &host)
             .await
             .expect("lookup")
             .expect("community exists")
@@ -2062,7 +2073,7 @@ mod postgres_tests {
             let _ = state
                 .db
                 .add_relay_member(
-                    community,
+                    Scope::Home(community),
                     &key.public_key().to_hex(),
                     role,
                     None,
@@ -2075,7 +2086,7 @@ mod postgres_tests {
         state
             .db
             .ban_community_member(
-                community,
+                Scope::Home(community),
                 banned.public_key().as_bytes(),
                 owner.public_key().as_bytes(),
                 None,
@@ -2116,7 +2127,7 @@ mod postgres_tests {
         };
         let community = state
             .db
-            .lookup_community_by_host(&host)
+            .lookup_community_by_host(Scope::Fleet, &host)
             .await
             .expect("lookup")
             .expect("community exists");
@@ -2124,7 +2135,7 @@ mod postgres_tests {
         state
             .db
             .add_relay_member(
-                community_id,
+                Scope::Home(community_id),
                 &owner.public_key().to_hex(),
                 "owner",
                 None,
@@ -2166,7 +2177,7 @@ mod postgres_tests {
 
         let member = state
             .db
-            .get_relay_member(community_id, &joiner.public_key().to_hex())
+            .get_relay_member(Scope::Home(community_id), &joiner.public_key().to_hex())
             .await
             .expect("member lookup")
             .expect("joiner is now a member");
@@ -2205,14 +2216,14 @@ mod postgres_tests {
 
         let community = state
             .db
-            .lookup_community_by_host(&host)
+            .lookup_community_by_host(Scope::Fleet, &host)
             .await
             .expect("lookup")
             .expect("community exists");
         state
             .db
             .add_relay_member(
-                community.id,
+                Scope::Home(community.id),
                 &owner.public_key().to_hex(),
                 "owner",
                 None,
@@ -2379,7 +2390,7 @@ mod postgres_tests {
 
         let member = state
             .db
-            .get_relay_member(community.id, &joiner.public_key().to_hex())
+            .get_relay_member(Scope::Home(community.id), &joiner.public_key().to_hex())
             .await
             .expect("member lookup")
             .expect("joiner is now a member");
@@ -2388,7 +2399,7 @@ mod postgres_tests {
             state
                 .db
                 .has_join_policy_acceptance(
-                    community.id,
+                    Scope::Home(community.id),
                     &joiner.public_key().to_hex(),
                     "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
                 )
@@ -2409,7 +2420,7 @@ mod postgres_tests {
         };
         let community = state
             .db
-            .lookup_community_by_host(&host)
+            .lookup_community_by_host(Scope::Fleet, &host)
             .await
             .expect("lookup")
             .expect("community exists");
@@ -2417,7 +2428,7 @@ mod postgres_tests {
         state
             .db
             .add_relay_member(
-                community_id,
+                Scope::Home(community_id),
                 &member.public_key().to_hex(),
                 "member",
                 None,
@@ -2454,13 +2465,13 @@ mod postgres_tests {
 
         let community = state
             .db
-            .lookup_community_by_host(&host)
+            .lookup_community_by_host(Scope::Fleet, &host)
             .await
             .expect("lookup")
             .expect("community exists");
         let is_member = state
             .db
-            .is_relay_member(community.id, &joiner.public_key().to_hex())
+            .is_relay_member(Scope::Home(community.id), &joiner.public_key().to_hex())
             .await
             .expect("member check");
         assert!(!is_member, "invalid code must not admit anyone");
@@ -2478,19 +2489,19 @@ mod postgres_tests {
         };
         state
             .db
-            .ensure_configured_community(&host_b)
+            .ensure_configured_community(Scope::Fleet, &host_b)
             .await
             .expect("second community");
         let community_a = state
             .db
-            .lookup_community_by_host(&host_a)
+            .lookup_community_by_host(Scope::Fleet, &host_a)
             .await
             .expect("lookup")
             .expect("community a");
         state
             .db
             .add_relay_member(
-                community_a.id,
+                Scope::Home(community_a.id),
                 &owner.public_key().to_hex(),
                 "owner",
                 None,
@@ -2566,7 +2577,7 @@ mod postgres_tests {
             .expect("requires reachable Postgres and relay test state");
         let community = state
             .db
-            .lookup_community_by_host(&host)
+            .lookup_community_by_host(Scope::Fleet, &host)
             .await
             .expect("lookup")
             .expect("community exists");
@@ -2587,7 +2598,7 @@ mod postgres_tests {
 
         let is_member = state
             .db
-            .is_relay_member(community.id, &joiner.public_key().to_hex())
+            .is_relay_member(Scope::Home(community.id), &joiner.public_key().to_hex())
             .await
             .expect("member check");
         assert!(!is_member, "expired code must not admit anyone");
@@ -2645,14 +2656,14 @@ mod postgres_tests {
 
         let community = state
             .db
-            .lookup_community_by_host(&host)
+            .lookup_community_by_host(Scope::Fleet, &host)
             .await
             .expect("lookup")
             .expect("community exists");
         state
             .db
             .add_relay_member(
-                community.id,
+                Scope::Home(community.id),
                 &owner.public_key().to_hex(),
                 "owner",
                 None,
@@ -3075,14 +3086,14 @@ mod postgres_tests {
     async fn seed_nip_fi_owner(state: &AppState, host: &str, owner: &Keys) {
         let community = state
             .db
-            .lookup_community_by_host(host)
+            .lookup_community_by_host(Scope::Fleet, host)
             .await
             .expect("lookup")
             .expect("community exists");
         state
             .db
             .add_relay_member(
-                community.id,
+                Scope::Home(community.id),
                 &owner.public_key().to_hex(),
                 "owner",
                 None,

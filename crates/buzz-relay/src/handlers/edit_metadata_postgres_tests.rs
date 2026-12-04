@@ -49,7 +49,7 @@ async fn failed_edit_stores_nothing() {
     let channel_id = create_channel(&state, &tenant, &owner, &[]).await;
     let before = state
         .db
-        .get_channel(tenant.community(), channel_id)
+        .get_channel(Scope::Channel(tenant.community(), channel_id))
         .await
         .expect("channel");
     let notices_before = count_kind(&state, &tenant, channel_id, 40099).await;
@@ -90,7 +90,7 @@ async fn failed_edit_stores_nothing() {
         }
         let after = state
             .db
-            .get_channel(tenant.community(), channel_id)
+            .get_channel(Scope::Channel(tenant.community(), channel_id))
             .await
             .expect("channel");
         assert_eq!(
@@ -122,7 +122,7 @@ async fn failed_edit_stores_nothing() {
     assert!(retry.message.is_empty(), "{:?}", retry.message);
     let after = state
         .db
-        .get_channel(tenant.community(), channel_id)
+        .get_channel(Scope::Channel(tenant.community(), channel_id))
         .await
         .expect("channel");
     assert_eq!(after.description.as_deref(), Some("changed"));
@@ -166,7 +166,7 @@ async fn resent_edit_is_a_duplicate() {
 
     let channel = state
         .db
-        .get_channel(tenant.community(), channel_id)
+        .get_channel(Scope::Channel(tenant.community(), channel_id))
         .await
         .expect("channel");
     assert_eq!(channel.description.as_deref(), Some("about-1"));
@@ -242,7 +242,7 @@ async fn unarchive_of_an_active_channel_is_refused() {
     .expect("unarchive");
     let channel = state
         .db
-        .get_channel(tenant.community(), channel_id)
+        .get_channel(Scope::Channel(tenant.community(), channel_id))
         .await
         .expect("channel");
     assert!(channel.archived_at.is_none());
@@ -294,7 +294,7 @@ async fn resent_archive_and_unarchive_are_duplicates() {
 
         let channel = state
             .db
-            .get_channel(tenant.community(), channel_id)
+            .get_channel(Scope::Channel(tenant.community(), channel_id))
             .await
             .expect("channel");
         assert_eq!(channel.archived_at.is_some(), archived, "archived={value}");
@@ -333,7 +333,7 @@ async fn join_role_edit_is_applied_and_announced() {
 
     let after = state
         .db
-        .get_channel(tenant.community(), channel_id)
+        .get_channel(Scope::Channel(tenant.community(), channel_id))
         .await
         .expect("channel");
     assert_eq!(after.join_role, "guest");
@@ -392,7 +392,7 @@ async fn auto_join_is_relay_admin_only_and_advertised_while_effective() {
     assert!(
         !state
             .db
-            .get_channel(tenant.community(), channel_id)
+            .get_channel(Scope::Channel(tenant.community(), channel_id))
             .await
             .expect("channel")
             .auto_join
@@ -408,7 +408,7 @@ async fn auto_join_is_relay_admin_only_and_advertised_while_effective() {
     state
         .db
         .add_relay_member(
-            tenant.community(),
+            Scope::Home(tenant.community()),
             &admin.public_key().to_hex(),
             "admin",
             None,
@@ -429,7 +429,7 @@ async fn auto_join_is_relay_admin_only_and_advertised_while_effective() {
     assert!(
         state
             .db
-            .get_channel(tenant.community(), channel_id)
+            .get_channel(Scope::Channel(tenant.community(), channel_id))
             .await
             .expect("channel")
             .auto_join
@@ -461,7 +461,7 @@ async fn auto_join_is_relay_admin_only_and_advertised_while_effective() {
     );
     let listed = state
         .db
-        .list_auto_join_channels(tenant.community())
+        .list_auto_join_channels(Scope::Home(tenant.community()))
         .await
         .expect("list auto_join channels");
     assert_eq!(
@@ -483,7 +483,7 @@ async fn auto_join_is_relay_admin_only_and_advertised_while_effective() {
     assert!(
         state
             .db
-            .get_channel(tenant.community(), channel_id)
+            .get_channel(Scope::Channel(tenant.community(), channel_id))
             .await
             .expect("channel")
             .auto_join
@@ -493,7 +493,7 @@ async fn auto_join_is_relay_admin_only_and_advertised_while_effective() {
     ));
     assert!(state
         .db
-        .list_auto_join_channels(tenant.community())
+        .list_auto_join_channels(Scope::Home(tenant.community()))
         .await
         .expect("list auto_join channels")
         .is_empty());
@@ -537,7 +537,7 @@ async fn auto_join_is_relay_admin_only_and_advertised_while_effective() {
     assert!(
         state
             .db
-            .get_channel(tenant.community(), channel_id)
+            .get_channel(Scope::Channel(tenant.community(), channel_id))
             .await
             .expect("channel")
             .auto_join,
@@ -546,7 +546,7 @@ async fn auto_join_is_relay_admin_only_and_advertised_while_effective() {
     state
         .db
         .add_relay_member(
-            tenant.community(),
+            Scope::Home(tenant.community()),
             &owner.public_key().to_hex(),
             "owner",
             None,
@@ -589,7 +589,7 @@ async fn auto_join_is_relay_admin_only_and_advertised_while_effective() {
     assert!(
         state
             .db
-            .get_channel(tenant.community(), archived_id)
+            .get_channel(Scope::Channel(tenant.community(), archived_id))
             .await
             .expect("channel")
             .archived_at
@@ -627,7 +627,7 @@ async fn auto_join_is_relay_admin_only_and_advertised_while_effective() {
         assert!(
             !state
                 .db
-                .get_channel(tenant.community(), id)
+                .get_channel(Scope::Channel(tenant.community(), id))
                 .await
                 .expect("channel")
                 .auto_join
@@ -659,7 +659,7 @@ async fn every_default_channel_is_listed() {
     state
         .db
         .add_relay_member(
-            tenant.community(),
+            Scope::Home(tenant.community()),
             &admin.public_key().to_hex(),
             "admin",
             None,
@@ -686,7 +686,7 @@ async fn every_default_channel_is_listed() {
 
     let listed: Vec<Uuid> = state
         .db
-        .list_auto_join_channels(tenant.community())
+        .list_auto_join_channels(Scope::Home(tenant.community()))
         .await
         .expect("list auto_join channels")
         .iter()
@@ -830,7 +830,7 @@ async fn concurrent_copies_of_a_restore_apply_once() {
     assert_eq!(messages, ["", "duplicate:"]);
     let channel = state
         .db
-        .get_channel(tenant.community(), channel_id)
+        .get_channel(Scope::Channel(tenant.community(), channel_id))
         .await
         .expect("channel");
     assert!(channel.archived_at.is_none());
@@ -859,14 +859,17 @@ async fn seed_agent(
     for user in [agent, owner] {
         state
             .db
-            .ensure_user(tenant.community(), user.public_key().to_bytes().as_slice())
+            .ensure_user(
+                Scope::Home(tenant.community()),
+                user.public_key().to_bytes().as_slice(),
+            )
             .await
             .expect("ensure user");
     }
     assert!(state
         .db
         .set_agent_owner(
-            tenant.community(),
+            Scope::Home(tenant.community()),
             agent.public_key().to_bytes().as_slice(),
             owner.public_key().to_bytes().as_slice(),
         )
@@ -974,8 +977,7 @@ async fn private_to_open_needs_no_other_members() {
             state
                 .db
                 .add_member(
-                    tenant.community(),
-                    channel_id,
+                    Scope::Channel(tenant.community(), channel_id),
                     member.public_key().to_bytes().as_slice(),
                     *role,
                     Some(owner.public_key().to_bytes().as_slice()),
@@ -987,8 +989,7 @@ async fn private_to_open_needs_no_other_members() {
             state
                 .db
                 .remove_member(
-                    tenant.community(),
-                    channel_id,
+                    Scope::Channel(tenant.community(), channel_id),
                     member.public_key().to_bytes().as_slice(),
                     owner.public_key().to_bytes().as_slice(),
                 )
@@ -1007,7 +1008,7 @@ async fn private_to_open_needs_no_other_members() {
         .await;
         let visibility = state
             .db
-            .get_channel(tenant.community(), channel_id)
+            .get_channel(Scope::Channel(tenant.community(), channel_id))
             .await
             .expect("channel")
             .visibility;
@@ -1042,8 +1043,7 @@ async fn private_to_open_needs_no_other_members() {
     state
         .db
         .add_member(
-            tenant.community(),
-            channel_id,
+            Scope::Channel(tenant.community(), channel_id),
             stranger.public_key().to_bytes().as_slice(),
             MemberRole::Member,
             None,

@@ -46,7 +46,7 @@ use buzz_core::git_perms::{
     evaluate_push, parse_protection_tags, Denial, RefUpdate, UpdateKind,
     GIT_NO_CHANNEL_BINDING_BODY,
 };
-use buzz_db::EventQuery;
+use buzz_db::{EventQuery, Scope};
 
 use crate::state::AppState;
 
@@ -248,7 +248,11 @@ pub async fn hook_policy_check(
     // than Host. Keep the control-plane transport usable for canonical pushes
     // without authorizing an extra community in single-community mode.
     if !state.config.multi_community_relay {
-        match state.db.lookup_community_host(community).await {
+        match state
+            .db
+            .lookup_community_host(Scope::Fleet, community)
+            .await
+        {
             Ok(Some(host)) if crate::single_community::serves_host(&state.config, &host) => {}
             _ => return (StatusCode::FORBIDDEN, "community not served").into_response(),
         }
@@ -335,7 +339,7 @@ pub async fn hook_policy_check(
     };
 
     if let Some(ch_id) = channel_id {
-        match state.db.get_channel(community, ch_id).await {
+        match state.db.get_channel(Scope::Channel(community, ch_id)).await {
             Ok(ch) if ch.archived_at.is_some() => {
                 return (StatusCode::FORBIDDEN, "channel is archived (read-only)").into_response();
             }
@@ -360,7 +364,7 @@ pub async fn hook_policy_check(
     } else {
         match state
             .db
-            .is_agent_owner(community, &owner_bytes, &pusher_bytes)
+            .is_agent_owner(Scope::Home(community), &owner_bytes, &pusher_bytes)
             .await
         {
             Ok(is_owner) => is_owner,
@@ -388,7 +392,7 @@ pub async fn hook_policy_check(
             Some(ch_id) => {
                 match state
                     .db
-                    .get_member_role(community, ch_id, &pusher_bytes)
+                    .get_member_role(Scope::Channel(community, ch_id), &pusher_bytes)
                     .await
                 {
                     Ok(Some(role_str)) => match role_str.parse::<MemberRole>() {
@@ -474,7 +478,6 @@ pub fn generate_hook_hmac(
 #[cfg(test)]
 mod postgres_tests {
     use super::*;
-    use buzz_db::Scope;
 
     fn make_request() -> HookCallbackRequest {
         HookCallbackRequest {
@@ -944,7 +947,7 @@ printf '%s' "$HMAC_INPUT" | openssl dgst -sha256 -hmac "{secret}" -hex 2>/dev/nu
         let host = format!("policy-{}.example", uuid::Uuid::new_v4().simple());
         let community = state
             .db
-            .ensure_configured_community(&host)
+            .ensure_configured_community(Scope::Fleet, &host)
             .await
             .expect("community")
             .id;

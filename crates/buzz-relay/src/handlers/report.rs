@@ -94,7 +94,7 @@ pub async fn handle_report_event(
                 let access = state
                     .db
                     .media_access(
-                        tenant.community(),
+                        Scope::Community(tenant.community()),
                         &sha_hex,
                         &meta.ext,
                         &base,
@@ -119,7 +119,7 @@ pub async fn handle_report_event(
     state
         .db
         .insert_moderation_report(
-            tenant.community(),
+            Scope::Home(tenant.community()),
             NewReport {
                 report_event_id: event.id.as_bytes(),
                 reporter_pubkey: &reporter_pubkey,

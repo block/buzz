@@ -665,7 +665,11 @@ pub async fn handle_admitted_req(
                     }
                     s.into_iter().collect()
                 };
-                let channel_communities = match state.db.communities_of_channels(&distinct).await {
+                let channel_communities = match state
+                    .db
+                    .communities_of_channels(buzz_db::Scope::Fleet, &distinct)
+                    .await
+                {
                     Ok(m) => m,
                     Err(e) => {
                         warn!(
@@ -856,7 +860,10 @@ pub(crate) async fn confirm_requested_channel_access(
     }
     let members: HashSet<uuid::Uuid> = state
         .db
-        .membership_pairs(community, &unconfirmed, &[pubkey.to_vec()])
+        .membership_pairs(
+            buzz_db::Scope::Channels(community, unconfirmed.to_vec()),
+            &[pubkey.to_vec()],
+        )
         .await?
         .into_iter()
         .map(|(channel_id, _)| channel_id)
@@ -1122,18 +1129,21 @@ async fn handle_search_req(
                         }
                         s.into_iter().collect()
                     };
-                    let channel_communities =
-                        match state.db.communities_of_channels(&distinct).await {
-                            Ok(m) => m,
-                            Err(e) => {
-                                warn!(
-                                    sub_id = %sub_id,
-                                    error_kind = %e.kind(),
-                                    "conformance row-community lookup failed"
-                                );
-                                std::collections::HashMap::new()
-                            }
-                        };
+                    let channel_communities = match state
+                        .db
+                        .communities_of_channels(buzz_db::Scope::Fleet, &distinct)
+                        .await
+                    {
+                        Ok(m) => m,
+                        Err(e) => {
+                            warn!(
+                                sub_id = %sub_id,
+                                error_kind = %e.kind(),
+                                "conformance row-community lookup failed"
+                            );
+                            std::collections::HashMap::new()
+                        }
+                    };
                     crate::conformance::record_read_by_id_rows(
                         &state.tracer,
                         state_snap,

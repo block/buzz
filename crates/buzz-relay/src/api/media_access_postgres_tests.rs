@@ -193,7 +193,11 @@ async fn private_media_revocation_http_journey() {
     });
     let state = fixture(&endpoint, super::media_access::MediaReadMode::Enforce).await;
     let host = format!("private-media-{}.example", Uuid::new_v4());
-    state.db.ensure_configured_community(&host).await.unwrap();
+    state
+        .db
+        .ensure_configured_community(Scope::Fleet, &host)
+        .await
+        .unwrap();
     let tenant = crate::tenant::bind_community(&state.db, &host)
         .await
         .unwrap();
@@ -203,14 +207,17 @@ async fn private_media_revocation_http_journey() {
     for keys in [&owner, &member, &survivor] {
         state
             .db
-            .ensure_user(tenant.community(), keys.public_key().as_bytes())
+            .ensure_user(
+                Scope::Home(tenant.community()),
+                keys.public_key().as_bytes(),
+            )
             .await
             .unwrap();
     }
     let channel = state
         .db
         .create_channel(
-            tenant.community(),
+            Scope::Home(tenant.community()),
             "private-media",
             ChannelType::Stream,
             ChannelVisibility::Private,
@@ -225,8 +232,7 @@ async fn private_media_revocation_http_journey() {
         state
             .db
             .add_member(
-                tenant.community(),
-                channel,
+                Scope::Channel(tenant.community(), channel),
                 keys.public_key().as_bytes(),
                 MemberRole::Member,
                 Some(owner.public_key().as_bytes()),
@@ -402,8 +408,7 @@ async fn private_media_revocation_http_journey() {
     state
         .db
         .remove_member(
-            tenant.community(),
-            channel,
+            Scope::Channel(tenant.community(), channel),
             member.public_key().as_bytes(),
             owner.public_key().as_bytes(),
         )
@@ -483,7 +488,7 @@ async fn private_media_revocation_http_journey() {
     let open = state
         .db
         .create_channel(
-            tenant.community(),
+            Scope::Home(tenant.community()),
             "open-media",
             ChannelType::Stream,
             ChannelVisibility::Open,
@@ -532,13 +537,16 @@ async fn private_media_revocation_http_journey() {
     let agent = Keys::generate();
     state
         .db
-        .ensure_user(tenant.community(), agent.public_key().as_bytes())
+        .ensure_user(
+            Scope::Home(tenant.community()),
+            agent.public_key().as_bytes(),
+        )
         .await
         .unwrap();
     state
         .db
         .set_agent_owner(
-            tenant.community(),
+            Scope::Home(tenant.community()),
             agent.public_key().as_bytes(),
             owner.public_key().as_bytes(),
         )
@@ -547,8 +555,7 @@ async fn private_media_revocation_http_journey() {
     state
         .db
         .add_member(
-            tenant.community(),
-            channel,
+            Scope::Channel(tenant.community(), channel),
             agent.public_key().as_bytes(),
             MemberRole::Member,
             Some(owner.public_key().as_bytes()),
@@ -567,8 +574,7 @@ async fn private_media_revocation_http_journey() {
     state
         .db
         .remove_member(
-            tenant.community(),
-            channel,
+            Scope::Channel(tenant.community(), channel),
             agent.public_key().as_bytes(),
             owner.public_key().as_bytes(),
         )
@@ -597,7 +603,11 @@ async fn private_media_revocation_http_journey() {
     let avatar = hex::encode(Sha256::digest(avatar_bytes));
     state
         .db
-        .record_media_upload(tenant.community(), &avatar, owner.public_key().as_bytes())
+        .record_media_upload(
+            Scope::Home(tenant.community()),
+            &avatar,
+            owner.public_key().as_bytes(),
+        )
         .await
         .unwrap();
     let sidecar = bucket
@@ -756,7 +766,7 @@ async fn private_media_revocation_http_journey() {
         state
             .db
             .record_media_upload(
-                tenant.community(),
+                Scope::Home(tenant.community()),
                 &emoji_hash,
                 owner.public_key().as_bytes(),
             )

@@ -1,6 +1,7 @@
 mod postgres_tests {
     use super::super::postgres_tests::real_db_state;
     use super::super::*;
+    use buzz_db::Scope;
     use futures_util::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
     type Client = tokio_tungstenite::WebSocketStream<
@@ -147,6 +148,7 @@ mod postgres_tests {
         let created = state
             .db
             .create_community_with_owner_and_nip_fi_issuers(
+                Scope::Fleet,
                 &host,
                 &owner,
                 &[TEST_ISSUER.into()],
@@ -160,7 +162,7 @@ mod postgres_tests {
         let free_host = format!("dark-free-{}.example", uuid::Uuid::new_v4());
         let buzz_db::CreateCommunityWithOwnerResult::Created(free_row) = state
             .db
-            .create_community_with_owner(&free_host, &owner, &key)
+            .create_community_with_owner(Scope::Fleet, &free_host, &owner, &key)
             .await
             .unwrap()
             .outcome
@@ -169,15 +171,14 @@ mod postgres_tests {
         };
         state
             .db
-            .ensure_user(row.id, &key.public_key().to_bytes())
+            .ensure_user(Scope::Home(row.id), &key.public_key().to_bytes())
             .await
             .unwrap();
         let channel = uuid::Uuid::new_v4();
         state
             .db
             .create_channel_with_id(
-                row.id,
-                channel,
+                Scope::Channel(row.id, channel),
                 "dark-audio",
                 buzz_db::channel::ChannelType::Stream,
                 buzz_db::channel::ChannelVisibility::Open,
@@ -230,6 +231,7 @@ mod postgres_tests {
         let PolicyOutcome::Accepted(record) = state
             .db
             .set_community_nip_fi_policy(
+                Scope::Home(buzz_core::CommunityId::from_uuid(request.community_id)),
                 &PolicyRequest {
                     tuple: request.clone(),
                     requires_nip_fi: true,
@@ -266,8 +268,7 @@ mod postgres_tests {
         state
             .db
             .create_channel_with_id(
-                row.id,
-                next_channel,
+                Scope::Channel(row.id, next_channel),
                 "fi-audio",
                 buzz_db::channel::ChannelType::Stream,
                 buzz_db::channel::ChannelVisibility::Open,
@@ -337,7 +338,11 @@ mod postgres_tests {
         }
         let status = state
             .db
-            .community_auth_policy_status(record.acceptance.operation_id, &request.operator_pubkey)
+            .community_auth_policy_status(
+                Scope::Fleet,
+                record.acceptance.operation_id,
+                &request.operator_pubkey,
+            )
             .await
             .unwrap()
             .unwrap();

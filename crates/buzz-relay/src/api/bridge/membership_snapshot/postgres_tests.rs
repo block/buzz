@@ -92,7 +92,7 @@ async fn setup() -> (Arc<AppState>, String, buzz_core::CommunityId, Keys) {
     let host = format!("membership-{}.local", uuid::Uuid::new_v4().simple());
     let community = fixture
         .db
-        .ensure_configured_community(&host)
+        .ensure_configured_community(Scope::Fleet, &host)
         .await
         .unwrap()
         .id;
@@ -111,7 +111,7 @@ async fn membership_snapshot_router_signature_scope_strict_auth_replay_and_owner
     let channel = state
         .db
         .create_channel(
-            community,
+            Scope::Home(community),
             "private",
             buzz_db::channel::ChannelType::Stream,
             buzz_db::channel::ChannelVisibility::Private,
@@ -189,7 +189,7 @@ async fn membership_snapshot_router_signature_scope_strict_auth_replay_and_owner
     let _ = enforced
         .db
         .add_relay_member(
-            community,
+            Scope::Home(community),
             &viewer.public_key().to_hex(),
             "owner",
             None,
@@ -217,7 +217,7 @@ async fn membership_snapshot_router_signature_scope_strict_auth_replay_and_owner
     let other_host = format!("other-{}.local", uuid::Uuid::new_v4().simple());
     state
         .db
-        .ensure_configured_community(&other_host)
+        .ensure_configured_community(Scope::Fleet, &other_host)
         .await
         .unwrap();
     let own = filter(&viewer);
@@ -283,7 +283,7 @@ async fn membership_snapshot_router_disabled_malformed_and_legacy_roster_compati
     let channel = state
         .db
         .create_channel(
-            community,
+            Scope::Home(community),
             "legacy",
             buzz_db::channel::ChannelType::Stream,
             buzz_db::channel::ChannelVisibility::Private,
@@ -432,7 +432,7 @@ async fn public_memberships_router_bindings_scope_flags_and_strict_filters() {
     let channel = state
         .db
         .create_channel(
-            community,
+            Scope::Home(community),
             "public",
             buzz_db::channel::ChannelType::Stream,
             buzz_db::channel::ChannelVisibility::Open,

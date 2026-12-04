@@ -153,6 +153,7 @@ class IosNavigationBar extends HookConsumerWidget {
     this.alignCollapsedTitleToLeading = false,
     this.prefersSoftTopEdge = false,
     this.leadingTitleRowTop,
+    this.compactTitleClearance,
     this.leadingTitleTopPadding = 24,
     this.leading,
     this.actions = const [],
@@ -200,6 +201,9 @@ class IosNavigationBar extends HookConsumerWidget {
   final bool alignCollapsedTitleToLeading;
   final bool prefersSoftTopEdge;
   final double? leadingTitleRowTop;
+
+  /// Space Flutter's controls take at each side of the compact title row.
+  final double? compactTitleClearance;
   final double leadingTitleTopPadding;
   final IosNavigationAction? leading;
   final List<IosNavigationAction> actions;
@@ -412,6 +416,7 @@ class IosNavigationBar extends HookConsumerWidget {
       'alignCollapsedTitleToLeading': alignCollapsedTitleToLeading,
       'prefersSoftTopEdge': prefersSoftTopEdge,
       'leadingTitleRowTop': leadingTitleRowTop,
+      'compactTitleClearance': compactTitleClearance,
       'leadingTitleTopPadding': leadingTitleTopPadding,
       'back': onBack != null,
       'leading': leading == null ? null : encodeAction(leading!, 'leading'),

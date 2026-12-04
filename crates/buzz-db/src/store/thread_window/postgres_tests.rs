@@ -12,15 +12,14 @@ async fn fixture() -> (Db, CommunityId, Uuid, Keys, nostr::Event) {
     }
     let db = Db::from_pool(pool);
     let community = db
-        .ensure_configured_community(&format!("tw-{}.local", Uuid::new_v4()))
+        .ensure_configured_community(Scope::Fleet, &format!("tw-{}.local", Uuid::new_v4()))
         .await
         .unwrap()
         .id;
     let keys = Keys::generate();
     let channel = Uuid::new_v4();
     db.create_channel_with_id(
-        community,
-        channel,
+        Scope::Channel(community, channel),
         "window",
         ChannelType::Stream,
         ChannelVisibility::Private,
@@ -247,8 +246,7 @@ async fn thread_window_predicates_corruption_and_legacy() {
     // exceeds a page independently; an early metadata LIMIT manufactures EOF.
     let other_channel = Uuid::new_v4();
     db.create_channel_with_id(
-        cid,
-        other_channel,
+        Scope::Channel(cid, other_channel),
         "other",
         ChannelType::Stream,
         ChannelVisibility::Private,

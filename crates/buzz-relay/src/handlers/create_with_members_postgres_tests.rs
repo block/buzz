@@ -51,7 +51,7 @@ async fn roles(
 ) -> Vec<(Vec<u8>, String)> {
     let mut roles: Vec<_> = state
         .db
-        .get_members(tenant.community(), channel_id)
+        .get_members(Scope::Channel(tenant.community(), channel_id))
         .await
         .expect("members")
         .into_iter()
@@ -140,12 +140,12 @@ async fn create_respects_the_members_add_policy() {
     let agent_bytes = agent.public_key().to_bytes().to_vec();
     state
         .db
-        .ensure_user(tenant.community(), &agent_bytes)
+        .ensure_user(Scope::Home(tenant.community()), &agent_bytes)
         .await
         .expect("agent user");
     state
         .db
-        .set_channel_add_policy(tenant.community(), &agent_bytes, "nobody")
+        .set_channel_add_policy(Scope::Home(tenant.community()), &agent_bytes, "nobody")
         .await
         .expect("policy");
     let channel_id = Uuid::new_v4();
@@ -166,7 +166,7 @@ async fn create_respects_the_members_add_policy() {
     }
     assert!(state
         .db
-        .get_channel(tenant.community(), channel_id)
+        .get_channel(Scope::Channel(tenant.community(), channel_id))
         .await
         .is_err());
 }
@@ -218,12 +218,12 @@ async fn resending_a_create_confirms_it() {
     let agent_bytes = agent.public_key().to_bytes().to_vec();
     state
         .db
-        .ensure_user(tenant.community(), &agent_bytes)
+        .ensure_user(Scope::Home(tenant.community()), &agent_bytes)
         .await
         .expect("agent user");
     state
         .db
-        .set_channel_add_policy(tenant.community(), &agent_bytes, "nobody")
+        .set_channel_add_policy(Scope::Home(tenant.community()), &agent_bytes, "nobody")
         .await
         .expect("policy");
     let resent_after_policy = ingest(&state, &tenant, create, &creator)

@@ -1,11 +1,11 @@
 //! Atomic, bounded, writer-only snapshots of an author's kind-30078 state.
 
-use buzz_core::{kind::KIND_READ_STATE, CommunityId};
+use buzz_core::kind::KIND_READ_STATE;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use sqlx::Row;
 
-use crate::{observability, Db, DbError, Result};
+use crate::{observability, Db, DbError, Result, Scope};
 
 /// Maximum number of events in a complete snapshot; overflow is an error.
 pub const MAX_SNAPSHOT_EVENTS: usize = 4096;
@@ -29,11 +29,11 @@ impl Db {
     /// retrieval to the same MVCC snapshot. No tag, horizon, replica, or ordinary
     /// query-page cap is involved. Any corrupt row or budget overflow fails the
     /// whole operation before a caller can assert completeness.
-    pub async fn read_state_snapshot(
-        &self,
-        community: CommunityId,
-        author: &nostr::PublicKey,
-    ) -> Result<ReadStateSnapshot> {
+    ///
+    /// Scope: [`Scope::User`] naming the author. A cross-scope read: it reads
+    /// the author's kind:30078 events in every channel and in Home.
+    pub async fn read_state_snapshot(&self, scope: Scope) -> Result<ReadStateSnapshot> {
+        let (community, author) = scope.user_key()?;
         let mut conn = observability::acquire_writer(
             &self.pool,
             observability::WriterOperation::SubscriptionHistory,
@@ -94,7 +94,7 @@ impl Db {
                 DbError::InvalidData("unreadable read-state snapshot event".into())
             })?;
             let event = stored.event;
-            if event.pubkey != *author || event.kind.as_u16() as u32 != KIND_READ_STATE {
+            if event.pubkey != author || event.kind.as_u16() as u32 != KIND_READ_STATE {
                 return Err(DbError::InvalidData(
                     "read-state snapshot scope mismatch".into(),
                 ));
@@ -138,7 +138,10 @@ mod postgres_tests {
             .unwrap();
         let db = Db::from_pool(pool.clone());
         let community = db
-            .ensure_configured_community(&format!("mvcc-{}.local", uuid::Uuid::new_v4().simple()))
+            .ensure_configured_community(
+                Scope::Fleet,
+                &format!("mvcc-{}.local", uuid::Uuid::new_v4().simple()),
+            )
             .await
             .unwrap()
             .id;
@@ -188,8 +191,11 @@ mod postgres_tests {
             .unwrap();
         let reader = snapshot_db.clone();
         let pubkey = key.public_key();
-        let pending =
-            tokio::spawn(async move { reader.read_state_snapshot(community, &pubkey).await });
+        let pending = tokio::spawn(async move {
+            reader
+                .read_state_snapshot(Scope::User(community, pubkey))
+                .await
+        });
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 let waiting: bool = sqlx::query_scalar(
@@ -221,7 +227,7 @@ mod postgres_tests {
         let cut = pending.await.unwrap().unwrap();
         assert_eq!(cut.events, vec![serde_json::to_value(&before).unwrap()]);
         let next = snapshot_db
-            .read_state_snapshot(community, &key.public_key())
+            .read_state_snapshot(Scope::User(community, key.public_key()))
             .await
             .unwrap();
         assert_eq!(next.events, vec![serde_json::to_value(&after).unwrap()]);
@@ -240,7 +246,10 @@ mod postgres_tests {
             .unwrap();
         let db = Db::from_pool(pool.clone());
         let community = db
-            .ensure_configured_community(&format!("bytes-{}.local", uuid::Uuid::new_v4().simple()))
+            .ensure_configured_community(
+                Scope::Fleet,
+                &format!("bytes-{}.local", uuid::Uuid::new_v4().simple()),
+            )
             .await
             .unwrap()
             .id;
@@ -260,7 +269,7 @@ mod postgres_tests {
         let routed = Db::from_pools(pool.clone(), dead_replica);
         assert!(matches!(
             routed
-                .read_state_snapshot(community, &key.public_key())
+                .read_state_snapshot(Scope::User(community, key.public_key()))
                 .await,
             Err(DbError::ReadStateSnapshotTooLarge)
         ));
@@ -270,7 +279,7 @@ mod postgres_tests {
             .await
             .unwrap();
         let empty = routed
-            .read_state_snapshot(community, &key.public_key())
+            .read_state_snapshot(Scope::User(community, key.public_key()))
             .await
             .unwrap();
         assert!(empty.events.is_empty());

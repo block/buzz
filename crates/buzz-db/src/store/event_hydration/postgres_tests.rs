@@ -16,10 +16,13 @@ async fn fixture() -> (Db, CommunityId, CommunityId, Keys) {
     let mut communities = Vec::new();
     for _ in 0..2 {
         communities.push(
-            db.ensure_configured_community(&format!("hydrate-{}.local", Uuid::new_v4()))
-                .await
-                .unwrap()
-                .id,
+            db.ensure_configured_community(
+                Scope::Fleet,
+                &format!("hydrate-{}.local", Uuid::new_v4()),
+            )
+            .await
+            .unwrap()
+            .id,
         );
     }
     (db, communities[0], communities[1], Keys::generate())
@@ -120,7 +123,7 @@ async fn hydration_exact_pairs_across_months_and_scopes() {
     // Existing ID-only callers retain their contract.
     let raw = [jan.id.as_bytes().as_slice(), march.id.as_bytes().as_slice()];
     assert_eq!(
-        db.get_events_by_ids(Scope::Home(a), &raw)
+        db.get_events_by_ids(Scope::Community(a), &raw)
             .await
             .unwrap()
             .len(),
@@ -400,13 +403,13 @@ async fn channel_create_resend_requires_exact_timestamp_and_live_community_row()
         members: &[],
     };
     assert!(matches!(
-        db.create_channel_with_event(a, channel_id, channel(), &event)
+        db.create_channel_with_event(Scope::Channel(a, channel_id), channel(), &event)
             .await
             .unwrap(),
         ChannelCreate::Created(_)
     ));
     assert!(matches!(
-        db.create_channel_with_event(a, channel_id, channel(), &event)
+        db.create_channel_with_event(Scope::Channel(a, channel_id), channel(), &event)
             .await
             .unwrap(),
         ChannelCreate::Exists { resent: true }
@@ -419,7 +422,7 @@ async fn channel_create_resend_requires_exact_timestamp_and_live_community_row()
         .bind(DateTime::from_timestamp(created_at.as_secs() as i64, 0).unwrap())
         .execute(&db.pool).await.unwrap();
     assert!(matches!(
-        db.create_channel_with_event(a, channel_id, channel(), &event)
+        db.create_channel_with_event(Scope::Channel(a, channel_id), channel(), &event)
             .await
             .unwrap(),
         ChannelCreate::Exists { resent: false }
@@ -436,7 +439,7 @@ async fn channel_create_resend_requires_exact_timestamp_and_live_community_row()
     .await
     .unwrap();
     assert!(matches!(
-        db.create_channel_with_event(a, channel_id, channel(), &event)
+        db.create_channel_with_event(Scope::Channel(a, channel_id), channel(), &event)
             .await
             .unwrap(),
         ChannelCreate::Exists { resent: false }
@@ -444,7 +447,7 @@ async fn channel_create_resend_requires_exact_timestamp_and_live_community_row()
     let mut invalid = event.clone();
     invalid.created_at = Timestamp::from(u64::MAX);
     assert!(matches!(
-        db.create_channel_with_event(a, channel_id, channel(), &invalid)
+        db.create_channel_with_event(Scope::Channel(a, channel_id), channel(), &invalid)
             .await,
         Err(DbError::InvalidTimestamp(_))
     ));

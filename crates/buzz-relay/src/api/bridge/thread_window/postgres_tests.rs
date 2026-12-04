@@ -42,7 +42,7 @@ impl Fixture {
         let host = format!("tw-{}.local", Uuid::new_v4());
         let community = state
             .db
-            .ensure_configured_community(&host)
+            .ensure_configured_community(Scope::Fleet, &host)
             .await
             .unwrap()
             .id;
@@ -215,8 +215,7 @@ async fn production_db_at(database_url: String, mut config: buzz_db::DbConfig) -
 
 async fn private_channel(db: &buzz_db::Db, community: CommunityId, channel: Uuid, owner: &Keys) {
     db.create_channel_with_id(
-        community,
-        channel,
+        Scope::Channel(community, channel),
         "thread-window",
         ChannelType::Stream,
         ChannelVisibility::Private,
@@ -377,7 +376,7 @@ async fn thread_window_real_query_denial_revocation_and_colliding_tenants() {
     let other = f
         .state
         .db
-        .ensure_configured_community(&other_host)
+        .ensure_configured_community(Scope::Fleet, &other_host)
         .await
         .unwrap()
         .id;

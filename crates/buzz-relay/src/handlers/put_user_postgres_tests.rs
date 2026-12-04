@@ -57,7 +57,7 @@ async fn role_of(
 ) -> Option<String> {
     state
         .db
-        .get_members(tenant.community(), channel_id)
+        .get_members(Scope::Channel(tenant.community(), channel_id))
         .await
         .expect("members")
         .into_iter()
@@ -69,12 +69,12 @@ async fn refuse_third_party_adds(state: &AppState, tenant: &TenantContext, agent
     let agent_bytes = agent.public_key().to_bytes().to_vec();
     state
         .db
-        .ensure_user(tenant.community(), &agent_bytes)
+        .ensure_user(Scope::Home(tenant.community()), &agent_bytes)
         .await
         .expect("agent user");
     state
         .db
-        .set_channel_add_policy(tenant.community(), &agent_bytes, "nobody")
+        .set_channel_add_policy(Scope::Home(tenant.community()), &agent_bytes, "nobody")
         .await
         .expect("policy");
 }

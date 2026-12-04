@@ -28,7 +28,7 @@ async fn fixture() -> Fixture {
     let host = format!("system-channels-{}.local", Uuid::new_v4().simple());
     let community = state
         .db
-        .ensure_configured_community(&host)
+        .ensure_configured_community(Scope::Fleet, &host)
         .await
         .expect("ensure community")
         .id;
@@ -415,7 +415,7 @@ async fn a_system_channel_joined_mid_request_stays_in_its_named_filter() {
     let mut implicit = f
         .state
         .db
-        .get_accessible_channel_ids(f.tenant.community(), &owner.public_key().to_bytes())
+        .get_accessible_channel_ids(Scope::User(f.tenant.community(), owner.public_key()))
         .await
         .expect("implicit channels");
     assert_eq!(implicit, [ordinary]);
@@ -479,7 +479,7 @@ impl LaterTypeFixture {
         let host = format!("later-type-{}.local", Uuid::new_v4().simple());
         let community = state
             .db
-            .ensure_configured_community(&host)
+            .ensure_configured_community(Scope::Fleet, &host)
             .await
             .expect("ensure community")
             .id;
@@ -684,7 +684,7 @@ async fn a_named_channel_of_a_later_type_stays_in_its_named_filter() {
     .expect("filters");
     let mut implicit = state
         .db
-        .get_accessible_channel_ids(community, &owner.public_key().to_bytes())
+        .get_accessible_channel_ids(Scope::User(community, owner.public_key()))
         .await
         .expect("implicit channels");
     assert_eq!(implicit, [ordinary]);
@@ -1442,7 +1442,7 @@ async fn workflows_in_system_channels_follow_channel_access() {
     let owner_bytes = owner.public_key().to_bytes();
     f.state
         .db
-        .ensure_user(f.tenant.community(), &owner_bytes)
+        .ensure_user(Scope::Home(f.tenant.community()), &owner_bytes)
         .await
         .expect("workflow owner user");
     let workflow = |channel: Uuid| {
@@ -1452,8 +1452,7 @@ async fn workflows_in_system_channels_follow_channel_access() {
             state
                 .db
                 .create_workflow(
-                    community,
-                    Some(channel),
+                    Scope::Channel(community, channel),
                     &owner_bytes,
                     &format!("wf-{}", channel.simple()),
                     "{}",
