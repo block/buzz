@@ -157,16 +157,18 @@ class DuoToolbarPortal extends HookConsumerWidget {
                   child: Column(
                     mainAxisSize: MainAxisSize.min,
                     children: [
-                      for (final action in actions)
+                      for (final (index, action) in actions.indexed) ...[
+                        if (index > 0) const SizedBox(height: 16),
                         SizedBox(
                           key: ValueKey('duo-toolbar-${action.label}'),
-                          height: 60,
+                          height: 44,
                           child: IosNavigationBar(
                             title: '',
                             standaloneControl: true,
                             leading: action,
                           ),
                         ),
+                      ],
                     ],
                   ),
                 ),

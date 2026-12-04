@@ -13,10 +13,47 @@ class _FeedCard extends HookConsumerWidget {
   final GlobalKey anchor;
   @override
   Widget build(BuildContext context, WidgetRef ref) {
+    final duoRoute =
+        defaultTargetPlatform == TargetPlatform.iOS &&
+        (FoldGeometry.of(context).strip != null ||
+            context
+                    .findAncestorWidgetOfExactType<
+                      CenteredConversationColumn
+                    >() !=
+                null);
+    void openDuoRoute(WidgetBuilder builder) {
+      Navigator.of(context).push(
+        CenteredConversationRoute(
+          builder: (ctx) => CenteredConversationColumn(child: builder(ctx)),
+        ),
+      );
+    }
+
     final item = ref
         .watch(_feedIndexProvider.select((index) => _SelectedEntry(index[id])))
         .entry;
-    if (item == null) return const SizedBox.shrink();
+    if (item == null) {
+      final channel = ref.watch(
+        catchUpUnreadChannelsProvider.select((channels) => channels[id]),
+      );
+      if (channel == null) return const SizedBox.shrink();
+      return Card(
+        key: anchor,
+        color: cardColor,
+        child: ListTile(
+          title: Text('#${channel.name}'),
+          subtitle: const Text('Unread channel'),
+          onTap: () {
+            Widget chat(BuildContext _) => ChannelDetailPage(channel: channel);
+            if (duoRoute) {
+              openDuoRoute(chat);
+            } else {
+              openConversationPane(context, channel.id, chat);
+            }
+          },
+        ),
+      );
+    }
     final community = ref.watch(relayConfigProvider);
     final viewer = ref.watch(myPubkeyProvider);
     final entrance = useState<_ReactionEntrance?>(null);
@@ -80,9 +117,6 @@ class _FeedCard extends HookConsumerWidget {
       String? selectedId,
     }) {
       final messageId = selectedId ?? item.messageId;
-      final centered =
-          context.findAncestorWidgetOfExactType<CenteredConversationColumn>() !=
-          null;
       final pane = ConversationPaneScope.maybeOf(context);
       final compactThread =
           item.threadId != null &&
@@ -95,17 +129,12 @@ class _FeedCard extends HookConsumerWidget {
         initialMessageId: messageId,
         focusComposer: focusComposer,
         initialThreadRootId: item.threadId,
-        initialThreadRouteBehavior: compactThread || centered || pane == null
+        initialThreadRouteBehavior: compactThread || duoRoute || pane == null
             ? InitialThreadRouteBehavior.replaceCurrentRoute
             : InitialThreadRouteBehavior.push,
       );
-      if (centered) {
-        Navigator.of(context).push(
-          CenteredConversationRoute(
-            builder: (ctx) =>
-                CenteredConversationColumn(child: destination(ctx)),
-          ),
-        );
+      if (duoRoute) {
+        openDuoRoute(destination);
       } else if (compactThread) {
         Navigator.of(
           context,
@@ -464,6 +493,8 @@ final _feedLayoutProvider = Provider(
   (ref) => _FeedLayout([
     for (final item in ref.watch(catchUpFeedProvider))
       (id: item.id, section: item.section),
+    for (final id in ref.watch(catchUpUnreadChannelsProvider).keys)
+      (id: id, section: 'Channels'),
   ]),
 );
 

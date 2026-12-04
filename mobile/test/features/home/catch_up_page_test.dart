@@ -43,26 +43,6 @@ class _ConnectingRelay extends RelaySessionNotifier {
   SessionState build() => const SessionState(status: SessionStatus.connecting);
 }
 
-class _Reads extends ReadStateNotifier {
-  @override
-  ReadStateState build() => const ReadStateState(
-    isReady: true,
-    pubkey: 'reader',
-    contexts: {},
-    version: 0,
-  );
-
-  @override
-  void markContextRead(
-    String contextId,
-    int unixTimestamp, {
-    bool clearForcedMessages = false,
-    bool explicit = false,
-  }) {
-    state = state.copyWithContext(contextId, unixTimestamp);
-  }
-}
-
 class _Profiles extends UserCacheNotifier {
   @override
   Map<String, UserProfile> build() => {
@@ -946,7 +926,7 @@ void main() {
     expect(chat.center.dx, feed.center.dx);
     final back = find.byKey(const ValueKey('duo-toolbar-Back'));
     expect(back, findsOneWidget);
-    expect(tester.getCenter(back).dx, greaterThan(875));
+    expect(tester.getCenter(back), const Offset(951 - 76 / 2 - 6, 110 + 22));
     expect(opacity(), 1);
     expect(
       tester

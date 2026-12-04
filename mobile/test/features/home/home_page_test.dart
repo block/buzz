@@ -324,7 +324,8 @@ void main() {
         (w) => w is IosMessageCreateButton && w.accessibilityLabel == 'New',
       );
       final newPosition = tester.getCenter(railPlus);
-      expect(newPosition.dx, greaterThan(875));
+      expect(newPosition.dx, 951 - 76 / 2 - 6);
+      expect(controlsAtRest.dx, newPosition.dx);
       tabs.selectTab(MobileTab.home);
       await tester.pumpAndSettle();
       final home = find.byType(CatchUpPage);

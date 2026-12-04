@@ -171,3 +171,33 @@ class _Channels extends ChannelsNotifier {
       },
   };
 }
+
+class _Reads extends ReadStateNotifier {
+  void forceChannelUnread(String id) {
+    state = ReadStateState(
+      isReady: true,
+      pubkey: 'reader',
+      contexts: {...state.contexts, id: 100},
+      version: 1,
+      forcedUnreadContexts: {id: id},
+    );
+  }
+
+  @override
+  ReadStateState build() => const ReadStateState(
+    isReady: true,
+    pubkey: 'reader',
+    contexts: {},
+    version: 0,
+  );
+
+  @override
+  void markContextRead(
+    String contextId,
+    int unixTimestamp, {
+    bool clearForcedMessages = false,
+    bool explicit = false,
+  }) {
+    state = state.copyWithContext(contextId, unixTimestamp);
+  }
+}

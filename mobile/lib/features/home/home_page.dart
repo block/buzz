@@ -506,6 +506,7 @@ class HomePage extends HookConsumerWidget {
                   strip: strip,
                   preferredListWidth: sidebarWidth,
                   expandList: expandHome,
+                  listToolbarSlots: hasRail && wide ? 2 : 0,
                   emptyContent: strip == null
                       ? null
                       : Image.asset(
