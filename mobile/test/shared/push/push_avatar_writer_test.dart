@@ -265,6 +265,75 @@ void main() {
       await writer.flush();
       expect(saved(avatars), hasLength(maxFiles));
     });
+
+    test('a write still running when the saves pause is evicted after it '
+        'finishes, with no flush', () async {
+      final cache = _GatedCache(avatars, maxFiles: maxFiles);
+      // No real wait: the idle timer runs at the next turn of the event loop.
+      final writer = _writer(
+        Future.value(avatars),
+        cache: (_) => cache,
+        idleEviction: Duration.zero,
+      );
+      Future<void> save(int i) => writer.save(
+        sender: 'friend',
+        picture: 'https://cdn.example.org/$i.png',
+        image: image,
+      );
+      for (var i = 0; i < maxFiles; i++) {
+        await cache.write('left $i', Uint8List.fromList([i + 1]), evict: false);
+      }
+      await save(0);
+      expect(saved(avatars), hasLength(maxFiles));
+      final evictions = cache.evictions;
+
+      // The last save's idle timer fires while its write is still held, so
+      // there is nothing to evict yet.
+      final gate = cache.gate = Completer<void>();
+      final last = save(1);
+      await cache.entered.future.timeout(const Duration(seconds: 1));
+      await Future<void>.delayed(Duration.zero);
+      await Future<void>.delayed(Duration.zero);
+      expect(cache.evictions, evictions);
+      gate.complete();
+      await last;
+      expect(saved(avatars), hasLength(maxFiles + 1));
+
+      // The finished write still gets its pass once the writer is idle.
+      await cache.evicted.future.timeout(const Duration(seconds: 1));
+      expect(saved(avatars), hasLength(maxFiles));
+    });
+
+    test(
+      'dispose completes every save and writes none of the queued ones',
+      () async {
+        final cache = _GatedCache(avatars, maxFiles: maxFiles);
+        final writer = _writer(Future.value(avatars), cache: (_) => cache);
+        final gate = cache.gate = Completer<void>();
+        final saves = [
+          for (var i = 0; i < 4; i++)
+            writer.save(
+              sender: 'friend',
+              picture: 'https://cdn.example.org/$i.png',
+              image: image,
+            ),
+        ];
+        await cache.entered.future.timeout(const Duration(seconds: 1));
+
+        writer.dispose();
+        gate.complete();
+        await Future.wait(saves).timeout(const Duration(seconds: 1));
+
+        // Only the write already running lands.
+        expect(saved(avatars), hasLength(1));
+        expect(
+          await cache.read(
+            pushAvatarCacheKey('https://cdn.example.org/0.png')!,
+          ),
+          isNotNull,
+        );
+      },
+    );
   });
 }
 
@@ -283,4 +352,38 @@ PushAvatarWriter _writer(
   );
   addTearDown(writer.dispose);
   return writer;
+}
+
+/// A cache whose next write waits on [gate], and that reports evictions.
+class _GatedCache extends PushAvatarCache {
+  _GatedCache(super.directory, {super.maxFiles});
+
+  Completer<void>? gate;
+  final entered = Completer<void>();
+  Completer<void> evicted = Completer<void>();
+  int evictions = 0;
+
+  @override
+  Future<void> write(
+    String source,
+    Uint8List thumbnail, {
+    bool evict = true,
+  }) async {
+    final held = gate;
+    if (held != null) {
+      gate = null;
+      if (!entered.isCompleted) entered.complete();
+      await held.future;
+    }
+    await super.write(source, thumbnail, evict: evict);
+  }
+
+  @override
+  Future<void> evict() async {
+    await super.evict();
+    evictions++;
+    final done = evicted;
+    evicted = Completer<void>();
+    done.complete();
+  }
 }
