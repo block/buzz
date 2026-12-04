@@ -21,12 +21,20 @@ pub(crate) enum Layout {
     PushGateway,
 }
 
-/// Reads `file`, a path under `rel_dir`. A missing file is reported where the
-/// manifest or the directory listing names it, so it is not reported twice.
-fn read_file(repo_root: &Path, rel_dir: &str, file: &str, out: &mut Vec<String>) -> Option<String> {
+/// Reads `file`, a path under `rel_dir`, and reports why it cannot. A file
+/// missing from `on_disk` was already reported against the manifest, so it is
+/// not reported twice. A listed file that cannot be opened, such as a dangling
+/// symlink, is reported: a clean checkout could not load it.
+fn read_file(
+    repo_root: &Path,
+    rel_dir: &str,
+    file: &str,
+    on_disk: &BTreeSet<String>,
+    out: &mut Vec<String>,
+) -> Option<String> {
     match fs::read_to_string(repo_root.join(rel_dir).join(file)) {
         Ok(text) => Some(text),
-        Err(error) if error.kind() == ErrorKind::NotFound => None,
+        Err(error) if error.kind() == ErrorKind::NotFound && !on_disk.contains(file) => None,
         Err(error) => {
             out.push(format!("{rel_dir}/{file}: cannot read: {error}"));
             None
@@ -127,7 +135,7 @@ pub(crate) fn check(repo_root: &Path, rel_dir: &str, layout: Layout, out: &mut V
     }
 
     if layout == Layout::Relay {
-        relay_only_checks(repo_root, rel_dir, &manifest, &included, out);
+        relay_only_checks(repo_root, rel_dir, &manifest, &included, &on_disk, out);
     }
 
     let table_files: Vec<&String> = match layout {
@@ -148,7 +156,7 @@ pub(crate) fn check(repo_root: &Path, rel_dir: &str, layout: Layout, out: &mut V
             ));
             continue;
         };
-        if let Some(text) = read_file(repo_root, rel_dir, file, out) {
+        if let Some(text) = read_file(repo_root, rel_dir, file, &on_disk, out) {
             table_file_checks(rel_dir, file, table, &text, layout, out);
         }
         tables += 1;
@@ -166,10 +174,11 @@ fn relay_only_checks(
     rel_dir: &str,
     manifest: &str,
     included: &[String],
+    on_disk: &BTreeSet<String>,
     out: &mut Vec<String>,
 ) {
     for file in std::iter::once("schema.sql").chain(included.iter().map(String::as_str)) {
-        if let Some(text) = read_file(repo_root, rel_dir, file, out) {
+        if let Some(text) = read_file(repo_root, rel_dir, file, on_disk, out) {
             out.extend(
                 desired_state_file_violations(file, &text)
                     .into_iter()
@@ -199,7 +208,7 @@ fn relay_only_checks(
             .filter(|f| !f.starts_with("tables/public/")),
     );
     for file in non_table_files {
-        let Some(text) = read_file(repo_root, rel_dir, file, out) else {
+        let Some(text) = read_file(repo_root, rel_dir, file, on_disk, out) else {
             continue;
         };
         for statement in strip_sql_comments(&text).to_ascii_uppercase().split(';') {

@@ -1623,6 +1623,68 @@ mod postgres_tests {
             media_edit_index(&desired).await,
             media_edit_index(&migrated).await
         );
+        // Hot-path indexes both bootstrap paths must build with the same shape:
+        // the e-tag containment index serves channel catch-up reads
+        // (`store/event.rs`), and the operator listener indexes serve the
+        // outbox's due and recovery scans.
+        async fn index_definition(pool: &PgPool, index: &str) -> Option<String> {
+            sqlx::query_scalar(
+                "SELECT pg_get_indexdef(c.oid) FROM pg_class c \
+                 JOIN pg_namespace n ON n.oid = c.relnamespace \
+                 WHERE n.nspname = 'public' AND c.relkind IN ('i', 'I') AND c.relname = $1",
+            )
+            .bind(index)
+            .fetch_optional(pool)
+            .await
+            .expect("read index definition")
+        }
+        for (index, shape) in [
+            ("idx_events_tags_gin", "USING gin (tags jsonb_path_ops)"),
+            ("operator_listener_pubkeys_target", ""),
+            ("operator_listener_pubkeys_created_at", ""),
+            (
+                "operator_listener_outbox_due",
+                "(next_attempt_at, created_at, id)",
+            ),
+            (
+                "operator_listener_outbox_recovery",
+                "(lease_until, created_at, id)",
+            ),
+            ("operator_listener_outbox_created_at", ""),
+        ] {
+            let desired_def = index_definition(&desired, index).await;
+            let migrated_def = index_definition(&migrated, index).await;
+            let definition = desired_def
+                .as_deref()
+                .unwrap_or_else(|| panic!("the desired state must declare {index}"));
+            assert!(
+                definition.contains(shape),
+                "{index} must have the shape `{shape}`: {definition}"
+            );
+            assert_eq!(
+                desired_def, migrated_def,
+                "{index} differs between the desired state and the migrations"
+            );
+        }
+        // The single-row heartbeat table is updated continuously. Autovacuum
+        // must not truncate its heap: the ACCESS EXCLUSIVE truncation lock
+        // replays on standbys and cancels their queries. Migration 0034 sets
+        // the option, and the pgschema reconcile script restores it.
+        for (name, pool) in [("desired state", &desired), ("migrations", &migrated)] {
+            let options: Option<Vec<String>> = sqlx::query_scalar(
+                "SELECT reloptions FROM pg_class WHERE oid = 'public.replica_heartbeat'::regclass",
+            )
+            .fetch_one(pool)
+            .await
+            .expect("read replica_heartbeat storage options");
+            assert!(
+                options
+                    .unwrap_or_default()
+                    .iter()
+                    .any(|option| option == "vacuum_truncate=false"),
+                "the {name} must create replica_heartbeat with vacuum_truncate=false"
+            );
+        }
         // `channels` columns only: pgschema re-emits `idx_channels_id_live`
         // without its `INCLUDE (community_id)`, an index drift that predates
         // this check.

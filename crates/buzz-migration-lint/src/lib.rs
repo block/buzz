@@ -70,7 +70,9 @@ pub fn lint(repo_root: &Path) -> Vec<String> {
         &mut violations,
     );
 
+    // One unreadable file can fail several checks; report it once.
     violations.sort();
+    violations.dedup();
     violations
 }
 

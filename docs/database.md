@@ -75,13 +75,16 @@ Dropping or narrowing an existing trigger or function is welcome. Follow the
 retirement sequence below.
 
 **Enforcement.** `just migration-lint` (crate `crates/buzz-migration-lint`)
-fails CI when a migration numbered after `0104` contains `CREATE FUNCTION`,
+fails CI when a relay migration (`migrations/`) numbered after `0104` contains `CREATE FUNCTION`,
 `CREATE PROCEDURE`, `CREATE TRIGGER`, `CREATE RULE` (each with or without
 `OR REPLACE`), `CREATE CONSTRAINT TRIGGER`, `CREATE EVENT TRIGGER`,
 `REFERENCES`, or `FOREIGN KEY`. It names the file and line. Comments, quoted
 identifiers, and string values are skipped; a string passed to `EXECUTE` or
 `format(` is checked as SQL. The layout rule of the lint applies the same check
-to every file under `schema/`.
+to every file under the relay's `schema/`. It does not check the push gateway's
+migrations or table files for these constructs. The gateway's layout rule
+allows only `CREATE TABLE` and `CREATE INDEX` statements, which rules out a
+trigger or function there but not a `REFERENCES` clause.
 `admin_schema_parity_between_desired_state_and_migrations` stays the
 live-catalog backstop: it asserts that both bootstrap paths leave no trigger,
 function, rule, or foreign key.
@@ -301,7 +304,8 @@ holding a write-blocking lock. Scans that do not block writes, such as
   the static lint, such as `_operator_global_tables`, do not go there.
 
 **Enforcement.** `just migration-lint` (crate `crates/buzz-migration-lint`)
-fails CI when a migration numbered after `0055` contains `UPDATE … SET`
+fails CI when a relay migration (`migrations/`) numbered after `0055` contains
+`UPDATE … SET`
 (including `ON CONFLICT DO UPDATE`),
 `DELETE FROM`, `MERGE INTO`, `TRUNCATE`, an `INSERT` whose rows are not a
 `VALUES` list of constants or `DEFAULT VALUES`, `CREATE TABLE … AS`, a
@@ -337,11 +341,14 @@ both bootstrap paths, following
 `admin_schema_parity_between_desired_state_and_migrations`, which stays the
 live-catalog backstop. A string match against `schema.sql` does not count.
 
-The migration lint (`just migration-lint`) also still applies these rules.
-Every tenant-scoped table has `community_id NOT NULL`, every key on a scoped
-table leads with `community_id`, `channels.community_id` is never changed after
-insert, and operator-global tables are registered in all three places listed in
-the provenance-only checklist under Rule 1.
+The migration lint (`just migration-lint`) also applies these rules to the
+relay's migration history. Every table not registered in
+`_operator_global_tables` has `community_id NOT NULL`. On those tables, every
+primary key, unique constraint and unique index leads with `community_id`; the
+`delivery_log` partitioned primary key is the one exception. `channels.community_id`
+is never changed after insert. The lint reads only the migrations. Registering
+an operator-global table in the other two places in the provenance-only
+checklist under Rule 1 is a review step, not a lint check.
 
 ### 5. Every schema change is backward compatible with the running app
 

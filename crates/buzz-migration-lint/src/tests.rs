@@ -285,3 +285,239 @@ fn lock_timeout_guard_handles_comments_and_rejects_unbounded_values() {
         );
     }
 }
+
+/// A copy of the repository's migration and schema inputs in a temporary
+/// directory, so a test can plant a violation and run the whole lint on it.
+struct Fixture {
+    root: std::path::PathBuf,
+}
+
+impl Fixture {
+    fn new(name: &str) -> Self {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let root =
+            std::env::temp_dir().join(format!("buzz-migration-lint-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for dir in [
+            "migrations",
+            "schema",
+            "crates/buzz-push-gateway/migrations",
+            "crates/buzz-push-gateway/schema",
+        ] {
+            copy_dir(&repo.join(dir), &root.join(dir));
+        }
+        Self { root }
+    }
+
+    fn path(&self, relative: &str) -> std::path::PathBuf {
+        self.root.join(relative)
+    }
+
+    /// The one file in `dir` whose name starts with `prefix`.
+    fn file_with_prefix(&self, dir: &str, prefix: &str) -> std::path::PathBuf {
+        let mut matches: Vec<_> = std::fs::read_dir(self.path(dir))
+            .expect("read fixture directory")
+            .map(|entry| entry.expect("fixture entry").path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with(prefix))
+            })
+            .collect();
+        assert_eq!(matches.len(), 1, "{dir}/{prefix}*: expected one file");
+        matches.remove(0)
+    }
+
+    fn write(&self, relative: &str, text: &str) {
+        std::fs::write(self.path(relative), text).expect("write fixture file");
+    }
+
+    fn prepend(path: &Path, text: &str) {
+        let old = std::fs::read_to_string(path).expect("read fixture file");
+        std::fs::write(path, format!("{text}{old}")).expect("write fixture file");
+    }
+
+    fn append(path: &Path, text: &str) {
+        let old = std::fs::read_to_string(path).expect("read fixture file");
+        std::fs::write(path, format!("{old}\n{text}\n")).expect("write fixture file");
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+fn copy_dir(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).expect("create fixture directory");
+    for entry in std::fs::read_dir(from).expect("read source directory") {
+        let path = entry.expect("source entry").path();
+        let target = to.join(path.file_name().expect("entry name"));
+        if path.is_dir() {
+            copy_dir(&path, &target);
+        } else {
+            std::fs::copy(&path, &target).expect("copy fixture file");
+        }
+    }
+}
+
+const LOCK: &str = "SET LOCAL lock_timeout = '5s';\n";
+
+/// Each case plants one change in a copy of the repository and runs the whole
+/// lint, so it also proves `lint()` dispatches every rule to the right files,
+/// on the right side of each exemption cutoff, with the right layout.
+#[test]
+fn lint_reports_planted_violations_and_honors_each_cutoff() {
+    type Plant = fn(&Fixture);
+    let cases: [(&str, Plant, Option<&str>); 12] = [
+        ("unchanged", |_| {}, None),
+        (
+            "function in 0104 is exempt",
+            |f| {
+                Fixture::append(
+                    &f.file_with_prefix("migrations", "0104_"),
+                    "CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1';",
+                )
+            },
+            None,
+        ),
+        (
+            "trigger after 0104",
+            |f| {
+                f.write(
+                    "migrations/9001_trigger.sql",
+                    &format!(
+                        "{LOCK}CREATE TRIGGER t AFTER INSERT ON events FOR EACH ROW EXECUTE FUNCTION f();\n"
+                    ),
+                )
+            },
+            Some("migrations/9001_trigger.sql:2: CREATE TRIGGER"),
+        ),
+        (
+            "data write in 0055 is exempt",
+            |f| {
+                Fixture::append(
+                    &f.file_with_prefix("migrations", "0055_"),
+                    "UPDATE communities SET host = host;",
+                )
+            },
+            None,
+        ),
+        (
+            "data write after 0055",
+            |f| {
+                f.write(
+                    "migrations/9002_write.sql",
+                    &format!("{LOCK}UPDATE communities SET host = host;\n"),
+                )
+            },
+            Some("migrations/9002_write.sql:2: UPDATE"),
+        ),
+        (
+            "missing lock_timeout in 0066 is exempt",
+            |f| Fixture::prepend(&f.file_with_prefix("migrations", "0066_"), "SELECT 1;\n"),
+            None,
+        ),
+        (
+            "missing lock_timeout after 0066",
+            |f| f.write("migrations/9003_no_lock.sql", "SELECT 1;\n"),
+            Some("migrations/9003_no_lock.sql: docs/database.md Rule 6"),
+        ),
+        (
+            "missing lock_timeout in gateway 0006 is exempt",
+            |f| {
+                Fixture::prepend(
+                    &f.file_with_prefix("crates/buzz-push-gateway/migrations", "0006_"),
+                    "SELECT 1;\n",
+                )
+            },
+            None,
+        ),
+        (
+            "missing lock_timeout after gateway 0006",
+            |f| {
+                f.write(
+                    "crates/buzz-push-gateway/migrations/9000_no_lock.sql",
+                    "SELECT 1;\n",
+                )
+            },
+            Some("crates/buzz-push-gateway/migrations/9000_no_lock.sql: docs/database.md Rule 6"),
+        ),
+        (
+            "CREATE EXTENSION in the relay manifest is allowed",
+            |f| {
+                Fixture::append(
+                    &f.path("schema/schema.sql"),
+                    "CREATE EXTENSION IF NOT EXISTS pgcrypto;",
+                )
+            },
+            None,
+        ),
+        (
+            "CREATE EXTENSION in the gateway manifest",
+            |f| {
+                Fixture::append(
+                    &f.path("crates/buzz-push-gateway/schema/schema.sql"),
+                    "CREATE EXTENSION IF NOT EXISTS pgcrypto;",
+                )
+            },
+            Some("crates/buzz-push-gateway/schema/schema.sql: may only hold \\i includes"),
+        ),
+        (
+            "tenant table without community_id",
+            |f| {
+                f.write(
+                    "migrations/9004_widgets.sql",
+                    &format!("{LOCK}CREATE TABLE widgets (id UUID PRIMARY KEY);\n"),
+                )
+            },
+            Some("migrations: widgets: every table not listed in _operator_global_tables"),
+        ),
+    ];
+    for (index, (name, plant, expected)) in cases.into_iter().enumerate() {
+        let fixture = Fixture::new(&format!("case-{index}"));
+        plant(&fixture);
+        let violations = crate::lint(&fixture.root);
+        match expected {
+            None => assert!(
+                violations.is_empty(),
+                "{name}: expected no violations, got:\n{}",
+                violations.join("\n")
+            ),
+            Some(expected) => assert!(
+                violations.len() == 1 && violations[0].starts_with(expected),
+                "{name}: expected one violation starting with {expected:?}, got:\n{}",
+                violations.join("\n")
+            ),
+        }
+    }
+}
+
+/// A listed schema file that cannot be opened, such as a dangling symlink,
+/// fails the lint: a clean checkout could not load it.
+#[cfg(unix)]
+#[test]
+fn layout_reports_a_listed_file_that_cannot_be_read() {
+    for (dir, file) in [
+        ("schema", "tables/public/api_tokens.sql"),
+        (
+            "crates/buzz-push-gateway/schema",
+            "tables/public/push_gateway_installations.sql",
+        ),
+    ] {
+        let fixture = Fixture::new(&format!("dangling-{}", dir.replace('/', "-")));
+        let path = fixture.path(&format!("{dir}/{file}"));
+        assert!(path.is_file(), "{dir}/{file} must exist in the repository");
+        std::fs::remove_file(&path).expect("remove table file");
+        std::os::unix::fs::symlink(fixture.path("does-not-exist.sql"), &path)
+            .expect("plant dangling symlink");
+        let violations = crate::lint(&fixture.root);
+        let expected = format!("{dir}/{file}: cannot read");
+        assert!(
+            violations.len() == 1 && violations[0].starts_with(&expected),
+            "expected one violation starting with {expected:?}, got:\n{}",
+            violations.join("\n")
+        );
+    }
+}
