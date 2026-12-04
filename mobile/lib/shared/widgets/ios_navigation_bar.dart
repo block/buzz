@@ -143,6 +143,7 @@ class IosNavigationBar extends HookConsumerWidget {
     this.onTitlePressed,
     this.largeTitle = false,
     this.externalExpandedTitle = false,
+    this.externalCompactTitle = false,
     this.alwaysFrosted = false,
     this.backdropOnly = false,
     this.standaloneControl = false,
@@ -178,6 +179,9 @@ class IosNavigationBar extends HookConsumerWidget {
   final VoidCallback? onTitlePressed;
   final bool largeTitle;
   final bool externalExpandedTitle;
+
+  /// Lets the Flutter overlay own the visible title after collapse.
+  final bool externalCompactTitle;
 
   /// Keeps the navigation backdrop visible before the first scroll update.
   final bool alwaysFrosted;
@@ -401,6 +405,7 @@ class IosNavigationBar extends HookConsumerWidget {
       'titleEnabled': onTitlePressed != null,
       'largeTitle': largeTitle,
       'externalExpandedTitle': externalExpandedTitle,
+      'externalCompactTitle': externalCompactTitle,
       'alwaysFrosted': alwaysFrosted,
       'backdropOnly': backdropOnly,
       'standaloneControl': standaloneControl,
