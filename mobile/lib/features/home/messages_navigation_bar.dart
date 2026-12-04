@@ -2,6 +2,7 @@ import 'dart:async';
 
 import '../../shared/widgets/navigation_button_surface.dart';
 
+import 'package:flutter/cupertino.dart' show CupertinoIcons;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -91,7 +92,12 @@ class MessagesNavigationBar extends HookWidget {
         ),
       );
     }
-    Widget tab(String label, IconData icon, MobileTab destination) {
+    Widget tab(
+      String label,
+      IconData icon,
+      IconData filledIcon,
+      MobileTab destination,
+    ) {
       final selected = selectedTab == destination;
       void select() => selectTab(destination);
       return Semantics(
@@ -103,7 +109,11 @@ class MessagesNavigationBar extends HookWidget {
           excludeFromSemantics: true,
           borderRadius: BorderRadius.circular(Radii.full),
           onTap: select,
-          child: SizedBox(width: 64, height: 48, child: Icon(icon, size: 24)),
+          child: SizedBox(
+            width: 64,
+            height: 48,
+            child: Icon(selected ? filledIcon : icon, size: 24),
+          ),
         ),
       );
     }
@@ -152,8 +162,18 @@ class MessagesNavigationBar extends HookWidget {
               Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  tab('Home', BuzzIcons.house300, MobileTab.home),
-                  tab('Messages', BuzzIcons.messageCircle, MobileTab.messages),
+                  tab(
+                    'Home',
+                    BuzzIcons.house300,
+                    CupertinoIcons.house_fill,
+                    MobileTab.home,
+                  ),
+                  tab(
+                    'Messages',
+                    BuzzIcons.messageCircle,
+                    CupertinoIcons.chat_bubble_fill,
+                    MobileTab.messages,
+                  ),
                 ],
               ),
             ],

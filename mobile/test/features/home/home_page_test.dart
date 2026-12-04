@@ -1,3 +1,4 @@
+import 'package:flutter/cupertino.dart' show CupertinoIcons;
 import 'package:buzz/shared/widgets/bee_refresh_indicator.dart';
 import 'package:buzz/features/home/catch_up_page.dart';
 import 'package:buzz/shared/theme/buzz_icons.dart';
@@ -580,6 +581,7 @@ void main() {
       expect(find.text('General'), findsOneWidget);
       expect(find.byType(MessagesNavigationBar), findsOneWidget);
       expect(find.byTooltip('Community menu').hitTestable(), findsNothing);
+      expect(find.byIcon(CupertinoIcons.chat_bubble_fill), findsOneWidget);
       await tester.tap(find.byIcon(BuzzIcons.house300));
       await tester.pumpAndSettle();
       await tester.tap(find.byTooltip('Community menu'));
@@ -592,6 +594,7 @@ void main() {
       expect(find.text('Your profile destination'), findsOneWidget);
       Navigator.of(tester.element(find.text('Your profile destination'))).pop();
       await tester.pumpAndSettle();
+      expect(find.byIcon(CupertinoIcons.house_fill), findsOneWidget);
       await tester.tap(find.byIcon(BuzzIcons.messageCircle));
       await tester.pumpAndSettle();
       expect(find.text('General'), findsOneWidget);
