@@ -257,6 +257,11 @@ pub(crate) struct NipFiSession {
 }
 
 impl NipFiSession {
+    /// The verified owner of an agent assertion; `None` for a user's own.
+    pub(crate) fn owner(&self) -> Option<[u8; 32]> {
+        self.owner
+    }
+
     #[cfg(test)]
     pub(crate) fn new(issuer: impl Into<String>, owner: Option<[u8; 32]>) -> Self {
         Self::issued_at(issuer, owner, chrono::Utc::now())

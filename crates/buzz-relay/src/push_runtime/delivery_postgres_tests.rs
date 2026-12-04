@@ -424,3 +424,188 @@ async fn nonmember_mention_wakes_reach_the_gateway_only_for_admitted_readers() {
     state.begin_shutdown();
     server.abort();
 }
+
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn channel_member_wakes_follow_the_connection_gate() {
+    use crate::handlers::group_state_postgres_tests::{create_channel, http_auth};
+    use crate::handlers::ingest::ingest_event;
+    use axum::{extract::State, routing::post, Json, Router};
+    use nostr::{EventBuilder, Kind, Tag};
+    use std::future::IntoFuture;
+    use tokio::sync::mpsc;
+
+    async fn accept(
+        State(seen): State<mpsc::UnboundedSender<uuid::Uuid>>,
+        Json(body): Json<serde_json::Value>,
+    ) -> Json<serde_json::Value> {
+        seen.send(body["request_id"].as_str().unwrap().parse().unwrap())
+            .unwrap();
+        Json(serde_json::json!({"status": "accepted"}))
+    }
+
+    let (seen, mut received) = mpsc::unbounded_channel();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(
+        axum::serve(
+            listener,
+            Router::new()
+                .route("/deliver", post(accept))
+                .with_state(seen),
+        )
+        .into_future(),
+    );
+    let mut state = crate::api::bridge::postgres_tests::bridge_handler_test_state()
+        .await
+        .expect("local Postgres and Redis");
+    let config = Arc::make_mut(&mut Arc::get_mut(&mut state).expect("unshared state").config);
+    config.push_gateway_delivery_url = Some(format!("http://{address}/deliver").parse().unwrap());
+    config.require_relay_membership = false;
+
+    let host = format!("push-close-{}.local", uuid::Uuid::new_v4().simple());
+    let owner = nostr::Keys::generate();
+    let buzz_db::CreateCommunityWithOwnerResult::Created(created) = state
+        .db
+        .create_community_with_owner(Scope::Fleet, &host, &owner.public_key().to_hex(), &owner)
+        .await
+        .expect("create community")
+        .outcome
+    else {
+        panic!("community")
+    };
+    let community = created.id;
+    let tenant = buzz_core::TenantContext::resolved(community, &host);
+    let [member, stranger, banned] = std::array::from_fn(|_| nostr::Keys::generate());
+    assert!(
+        state
+            .db
+            .add_relay_member(
+                Scope::Home(community),
+                &member.public_key().to_hex(),
+                "member",
+                None,
+                &owner,
+            )
+            .await
+            .expect("add relay member")
+            .outcome
+    );
+    let channel = create_channel(&state, &tenant, &owner, &[]).await;
+    for (source, keys) in [(1u8, &member), (2, &stranger), (3, &banned)] {
+        buzz_db::channel_members::add_member(
+            state.db.pool(),
+            community,
+            channel,
+            keys.public_key().as_bytes(),
+            buzz_db::channel_members::MemberRole::Member,
+            Some(owner.public_key().as_bytes()),
+        )
+        .await
+        .expect("join channel");
+        assert_eq!(
+            buzz_db::push::replace_active_lease(
+                state.db.pool(),
+                community,
+                &keys.public_key().to_bytes(),
+                "phone",
+                buzz_db::push::LeaseVersion {
+                    source_event_id: &[source; 32],
+                    source_created_at: 10,
+                    generation: 1,
+                    expires_at: i64::MAX / 2,
+                },
+                buzz_db::push::ActiveLease {
+                    endpoint_hash: &keys.public_key().to_bytes(),
+                    endpoint_grant: "opaque-grant",
+                    max_class: "default",
+                    subscriptions: &serde_json::json!([]),
+                },
+            )
+            .await
+            .expect("activate lease"),
+            buzz_db::push::ReplaceLeaseOutcome::Accepted
+        );
+    }
+
+    state
+        .db
+        .ban_community_member(
+            Scope::Home(community),
+            &banned.public_key().to_bytes(),
+            &owner.public_key().to_bytes(),
+            None,
+            None,
+        )
+        .await
+        .expect("ban");
+
+    // Queue a wake for each lease, as the matcher would, deliver them, and
+    // return who reached the gateway.
+    let http = reqwest::Client::new();
+    let mut deliver = async |content: &str| {
+        let event = EventBuilder::new(Kind::Custom(9), content)
+            .tag(Tag::parse(["h", &channel.to_string()]).unwrap())
+            .sign_with_keys(&owner)
+            .unwrap();
+        let ingested = ingest_event(&state, &tenant, event.clone(), http_auth(&owner))
+            .await
+            .expect("ingest");
+        assert!(ingested.accepted, "{}", ingested.message);
+        let mut queued = std::collections::HashMap::new();
+        for keys in [&member, &stranger, &banned] {
+            let id: uuid::Uuid = sqlx::query_scalar(
+                "INSERT INTO push_wake_outbox (community_id, author, installation_id, \
+                     lease_generation, endpoint_hash, event_id, class, expires_at) \
+                 VALUES ($1, $2, 'phone', 1, $2, $3, 'default', $4) RETURNING id",
+            )
+            .bind(community.as_uuid())
+            .bind(keys.public_key().to_bytes().as_slice())
+            .bind(event.id.as_bytes().as_slice())
+            .bind(i64::MAX / 2)
+            .fetch_one(state.db.pool())
+            .await
+            .expect("queue wake");
+            queued.insert(id, keys.public_key());
+        }
+        let claimed = state
+            .db
+            .claim_due_push_wakes(
+                Scope::Community(community),
+                10,
+                Utc::now() + TimeDelta::seconds(60),
+            )
+            .await
+            .expect("claim wakes");
+        assert_eq!(claimed.len(), 3);
+        for wake in claimed {
+            deliver_one(&state, &http, wake).await;
+        }
+        let mut sent = Vec::new();
+        while let Ok(id) = received.try_recv() {
+            sent.push(queued[&id]);
+        }
+        sent.sort();
+        sent
+    };
+
+    // Open: a banned channel member gets no wake.
+    let mut open = vec![member.public_key(), stranger.public_key()];
+    open.sort();
+    assert_eq!(deliver("while open").await, open);
+
+    // The stranger keeps its channel membership and lease across the close,
+    // and only the rostered member is still woken.
+    assert!(matches!(
+        state
+            .db
+            .set_community_require_relay_membership(Scope::Home(community), &host, true)
+            .await
+            .expect("close"),
+        buzz_db::community_auth::MembershipPolicyOutcome::Applied { .. }
+    ));
+    assert_eq!(deliver("after close").await, vec![member.public_key()]);
+
+    state.begin_shutdown();
+    server.abort();
+}

@@ -522,6 +522,11 @@ pub fn build_router(state: Arc<AppState>) -> Router {
                 .post(api::operator::set_community_nip_fi_policy),
         )
         .route(
+            "/operator/communities/membership-policy",
+            get(api::operator::community_membership_policy)
+                .post(api::operator::set_community_membership_policy),
+        )
+        .route(
             "/operator/communities/transfer",
             post(api::operator::transfer_community),
         )
@@ -3081,6 +3086,9 @@ mod tests {
 
     #[path = "policy_sweep_postgres_tests.rs"]
     mod policy_sweep;
+
+    #[path = "members_only_postgres_tests.rs"]
+    mod members_only;
 
     // ── F6: document fallback (postgres-only) ───────────────────────────────────
     //
