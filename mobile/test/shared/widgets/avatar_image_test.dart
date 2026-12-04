@@ -1,6 +1,8 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
+import 'package:buzz/shared/push/push_avatar_writer.dart';
 import 'package:buzz/shared/relay/media_auth.dart';
 import 'package:buzz/shared/relay/media_image.dart';
 import 'package:buzz/shared/widgets/avatar_shape.dart';
@@ -572,5 +574,59 @@ void main() {
     final firstMemory = firstBytes as MemoryImage;
     final rebuiltMemory = rebuiltBytes as MemoryImage;
     expect(rebuiltMemory.bytes, same(firstMemory.bytes));
+  });
+
+  testWidgets('an avatar shown on Android is saved for notifications from '
+      'the bytes it loaded, with no other request', (tester) async {
+    const relay = 'https://relay.example';
+    const url = 'https://cdn.example.org/friend.png';
+    final directory = (await tester.runAsync(
+      () => Directory.systemTemp.createTemp('avatar_image_test'),
+    ))!;
+    addTearDown(() => directory.deleteSync(recursive: true));
+    final requested = <String>[];
+    final client = http_testing.MockClient((request) async {
+      requested.add(request.url.toString());
+      return http.Response.bytes(_pngBytes, 200);
+    });
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          mediaGetAuthServiceProvider.overrideWithValue(
+            MediaGetAuthService(baseUrl: relay, nsec: null),
+          ),
+          mediaHttpClientProvider.overrideWithValue(client),
+          pushAvatarWriterProvider.overrideWithValue(
+            PushAvatarWriter(Future.value(directory)),
+          ),
+        ],
+        child: MaterialApp(
+          home: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              for (final radius in [16.0, 20.0])
+                AvatarImage(
+                  imageUrl: url,
+                  radius: radius,
+                  fallback: const Text('R'),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+    for (var i = 0; i < 6; i++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 20)),
+      );
+      await tester.pump();
+    }
+
+    // Two sizes share one download, and saving it requests nothing more.
+    expect(requested, [url]);
+    final saved = (await tester.runAsync(
+      () => directory.list().where((entry) => entry is File).toList(),
+    ))!;
+    expect(saved, hasLength(1));
   });
 }

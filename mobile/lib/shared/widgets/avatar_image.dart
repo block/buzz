@@ -11,6 +11,7 @@ import 'package:hooks_riverpod/hooks_riverpod.dart';
 import '../animated_avatar.dart';
 import '../emoji/emoji_avatar.dart';
 import '../emoji/native_emoji_glyph.dart';
+import '../push/push_avatar_writer.dart';
 import '../relay/relay.dart';
 import 'avatar_shape.dart';
 
@@ -110,19 +111,35 @@ class AvatarImageContent extends ConsumerStatefulWidget {
 }
 
 class _AvatarImageContentState extends ConsumerState<AvatarImageContent> {
-  late _AvatarSource? _source = _AvatarSource.parse(widget.imageUrl);
+  _AvatarSource? _source;
+
+  @override
+  void initState() {
+    super.initState();
+    _parse();
+  }
 
   @override
   void didUpdateWidget(AvatarImageContent oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (widget.imageUrl != oldWidget.imageUrl) {
-      _source = _AvatarSource.parse(widget.imageUrl);
+    if (widget.imageUrl != oldWidget.imageUrl) _parse();
+  }
+
+  /// Avatars shown here are saved for Android notifications from the bytes
+  /// this widget already has: an inline image once parsed, a network image
+  /// once loaded (see [build]). The writer never fetches.
+  void _parse() {
+    final source = _source = _AvatarSource.parse(widget.imageUrl);
+    if (source is _RasterDataAvatarSource) {
+      final writer = ref.read(pushAvatarWriterProvider);
+      unawaited(writer?.save(widget.imageUrl!, source.bytes));
     }
   }
 
   @override
   Widget build(BuildContext context) {
     final centeredFallback = Center(child: widget.fallback);
+    final writer = ref.watch(pushAvatarWriterProvider);
 
     return switch (_source) {
       _EmojiAvatarSource(:final emoji, :final color) => ColoredBox(
@@ -154,6 +171,9 @@ class _AvatarImageContentState extends ConsumerState<AvatarImageContent> {
         url: url,
         fit: widget.fit,
         preferThumbnail: widget.preferThumbnail,
+        onShownBytesLoaded: writer == null
+            ? null
+            : (bytes) => unawaited(writer.save(url, bytes)),
         frameBuilder: widget.fallbackWhileLoading
             ? (_, child, frame, synchronous) =>
                   synchronous || frame != null ? child : centeredFallback

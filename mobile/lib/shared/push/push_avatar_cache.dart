@@ -125,6 +125,16 @@ class PushAvatarCache {
     }
   }
 
+  /// Whether [source] has a saved thumbnail that has not expired.
+  Future<bool> isFresh(String source) async {
+    try {
+      final modified = await _file(source).lastModified();
+      return _now().difference(modified) <= maxAge;
+    } on FileSystemException {
+      return false;
+    }
+  }
+
   /// Saves [thumbnail] for [source], then evicts the oldest saves past the
   /// limits. A save that fails costs only a later request, so it is logged,
   /// never thrown.

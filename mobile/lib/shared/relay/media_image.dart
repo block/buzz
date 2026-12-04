@@ -749,6 +749,11 @@ class MediaImage extends ConsumerWidget {
   final bool boundDecodeToLayout;
   final ValueChanged<Uint8List>? onBytesLoaded;
 
+  /// Called with the bytes of whichever source this shows (the original or a
+  /// relay thumbnail), once per load, when they decode. Unlike
+  /// [onBytesLoaded], it may be used with [preferThumbnail].
+  final ValueChanged<Uint8List>? onShownBytesLoaded;
+
   /// Load the relay's thumbnail when the laid-out image is at most
   /// [thumbnailMaxPhysicalSize] pixels on each side. Avatars set this: an
   /// original can be megabytes while it renders a few dozen points wide.
@@ -772,6 +777,7 @@ class MediaImage extends ConsumerWidget {
     this.decodeWidth,
     this.boundDecodeToLayout = true,
     this.onBytesLoaded,
+    this.onShownBytesLoaded,
     this.preferThumbnail = false,
   }) : assert(
          !preferThumbnail || (decodeWidth == null && boundDecodeToLayout),
@@ -791,6 +797,14 @@ class MediaImage extends ConsumerWidget {
     final auth = ref.watch(mediaGetAuthServiceProvider);
     final client = ref.watch(mediaHttpClientProvider);
     final diskCache = ref.watch(mediaDiskCacheProvider);
+    final onBytesLoaded = this.onBytesLoaded;
+    final onShownBytesLoaded = this.onShownBytesLoaded;
+    final onLoaded = onBytesLoaded == null || onShownBytesLoaded == null
+        ? onBytesLoaded ?? onShownBytesLoaded
+        : (Uint8List bytes) {
+            onBytesLoaded(bytes);
+            onShownBytesLoaded(bytes);
+          };
     MediaImageProvider providerFor(
       String source, {
       bool isThumbnailFallback = false,
@@ -799,7 +813,7 @@ class MediaImage extends ConsumerWidget {
       auth: auth,
       client: client,
       diskCache: diskCache,
-      onBytesLoaded: onBytesLoaded,
+      onBytesLoaded: onLoaded,
       isThumbnailFallback: isThumbnailFallback,
     );
 
