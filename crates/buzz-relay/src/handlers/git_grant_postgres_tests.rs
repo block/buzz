@@ -47,7 +47,10 @@ async fn repo(state: &State, tenant: &TenantContext, by: &Keys, channel: Uuid) -
         .unwrap();
     state
         .db
-        .insert_event(tenant.community(), &announcement, Some(channel))
+        .insert_event(
+            buzz_db::Scope::Channel(tenant.community(), channel),
+            &announcement,
+        )
         .await
         .unwrap();
     repo
@@ -472,7 +475,7 @@ async fn a_wildcard_follows_the_owners_current_role_in_each_repository() {
             let mut tx = f
                 .state
                 .db
-                .begin_event_write_transaction(f.tenant.community())
+                .begin_event_write_transaction(buzz_db::WriteScope::Community(f.tenant.community()))
                 .await
                 .unwrap();
             let list = buzz_db::git_grants::list(&mut tx, &repo, by.public_key().as_bytes(), true)
@@ -592,7 +595,7 @@ async fn a_revocation_orders_against_a_land() {
         let mut land = f
             .state
             .db
-            .begin_event_write_transaction(f.tenant.community())
+            .begin_event_write_transaction(buzz_db::WriteScope::Community(f.tenant.community()))
             .await
             .unwrap();
         buzz_db::git_land::hold(&mut land, &f.repo)
@@ -616,7 +619,7 @@ async fn a_revocation_orders_against_a_land() {
         let mut after = f
             .state
             .db
-            .begin_event_write_transaction(f.tenant.community())
+            .begin_event_write_transaction(buzz_db::WriteScope::Community(f.tenant.community()))
             .await
             .unwrap();
         buzz_db::git_land::hold(&mut after, &f.repo)
@@ -644,7 +647,7 @@ async fn a_land_orders_behind_a_revocation() {
         let mut revoking = f
             .state
             .db
-            .begin_event_write_transaction(f.tenant.community())
+            .begin_event_write_transaction(buzz_db::WriteScope::Community(f.tenant.community()))
             .await
             .unwrap();
         let revoke = f.revoke_event(&f.owner, &scope, &id);
@@ -662,7 +665,7 @@ async fn a_land_orders_behind_a_revocation() {
             let mut land = f
                 .state
                 .db
-                .begin_event_write_transaction(f.tenant.community())
+                .begin_event_write_transaction(buzz_db::WriteScope::Community(f.tenant.community()))
                 .await
                 .unwrap();
             buzz_db::git_land::hold(&mut land, &f.repo)

@@ -1158,8 +1158,7 @@ mod postgres_tests {
         state
             .db
             .create_channel_with_id(
-                community,
-                channel,
+                buzz_db::Scope::Channel(community, channel),
                 "owner-admission",
                 buzz_db::channel::ChannelType::Stream,
                 buzz_db::channel::ChannelVisibility::Open,
@@ -1172,8 +1171,7 @@ mod postgres_tests {
         state
             .db
             .add_member(
-                community,
-                channel,
+                buzz_db::Scope::Channel(community, channel),
                 agent.public_key().as_bytes(),
                 MemberRole::Admin,
                 Some(creator.public_key().as_bytes()),
@@ -1276,8 +1274,7 @@ mod postgres_tests {
         state
             .db
             .create_channel_with_id(
-                community,
-                channel,
+                buzz_db::Scope::Channel(community, channel),
                 "owner-admission",
                 buzz_db::channel::ChannelType::Stream,
                 buzz_db::channel::ChannelVisibility::Open,
@@ -1290,8 +1287,7 @@ mod postgres_tests {
         state
             .db
             .add_member(
-                community,
-                channel,
+                buzz_db::Scope::Channel(community, channel),
                 agent.public_key().as_bytes(),
                 MemberRole::Admin,
                 Some(creator.public_key().as_bytes()),
@@ -1370,8 +1366,7 @@ mod postgres_tests {
         state
             .db
             .add_member(
-                community,
-                channel,
+                buzz_db::Scope::Channel(community, channel),
                 owner.public_key().as_bytes(),
                 MemberRole::Admin,
                 Some(creator.public_key().as_bytes()),
@@ -1420,7 +1415,7 @@ mod postgres_tests {
             .unwrap();
         state
             .db
-            .insert_event(community, &announcement, None)
+            .insert_event(buzz_db::Scope::Home(community), &announcement)
             .await
             .unwrap();
         let guard = buzz_deletion::acquire_serving_write(&state.db, community, "restricted-land")
@@ -1616,8 +1611,7 @@ mod external_infra {
             state
                 .db
                 .create_channel_with_id(
-                    community,
-                    channel,
+                    buzz_db::Scope::Channel(community, channel),
                     &format!("settings-{channel}"),
                     buzz_db::channel::ChannelType::Stream,
                     buzz_db::channel::ChannelVisibility::Open,
@@ -1640,8 +1634,7 @@ mod external_infra {
                 state
                     .db
                     .add_member(
-                        community,
-                        channel,
+                        buzz_db::Scope::Channel(community, channel),
                         key.public_key().as_bytes(),
                         role,
                         Some(owner.public_key().as_bytes()),
@@ -1660,7 +1653,7 @@ mod external_infra {
                 .unwrap();
             state
                 .db
-                .insert_event(community, &announcement, None)
+                .insert_event(buzz_db::Scope::Home(community), &announcement)
                 .await
                 .unwrap();
             state
@@ -2066,8 +2059,7 @@ mod external_infra {
             self.state
                 .db
                 .add_member(
-                    self.tenant.community(),
-                    self.channel,
+                    buzz_db::Scope::Channel(self.tenant.community(), self.channel),
                     key.public_key().as_bytes(),
                     MemberRole::Bot,
                     Some(self.owner.public_key().as_bytes()),
@@ -2208,7 +2200,12 @@ mod external_infra {
             global_only: true,
             ..buzz_db::EventQuery::for_community(f.tenant.community())
         };
-        let events = f.state.db.query_events(&notification_query).await.unwrap();
+        let events = f
+            .state
+            .db
+            .query_events(notification_query.scope(), &notification_query)
+            .await
+            .unwrap();
         let event_ids: Vec<_> = events.iter().map(|e| e.event.id).collect();
         assert!(
             events.iter().any(|e| e
@@ -2271,7 +2268,12 @@ mod external_infra {
                 after.digest,
                 "auth denial changed pointer"
             );
-            let denied_events = f.state.db.query_events(&notification_query).await.unwrap();
+            let denied_events = f
+                .state
+                .db
+                .query_events(notification_query.scope(), &notification_query)
+                .await
+                .unwrap();
             assert_eq!(
                 denied_events.iter().map(|e| e.event.id).collect::<Vec<_>>(),
                 event_ids,
@@ -2354,8 +2356,7 @@ mod external_infra {
                 state
                     .db
                     .add_member(
-                        community,
-                        channel,
+                        buzz_db::Scope::Channel(community, channel),
                         key.as_bytes(),
                         role,
                         Some(by.as_bytes()),
@@ -2392,8 +2393,7 @@ mod external_infra {
         f.state
             .db
             .remove_member(
-                community,
-                f.channel,
+                buzz_db::Scope::Channel(community, f.channel),
                 agent.public_key().as_bytes(),
                 f.owner.public_key().as_bytes(),
             )
@@ -2478,8 +2478,7 @@ mod external_infra {
         f.state
             .db
             .remove_member(
-                community,
-                f.channel,
+                buzz_db::Scope::Channel(community, f.channel),
                 f.owner.public_key().as_bytes(),
                 f.owner.public_key().as_bytes(),
             )
@@ -2757,7 +2756,7 @@ mod external_infra {
 
         f.state
             .db
-            .archive_channel(f.tenant.community(), f.channel)
+            .archive_channel(buzz_db::Scope::Channel(f.tenant.community(), f.channel))
             .await
             .unwrap();
         assert_eq!(f.reads(&f.member).await, ["state", "fetch", "fetch"]);
@@ -2788,8 +2787,7 @@ mod external_infra {
         f.state
             .db
             .create_channel_with_id(
-                community,
-                elsewhere,
+                buzz_db::Scope::Channel(community, elsewhere),
                 &format!("elsewhere-{elsewhere}"),
                 buzz_db::channel::ChannelType::Stream,
                 buzz_db::channel::ChannelVisibility::Open,
@@ -3139,8 +3137,7 @@ mod external_infra {
                     f.state
                         .db
                         .remove_member(
-                            community,
-                            f.channel,
+                            buzz_db::Scope::Channel(community, f.channel),
                             f.member.public_key().as_bytes(),
                             f.owner.public_key().as_bytes(),
                         )
@@ -3501,8 +3498,7 @@ mod external_infra {
         f.state
             .db
             .add_member(
-                f.tenant.community(),
-                f.channel,
+                buzz_db::Scope::Channel(f.tenant.community(), f.channel),
                 agent.public_key().as_bytes(),
                 MemberRole::Member,
                 Some(f.owner.public_key().as_bytes()),
@@ -3585,8 +3581,7 @@ mod external_infra {
         f.state
             .db
             .remove_member(
-                f.tenant.community(),
-                f.channel,
+                buzz_db::Scope::Channel(f.tenant.community(), f.channel),
                 agent.public_key().as_bytes(),
                 f.owner.public_key().as_bytes(),
             )
@@ -3789,8 +3784,7 @@ mod external_infra {
         f.state
             .db
             .add_member(
-                f.tenant.community(),
-                f.channel,
+                buzz_db::Scope::Channel(f.tenant.community(), f.channel),
                 agent.public_key().as_bytes(),
                 MemberRole::Member,
                 Some(f.owner.public_key().as_bytes()),
@@ -3876,8 +3870,7 @@ mod external_infra {
         f.state
             .db
             .remove_member(
-                f.tenant.community(),
-                f.channel,
+                buzz_db::Scope::Channel(f.tenant.community(), f.channel),
                 agent.public_key().as_bytes(),
                 f.owner.public_key().as_bytes(),
             )
@@ -3953,7 +3946,7 @@ mod external_infra {
         let mut revoking = f
             .state
             .db
-            .begin_event_write_transaction(f.tenant.community())
+            .begin_event_write_transaction(buzz_db::WriteScope::Community(f.tenant.community()))
             .await
             .unwrap();
         let revoke = buzz_core::governance::revoke_command_builder(
@@ -4039,8 +4032,7 @@ mod external_infra {
         f.state
             .db
             .add_member(
-                f.tenant.community(),
-                f.channel,
+                buzz_db::Scope::Channel(f.tenant.community(), f.channel),
                 agent.public_key().as_bytes(),
                 MemberRole::Member,
                 Some(f.owner.public_key().as_bytes()),
@@ -4378,7 +4370,7 @@ mod external_infra {
             for event in [announce(&f.repo, true), announce(&alias, false)] {
                 f.state
                     .db
-                    .insert_event(f.tenant.community(), &event, None)
+                    .insert_event(buzz_db::Scope::Home(f.tenant.community()), &event)
                     .await
                     .unwrap();
             }
@@ -4641,7 +4633,7 @@ mod external_infra {
             .unwrap();
         f.state
             .db
-            .insert_event(f.tenant.community(), &moved, None)
+            .insert_event(buzz_db::Scope::Home(f.tenant.community()), &moved)
             .await
             .unwrap();
         // The land judges by the pinned channel, so the owner, an admin
@@ -4811,8 +4803,7 @@ mod external_infra {
             f.state
                 .db
                 .add_member(
-                    community,
-                    f.channel,
+                    buzz_db::Scope::Channel(community, f.channel),
                     key.public_key().as_bytes(),
                     MemberRole::Admin,
                     Some(f.owner.public_key().as_bytes()),

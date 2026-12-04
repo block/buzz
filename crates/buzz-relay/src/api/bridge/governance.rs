@@ -85,7 +85,7 @@ pub(super) async fn read_state<T>(
     };
     let mut tx = state
         .db
-        .begin_event_write_transaction(tenant.community())
+        .begin_event_write_transaction(buzz_db::WriteScope::Community(tenant.community()))
         .await
         .map_err(|e| unavailable(&e))?;
     let open = !state.config.require_relay_membership;

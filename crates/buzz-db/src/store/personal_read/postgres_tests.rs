@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     channel::{ChannelType, ChannelVisibility},
-    Db,
+    Db, Scope,
 };
 use buzz_core::CommunityId;
 use nostr::{EventBuilder, Keys, Kind, Tag};
@@ -21,7 +21,7 @@ pub(super) async fn fixture() -> (Db, PgPool, CommunityId, Uuid, Keys, nostr::Ev
     let actor = Keys::generate();
     let channel = db
         .create_channel(
-            community,
+            Scope::Home(community),
             "private reads",
             ChannelType::Stream,
             ChannelVisibility::Open,
@@ -35,7 +35,7 @@ pub(super) async fn fixture() -> (Db, PgPool, CommunityId, Uuid, Keys, nostr::Ev
     let event = EventBuilder::new(Kind::Custom(9), "read this, not its sibling")
         .sign_with_keys(&Keys::generate())
         .unwrap();
-    db.insert_event(community, &event, Some(channel))
+    db.insert_event(Scope::Channel(community, channel), &event)
         .await
         .unwrap();
     start_before_everything(&pool, community, &actor.public_key()).await;
@@ -72,8 +72,7 @@ async fn expire(pool: &PgPool, community: CommunityId) {
 
 async fn sidebar(db: &Db, community: CommunityId, actor: &Keys) -> SidebarPage {
     db.personal_read_sidebar(
-        community,
-        &actor.public_key(),
+        Scope::User(community, actor.public_key()),
         DEFAULT_RETENTION_SECONDS,
         20,
         None,
@@ -122,7 +121,7 @@ async fn add_history(db: &Db, community: CommunityId, channel: Uuid, count: usiz
             .custom_created_at(nostr::Timestamp::from(base + i))
             .sign_with_keys(&author)
             .unwrap();
-        db.insert_event(community, &event, Some(channel))
+        db.insert_event(Scope::Channel(community, channel), &event)
             .await
             .unwrap();
         last = Some(event);
@@ -137,8 +136,7 @@ async fn personal_read_sidebar_marked_history_past_the_scan_cap_is_read_and_keep
     let last = add_history(&db, community, channel, MAX_UNREAD_SCAN + 44).await;
     let outcome = db
         .apply_personal_read_intent(
-            community,
-            &actor.public_key(),
+            Scope::User(community, actor.public_key()),
             &mark_channel(channel, &last),
         )
         .await
@@ -195,7 +193,7 @@ async fn personal_read_sidebar_window_budget_counts_boundary_and_ineligible_tail
     let overflow = EventBuilder::new(Kind::Custom(9), "one beyond the budget")
         .sign_with_keys(&Keys::generate())
         .unwrap();
-    db.insert_event(community, &overflow, Some(channel))
+    db.insert_event(Scope::Channel(community, channel), &overflow)
         .await
         .unwrap();
     mention_everywhere(&pool, community, &actor).await;
@@ -231,8 +229,7 @@ async fn personal_read_sidebar_is_read_only_and_does_not_wait_for_account() {
             .unwrap();
     assert_eq!(count, 0, "GET must not create private state");
     db.apply_personal_read_intent(
-        community,
-        &actor.public_key(),
+        Scope::User(community, actor.public_key()),
         &mark_channel(channel, &event),
     )
     .await
@@ -289,7 +286,7 @@ async fn personal_read_intent_does_not_lock_shared_conversation_rows() {
         .unwrap();
     tokio::time::timeout(
         std::time::Duration::from_secs(2),
-        db.insert_event(community, &incoming, Some(channel)),
+        db.insert_event(Scope::Channel(community, channel), &incoming),
     )
     .await
     .unwrap()
@@ -326,7 +323,7 @@ async fn personal_read_diff_alone_leaves_the_sidebar_row_unchanged() {
                 .tags([nostr::Tag::parse(["p", &actor.public_key().to_hex()]).unwrap()])
                 .sign_with_keys(&Keys::generate())
                 .unwrap();
-            db.insert_event(community, &event, Some(channel))
+            db.insert_event(Scope::Channel(community, channel), &event)
                 .await
                 .unwrap();
         }
@@ -346,7 +343,7 @@ async fn personal_read_latest_includes_own_and_excludes_deleted_auxiliary() {
         .custom_created_at(nostr::Timestamp::from(base + 1))
         .sign_with_keys(&actor)
         .unwrap();
-    db.insert_event(community, &own, Some(channel))
+    db.insert_event(Scope::Channel(community, channel), &own)
         .await
         .unwrap();
     for (offset, kind) in [(2, 9), (4, 7)] {
@@ -354,7 +351,7 @@ async fn personal_read_latest_includes_own_and_excludes_deleted_auxiliary() {
             .custom_created_at(nostr::Timestamp::from(base + offset))
             .sign_with_keys(&actor)
             .unwrap();
-        db.insert_event(community, &event, Some(channel))
+        db.insert_event(Scope::Channel(community, channel), &event)
             .await
             .unwrap();
         if offset == 2 {
@@ -391,7 +388,7 @@ async fn personal_read_latest_skips_a_reply_without_ancestry() {
         .custom_created_at(nostr::Timestamp::from(first.created_at.as_secs() + 1))
         .sign_with_keys(&Keys::generate())
         .unwrap();
-    db.insert_event(community, &orphan, Some(channel))
+    db.insert_event(Scope::Channel(community, channel), &orphan)
         .await
         .unwrap();
     let latest = |page: SidebarPage| page.channels[0].latest_id.clone();
@@ -407,8 +404,7 @@ async fn personal_read_latest_skips_a_reply_without_ancestry() {
     );
     let outcome = db
         .apply_personal_read_intent(
-            community,
-            &actor.public_key(),
+            Scope::User(community, actor.public_key()),
             &mark_channel(channel, &first),
         )
         .await
@@ -423,7 +419,7 @@ async fn personal_read_latest_old_message_is_not_an_empty_channel() {
     expire(&pool, community).await;
     let empty = db
         .create_channel(
-            community,
+            Scope::Home(community),
             "truly empty",
             ChannelType::Stream,
             ChannelVisibility::Open,
@@ -470,7 +466,7 @@ async fn personal_read_frontier_is_monotonic_and_rejects_malformed_anchors() {
         message_id: "not an event id".into(),
     };
     assert_eq!(
-        db.apply_personal_read_intent(community, &actor.public_key(), &invalid)
+        db.apply_personal_read_intent(Scope::User(community, actor.public_key()), &invalid)
             .await
             .unwrap(),
         IntentOutcome::Invalid
@@ -485,7 +481,7 @@ async fn personal_read_frontier_is_monotonic_and_rejects_malformed_anchors() {
     let intent = mark_channel(channel, &event);
     for _ in 0..2 {
         assert_eq!(
-            db.apply_personal_read_intent(community, &actor.public_key(), &intent)
+            db.apply_personal_read_intent(Scope::User(community, actor.public_key()), &intent)
                 .await
                 .unwrap(),
             IntentOutcome::Applied
@@ -497,7 +493,7 @@ async fn personal_read_frontier_is_monotonic_and_rejects_malformed_anchors() {
         .custom_created_at(nostr::Timestamp::from(event.created_at.as_secs() - 10))
         .sign_with_keys(&Keys::generate())
         .unwrap();
-    db.insert_event(community, &later, Some(channel))
+    db.insert_event(Scope::Channel(community, channel), &later)
         .await
         .unwrap();
     for (anchor, why) in [
@@ -506,8 +502,7 @@ async fn personal_read_frontier_is_monotonic_and_rejects_malformed_anchors() {
     ] {
         assert_eq!(
             db.apply_personal_read_intent(
-                community,
-                &actor.public_key(),
+                Scope::User(community, actor.public_key()),
                 &mark_channel(channel, anchor)
             )
             .await
@@ -598,7 +593,7 @@ async fn personal_read_first_applied_intent_starts_the_account_once() {
     .is_none());
     for _ in 0..2 {
         assert_eq!(
-            db.apply_personal_read_intent(community, &actor, &intent)
+            db.apply_personal_read_intent(Scope::User(community, actor), &intent)
                 .await
                 .unwrap(),
             IntentOutcome::Applied
@@ -620,12 +615,12 @@ async fn personal_read_first_applied_intent_starts_the_account_once() {
         .await
         .unwrap();
     assert_eq!(started_at(&pool, community, &pending).await, None);
-    db.apply_personal_read_intent(community, &pending, &intent)
+    db.apply_personal_read_intent(Scope::User(community, pending), &intent)
         .await
         .unwrap();
     let pending_start = started_at(&pool, community, &pending).await;
     assert!(pending_start >= first);
-    db.apply_personal_read_intent(community, &pending, &intent)
+    db.apply_personal_read_intent(Scope::User(community, pending), &intent)
         .await
         .unwrap();
     assert_eq!(started_at(&pool, community, &pending).await, pending_start);
@@ -650,7 +645,7 @@ async fn personal_read_counts_only_arrivals_after_the_account_starts() {
     // The first intent, in another channel, starts the account everywhere.
     let other = db
         .create_channel(
-            community,
+            Scope::Home(community),
             "elsewhere",
             ChannelType::Stream,
             ChannelVisibility::Open,
@@ -664,12 +659,11 @@ async fn personal_read_counts_only_arrivals_after_the_account_starts() {
     let elsewhere = EventBuilder::new(Kind::Custom(9), "elsewhere")
         .sign_with_keys(&Keys::generate())
         .unwrap();
-    db.insert_event(community, &elsewhere, Some(other))
+    db.insert_event(Scope::Channel(community, other), &elsewhere)
         .await
         .unwrap();
     db.apply_personal_read_intent(
-        community,
-        &actor.public_key(),
+        Scope::User(community, actor.public_key()),
         &mark_channel(other, &elsewhere),
     )
     .await
@@ -685,7 +679,7 @@ async fn personal_read_counts_only_arrivals_after_the_account_starts() {
         .tags([Tag::public_key(actor.public_key())])
         .sign_with_keys(&Keys::generate())
         .unwrap();
-    db.insert_event(community, &later, Some(channel))
+    db.insert_event(Scope::Channel(community, channel), &later)
         .await
         .unwrap();
     assert_eq!(
@@ -726,7 +720,7 @@ async fn personal_read_channel_and_thread_never_inherit_each_other() {
                 .custom_created_at(nostr::Timestamp::from(at))
                 .sign_with_keys(&Keys::generate())
                 .unwrap();
-            db.insert_event(community, &reply, Some(channel))
+            db.insert_event(Scope::Channel(community, channel), &reply)
                 .await
                 .unwrap();
             sqlx::query("INSERT INTO thread_metadata (community_id,event_id,event_created_at,channel_id,root_event_id,parent_event_id,depth)
@@ -741,7 +735,7 @@ async fn personal_read_channel_and_thread_never_inherit_each_other() {
         .custom_created_at(nostr::Timestamp::from(base + 20))
         .sign_with_keys(&Keys::generate())
         .unwrap();
-    db.insert_event(community, &top, Some(channel))
+    db.insert_event(Scope::Channel(community, channel), &top)
         .await
         .unwrap();
     // Arrives last, and still is not the timeline's latest.
@@ -750,7 +744,7 @@ async fn personal_read_channel_and_thread_never_inherit_each_other() {
         let db = db.clone();
         let actor = actor.public_key();
         async move {
-            db.apply_personal_read_intent(community, &actor, &intent)
+            db.apply_personal_read_intent(Scope::User(community, actor), &intent)
                 .await
                 .unwrap()
         }
@@ -803,8 +797,7 @@ async fn personal_read_channel_and_thread_never_inherit_each_other() {
     }
     let second_actor = Keys::generate();
     db.apply_personal_read_intent(
-        community,
-        &second_actor.public_key(),
+        Scope::User(community, second_actor.public_key()),
         &mark_thread(channel, &root, &reply),
     )
     .await
@@ -833,7 +826,7 @@ async fn personal_read_author_horizon_unresolved_ancestry_and_deletion() {
         .tags([mention.clone()])
         .sign_with_keys(&Keys::generate())
         .unwrap();
-    db.insert_event(community, &old, Some(channel))
+    db.insert_event(Scope::Channel(community, channel), &old)
         .await
         .unwrap();
     // Claims to reply, with no recorded ancestry: left out, though directed.
@@ -844,7 +837,7 @@ async fn personal_read_author_horizon_unresolved_ancestry_and_deletion() {
         ])
         .sign_with_keys(&Keys::generate())
         .unwrap();
-    db.insert_event(community, &unresolved, Some(channel))
+    db.insert_event(Scope::Channel(community, channel), &unresolved)
         .await
         .unwrap();
     let row = &sidebar(&db, community, &actor).await.channels[0];

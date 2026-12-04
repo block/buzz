@@ -21,9 +21,9 @@ use uuid::Uuid;
 use buzz_core::kind::*;
 use buzz_core::tenant::{CommunityId, TenantContext};
 use buzz_datastore_tracing::datastore_span;
-use buzz_db::dm::{DmGrowth, MAX_DM_PEOPLE};
+use buzz_db::dm::{DmGrowMode, DmGrowth, MAX_DM_PEOPLE};
 use buzz_db::workflow::{ApprovalStatus, RunStatus};
-use buzz_db::DbError;
+use buzz_db::{DbError, Scope};
 use buzz_workflow::executor::TriggerContext;
 
 use crate::state::AppState;
@@ -172,7 +172,10 @@ async fn persist_command_event_traced(
 
     let channel_id = channel_id_override.or_else(|| extract_channel_id(event));
     let mut tx = db
-        .begin_event_write_transaction(tenant.community())
+        .begin_event_write_transaction(buzz_db::WriteScope::channel_or_home(
+            tenant.community(),
+            channel_id,
+        ))
         .await
         .map_err(|error| match error {
             buzz_db::DbError::AccessDenied(_) => {
@@ -209,10 +212,10 @@ async fn persist_command_event_traced(
         };
         let result = db
             .replace_parameterized_event_in_transaction(
+                Scope::channel_or_home(tx.community(), channel_id),
                 &mut tx,
                 event,
                 d_tag,
-                channel_id,
                 precondition,
             )
             .await
@@ -485,6 +488,10 @@ enum History {
     /// relay needs no choice, and refuse with [`NEEDS_HISTORY_CHOICE`] when
     /// people would join a DM of two or more people.
     Ask,
+    /// `["history", "agents"]` (kind:41011 only): agents alone join this DM in
+    /// place, with its history; an add that would bring anyone else in, here
+    /// or in another DM, is refused with [`ONLY_AGENTS_JOIN`].
+    Agents,
 }
 
 fn history_tag(event: &Event, ask_allowed: bool) -> Result<History, IngestError> {
@@ -492,6 +499,7 @@ fn history_tag(event: &Event, ask_allowed: bool) -> Result<History, IngestError>
         None => Ok(History::Untagged),
         Some("include") => Ok(History::Include),
         Some("ask") if ask_allowed => Ok(History::Ask),
+        Some("agents") if ask_allowed => Ok(History::Agents),
         Some(other) => Err(IngestError::Rejected(format!(
             "invalid: history must be \"include\", got \"{other}\""
         ))),
@@ -503,6 +511,11 @@ fn history_tag(event: &Event, ask_allowed: bool) -> Result<History, IngestError>
 /// history and send the add again tagged `include`, or untagged. Clients
 /// match this exact text.
 const NEEDS_HISTORY_CHOICE: &str = "needs-choice: history";
+
+/// Why an add tagged `["history", "agents"]` was refused: someone it names
+/// is not an agent, so it could not join this DM in place. Nothing changed.
+/// Clients match this exact text.
+const ONLY_AGENTS_JOIN: &str = "invalid: only agents join this DM in place";
 
 /// Why the relay's moderation DM cannot take anyone else.
 const MODERATION_DM_REFUSAL: &str = "invalid: this DM cannot be changed";
@@ -611,7 +624,7 @@ async fn handle_dm_open(
     let (channel, was_created) = state
         .db
         .open_dm(
-            tenant.community(),
+            Scope::Home(tenant.community()),
             &all_refs,
             &self_bytes,
             include_history,
@@ -681,14 +694,23 @@ async fn grow_with_agents(
     let policy = agent_add_policy(actor);
     match state
         .db
-        .grow_dm(tenant.community(), channel_id, actor, &refs, &policy, false)
+        .grow_dm(
+            Scope::Channel(tenant.community(), channel_id),
+            actor,
+            &refs,
+            &policy,
+            DmGrowMode::Include,
+        )
         .await
         .map_err(dm_write_error)?
     {
         DmGrowth::Grown { added } => Ok(added),
-        DmGrowth::Existing(_) | DmGrowth::PeopleStartNewDm | DmGrowth::NeedsChoice => Err(
-            IngestError::Internal("error: adding agents changed the DM's people".into()),
-        ),
+        DmGrowth::Existing(_)
+        | DmGrowth::PeopleStartNewDm
+        | DmGrowth::NeedsChoice
+        | DmGrowth::NotAllAgents => Err(IngestError::Internal(
+            "error: adding agents changed the DM's people".into(),
+        )),
     }
 }
 
@@ -705,8 +727,10 @@ async fn grow_with_agents(
 /// have joined) or makes one, and adds no one to an existing DM. With
 /// `["history", "ask"]`, the relay adds agents alone and people to a DM of at
 /// most one person as with `include`, and refuses people joining any other
-/// DM with [`NEEDS_HISTORY_CHOICE`], changing nothing. An agent cannot send
-/// either tag.
+/// DM with [`NEEDS_HISTORY_CHOICE`], changing nothing. With
+/// `["history", "agents"]`, agents alone join this DM in place, and an add
+/// naming anyone else is refused with [`ONLY_AGENTS_JOIN`], changing nothing,
+/// so the add never lands in another DM. An agent cannot send any of them.
 async fn handle_dm_add_member(
     tenant: &TenantContext,
     state: &Arc<AppState>,
@@ -744,7 +768,7 @@ async fn handle_dm_add_member(
     // 3. Validate channel is type "dm"
     let existing_channel = state
         .db
-        .get_channel_for_event_write(tenant.community(), channel_id)
+        .get_channel_for_event_write(Scope::Channel(tenant.community(), channel_id))
         .await
         .map_err(|_| IngestError::Rejected("invalid: DM not found".into()))?;
     if existing_channel.channel_type != "dm" {
@@ -755,7 +779,7 @@ async fn handle_dm_add_member(
     //    and the relay joins no other DM.
     let members: Vec<Vec<u8>> = state
         .db
-        .get_members_for_event_write(tenant.community(), channel_id)
+        .get_members_for_event_write(Scope::Channel(tenant.community(), channel_id))
         .await
         .map_err(|e| IngestError::Internal(format!("error: get members: {e}")))?
         .into_iter()
@@ -810,12 +834,15 @@ async fn handle_dm_add_member(
             state
                 .db
                 .grow_dm(
-                    tenant.community(),
-                    channel_id,
+                    Scope::Channel(tenant.community(), channel_id),
                     &self_bytes,
                     &addition_refs,
                     &policy,
-                    history == History::Ask,
+                    match history {
+                        History::Ask => DmGrowMode::Ask,
+                        History::Agents => DmGrowMode::AgentsOnly,
+                        _ => DmGrowMode::Include,
+                    },
                 )
                 .await
                 .map_err(dm_write_error)?,
@@ -824,6 +851,9 @@ async fn handle_dm_add_member(
         None
     };
     let (target, was_created, added, moved_elsewhere, participants) = match growth {
+        Some(DmGrowth::NotAllAgents) => {
+            return Err(IngestError::Rejected(ONLY_AGENTS_JOIN.into()));
+        }
         // Dropping `tx` uncommitted forgets this command, so the add can be
         // sent again with the caller's choice.
         Some(DmGrowth::NeedsChoice) => {
@@ -850,8 +880,7 @@ async fn handle_dm_add_member(
             let (channel, created, participants) = state
                 .db
                 .fork_dm(
-                    tenant.community(),
-                    channel_id,
+                    Scope::Channel(tenant.community(), channel_id),
                     &self_bytes,
                     &addition_refs,
                     include_history,
@@ -885,7 +914,7 @@ async fn handle_dm_add_member(
             // The caller lands in an existing DM; make sure they can see it.
             if let Err(e) = state
                 .db
-                .unhide_dm(tenant.community(), target, &self_bytes)
+                .unhide_dm(Scope::Channel(tenant.community(), target), &self_bytes)
                 .await
             {
                 warn!("DM add: unhide failed: {e}");
@@ -939,7 +968,7 @@ async fn handle_dm_hide(
     // 3. Validate channel is type "dm"
     let channel = state
         .db
-        .get_channel_for_event_write(tenant.community(), channel_id)
+        .get_channel_for_event_write(Scope::Channel(tenant.community(), channel_id))
         .await
         .map_err(|_| IngestError::Rejected("invalid: DM not found".into()))?;
     if channel.channel_type != "dm" {
@@ -961,7 +990,7 @@ async fn handle_dm_hide(
     // 4. Execute: hide_dm
     state
         .db
-        .hide_dm(tenant.community(), channel_id, &self_bytes)
+        .hide_dm(Scope::Channel(tenant.community(), channel_id), &self_bytes)
         .await
         .map_err(|e| IngestError::Internal(format!("error: db hide_dm: {e}")))?;
 
@@ -1018,7 +1047,7 @@ async fn handle_workflow_def(
     // (`check_owner_authority`), so a later demotion also stops the runs.
     let may_write = state
         .db
-        .get_member_role(tenant.community(), channel_id, &self_bytes)
+        .get_member_role(Scope::Channel(tenant.community(), channel_id), &self_bytes)
         .await
         .map_err(|e| IngestError::Internal(format!("error: role check: {e}")))?
         .and_then(|r| r.parse::<buzz_db::channel::MemberRole>().ok())
@@ -1041,7 +1070,7 @@ async fn handle_workflow_def(
     if def.requires_elevated_authority() {
         let role = state
             .db
-            .get_member_role(tenant.community(), channel_id, &self_bytes)
+            .get_member_role(Scope::Channel(tenant.community(), channel_id), &self_bytes)
             .await
             .map_err(|e| IngestError::Internal(format!("error: role check: {e}")))?;
         if !matches!(role.as_deref(), Some("owner") | Some("admin")) {
@@ -1124,7 +1153,7 @@ async fn handle_workflow_def(
     let community_id = tenant.community();
     state
         .db
-        .get_channel_for_event_write(community_id, channel_id)
+        .get_channel_for_event_write(Scope::Channel(community_id, channel_id))
         .await
         .map_err(|_| IngestError::Rejected("invalid: workflow channel not found".into()))?;
 
@@ -1919,6 +1948,47 @@ mod postgres_tests {
         assert!(!exported.contains(SECRET_NAME), "{exported}");
     }
 
+    /// The open transaction a command write returns is admitted for the
+    /// channel the event is written to: the override, else its `h` tag, else
+    /// the community's home.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn command_persistence_admits_the_written_channel_scope() {
+        let (db, tenant) = persistence_test_context().await;
+        let community = tenant.community();
+        let keys = Keys::generate();
+        let now = Timestamp::now().as_secs();
+        let scope_of = |result: PersistResult| match result {
+            PersistResult::Inserted(tx) => buzz_db::Scope::from(tx.scope()),
+            PersistResult::Duplicate => panic!("command must insert"),
+        };
+
+        let tagged = workflow_event(&keys, Uuid::new_v4(), now, None, "tagged");
+        let tagged_channel = extract_channel_id(&tagged).expect("h tag");
+        let result = persist_command_event(&db, &tenant, &tagged, None)
+            .await
+            .expect("persist tagged");
+        assert_eq!(scope_of(result), Scope::Channel(community, tagged_channel));
+
+        let override_channel = Uuid::new_v4();
+        let overridden = workflow_event(&keys, Uuid::new_v4(), now, None, "override");
+        let result = persist_command_event(&db, &tenant, &overridden, Some(override_channel))
+            .await
+            .expect("persist override");
+        assert_eq!(
+            scope_of(result),
+            Scope::Channel(community, override_channel)
+        );
+
+        let channel_less = EventBuilder::new(Kind::Custom(41010), "")
+            .sign_with_keys(&keys)
+            .expect("sign");
+        let result = persist_command_event(&db, &tenant, &channel_less, None)
+            .await
+            .expect("persist channel-less");
+        assert_eq!(scope_of(result), Scope::Home(community));
+    }
+
     #[tokio::test]
     #[ignore = "requires Postgres"]
     async fn workflow_persistence_preserves_replays_and_rejects_dominated_cas_updates() {
@@ -2047,7 +2117,7 @@ mod postgres_tests {
         );
 
         let mut tx = db
-            .begin_event_write_transaction(tenant.community())
+            .begin_event_write_transaction(buzz_db::WriteScope::Community(tenant.community()))
             .await
             .expect("begin legacy seed");
         let (_, was_inserted) = buzz_db::event::insert_event_in_transaction(

@@ -46,7 +46,9 @@ impl Db {
         limit: u32,
         open: bool,
     ) -> Result<Page> {
-        let mut tx = self.begin_event_write_transaction(community).await?;
+        let mut tx = self
+            .begin_event_write_transaction(crate::WriteScope::Community(community))
+            .await?;
         let page = read_page(&mut tx, repo, actor, before, limit, open).await?;
         // A binding resolver may initialize a legacy pin in this transaction.
         tx.commit().await?;

@@ -424,7 +424,10 @@ mod postgres_tests {
         let pool = PgPool::connect(&url).await.expect("connect test database");
         let community = CommunityId::from_uuid(make_community(&pool).await);
         let db = buzz_db::Db::from_pool(pool.clone());
-        let mut tx = db.begin_event_write_transaction(community).await.unwrap();
+        let mut tx = db
+            .begin_event_write_transaction(buzz_db::WriteScope::Community(community))
+            .await
+            .unwrap();
         let mut input = new_entry(*community.as_uuid(), AuditAction::GovernanceChanged);
         input.detail = serde_json::json!({"document": "floor", "state": {"test": true}});
         let row = AuditService::log_in_transaction(&mut tx, input.clone())
@@ -438,7 +441,10 @@ mod postgres_tests {
             .await
             .unwrap()
             .is_empty());
-        let mut tx = db.begin_event_write_transaction(community).await.unwrap();
+        let mut tx = db
+            .begin_event_write_transaction(buzz_db::WriteScope::Community(community))
+            .await
+            .unwrap();
         let row = AuditService::log_in_transaction(&mut tx, input)
             .await
             .unwrap();
@@ -458,7 +464,10 @@ mod postgres_tests {
         let pool = PgPool::connect(&url).await.unwrap();
         let community = CommunityId::from_uuid(make_community(&pool).await);
         let db = buzz_db::Db::from_pool(pool.clone());
-        let mut tx = db.begin_event_write_transaction(community).await.unwrap();
+        let mut tx = db
+            .begin_event_write_transaction(buzz_db::WriteScope::Community(community))
+            .await
+            .unwrap();
         let error = AuditService::log_in_transaction_before(
             &mut tx,
             new_entry(*community.as_uuid(), AuditAction::GovernanceChanged),
@@ -477,7 +486,10 @@ mod postgres_tests {
             .await
             .unwrap()
             .is_empty());
-        let mut tx = db.begin_event_write_transaction(community).await.unwrap();
+        let mut tx = db
+            .begin_event_write_transaction(buzz_db::WriteScope::Community(community))
+            .await
+            .unwrap();
         AuditService::log_in_transaction_before(
             &mut tx,
             new_entry(*community.as_uuid(), AuditAction::GovernanceChanged),

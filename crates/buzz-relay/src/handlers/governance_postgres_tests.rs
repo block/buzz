@@ -53,7 +53,10 @@ async fn fixture_on(
         .unwrap();
     state
         .db
-        .insert_event(tenant.community(), &announcement, Some(channel))
+        .insert_event(
+            buzz_db::Scope::Channel(tenant.community(), channel),
+            &announcement,
+        )
         .await
         .unwrap();
     let subject = Evidence {
@@ -106,7 +109,7 @@ async fn evidence_preserves_history_and_replays_without_another_row() {
         .unwrap();
     let mut tx = state
         .db
-        .begin_event_write_transaction(tenant.community())
+        .begin_event_write_transaction(buzz_db::WriteScope::Community(tenant.community()))
         .await
         .unwrap();
     let repo = subject.repo.parse().unwrap();
@@ -141,7 +144,7 @@ async fn evidence_withdrawal_waits_for_in_flight_land() {
     let event = subject.builder().unwrap().sign_with_keys(&keys).unwrap();
     let mut land = state
         .db
-        .begin_event_write_transaction(tenant.community())
+        .begin_event_write_transaction(buzz_db::WriteScope::Community(tenant.community()))
         .await
         .unwrap();
     let repo = subject.repo.parse().unwrap();
@@ -171,7 +174,7 @@ async fn evidence_withdrawal_waits_for_in_flight_land() {
         .unwrap();
     let mut after = state
         .db
-        .begin_event_write_transaction(tenant.community())
+        .begin_event_write_transaction(buzz_db::WriteScope::Community(tenant.community()))
         .await
         .unwrap();
     assert!(
@@ -207,7 +210,7 @@ async fn evidence_row_cap_errors_instead_of_hiding_newer_failure() {
         .bind(serde_json::json!({"evidence":subject})).execute(state.db.pool()).await.unwrap();
     let mut tx = state
         .db
-        .begin_event_write_transaction(tenant.community())
+        .begin_event_write_transaction(buzz_db::WriteScope::Community(tenant.community()))
         .await
         .unwrap();
     let repo = subject.repo.parse().unwrap();
@@ -575,15 +578,15 @@ async fn concurrent_announcements_cannot_disagree_with_the_first_pin() {
         .unwrap();
     let holder_db = buzz_db::Db::from_pool(holder_pool);
     let mut holder = holder_db
-        .begin_event_write_transaction(tenant.community())
+        .begin_event_write_transaction(buzz_db::WriteScope::Community(tenant.community()))
         .await
         .unwrap();
     holder_db
         .replace_parameterized_event_in_transaction(
+            buzz_db::Scope::Home(tenant.community()),
             &mut holder,
             &first,
             &repo.name,
-            None,
             ParameterizedReplacePrecondition::ExactReplayOnly,
         )
         .await
@@ -694,7 +697,7 @@ async fn channel_tags_protect() {
         .unwrap();
     let mut tx = state
         .db
-        .begin_event_write_transaction(tenant.community())
+        .begin_event_write_transaction(buzz_db::WriteScope::Community(tenant.community()))
         .await
         .unwrap();
     let channel = buzz_db::governance::repo_channel(&mut tx, &subject.repo.parse().unwrap())
@@ -745,7 +748,7 @@ async fn receipts_page_real_actions_and_recheck_current_access() {
     ] {
         let mut tx = state
             .db
-            .begin_event_write_transaction(tenant.community())
+            .begin_event_write_transaction(buzz_db::WriteScope::Community(tenant.community()))
             .await
             .unwrap();
         buzz_audit::AuditService::log_in_transaction(
@@ -974,7 +977,10 @@ async fn receipt_read_persists_pin_for_later_reads_and_evidence() {
         .unwrap();
     state
         .db
-        .insert_event(tenant.community(), &replacement, Some(other_channel))
+        .insert_event(
+            buzz_db::Scope::Channel(tenant.community(), other_channel),
+            &replacement,
+        )
         .await
         .unwrap();
     state

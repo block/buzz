@@ -22,10 +22,10 @@ use crate::Result;
 /// admitted for a different community. A [`WriteScope`] always names one
 /// community, so the compiler rejects a fleet or channel-list scope.
 ///
-/// The constructors that take only a community, which today are all of them,
-/// record that community's [`WriteScope::Community`]: the transaction may
-/// write any channel. Writers move to the narrower scope they write one store
-/// area at a time. Admission is enforced by community, as before.
+/// A transaction records the scope its caller opened it with. Callers that
+/// have not moved to a narrower scope yet pass the community's
+/// [`WriteScope::Community`]: the transaction may write any channel.
+/// Admission is enforced by the scope's community.
 ///
 /// Outside this crate the value exposes neither the inner transaction nor its
 /// connection, so code there can't swap in another connection or run
@@ -190,8 +190,8 @@ impl CommunityTx {
     }
 
     /// The scope this transaction was admitted for. Its community is
-    /// [`CommunityTx::community`]. A transaction opened with only a community
-    /// reports that community's [`WriteScope::Community`]; see [`CommunityTx`].
+    /// [`CommunityTx::community`]. See [`CommunityTx`] for the
+    /// [`WriteScope::Community`] default.
     pub fn scope(&self) -> WriteScope {
         self.scope
     }

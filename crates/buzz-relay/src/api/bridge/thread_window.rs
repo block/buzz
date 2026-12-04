@@ -1,5 +1,6 @@
 //! NIP-CW thread-mode bridge adapter. Legacy thread and channel-window code stays separate.
 
+use buzz_db::Scope;
 use std::{collections::HashSet, time::Duration};
 
 use axum::{http::StatusCode, Json};
@@ -97,7 +98,7 @@ async fn access_sets(
 ) -> Result<(Vec<uuid::Uuid>, Vec<uuid::Uuid>), Error> {
     let implicit = state
         .db
-        .get_accessible_channel_ids(tenant.community(), &reader.to_bytes())
+        .get_accessible_channel_ids(Scope::User(tenant.community(), *reader))
         .await
         .map_err(|e| database_error(context, e))?;
     let mut named: Vec<uuid::Uuid> = requests
@@ -110,7 +111,7 @@ async fn access_sets(
     let system = if !named.is_empty() {
         state
             .db
-            .get_readable_named_only_channels(tenant.community(), &reader.to_bytes(), &named)
+            .get_readable_named_only_channels(Scope::User(tenant.community(), *reader), &named)
             .await
             .map_err(|e| database_error(context, e))?
             .into_iter()
@@ -172,7 +173,11 @@ async fn query(
 ) -> Result<Vec<Value>, Error> {
     let (window, mut session) = state
         .db
-        .get_thread_window_with_session(tenant.community(), request, &mut budget.scan)
+        .get_thread_window_with_session(
+            Scope::Channel(tenant.community(), request.channel),
+            request,
+            &mut budget.scan,
+        )
         .await
         .map_err(|e| database_error("window", e))?;
     // An unsupported, missing or out-of-scope root is not a served window.

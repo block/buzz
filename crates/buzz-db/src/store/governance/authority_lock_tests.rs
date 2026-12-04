@@ -6,7 +6,7 @@ const EMPTY_FLOOR: &str =
     r#"{"version":1,"body":{"type":"floor","rules":[],"labels":{},"max_grant_seconds":3600}}"#;
 
 async fn tx(f: &Fixture) -> CommunityTx {
-    f.db.begin_event_write_transaction(f.community)
+    f.db.begin_event_write_transaction(crate::WriteScope::Community(f.community))
         .await
         .expect("begin transaction")
 }

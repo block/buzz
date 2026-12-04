@@ -38,7 +38,7 @@ use anyhow::Result;
 use buzz_core::tenant::{relay_url_authority, TenantContext};
 use buzz_db::{
     partition::{PartitionAuditOutcome, PartitionAuditReport},
-    Db, DbConfig, SessionIdentity,
+    Db, DbConfig, Scope, SessionIdentity,
 };
 use buzz_media::{BucketSnapshot, MediaConfig, MediaStorage, S3AddressingStyle, SweepError};
 use buzz_pubsub::{EventTopic, PubSubManager};
@@ -860,13 +860,14 @@ async fn reconcile_channels(
         .map_err(|e| anyhow::anyhow!("invalid --channel UUID: {e}"))?;
     let channels = if let Some(target) = target_channel {
         vec![db
-            .get_channel(tenant.community(), target)
+            .get_channel(Scope::Channel(tenant.community(), target))
             .await
             .map_err(|_| {
                 anyhow::anyhow!("channel {target} not found in community {}", tenant.host())
             })?]
     } else {
-        db.list_channels(tenant.community(), None).await?
+        db.list_channels(Scope::Home(tenant.community()), None)
+            .await?
     };
     if channels.is_empty() {
         println!("No channels in database.");
@@ -881,12 +882,15 @@ async fn reconcile_channels(
 
         // Check if kind:39000 already exists
         let existing = db
-            .query_events(&EventQuery {
-                kinds: Some(vec![39000]),
-                d_tag: Some(channel_id_str.clone()),
-                limit: Some(1),
-                ..EventQuery::for_community(tenant.community())
-            })
+            .query_events(
+                Scope::Community(tenant.community()),
+                &EventQuery {
+                    kinds: Some(vec![39000]),
+                    d_tag: Some(channel_id_str.clone()),
+                    limit: Some(1),
+                    ..EventQuery::for_community(tenant.community())
+                },
+            )
             .await
             .unwrap_or_default();
 
@@ -895,7 +899,9 @@ async fn reconcile_channels(
             continue;
         }
 
-        let members = db.get_members(tenant.community(), channel.id).await?;
+        let members = db
+            .get_members(Scope::Channel(tenant.community(), channel.id))
+            .await?;
 
         // A targeted repair is deliberately roster-only. kind:39000 metadata
         // is richer than this legacy backfill builder, and kind:39001 is not
@@ -913,8 +919,11 @@ async fn reconcile_channels(
                     .tags(tags)
                     .sign_with_keys(&relay_keys)
                     .map_err(|e| anyhow::anyhow!("sign kind:39000: {e}"))?;
-                db.replace_addressable_event(tenant.community(), &event, Some(channel.id))
-                    .await?;
+                db.replace_addressable_event(
+                    Scope::Channel(tenant.community(), channel.id),
+                    &event,
+                )
+                .await?;
             }
 
             // kind:39001 — admins
@@ -928,8 +937,11 @@ async fn reconcile_channels(
                     .tags(tags)
                     .sign_with_keys(&relay_keys)
                     .map_err(|e| anyhow::anyhow!("sign kind:39001: {e}"))?;
-                db.replace_addressable_event(tenant.community(), &event, Some(channel.id))
-                    .await?;
+                db.replace_addressable_event(
+                    Scope::Channel(tenant.community(), channel.id),
+                    &event,
+                )
+                .await?;
             }
         }
 
@@ -944,7 +956,7 @@ async fn reconcile_channels(
                 .tags(tags)
                 .sign_with_keys(&relay_keys)
                 .map_err(|e| anyhow::anyhow!("sign kind:39002: {e}"))?;
-            db.replace_addressable_event(tenant.community(), &event, Some(channel.id))
+            db.replace_addressable_event(Scope::Channel(tenant.community(), channel.id), &event)
                 .await?;
         }
 

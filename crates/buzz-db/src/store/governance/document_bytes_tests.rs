@@ -42,7 +42,7 @@ async fn floor_at_document_byte_limit_can_be_read_and_replaced() {
     .await;
 
     let mut tx = db
-        .begin_event_write_transaction(community)
+        .begin_event_write_transaction(crate::WriteScope::Community(community))
         .await
         .expect("body read transaction");
     let read = body(&mut tx, &document)
@@ -131,7 +131,7 @@ async fn apply_floor(
         .sign_with_keys(admin)
         .expect("sign floor command");
     let mut tx = db
-        .begin_event_write_transaction(community)
+        .begin_event_write_transaction(crate::WriteScope::Community(community))
         .await
         .expect("floor write transaction");
     fence_authority_write(&mut tx, &document)

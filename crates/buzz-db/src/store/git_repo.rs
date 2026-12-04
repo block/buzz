@@ -237,7 +237,9 @@ impl Db {
         announced: Option<uuid::Uuid>,
         limit: i64,
     ) -> Result<(StoredEvent, bool, bool)> {
-        let mut tx = self.begin_event_write_transaction(community).await?;
+        let mut tx = self
+            .begin_event_write_transaction(crate::WriteScope::Community(community))
+            .await?;
         // As in git_land::hold: community, repository row, replacement key.
         crate::governance::fence_community_shared(&mut tx, community).await?;
         let repo = RepoCoordinate {
@@ -273,10 +275,10 @@ impl Db {
         }
         let result = self
             .replace_parameterized_event_in_transaction(
+                crate::Scope::Home(community),
                 &mut tx,
                 event,
                 repo_id,
-                None,
                 ParameterizedReplacePrecondition::Unconditional,
             )
             .await?;

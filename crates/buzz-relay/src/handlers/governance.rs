@@ -59,7 +59,7 @@ pub(super) async fn apply(
     link_nip_oa_owner(tenant, state, event).await?;
     let mut tx = state
         .db
-        .begin_event_write_transaction(tenant.community())
+        .begin_event_write_transaction(buzz_db::WriteScope::Community(tenant.community()))
         .await
         .map_err(db_error)?;
     buzz_db::governance::fence_authority_write(&mut tx, &command.document)
@@ -110,7 +110,7 @@ pub(super) async fn grant_command(
     link_nip_oa_owner(tenant, state, event).await?;
     let mut tx = state
         .db
-        .begin_event_write_transaction(tenant.community())
+        .begin_event_write_transaction(buzz_db::WriteScope::Community(tenant.community()))
         .await
         .map_err(db_error)?;
     let outcome = buzz_db::git_grants::prepare_command(
@@ -204,7 +204,7 @@ pub(super) async fn evidence(
     link_nip_oa_owner(tenant, state, event).await?;
     let mut tx = state
         .db
-        .begin_event_write_transaction(tenant.community())
+        .begin_event_write_transaction(buzz_db::WriteScope::Community(tenant.community()))
         .await
         .map_err(db_error)?;
     let (evidence, replay) =

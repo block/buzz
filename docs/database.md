@@ -104,10 +104,10 @@ complete while the community is `quiescing`. Keep it.
 A `CommunityTx` records the `WriteScope` it was admitted for: one channel, one
 user, the community's home, or the whole community. `WriteScope` has no fleet
 or channel-list variant, so a write transaction always names one community.
-The begin helpers still take only a community, so they record
-`WriteScope::Community`: the transaction may write any channel. Writers move
-to a narrower scope one store area at a time. Admission is still enforced by
-community.
+Event writes open with the scope of the event they write: its channel, or
+the home for an event with no channel. Writers that have not moved to a
+narrower scope yet record `WriteScope::Community`: the transaction may write
+any channel. Admission is still enforced by community.
 
 Helpers that take `&mut CommunityTx` reject a raw transaction at compile time,
 but crate code can still bypass the type, and no table has a database fence

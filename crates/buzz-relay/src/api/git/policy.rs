@@ -273,7 +273,7 @@ pub async fn hook_policy_check(
         limit: Some(1),
         ..EventQuery::for_community(community)
     };
-    let repo_event = match state.db.query_events(&query).await {
+    let repo_event = match state.db.query_events(query.scope(), &query).await {
         Ok(mut events) => {
             if let Some(event) = events.pop() {
                 event
@@ -359,7 +359,11 @@ pub async fn hook_policy_check(
     };
 
     if let Some(ch_id) = channel_id {
-        match state.db.get_channel(community, ch_id).await {
+        match state
+            .db
+            .get_channel(buzz_db::Scope::Channel(community, ch_id))
+            .await
+        {
             Ok(ch) if ch.archived_at.is_some() => {
                 return refuse(&state, community, &req, "channel is archived (read-only)").await;
             }
@@ -491,7 +495,10 @@ async fn receipt(
         }),
     };
     let written = async {
-        let mut tx = state.db.begin_event_write_transaction(community).await?;
+        let mut tx = state
+            .db
+            .begin_event_write_transaction(buzz_db::WriteScope::Community(community))
+            .await?;
         buzz_audit::AuditService::log_in_transaction(&mut tx, entry).await?;
         tx.commit().await?;
         Ok::<_, buzz_audit::AuditError>(())
@@ -960,7 +967,7 @@ printf '%s' "$HMAC_INPUT" | openssl dgst -sha256 -hmac "{secret}" -hex 2>/dev/nu
             .expect("sign 30617");
         state
             .db
-            .insert_event(community, &event, None)
+            .insert_event(buzz_db::Scope::Home(community), &event)
             .await
             .expect("insert 30617");
         // As the announcement handler does: the name row carries the pin.
@@ -1103,8 +1110,7 @@ printf '%s' "$HMAC_INPUT" | openssl dgst -sha256 -hmac "{secret}" -hex 2>/dev/nu
         state
             .db
             .create_channel_with_id(
-                community,
-                channel,
+                buzz_db::Scope::Channel(community, channel),
                 &format!("policy-{}", channel.simple()),
                 buzz_db::channel::ChannelType::Stream,
                 buzz_db::channel::ChannelVisibility::Open,
@@ -1121,8 +1127,7 @@ printf '%s' "$HMAC_INPUT" | openssl dgst -sha256 -hmac "{secret}" -hex 2>/dev/nu
                 state
                     .db
                     .add_member(
-                        community,
-                        channel,
+                        buzz_db::Scope::Channel(community, channel),
                         key.as_bytes(),
                         role,
                         Some(by.as_bytes()),
@@ -1209,8 +1214,7 @@ printf '%s' "$HMAC_INPUT" | openssl dgst -sha256 -hmac "{secret}" -hex 2>/dev/nu
         state
             .db
             .remove_member(
-                community,
-                channel,
+                buzz_db::Scope::Channel(community, channel),
                 agent.public_key().as_bytes(),
                 admin.public_key().as_bytes(),
             )

@@ -61,7 +61,7 @@ impl Fixture {
             ])
             .sign_with_keys(&owner)
             .expect("announcement");
-        db.insert_event(community, &announcement, Some(channel))
+        db.insert_event(crate::Scope::Channel(community, channel), &announcement)
             .await
             .expect("insert announcement");
         Self {
@@ -141,7 +141,7 @@ impl Fixture {
     async fn check(&self, read: bool, manage: bool, why: &str) {
         let mut tx = self
             .db
-            .begin_event_write_transaction(self.community)
+            .begin_event_write_transaction(crate::WriteScope::Community(self.community))
             .await
             .expect("tx");
         let id = DocumentId::Rules(self.repo.clone());
@@ -215,7 +215,7 @@ impl Fixture {
             .expect("sign");
             let mut tx = self
                 .db
-                .begin_event_write_transaction(self.community)
+                .begin_event_write_transaction(crate::WriteScope::Community(self.community))
                 .await
                 .expect("tx");
             fence_authority_write(&mut tx, &id).await.expect("fence");
@@ -254,7 +254,7 @@ impl Fixture {
         .expect("sign");
         let mut tx = self
             .db
-            .begin_event_write_transaction(self.community)
+            .begin_event_write_transaction(crate::WriteScope::Community(self.community))
             .await
             .expect("tx");
         fence_authority_write(&mut tx, &id).await.expect("fence");

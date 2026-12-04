@@ -1,5 +1,6 @@
 //! Shared application state — Arc-wrapped, shared across all connections.
 
+use buzz_db::Scope;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
@@ -701,6 +702,18 @@ impl AdmissionOutcome {
             Self::CheckError => "check_error",
         }
     }
+}
+
+/// The [`Scope::User`] for a pubkey held as bytes.
+///
+/// Checks only that `pubkey` is 32 bytes and copies them unchanged, so the
+/// cache and database keys stay the same. It does not check that the bytes
+/// are a valid x-only key; authentication checks signatures before a caller
+/// gets here. Other lengths fail with `InvalidData`.
+pub(crate) fn user_scope(community: CommunityId, pubkey: &[u8]) -> Result<Scope, buzz_db::DbError> {
+    nostr::PublicKey::from_slice(pubkey)
+        .map(|pubkey| Scope::User(community, pubkey))
+        .map_err(|_| buzz_db::DbError::InvalidData("pubkey is not a valid key".into()))
 }
 
 fn record_admission_check(outcome: AdmissionOutcome) {
@@ -2091,6 +2104,7 @@ impl AppState {
         channel_id: Uuid,
         pubkey: &[u8],
     ) -> Result<bool, buzz_db::DbError> {
+        let user = user_scope(community_id, pubkey)?;
         self.membership_cache
             .contains(
                 (community_id, pubkey.to_vec()),
@@ -2099,8 +2113,7 @@ impl AppState {
                     // Database futures are large in debug builds. Allocate
                     // only on a miss, without inflating every caller's stack.
                     Box::pin(self.db.get_active_membership_ids_read_at(
-                        community_id,
-                        pubkey,
+                        user,
                         (crate::membership_cache::MAX_MEMBERSHIPS + 1) as u32,
                     ))
                     .await
@@ -2108,7 +2121,11 @@ impl AppState {
                 async {
                     // Keep the fallback query out of every caller's future
                     // layout, and allocate it only when a point check is needed.
-                    Box::pin(self.db.is_member(community_id, channel_id, pubkey)).await
+                    Box::pin(
+                        self.db
+                            .is_member(Scope::Channel(community_id, channel_id), pubkey),
+                    )
+                    .await
                 },
             )
             .await
@@ -2130,7 +2147,7 @@ impl AppState {
                 pubkeys,
                 |pubkeys| async move {
                     Box::pin(self.db.get_active_membership_ids_bulk_read_at(
-                        community_id,
+                        Scope::Community(community_id),
                         &pubkeys,
                         (crate::membership_cache::MAX_MEMBERSHIPS + 1) as u32,
                     ))
@@ -2138,8 +2155,7 @@ impl AppState {
                 },
                 |pubkeys| async move {
                     let pairs = Box::pin(self.db.membership_pairs(
-                        community_id,
-                        &[channel_id],
+                        Scope::Channels(community_id, [channel_id].to_vec()),
                         &pubkeys,
                     ))
                     .await?;
@@ -2792,16 +2808,18 @@ impl AppState {
         community_id: CommunityId,
         pubkey: &[u8],
     ) -> Result<ChannelAccess, buzz_db::DbError> {
+        let user = user_scope(community_id, pubkey)?;
         let member = self
             .member_channels(
                 (community_id, pubkey.to_vec()),
-                self.db.get_member_channels_read_at(community_id, pubkey),
+                self.db.get_member_channels_read_at(user),
             )
             .await?;
         let open = self
             .open_channels(
                 community_id,
-                self.db.get_listed_open_channels_read_at(community_id),
+                self.db
+                    .get_listed_open_channels_read_at(Scope::Home(community_id)),
             )
             .await?;
         let mut implicit = member.implicit.clone();
@@ -2994,7 +3012,7 @@ impl AppState {
             Some(row) => row.visibility.clone(),
             None => {
                 self.db
-                    .get_channel(community_id, channel_id)
+                    .get_channel(Scope::Channel(community_id, channel_id))
                     .await?
                     .visibility
             }
@@ -3157,6 +3175,26 @@ pub(crate) mod tests {
     use crate::connection::{AuthState, ConnectionState};
     use std::collections::HashMap;
     use tokio::sync::Mutex;
+
+    /// The cache key conversion keeps all 32 bytes and checks only length.
+    #[test]
+    fn user_scope_keeps_the_pubkey_bytes_and_rejects_other_lengths() {
+        let community = CommunityId::from_uuid(uuid::Uuid::new_v4());
+        let keys = nostr::Keys::generate();
+        let bytes = keys.public_key().to_bytes();
+        match user_scope(community, &bytes).expect("32 bytes") {
+            Scope::User(got_community, pubkey) => {
+                assert_eq!(got_community, community);
+                assert_eq!(pubkey.to_bytes(), bytes);
+            }
+            other => panic!("expected a user scope, got {other:?}"),
+        }
+
+        for len in [0, 31, 33] {
+            let err = user_scope(community, &[1u8; 33][..len]).expect_err("wrong length");
+            assert!(matches!(err, buzz_db::DbError::InvalidData(_)), "{err:?}");
+        }
+    }
 
     #[test]
     fn fi_components_exist_only_in_evaluating_modes() {
@@ -4208,7 +4246,9 @@ pub(crate) mod tests {
                     reader
                         .open_channels(
                             community,
-                            reader.db.get_listed_open_channels_read_at(community),
+                            reader
+                                .db
+                                .get_listed_open_channels_read_at(Scope::Home(community)),
                         )
                         .await
                 }
@@ -4367,7 +4407,9 @@ pub(crate) mod tests {
                             state
                                 .open_channels(
                                     community,
-                                    state.db.get_listed_open_channels_read_at(community),
+                                    state
+                                        .db
+                                        .get_listed_open_channels_read_at(Scope::Home(community)),
                                 )
                                 .await
                         })
@@ -4493,8 +4535,7 @@ pub(crate) mod tests {
                 writer_pod
                     .db
                     .create_channel_with_id(
-                        community,
-                        channel,
+                        Scope::Channel(community, channel),
                         &format!("open-set-{channel}"),
                         ChannelType::Stream,
                         ChannelVisibility::Open,
@@ -5059,7 +5100,9 @@ pub(crate) mod tests {
                         state
                             .open_channels(
                                 community,
-                                state.db.get_listed_open_channels_read_at(community),
+                                state
+                                    .db
+                                    .get_listed_open_channels_read_at(Scope::Home(community)),
                             )
                             .await
                     })

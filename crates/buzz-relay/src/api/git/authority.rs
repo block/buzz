@@ -20,10 +20,15 @@ pub(crate) async fn channel_role(
     repo: &RepoCoordinate,
     key: &[u8],
 ) -> buzz_db::Result<Result<MemberRole, &'static str>> {
-    let own = db.get_member_role(community, channel, key).await?;
+    let own = db
+        .get_member_role(buzz_db::Scope::Channel(community, channel), key)
+        .await?;
     let (owner, grant) = match db.get_agent_channel_policy(community, key).await? {
         Some((_, Some(owner))) => (
-            Some(db.get_member_role(community, channel, &owner).await?),
+            Some(
+                db.get_member_role(buzz_db::Scope::Channel(community, channel), &owner)
+                    .await?,
+            ),
             db.git_live_grant_level(community, repo, key, &owner)
                 .await?,
         ),
@@ -46,7 +51,9 @@ pub(crate) async fn credited_role(
     key: &[u8],
     open: bool,
 ) -> buzz_db::Result<Result<MemberRole, &'static str>> {
-    let mut tx = db.begin_event_write_transaction(community).await?;
+    let mut tx = db
+        .begin_event_write_transaction(buzz_db::WriteScope::Community(community))
+        .await?;
     let facts = buzz_db::git_land::key_facts_for_read(&mut tx, channel, key).await?;
     let role = credited(&mut tx, &facts, repo, key, open).await?;
     tx.rollback().await?;

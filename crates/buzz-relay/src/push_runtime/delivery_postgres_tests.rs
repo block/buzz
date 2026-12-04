@@ -376,7 +376,11 @@ async fn nonmember_mention_wakes_reach_the_gateway_only_for_admitted_readers() {
             }
             let claimed = state
                 .db
-                .claim_due_push_wakes(community, 10, Utc::now() + TimeDelta::seconds(60))
+                .claim_due_push_wakes(
+                    buzz_db::Scope::Community(community),
+                    10,
+                    Utc::now() + TimeDelta::seconds(60),
+                )
                 .await
                 .expect("claim wakes");
             assert_eq!(claimed.len(), queued.len(), "every queued wake is claimed");

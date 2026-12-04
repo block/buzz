@@ -4,6 +4,7 @@ use axum::{
     http::Request,
 };
 use base64::Engine;
+use buzz_db::Scope;
 use nostr::{EventBuilder, Keys, Kind, Tag};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
@@ -110,7 +111,7 @@ async fn membership_snapshot_router_signature_scope_strict_auth_replay_and_owner
     let channel = state
         .db
         .create_channel(
-            community,
+            Scope::Home(community),
             "private",
             buzz_db::channel::ChannelType::Stream,
             buzz_db::channel::ChannelVisibility::Private,
@@ -282,7 +283,7 @@ async fn membership_snapshot_router_disabled_malformed_and_legacy_roster_compati
     let channel = state
         .db
         .create_channel(
-            community,
+            Scope::Home(community),
             "legacy",
             buzz_db::channel::ChannelType::Stream,
             buzz_db::channel::ChannelVisibility::Private,
@@ -303,7 +304,7 @@ async fn membership_snapshot_router_disabled_malformed_and_legacy_roster_compati
         .unwrap();
     state
         .db
-        .replace_addressable_event(community, &roster, Some(channel.id))
+        .replace_addressable_event(Scope::Channel(community, channel.id), &roster)
         .await
         .unwrap();
     let legacy = json!([{"kinds":[39002],"#p":[viewer.public_key().to_hex()]}]);
@@ -431,7 +432,7 @@ async fn public_memberships_router_bindings_scope_flags_and_strict_filters() {
     let channel = state
         .db
         .create_channel(
-            community,
+            Scope::Home(community),
             "public",
             buzz_db::channel::ChannelType::Stream,
             buzz_db::channel::ChannelVisibility::Open,

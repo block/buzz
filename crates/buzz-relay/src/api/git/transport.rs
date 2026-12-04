@@ -802,7 +802,7 @@ pub(super) async fn authorize_git_read(
         limit: Some(1),
         ..buzz_db::EventQuery::for_community(community)
     };
-    let repo_event = match db.query_events(&query).await {
+    let repo_event = match db.query_events(query.scope(), &query).await {
         Ok(mut events) => match events.pop() {
             Some(event) => event,
             None => return Err(denied()),
@@ -3370,8 +3370,7 @@ mod track_c_tests {
         state
             .db
             .create_channel_with_id(
-                community,
-                channel,
+                buzz_db::Scope::Channel(community, channel),
                 &format!("finalize-{channel}"),
                 buzz_db::channel::ChannelType::Stream,
                 buzz_db::channel::ChannelVisibility::Open,
@@ -3384,8 +3383,7 @@ mod track_c_tests {
         state
             .db
             .add_member(
-                community,
-                channel,
+                buzz_db::Scope::Channel(community, channel),
                 pusher.public_key().as_bytes(),
                 buzz_core::channel::MemberRole::Member,
                 Some(owner.public_key().as_bytes()),
@@ -3402,7 +3400,7 @@ mod track_c_tests {
             .expect("sign announcement");
         state
             .db
-            .insert_event(community, &announcement, None)
+            .insert_event(buzz_db::Scope::Home(community), &announcement)
             .await
             .expect("store announcement");
         let owner = owner.public_key().to_hex();
@@ -3657,7 +3655,11 @@ mod track_c_tests {
         let mut query = buzz_db::event::EventQuery::for_community(community);
         query.kinds = Some(vec![30_618]);
         query.d_tag = Some(repo);
-        let events = state.db.query_events(&query).await.expect("query 30618");
+        let events = state
+            .db
+            .query_events(query.scope(), &query)
+            .await
+            .expect("query 30618");
         assert_eq!(events.len(), 1, "kind:30618 must be durable before release");
         assert!(state
             .db
@@ -3779,7 +3781,11 @@ mod track_c_tests {
         let mut query = buzz_db::event::EventQuery::for_community(community);
         query.kinds = Some(vec![30_618]);
         query.d_tag = Some(repo);
-        let events = state.db.query_events(&query).await.expect("query 30618");
+        let events = state
+            .db
+            .query_events(query.scope(), &query)
+            .await
+            .expect("query 30618");
         assert_eq!(
             events.len(),
             1,
@@ -3845,7 +3851,11 @@ mod track_c_tests {
         let mut query = buzz_db::event::EventQuery::for_community(community);
         query.kinds = Some(vec![30_618]);
         query.d_tag = Some(repo);
-        let events = state.db.query_events(&query).await.expect("query 30618");
+        let events = state
+            .db
+            .query_events(query.scope(), &query)
+            .await
+            .expect("query 30618");
         assert!(
             events.is_empty(),
             "a push that changed no ref must not be attributed to the caller"
@@ -4474,8 +4484,7 @@ mod sec005_postgres_tests {
 
         let channel = uuid::Uuid::new_v4();
         db.create_channel_with_id(
-            community,
-            channel,
+            buzz_db::Scope::Channel(community, channel),
             &format!("ch-{}", channel.simple()),
             buzz_db::channel::ChannelType::Stream,
             buzz_db::channel::ChannelVisibility::Open,
@@ -4486,8 +4495,7 @@ mod sec005_postgres_tests {
         .await
         .expect("channel");
         db.add_member(
-            community,
-            channel,
+            buzz_db::Scope::Channel(community, channel),
             &member_pk,
             buzz_core::channel::MemberRole::Member,
             Some(&creator_pk),
@@ -4510,7 +4518,7 @@ mod sec005_postgres_tests {
             }
         }
         let event = announcement(&owner_keys, tags);
-        db.insert_event(community, &event, None)
+        db.insert_event(buzz_db::Scope::Home(community), &event)
             .await
             .expect("30617");
         let owner_hex = owner_keys.public_key().to_hex();
@@ -4553,9 +4561,13 @@ mod sec005_postgres_tests {
 
         // Member removed → denied. THE finding-005 exploit shape.
         let member_pk = member.to_bytes().to_vec();
-        f.db.remove_member(f.community, f.channel, &member_pk, &member_pk)
-            .await
-            .expect("self-remove");
+        f.db.remove_member(
+            buzz_db::Scope::Channel(f.community, f.channel),
+            &member_pk,
+            &member_pk,
+        )
+        .await
+        .expect("self-remove");
         assert!(
             authorize_git_read(&f.db, f.community, &member, &f.owner_hex, &f.repo, true,)
                 .await
@@ -4731,7 +4743,7 @@ mod sec005_postgres_tests {
         // at-or-before scoping in `soft_delete_by_coordinate`.
         let deleted =
             f.db.soft_delete_by_coordinate(
-                f.community,
+                buzz_db::Scope::Community(f.community),
                 30617,
                 &owner_pk,
                 &f.repo,
@@ -4771,8 +4783,7 @@ mod sec005_postgres_tests {
             .expect("user");
         let elsewhere = uuid::Uuid::new_v4();
         f.db.create_channel_with_id(
-            f.community,
-            elsewhere,
+            buzz_db::Scope::Channel(f.community, elsewhere),
             &format!("ch-{}", elsewhere.simple()),
             buzz_db::channel::ChannelType::Stream,
             buzz_db::channel::ChannelVisibility::Open,
@@ -4818,7 +4829,7 @@ mod sec005_postgres_tests {
             ))
             .sign_with_keys(&f.owner_keys)
             .unwrap();
-        f.db.insert_event(f.community, &event, None)
+        f.db.insert_event(buzz_db::Scope::Home(f.community), &event)
             .await
             .expect("re-announce");
     }
@@ -4856,7 +4867,7 @@ mod sec005_postgres_tests {
         assert!(f
             .db
             .soft_delete_by_coordinate(
-                f.community,
+                buzz_db::Scope::Community(f.community),
                 30617,
                 &owner_pk,
                 &f.repo,

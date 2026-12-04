@@ -57,7 +57,9 @@ pub(crate) async fn decide(
 ) -> Result<Decision, AuditError> {
     #[cfg(test)]
     crate::nip_fi_test_hooks::after_git_read_picked(community).await;
-    let mut tx = db.begin_event_write_transaction(community).await?;
+    let mut tx = db
+        .begin_event_write_transaction(buzz_db::WriteScope::Community(community))
+        .await?;
     let decision = decide_in(&mut tx, repo, reader, open, manifest).await?;
     if decision != Decision::Shown {
         tx.rollback().await?;

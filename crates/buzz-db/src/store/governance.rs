@@ -604,7 +604,9 @@ impl Db {
         agent: &[u8],
         owner: &[u8],
     ) -> Result<Option<GrantAction>> {
-        let mut tx = self.begin_event_write_transaction(community).await?;
+        let mut tx = self
+            .begin_event_write_transaction(crate::WriteScope::Community(community))
+            .await?;
         let level = live_grant_level(&mut tx, repo, agent, owner).await?;
         tx.rollback().await?;
         Ok(level)
@@ -618,7 +620,9 @@ impl Db {
         actor: &[u8],
         open: bool,
     ) -> Result<Option<Event>> {
-        let mut tx = self.begin_event_write_transaction(community).await?;
+        let mut tx = self
+            .begin_event_write_transaction(crate::WriteScope::Community(community))
+            .await?;
         let result = read_head(&mut tx, id, actor, open).await?;
         // Commit: resolving the repository may have pinned its channel.
         tx.commit().await?;
