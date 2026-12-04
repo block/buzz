@@ -1079,6 +1079,7 @@ mod tests {
     use crate::connection::{tests::test_conn_with_auth, AuthState};
     use crate::metrics::{AuthOutcome, AuthPostTerminalState};
     use axum::extract::ws::Message as WsMessage;
+    use buzz_db::Scope;
     use metrics_util::debugging::DebugValue;
     use nostr::{EventBuilder, Keys, Kind, RelayUrl, Tag};
     use std::time::Instant;
@@ -1298,9 +1299,9 @@ mod tests {
                 .await
                 .expect("pubsub manager"),
         );
-        let audit = buzz_audit::AuditService::new(pool.clone());
+        let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
         let auth = buzz_auth::AuthService::new(config.auth.clone());
-        let search = buzz_search::SearchService::new(pool.clone());
+        let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),
             buzz_workflow::WorkflowConfig::default(),
@@ -1714,9 +1715,9 @@ mod tests {
                 .await
                 .expect("pubsub manager"),
         );
-        let audit = buzz_audit::AuditService::new(pool.clone());
+        let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
         let auth = buzz_auth::AuthService::new(config.auth.clone());
-        let search = buzz_search::SearchService::new(pool.clone());
+        let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let db = buzz_db::Db::from_pool(pool);
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),
@@ -3175,7 +3176,7 @@ mod tests {
                 let channel = state
                     .db
                     .create_channel(
-                        community,
+                        Scope::Home(community),
                         name,
                         ChannelType::Stream,
                         ChannelVisibility::Open,
@@ -3189,8 +3190,7 @@ mod tests {
                 state
                     .db
                     .update_channel(
-                        community,
-                        channel,
+                        Scope::Channel(community, channel),
                         ChannelUpdate {
                             auto_join: Some(true),
                             ..Default::default()
@@ -3262,7 +3262,7 @@ mod tests {
                 async move {
                     state
                         .db
-                        .get_member_role(community, channel, &pubkey)
+                        .get_member_role(Scope::Channel(community, channel), &pubkey)
                         .await
                         .expect("member role")
                 }
@@ -3280,7 +3280,7 @@ mod tests {
             let person_key = person.public_key().to_bytes();
             state
                 .db
-                .remove_member(community, channel, &person_key, &person_key)
+                .remove_member(Scope::Channel(community, channel), &person_key, &person_key)
                 .await
                 .expect("leave");
             admit_and_settle(&state, community, &person, "auto-join-again", None).await;
@@ -3326,7 +3326,10 @@ mod tests {
                 assert_eq!(
                     state
                         .db
-                        .get_member_role(community, channel, &keys.public_key().to_bytes())
+                        .get_member_role(
+                            Scope::Channel(community, channel),
+                            &keys.public_key().to_bytes()
+                        )
                         .await
                         .expect("membership")
                         .as_deref(),
@@ -3362,7 +3365,10 @@ mod tests {
             admit_and_settle(&state, community, &roster_only, "roster-only", None).await;
             assert!(state
                 .db
-                .get_member_role(community, channel, &roster_only.public_key().to_bytes())
+                .get_member_role(
+                    Scope::Channel(community, channel),
+                    &roster_only.public_key().to_bytes()
+                )
                 .await
                 .expect("membership")
                 .is_none());
@@ -3371,7 +3377,10 @@ mod tests {
             assert!(
                 state
                     .db
-                    .get_member_role(community, later, &person.public_key().to_bytes())
+                    .get_member_role(
+                        Scope::Channel(community, later),
+                        &person.public_key().to_bytes()
+                    )
                     .await
                     .expect("membership")
                     .is_none(),
@@ -3414,7 +3423,7 @@ mod tests {
                             roles.push(
                                 state
                                     .db
-                                    .get_member_role(community, channel, &pubkey)
+                                    .get_member_role(Scope::Channel(community, channel), &pubkey)
                                     .await
                                     .expect("member role"),
                             );
@@ -3621,9 +3630,10 @@ mod tests {
                     .await
                     .expect("pubsub manager"),
             );
-            let audit = buzz_audit::AuditService::new(pool.clone());
+            let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
             let auth = buzz_auth::AuthService::new(config.auth.clone());
-            let search = buzz_search::SearchService::new(pool.clone());
+            let search =
+                buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
             let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
                 db.clone(),
                 buzz_workflow::WorkflowConfig::default(),
@@ -4711,9 +4721,10 @@ mod tests {
                     .await
                     .expect("pubsub manager"),
             );
-            let audit = buzz_audit::AuditService::new(pool.clone());
+            let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
             let auth = buzz_auth::AuthService::new(config.auth.clone());
-            let search = buzz_search::SearchService::new(pool.clone());
+            let search =
+                buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
             let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
                 db.clone(),
                 buzz_workflow::WorkflowConfig::default(),

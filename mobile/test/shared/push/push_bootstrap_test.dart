@@ -1,13 +1,70 @@
+import 'dart:io';
 import 'dart:math';
 
 import 'package:buzz/shared/push/dev_push_lease.dart';
 import 'package:buzz/shared/community/community.dart';
 import 'package:buzz/shared/push/push_bootstrap.dart';
 import 'package:buzz/shared/push/push_subscription.dart';
+import 'package:buzz/shared/push/shown_message_store.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
 
 void main() {
+  group('push baseline', () {
+    final now = DateTime.utc(2026, 11, 15, 12);
+    late Directory directory;
+    late ShownMessageStore store;
+
+    setUp(() {
+      directory = Directory.systemTemp.createTempSync('baseline-');
+      store = DirectoryShownMessageStore(directory, now: () => now);
+    });
+    tearDown(() {
+      debugDefaultTargetPlatformOverride = null;
+      directory.deleteSync(recursive: true);
+    });
+
+    test('is recorded once when Android enrolls', () async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.android;
+      await recordAndroidPushBaseline(
+        () async => store,
+        'community',
+        now: () => now,
+      );
+      expect((await store.newestShown('community'))?.at, now);
+
+      // Enrolling again, as every renewal does, keeps the first.
+      final later = now.add(const Duration(days: 20));
+      await recordAndroidPushBaseline(
+        () async => store,
+        'community',
+        now: () => later,
+      );
+      expect((await store.newestShown('community'))?.at, now);
+
+      // Turning push back on starts it afresh.
+      store = DirectoryShownMessageStore(directory, now: () => later);
+      await recordAndroidPushBaseline(
+        () async => store,
+        'community',
+        restart: true,
+        now: () => later,
+      );
+      expect((await store.newestShown('community'))?.at, later);
+    });
+
+    test('is not recorded on iOS', () async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+      await recordAndroidPushBaseline(
+        () async => fail('iOS never opens the record'),
+        'community',
+        now: () => now,
+      );
+      expect((await store.newestShown('community'))?.at, isNull);
+    });
+  });
+
   testWidgets('first opt-in starts registration without switching community', (
     tester,
   ) async {
@@ -279,6 +336,30 @@ void main() {
     );
   });
 
+  test('a rotated relay metadata key changes Android publication attempt '
+      'identity', () {
+    debugDefaultTargetPlatformOverride = TargetPlatform.android;
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
+    String key(String? self) => buzzPushPublicationAttemptKey(
+      communityId: 'community',
+      relayBaseUrl: 'https://relay.example',
+      token: 'token',
+      descriptor: _descriptor(
+        keyId: 'relay-v1',
+        pubkey: _hex('b'),
+        relayMetadataPubkey: self,
+      ),
+      subscriptions: const [],
+    );
+    expect(key(_hex('c')), isNot(key(_hex('d'))));
+    expect(key(_hex('c')), isNot(key(null)));
+
+    // iOS reads the key from the community refresh, so a rotation republishes
+    // nothing there.
+    debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+    expect(key(_hex('c')), key(_hex('d')));
+  });
+
   test('relay grammar upgrade changes publication attempt identity', () {
     String key(String grammar) => buzzPushPublicationAttemptKey(
       communityId: 'community',
@@ -396,11 +477,13 @@ BuzzPushLeaseDescriptor _descriptor({
   required String keyId,
   required String pubkey,
   String hGrammar = 'uuid-v4-lowercase',
+  String? relayMetadataPubkey,
 }) => BuzzPushLeaseDescriptor(
   origin: 'wss://relay.example',
   hGrammar: hGrammar,
   executorKeyId: keyId,
   executorPubkey: pubkey,
+  relayMetadataPubkey: relayMetadataPubkey,
   transport: 'apns',
   maxLeaseTtlSeconds: 3600,
   maxContentLength: 4096,

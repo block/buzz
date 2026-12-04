@@ -125,6 +125,15 @@ class AccountIdentityStore implements BackupIdentity {
       ? storageKey
       : '${storageKey}_subject_${base64Url.encode(utf8.encode(_subject))}';
 
+  // Outside the identity-slot prefix, so slot inventory never reads it.
+  String get _refusedKey {
+    final subject = _subject;
+    if (subject == null) throw AccountIdentityFailure.mismatch;
+    return '${refusedStorageKey}_${base64Url.encode(utf8.encode(subject))}';
+  }
+
+  static final refusedStorageKey =
+      'buzz_account_refused_${HostedEnvironment.origin.host.replaceAll('.', '_')}_v1';
   static final storageKey =
       'buzz_account_identity_${HostedEnvironment.origin.host.replaceAll('.', '_')}_v1';
   static final _queue = SerialQueue();
@@ -250,17 +259,25 @@ class AccountIdentityStore implements BackupIdentity {
 
   /// Release this slot's unconfirmed copy of [pubkey] so a definitively
   /// rejected choice can be made again. Refuses (false) unless another saved
-  /// slot or [heldElsewhere] holds the same key; never releases a receipt.
+  /// slot or [heldElsewhere] holds the same key, [retainedInCloud] confirms
+  /// the account's backup lists it, or the account [refused] the key; only
+  /// [retainedInCloud] also releases a receipt. A listed backup is never
+  /// decrypted to check it, so in those last two cases, with no other copy on
+  /// the device, the key is first kept, without its receipt, in its pairing
+  /// slot.
   /// An already-empty slot counts as released, so a retry after a partial
   /// failure or restart converges.
   Future<bool> releaseUnconfirmed(
     String pubkey, {
     required Future<bool> Function(String nsec) heldElsewhere,
     required void Function() checkCurrent,
+    bool retainedInCloud = false,
+    bool refused = false,
   }) => _serialized(() async {
     final record = await _read();
     if (record == null) return true;
-    if (record.pubkey != pubkey || record.backup != null) return false;
+    if (record.pubkey != pubkey) return false;
+    if (record.backup != null && !retainedInCloud) return false;
     var kept = false;
     for (final key in await _identityKeys(pubkey: pubkey)) {
       if (key == _key) continue;
@@ -270,7 +287,20 @@ class AccountIdentityStore implements BackupIdentity {
         // An unreadable slot is never evidence of a copy.
       }
     }
-    if (!kept && !await heldElsewhere(record.nsec)) return false;
+    if (!kept && !await heldElsewhere(record.nsec)) {
+      if (!retainedInCloud && !refused) return false;
+      final pairing = forPairing(pubkey);
+      final String? occupied;
+      try {
+        occupied = await _storage.read(key: pairing._key);
+      } catch (_) {
+        throw AccountIdentityFailure.unreadable;
+      }
+      // An unreadable copy already there is never replaced.
+      if (occupied != null) return false;
+      checkCurrent();
+      await pairing._write(_Record(record.nsec, record.pubkey, null));
+    }
     checkCurrent();
     try {
       await _storage.delete(key: _key);
@@ -281,6 +311,30 @@ class AccountIdentityStore implements BackupIdentity {
       throw AccountIdentityFailure.unreadable;
     }
     return true;
+  });
+
+  /// Keys the account service refused to bind to this account. Kept apart
+  /// from identity slots, and recorded before any slot is released, so a
+  /// restart cannot see a replacement key without the refusal behind it.
+  Future<Set<String>> refusedKeys() => _serialized(_readRefused);
+
+  /// Durably record that binding [pubkey] to this account was refused.
+  Future<void> recordRefused(String pubkey) => _serialized(() async {
+    if (!RegExp(r'^[0-9a-f]{64}$').hasMatch(pubkey)) {
+      throw AccountIdentityFailure.invalidKey;
+    }
+    // An unreadable list fails the append rather than erase earlier entries.
+    final raw = jsonEncode(
+      <String>{...await _readRefused(), pubkey}.toList()..sort(),
+    );
+    try {
+      await _storage.write(key: _refusedKey, value: raw);
+      if (await _storage.read(key: _refusedKey) != raw) {
+        throw AccountIdentityFailure.unreadable;
+      }
+    } catch (_) {
+      throw AccountIdentityFailure.unreadable;
+    }
   });
 
   /// Copy a chosen saved account key without deleting its original owner.
@@ -323,16 +377,35 @@ class AccountIdentityStore implements BackupIdentity {
         return operation(keysForHex(_nsecHex(record.nsec)));
       });
 
+  /// Throws [AccountIdentityFailure.unreadable] for an unreadable list, as an
+  /// unreadable identity slot does: forgetting refusals would offer a refused
+  /// key again, and verify would never run to record it.
+  Future<Set<String>> _readRefused() async {
+    try {
+      final raw = await _storage.read(key: _refusedKey);
+      if (raw == null) return <String>{};
+      return {
+        for (final pubkey in jsonDecode(raw) as List)
+          if (pubkey is String && RegExp(r'^[0-9a-f]{64}$').hasMatch(pubkey))
+            pubkey,
+      };
+    } catch (_) {
+      throw AccountIdentityFailure.unreadable;
+    }
+  }
+
   Future<_Record?> _read() async {
     try {
       final raw = await _storage.read(key: _key);
       // Preserve the old record. Only a receipt for this exact account can
       // authorize its automatic migration; other keys remain explicit choices.
+      // A key this account refused stays released, never migrated back.
       if (raw == null && _subject != null) {
         final legacy = await AccountIdentityStore(storage: _storage)._read();
         if (legacy?.backup?.subject == _subject &&
-            legacy?.backup?.backend == HostedEnvironment.origin.origin) {
-          await _write(legacy!);
+            legacy?.backup?.backend == HostedEnvironment.origin.origin &&
+            !(await _readRefused()).contains(legacy!.pubkey)) {
+          await _write(legacy);
           return legacy;
         }
       }

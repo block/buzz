@@ -42,6 +42,9 @@ class SignedEventRelay {
     FutureOr<void> Function(NostrEvent event)? onSigned,
     Future<bool> Function()? mayPublish,
   }) async {
+    // Taken before the first await, while the caller is still on the stack: a
+    // caller that doesn't await this call is gone from it afterwards.
+    final callSite = StackTrace.current;
     final nsec = _nsec;
     if (nsec == null || nsec.isEmpty) {
       throw Exception('Cannot submit event: no signing key available');
@@ -64,7 +67,54 @@ class SignedEventRelay {
     // Durable callers must finish journaling the exact signed bytes before
     // the relay can accept an event whose acknowledgement might be lost.
     await onSigned?.call(nostrEvent);
-    return _session.publish(nostrEvent, mayPublish: mayPublish);
+    try {
+      return await _session.publish(nostrEvent, mayPublish: mayPublish);
+    } on RelayCallError catch (error) {
+      // The session's own call site starts after the wait for `onSigned`.
+      Error.throwWithStackTrace(error, trimCallSite(callSite));
+    }
+  }
+}
+
+extension PublishExistingEvent on SignedEventRelay {
+  /// Whether the relay stores these exact signed bytes. The read is pinned to
+  /// the writer: a replica that has not caught up would miss an event the
+  /// relay already accepted. A deleted event misses too, so a miss alone
+  /// never proves the event was not delivered.
+  Future<bool> containsEvent(NostrEvent event) async {
+    final channel = event.tags
+        .where((tag) => tag.length > 1 && tag[0] == 'h')
+        .map((tag) => tag[1])
+        .firstOrNull;
+    final result = await _session.queryRelay([
+      NostrFilter(
+        ids: [event.id],
+        kinds: [event.kind],
+        tags: {
+          if (channel != null) '#h': [channel],
+        },
+        since: event.createdAt,
+        until: event.createdAt,
+        limit: 1,
+        extensions: const {'consistency': 'strong'},
+      ),
+    ]);
+    return result.any(
+      (candidate) =>
+          candidate.id == event.id &&
+          candidate.sig == event.sig &&
+          candidate.pubkey == event.pubkey,
+    );
+  }
+
+  Future<NostrEvent> publishExisting(
+    NostrEvent event, {
+    Future<bool> Function()? mayPublish,
+  }) {
+    if (event.pubkey != pubkey) {
+      throw StateError('Queued message belongs to another author.');
+    }
+    return _session.publish(event, mayPublish: mayPublish);
   }
 }
 
@@ -98,6 +148,8 @@ Future<NostrEvent> submitSignedEventOnce({
   int? createdAt,
   Duration timeout = const Duration(seconds: 12),
   DateTime? deadline,
+  bool Function()? mayPublish,
+  RelaySocketFactory socketFactory = RelaySocket.new,
   Map<String, String> headers = const {},
   DiagnosticReporter diagnostics = const NoopDiagnosticReporter(),
 }) async {
@@ -122,14 +174,14 @@ Future<NostrEvent> submitSignedEventOnce({
   var expired = false;
   void fail(Object error) {
     if (result.isCompleted) return;
-    result.completeError(
+    result.completeErrorAt(
       sent ? SignedEventUnacknowledged(error) : error,
       callSite,
     );
   }
 
   late final RelaySocket socket;
-  socket = RelaySocket(
+  socket = socketFactory(
     wsUrl: wsUrl,
     nsec: nsec,
     onMessage: (message) {
@@ -160,12 +212,16 @@ Future<NostrEvent> submitSignedEventOnce({
               operation: DiagnosticOperation.relayRejection,
             );
           }
-          result.completeError(_SignedEventRejection(detail), callSite);
+          result.completeErrorAt(_SignedEventRejection(detail), callSite);
         }
       }
     },
     onConnected: () {
       if (expired || result.isCompleted) return;
+      if (mayPublish?.call() == false) {
+        fail(StateError('Workspace change expired.'));
+        return;
+      }
       sent = true;
       socket.send(['EVENT', event.toJson()]);
     },

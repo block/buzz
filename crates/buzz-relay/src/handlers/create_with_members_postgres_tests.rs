@@ -1,6 +1,7 @@
 //! Postgres-backed tests for starting a channel with its members: a kind:9007
 //! that adds its `p` tags as members, and a creator's retry of it.
 
+use buzz_db::Scope;
 use std::sync::Arc;
 
 use buzz_core::TenantContext;
@@ -50,7 +51,7 @@ async fn roles(
 ) -> Vec<(Vec<u8>, String)> {
     let mut roles: Vec<_> = state
         .db
-        .get_members(tenant.community(), channel_id)
+        .get_members(Scope::Channel(tenant.community(), channel_id))
         .await
         .expect("members")
         .into_iter()
@@ -101,11 +102,14 @@ async fn create_adds_its_p_tags_as_members() {
 
     let notices = state
         .db
-        .query_events(&EventQuery {
-            kinds: Some(vec![buzz_core::kind::KIND_SYSTEM_MESSAGE as i32]),
-            channel_id: Some(channel_id),
-            ..EventQuery::for_community(tenant.community())
-        })
+        .query_events(
+            Scope::Channel(tenant.community(), channel_id),
+            &EventQuery {
+                kinds: Some(vec![buzz_core::kind::KIND_SYSTEM_MESSAGE as i32]),
+                channel_id: Some(channel_id),
+                ..EventQuery::for_community(tenant.community())
+            },
+        )
         .await
         .expect("system messages");
     let joined = notices
@@ -162,7 +166,7 @@ async fn create_respects_the_members_add_policy() {
     }
     assert!(state
         .db
-        .get_channel(tenant.community(), channel_id)
+        .get_channel(Scope::Channel(tenant.community(), channel_id))
         .await
         .is_err());
 }
@@ -234,11 +238,14 @@ async fn resending_a_create_confirms_it() {
     assert_eq!(roles(&state, &tenant, channel_id).await, before);
     let notices = state
         .db
-        .query_events(&EventQuery {
-            kinds: Some(vec![buzz_core::kind::KIND_SYSTEM_MESSAGE as i32]),
-            channel_id: Some(channel_id),
-            ..EventQuery::for_community(tenant.community())
-        })
+        .query_events(
+            Scope::Channel(tenant.community(), channel_id),
+            &EventQuery {
+                kinds: Some(vec![buzz_core::kind::KIND_SYSTEM_MESSAGE as i32]),
+                channel_id: Some(channel_id),
+                ..EventQuery::for_community(tenant.community())
+            },
+        )
         .await
         .expect("system messages");
     assert!(

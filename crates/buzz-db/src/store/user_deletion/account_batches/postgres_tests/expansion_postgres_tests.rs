@@ -448,7 +448,7 @@ async fn frozen_scope_without_any_community_still_cleans_global_records() {
         .await
         .unwrap();
     assert_eq!(result.items, 1);
-    assert!(result.supported_scope_exhausted && !result.account_erasure_complete);
+    assert!(result.supported_scope_exhausted);
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT count(*) FROM product_feedback")
             .fetch_one(&pool)

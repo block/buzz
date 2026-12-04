@@ -655,6 +655,7 @@ mod tests {
         refresh_pool_waiters, LockType, Outcome, PoolAcquireAttempt, PoolOperation,
         ReaderOperation, TransactionOperation, TransactionTimer, WriterOperation,
     };
+    use crate::Scope;
     use metrics_util::debugging::{DebugValue, DebuggingRecorder};
     use std::collections::{BTreeMap, BTreeSet};
     use std::sync::{Arc, Barrier};
@@ -1472,10 +1473,7 @@ mod tests {
             )
             .await
             .expect_err("saturated deletion catalog checkout must time out");
-        assert!(matches!(
-            timeout,
-            crate::DbError::Sqlx(sqlx::Error::PoolTimedOut)
-        ));
+        assert!(matches!(timeout.driver(), Some(sqlx::Error::PoolTimedOut)));
         drop(held);
         db.validate_deletion_serving_catalog_for_readiness(
             tokio::time::Instant::now() + Duration::from_secs(2),
@@ -1609,46 +1607,55 @@ mod tests {
             .get_agent_channel_policy(test_scope, &[15; 32])
             .await;
         let _ = writer_db
-            .get_thread_metadata_by_event(test_scope, &[10; 32])
-            .await;
-        let _ = writer_db.get_thread_summary(test_scope, &[16; 32]).await;
-        let _ = writer_db
-            .get_channel_for_event_write(test_scope, Uuid::new_v4())
+            .get_thread_metadata_by_event(Scope::Community(test_scope), &[10; 32])
             .await;
         let _ = writer_db
-            .get_members_for_event_write(test_scope, Uuid::new_v4())
+            .get_thread_summary(Scope::Community(test_scope), &[16; 32])
             .await;
         let _ = writer_db
-            .get_users_bulk_for_event_write(test_scope, &[vec![11; 32]])
+            .get_channel_for_event_write(Scope::Channel(test_scope, Uuid::new_v4()))
+            .await;
+        let _ = writer_db
+            .get_members_for_event_write(Scope::Channel(test_scope, Uuid::new_v4()))
+            .await;
+        let _ = writer_db
+            .get_users_bulk_for_event_write(Scope::Home(test_scope), &[vec![11; 32]])
             .await;
         let _ = writer_db
             .huddle_started_link_exists_for_event_write(
-                test_scope,
-                Uuid::new_v4(),
+                Scope::Channel(test_scope, Uuid::new_v4()),
                 Uuid::new_v4(),
                 &[12; 32],
             )
             .await;
         let _ = writer_db
-            .huddle_started_link_exists(test_scope, Uuid::new_v4(), Uuid::new_v4(), &[13; 32])
+            .huddle_started_link_exists(
+                Scope::Channel(test_scope, Uuid::new_v4()),
+                Uuid::new_v4(),
+                &[13; 32],
+            )
             .await;
         let _ = writer_db.list_archived(test_scope).await;
         let _ = writer_db
-            .query_events_routed("pool_operation_matrix_writer", &query)
+            .query_events_routed(query.scope(), "pool_operation_matrix_writer", &query)
             .await;
         // The scope is not a live community, so admission rejects it after the
         // writer acquisition has been attributed to `event_write`.
-        let _ = writer_db.begin_event_write_transaction(test_scope).await;
+        let _ = writer_db
+            .begin_event_write_transaction(crate::WriteScope::Community(test_scope))
+            .await;
         let _ = writer_db
             .with_inactive_community_fence(test_scope, |_| ())
             .await;
-        let _ = writer_db.reap_expired_ephemeral_channels().await;
+        let _ = writer_db
+            .reap_expired_ephemeral_channels(Scope::Fleet)
+            .await;
         let deletion_store = writer_db.deletion_store();
         let _ = deletion_store.reap_expired_serving_write_leases(1).await;
         let _ = deletion_store.serving_lease_stats().await;
         let _ = routed_db.is_relay_member(test_scope, &"a".repeat(64)).await;
         let _ = routed_db
-            .query_events_routed("pool_operation_matrix_reader", &query)
+            .query_events_routed(query.scope(), "pool_operation_matrix_reader", &query)
             .await;
         routed_db.refresh_pool_waiter_metrics();
 
@@ -1777,10 +1784,7 @@ mod tests {
             .is_serving_active(test_scope)
             .await
             .expect_err("saturated serving-write gate times out");
-        assert!(matches!(
-            timeout,
-            crate::DbError::Sqlx(sqlx::Error::PoolTimedOut)
-        ));
+        assert!(matches!(timeout.driver(), Some(sqlx::Error::PoolTimedOut)));
         drop(held);
 
         assert!(store

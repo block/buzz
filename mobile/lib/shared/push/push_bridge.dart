@@ -11,6 +11,7 @@ import '../relay/relay_provider.dart';
 import 'android_push_authority.dart';
 import 'android_push_gateway.dart';
 import 'android_push_keystore.dart';
+import 'push_lease_revocation_outbox.dart' show canonicalBuzzPushRelayOrigin;
 import 'push_snapshot.dart';
 
 const _channel = MethodChannel('buzz/push');
@@ -422,8 +423,14 @@ bool _wanted() => true;
 /// and accepted relay lease remain reusable and their generations do not move.
 ///
 /// On Android the grant comes from the Dart-side [AndroidPushAuthority], which
-/// needs the relay's [relayOrigin] and push key [relayPubkey] from its
-/// descriptor, where iOS native code fetches them itself.
+/// needs the relay's push key [relayPubkey] and metadata key
+/// [relayMetadataPubkey] (null when it advertises none) from its descriptor,
+/// where iOS native code fetches them itself. The metadata key is what the
+/// background wake trusts for channel titles. As on iOS, the state is kept
+/// under the origin of [relayUrl], the relay the phone is configured for, not
+/// the origin the relay advertises: one relay can't name another's origin and
+/// change what is trusted for it. A [relayUrl] with no such origin (a path,
+/// say) fails.
 ///
 /// [desiredRelays] (Android) are the relay origins whose push is on, which
 /// enrollment uses to revoke delegations no relay points at any more.
@@ -434,8 +441,8 @@ Future<BuzzPushEndpointGrant?> enrollBuzzPush(
   String relayUrl,
   String gatewayUrl, {
   List<Community>? communitiesForSnapshotRefresh,
-  String? relayOrigin,
   String? relayPubkey,
+  String? relayMetadataPubkey,
   Set<String> Function()? desiredRelays,
   bool Function() stillWanted = _wanted,
   DiagnosticReporter diagnostics = const NoopDiagnosticReporter(),
@@ -443,17 +450,16 @@ Future<BuzzPushEndpointGrant?> enrollBuzzPush(
   final BuzzPushEndpointGrant grant;
   if (defaultTargetPlatform == TargetPlatform.android) {
     final token = fcmDeviceToken.value;
-    if (token == null ||
-        relayOrigin == null ||
-        relayPubkey == null ||
-        desiredRelays == null) {
+    if (token == null || relayPubkey == null || desiredRelays == null) {
       throw StateError('Android push enrollment needs a token and a relay.');
     }
+    final relayOrigin = canonicalBuzzPushRelayOrigin(relayUrl);
     final AndroidPushGrant? enrolled;
     try {
       enrolled = await _androidPushAuthority.enroll(
         relayOrigin: relayOrigin,
         relayPubkey: relayPubkey,
+        relayMetadataPubkey: relayMetadataPubkey,
         endpoint: token,
         stillWanted: stillWanted,
         desiredRelays: desiredRelays,

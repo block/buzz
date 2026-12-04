@@ -21,12 +21,16 @@
 //! The shared [`RedisConnection`] handles all other commands.
 //! Lagged receivers get `RecvError::Lagged`.
 
+// Test code may use the production bans in clippy.toml.
+#![cfg_attr(test, allow(clippy::disallowed_methods, clippy::disallowed_macros))]
+
 /// Cross-pod cache-key invalidation over Redis pub/sub.
 pub mod cache_invalidation;
 /// Cross-pod connection-control commands over Redis pub/sub.
 pub mod conn_control;
 /// The shared Redis command connection.
 pub mod connection;
+mod keepalive;
 pub use connection::{
     redis_connection, RedisConnection, REDIS_CONNECT_TIMEOUT, REDIS_RESPONSE_TIMEOUT,
 };

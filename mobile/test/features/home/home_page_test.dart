@@ -293,7 +293,18 @@ void main() {
         ),
         findsOneWidget,
       );
+      final scrolled = tester
+          .state<ScrollableState>(scrollable)
+          .position
+          .pixels;
       tester.view.physicalSize = const Size(466, 678);
+      await tester.pumpAndSettle();
+      // Folding keeps the list mounted, so it stays where it was scrolled.
+      expect(
+        tester.state<ScrollableState>(scrollable).position.pixels,
+        scrolled,
+      );
+      await tester.drag(scrollable, const Offset(0, 400));
       await tester.pumpAndSettle();
       expect(tester.widget<FrostedAppBar>(bar).nativeLargeTitle, isTrue);
       expect(
@@ -672,7 +683,9 @@ void main() {
       await tester.pumpWidget(const SizedBox());
       await bestieUpdates.close();
     });
-    bestieUpdates.add(bestie);
+    // Until the Bestie read succeeds, the menu still offers New chat and
+    // New DM.
+    bestieUpdates.addError(StateError('Bestie read failed'));
     ValueNotifier<VoidCallback?>? chat;
     var homeBuilds = 0;
     var created = 0;
@@ -687,6 +700,11 @@ void main() {
         },
       ),
     );
+    await tester.pumpAndSettle();
+    expect(published, [
+      ['New chat', 'New DM'],
+    ]);
+    bestieUpdates.add(bestie);
     await tester.pumpAndSettle();
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
     // A tap that launched the app waits for its destination to be ready.

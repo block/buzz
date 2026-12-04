@@ -16,7 +16,7 @@ use uuid::Uuid;
 
 use crate::channel::ChannelRecord;
 use crate::error::{DbError, Result};
-use crate::{AdmittedTx, Db};
+use crate::{CommunityTx, Db, Scope};
 use buzz_core::CommunityId;
 use buzz_datastore_tracing::datastore_span;
 
@@ -1178,7 +1178,7 @@ pub async fn unhide_dm(
 /// a channel settings write before the channel row, so the message takes it
 /// before both.
 pub async fn lock_dm_for_unhide(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     channel_id: Uuid,
     author: &[u8],
 ) -> Result<bool> {
@@ -1209,7 +1209,7 @@ pub async fn lock_dm_for_unhide(
 /// someone else resurfaces a hidden DM, as a re-open does. The rows are
 /// locked in pubkey order, so concurrent messages cannot deadlock on them.
 pub async fn unhide_dm_for_recipients(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     channel_id: Uuid,
     author: &[u8],
 ) -> Result<Vec<Vec<u8>>> {
@@ -1251,7 +1251,7 @@ pub struct DmVisibilityState {
 /// snapshot writer takes this lock before it reads, so an older hidden set can
 /// never replace a newer one.
 pub async fn lock_dm_visibility(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     relay_pubkey: &[u8],
     viewer: &[u8],
 ) -> Result<DmVisibilityState> {
@@ -1383,25 +1383,31 @@ fn row_to_channel_record(row: sqlx::postgres::PgRow) -> Result<ChannelRecord> {
 
 impl Db {
     /// Find an existing DM by its participant hash.
+    ///
+    /// Scope: [`Scope::Home`]: the hash is unique across the community.
     #[datastore_span(name = "find_dm_by_participants", system = "postgresql")]
     pub async fn find_dm_by_participants(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         participant_hash: &[u8],
     ) -> Result<Option<ChannelRecord>> {
+        let community_id = scope.home_key()?;
         crate::dm::find_dm_by_participants(&self.pool, community_id, participant_hash).await
     }
 
     /// Create or return an existing DM channel.
+    ///
+    /// Scope: [`Scope::Home`]: the channel id is made here.
     #[datastore_span(name = "create_dm", system = "postgresql")]
     pub async fn create_dm(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         participants: &[&[u8]],
         created_by: &[u8],
         by_people: bool,
         policy: AgentAddPolicy<'_>,
     ) -> Result<(ChannelRecord, bool)> {
+        let community_id = scope.home_key()?;
         crate::dm::create_dm(
             &self.pool,
             community_id,
@@ -1414,38 +1420,48 @@ impl Db {
     }
 
     /// Create or reuse a DM without unhiding it; true only for the creator.
+    ///
+    /// Scope: [`Scope::Home`]: the channel id is made here.
     #[datastore_span(name = "create_dm_if_missing", system = "postgresql")]
     pub async fn create_dm_if_missing(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         participants: &[&[u8]],
         created_by: &[u8],
     ) -> Result<(ChannelRecord, bool)> {
+        let community_id = scope.home_key()?;
         crate::dm::create_dm_if_missing(&self.pool, community_id, participants, created_by).await
     }
 
     /// List all DMs for a user.
+    ///
+    /// Scope: [`Scope::User`]. A cross-scope read: it reads the user's
+    /// memberships in every DM channel.
     #[datastore_span(name = "list_dms_for_user", system = "postgresql")]
     pub async fn list_dms_for_user(
         &self,
-        community_id: CommunityId,
-        pubkey: &[u8],
+        scope: Scope,
         limit: u32,
         cursor: Option<Uuid>,
     ) -> Result<Vec<DmRecord>> {
-        crate::dm::list_dms_for_user(&self.pool, community_id, pubkey, limit, cursor).await
+        let (community_id, pubkey) = scope.user_key()?;
+        let pubkey = pubkey.to_bytes();
+        crate::dm::list_dms_for_user(&self.pool, community_id, &pubkey, limit, cursor).await
     }
 
     /// Open or retrieve a DM for the given participants.
+    ///
+    /// Scope: [`Scope::Home`]: the DM is found by its participants or made here.
     #[datastore_span(name = "open_dm", system = "postgresql")]
     pub async fn open_dm(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         pubkeys: &[&[u8]],
         created_by: &[u8],
         by_people: bool,
         policy: AgentAddPolicy<'_>,
     ) -> Result<(ChannelRecord, bool)> {
+        let community_id = scope.home_key()?;
         crate::dm::open_dm(
             &self.pool,
             community_id,
@@ -1458,16 +1474,18 @@ impl Db {
     }
 
     /// Add members to a DM in place, keeping its history.
+    ///
+    /// Scope: [`Scope::Channel`].
     #[datastore_span(name = "grow_dm", system = "postgresql")]
     pub async fn grow_dm(
         &self,
-        community_id: CommunityId,
-        channel_id: Uuid,
+        scope: Scope,
         actor: &[u8],
         additions: &[&[u8]],
         policy: AgentAddPolicy<'_>,
         mode: DmGrowMode,
     ) -> Result<DmGrowth> {
+        let (community_id, channel_id) = scope.channel_key()?;
         crate::dm::grow_dm(
             &self.pool,
             community_id,
@@ -1482,16 +1500,18 @@ impl Db {
 
     /// Start a DM of everyone in a DM plus `additions`, without its history,
     /// or return the DM they already have.
+    ///
+    /// Scope: [`Scope::Channel`] naming the source DM. The new DM is made here.
     #[datastore_span(name = "fork_dm", system = "postgresql")]
     pub async fn fork_dm(
         &self,
-        community_id: CommunityId,
-        source: Uuid,
+        scope: Scope,
         actor: &[u8],
         additions: &[&[u8]],
         by_people: bool,
         policy: AgentAddPolicy<'_>,
     ) -> Result<(ChannelRecord, bool, Vec<Vec<u8>>)> {
+        let (community_id, source) = scope.channel_key()?;
         crate::dm::fork_dm(
             &self.pool,
             community_id,
@@ -1508,35 +1528,32 @@ impl Db {
     ///
     /// The DM is not deleted — it can be restored by opening a new DM with
     /// the same participants.
+    ///
+    /// Scope: [`Scope::Channel`].
     #[datastore_span(name = "hide_dm", system = "postgresql")]
-    pub async fn hide_dm(
-        &self,
-        community_id: CommunityId,
-        channel_id: Uuid,
-        pubkey: &[u8],
-    ) -> Result<()> {
+    pub async fn hide_dm(&self, scope: Scope, pubkey: &[u8]) -> Result<()> {
+        let (community_id, channel_id) = scope.channel_key()?;
         crate::dm::hide_dm(&self.pool, community_id, channel_id, pubkey).await
     }
 
     /// Unhide a DM channel for a specific user.
+    ///
+    /// Scope: [`Scope::Channel`].
     #[datastore_span(name = "unhide_dm", system = "postgresql")]
-    pub async fn unhide_dm(
-        &self,
-        community_id: CommunityId,
-        channel_id: Uuid,
-        pubkey: &[u8],
-    ) -> Result<()> {
+    pub async fn unhide_dm(&self, scope: Scope, pubkey: &[u8]) -> Result<()> {
+        let (community_id, channel_id) = scope.channel_key()?;
         crate::dm::unhide_dm(&self.pool, community_id, channel_id, pubkey).await
     }
 
     /// List the channel IDs of all DMs the given user currently has hidden.
+    ///
+    /// Scope: [`Scope::User`]. A cross-scope read: it reads the user's
+    /// memberships in every DM channel.
     #[datastore_span(name = "list_hidden_dms", system = "postgresql")]
-    pub async fn list_hidden_dms(
-        &self,
-        community_id: CommunityId,
-        pubkey: &[u8],
-    ) -> Result<Vec<Uuid>> {
-        crate::dm::list_hidden_dms(&self.pool, community_id, pubkey).await
+    pub async fn list_hidden_dms(&self, scope: Scope) -> Result<Vec<Uuid>> {
+        let (community_id, pubkey) = scope.user_key()?;
+        let pubkey = pubkey.to_bytes();
+        crate::dm::list_hidden_dms(&self.pool, community_id, &pubkey).await
     }
 }
 

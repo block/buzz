@@ -41,7 +41,8 @@ class ChannelMemberProfileActions extends HookConsumerWidget {
     final target = pubkey.toLowerCase();
     final isDm = currentChannel.isDm;
 
-    // A DM has no admins: its owner may only remove their own agent.
+    // A DM has no admins: any person in it may remove any agent, but no one
+    // may remove a person.
     ChannelMember? manageableMember(
       AsyncValue<List<ChannelMember>> snapshot,
       String? currentActor,
@@ -64,7 +65,10 @@ class ChannelMemberProfileActions extends HookConsumerWidget {
           .firstOrNull;
       if (member == null) return null;
       if (current.isDm) {
-        return sources.factFor(target)?.ownerPubkey == currentActor
+        final targetIsAgent = sources.factFor(target)?.ownerPubkey != null;
+        final viewerIsAgent =
+            sources.factFor(currentActor)?.ownerPubkey != null;
+        return viewer != null && targetIsAgent && !viewerIsAgent
             ? member
             : null;
       }
@@ -121,9 +125,9 @@ class ChannelMemberProfileActions extends HookConsumerWidget {
               .labelFor(target);
           final confirmed = await showDestructiveConfirmation(
             context: context,
-            title: isDm ? 'Remove from DM?' : 'Remove from channel?',
+            title: 'Remove from conversation?',
             message: isDm
-                ? 'Remove $label from this DM?'
+                ? 'Remove $label from this conversation?'
                 : 'Remove $label from ${currentChannel.name}?',
             confirmLabel: 'Remove',
           );
@@ -159,13 +163,13 @@ class ChannelMemberProfileActions extends HookConsumerWidget {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        AppListCard(
+        AppListCard.sheet(
           horizontalPadding: 0,
           children: [
             if (!isDm && member.role != 'admin')
               AppListRow(
                 icon: BuzzIcons.shieldCheck,
-                title: 'Make channel admin',
+                title: 'Make conversation admin',
                 onTap: busy.value ? null : () => perform(role: 'admin'),
               ),
             if (!isDm && (member.role == 'admin' || member.role == 'guest'))
@@ -178,7 +182,7 @@ class ChannelMemberProfileActions extends HookConsumerWidget {
               ),
             AppListRow(
               icon: BuzzIcons.userMinus,
-              title: isDm ? 'Remove from DM' : 'Remove from channel',
+              title: 'Remove from conversation',
               titleColor: context.colors.error,
               onTap: busy.value ? null : () => perform(),
             ),
@@ -187,7 +191,7 @@ class ChannelMemberProfileActions extends HookConsumerWidget {
         if (busy.value)
           Semantics(
             liveRegion: true,
-            label: 'Updating channel member',
+            label: 'Updating member',
             child: const ExcludeSemantics(
               child: Center(child: Text('Updating…')),
             ),

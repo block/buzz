@@ -38,7 +38,7 @@ class _CommunityMenuSheet extends StatelessWidget {
           children: [
             if (appearancePageBuilder != null ||
                 (canInvite && invitePageBuilder != null))
-              AppListCard(
+              AppListCard.sheet(
                 label: 'Community settings',
                 children: [
                   if (canInvite && invitePageBuilder != null)
@@ -59,7 +59,7 @@ class _CommunityMenuSheet extends StatelessWidget {
               ),
             // An internal build reaches only its organization's community.
             if (!OrganizationEnvironment.enabled)
-              AppListCard(
+              AppListCard.sheet(
                 children: [
                   AppListRow(
                     key: const Key('community-menu-switch'),
@@ -98,14 +98,21 @@ Future<void> _confirmRemoveCommunity(
               knownCommunityAddress(item.relayUrl) ==
                   knownCommunityAddress(community.relayUrl),
         );
+    final warn = await ref
+        .read(textOutboxStoreProvider)
+        .shouldWarnBeforeRemoval(communityId: community.id);
+    if (!context.mounted) return;
+    final message = subject == null
+        ? 'Are you sure you want to remove “${community.pickerName}”? You can pair with it again later.'
+        : retainsDestination
+        ? 'Remove this identity for “${community.pickerName}” from this device? Another saved identity still uses this community, so it stays in your account list.'
+        : 'Remove “${community.pickerName}” from this device and request removal from your Builder Lab community list? Account removal syncs when connected.';
     final confirmed = await showDestructiveConfirmation(
       context: context,
       title: 'Remove community?',
-      message: subject == null
-          ? 'Are you sure you want to remove “${community.pickerName}”? You can pair with it again later.'
-          : retainsDestination
-          ? 'Remove this identity for “${community.pickerName}” from this device? Another saved identity still uses this community, so it stays in your account list.'
-          : 'Remove “${community.pickerName}” from this device and request removal from your Builder Lab community list? Account removal syncs when connected.',
+      message:
+          message +
+          (warn ? ' Any saved unsent messages here will be discarded.' : ''),
       confirmLabel: 'Remove',
     );
     if (!confirmed ||

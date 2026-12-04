@@ -1,7 +1,7 @@
+import 'text_outbox_provider.dart';
+import 'text_outbox_rows.dart';
 import 'message_author_visibility.dart';
-
 import 'package:buzz/shared/widgets/adaptive_conversation_pane.dart';
-
 import 'message_swipe_reply.dart';
 import '../../shared/widgets/ios_scroll_to_top.dart';
 import 'message_footer_layout.dart';
@@ -47,6 +47,7 @@ import 'channel_ids_by_name_provider.dart';
 import 'channels_provider.dart';
 import 'compose_bar.dart';
 import 'composer_dock_size_reporter.dart';
+import 'composer_geometry.dart';
 import 'date_formatters.dart';
 import 'dm_channel_labels.dart';
 import 'day_divider.dart';
@@ -83,6 +84,7 @@ part 'thread_detail_page/tail_alignment.dart';
 part 'thread_detail_page/thread_message.dart';
 part 'thread_detail_page/avatar.dart';
 part 'thread_detail_page/app_bar.dart';
+part 'thread_detail_page/composer.dart';
 
 const _landingHighlightDuration = Duration(seconds: 3);
 const _landingHighlightDelay = Duration(milliseconds: 50);
@@ -139,11 +141,12 @@ class ThreadDetailPage extends HookConsumerWidget {
           ? appView.viewInsets.bottom / appView.devicePixelRatio
           : 0.0,
     );
+    final shown = TickerMode.valuesOf(context).enabled;
     useEffect(() {
+      if (!shown) return null;
       final session = ref.read(relaySessionProvider.notifier);
       return session.registerVisibleChannel(channelId);
-    }, [channelId]);
-    final sendMessage = ref.read(sendMessageProvider);
+    }, [channelId, shown]);
     final localSendAnimations = ref.watch(
       localMessageSendAnimationProvider(channelId),
     );
@@ -754,20 +757,24 @@ class ThreadDetailPage extends HookConsumerWidget {
         headHeight.value,
       ],
     );
-    // Reading starts once the thread holds still for the dwell while this
-    // page is in front and the app is in use.
     final appInUse = isAppInUse(useAppLifecycleState());
     final readStateReady = ref.watch(
       readStateProvider.select((state) => state.isReady),
     );
+    final route = ModalRoute.of(context);
+    final pageReadable =
+        threadViewportVisible && !accessDenied && readStateReady && appInUse;
     final readingActive =
-        threadViewportVisible &&
-        !accessDenied &&
-        readStateReady &&
-        appInUse &&
-        (ModalRoute.of(context)?.isCurrent ?? true) &&
+        pageReadable &&
+        (route?.isCurrent ?? true) &&
         ConversationPaneScope.isActiveOf(context);
-    final clearCovered = useClearsCoveredUnread(ref, active: readingActive);
+    // The page's own message actions sheet leaves its rows shown, so a mark
+    // unread made from it holds after it closes.
+    final clearCovered = useClearsCoveredUnread(
+      ref,
+      active:
+          readingActive || (pageReadable && isMessageActionsSheetOpen(route)),
+    );
     void readVisibleReplies() {
       final readState = ref.read(readStateProvider);
       if (!context.mounted ||
@@ -997,6 +1004,7 @@ class ThreadDetailPage extends HookConsumerWidget {
     final channelNamesMap = ref.watch(channelIdsByNameProvider);
 
     return FrostedScaffold(
+      yieldHeaderToLandscapeKeyboard: true,
       foreground: threadViewportVisible
           ? Stack(
               children: [
@@ -1125,6 +1133,13 @@ class ThreadDetailPage extends HookConsumerWidget {
                   ),
                 ),
               ),
+              if (!canReply || accessDenied)
+                _ThreadOutbox(
+                  channelId: channelId,
+                  parentId: threadHead.id,
+                  visibleEventIds: replies.map((reply) => reply.id),
+                  atBottom: true,
+                ),
             ],
           ),
           if (canReply && !accessDenied)
@@ -1137,36 +1152,20 @@ class ThreadDetailPage extends HookConsumerWidget {
                   child: Column(
                     mainAxisSize: MainAxisSize.min,
                     children: [
-                      ComposeBar(
+                      _ThreadComposer(
                         channelId: channelId,
+                        channel: channel,
+                        head: threadHead,
+                        effectiveRootId: effectiveRootId,
                         focusNode: composerFocusNode,
                         onFocusRestorerChanged: (restoreFocus) =>
                             restoreComposerFocus.value = restoreFocus,
-                        hintText: 'Reply in thread\u2026',
-                        threadHeadId: threadHead.id,
-                        rootId: effectiveRootId,
-                        prefillScopeMessages: channel?.isDm ?? true
-                            ? null
-                            : [
-                                if (!liveDeletionHidesHead && liveHead != null)
-                                  liveHead,
-                                ...replies,
-                              ],
                         onFocusRequested: followThreadTailFromComposer,
-                        onSend:
-                            (
-                              content,
-                              mentionPubkeys, {
-                              mediaTags = const <List<String>>[],
-                            }) => sendMessage.call(
-                              channelId: channelId,
-                              content: content,
-                              mentionPubkeys: mentionPubkeys,
-                              channel: channel,
-                              parentEventId: threadHead.id,
-                              rootEventId: effectiveRootId,
-                              mediaTags: mediaTags,
-                            ),
+                        prefillScopeMessages: [
+                          if (!liveDeletionHidesHead && liveHead != null)
+                            liveHead,
+                          ...replies,
+                        ],
                       ),
                     ],
                   ),

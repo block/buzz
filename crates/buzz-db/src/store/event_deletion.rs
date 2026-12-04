@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 use crate::{
     error::{DbError, Result},
-    AdmittedTx,
+    CommunityTx,
 };
 
 /// SQL predicate over an `events` row for a conforming NIP-RS read-state
@@ -140,7 +140,7 @@ pub async fn soft_delete_by_coordinate(
         .ok_or(DbError::InvalidTimestamp(deletion_created_at_secs))?;
     let mut tx = crate::begin_community_event_write_transaction(
         pool,
-        community_id,
+        crate::WriteScope::Community(community_id),
         crate::observability::WriterOperation::EventWrite,
     )
     .await?;
@@ -177,7 +177,7 @@ pub(crate) enum CoordinateRemoval {
 ///
 /// Returns `true` if any row was removed.
 pub(crate) async fn remove_coordinate_versions_in_tx(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     kind: i32,
     pubkey: &[u8],
     d_tag: &str,
@@ -308,7 +308,7 @@ enum RetentionFreeTarget<'a> {
 /// purged here or left live, never soft-deleted. Returns the number of events
 /// removed.
 async fn purge_retention_free_events(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     target: RetentionFreeTarget<'_>,
 ) -> Result<u64> {
     let community_id = tx.community();
@@ -383,7 +383,7 @@ pub async fn soft_delete_event_and_update_thread(
 ) -> Result<bool> {
     let mut tx = crate::begin_community_event_write_transaction(
         pool,
-        community_id,
+        crate::WriteScope::Community(community_id),
         crate::observability::WriterOperation::EventWrite,
     )
     .await?;
@@ -410,7 +410,7 @@ pub async fn soft_delete_event_and_update_thread(
 /// caller passes it to [`crate::pins::unpin_deleted_messages`] once it has
 /// deleted every target.
 pub(crate) async fn soft_delete_event_and_update_thread_in_tx(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     event_id: &[u8],
     created_at: Option<DateTime<Utc>>,
     parent_event_id: Option<&[u8]>,
@@ -500,6 +500,7 @@ pub(crate) async fn soft_delete_event_and_update_thread_in_tx(
     let deleted = purged > 0 || result.rows_affected() > 0;
 
     if deleted {
+        crate::search_outbox::enqueue_in_transaction(tx, event_id, created_at, kind).await?;
         sqlx::query("UPDATE artifact_heads SET modified_at=clock_timestamp() WHERE community_id=$1 AND artifact_id=(SELECT artifact_id FROM artifact_revisions WHERE community_id=$1 AND event_id=$2) AND event_id=$2")
             .bind(community_id.as_uuid()).bind(event_id).execute(tx.conn()).await?;
         if let Some(pid) = parent_event_id {

@@ -39,13 +39,14 @@ final class ProfileSetupRecoveryTests: XCTestCase {
   @MainActor
   func testStatusFormPresetsCustomExpirationClearAndRailActions() throws {
     var values: [[String: Any]] = []
+    var finishChoice: (((String, UIImage?)?) -> Void)?
     var cancelled = false
     let expiration = Date().addingTimeInterval(172800)
     let editor = NativeStatusEditorViewController(
       configuration: ["text": "", "emoji": "", "duration": 0,
                       "expiresAt": expiration.timeIntervalSince1970,
                       "hasExistingStatus": true],
-      onChooseEmoji: { $0(":buzz:") },
+      onChooseEmoji: { finishChoice = $0 },
       onCancel: { cancelled = true }, onSet: { values.append($0) })
     let navigation = UINavigationController(rootViewController: editor)
     navigation.loadViewIfNeeded()
@@ -70,10 +71,24 @@ final class ProfileSetupRecoveryTests: XCTestCase {
     editor.tableView(editor.tableView, didSelectRowAt: IndexPath(row: 0, section: 2))
     XCTAssertTrue(submit.isEnabled)
     XCTAssertEqual(editor.statusField.text, "In a meeting")
-    let emojiCell = editor.tableView(editor.tableView, cellForRowAt: IndexPath(row: 1, section: 0))
-    let chooseEmoji = try XCTUnwrap(descendants(emojiCell).compactMap { $0 as? UIButton }.first { $0.title(for: .normal) == "Choose emoji" })
+    XCTAssertEqual(editor.tableView(editor.tableView, numberOfRowsInSection: 0), 1)
+    let emojiCell = editor.tableView(editor.tableView, cellForRowAt: IndexPath(row: 0, section: 0))
+    XCTAssertTrue(editor.statusField.isDescendant(of: emojiCell))
+    let chooseEmoji = try XCTUnwrap(descendants(emojiCell).compactMap { $0 as? UIButton }.first { $0.accessibilityLabel == "Choose status emoji" })
     chooseEmoji.sendActions(for: .touchUpInside)
-    XCTAssertEqual(editor.emojiField.text, ":buzz:")
+    let spinner = try XCTUnwrap(descendants(chooseEmoji).compactMap { $0 as? UIActivityIndicatorView }.first)
+    XCTAssertTrue(spinner.isAnimating)
+    finishChoice?((":buzz:", nil))
+    XCTAssertFalse(spinner.isAnimating)
+    XCTAssertNotNil(chooseEmoji.image(for: .normal))
+    XCTAssertNil(chooseEmoji.title(for: .normal))
+    XCTAssertTrue(chooseEmoji.menu?.children.contains { $0.title == "Type or paste emoji" } == true)
+    editor.statusField.font = .preferredFont(forTextStyle: .body, compatibleWith:
+      UITraitCollection(preferredContentSizeCategory: .accessibilityExtraExtraExtraLarge))
+    let rowHeight = editor.tableView(editor.tableView, heightForRowAt: IndexPath(row: 0, section: 0))
+    XCTAssertGreaterThan(rowHeight, 52)
+    XCTAssertGreaterThanOrEqual(rowHeight, editor.statusField.intrinsicContentSize.height)
+    XCTAssertEqual(chooseEmoji.accessibilityValue, ":buzz:")
     UIApplication.shared.sendAction(try XCTUnwrap(submit.action), to: submit.target, from: submit, for: nil)
     XCTAssertEqual(values.last?["text"] as? String, "In a meeting")
     XCTAssertEqual(values.last?["emoji"] as? String, ":buzz:")

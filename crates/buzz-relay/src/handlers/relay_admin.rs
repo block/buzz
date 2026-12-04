@@ -522,6 +522,7 @@ async fn execute_relay_admin_command(
 #[cfg(test)]
 mod postgres_tests {
     use super::*;
+    use buzz_db::Scope;
     use nostr::{EventBuilder, Keys, Kind, Tag};
 
     /// The vulnerability this file's ban gate closes: `ingest_event` exempts
@@ -771,9 +772,9 @@ mod postgres_tests {
                 .await
                 .expect("pubsub manager"),
         );
-        let audit = buzz_audit::AuditService::new(pool.clone());
+        let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
         let auth = buzz_auth::AuthService::new(config.auth.clone());
-        let search = buzz_search::SearchService::new(pool.clone());
+        let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),
             buzz_workflow::WorkflowConfig::default(),
@@ -1148,7 +1149,7 @@ mod postgres_tests {
                     roles.push(
                         state
                             .db
-                            .get_member_role(community, channel_id, &pubkey)
+                            .get_member_role(Scope::Channel(community, channel_id), &pubkey)
                             .await
                             .expect("member role"),
                     );
@@ -1163,12 +1164,17 @@ mod postgres_tests {
             async move {
                 state
                     .db
-                    .count_events(&buzz_db::EventQuery {
-                        kinds: Some(vec![buzz_core::kind::KIND_MEMBER_ADDED_NOTIFICATION as i32]),
-                        p_tag_hex: Some(target_hex),
-                        global_only: true,
-                        ..buzz_db::EventQuery::for_community(community)
-                    })
+                    .count_events(
+                        Scope::Home(community),
+                        &buzz_db::EventQuery {
+                            kinds: Some(vec![
+                                buzz_core::kind::KIND_MEMBER_ADDED_NOTIFICATION as i32,
+                            ]),
+                            p_tag_hex: Some(target_hex),
+                            global_only: true,
+                            ..buzz_db::EventQuery::for_community(community)
+                        },
+                    )
                     .await
                     .expect("count 44100")
             }

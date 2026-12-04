@@ -16,8 +16,28 @@ import 'frosted_scroll_under_scope.dart';
 /// floating above it. The body is responsible for adding its own top spacing
 /// using [frostedAppBarHeight] so content starts below the bar.
 class FrostedScaffold extends HookWidget {
+  static double visibleHeaderHeightOf(BuildContext context) {
+    final scope = context
+        .dependOnInheritedWidgetOfExactType<_HeaderVisibility>();
+    if (scope == null || scope.hidden) return 0;
+    final bar = scope.bar;
+    return frostedAppBarHeight(
+      context,
+      bottomHeight: bar.bottomHeight,
+      titleStyle: bar.titleStyle,
+      titleContentHeight: bar.titleContentHeight,
+      nativeLargeTitle: bar.nativeLargeTitle,
+      useNativeNavigation: bar.useNativeNavigation,
+      alignWithStatusRegion: bar.alignWithStatusRegion,
+    );
+  }
+
   /// The frosted app bar displayed at the top of the screen.
   final FrostedAppBar appBar;
+
+  /// Keeps header overlays mounted but out of the way while editing on a
+  /// landscape iPhone.
+  final bool yieldHeaderToLandscapeKeyboard;
 
   /// The primary content of the scaffold. Must handle its own top spacing
   /// using [frostedAppBarHeight] — the scaffold does NOT add automatic padding.
@@ -56,6 +76,7 @@ class FrostedScaffold extends HookWidget {
   const FrostedScaffold({
     super.key,
     required this.appBar,
+    this.yieldHeaderToLandscapeKeyboard = false,
     required this.body,
     this.foreground,
     this.floatingActionButton,
@@ -245,11 +266,25 @@ class FrostedScaffold extends HookWidget {
         ),
       ),
     );
-    if (!useUtilitySurfaceTheme) return scaffold;
-    return Theme(
-      data: utilitySurfaceThemeData(Theme.of(context)),
-      child: scaffold,
-    );
+    final page = defaultTargetPlatform == TargetPlatform.iOS
+        ? Builder(
+            builder: (context) {
+              // Read the route's insets before Scaffold consumes them for its body.
+              final size = MediaQuery.sizeOf(context);
+              final keyboard =
+                  yieldHeaderToLandscapeKeyboard && size.width > size.height
+                  ? MediaQuery.viewInsetsOf(context).bottom
+                  : 0.0;
+              return _HeaderVisibility(
+                bar: appBar,
+                hidden: keyboard > 0 && size.height - keyboard < 260,
+                child: scaffold,
+              );
+            },
+          )
+        : scaffold;
+    if (!useUtilitySurfaceTheme) return page;
+    return Theme(data: utilitySurfaceThemeData(Theme.of(context)), child: page);
   }
 
   List<Widget> _stackChildren(
@@ -295,9 +330,7 @@ class FrostedScaffold extends HookWidget {
     // only samples pixels that were already painted behind it. This is the
     // same composition as channel navigation, so top-level headers blur their
     // content rather than only the fixed gradient.
-    return [
-      ...backdrop,
-      Padding(padding: bodyInsets, child: bodyMotion),
+    final overlays = <Widget>[
       appBar,
       if (foreground != null)
         Positioned.fill(
@@ -307,7 +340,41 @@ class FrostedScaffold extends HookWidget {
           ),
         ),
     ];
+    return [
+      ...backdrop,
+      Padding(padding: bodyInsets, child: bodyMotion),
+      if (defaultTargetPlatform == TargetPlatform.iOS)
+        Positioned.fill(
+          child: Builder(
+            builder: (context) {
+              final visibility = context
+                  .dependOnInheritedWidgetOfExactType<_HeaderVisibility>()!;
+              return Offstage(
+                offstage: visibility.hidden,
+                child: Stack(children: overlays),
+              );
+            },
+          ),
+        )
+      else
+        ...overlays,
+    ];
   }
+}
+
+class _HeaderVisibility extends InheritedWidget {
+  final FrostedAppBar bar;
+  const _HeaderVisibility({
+    required this.bar,
+    required this.hidden,
+    required super.child,
+  });
+
+  final bool hidden;
+
+  @override
+  bool updateShouldNotify(_HeaderVisibility oldWidget) =>
+      oldWidget.hidden != hidden || oldWidget.bar != bar;
 }
 
 class _PinnedGradientBackground extends StatelessWidget {

@@ -1,6 +1,8 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:math';
+import 'dart:io' show SocketException;
+import 'package:http/http.dart' as http;
 
 import 'package:flutter/foundation.dart';
 import 'package:nostr/nostr.dart' as nostr;
@@ -13,6 +15,9 @@ import '../../../shared/relay/relay.dart';
 import '../../../shared/read_state/read_state_time.dart';
 import 'channel_sections_storage.dart';
 import 'workspace_layout.dart';
+import '../../../shared/me/me_groups.dart';
+
+part 'workspace_filing_sync.dart';
 
 const _uuid = Uuid();
 
@@ -27,7 +32,8 @@ class ChannelSectionsCrypto {
     return getConversationKey(privkeyHex, pubkey);
   }
 
-  String encrypt(String plaintext) => nip44Encrypt(_conversationKey, plaintext);
+  String encrypt(String plaintext, {int maxBytes = 65535}) =>
+      nip44Encrypt(_conversationKey, plaintext, maxBytes: maxBytes);
 
   String decrypt(String ciphertext) =>
       nip44Decrypt(_conversationKey, ciphertext);
@@ -52,7 +58,13 @@ class ChannelSectionsManager {
 
   /// Desktop's unified layout head. Once one exists, desktop no longer reads
   /// `channel-sections` edits, so this manager stops making them.
+  Future<void> _filing = Future.value();
+  Timer? _filingRetry;
+  final _backgroundFilings = <String>{};
+  final filingErrors = <String, String>{};
+  final SharedPreferences _prefs;
   WorkspaceRecord? _workspace;
+  String? _workspacePlaintext;
   int _workspaceCreatedAt = 0;
   String _workspaceEventId = '';
   Timer? _publishDebounce;
@@ -85,7 +97,8 @@ class ChannelSectionsManager {
     required VoidCallback onChanged,
     @visibleForTesting
     Duration startupRetryBaseDelay = const Duration(seconds: 2),
-  }) : _storage = ChannelSectionsStorage(prefs),
+  }) : _prefs = prefs,
+       _storage = ChannelSectionsStorage(prefs),
        _crypto = crypto,
        _relaySession = relaySession,
        _signedEventRelay = signedEventRelay,
@@ -98,6 +111,7 @@ class ChannelSectionsManager {
     if (cached != null) {
       try {
         _workspace = WorkspaceRecord.decode(cached.plaintext);
+        _workspacePlaintext = cached.plaintext;
         _workspaceCreatedAt = cached.createdAt;
         _workspaceEventId = cached.eventId;
       } on FormatException {
@@ -121,6 +135,7 @@ class ChannelSectionsManager {
     }
 
     await _syncWithRelay();
+    _resumeFilings();
     _onChanged();
   }
 
@@ -227,6 +242,7 @@ class ChannelSectionsManager {
   void dispose({bool flushPending = true}) {
     if (_disposed) return;
     _disposed = true;
+    _filingRetry?.cancel();
     _subscriptionGeneration++;
     _syncAgain = false;
 
@@ -504,9 +520,12 @@ class ChannelSectionsManager {
     }
     try {
       final plaintext = _crypto.decrypt(event.content);
+      final first = _workspace == null;
       _workspace = WorkspaceRecord.decode(plaintext);
+      _workspacePlaintext = plaintext;
       _workspaceCreatedAt = event.createdAt;
       _workspaceEventId = event.id;
+      if (first) _resumeFilings();
       // Desktop never saw an unpublished Team edit, so its layout omits it.
       _publishDebounce?.cancel();
       _publishDebounce = null;

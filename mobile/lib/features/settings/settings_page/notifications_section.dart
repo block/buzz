@@ -75,7 +75,26 @@ class _NotificationsSection extends ConsumerWidget {
 
     void setEnabled(bool enabled) {
       if (optOutFailed && !enabled) return retryOptOut();
-      unawaited(communities.setPushNotificationsEnabled(community.id, enabled));
+      if (!enabled) {
+        unawaited(communities.setPushNotificationsEnabled(community.id, false));
+        return;
+      }
+      // Turning on saves nothing when it fails, so the switch stays off; say
+      // so, and a second tap retries (rule 29).
+      final messenger = ScaffoldMessenger.of(context);
+      unawaited(
+        communities.setPushNotificationsEnabled(community.id, true).catchError((
+          Object error,
+        ) {
+          debugPrint('Turning on notifications failed: $error');
+          messenger.showFeedbackSnackBar(
+            const SnackBar(
+              content: Text('Couldn’t turn on notifications. Try again.'),
+            ),
+            kind: ToastKind.error,
+          );
+        }),
+      );
     }
 
     return AppListCard(

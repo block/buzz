@@ -1,6 +1,6 @@
 //! Session worklist and set-based validation/mutations. No caller-supplied SQL.
 use super::*;
-use crate::AdmittedTx;
+use crate::CommunityTx;
 use execute::{items, selection};
 
 fn tables(batch: &Value) -> Result<Vec<&str>> {
@@ -87,7 +87,7 @@ pub(super) async fn prepare(conn: &mut PgConnection, community: Uuid, plan: &Pla
     Ok(())
 }
 
-pub(super) async fn execute(tx: &mut AdmittedTx, batch: &Value) -> Result<()> {
+pub(super) async fn execute(tx: &mut CommunityTx, batch: &Value) -> Result<()> {
     let community = *tx.community().as_uuid();
     let number = batch["number"]
         .as_i64()
@@ -174,7 +174,7 @@ async fn children(
     Ok(())
 }
 
-async fn erase_events(tx: &mut AdmittedTx, number: i64) -> Result<()> {
+async fn erase_events(tx: &mut CommunityTx, number: i64) -> Result<()> {
     let community = *tx.community().as_uuid();
     // Only a currently unreferenced row may be physically removed. Also check
     // selected rows in later batches; a concurrent reply must never lose a link.
@@ -194,6 +194,19 @@ async fn erase_events(tx: &mut AdmittedTx, number: i64) -> Result<()> {
     if referenced || !legacy.is_empty() {
         return Err(invalid("new surviving references appeared; current batch rolled back; rerun to classify delete versus scrub"));
     }
+    // Queue the index changes while every row and its edit target still exist.
+    let (changed, changed_at): (Vec<Vec<u8>>, Vec<DateTime<Utc>>) =
+        sqlx::query_as::<_, (Vec<u8>, DateTime<Utc>)>(
+            "SELECT decode(row_key->>'id','hex'),(row_key->>'created_at')::timestamptz
+         FROM content_batch_work WHERE table_name='events' AND batch=$1
+           AND action IN ('would_delete','would_scrub')",
+        )
+        .bind(number)
+        .fetch_all(tx.conn())
+        .await?
+        .into_iter()
+        .unzip();
+    crate::search_outbox::enqueue_events_in_transaction(tx, &changed, &changed_at).await?;
     // Keep counters consistent in every committed prefix, including interruption.
     sqlx::query(include_str!("account.sql"))
         .bind(community)

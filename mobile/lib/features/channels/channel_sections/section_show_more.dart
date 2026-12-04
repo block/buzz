@@ -1,11 +1,19 @@
+import '../../../shared/widgets/android_page_header.dart';
+import '../../../shared/widgets/buzz_search_field.dart';
+
 import 'package:flutter/material.dart';
 import 'package:duo_kit/duo_kit.dart';
+
 import '../../../shared/widgets/duo_toolbar.dart';
 import '../../../shared/widgets/adaptive_conversation_pane.dart';
 import '../../../shared/widgets/frosted_app_bar.dart';
+import '../../../shared/widgets/ios_navigation_metrics.dart';
+
 import 'package:flutter/foundation.dart';
+
 import '../../../shared/widgets/concentric_sheet_surface.dart';
 import '../../../shared/widgets/ios_glass_navigation_button.dart';
+
 import 'package:flutter_hooks/flutter_hooks.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 
@@ -205,11 +213,32 @@ class _SectionChatsPage extends HookConsumerWidget {
               View.of(context).physicalSize / View.of(context).devicePixelRatio,
         );
     final regularPhone = ios && strip == null && isCompactDuoWindow(context);
-    final idleInset = regularPhone ? Grid.xs : Grid.xxs;
-    final activeInset = splitDuo ? Grid.xxs + Grid.xs : Grid.xxs;
+    final android = defaultTargetPlatform == TargetPlatform.android;
+    final searchGutter = android ? Grid.gutter : Grid.xs;
+    final view = View.of(context);
+    final windowSize = view.physicalSize / view.devicePixelRatio;
+    final row = ios
+        ? IosNavigationMetrics.of(context).portraitHeaderFor(windowSize)
+        : null;
+    final portrait = row != null;
+    final idleInset = portrait
+        ? Grid.gutter
+        : regularPhone
+        ? Grid.xs
+        : Grid.xxs;
+    final activeInset = portrait
+        ? 0.0
+        : splitDuo
+        ? Grid.xxs + Grid.xs
+        : Grid.xxs;
     final searchTopInset = idleInset + (activeInset - idleInset) * progress;
-    final safeTop = MediaQuery.paddingOf(context).top;
-    final fullHeight = frostedAppBarHeight(context);
+    final safeTop = row == null
+        ? MediaQuery.paddingOf(context).top
+        : row.center.dy - kMinInteractiveDimension / 2;
+    final fullHeight = frostedAppBarHeight(
+      context,
+      alignWithStatusRegion: portrait,
+    );
     final detailOpen =
         ConversationPaneScope.maybeOf(context)?.selectedId != null;
     return PopScope<void>(
@@ -255,91 +284,146 @@ class _SectionChatsPage extends HookConsumerWidget {
                                 ? const SizedBox.shrink()
                                 : SizedBox(
                                     height: kToolbarHeight,
-                                    child: AppBar(
-                                      primary: false,
-                                      leading: Center(
-                                        child: IconButton(
-                                          tooltip: MaterialLocalizations.of(
+                                    child: android
+                                        ? androidPageHeader(
                                             context,
-                                          ).backButtonTooltip,
-                                          style: androidNavigationButtonStyle(
-                                            context,
+                                            title: title,
+                                            leading: IconButton(
+                                              tooltip: MaterialLocalizations.of(
+                                                context,
+                                              ).backButtonTooltip,
+                                              style:
+                                                  androidNavigationButtonStyle(
+                                                    context,
+                                                  ),
+                                              icon: const BackButtonIcon(),
+                                              onPressed: () =>
+                                                  Navigator.maybePop(context),
+                                            ),
+                                          )
+                                        : AppBar(
+                                            primary: false,
+                                            title: Text(title),
+                                            leading: Center(
+                                              child: IconButton(
+                                                tooltip:
+                                                    MaterialLocalizations.of(
+                                                      context,
+                                                    ).backButtonTooltip,
+                                                style:
+                                                    androidNavigationButtonStyle(
+                                                      context,
+                                                    ),
+                                                icon: const BackButtonIcon(),
+                                                onPressed: () =>
+                                                    Navigator.maybePop(context),
+                                              ),
+                                            ),
                                           ),
-                                          icon: const BackButtonIcon(),
-                                          onPressed: () =>
-                                              Navigator.maybePop(context),
-                                        ),
-                                      ),
-                                      title: Text(title),
-                                    ),
                                   ),
                           ),
                         Padding(
                           padding: EdgeInsets.fromLTRB(
-                            Grid.xs,
+                            searchGutter + (row?.left ?? 0) * progress,
                             searchTopInset,
-                            Grid.xs,
+                            searchGutter +
+                                (row == null
+                                        ? 0
+                                        : windowSize.width - row.right) *
+                                    progress,
                             Grid.xxs,
                           ),
                           child: Row(
                             children: [
                               Expanded(
-                                child: DecoratedBox(
-                                  decoration: BoxDecoration(
-                                    color: Color.lerp(
-                                      searchColor,
-                                      searchColor.withValues(alpha: 0),
-                                      ios ? progress : 0,
-                                    ),
-                                    borderRadius: BorderRadius.circular(
-                                      Radii.full,
-                                    ),
-                                  ),
-                                  child: Stack(
-                                    children: [
-                                      Positioned.fill(
-                                        child: ConcentricSheetSurface(
-                                          enabled: ios && editing.value,
-                                          usesGlass: ios && editing.value,
-                                          capsule: true,
-                                          minimumRadius: Radii.full,
-                                          providesSheetSurface: false,
-                                          color: searchColor,
-                                          padding: EdgeInsets.zero,
-                                          child: const SizedBox.expand(),
+                                child: android
+                                    ? SizedBox(
+                                        height: buzzSearchPageFieldHeight(
+                                          context,
                                         ),
-                                      ),
-                                      TextField(
-                                        controller: controller,
-                                        focusNode: focus,
-                                        textInputAction: TextInputAction.search,
-                                        textAlignVertical:
-                                            TextAlignVertical.center,
-                                        style: searchInputTextStyle,
-                                        decoration: const InputDecoration(
+                                        child: BuzzSearchField(
+                                          controller: controller,
+                                          focusNode: focus,
                                           hintText: 'Search...',
-                                          isDense: true,
-                                          contentPadding: EdgeInsets.symmetric(
-                                            vertical: Grid.twelve,
-                                          ),
-                                          prefixIconConstraints:
-                                              BoxConstraints.tightFor(
-                                                width: 44,
-                                                height: 44,
+                                          iconColor:
+                                              navigationPrimaryForeground(
+                                                context,
                                               ),
-                                          prefixIcon: Icon(
-                                            BuzzIcons.search,
-                                            size: 22,
+                                          inputColor:
+                                              navigationPrimaryForeground(
+                                                context,
+                                              ),
+                                          placeholderColor:
+                                              context.colors.onSurfaceVariant,
+                                          surfaceColor: navigationSearchSurface(
+                                            context,
                                           ),
-                                          filled: false,
-                                          border: InputBorder.none,
-                                          enabledBorder: InputBorder.none,
-                                          focusedBorder: InputBorder.none,
+                                          isEditing: false,
+                                          reduceMotion: true,
+                                          motionDuration: Duration.zero,
+                                          onTap: focus.requestFocus,
+                                          onChanged: (_) {},
+                                          onSubmitted: (_) {},
+                                        ),
+                                      )
+                                    : DecoratedBox(
+                                        decoration: BoxDecoration(
+                                          color: Color.lerp(
+                                            searchColor,
+                                            searchColor.withValues(alpha: 0),
+                                            ios ? progress : 0,
+                                          ),
+                                          borderRadius: BorderRadius.circular(
+                                            Radii.full,
+                                          ),
+                                        ),
+                                        child: Stack(
+                                          children: [
+                                            Positioned.fill(
+                                              child: ConcentricSheetSurface(
+                                                enabled: ios && editing.value,
+                                                usesGlass: ios && editing.value,
+                                                capsule: true,
+                                                minimumRadius: Radii.full,
+                                                providesSheetSurface: false,
+                                                color: searchColor,
+                                                padding: EdgeInsets.zero,
+                                                child: const SizedBox.expand(),
+                                              ),
+                                            ),
+                                            TextField(
+                                              controller: controller,
+                                              focusNode: focus,
+                                              textInputAction:
+                                                  TextInputAction.search,
+                                              textAlignVertical:
+                                                  TextAlignVertical.center,
+                                              style: searchInputTextStyle,
+                                              decoration: const InputDecoration(
+                                                hintText: 'Search...',
+                                                isDense: true,
+                                                contentPadding:
+                                                    EdgeInsets.symmetric(
+                                                      vertical: Grid.twelve,
+                                                    ),
+                                                prefixIconConstraints:
+                                                    BoxConstraints.tightFor(
+                                                      width: 44,
+                                                      height: 44,
+                                                    ),
+                                                prefixIcon: Icon(
+                                                  BuzzIcons.search,
+                                                  size: 22,
+                                                ),
+                                                filled: false,
+                                                border: InputBorder.none,
+                                                enabledBorder: InputBorder.none,
+                                                focusedBorder: InputBorder.none,
+                                              ),
+                                            ),
+                                          ],
                                         ),
                                       ),
-                                    ],
-                                  ),
-                                ),
                               ),
                               if (progress > 0)
                                 ClipRect(
@@ -363,6 +447,18 @@ class _SectionChatsPage extends HookConsumerWidget {
                                             else
                                               IconButton(
                                                 tooltip: 'Cancel search',
+                                                style: android
+                                                    ? androidNavigationButtonStyle(
+                                                        context,
+                                                      ).copyWith(
+                                                        backgroundColor:
+                                                            WidgetStatePropertyAll(
+                                                              navigationSearchSurface(
+                                                                context,
+                                                              ),
+                                                            ),
+                                                      )
+                                                    : null,
                                                 icon: const Icon(Icons.close),
                                                 onPressed: cancel,
                                               ),
@@ -426,12 +522,31 @@ class _SectionChatsPage extends HookConsumerWidget {
                           children: [
                             FrostedAppBar(
                               nativeTitle: title,
+                              nativeLargeTitleWithActions: portrait,
+                              nativeTitleInsets: portrait
+                                  ? const EdgeInsets.symmetric(
+                                      horizontal:
+                                          iosGlassNavigationButtonWidth +
+                                          Grid.xxs,
+                                    )
+                                  : EdgeInsets.zero,
+                              alignWithStatusRegion: portrait,
+                              leading: portrait
+                                  ? IosGlassNavigationButton(
+                                      icon: IosGlassNavigationIcon.back,
+                                      semanticLabel: 'Back',
+                                      onPressed: () => Navigator.of(
+                                        context,
+                                        rootNavigator: true,
+                                      ).pop(),
+                                    )
+                                  : null,
                               leadingInlineTitleOnDuo: true,
                               nativePaneSoftEdge: true,
                               automaticallyImplyLeading: false,
                               alwaysFrosted: true,
                               nativeActions: const [],
-                              nativeLeading: strip != null
+                              nativeLeading: portrait || strip != null
                                   ? null
                                   : IosNavigationAction(
                                       label: 'Back',

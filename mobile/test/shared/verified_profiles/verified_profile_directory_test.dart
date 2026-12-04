@@ -1,4 +1,6 @@
 import 'dart:async';
+
+import 'package:buzz/shared/relay/gif_capability.dart';
 import 'dart:collection';
 
 import 'package:buzz/shared/profile/user_cache_provider.dart';
@@ -82,7 +84,8 @@ class Harness {
             fetches++;
             final next = discovery;
             if (next is Exception) throw next;
-            return next as VerifiedProfileDiscovery;
+            if (next is Future<Object?>) return await next;
+            return next;
           },
         ),
         verifiedProfileProofCheckerProvider.overrideWithValue(
@@ -95,7 +98,7 @@ class Harness {
   final FakeAsync async;
   final relay = FakeRelay();
   late final ProviderContainer container;
-  Object discovery = VerifiedProfilesEnabled(authority);
+  Object discovery = discoveryDocument(authority);
   int fetches = 0;
 
   Map<String, VerifiedProfile> get profiles =>
@@ -175,7 +178,7 @@ void main() {
     expect(h.profiles, isEmpty);
     expect(h.dFilters, isEmpty, reason: 'nothing subscribed without discovery');
 
-    h.discovery = VerifiedProfilesEnabled(authority);
+    h.discovery = discoveryDocument(authority);
     h.async.elapse(const Duration(minutes: 5));
     expect(h.profiles[subjectA]?.displayName, 'Ada Lovelace');
     expect(h.profiles[subjectA]?.checked, isTrue);
@@ -396,6 +399,26 @@ void main() {
     expect(h.profiles, isEmpty);
   });
 
+  journey('late discovery cannot disable GIFs after reconnect', (h) {
+    final old = Completer<Object?>();
+    h.discovery = old.future;
+    h.start([subjectA]);
+    expect(h.fetches, 1);
+    h.relay.drop();
+    h.settle(10);
+    h.discovery = {
+      'supported_extensions': ['buzz-gif'],
+      'gif': {'provider': 'klipy', 'search': '/search', 'share': '/share'},
+    };
+    h.async.elapse(const Duration(seconds: 30));
+    final base = Uri.parse(h.container.read(relayConfigProvider).baseUrl);
+    final capability = h.container.read(gifCapabilityProvider(base));
+    expect(capability.endpoints?.search, base.resolve('/search'));
+    old.complete({});
+    h.settle();
+    expect(capability.endpoints?.search, base.resolve('/search'));
+  });
+
   journey('disconnect keeps cached records, reconnect reconciles them', (h) {
     h.relay.seed([
       signedProjection(profileTags(subjectA), createdAt: 2000),
@@ -448,11 +471,11 @@ void main() {
     expect(h.profiles[subjectA], isNotNull);
     expect(h.profiles[subjectA]?.checked, isFalse, reason: 'not fresh');
 
-    h.discovery = const VerifiedProfilesDisabled();
+    h.discovery = <String, Object>{};
     h.async.elapse(const Duration(minutes: 5));
     expect(h.profiles, isEmpty);
 
-    h.discovery = VerifiedProfilesEnabled(authority);
+    h.discovery = discoveryDocument(authority);
     h.async.elapse(const Duration(minutes: 5));
     expect(h.profiles[subjectA]?.displayName, 'Ada Lovelace');
   });
@@ -461,7 +484,7 @@ void main() {
     h.relay.seed([signedProjection(profileTags(subjectA))]);
     h.start([subjectA]);
     expect(h.profiles, isNotEmpty);
-    h.discovery = VerifiedProfilesEnabled(
+    h.discovery = discoveryDocument(
       VerifiedProfileAuthority(pubkey: 'c' * 64, multipleIssuers: false),
     );
     h.async.elapse(const Duration(minutes: 5));

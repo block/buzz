@@ -1,7 +1,7 @@
 //! End-to-end signed timestamp propagation and production enqueue SQL pruning.
 
 use super::*;
-use crate::{event, Db, DbConfig};
+use crate::{event, Db, DbConfig, Scope};
 use nostr::{Event, EventBuilder, Keys, Kind, Timestamp};
 use serde_json::Value;
 use sqlx::AssertSqlSafe;
@@ -74,7 +74,10 @@ async fn historical_timestamps_follow_each_staged_event_and_both_insert_seams() 
     // Deliberately not timestamp ordered: a transaction-wide timestamp or a
     // swapped association must lose at least one wake. Receipt time is today.
     let mut events = Vec::new();
-    let mut tx = db.begin_event_write_transaction(community).await.unwrap();
+    let mut tx = db
+        .begin_event_write_transaction(crate::WriteScope::Community(community))
+        .await
+        .unwrap();
     for (kind, date) in [
         (9, "2026-04-20T23:59:59Z"),
         (40002, "2025-09-01T00:00:00Z"),
@@ -95,7 +98,7 @@ async fn historical_timestamps_follow_each_staged_event_and_both_insert_seams() 
 
     let threaded = historical_event(&keys, 9, "2026-03-01T00:00:00Z");
     assert!(
-        db.insert_event_with_thread_metadata(community, &threaded, None, None)
+        db.insert_event_with_thread_metadata(Scope::Home(community), &threaded, None)
             .await
             .unwrap()
             .1
@@ -116,13 +119,13 @@ async fn historical_timestamps_follow_each_staged_event_and_both_insert_seams() 
         .await
         .unwrap();
     assert!(
-        !db.insert_event(community, &events[0], None)
+        !db.insert_event(Scope::Home(community), &events[0])
             .await
             .unwrap()
             .1
     );
     assert!(
-        !db.insert_event_with_thread_metadata(community, &events[4], None, None)
+        !db.insert_event_with_thread_metadata(Scope::Home(community), &events[4], None)
             .await
             .unwrap()
             .1
@@ -130,7 +133,10 @@ async fn historical_timestamps_follow_each_staged_event_and_both_insert_seams() 
     assert!(queued_ids(&db, community).await.is_empty());
 
     let rolled_back = historical_event(&keys, 9, "2026-05-01T00:00:00Z");
-    let mut tx = db.begin_event_write_transaction(community).await.unwrap();
+    let mut tx = db
+        .begin_event_write_transaction(crate::WriteScope::Community(community))
+        .await
+        .unwrap();
     assert!(
         event::insert_event_in_transaction(&mut tx, &rolled_back, None)
             .await
@@ -140,7 +146,10 @@ async fn historical_timestamps_follow_each_staged_event_and_both_insert_seams() 
     tx.rollback().await.unwrap();
     assert!(queued_ids(&db, community).await.is_empty());
     let dropped = historical_event(&keys, 9, "2026-06-01T00:00:00Z");
-    let mut tx = db.begin_event_write_transaction(community).await.unwrap();
+    let mut tx = db
+        .begin_event_write_transaction(crate::WriteScope::Community(community))
+        .await
+        .unwrap();
     event::insert_event_in_transaction(&mut tx, &dropped, None)
         .await
         .unwrap();

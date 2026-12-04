@@ -23,12 +23,13 @@ use buzz_core::tenant::{CommunityId, TenantContext};
 use buzz_datastore_tracing::datastore_span;
 use buzz_db::dm::{DmGrowMode, DmGrowth, MAX_DM_PEOPLE};
 use buzz_db::workflow::{ApprovalStatus, RunStatus};
-use buzz_db::DbError;
+use buzz_db::{DbError, Scope};
 use buzz_workflow::executor::TriggerContext;
 
 use crate::state::AppState;
 use crate::webhook_secret;
 
+use super::discovery_repair::republish_missing_discovery;
 use super::ingest::{extract_channel_id, IngestAuth, IngestError, IngestResult};
 use super::side_effects::{
     emit_group_discovery_events, emit_membership_notification, emit_system_message,
@@ -87,7 +88,7 @@ enum PersistResult {
     /// Event was already processed — return idempotent success.
     Duplicate,
     /// Event inserted — transaction is open, handler must commit after mutations.
-    Inserted(buzz_db::AdmittedTx),
+    Inserted(buzz_db::CommunityTx),
 }
 
 /// Persist a command event inside a transaction. Returns the OPEN transaction
@@ -103,18 +104,78 @@ enum PersistResult {
 /// persists without the event record. On retry, the event INSERT succeeds
 /// (no conflict), and the mutation re-executes — which is safe for idempotent
 /// operations (open_dm, hide_dm, update_approval, upsert_workflow).
-#[datastore_span(name = "persist_command_event", system = "postgresql")]
 async fn persist_command_event(
     db: &buzz_db::Db,
     tenant: &TenantContext,
     event: &Event,
     channel_id_override: Option<Uuid>,
 ) -> Result<PersistResult, IngestError> {
+    persist_command_event_traced(db, tenant, event, channel_id_override)
+        .await
+        .map_err(|error| error.response)
+}
+
+/// A command write's failure: the error the client gets, and the database
+/// error behind it when one failed after checkout.
+///
+/// The response flattens a database error into `IngestError::Internal`
+/// text, so without the cause the `persist_command_event` span could record
+/// only `ingest_internal`, losing the class and SQLSTATE of a statement
+/// timeout or constraint violation in the insert or replacement. A failure
+/// to begin the transaction carries no cause here:
+/// `begin_event_write_transaction` records it on its own span.
+#[derive(Debug)]
+struct PersistError {
+    response: IngestError,
+    cause: Option<buzz_db::DbError>,
+}
+
+impl PersistError {
+    fn internal(context: &str, cause: buzz_db::DbError) -> Self {
+        Self {
+            response: IngestError::Internal(format!("error: {context}: {}", cause.kind())),
+            cause: Some(cause),
+        }
+    }
+}
+
+impl From<IngestError> for PersistError {
+    fn from(response: IngestError) -> Self {
+        Self {
+            response,
+            cause: None,
+        }
+    }
+}
+
+impl buzz_db::error::DatastoreSpanError for PersistError {
+    fn span_error_type(&self) -> &'static str {
+        match &self.cause {
+            Some(cause) => cause.span_error_type(),
+            None => self.response.span_error_type(),
+        }
+    }
+
+    fn span_db_error(&self) -> Option<&buzz_db::DbError> {
+        self.cause.as_ref()
+    }
+}
+
+#[datastore_span(name = "persist_command_event", system = "postgresql")]
+async fn persist_command_event_traced(
+    db: &buzz_db::Db,
+    tenant: &TenantContext,
+    event: &Event,
+    channel_id_override: Option<Uuid>,
+) -> Result<PersistResult, PersistError> {
     use buzz_db::replaceable::{ParameterizedReplacePrecondition, ParameterizedReplaceStatus};
 
     let channel_id = channel_id_override.or_else(|| extract_channel_id(event));
     let mut tx = db
-        .begin_event_write_transaction(tenant.community())
+        .begin_event_write_transaction(buzz_db::WriteScope::channel_or_home(
+            tenant.community(),
+            channel_id,
+        ))
         .await
         .map_err(|error| match error {
             buzz_db::DbError::AccessDenied(_) => {
@@ -130,7 +191,8 @@ async fn persist_command_event(
                 "invalid: d tag too long ({} bytes, max {})",
                 d_tag.len(),
                 buzz_db::event::D_TAG_MAX_LEN,
-            )));
+            ))
+            .into());
         }
 
         let kind = event.kind.as_u16() as i32;
@@ -150,18 +212,16 @@ async fn persist_command_event(
         };
         let result = db
             .replace_parameterized_event_in_transaction(
+                Scope::channel_or_home(tx.community(), channel_id),
                 &mut tx,
                 event,
                 d_tag,
-                channel_id,
                 precondition,
             )
             .await
-            .map_err(|e| {
-                IngestError::Internal(format!("error: replace parameterized event: {}", e.kind()))
-            })?;
+            .map_err(|e| PersistError::internal("replace parameterized event", e))?;
 
-        return match result.status {
+        let outcome = match result.status {
             ParameterizedReplaceStatus::Inserted => Ok(PersistResult::Inserted(tx)),
             ParameterizedReplaceStatus::Duplicate => Ok(PersistResult::Duplicate),
             ParameterizedReplaceStatus::Superseded
@@ -185,11 +245,12 @@ async fn persist_command_event(
                 )),
             },
         };
+        return outcome.map_err(PersistError::from);
     }
 
     let (_, was_inserted) = buzz_db::event::insert_event_in_transaction(&mut tx, event, channel_id)
         .await
-        .map_err(|e| IngestError::Internal(format!("error: insert event: {}", e.kind())))?;
+        .map_err(|e| PersistError::internal("insert event", e))?;
     if was_inserted {
         Ok(PersistResult::Inserted(tx))
     } else {
@@ -563,7 +624,7 @@ async fn handle_dm_open(
     let (channel, was_created) = state
         .db
         .open_dm(
-            tenant.community(),
+            Scope::Home(tenant.community()),
             &all_refs,
             &self_bytes,
             include_history,
@@ -591,6 +652,16 @@ async fn handle_dm_open(
         // their NIP-DV snapshot so the DM reappears in the sidebar.
         if let Err(e) = publish_dm_visibility_snapshot(tenant, state, &self_bytes).await {
             warn!("DM re-open: visibility snapshot failed: {e}");
+        }
+        if added.is_empty() {
+            // Additions publish discovery anyway. Otherwise a retry repairs
+            // discovery that a failed post-commit emission left missing,
+            // which clients need to confirm the DM's members.
+            if let Err(e) =
+                republish_missing_discovery(tenant, state, channel.id, "dm_reopen").await
+            {
+                warn!(channel = %channel.id, "DM re-open: discovery repair failed: {e}");
+            }
         }
         announce_dm_additions(tenant, state, channel.id, &self_bytes, &added).await;
     }
@@ -624,8 +695,7 @@ async fn grow_with_agents(
     match state
         .db
         .grow_dm(
-            tenant.community(),
-            channel_id,
+            Scope::Channel(tenant.community(), channel_id),
             actor,
             &refs,
             &policy,
@@ -698,7 +768,7 @@ async fn handle_dm_add_member(
     // 3. Validate channel is type "dm"
     let existing_channel = state
         .db
-        .get_channel_for_event_write(tenant.community(), channel_id)
+        .get_channel_for_event_write(Scope::Channel(tenant.community(), channel_id))
         .await
         .map_err(|_| IngestError::Rejected("invalid: DM not found".into()))?;
     if existing_channel.channel_type != "dm" {
@@ -709,7 +779,7 @@ async fn handle_dm_add_member(
     //    and the relay joins no other DM.
     let members: Vec<Vec<u8>> = state
         .db
-        .get_members_for_event_write(tenant.community(), channel_id)
+        .get_members_for_event_write(Scope::Channel(tenant.community(), channel_id))
         .await
         .map_err(|e| IngestError::Internal(format!("error: get members: {e}")))?
         .into_iter()
@@ -764,8 +834,7 @@ async fn handle_dm_add_member(
             state
                 .db
                 .grow_dm(
-                    tenant.community(),
-                    channel_id,
+                    Scope::Channel(tenant.community(), channel_id),
                     &self_bytes,
                     &addition_refs,
                     &policy,
@@ -811,8 +880,7 @@ async fn handle_dm_add_member(
             let (channel, created, participants) = state
                 .db
                 .fork_dm(
-                    tenant.community(),
-                    channel_id,
+                    Scope::Channel(tenant.community(), channel_id),
                     &self_bytes,
                     &addition_refs,
                     include_history,
@@ -846,7 +914,7 @@ async fn handle_dm_add_member(
             // The caller lands in an existing DM; make sure they can see it.
             if let Err(e) = state
                 .db
-                .unhide_dm(tenant.community(), target, &self_bytes)
+                .unhide_dm(Scope::Channel(tenant.community(), target), &self_bytes)
                 .await
             {
                 warn!("DM add: unhide failed: {e}");
@@ -900,7 +968,7 @@ async fn handle_dm_hide(
     // 3. Validate channel is type "dm"
     let channel = state
         .db
-        .get_channel_for_event_write(tenant.community(), channel_id)
+        .get_channel_for_event_write(Scope::Channel(tenant.community(), channel_id))
         .await
         .map_err(|_| IngestError::Rejected("invalid: DM not found".into()))?;
     if channel.channel_type != "dm" {
@@ -922,7 +990,7 @@ async fn handle_dm_hide(
     // 4. Execute: hide_dm
     state
         .db
-        .hide_dm(tenant.community(), channel_id, &self_bytes)
+        .hide_dm(Scope::Channel(tenant.community(), channel_id), &self_bytes)
         .await
         .map_err(|e| IngestError::Internal(format!("error: db hide_dm: {e}")))?;
 
@@ -979,7 +1047,7 @@ async fn handle_workflow_def(
     // (`check_owner_authority`), so a later demotion also stops the runs.
     let may_write = state
         .db
-        .get_member_role(tenant.community(), channel_id, &self_bytes)
+        .get_member_role(Scope::Channel(tenant.community(), channel_id), &self_bytes)
         .await
         .map_err(|e| IngestError::Internal(format!("error: role check: {e}")))?
         .and_then(|r| r.parse::<buzz_db::channel::MemberRole>().ok())
@@ -1002,7 +1070,7 @@ async fn handle_workflow_def(
     if def.requires_elevated_authority() {
         let role = state
             .db
-            .get_member_role(tenant.community(), channel_id, &self_bytes)
+            .get_member_role(Scope::Channel(tenant.community(), channel_id), &self_bytes)
             .await
             .map_err(|e| IngestError::Internal(format!("error: role check: {e}")))?;
         if !matches!(role.as_deref(), Some("owner") | Some("admin")) {
@@ -1085,7 +1153,7 @@ async fn handle_workflow_def(
     let community_id = tenant.community();
     state
         .db
-        .get_channel_for_event_write(community_id, channel_id)
+        .get_channel_for_event_write(Scope::Channel(community_id, channel_id))
         .await
         .map_err(|_| IngestError::Rejected("invalid: workflow channel not found".into()))?;
 
@@ -1796,6 +1864,131 @@ mod postgres_tests {
         );
     }
 
+    /// A command write that fails after checkout exports the database
+    /// error's class and SQLSTATE on `persist_command_event`, not only the
+    /// `ingest_internal` it is mapped into, and never the error's text. Here
+    /// a workflow update waits on the replacement lock another write holds
+    /// until its session's statement timeout cancels it.
+    ///
+    /// Fails if `persist_command_event` maps the replacement (or insert)
+    /// error to `IngestError` before its datastore span records it.
+    #[tokio::test(flavor = "current_thread")]
+    #[ignore = "requires Postgres"]
+    async fn post_checkout_statement_timeout_exports_sqlstate_on_command_persistence() {
+        use opentelemetry::trace::TracerProvider as _;
+        use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider};
+        use tracing_subscriber::prelude::*;
+
+        let (db, tenant) = persistence_test_context().await;
+        let keys = Keys::generate();
+        let workflow_id = Uuid::new_v4();
+        let created_at = Timestamp::now().as_secs();
+        let holder = workflow_event(&keys, workflow_id, created_at, None, "holder");
+        // Holds the workflow's replacement lock until it is dropped.
+        let PersistResult::Inserted(held) = persist_command_event(&db, &tenant, &holder, None)
+            .await
+            .expect("persist the lock holder")
+        else {
+            panic!("the first workflow write must insert");
+        };
+
+        let url = std::env::var("BUZZ_TEST_DATABASE_URL")
+            .or_else(|_| std::env::var("DATABASE_URL"))
+            .unwrap_or_else(|_| "postgres://buzz:buzz_dev@localhost:5432/buzz".to_string()); // sadscan:disable np.postgres.1 -- local test-only credentials
+        let options: sqlx::postgres::PgConnectOptions = url.parse().expect("test database url");
+        let timed_out_pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with(options.options([("statement_timeout", "300")]))
+            .await
+            .expect("connect the statement-timeout pool");
+        let timed_out_db = buzz_db::Db::from_pool(timed_out_pool);
+        const SECRET_NAME: &str = "blocked-update-secret-name";
+        let blocked = workflow_event(&keys, workflow_id, created_at + 1, None, SECRET_NAME);
+
+        let exporter = InMemorySpanExporter::default();
+        let provider = SdkTracerProvider::builder()
+            .with_simple_exporter(exporter.clone())
+            .build();
+        let subscriber = tracing_subscriber::registry()
+            .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("command-span-test")));
+        let result = {
+            let _guard = tracing::subscriber::set_default(subscriber);
+            persist_command_event(&timed_out_db, &tenant, &blocked, None).await
+        };
+        drop(held);
+        let error = match result {
+            Err(error) => error,
+            Ok(_) => panic!("a write blocked past its statement timeout must fail"),
+        };
+        // The response the client receives is unchanged.
+        assert!(
+            matches!(error, IngestError::Internal(ref message)
+                if message.starts_with("error: replace parameterized event: ")),
+            "{error:?}"
+        );
+
+        provider.force_flush().expect("spans flush");
+        let spans = exporter.get_finished_spans().expect("exported spans");
+        let persist = spans
+            .iter()
+            .find(|span| span.name == "persist_command_event")
+            .expect("persist_command_event datastore span");
+        assert_eq!(
+            super::span_tests::attribute(persist, "error.type").as_deref(),
+            Some("database"),
+            "{persist:?}"
+        );
+        assert_eq!(
+            super::span_tests::attribute(persist, "db.response.status_code").as_deref(),
+            Some("57014"),
+            "{persist:?}"
+        );
+        let exported = format!("{spans:?}");
+        assert!(!exported.contains("canceling statement"), "{exported}");
+        assert!(!exported.contains(SECRET_NAME), "{exported}");
+    }
+
+    /// The open transaction a command write returns is admitted for the
+    /// channel the event is written to: the override, else its `h` tag, else
+    /// the community's home.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn command_persistence_admits_the_written_channel_scope() {
+        let (db, tenant) = persistence_test_context().await;
+        let community = tenant.community();
+        let keys = Keys::generate();
+        let now = Timestamp::now().as_secs();
+        let scope_of = |result: PersistResult| match result {
+            PersistResult::Inserted(tx) => buzz_db::Scope::from(tx.scope()),
+            PersistResult::Duplicate => panic!("command must insert"),
+        };
+
+        let tagged = workflow_event(&keys, Uuid::new_v4(), now, None, "tagged");
+        let tagged_channel = extract_channel_id(&tagged).expect("h tag");
+        let result = persist_command_event(&db, &tenant, &tagged, None)
+            .await
+            .expect("persist tagged");
+        assert_eq!(scope_of(result), Scope::Channel(community, tagged_channel));
+
+        let override_channel = Uuid::new_v4();
+        let overridden = workflow_event(&keys, Uuid::new_v4(), now, None, "override");
+        let result = persist_command_event(&db, &tenant, &overridden, Some(override_channel))
+            .await
+            .expect("persist override");
+        assert_eq!(
+            scope_of(result),
+            Scope::Channel(community, override_channel)
+        );
+
+        let channel_less = EventBuilder::new(Kind::Custom(41010), "")
+            .sign_with_keys(&keys)
+            .expect("sign");
+        let result = persist_command_event(&db, &tenant, &channel_less, None)
+            .await
+            .expect("persist channel-less");
+        assert_eq!(scope_of(result), Scope::Home(community));
+    }
+
     #[tokio::test]
     #[ignore = "requires Postgres"]
     async fn workflow_persistence_preserves_replays_and_rejects_dominated_cas_updates() {
@@ -1924,7 +2117,7 @@ mod postgres_tests {
         );
 
         let mut tx = db
-            .begin_event_write_transaction(tenant.community())
+            .begin_event_write_transaction(buzz_db::WriteScope::Community(tenant.community()))
             .await
             .expect("begin legacy seed");
         let (_, was_inserted) = buzz_db::event::insert_event_in_transaction(
@@ -1960,5 +2153,91 @@ mod postgres_tests {
             IngestError::Rejected(ref message)
                 if message == "invalid: bad expected workflow revision"
         ));
+    }
+}
+
+#[cfg(test)]
+mod span_tests {
+    use super::*;
+    use nostr::{EventBuilder, Keys, Kind};
+    use opentelemetry::trace::TracerProvider as _;
+    use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider};
+    use tracing_subscriber::prelude::*;
+
+    /// The exported value of attribute `key`; panics if it is repeated.
+    pub(super) fn attribute(
+        span: &opentelemetry_sdk::trace::SpanData,
+        key: &str,
+    ) -> Option<String> {
+        let mut values = span
+            .attributes
+            .iter()
+            .filter(|attribute| attribute.key.as_str() == key)
+            .map(|attribute| attribute.value.to_string());
+        let value = values.next();
+        assert!(values.next().is_none(), "{key} exported twice: {span:?}");
+        value
+    }
+
+    /// A command write whose writer pool cannot hand out a connection must
+    /// export the pool timeout, not only the `IngestError` it is mapped into.
+    /// Fails if `Db::begin_event_write_transaction` loses its datastore span,
+    /// or if `persist_command_event` stops going through it.
+    #[tokio::test(flavor = "current_thread")]
+    async fn writer_acquire_timeout_exports_pool_timed_out_on_command_persistence() {
+        let exporter = InMemorySpanExporter::default();
+        let provider = SdkTracerProvider::builder()
+            .with_simple_exporter(exporter.clone())
+            .build();
+        let subscriber = tracing_subscriber::registry()
+            .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("command-span-test")));
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        // Nothing listens on port 1, so every dial is refused and the pool
+        // keeps retrying until its acquire budget runs out.
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_millis(100))
+            .connect_lazy("postgres://u@127.0.0.1:1/db?sslmode=disable")
+            .expect("lazy test pool");
+        let db = buzz_db::Db::from_pool(pool);
+        let tenant = TenantContext::resolved(
+            CommunityId::from_uuid(Uuid::new_v4()),
+            "command-span.example".to_owned(),
+        );
+        let event = EventBuilder::new(Kind::Custom(KIND_DM_OPEN as u16), "")
+            .sign_with_keys(&Keys::generate())
+            .expect("command event");
+
+        let error = match persist_command_event(&db, &tenant, &event, None).await {
+            Err(error) => error,
+            Ok(_) => panic!("an unreachable writer must fail the write"),
+        };
+        // The response the client receives is unchanged.
+        assert!(
+            matches!(error, IngestError::Internal(ref message)
+                if message.starts_with("error: begin transaction: ")),
+            "{error:?}"
+        );
+
+        provider.force_flush().expect("spans flush");
+        let spans = exporter.get_finished_spans().expect("exported spans");
+        let begin = spans
+            .iter()
+            .find(|span| span.name == "begin_event_write_transaction")
+            .expect("begin_event_write_transaction exports its own datastore span");
+        assert_eq!(
+            attribute(begin, "error.type").as_deref(),
+            Some("pool_timed_out")
+        );
+        assert_eq!(attribute(begin, "db.pool.role").as_deref(), Some("writer"));
+
+        let persist = spans
+            .iter()
+            .find(|span| span.name == "persist_command_event")
+            .expect("persist_command_event datastore span");
+        assert_eq!(
+            attribute(persist, "error.type").as_deref(),
+            Some("ingest_internal")
+        );
     }
 }

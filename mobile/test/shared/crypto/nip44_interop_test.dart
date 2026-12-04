@@ -21,6 +21,20 @@ void main() {
     );
   });
 
+  test('writes both workspace length prefixes up to the desktop limit', () {
+    final key = getConversationKey(
+      '1'.padLeft(64, '0'),
+      '79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798',
+    );
+    for (final length in [65535, 65536, 128 * 1024]) {
+      final plaintext = 'a' * length;
+      expect(
+        nip44Decrypt(key, nip44Encrypt(key, plaintext, maxBytes: 128 * 1024)),
+        plaintext,
+      );
+    }
+    expect(() => nip44Encrypt(key, 'a' * 65536), throwsArgumentError);
+  });
   test('decrypts a nostr-tools payload with the extended length prefix', () {
     // nostr-tools writes plaintexts of 64 KiB or more with a zero u16 and a
     // u32 length; large desktop workspace records use it.

@@ -12,6 +12,7 @@
 #![allow(clippy::result_large_err)]
 
 use crate::access::{auth_error_code, AccessSlot, AuthMethod, AuthResult};
+use buzz_db::Scope;
 use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
@@ -782,7 +783,7 @@ pub(super) async fn authorize_git_read(
         limit: Some(1),
         ..buzz_db::EventQuery::for_community(community)
     };
-    let repo_event = match db.query_events(&query).await {
+    let repo_event = match db.query_events(query.scope(), &query).await {
         Ok(mut events) => match events.pop() {
             Some(event) => event,
             None => return Err(denied()),
@@ -822,7 +823,7 @@ pub(super) async fn authorize_git_read(
     };
 
     match db
-        .get_member_role(community, channel_id, &caller.to_bytes())
+        .get_member_role(Scope::Channel(community, channel_id), &caller.to_bytes())
         .await
     {
         Ok(role) if read_role_allows(role.as_deref()) => Ok(repo_event.event),
@@ -2894,9 +2895,9 @@ mod track_c_tests {
                 .await
                 .expect("pubsub manager"),
         );
-        let audit = buzz_audit::AuditService::new(pool.clone());
+        let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
         let auth = buzz_auth::AuthService::new(config.auth.clone());
-        let search = buzz_search::SearchService::new(pool.clone());
+        let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),
             buzz_workflow::WorkflowConfig::default(),
@@ -3208,7 +3209,11 @@ mod track_c_tests {
         let mut query = buzz_db::event::EventQuery::for_community(community);
         query.kinds = Some(vec![30_618]);
         query.d_tag = Some(repo);
-        let events = state.db.query_events(&query).await.expect("query 30618");
+        let events = state
+            .db
+            .query_events(query.scope(), &query)
+            .await
+            .expect("query 30618");
         assert_eq!(events.len(), 1, "kind:30618 must be durable before release");
         assert!(state
             .db
@@ -3328,7 +3333,11 @@ mod track_c_tests {
         let mut query = buzz_db::event::EventQuery::for_community(community);
         query.kinds = Some(vec![30_618]);
         query.d_tag = Some(repo);
-        let events = state.db.query_events(&query).await.expect("query 30618");
+        let events = state
+            .db
+            .query_events(query.scope(), &query)
+            .await
+            .expect("query 30618");
         assert_eq!(
             events.len(),
             1,
@@ -3394,7 +3403,11 @@ mod track_c_tests {
         let mut query = buzz_db::event::EventQuery::for_community(community);
         query.kinds = Some(vec![30_618]);
         query.d_tag = Some(repo);
-        let events = state.db.query_events(&query).await.expect("query 30618");
+        let events = state
+            .db
+            .query_events(query.scope(), &query)
+            .await
+            .expect("query 30618");
         assert!(
             events.is_empty(),
             "a push that changed no ref must not be attributed to the caller"
@@ -4040,8 +4053,7 @@ mod sec005_postgres_tests {
 
         let channel = uuid::Uuid::new_v4();
         db.create_channel_with_id(
-            community,
-            channel,
+            Scope::Channel(community, channel),
             &format!("ch-{}", channel.simple()),
             buzz_db::channel::ChannelType::Stream,
             buzz_db::channel::ChannelVisibility::Open,
@@ -4052,8 +4064,7 @@ mod sec005_postgres_tests {
         .await
         .expect("channel");
         db.add_member(
-            community,
-            channel,
+            Scope::Channel(community, channel),
             &member_pk,
             buzz_core::channel::MemberRole::Member,
             Some(&creator_pk),
@@ -4076,7 +4087,7 @@ mod sec005_postgres_tests {
             }
         }
         let event = announcement(&owner_keys, tags);
-        db.insert_event(community, &event, None)
+        db.insert_event(Scope::Home(community), &event)
             .await
             .expect("30617");
 
@@ -4117,9 +4128,13 @@ mod sec005_postgres_tests {
 
         // Member removed → denied. THE finding-005 exploit shape.
         let member_pk = member.to_bytes().to_vec();
-        f.db.remove_member(f.community, f.channel, &member_pk, &member_pk)
-            .await
-            .expect("self-remove");
+        f.db.remove_member(
+            Scope::Channel(f.community, f.channel),
+            &member_pk,
+            &member_pk,
+        )
+        .await
+        .expect("self-remove");
         assert!(
             authorize_git_read(&f.db, f.community, &member, &f.owner_hex, &f.repo)
                 .await
@@ -4287,7 +4302,7 @@ mod sec005_postgres_tests {
         // at-or-before scoping in `soft_delete_by_coordinate`.
         let deleted =
             f.db.soft_delete_by_coordinate(
-                f.community,
+                Scope::Community(f.community),
                 30617,
                 &owner_pk,
                 &f.repo,
@@ -4665,9 +4680,10 @@ mod off_mode_precedence_tests {
                     .await
                     .ok()?,
             );
-            let audit = buzz_audit::AuditService::new(pool.clone());
+            let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
             let auth = buzz_auth::AuthService::new(config.auth.clone());
-            let search = buzz_search::SearchService::new(pool.clone());
+            let search =
+                buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
             let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
                 db.clone(),
                 buzz_workflow::WorkflowConfig::default(),
@@ -5327,9 +5343,10 @@ mod off_mode_precedence_tests {
                     .await
                     .expect("pubsub"),
             );
-            let audit = buzz_audit::AuditService::new(pool.clone());
+            let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
             let auth = buzz_auth::AuthService::new(config.auth.clone());
-            let search = buzz_search::SearchService::new(pool.clone());
+            let search =
+                buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
             let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
                 db.clone(),
                 buzz_workflow::WorkflowConfig::default(),
@@ -5464,9 +5481,10 @@ mod off_mode_precedence_tests {
                     .await
                     .expect("pubsub"),
             );
-            let audit = buzz_audit::AuditService::new(pool.clone());
+            let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
             let auth = buzz_auth::AuthService::new(config.auth.clone());
-            let search = buzz_search::SearchService::new(pool.clone());
+            let search =
+                buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
             let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
                 db.clone(),
                 buzz_workflow::WorkflowConfig::default(),

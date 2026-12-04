@@ -33,7 +33,9 @@ endpoint returns no provider body.
 
 ## Message and rendering boundary
 
-Selecting a GIF sends a normal Buzz message containing a KLIPY CDN image URL.
+A sent GIF is a normal Buzz message containing an inline Markdown image,
+`![title](url)`, pointing to the full KLIPY CDN GIF. Clients replace brackets in
+the title with spaces, collapse whitespace, and percent-encode URL parentheses.
 Because Buzz's imeta validator permits only hash-verified local `/media/` paths,
 external GIFs are deliberately content-only and carry no imeta tag. Buzz does
 not download, cache, or store the GIF bytes. Existing image URL rendering

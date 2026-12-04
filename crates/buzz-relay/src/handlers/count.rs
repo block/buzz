@@ -251,7 +251,11 @@ pub async fn handle_count(
                 && !needs_result_gated_filtering
                 && !needs_shared_gate_filtering
             {
-                match state.db.count_events_routed("count_req", &query).await {
+                match state
+                    .db
+                    .count_events_routed(query.scope(), "count_req", &query)
+                    .await
+                {
                     Ok(n) => total += n as u64,
                     Err(e) => {
                         conn.send(RelayMessage::closed(
@@ -268,7 +272,7 @@ pub async fn handle_count(
                 super::req::prepare_count_fallback(&mut q);
                 match state
                     .db
-                    .query_events_routed_bounded("count_req_fallback", &q)
+                    .query_events_routed_bounded(q.scope(), "count_req_fallback", &q)
                     .await
                 {
                     Ok(stored_events) => {
@@ -341,7 +345,11 @@ pub async fn handle_count(
                 && !needs_shared_gate_filtering
             {
                 query.limit = None; // COUNT doesn't need a row limit
-                match state.db.count_events_routed("count_req", &query).await {
+                match state
+                    .db
+                    .count_events_routed(query.scope(), "count_req", &query)
+                    .await
+                {
                     Ok(n) => total += n as u64,
                     Err(e) => {
                         conn.send(RelayMessage::closed(
@@ -357,7 +365,7 @@ pub async fn handle_count(
                 super::req::prepare_count_fallback(&mut query);
                 match state
                     .db
-                    .query_events_routed_bounded("count_req_fallback", &query)
+                    .query_events_routed_bounded(query.scope(), "count_req_fallback", &query)
                     .await
                 {
                     Ok(stored_events) => {
