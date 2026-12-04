@@ -4760,14 +4760,14 @@ pub async fn repair_nipia_archival_list(
     let head = state
         .db
         .get_latest_global_replaceable(
-            tenant.community(),
+            Scope::Home(tenant.community()),
             KIND_IA_ARCHIVED_LIST as i32,
             &state.relay_keypair.public_key().to_bytes(),
         )
         .await?;
     let mut archived: Vec<_> = state
         .db
-        .list_archived(tenant.community())
+        .list_archived(Scope::Home(tenant.community()))
         .await?
         .iter()
         .map(|identity| listed(&identity.pubkey, identity.replaced_by.as_deref()))
