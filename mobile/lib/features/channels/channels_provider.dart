@@ -73,6 +73,7 @@ class ChannelsNotifier extends AsyncNotifier<List<Channel>> {
   Future<void> _unreadCatchUp = Future.value();
   final _homeRoots = _HomeThreadRoots();
   final _completeWindows = <String, _UnreadWindow>{};
+  final _mutedSkips = <String, int>{};
   int? _settledUnreadGeneration;
   Completer<void> _unreadReadinessChanged = Completer<void>();
   Set<String> _desiredLiveChannelIds = const {};
@@ -919,9 +920,7 @@ class ChannelsNotifier extends AsyncNotifier<List<Channel>> {
       }
 
       _noteThreadEvent(event, channel.id, myPk);
-      if (mutedChannelIds.contains(channel.id)) {
-        _completeWindows.remove(channel.id);
-      }
+      _noteMutedSkip(event, channel.id, myPk, mutedChannelIds);
       if (myPk != null &&
           shouldNotifyForEvent(
             event,

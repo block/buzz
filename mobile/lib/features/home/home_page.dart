@@ -394,17 +394,25 @@ class HomePage extends HookConsumerWidget {
     final destinations = IndexedStack(
       index: homeSelected ? 1 : 0,
       children: [
-        messages,
+        PauseWhenCovered(enabled: true, child: messages),
         if (strip != null && !wide)
           const SizedBox.shrink()
         else
-          // Home has no text field, so beside a detail pane it holds its
-          // insets instead of rebuilding on every keyboard frame.
-          CoveredRouteKeyboardInsets(
-            isCovered: true,
-            child: catchUp(
-              context,
-              visible: homeSelected && showWorkspaceNavigation,
+          // A cover pauses Home only while it shows, so hidden Home's
+          // consumers don't rebuild on every conversation open and close.
+          PauseWhenCovered(
+            enabled: homeSelected,
+            // Home has no text field, so it ignores the keyboard instead of
+            // rebuilding on every keyboard frame. Rotation still applies.
+            child: MediaQueryOverride(
+              transform: (media) => media.copyWith(
+                viewInsets: EdgeInsets.zero,
+                padding: media.viewPadding,
+              ),
+              child: catchUp(
+                context,
+                visible: homeSelected && showWorkspaceNavigation,
+              ),
             ),
           ),
       ],
@@ -516,6 +524,7 @@ class HomePage extends HookConsumerWidget {
                 opacity: communitySurfaceProgress.value == 0 ? 1 : 0,
                 child: AdaptiveConversationPane(
                   controller: conversations,
+                  pauseCoveredList: false,
                   strip: strip,
                   preferredListWidth: sidebarWidth,
                   emptyContent: strip == null

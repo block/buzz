@@ -202,6 +202,7 @@ class AdaptiveConversationPane extends HookConsumerWidget {
     this.persistentSelection = false,
     this.requireFoldForSplit = false,
     this.listToolbarSlots = 0,
+    this.pauseCoveredList = true,
     super.key,
   });
 
@@ -210,6 +211,10 @@ class AdaptiveConversationPane extends HookConsumerWidget {
 
   /// Rail slots reserved for workspace controls that stay active in wide mode.
   final int listToolbarSlots;
+
+  /// Whether a covered list pauses as a whole. When false, the list pauses
+  /// its own slots with [PauseWhenCovered].
+  final bool pauseCoveredList;
 
   /// Optional list share of the usable width; defaults to the compact sidebar.
   final double? listWidthFraction;
@@ -320,6 +325,7 @@ class AdaptiveConversationPane extends HookConsumerWidget {
                         ),
                         child: _CoveredList(
                           covered: !wide && selected != null,
+                          pause: pauseCoveredList,
                           child: MediaQueryOverride(
                             transform: (media) => media.copyWith(
                               size: Size(listWidth, constraints.maxHeight),
@@ -496,29 +502,74 @@ class AdaptiveConversationPane extends HookConsumerWidget {
 /// Hides the compact list from input, focus and screen readers while a
 /// detail sits above it, even during a transition that still paints it.
 class _CoveredList extends StatelessWidget {
-  const _CoveredList({required this.covered, required this.child});
+  const _CoveredList({
+    required this.covered,
+    required this.pause,
+    required this.child,
+  });
 
   final bool covered;
+  final bool pause;
   final Widget child;
 
   @override
   Widget build(BuildContext context) => TickerMode(
-    enabled: !covered,
-    child: IgnorePointer(
-      ignoring: covered,
-      child: ExcludeFocus(
-        excluding: covered,
-        child: ExcludeSemantics(
+    enabled: !(pause && covered),
+    child: _ListCovered(
+      covered: covered,
+      child: IgnorePointer(
+        ignoring: covered,
+        child: ExcludeFocus(
           excluding: covered,
-          // A detail's keyboard must not relayout the list it covers. The
-          // scope keeps the detail's focus from counting as the list's own.
-          child: FocusScope(
-            child: CoveredRouteKeyboardInsets(isCovered: covered, child: child),
+          child: ExcludeSemantics(
+            excluding: covered,
+            // A detail's keyboard must not relayout the list it covers. The
+            // scope keeps the detail's focus from counting as the list's own.
+            child: FocusScope(
+              child: CoveredRouteKeyboardInsets(
+                isCovered: covered,
+                child: child,
+              ),
+            ),
           ),
         ),
       ),
     ),
   );
+}
+
+/// Pauses [child] while a detail covers the compact list, when [enabled].
+///
+/// A ticker mode flip rebuilds every consumer below it, so a slot nobody can
+/// see passes false to keep its mode steady through covers.
+class PauseWhenCovered extends StatelessWidget {
+  const PauseWhenCovered({
+    required this.enabled,
+    required this.child,
+    super.key,
+  });
+
+  final bool enabled;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) => TickerMode(
+    enabled:
+        !enabled ||
+        context.dependOnInheritedWidgetOfExactType<_ListCovered>()?.covered !=
+            true,
+    child: child,
+  );
+}
+
+class _ListCovered extends InheritedWidget {
+  const _ListCovered({required this.covered, required super.child});
+
+  final bool covered;
+
+  @override
+  bool updateShouldNotify(_ListCovered oldWidget) =>
+      oldWidget.covered != covered;
 }
 
 /// Derives [child]'s [MediaQuery] in a leaf, so the caller's build does not

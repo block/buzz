@@ -42,10 +42,26 @@ class _HomeThreadRoots {
 }
 
 extension _UnreadCatchUp on ChannelsNotifier {
+  /// A muted channel doesn't count another author's live post, so no window
+  /// covers it: drop the current one, and fail any catch-up already out.
+  void _noteMutedSkip(
+    NostrEvent event,
+    String id,
+    String? myPk,
+    Set<String> mutedChannelIds,
+  ) {
+    if (!mutedChannelIds.contains(id) ||
+        !EventKind.channelMessageEventKinds.contains(event.kind) ||
+        event.pubkey.toLowerCase() == myPk?.toLowerCase()) {
+      return;
+    }
+    _completeWindows.remove(id);
+    _mutedSkips.update(id, (count) => count + 1, ifAbsent: () => 1);
+  }
+
   /// The window covers the mute state and read time it was requested with.
   /// An unmute or an earlier read time since then can expose older posts the
-  /// window never fetched. A live post in a muted channel isn't counted, so
-  /// it drops the window.
+  /// window never fetched.
   bool _windowStillCovers(String id) {
     final window = _completeWindows[id];
     if (window == null ||
@@ -103,6 +119,7 @@ extension _UnreadCatchUp on ChannelsNotifier {
 
       final session = _lifecycleRef.read(relaySessionProvider.notifier);
       final mutedChannelIds = _mutedChannelIds();
+      final mutedSkipsAtStart = Map.of(_mutedSkips);
       final readState = _lifecycleRef.read(readStateProvider);
       final readAtByChannel = {
         for (final channel in activeChannels)
@@ -309,6 +326,7 @@ extension _UnreadCatchUp on ChannelsNotifier {
             previous.muted == muted;
         final complete =
             !failedChannelIds.contains(id) &&
+            _mutedSkips[id] == mutedSkipsAtStart[id] &&
             (windowSizeByChannel[id] ?? 0) < _unreadCatchUpLimit &&
             (_observedUnreadEventsByChannel[id]?.length ?? 0) <
                 _unreadCatchUpLimit &&
