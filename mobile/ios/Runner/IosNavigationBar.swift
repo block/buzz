@@ -374,7 +374,10 @@ private final class IosNavigationBarView: NSObject, FlutterPlatformView {
         let rightEdge = container.bounds.width - titleInsetRight - 20 - trailingWidth
         availableWidth = max(0, min(center - leftEdge, rightEdge - center) * 2 - 16)
       }
-      var size = title.sizeThatFits(CGSize(width: availableWidth, height: 44))
+      // A hand-framed stack view's sizeThatFits returns its current bounds,
+      // so a zero-width first pass would stick. Measure the label instead.
+      let measured: UIView = title === compactTitleContainer ? compactTitle : title
+      var size = measured.sizeThatFits(CGSize(width: availableWidth, height: 44))
       size.width = min(size.width, availableWidth)
       title.frame = CGRect(x: alignCollapsedTitleToLeading
                            ? navigation.navigationBar.layoutMargins.left
