@@ -660,6 +660,15 @@ pub async fn restriction_state_read_at(
     )
     .await?;
     let read_at = std::time::Instant::now();
+    let value = restriction_state_on(&mut connection, community, pubkey).await?;
+    Ok(ReadAt { value, read_at })
+}
+
+pub(crate) async fn restriction_state_on(
+    connection: &mut sqlx::PgConnection,
+    community: CommunityId,
+    pubkey: &[u8],
+) -> Result<RestrictionState> {
     let row = sqlx::query(
         r#"
         SELECT
@@ -680,16 +689,13 @@ pub async fn restriction_state_read_at(
     )
     .bind(community.as_uuid())
     .bind(pubkey)
-    .fetch_one(&mut *connection)
+    .fetch_one(connection)
     .await?;
 
-    Ok(ReadAt {
-        value: RestrictionState {
-            banned: row.try_get("banned")?,
-            own_banned: row.try_get("own_banned")?,
-            muted_until: row.try_get("muted_until")?,
-        },
-        read_at,
+    Ok(RestrictionState {
+        banned: row.try_get("banned")?,
+        own_banned: row.try_get("own_banned")?,
+        muted_until: row.try_get("muted_until")?,
     })
 }
 

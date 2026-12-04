@@ -288,6 +288,8 @@ impl RelayInfo {
             // or nothing changes. A relay without it ignores or refuses the
             // tag, so a client checks this before sending it.
             "buzz-dm-agents".to_string(),
+            // kind:9034 community grants (NOSTR.md, Community maintainers).
+            "buzz-community-maintainers".to_string(),
         ];
         let gif = gif_provider.map(|provider| {
             supported_extensions.push("buzz-gif".to_string());
