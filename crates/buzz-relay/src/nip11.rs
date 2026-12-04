@@ -520,7 +520,7 @@ pub(crate) async fn nip11_document(
     let metadata = match tenant.as_ref() {
         Some(tenant) => state
             .db
-            .get_community_metadata(tenant.community())
+            .get_community_metadata(buzz_db::Scope::Home(tenant.community()))
             .await
             .ok(),
         None => None,
