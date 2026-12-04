@@ -853,7 +853,9 @@ pub async fn dispatch_action(
 
                     #[cfg(feature = "reqwest")]
                     {
-                        let result = call_webhook_impl(url, method_str, headers, body).await?;
+                        let result = call_webhook_impl(
+                            url, method_str, headers, body, engine.config.allow_http_webhooks,
+                        ).await?;
                         Ok(StepResult::Completed(result))
                     }
 
@@ -1027,17 +1029,23 @@ async fn prepare_webhook_request(
     method: &str,
     headers: &Option<std::collections::HashMap<String, String>>,
     body: &Option<String>,
+    allow_http: bool,
 ) -> Result<reqwest::RequestBuilder, WorkflowError> {
     use std::time::Duration;
 
     let parsed_url = reqwest::Url::parse(url)
         .map_err(|e| WorkflowError::WebhookError(format!("invalid URL: {e}")))?;
 
-    if parsed_url.scheme() != "https" {
-        return Err(WorkflowError::WebhookError(
-            "webhook URL must use HTTPS".into(),
-        ));
-    }
+    let default_port = match parsed_url.scheme() {
+        "https" => 443,
+        "http" if allow_http => 80,
+        _ => {
+            let schemes = if allow_http { "HTTP or HTTPS" } else { "HTTPS" };
+            return Err(WorkflowError::WebhookError(format!(
+                "webhook URL must use {schemes}"
+            )));
+        }
+    };
     if let Some(headers) = headers {
         for name in headers.keys() {
             if name.eq_ignore_ascii_case("host") || name.eq_ignore_ascii_case(":authority") {
@@ -1052,7 +1060,7 @@ async fn prepare_webhook_request(
         .host_str()
         .ok_or_else(|| WorkflowError::WebhookError("URL has no host".into()))?;
 
-    let port = parsed_url.port().unwrap_or(443);
+    let port = parsed_url.port().unwrap_or(default_port);
 
     let safe_ip = check_ssrf(host, port).await?;
 
@@ -1095,8 +1103,9 @@ async fn call_webhook_impl(
     method: &str,
     headers: &Option<std::collections::HashMap<String, String>>,
     body: &Option<String>,
+    allow_http: bool,
 ) -> Result<JsonValue, WorkflowError> {
-    let resp = prepare_webhook_request(url, method, headers, body)
+    let resp = prepare_webhook_request(url, method, headers, body, allow_http)
         .await?
         .send()
         .await
@@ -1507,24 +1516,55 @@ mod tests {
     #[cfg(feature = "reqwest")]
     #[tokio::test]
     async fn webhook_rejects_disallowed_destinations_at_execution() {
-        for (url, header, expected) in [
-            ("http://example.invalid", None, "webhook URL must use HTTPS"),
-            ("ftp://example.invalid", None, "webhook URL must use HTTPS"),
+        for (allow_http, url, header, expected) in [
             (
+                false,
+                "http://example.invalid",
+                None,
+                "webhook URL must use HTTPS",
+            ),
+            (
+                false,
+                "ftp://example.invalid",
+                None,
+                "webhook URL must use HTTPS",
+            ),
+            (
+                false,
                 "https://example.invalid",
                 Some("hOsT"),
                 "cannot override the destination",
             ),
             (
+                false,
                 "https://example.invalid",
                 Some(":AuThOrItY"),
                 "cannot override the destination",
             ),
-            ("https://127.0.0.1", None, "SSRF blocked"),
+            (false, "https://127.0.0.1", None, "SSRF blocked"),
+            (
+                true,
+                "ftp://example.invalid",
+                None,
+                "webhook URL must use HTTP or HTTPS",
+            ),
+            (true, "http://127.0.0.1", None, "SSRF blocked"),
+            (
+                true,
+                "http://example.invalid",
+                Some("Host"),
+                "cannot override the destination",
+            ),
+            (
+                true,
+                "http://example.invalid",
+                Some(":authority"),
+                "cannot override the destination",
+            ),
         ] {
             let headers =
                 header.map(|name| HashMap::from([(name.to_owned(), "unused".to_owned())]));
-            let err = call_webhook_impl(url, "POST", &headers, &None)
+            let err = call_webhook_impl(url, "POST", &headers, &None, allow_http)
                 .await
                 .unwrap_err();
             assert!(err.to_string().contains(expected), "{err}");
@@ -1533,15 +1573,28 @@ mod tests {
 
     #[cfg(feature = "reqwest")]
     #[tokio::test]
-    async fn webhook_preserves_https_destination_credentials_and_body() {
-        // A public IP literal lets us build the actual outbound request without network I/O.
-        let url = "https://1.1.1.1:8443/notify";
-        let headers = HashMap::from([("Authorization".to_owned(), "Bearer example".to_owned())]);
-        let request = prepare_webhook_request(url, "PUT", &Some(headers), &Some("ready".into()))
+    async fn webhook_allows_public_http_when_enabled() {
+        let url = "http://1.1.1.1/notify";
+        let request = prepare_webhook_request(url, "POST", &None, &None, true)
             .await
             .unwrap()
             .build()
             .unwrap();
+        assert_eq!(request.url().as_str(), url);
+    }
+
+    #[cfg(feature = "reqwest")]
+    #[tokio::test]
+    async fn webhook_preserves_https_destination_credentials_and_body() {
+        // A public IP literal lets us build the actual outbound request without network I/O.
+        let url = "https://1.1.1.1:8443/notify";
+        let headers = HashMap::from([("Authorization".to_owned(), "Bearer example".to_owned())]);
+        let request =
+            prepare_webhook_request(url, "PUT", &Some(headers), &Some("ready".into()), false)
+                .await
+                .unwrap()
+                .build()
+                .unwrap();
 
         assert_eq!(request.url().as_str(), url);
         assert_eq!(request.method(), reqwest::Method::PUT);

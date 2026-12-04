@@ -413,7 +413,9 @@ void main() {
           FontWeight.w600,
         );
         expect(find.bySemanticsLabel('solo, unread'), findsOneWidget);
-        await tester.tap(find.text('Project'));
+        expect(find.text('Project'), findsOneWidget);
+        expect(find.bySemanticsLabel('See all Project'), findsOneWidget);
+        await tester.tap(find.text('Unread'));
         await tester.pumpAndSettle();
         expect(find.text('solo').hitTestable(), findsNothing);
         expect(
@@ -422,6 +424,8 @@ void main() {
         );
         reads.read('msg:reply', channels.timestamp);
         await tester.pumpAndSettle();
+        expect(find.text('Project'), findsOneWidget);
+        expect(find.text('Unread'), findsNothing);
         expect(
           find.byKey(const ValueKey('solo-section-unread-Project')),
           findsNothing,

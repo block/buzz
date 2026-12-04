@@ -15,6 +15,13 @@ import 'package:buzz/shared/hosted/known_communities_provider.dart';
 import 'package:buzz/shared/hosted/organization_sign_in.dart';
 import 'package:buzz/features/channels/default_agent_launcher.dart';
 import 'package:buzz/features/agents/agents_page.dart';
+import 'package:buzz/features/activity/activity_provider.dart';
+import 'package:buzz/features/activity/feed_item.dart';
+import 'package:buzz/features/channels/channel_detail_page.dart';
+import 'package:buzz/features/channels/channel_sections/section_reorder_sheet.dart';
+import 'package:buzz/features/channels/conversation_row_icon.dart';
+import 'package:buzz/features/channels/me/me_page.dart';
+import 'package:buzz/shared/shortcuts/keyboard_shortcuts.dart';
 
 import 'package:nostr/nostr.dart' as nostr;
 import 'package:shared_preferences_platform_interface/shared_preferences_platform_interface.dart';
@@ -98,6 +105,7 @@ part 'channels_page_test/unread_readiness_tests.dart';
 part 'channels_page_test/filter_feedback_tests.dart';
 part 'channels_page_test/home_community_flight.dart';
 part 'channels_page_test/read_seed_journey.dart';
+part 'channels_page_test/messages_activity_journey.dart';
 
 Future<void> _chooseSectionOption(
   WidgetTester tester,
@@ -144,8 +152,10 @@ void main() {
     ValueChanged<double>? onSettingsTransitionProgress,
     _FakeProfileNotifier? profile,
     bool realHome = false,
+    bool messages = false,
     Widget? soloSliver,
     ConversationPaneController? pane,
+    ConversationStepperSlot? conversationStepper,
     SharedPreferences? prefs,
   }) {
     final channelsPage = ChannelsPage(
@@ -156,6 +166,8 @@ void main() {
           const Scaffold(body: Text('Appearance destination')),
       onSettingsTransitionProgress: onSettingsTransitionProgress ?? (_) {},
       soloSliver: soloSliver,
+      messagesActionsBuilder: messages ? (_, _) => [] : null,
+      conversationStepper: conversationStepper,
     );
     return ProviderScope(
       overrides: [
@@ -248,6 +260,8 @@ void main() {
       isMember: true,
     ),
   ];
+
+  _messagesActivityJourney(buildTestable, () => emptyPrefs, testChannels);
 
   testWidgets('See all uses the portrait row throughout the route push', (
     tester,

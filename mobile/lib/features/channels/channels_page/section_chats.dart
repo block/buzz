@@ -48,6 +48,9 @@ SectionChatContent _watchSectionChats(
     readState: read,
     channelsNotifier: ref.watch(channelsProvider.notifier),
   );
+  final targets = messages
+      ? ref.watch(messagesActivityTargetsProvider)
+      : const <String, MessagesActivityTarget>{};
   final section = key.startsWith('group:')
       ? layout.section(key.substring(6))
       : null;
@@ -55,12 +58,18 @@ SectionChatContent _watchSectionChats(
     title: section?.name ?? title,
     channels: ordered,
     buildRow: (c, [onTap]) => solo(c)
-        ? SoloChatTile(key: ValueKey(c.id), channel: c, onTap: onTap)
+        ? SoloChatTile(
+            key: ValueKey(c.id),
+            channel: c,
+            hasActivityTarget: targets.containsKey(c.id),
+            onTap: onTap,
+          )
         : _ChannelTile(
             key: ValueKey(c.id),
             channel: c,
             isUnread: highlights.unread.contains(c.id),
             boldUnread: highlights.rowUnread.contains(c.id),
+            hasActivityTarget: targets.containsKey(c.id),
             hasAttention: highlights.attention.contains(c.id),
             isMuted: mutes[c.id]?.muted == true,
             currentPubkey: viewer,

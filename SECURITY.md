@@ -105,7 +105,8 @@ is how harnessed agents and CI receive their identity.
 
 - All UUIDs (channel IDs, workflow IDs) are validated at API boundaries before
   use in database queries.
-- Workflow `call_webhook` actions require a public HTTPS URL and reject
+- Workflow `call_webhook` actions require HTTPS by default. Operators can permit plain HTTP
+  with `BUZZ_WORKFLOW_ALLOW_HTTP_WEBHOOKS=true`. Both modes reject
   workflow-supplied `Host` and `:authority` headers. Before sending, the relay
   resolves the URL’s hostname and checks the addresses against its SSRF blocklist.
 - Workflow response bodies are size-limited to prevent memory exhaustion.
