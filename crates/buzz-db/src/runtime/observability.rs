@@ -1613,13 +1613,13 @@ mod tests {
             .get_thread_summary(Scope::Community(test_scope), &[16; 32])
             .await;
         let _ = writer_db
-            .get_channel_for_event_write(test_scope, Uuid::new_v4())
+            .get_channel_for_event_write(Scope::Channel(test_scope, Uuid::new_v4()))
             .await;
         let _ = writer_db
-            .get_members_for_event_write(test_scope, Uuid::new_v4())
+            .get_members_for_event_write(Scope::Channel(test_scope, Uuid::new_v4()))
             .await;
         let _ = writer_db
-            .get_users_bulk_for_event_write(test_scope, &[vec![11; 32]])
+            .get_users_bulk_for_event_write(Scope::Home(test_scope), &[vec![11; 32]])
             .await;
         let _ = writer_db
             .huddle_started_link_exists_for_event_write(
@@ -1647,7 +1647,9 @@ mod tests {
         let _ = writer_db
             .with_inactive_community_fence(test_scope, |_| ())
             .await;
-        let _ = writer_db.reap_expired_ephemeral_channels().await;
+        let _ = writer_db
+            .reap_expired_ephemeral_channels(Scope::Fleet)
+            .await;
         let deletion_store = writer_db.deletion_store();
         let _ = deletion_store.reap_expired_serving_write_leases(1).await;
         let _ = deletion_store.serving_lease_stats().await;

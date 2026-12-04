@@ -155,19 +155,22 @@ async fn load_match_context(
     authors.dedup();
     let memberships = state
         .db
-        .membership_pairs(batch.community, &channels, &authors)
+        .membership_pairs(
+            Scope::Channels(batch.community, channels.to_vec()),
+            &authors,
+        )
         .await?
         .into_iter()
         .collect();
     let named_only = NamedOnlyChannels::from_typed(
         state
             .db
-            .named_only_channels_among(batch.community, &channels)
+            .named_only_channels_among(Scope::Channels(batch.community, channels.to_vec()))
             .await?,
     );
     let listed = state
         .db
-        .listed_channels_among(batch.community, &channels)
+        .listed_channels_among(Scope::Channels(batch.community, channels.to_vec()))
         .await?
         .into_iter()
         .collect();
@@ -427,7 +430,7 @@ async fn channel_authorizes_wake(
 ) -> buzz_db::Result<bool> {
     if state
         .db
-        .is_member(wake.community, channel, &wake.author)
+        .is_member(Scope::Channel(wake.community, channel), &wake.author)
         .await?
     {
         return Ok(true);
@@ -447,7 +450,7 @@ async fn channel_authorizes_wake(
     }
     if state
         .db
-        .listed_channels_among(wake.community, &[channel])
+        .listed_channels_among(Scope::Channels(wake.community, [channel].to_vec()))
         .await?
         .is_empty()
     {
@@ -1328,8 +1331,7 @@ mod postgres_tests {
         state
             .db
             .add_member(
-                community,
-                channel,
+                Scope::Channel(community, channel),
                 &agent_bytes,
                 buzz_core::channel::MemberRole::Bot,
                 Some(&owner_bytes),
@@ -1614,7 +1616,7 @@ mod postgres_tests {
         for channel in [open, unlisted, system] {
             let record = state
                 .db
-                .get_channel(community, channel)
+                .get_channel(Scope::Channel(community, channel))
                 .await
                 .expect("channel");
             assert_eq!(record.visibility, "open", "{channel}");
@@ -1701,7 +1703,7 @@ mod postgres_tests {
         assert!(
             !state
                 .db
-                .is_member(community, open, &outsider_bytes)
+                .is_member(Scope::Channel(community, open), &outsider_bytes)
                 .await
                 .expect("membership"),
             "a mention does not add the non-member"

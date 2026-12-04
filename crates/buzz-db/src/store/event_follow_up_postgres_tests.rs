@@ -751,7 +751,10 @@ async fn assert_entry_points(db: &Db, community: CommunityId, channel: Uuid, key
     let relay_keys = Keys::generate();
     let before = reset_deadline(pool, community, channel).await;
     let mut snapshot = db
-        .lock_member_snapshot(community, channel, &relay_keys.public_key().to_bytes())
+        .lock_member_snapshot(
+            Scope::Channel(community, channel),
+            &relay_keys.public_key().to_bytes(),
+        )
         .await
         .expect("lock member snapshot");
     let roster = EventBuilder::new(Kind::Custom(39002), "")

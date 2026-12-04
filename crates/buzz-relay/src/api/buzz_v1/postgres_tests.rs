@@ -180,7 +180,7 @@ async fn accessory_router_signed_url_body_replay_and_actor_boundary() {
     let channel = state
         .db
         .create_channel(
-            community,
+            Scope::Home(community),
             "boundary",
             buzz_db::channel::ChannelType::Stream,
             buzz_db::channel::ChannelVisibility::Open,
@@ -202,8 +202,7 @@ async fn accessory_router_signed_url_body_replay_and_actor_boundary() {
     state
         .db
         .add_member(
-            community,
-            channel,
+            Scope::Channel(community, channel),
             &other.public_key().to_bytes(),
             buzz_db::channel::MemberRole::Member,
             None,
@@ -284,7 +283,7 @@ async fn accessory_batch_outcomes_are_independent_and_return_applied_rows() {
             state
                 .db
                 .create_channel(
-                    community,
+                    Scope::Home(community),
                     name,
                     buzz_db::channel::ChannelType::Stream,
                     buzz_db::channel::ChannelVisibility::Open,
@@ -403,7 +402,7 @@ async fn accessory_write_revocation_is_terminal_before_persistence() {
     let channel = state
         .db
         .create_channel(
-            community,
+            Scope::Home(community),
             "revocation",
             buzz_db::channel::ChannelType::Stream,
             buzz_db::channel::ChannelVisibility::Open,
@@ -655,7 +654,7 @@ async fn signed_sidebar_deletion(deletion_kind: u16) {
     let channel = state
         .db
         .create_channel(
-            community,
+            Scope::Home(community),
             "deletion",
             buzz_db::channel::ChannelType::Stream,
             buzz_db::channel::ChannelVisibility::Open,
@@ -670,8 +669,7 @@ async fn signed_sidebar_deletion(deletion_kind: u16) {
         state
             .db
             .add_member(
-                community,
-                channel,
+                Scope::Channel(community, channel),
                 &key.public_key().to_bytes(),
                 buzz_db::channel::MemberRole::Member,
                 None,

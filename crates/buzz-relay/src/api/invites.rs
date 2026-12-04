@@ -1522,7 +1522,10 @@ mod postgres_tests {
             roles.push(
                 state
                     .db
-                    .get_member_role(community, *channel_id, &keys.public_key().to_bytes())
+                    .get_member_role(
+                        Scope::Channel(community, *channel_id),
+                        &keys.public_key().to_bytes(),
+                    )
                     .await
                     .expect("member role"),
             );

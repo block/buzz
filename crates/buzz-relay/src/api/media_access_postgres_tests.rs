@@ -210,7 +210,7 @@ async fn private_media_revocation_http_journey() {
     let channel = state
         .db
         .create_channel(
-            tenant.community(),
+            Scope::Home(tenant.community()),
             "private-media",
             ChannelType::Stream,
             ChannelVisibility::Private,
@@ -225,8 +225,7 @@ async fn private_media_revocation_http_journey() {
         state
             .db
             .add_member(
-                tenant.community(),
-                channel,
+                Scope::Channel(tenant.community(), channel),
                 keys.public_key().as_bytes(),
                 MemberRole::Member,
                 Some(owner.public_key().as_bytes()),
@@ -402,8 +401,7 @@ async fn private_media_revocation_http_journey() {
     state
         .db
         .remove_member(
-            tenant.community(),
-            channel,
+            Scope::Channel(tenant.community(), channel),
             member.public_key().as_bytes(),
             owner.public_key().as_bytes(),
         )
@@ -483,7 +481,7 @@ async fn private_media_revocation_http_journey() {
     let open = state
         .db
         .create_channel(
-            tenant.community(),
+            Scope::Home(tenant.community()),
             "open-media",
             ChannelType::Stream,
             ChannelVisibility::Open,
@@ -547,8 +545,7 @@ async fn private_media_revocation_http_journey() {
     state
         .db
         .add_member(
-            tenant.community(),
-            channel,
+            Scope::Channel(tenant.community(), channel),
             agent.public_key().as_bytes(),
             MemberRole::Member,
             Some(owner.public_key().as_bytes()),
@@ -567,8 +564,7 @@ async fn private_media_revocation_http_journey() {
     state
         .db
         .remove_member(
-            tenant.community(),
-            channel,
+            Scope::Channel(tenant.community(), channel),
             agent.public_key().as_bytes(),
             owner.public_key().as_bytes(),
         )

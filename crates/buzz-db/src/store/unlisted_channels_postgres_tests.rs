@@ -4,6 +4,7 @@
 
 use crate::channel::ChannelUpdate;
 use crate::Db;
+use crate::Scope;
 use buzz_core::channel::{ChannelType, ChannelVisibility};
 use buzz_core::CommunityId;
 use nostr::Keys;
@@ -57,7 +58,7 @@ impl Fixture {
     ) -> Uuid {
         self.db
             .create_channel(
-                self.community,
+                Scope::Home(self.community),
                 name,
                 channel_type,
                 visibility,
@@ -73,8 +74,7 @@ impl Fixture {
     async fn set_unlisted(&self, channel: Uuid, unlisted: bool) -> crate::channel::ChannelRecord {
         self.db
             .update_channel(
-                self.community,
-                channel,
+                Scope::Channel(self.community, channel),
                 ChannelUpdate {
                     unlisted: Some(unlisted),
                     ..Default::default()
@@ -87,14 +87,14 @@ impl Fixture {
 
     async fn implicit(&self, reader: &Keys) -> Vec<Uuid> {
         self.db
-            .get_accessible_channel_ids(self.community, &reader.public_key().to_bytes())
+            .get_accessible_channel_ids(Scope::User(self.community, reader.public_key()))
             .await
             .expect("accessible channel ids")
     }
 
     async fn listed(&self, reader: &Keys) -> Vec<Uuid> {
         self.db
-            .get_accessible_channels(self.community, &reader.public_key().to_bytes(), None, None)
+            .get_accessible_channels(Scope::User(self.community, reader.public_key()), None, None)
             .await
             .expect("accessible channels")
             .into_iter()
@@ -129,8 +129,7 @@ impl Fixture {
     ) -> Vec<crate::channel_members::ReadableNamedOnlyChannel> {
         self.db
             .get_readable_named_only_channels(
-                self.community,
-                &reader.public_key().to_bytes(),
+                Scope::User(self.community, reader.public_key()),
                 named,
             )
             .await
@@ -150,7 +149,7 @@ async fn unlisted_open_channel_is_named_only_for_non_members() {
     let record = f.set_unlisted(unlisted, true).await;
     assert!(record.unlisted, "update_channel returns the new setting");
     assert!(
-        f.db.get_channel(f.community, unlisted)
+        f.db.get_channel(Scope::Channel(f.community, unlisted))
             .await
             .expect("get channel")
             .unlisted,
@@ -182,8 +181,7 @@ async fn unlisted_open_channel_is_named_only_for_non_members() {
     // and the joiner then lists it like any member.
     let joined =
         f.db.put_member(
-            f.community,
-            unlisted,
+            Scope::Channel(f.community, unlisted),
             &f.outsider.public_key().to_bytes(),
             None,
             None,
@@ -306,8 +304,7 @@ async fn unlisted_private_channel_stays_private_and_opens_unlisted() {
 
     let opened =
         f.db.update_channel(
-            f.community,
-            chat,
+            Scope::Channel(f.community, chat),
             ChannelUpdate {
                 visibility: Some("open".into()),
                 ..Default::default()
@@ -331,7 +328,10 @@ async fn group_metadata_publishes_the_stored_unlisted_flag() {
     let f = Fixture::new().await;
     let chat = f.channel("chat", ChannelVisibility::Open).await;
     let flag = vec!["unlisted".to_string()];
-    let before = f.db.get_channel(f.community, chat).await.expect("channel");
+    let before =
+        f.db.get_channel(Scope::Channel(f.community, chat))
+            .await
+            .expect("channel");
     assert!(!crate::channel::group_metadata_tags(&before, &[]).contains(&flag));
     let after = f.set_unlisted(chat, true).await;
     assert!(crate::channel::group_metadata_tags(&after, &[]).contains(&flag));
@@ -360,8 +360,7 @@ async fn channel_created_unlisted_is_never_listed() {
         .expect("sign 9007");
     let created =
         f.db.create_channel_with_event(
-            f.community,
-            with_event,
+            Scope::Channel(f.community, with_event),
             crate::channel::NewChannel {
                 name: "solo",
                 channel_type: ChannelType::Stream,
@@ -381,7 +380,7 @@ async fn channel_created_unlisted_is_never_listed() {
 
     let relay_chosen =
         f.db.create_labeled_channel(
-            f.community,
+            Scope::Home(f.community),
             "solo-2",
             ChannelType::Stream,
             ChannelVisibility::Open,
@@ -398,7 +397,7 @@ async fn channel_created_unlisted_is_never_listed() {
     let listed = f.channel("listed", ChannelVisibility::Open).await;
     assert!(
         !f.db
-            .get_channel(f.community, listed)
+            .get_channel(Scope::Channel(f.community, listed))
             .await
             .expect("channel")
             .unlisted,
@@ -407,7 +406,7 @@ async fn channel_created_unlisted_is_never_listed() {
 
     for chat in [with_event, relay_chosen] {
         assert!(
-            f.db.get_channel(f.community, chat)
+            f.db.get_channel(Scope::Channel(f.community, chat))
                 .await
                 .expect("channel")
                 .unlisted,
@@ -468,7 +467,7 @@ async fn cached_channel_sets_match_the_uncached_named_only_read() {
         ids
     };
     let open =
-        f.db.get_listed_open_channels_read_at(f.community)
+        f.db.get_listed_open_channels_read_at(Scope::Home(f.community))
             .await
             .expect("listed open channels")
             .value;
@@ -483,7 +482,7 @@ async fn cached_channel_sets_match_the_uncached_named_only_read() {
         (&f.outsider, Vec::new()),
     ] {
         let member =
-            f.db.get_member_channels_read_at(f.community, &reader.public_key().to_bytes())
+            f.db.get_member_channels_read_at(Scope::User(f.community, reader.public_key()))
                 .await
                 .expect("member channels")
                 .value;
@@ -510,9 +509,19 @@ async fn cached_channel_sets_match_the_uncached_named_only_read() {
         crate::channel_members::merge_channel_ids(&mut implicit, &open.implicit);
         assert_eq!(sorted(implicit), sorted(f.implicit(reader).await));
     }
+    // With no names, the read still returns listed system channels, and a
+    // member's joined ones, so no channel list bounds it. An unlisted system
+    // channel the reader has not joined stays out.
+    let ids = |rows: Vec<(Uuid, String)>| sorted(rows.into_iter().map(|(id, _)| id).collect());
+    assert_eq!(ids(f.named_only(&f.outsider, &[]).await), [system_listed]);
+    assert_eq!(
+        ids(f.named_only(&f.owner, &[]).await),
+        sorted(vec![system_private, system_listed, system_unlisted])
+    );
+
     // The owner is a member of every stream channel, listed or not.
     let owner =
-        f.db.get_member_channels_read_at(f.community, &f.owner.public_key().to_bytes())
+        f.db.get_member_channels_read_at(Scope::User(f.community, f.owner.public_key()))
             .await
             .expect("owner member channels")
             .value;

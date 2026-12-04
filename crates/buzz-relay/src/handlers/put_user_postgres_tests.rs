@@ -57,7 +57,7 @@ async fn role_of(
 ) -> Option<String> {
     state
         .db
-        .get_members(tenant.community(), channel_id)
+        .get_members(Scope::Channel(tenant.community(), channel_id))
         .await
         .expect("members")
         .into_iter()

@@ -1331,7 +1331,11 @@ async fn run_active_audio_connection(
     // handles the same-room case.
     #[cfg(test)]
     crate::nip_fi_test_hooks::before_room_archive_recheck(tenant.community()).await;
-    match state.db.get_channel(tenant.community(), channel_id).await {
+    match state
+        .db
+        .get_channel(Scope::Channel(tenant.community(), channel_id))
+        .await
+    {
         Ok(ch) if ch.archived_at.is_some() => {
             shadow_attempt.refused();
             debug!(channel_id = %channel_id, "channel archived before room join");
@@ -2498,40 +2502,43 @@ impl crate::audio::room::RoomEndHandler for CommittedRoomEnd {
         }
         match state
             .db
-            .archive_channel_if(self.tenant.community(), room.channel_id, || async {
-                let Some(generation) = self.owner_generation else {
-                    return Ok(true);
-                };
-                let Some(mesh) = state.mesh() else {
-                    return Ok(false);
-                };
-                if !mesh.owners.owns_generation(room.channel_id, generation) {
-                    return Ok(false);
-                }
-                let fenced = buzz_relay_mesh::FencedHeader {
-                    session_id: room.channel_id,
-                    generation,
-                    owner_runtime_id: mesh.local_runtime_id,
-                };
-                let checked = tokio::time::timeout(
-                    Duration::from_secs(5),
-                    mesh.effective_directory()
-                        .validate(self.tenant.community(), &fenced),
-                )
-                .await;
-                match checked {
-                    Ok(Ok(())) => Ok(mesh.owners.owns_generation(room.channel_id, generation)),
-                    Ok(Err(
-                        buzz_relay_mesh::MeshError::StaleGeneration { .. }
-                        | buzz_relay_mesh::MeshError::NoActiveLease { .. }
-                        | buzz_relay_mesh::MeshError::OwnerMismatch { .. }
-                        | buzz_relay_mesh::MeshError::FutureGeneration { .. },
-                    )) => Ok(false),
-                    _ => Err(buzz_db::DbError::AccessDenied(
-                        "Huddle ownership could not be verified".into(),
-                    )),
-                }
-            })
+            .archive_channel_if(
+                Scope::Channel(self.tenant.community(), room.channel_id),
+                || async {
+                    let Some(generation) = self.owner_generation else {
+                        return Ok(true);
+                    };
+                    let Some(mesh) = state.mesh() else {
+                        return Ok(false);
+                    };
+                    if !mesh.owners.owns_generation(room.channel_id, generation) {
+                        return Ok(false);
+                    }
+                    let fenced = buzz_relay_mesh::FencedHeader {
+                        session_id: room.channel_id,
+                        generation,
+                        owner_runtime_id: mesh.local_runtime_id,
+                    };
+                    let checked = tokio::time::timeout(
+                        Duration::from_secs(5),
+                        mesh.effective_directory()
+                            .validate(self.tenant.community(), &fenced),
+                    )
+                    .await;
+                    match checked {
+                        Ok(Ok(())) => Ok(mesh.owners.owns_generation(room.channel_id, generation)),
+                        Ok(Err(
+                            buzz_relay_mesh::MeshError::StaleGeneration { .. }
+                            | buzz_relay_mesh::MeshError::NoActiveLease { .. }
+                            | buzz_relay_mesh::MeshError::OwnerMismatch { .. }
+                            | buzz_relay_mesh::MeshError::FutureGeneration { .. },
+                        )) => Ok(false),
+                        _ => Err(buzz_db::DbError::AccessDenied(
+                            "Huddle ownership could not be verified".into(),
+                        )),
+                    }
+                },
+            )
             .await
         {
             Ok(true) => {}
@@ -3234,7 +3241,7 @@ async fn check_membership_for_admission(
     // Load channel first — reject archived channels before any membership check.
     let channel = state
         .db
-        .get_channel(tenant.community(), channel_id)
+        .get_channel(Scope::Channel(tenant.community(), channel_id))
         .await
         .map_err(|e| match e {
             buzz_db::DbError::ChannelNotFound(_) => AdmissionRefusal::Denied("channel not found"),
@@ -3279,7 +3286,7 @@ async fn check_membership_for_admission(
     } else {
         parent_record = state
             .db
-            .get_channel(tenant.community(), lifecycle_parent_id)
+            .get_channel(Scope::Channel(tenant.community(), lifecycle_parent_id))
             .await
             .map_err(|e| match e {
                 buzz_db::DbError::ChannelNotFound(_) => {
@@ -9707,7 +9714,10 @@ mod tests {
             );
 
             // ── Archive now succeeds — lock is released ───────────────────────
-            let archive_after_commit = state.db.archive_channel(community_id, channel_id).await;
+            let archive_after_commit = state
+                .db
+                .archive_channel(Scope::Channel(community_id, channel_id))
+                .await;
             assert!(
                 archive_after_commit.is_ok(),
                 "F2b: archive must succeed after join transaction commits; \
@@ -9915,7 +9925,7 @@ mod tests {
             // ── Archive now succeeds ──────────────────────────────────────────
             let archive_after_commit = state
                 .db
-                .archive_channel(community_id, child_channel_id)
+                .archive_channel(Scope::Channel(community_id, child_channel_id))
                 .await;
             assert!(
                 archive_after_commit.is_ok(),
@@ -11661,7 +11671,7 @@ mod tests {
             // empty audio map. Remote removal invokes this same finalizer.
             assert!(state
                 .db
-                .get_channel(community, channel_id)
+                .get_channel(Scope::Channel(community, channel_id))
                 .await
                 .unwrap()
                 .archived_at
@@ -11838,7 +11848,7 @@ mod tests {
                 if archived_first {
                     state
                         .db
-                        .archive_channel(community, channel_id)
+                        .archive_channel(Scope::Channel(community, channel_id))
                         .await
                         .unwrap();
                 }
@@ -11878,7 +11888,7 @@ mod tests {
                 );
                 assert!(state
                     .db
-                    .get_channel(community, channel_id)
+                    .get_channel(Scope::Channel(community, channel_id))
                     .await
                     .unwrap()
                     .archived_at

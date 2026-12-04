@@ -113,7 +113,7 @@ pub async fn send_moderation_notice(
     let (dm_channel, was_created) = state
         .db
         .open_dm(
-            tenant.community(),
+            Scope::Home(tenant.community()),
             &[recipient_pubkey],
             relay_pubkey_bytes.as_slice(),
             false,
@@ -147,7 +147,10 @@ pub async fn send_moderation_notice(
     // The closed-loop trust requirement needs the notice to reappear.
     state
         .db
-        .unhide_dm(tenant.community(), dm_channel_id, recipient_pubkey)
+        .unhide_dm(
+            Scope::Channel(tenant.community(), dm_channel_id),
+            recipient_pubkey,
+        )
         .await?;
     // Clients filter the sidebar on the NIP-DV snapshot, not `hidden_at`, so
     // republish it before the notice that makes them re-read.

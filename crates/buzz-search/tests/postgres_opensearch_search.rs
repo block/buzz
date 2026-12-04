@@ -553,7 +553,7 @@ async fn channel(db: &Db, community: CommunityId, owner: &Keys) -> Uuid {
         .await
         .expect("ensure user");
     db.create_channel(
-        community,
+        Scope::Home(community),
         &format!("sync-{}", Uuid::new_v4().simple()),
         ChannelType::Stream,
         ChannelVisibility::Open,

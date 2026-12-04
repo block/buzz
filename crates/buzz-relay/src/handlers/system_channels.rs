@@ -22,6 +22,7 @@
 //! The addition is per filter. Another filter in the same request keeps the
 //! implicit set, so naming one channel cannot widen a sibling filter.
 
+use buzz_db::Scope;
 use std::borrow::Cow;
 use std::collections::HashSet;
 
@@ -339,7 +340,10 @@ pub(crate) async fn readable_named_only_channels_for_filters(
         NamedOnlyChannels::from_readable(
             &state
                 .db
-                .get_readable_named_only_channels(community, pubkey, &named)
+                .get_readable_named_only_channels(
+                    crate::state::user_scope(community, pubkey)?,
+                    &named,
+                )
                 .await?,
         )
     };
@@ -376,7 +380,7 @@ pub(crate) async fn keep_repaired_named_only_channels_named(
     };
     let typed = state
         .db
-        .named_only_channels_among(community, repaired)
+        .named_only_channels_among(Scope::Channels(community, repaired.to_vec()))
         .await?;
     move_named_only_channels(implicit, repaired_from, &typed, named_only);
     Ok(())

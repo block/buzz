@@ -291,7 +291,7 @@ impl ActionSink for RelayActionSink {
             // owner hid. Only the interactive open command changes visibility.
             let (channel, was_created) = state
                 .db
-                .create_dm_if_missing(community_id, &[&author, &recipient], &author)
+                .create_dm_if_missing(Scope::Home(community_id), &[&author, &recipient], &author)
                 .await
                 .map_err(|e| ActionSinkError::Database(e.to_string()))?;
             // Refresh on every attempt: a prior attempt may have persisted the
@@ -387,7 +387,7 @@ impl ActionSink for RelayActionSink {
 
             let channel = state
                 .db
-                .get_channel_for_event_write(tenant.community(), channel_uuid)
+                .get_channel_for_event_write(Scope::Channel(tenant.community(), channel_uuid))
                 .await
                 .map_err(|e| match &e {
                     buzz_db::DbError::ChannelNotFound(_) | buzz_db::DbError::NotFound(_) => {
@@ -514,13 +514,13 @@ impl ActionSink for RelayActionSink {
             // must not drop the message, so log and proceed with the base tags.
             let members = state
                 .db
-                .get_members_for_event_write(tenant.community(), channel_uuid)
+                .get_members_for_event_write(Scope::Channel(tenant.community(), channel_uuid))
                 .await
                 .map_err(|e| ActionSinkError::Database(e.to_string()))?;
             let member_pubkeys: Vec<Vec<u8>> = members.iter().map(|m| m.pubkey.clone()).collect();
             let users = state
                 .db
-                .get_users_bulk_for_event_write(tenant.community(), &member_pubkeys)
+                .get_users_bulk_for_event_write(Scope::Home(tenant.community()), &member_pubkeys)
                 .await
                 .map_err(|e| ActionSinkError::Database(e.to_string()))?;
             let named_members: Vec<(String, String)> = users
@@ -1310,7 +1310,7 @@ mod postgres_tests {
         assert!(
             state
                 .db
-                .list_dms_for_user(community, &owner.to_bytes(), 10, None)
+                .list_dms_for_user(Scope::User(community, owner), 10, None)
                 .await
                 .expect("DM list")
                 .is_empty(),
@@ -1351,7 +1351,7 @@ mod postgres_tests {
             if let Some(channel) = channel_id {
                 state
                     .db
-                    .hide_dm(community, channel, &owner.to_bytes())
+                    .hide_dm(Scope::Channel(community, channel), &owner.to_bytes())
                     .await
                     .expect("hide DM");
             }
@@ -1430,7 +1430,7 @@ mod postgres_tests {
                 assert!(
                     state
                         .db
-                        .list_hidden_dms(community, &owner.to_bytes())
+                        .list_hidden_dms(Scope::User(community, owner))
                         .await
                         .expect("hidden DMs")
                         .contains(&channel),
@@ -1450,14 +1450,14 @@ mod postgres_tests {
             );
             let row = state
                 .db
-                .get_channel_for_event_write(community, channel)
+                .get_channel_for_event_write(Scope::Channel(community, channel))
                 .await
                 .expect("channel");
             assert_eq!(row.channel_type, "dm");
             assert_eq!(row.visibility, "private");
             let members = state
                 .db
-                .get_members_for_event_write(community, channel)
+                .get_members_for_event_write(Scope::Channel(community, channel))
                 .await
                 .expect("members");
             assert_eq!(members.len(), 2);
@@ -1522,7 +1522,7 @@ mod postgres_tests {
         let channel = state
             .db
             .create_channel(
-                community,
+                Scope::Home(community),
                 "wf-ptag",
                 ChannelType::Stream,
                 ChannelVisibility::Open,
@@ -1547,8 +1547,7 @@ mod postgres_tests {
         state
             .db
             .add_member(
-                community,
-                channel.id,
+                Scope::Channel(community, channel.id),
                 &agent_bytes,
                 MemberRole::Bot,
                 Some(&author.public_key().to_bytes()),
@@ -1680,7 +1679,7 @@ mod postgres_tests {
         let channel = state
             .db
             .create_channel(
-                community,
+                Scope::Home(community),
                 "wf-thread",
                 ChannelType::Stream,
                 ChannelVisibility::Open,
@@ -1802,7 +1801,7 @@ mod postgres_tests {
         let channel = state
             .db
             .create_channel(
-                community,
+                Scope::Home(community),
                 "wf-legacy",
                 ChannelType::Stream,
                 ChannelVisibility::Open,
@@ -2003,7 +2002,7 @@ mod postgres_tests {
             let channel = state
                 .db
                 .create_channel(
-                    community,
+                    Scope::Home(community),
                     name,
                     ChannelType::Stream,
                     ChannelVisibility::Open,
@@ -2106,7 +2105,7 @@ mod postgres_tests {
         let channel = state
             .db
             .create_channel(
-                community,
+                Scope::Home(community),
                 "wf-missing",
                 ChannelType::Stream,
                 ChannelVisibility::Open,
@@ -2163,7 +2162,7 @@ mod postgres_tests {
                 state
                     .db
                     .create_channel(
-                        community,
+                        Scope::Home(community),
                         name,
                         ChannelType::Stream,
                         ChannelVisibility::Open,
@@ -2298,7 +2297,7 @@ mod postgres_tests {
         let channel = setup_state
             .db
             .create_channel(
-                community,
+                Scope::Home(community),
                 "wf-secure",
                 ChannelType::Stream,
                 ChannelVisibility::Open,
@@ -2316,8 +2315,7 @@ mod postgres_tests {
         setup_state
             .db
             .add_member(
-                community,
-                channel.id,
+                Scope::Channel(community, channel.id),
                 &agent_bytes,
                 MemberRole::Bot,
                 Some(&owner_bytes),
@@ -2340,8 +2338,7 @@ mod postgres_tests {
             setup_state
                 .db
                 .add_member(
-                    community,
-                    channel.id,
+                    Scope::Channel(community, channel.id),
                     &twin,
                     MemberRole::Bot,
                     Some(&owner_bytes),

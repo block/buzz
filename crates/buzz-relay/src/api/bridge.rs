@@ -5656,8 +5656,7 @@ pub(crate) mod postgres_tests {
             let (channel, _) = state
                 .db
                 .create_channel_with_id(
-                    community.id,
-                    Uuid::new_v4(),
+                    Scope::Channel(community.id, Uuid::new_v4()),
                     &format!("canvas-cas-409-{}", Uuid::new_v4().simple()),
                     ChannelType::Stream,
                     ChannelVisibility::Open,
@@ -5787,8 +5786,7 @@ pub(crate) mod postgres_tests {
         let (channel, _) = state
             .db
             .create_channel_with_id(
-                community.id,
-                uuid::Uuid::new_v4(),
+                Scope::Channel(community.id, uuid::Uuid::new_v4()),
                 &format!("window-aux-bound-{}", uuid::Uuid::new_v4().simple()),
                 ChannelType::Stream,
                 ChannelVisibility::Open,
@@ -10246,8 +10244,7 @@ pub(crate) mod postgres_tests {
             let (channel, _) = state
                 .db
                 .create_channel_with_id(
-                    community.id,
-                    Uuid::new_v4(),
+                    Scope::Channel(community.id, Uuid::new_v4()),
                     &format!("log-test-{}", Uuid::new_v4().simple()),
                     ChannelType::Stream,
                     ChannelVisibility::Open,

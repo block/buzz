@@ -4,7 +4,7 @@ use chrono::{DateTime, Utc};
 use sqlx::{PgConnection, Row};
 use uuid::Uuid;
 
-use crate::{observability, CommunityTx, Db, Result};
+use crate::{observability, CommunityTx, Db, Result, Scope};
 
 pub(super) fn event_id(value: &str) -> Option<Vec<u8>> {
     if value.len() != 64 || value.bytes().any(|b| !b.is_ascii_hexdigit()) {
@@ -224,12 +224,17 @@ impl Db {
     /// Apply one independent intent. Blocked/invalid intents roll back *all*
     /// private account changes. Retrying after an
     /// ambiguous commit is safe because only fixed max operands are used.
+    ///
+    /// Scope: [`Scope::User`] naming the actor. The intent's channel is part of
+    /// the intent, so the caller does not repeat it. A cross-scope read: it
+    /// also reads that channel's member, event and thread rows
+    /// ([`Scope::Channel`]).
     pub async fn apply_personal_read_intent(
         &self,
-        community: CommunityId,
-        actor: &nostr::PublicKey,
+        scope: Scope,
         intent: &ReadIntent,
     ) -> Result<IntentOutcome> {
+        let (community, actor) = scope.user_key()?;
         let mut tx = crate::begin_community_write_transaction(
             &self.pool,
             community,

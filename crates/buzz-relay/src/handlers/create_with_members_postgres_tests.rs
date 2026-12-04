@@ -51,7 +51,7 @@ async fn roles(
 ) -> Vec<(Vec<u8>, String)> {
     let mut roles: Vec<_> = state
         .db
-        .get_members(tenant.community(), channel_id)
+        .get_members(Scope::Channel(tenant.community(), channel_id))
         .await
         .expect("members")
         .into_iter()
@@ -166,7 +166,7 @@ async fn create_respects_the_members_add_policy() {
     }
     assert!(state
         .db
-        .get_channel(tenant.community(), channel_id)
+        .get_channel(Scope::Channel(tenant.community(), channel_id))
         .await
         .is_err());
 }

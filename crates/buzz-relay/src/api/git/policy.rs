@@ -46,7 +46,7 @@ use buzz_core::git_perms::{
     evaluate_push, parse_protection_tags, Denial, RefUpdate, UpdateKind,
     GIT_NO_CHANNEL_BINDING_BODY,
 };
-use buzz_db::EventQuery;
+use buzz_db::{EventQuery, Scope};
 
 use crate::state::AppState;
 
@@ -335,7 +335,7 @@ pub async fn hook_policy_check(
     };
 
     if let Some(ch_id) = channel_id {
-        match state.db.get_channel(community, ch_id).await {
+        match state.db.get_channel(Scope::Channel(community, ch_id)).await {
             Ok(ch) if ch.archived_at.is_some() => {
                 return (StatusCode::FORBIDDEN, "channel is archived (read-only)").into_response();
             }
@@ -388,7 +388,7 @@ pub async fn hook_policy_check(
             Some(ch_id) => {
                 match state
                     .db
-                    .get_member_role(community, ch_id, &pusher_bytes)
+                    .get_member_role(Scope::Channel(community, ch_id), &pusher_bytes)
                     .await
                 {
                     Ok(Some(role_str)) => match role_str.parse::<MemberRole>() {
@@ -474,7 +474,6 @@ pub fn generate_hook_hmac(
 #[cfg(test)]
 mod postgres_tests {
     use super::*;
-    use buzz_db::Scope;
 
     fn make_request() -> HookCallbackRequest {
         HookCallbackRequest {

@@ -648,7 +648,7 @@ async fn personal_read_writer_requires_application_admission() {
     };
     for community in &communities[1..] {
         assert_fenced(
-            db.apply_personal_read_intent(*community, &actor.public_key(), &intent)
+            db.apply_personal_read_intent(Scope::User(*community, actor.public_key()), &intent)
                 .await
                 .expect_err("personal read must reject before account lock"),
         );
@@ -681,7 +681,7 @@ async fn personal_read_writer_requires_application_admission() {
         message_id: event.id.to_hex(),
     };
     assert_eq!(
-        db.apply_personal_read_intent(communities[0], &actor.public_key(), &intent)
+        db.apply_personal_read_intent(Scope::User(communities[0], actor.public_key()), &intent)
             .await
             .expect("active personal read succeeds"),
         super::personal_read::IntentOutcome::Applied

@@ -12,6 +12,7 @@
 #![allow(clippy::result_large_err)]
 
 use crate::access::{auth_error_code, AccessSlot, AuthMethod, AuthResult};
+use buzz_db::Scope;
 use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
@@ -822,7 +823,7 @@ pub(super) async fn authorize_git_read(
     };
 
     match db
-        .get_member_role(community, channel_id, &caller.to_bytes())
+        .get_member_role(Scope::Channel(community, channel_id), &caller.to_bytes())
         .await
     {
         Ok(role) if read_role_allows(role.as_deref()) => Ok(repo_event.event),
@@ -3867,7 +3868,6 @@ mod track_c_tests {
 #[cfg(test)]
 mod sec005_postgres_tests {
     use super::*;
-    use buzz_db::Scope;
     use nostr::{EventBuilder, Keys, Kind, Tag};
 
     // ── Pure decision helpers ────────────────────────────────────────────
@@ -4053,8 +4053,7 @@ mod sec005_postgres_tests {
 
         let channel = uuid::Uuid::new_v4();
         db.create_channel_with_id(
-            community,
-            channel,
+            Scope::Channel(community, channel),
             &format!("ch-{}", channel.simple()),
             buzz_db::channel::ChannelType::Stream,
             buzz_db::channel::ChannelVisibility::Open,
@@ -4065,8 +4064,7 @@ mod sec005_postgres_tests {
         .await
         .expect("channel");
         db.add_member(
-            community,
-            channel,
+            Scope::Channel(community, channel),
             &member_pk,
             buzz_core::channel::MemberRole::Member,
             Some(&creator_pk),
@@ -4130,9 +4128,13 @@ mod sec005_postgres_tests {
 
         // Member removed → denied. THE finding-005 exploit shape.
         let member_pk = member.to_bytes().to_vec();
-        f.db.remove_member(f.community, f.channel, &member_pk, &member_pk)
-            .await
-            .expect("self-remove");
+        f.db.remove_member(
+            Scope::Channel(f.community, f.channel),
+            &member_pk,
+            &member_pk,
+        )
+        .await
+        .expect("self-remove");
         assert!(
             authorize_git_read(&f.db, f.community, &member, &f.owner_hex, &f.repo)
                 .await
