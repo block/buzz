@@ -1,7 +1,7 @@
 use super::media::latest_message_edit_sql;
 use crate::{
     channel::{ChannelType, ChannelVisibility},
-    Db,
+    Db, Scope,
 };
 use nostr::{EventBuilder, Keys, Kind, Tag, Timestamp};
 
@@ -24,7 +24,7 @@ async fn effective_edit_uses_target_index_and_fresh_channel_authorization() {
         .unwrap();
     let channel = db
         .create_channel(
-            community,
+            Scope::Home(community),
             "edit",
             ChannelType::Stream,
             ChannelVisibility::Private,
@@ -39,7 +39,7 @@ async fn effective_edit_uses_target_index_and_fresh_channel_authorization() {
         .tags([Tag::parse(["h", &channel.to_string()]).unwrap()])
         .sign_with_keys(&owner)
         .unwrap();
-    db.insert_event(community, &original, Some(channel))
+    db.insert_event(Scope::Channel(community, channel), &original)
         .await
         .unwrap();
     let tags = vec![
@@ -51,7 +51,7 @@ async fn effective_edit_uses_target_index_and_fresh_channel_authorization() {
         .custom_created_at(Timestamp::from(Timestamp::now().as_secs() + 1))
         .sign_with_keys(&owner)
         .unwrap();
-    db.insert_event(community, &edit, Some(channel))
+    db.insert_event(Scope::Channel(community, channel), &edit)
         .await
         .unwrap();
     // More unrelated edits than the old channel-wide cap; they must not
@@ -88,8 +88,7 @@ async fn effective_edit_uses_target_index_and_fresh_channel_authorization() {
         .await
         .unwrap();
     db.add_member(
-        community,
-        channel,
+        Scope::Channel(community, channel),
         outsider.public_key().as_bytes(),
         crate::channel::MemberRole::Member,
         Some(owner.public_key().as_bytes()),
@@ -107,8 +106,7 @@ async fn effective_edit_uses_target_index_and_fresh_channel_authorization() {
         .unwrap()
         .is_some());
     db.remove_member(
-        community,
-        channel,
+        Scope::Channel(community, channel),
         outsider.public_key().as_bytes(),
         owner.public_key().as_bytes(),
     )
@@ -144,9 +142,14 @@ async fn effective_edit_uses_target_index_and_fresh_channel_authorization() {
         "target must be an index condition: {plan}"
     );
     assert!(!plan.contains("Seq Scan"), "{plan}");
-    db.soft_delete_event_and_update_thread(community, edit.id.as_bytes(), None, None)
-        .await
-        .unwrap();
+    db.soft_delete_event_and_update_thread(
+        Scope::Community(community),
+        edit.id.as_bytes(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     assert!(db
         .message_edit_state(
             community,
@@ -159,9 +162,14 @@ async fn effective_edit_uses_target_index_and_fresh_channel_authorization() {
         .unwrap()
         .edit
         .is_none());
-    db.soft_delete_event_and_update_thread(community, original.id.as_bytes(), None, None)
-        .await
-        .unwrap();
+    db.soft_delete_event_and_update_thread(
+        Scope::Community(community),
+        original.id.as_bytes(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     assert!(db
         .message_edit_state(
             community,
@@ -197,7 +205,7 @@ async fn historical_edit_preflight_matches_selected_live_edit() {
     for name in ["originals", "decoys"] {
         channels.push(
             db.create_channel(
-                community,
+                Scope::Home(community),
                 name,
                 ChannelType::Stream,
                 ChannelVisibility::Private,
@@ -234,7 +242,7 @@ async fn historical_edit_preflight_matches_selected_live_edit() {
             .custom_created_at(Timestamp::from(now - 20))
             .sign_with_keys(&owner)
             .unwrap();
-        db.insert_event(community, &original, Some(channels[0]))
+        db.insert_event(Scope::Channel(community, channels[0]), &original)
             .await
             .unwrap();
         let channel = if scenario == "cross-channel" {
@@ -255,7 +263,7 @@ async fn historical_edit_preflight_matches_selected_live_edit() {
             .custom_created_at(Timestamp::from(now - 2))
             .sign_with_keys(&owner)
             .unwrap();
-        db.insert_event(community, &empty, Some(channel))
+        db.insert_event(Scope::Channel(community, channel), &empty)
             .await
             .unwrap();
         if scenario == "later-retained" {
@@ -268,19 +276,29 @@ async fn historical_edit_preflight_matches_selected_live_edit() {
                 .custom_created_at(Timestamp::from(now - 1))
                 .sign_with_keys(&owner)
                 .unwrap();
-            db.insert_event(community, &retained, Some(channels[0]))
+            db.insert_event(Scope::Channel(community, channels[0]), &retained)
                 .await
                 .unwrap();
         }
         if scenario == "deleted" {
-            db.soft_delete_event_and_update_thread(community, empty.id.as_bytes(), None, None)
-                .await
-                .unwrap();
+            db.soft_delete_event_and_update_thread(
+                Scope::Community(community),
+                empty.id.as_bytes(),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
         }
         if scenario == "deleted-original" {
-            db.soft_delete_event_and_update_thread(community, original.id.as_bytes(), None, None)
-                .await
-                .unwrap();
+            db.soft_delete_event_and_update_thread(
+                Scope::Community(community),
+                original.id.as_bytes(),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
         }
         let access = db
             .media_access(

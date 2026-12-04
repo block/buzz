@@ -1504,6 +1504,7 @@ mod postgres_tests {
         body::Body,
         http::{Request, StatusCode},
     };
+    use buzz_db::Scope;
     use sqlx::Row as _;
     use tower::ServiceExt;
     use uuid::Uuid;
@@ -8098,8 +8099,7 @@ mod postgres_tests {
         let workflow_id = state
             .db
             .create_workflow(
-                cid,
-                Some(channel_id),
+                Scope::Channel(cid, channel_id),
                 &author,
                 "purge-test-workflow",
                 r#"{"kind":"workflow"}"#,
@@ -8183,7 +8183,7 @@ mod postgres_tests {
         // 3. Workflow disabled.
         let wf = state
             .db
-            .get_workflow(cid, workflow_id)
+            .get_workflow(Scope::Community(cid), workflow_id)
             .await
             .expect("get_workflow");
         assert!(
@@ -9946,8 +9946,7 @@ mod postgres_tests {
         let workflow_id = state
             .db
             .create_workflow(
-                cid,
-                Some(channel_id),
+                Scope::Channel(cid, channel_id),
                 &target,
                 "recovery-test-workflow",
                 r#"{"kind":"workflow"}"#,
@@ -9974,7 +9973,7 @@ mod postgres_tests {
         assert!(
             state
                 .db
-                .get_workflow(cid, workflow_id)
+                .get_workflow(Scope::Community(cid), workflow_id)
                 .await
                 .expect("get workflow")
                 .enabled,
@@ -10020,7 +10019,7 @@ mod postgres_tests {
         assert!(
             !state
                 .db
-                .get_workflow(cid, workflow_id)
+                .get_workflow(Scope::Community(cid), workflow_id)
                 .await
                 .expect("get workflow")
                 .enabled,
@@ -10214,8 +10213,7 @@ mod postgres_tests {
         let workflow_id = state
             .db
             .create_workflow(
-                cid,
-                Some(channel_id),
+                Scope::Channel(cid, channel_id),
                 &target,
                 "readd-race-workflow",
                 r#"{"kind":"workflow"}"#,
@@ -10254,7 +10252,7 @@ mod postgres_tests {
         assert!(
             state
                 .db
-                .get_workflow(cid, workflow_id)
+                .get_workflow(Scope::Community(cid), workflow_id)
                 .await
                 .expect("get workflow")
                 .enabled,
@@ -10265,7 +10263,7 @@ mod postgres_tests {
         assert!(
             state
                 .db
-                .is_member(cid, channel_id, &target)
+                .is_member(Scope::Channel(cid, channel_id), &target)
                 .await
                 .expect("is_member"),
             "recovery must NOT remove the re-added membership row"
@@ -10462,8 +10460,7 @@ mod postgres_tests {
         let workflow_id = state
             .db
             .create_workflow(
-                cid,
-                Some(channel_id),
+                Scope::Channel(cid, channel_id),
                 &target,
                 "pool1-fence-workflow",
                 r#"{"kind":"workflow"}"#,
@@ -10476,7 +10473,7 @@ mod postgres_tests {
         assert!(
             state
                 .db
-                .get_workflow(cid, workflow_id)
+                .get_workflow(Scope::Community(cid), workflow_id)
                 .await
                 .expect("get workflow")
                 .enabled,
@@ -10502,7 +10499,7 @@ mod postgres_tests {
         assert!(
             !state
                 .db
-                .get_workflow(cid, workflow_id)
+                .get_workflow(Scope::Community(cid), workflow_id)
                 .await
                 .expect("get workflow after effects")
                 .enabled,
@@ -10575,8 +10572,7 @@ mod postgres_tests {
         let workflow_id = state
             .db
             .create_workflow(
-                cid,
-                Some(channel_id),
+                Scope::Channel(cid, channel_id),
                 &target,
                 "wf-tx-fail-workflow",
                 r#"{"kind":"workflow"}"#,
@@ -10589,7 +10585,7 @@ mod postgres_tests {
         assert!(
             state
                 .db
-                .get_workflow(cid, workflow_id)
+                .get_workflow(Scope::Community(cid), workflow_id)
                 .await
                 .expect("get workflow")
                 .enabled,
@@ -10735,7 +10731,7 @@ mod postgres_tests {
         assert!(
             state
                 .db
-                .get_workflow(cid, workflow_id)
+                .get_workflow(Scope::Community(cid), workflow_id)
                 .await
                 .expect("get workflow after fault")
                 .enabled,
@@ -10794,7 +10790,7 @@ mod postgres_tests {
 
         let wf_after = state
             .db
-            .get_workflow(cid, workflow_id)
+            .get_workflow(Scope::Community(cid), workflow_id)
             .await
             .expect("get workflow after recovery");
         assert!(
@@ -11082,8 +11078,7 @@ mod postgres_tests {
         let workflow_id = state
             .db
             .create_workflow(
-                cid,
-                Some(channel_id),
+                Scope::Channel(cid, channel_id),
                 &target,
                 "legacy-pre-marker-workflow",
                 r#"{"kind":"workflow"}"#,
@@ -11110,7 +11105,7 @@ mod postgres_tests {
         assert!(
             state
                 .db
-                .get_workflow(cid, workflow_id)
+                .get_workflow(Scope::Community(cid), workflow_id)
                 .await
                 .expect("get workflow")
                 .enabled,
@@ -11180,7 +11175,7 @@ mod postgres_tests {
         assert!(
             !state
                 .db
-                .get_workflow(cid, workflow_id)
+                .get_workflow(Scope::Community(cid), workflow_id)
                 .await
                 .expect("get workflow")
                 .enabled,
@@ -11346,8 +11341,7 @@ mod postgres_tests {
         let workflow_id = state
             .db
             .create_workflow(
-                cid,
-                Some(channel_id),
+                Scope::Channel(cid, channel_id),
                 &target,
                 "legacy-post-marker-workflow",
                 r#"{"kind":"workflow"}"#,
@@ -11424,7 +11418,7 @@ mod postgres_tests {
         assert!(
             !state
                 .db
-                .get_workflow(cid, workflow_id)
+                .get_workflow(Scope::Community(cid), workflow_id)
                 .await
                 .expect("get workflow")
                 .enabled,

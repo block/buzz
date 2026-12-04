@@ -4,6 +4,7 @@
 
 use crate::test_support::ScratchDb;
 use crate::Db;
+use crate::Scope;
 use buzz_core::CommunityId;
 use nostr::Keys;
 use sqlx::PgPool;
@@ -105,14 +106,24 @@ async fn reads_that_name_no_channel_leave_out_a_type_added_later() {
 
     let reader_bytes = reader.public_key().to_bytes();
     let mut ids = db
-        .get_accessible_channel_ids(community, &reader_bytes)
+        .get_accessible_channel_ids(Scope::User(
+            community,
+            nostr::PublicKey::from_slice(&reader_bytes).unwrap(),
+        ))
         .await
         .expect("accessible channel ids");
     ids.sort();
     assert_eq!(ids, expected, "get_accessible_channel_ids");
 
     let mut listed: Vec<Uuid> = db
-        .get_accessible_channels(community, &reader_bytes, None, None)
+        .get_accessible_channels(
+            Scope::User(
+                community,
+                nostr::PublicKey::from_slice(&reader_bytes).unwrap(),
+            ),
+            None,
+            None,
+        )
         .await
         .expect("accessible channels")
         .into_iter()
@@ -123,8 +134,7 @@ async fn reads_that_name_no_channel_leave_out_a_type_added_later() {
 
     let mut joined: Vec<Uuid> = db
         .personal_read_sidebar(
-            community,
-            &reader.public_key(),
+            Scope::User(community, reader.public_key()),
             crate::store::personal_read::DEFAULT_RETENTION_SECONDS,
             20,
             None,

@@ -2570,8 +2570,13 @@ void main() {
       final session = RelaySessionNotifier();
       session.debugAttachSocketForTest(_RecordingRelaySocket());
 
+      final publish = session.publish(_event(), timeout: Duration.zero);
+      // The session is never built, so it has no state for the connection
+      // check a timeout starts while the socket is up.
+      session.debugSetSessionStatus(SessionStatus.disconnected);
+
       await expectLater(
-        session.publish(_event(), timeout: Duration.zero),
+        publish,
         throwsA(
           isA<RelayAckTimeoutError>()
               .having((error) => error.call, 'call', RelayCall.publish)

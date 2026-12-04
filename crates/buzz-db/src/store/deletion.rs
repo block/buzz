@@ -6,6 +6,8 @@
 
 mod media_uploads;
 pub use media_uploads::MediaUploadActivity;
+mod search_index;
+pub use search_index::SEARCH_INDEX_RESWEEP_UNIT;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -176,6 +178,7 @@ pub const PENDING_SCOPED_TABLES: &[&str] = &[
     "identity_retirement_actions",
     "identity_retirement_holds",
     "identity_retirement_workflows",
+    "thread_agent_reply_counts",
     "thread_heads",
 ];
 
@@ -1932,7 +1935,8 @@ impl DeletionStore {
         Ok(())
     }
 
-    /// Renew an owned claim and persist executor liveness.
+    /// Renew an owned claim, or a search-index re-sweep lease on a
+    /// `retention_pending` request, and persist executor liveness.
     pub async fn heartbeat(
         &self,
         token: &LeaseToken,
@@ -1949,7 +1953,8 @@ impl DeletionStore {
                AND request.lease_generation = $3 AND request.lease_until >= now() \
                AND request.blocked_at IS NULL \
                AND request.stage IN ('approved', 'fenced', 'drained', 'bindings_removed', \
-                                      'postgres_purged', 'cache_purged', 'logically_verified') \
+                                      'postgres_purged', 'cache_purged', 'logically_verified', \
+                                      'retention_pending') \
                AND EXISTS (SELECT 1 FROM community_deletion_approvals approval \
                    WHERE approval.request_id = request.id \
                      AND approval.community_id = request.community_id \
@@ -2712,7 +2717,15 @@ impl DeletionStore {
             if changed > 0 {
                 reset_retry_streak_tx(&mut tx, token).await?;
             }
-            checkpoint_purge_progress_tx(&mut tx, token, checkpoint, changed, done).await?;
+            checkpoint_purge_progress_tx(
+                &mut tx,
+                token,
+                DeletionStage::BindingsRemoved,
+                checkpoint,
+                changed,
+                done,
+            )
+            .await?;
             tx.commit().await?;
             tracing::info!(
                 request_id = %token.request_id,
@@ -4459,13 +4472,14 @@ async fn reset_retry_streak_tx(
     Ok(())
 }
 
-/// Add `rows` to a purge unit's checkpoint. The checkpoint stays `started`
-/// until `done`. A batch that changed rows also records the lease generation
-/// as `progress_generation`, so [`DeletionStore::record_retry`] does not count
-/// that attempt's failure toward the retry block.
+/// Add `rows` to a `stage` purge unit's checkpoint. The checkpoint stays
+/// `started` until `done`. A batch that changed rows also records the lease
+/// generation as `progress_generation`, so [`DeletionStore::record_retry`]
+/// does not count that attempt's failure toward the retry block.
 async fn checkpoint_purge_progress_tx(
     tx: &mut Transaction<'_, Postgres>,
     token: &LeaseToken,
+    stage: DeletionStage,
     unit_key: &str,
     rows: u64,
     done: bool,
@@ -4491,7 +4505,7 @@ async fn checkpoint_purge_progress_tx(
         "#,
     )
     .bind(token.request_id)
-    .bind(DeletionStage::BindingsRemoved.to_string())
+    .bind(stage.to_string())
     .bind(unit_key)
     .bind(token.generation)
     .bind(i64::try_from(rows).unwrap_or(i64::MAX))
@@ -5265,6 +5279,7 @@ pub(crate) mod owner_provenance_contract {
 pub(crate) mod postgres_tests {
     use super::*;
     use crate::test_support::ScratchDb;
+    use crate::Scope;
     use crate::{
         relay_members::{ProvisionOwnerResult, TransferResult},
         CreateCommunityWithOwnerResult, Db, DbConfig, UnarchiveCommunityResult,
@@ -5913,7 +5928,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             .expect("second community");
         let channel = db
             .create_channel(
-                first.id,
+                Scope::Home(first.id),
                 "original",
                 crate::channel::ChannelType::Stream,
                 crate::channel::ChannelVisibility::Open,
@@ -5925,20 +5940,18 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             .expect("create first-community channel");
         assert!(matches!(
             db.update_channel(
-                second.id,
-                channel.id,
+                Scope::Channel(second.id, channel.id),
                 crate::channel::ChannelUpdate {
                     name: Some("wrong-community".to_string()),
                     ..Default::default()
                 },
-                &[1; 32],
+                &[1; 32]
             )
             .await,
             Err(DbError::ChannelNotFound(_))
         ));
         db.update_channel(
-            first.id,
-            channel.id,
+            Scope::Channel(first.id, channel.id),
             crate::channel::ChannelUpdate {
                 name: Some("same-community".to_string()),
                 ..Default::default()
@@ -8783,7 +8796,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             .id;
 
         let writer = db
-            .begin_event_write_transaction(community)
+            .begin_event_write_transaction(crate::WriteScope::Community(community))
             .await
             .expect("open writer transaction with community lock");
 
@@ -8843,7 +8856,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         store.fence(&claim.lease).await.expect("fence");
 
         let error = db
-            .begin_event_write_transaction(request.community_id)
+            .begin_event_write_transaction(crate::WriteScope::Community(request.community_id))
             .await
             .expect_err("fenced community must reject fresh write admission");
         assert!(
@@ -8882,7 +8895,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         );
 
         let mut admitted_writer = db
-            .begin_event_write_transaction(request.community_id)
+            .begin_event_write_transaction(crate::WriteScope::Community(request.community_id))
             .await
             .expect("open admitted writer");
         let updated = sqlx::query(
@@ -9913,7 +9926,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             .expect("claim")
             .expect("won claim");
         let mut writer = db
-            .begin_event_write_transaction(community)
+            .begin_event_write_transaction(crate::WriteScope::Community(community))
             .await
             .expect("admit child seed");
         sqlx::query(
@@ -10568,7 +10581,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
                 .expect("sign")
         };
         for owner in [community, bystander] {
-            db.insert_event(owner, &message("queued"), None)
+            db.insert_event(Scope::Home(owner), &message("queued"))
                 .await
                 .expect("insert");
         }
@@ -10619,7 +10632,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         assert_eq!(queued(community).await, 2);
 
         let token = fence_and_drain(&store, &request, &inventory).await;
-        db.insert_event(community, &message("after fence"), None)
+        db.insert_event(Scope::Home(community), &message("after fence"))
             .await
             .expect_err("a fenced community admits no writes");
         assert_eq!(queued(community).await, 2);

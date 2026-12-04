@@ -4,7 +4,7 @@
 //! is set through the real settings write (`update_channel`).
 
 use crate::channel::ChannelUpdate;
-use crate::{Db, DbError};
+use crate::{Db, DbError, Scope};
 use buzz_core::channel::{ChannelType, ChannelVisibility, MemberRole};
 use buzz_core::CommunityId;
 use sqlx::PgPool;
@@ -58,7 +58,7 @@ impl Fixture {
     async fn channel(&self, visibility: ChannelVisibility) -> Uuid {
         self.db
             .create_channel(
-                self.community,
+                Scope::Home(self.community),
                 &format!("admin-adds-{}", Uuid::new_v4().simple()),
                 ChannelType::Stream,
                 visibility,
@@ -75,8 +75,7 @@ impl Fixture {
         let updated = self
             .db
             .update_channel(
-                self.community,
-                channel,
+                Scope::Channel(self.community, channel),
                 ChannelUpdate {
                     admin_adds: Some(admin_adds),
                     ..Default::default()
@@ -96,14 +95,19 @@ impl Fixture {
         actor: Option<&[u8]>,
     ) -> crate::Result<String> {
         self.db
-            .put_member(self.community, channel, target, requested, actor)
+            .put_member(
+                Scope::Channel(self.community, channel),
+                target,
+                requested,
+                actor,
+            )
             .await
             .map(|member| member.role)
     }
 
     async fn role(&self, channel: Uuid, pubkey: &[u8]) -> Option<String> {
         self.db
-            .get_member_role(self.community, channel, pubkey)
+            .get_member_role(Scope::Channel(self.community, channel), pubkey)
             .await
             .expect("read role")
     }
@@ -153,7 +157,7 @@ async fn only_owners_and_admins_admit_while_admin_adds_is_on() {
         if visibility == ChannelVisibility::Open {
             assert_refused(f.put(channel, &newcomer, None, None).await, "self-join");
             assert_refused(
-                f.db.put_first_member(f.community, channel, &newcomer)
+                f.db.put_first_member(Scope::Channel(f.community, channel), &newcomer)
                     .await
                     .map(|m| m.map(|m| m.role).unwrap_or_default()),
                 "first join",
@@ -244,7 +248,7 @@ async fn admin_adds_and_admissions_are_ordered_by_the_membership_lock() {
         let db = f.db.clone();
         let (community, joiner) = (f.community, joiner.clone());
         async move {
-            db.put_member(community, channel, &joiner, None, None)
+            db.put_member(Scope::Channel(community, channel), &joiner, None, None)
                 .await
                 .map(|m| m.role)
         }
@@ -264,8 +268,7 @@ async fn admin_adds_and_admissions_are_ordered_by_the_membership_lock() {
         let (community, owner) = (f.community, f.owner.clone());
         async move {
             db.update_channel(
-                community,
-                channel,
+                Scope::Channel(community, channel),
                 ChannelUpdate {
                     admin_adds: Some(false),
                     ..Default::default()
@@ -299,8 +302,7 @@ async fn auto_join_lists_leave_out_admin_adds_channels() {
     let f = Fixture::new().await;
     let channel = f.channel(ChannelVisibility::Open).await;
     f.db.update_channel(
-        f.community,
-        channel,
+        Scope::Channel(f.community, channel),
         ChannelUpdate {
             auto_join: Some(true),
             ..Default::default()
@@ -310,15 +312,16 @@ async fn auto_join_lists_leave_out_admin_adds_channels() {
     .await
     .expect("flag default channel");
     let newcomer = f.person().await;
-    let listed = |db: Db, community, newcomer: Vec<u8>| async move {
+    let listed = |db: Db, community: CommunityId, newcomer: Vec<u8>| async move {
+        let newcomer = nostr::PublicKey::from_slice(&newcomer).expect("newcomer pubkey");
         let all = db
-            .list_auto_join_channels(community)
+            .list_auto_join_channels(Scope::Home(community))
             .await
             .expect("list")
             .into_iter()
             .any(|c| c.id == channel);
         let never_joined = db
-            .list_never_joined_auto_join_channels(community, &newcomer)
+            .list_never_joined_auto_join_channels(Scope::User(community, newcomer))
             .await
             .expect("list never joined")
             .contains(&channel);

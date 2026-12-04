@@ -52,8 +52,7 @@ async fn role(
     state
         .db
         .get_member_role(
-            tenant.community(),
-            channel_id,
+            buzz_db::Scope::Channel(tenant.community(), channel_id),
             &keys.public_key().to_bytes(),
         )
         .await
@@ -250,7 +249,7 @@ async fn owners_and_admins_turn_admin_adds_on_with_an_edit() {
     .expect("an admin turns admin_adds on");
     let channel = state
         .db
-        .get_channel(tenant.community(), channel_id)
+        .get_channel(buzz_db::Scope::Channel(tenant.community(), channel_id))
         .await
         .expect("channel");
     assert!(channel.admin_adds);

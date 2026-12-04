@@ -1,6 +1,7 @@
 mod postgres_tests {
     use super::super::postgres_tests::real_db_state;
     use super::super::*;
+    use buzz_db::Scope;
     use futures_util::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
     type Client = tokio_tungstenite::WebSocketStream<
@@ -176,8 +177,7 @@ mod postgres_tests {
         state
             .db
             .create_channel_with_id(
-                row.id,
-                channel,
+                Scope::Channel(row.id, channel),
                 "dark-audio",
                 buzz_db::channel::ChannelType::Stream,
                 buzz_db::channel::ChannelVisibility::Open,
@@ -266,8 +266,7 @@ mod postgres_tests {
         state
             .db
             .create_channel_with_id(
-                row.id,
-                next_channel,
+                Scope::Channel(row.id, next_channel),
                 "fi-audio",
                 buzz_db::channel::ChannelType::Stream,
                 buzz_db::channel::ChannelVisibility::Open,

@@ -1,5 +1,6 @@
 //! Transport-neutral ingest for the Solo member role command.
 
+use buzz_db::Scope;
 use std::sync::Arc;
 
 use buzz_core::{kind::event_kind_u32, StoredEvent, TenantContext};
@@ -52,8 +53,7 @@ pub(super) async fn persist(
     let (stored, group_state) = state
         .db
         .change_solo_member_role_with_event(
-            tenant.community(),
-            channel_id,
+            Scope::Channel(tenant.community(), channel_id),
             change,
             event,
             &state.relay_keypair,
