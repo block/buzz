@@ -7,6 +7,7 @@ import 'package:buzz/features/profile/user_status.dart';
 import 'package:buzz/features/profile/user_status_cache_provider.dart';
 import 'package:buzz/shared/identity_archives/identity_archives.dart';
 import 'package:buzz/shared/identity_names/identity_names.dart';
+import 'package:buzz/shared/identity_names/identity_names_provider.dart';
 import 'package:buzz/shared/profile/user_cache_provider.dart';
 import 'package:buzz/shared/profile/user_profile.dart';
 import 'package:buzz/shared/theme/theme.dart';
@@ -38,6 +39,8 @@ Future<void> _pump(
   Set<String> archived = const {},
   Set<String> working = const {},
   String channelType = 'stream',
+  Map<String, String> owners = const {},
+  VoidCallback? onNamesRead,
 }) async {
   final names = IdentityNameSources.empty.scope(
     members.map((m) => m.pubkey),
@@ -52,6 +55,10 @@ Future<void> _pump(
         userStatusCacheProvider.overrideWith(_Statuses.new),
         workingBotPubkeysProvider('channel').overrideWith((ref) => working),
         identityArchivesProvider.overrideWith((ref) async => archived),
+        identityNameSourcesProvider.overrideWith((ref) {
+          onNamesRead?.call();
+          return IdentityNameSources(agentOwners: owners);
+        }),
       ],
       child: MaterialApp(
         theme: AppTheme.light(),
@@ -270,30 +277,59 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('in a DM, a person may remove any agent but no person', (
+  testWidgets('in a DM, a person may remove any verified agent but no person', (
     tester,
   ) async {
     final roster = [
-      for (final (i, role) in [(0, 'owner'), (1, 'member'), (2, 'bot')])
+      for (final (i, role) in [
+        (0, 'owner'),
+        (1, 'member'),
+        // The relay writes `member` for every DM participant.
+        (2, 'member'),
+        (3, 'bot'),
+      ])
         ChannelMember(
           pubkey: _key(i),
           role: role,
           joinedAt: DateTime(2026),
-          displayName: i == 2 ? 'Agent 2' : 'Person $i',
+          displayName: i >= 2 ? 'Agent $i' : 'Person $i',
         ),
     ];
-    await _pump(tester, roster, channelType: 'dm');
+    // Agent 3 has no verified owner, so the relay would refuse its removal.
+    var reads = 0;
+    await _pump(
+      tester,
+      roster,
+      channelType: 'dm',
+      owners: {_key(2): _key(1)},
+      onNamesRead: () => reads++,
+    );
+    expect(reads, 1);
     Finder menuFor(String name) => find.descendant(
       of: find.ancestor(of: find.text(name), matching: find.byType(ListTile)),
       matching: find.byIcon(BuzzIcons.ellipsis),
     );
     expect(menuFor('Person 1'), findsNothing);
+    await tester.tap(menuFor('Agent 3'));
+    await tester.pumpAndSettle();
+    expect(find.text('View activity'), findsOneWidget);
+    expect(find.text('Remove from conversation'), findsNothing);
+    Navigator.of(tester.element(find.text('View activity'))).pop();
+    await tester.pumpAndSettle();
     await tester.tap(menuFor('Agent 2'));
     await tester.pumpAndSettle();
     expect(find.text('Remove from conversation'), findsOneWidget);
     // A DM has no roles to change.
     expect(find.text('Role'), findsNothing);
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets("a stream's members sheet does not watch identity name sources", (
+    tester,
+  ) async {
+    var reads = 0;
+    await _pump(tester, _roster(2, 1), onNamesRead: () => reads++);
+    expect(reads, 0);
   });
 
   testWidgets('empty roster retains empty message', (tester) async {
