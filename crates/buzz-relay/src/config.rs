@@ -297,7 +297,7 @@ pub struct Config {
     /// Unlike `relay_owner_pubkey` (a role *within* the deployment community),
     /// operators span tenants: they may create new communities and bootstrap
     /// initial owners, but hold no implicit tenant membership row.
-    /// Empty (the default) disables community provisioning entirely — fail closed.
+    /// When empty, only explicit Staff operators can use the management endpoints.
     ///
     /// Set via `RELAY_OPERATOR_PUBKEYS` as a comma-separated list of 64-char
     /// hex pubkeys. Invalid entries are rejected at startup (config error), not
@@ -2158,7 +2158,7 @@ mod tests {
         );
         assert!(
             config.relay_operator_pubkeys.is_empty(),
-            "relay_operator_pubkeys should default empty (provisioning disabled)"
+            "relay_operator_pubkeys should default empty"
         );
         assert!(
             !config.allow_nip_oa_auth,
