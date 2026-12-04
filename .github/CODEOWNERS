@@ -1,5 +1,5 @@
 * @block/buzz-oss-team
-/VISION_MOBILE.md @brow
+/VISION_MOBILE.md @brow @block/buzz-oss-team
 
 # Relay database migrations and desired-state schema.
 /migrations/ @TheSentinel454 @wpfleger96 @bradseiler @salman1993 @ravarora2 @tlongwell-block

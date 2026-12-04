@@ -1,16 +1,18 @@
 # Buzz Entity Links
 
-Status: **partially implemented**. Done on this branch:
+Status: **partially implemented**. The desktop slices below were built in the
+legacy desktop app, which has been removed from this repository; the desktop
+app now lives in [block/buzz-app](https://github.com/block/buzz-app). Done:
 
 - Slice 0 — HTTPS relay git clone URLs (`{relay-origin}/git/<pubkey>/<repo>`)
   render as Buzz repository preview cards in chat
-  (`desktop/src/shared/lib/linkPreview.ts`).
+  (`linkPreview.ts`).
 - Slice 1 — `buzz://pr|issue|repo|project` deep links: `entityLink.ts`
   builders/parser, preview cards with relay title enrichment (repo and
   project titles resolve from their announcement events), in-timeline click
   navigation to `/projects/$projectId`.
 - Slice 2 — OS-level deep links: the `repo`/`project`/`pr`/`issue` hosts in
-  `desktop/src-tauri/src/deep_link.rs` emit `deep-link-entity`, and
+  `deep_link.rs` emit `deep-link-entity`, and
   `useEntityDeepLinks` routes them through the same handler as in-timeline
   clicks.
 - Slice 3 (create-command part) — `crates/buzz-cli/src/links.rs`, `link`
@@ -28,17 +30,17 @@ Still unimplemented: `link` on get commands and the follow-ups in slice 4.
 When a message contains a GitHub URL, the desktop client renders a rich
 preview card ("GitHub · PR block/buzz #4020") below the message. Those cards
 are produced entirely client-side by URL parsing in
-`desktop/src/shared/lib/linkPreview.ts` and rendered by
-`desktop/src/shared/ui/link-preview-attachment.tsx`.
+`linkPreview.ts` and rendered by
+`link-preview-attachment.tsx`.
 
 Buzz-hosted entities have no equivalent. There is **no link format at all**
 for a Buzz repository, project, pull request, or issue:
 
 - The only rich deep link today is `buzz://message?channel=…&id=…`
-  (`desktop/src/features/messages/lib/messageLink.ts`), rendered as an inline
+  (`messageLink.ts`), rendered as an inline
   pill via `remarkMessageLinks.ts` + `MessageLinkPill.tsx`.
-- OS-level deep links (`desktop/src-tauri/src/deep_link.rs`,
-  `desktop/src/shared/deep-link.ts`) support `connect`, `join`,
+- OS-level deep links (`deep_link.rs`,
+  `deep-link.ts`) support `connect`, `join`,
   `add-community`, `message`, and `nostr-bind` — no git entities.
 - `buzz pr open` / `buzz issues create` return raw event ids; there is no URL
   in their output and no guidance in the agent base prompt
@@ -184,7 +186,7 @@ a nice-to-have and explicitly deferred to a follow-up.
 
 ### New module
 
-`desktop/src/shared/lib/entityLink.ts` (placed in `shared/lib` rather than
+`entityLink.ts` (placed in `shared/lib` rather than
 the projects feature so `linkPreview.ts` — also `shared/lib` — can import
 it without a feature→shared boundary violation):
 
@@ -223,7 +225,7 @@ If resolution fails (entity not visible in this community), show the same
 kind of toast fallback used for unresolvable message links.
 
 **OS-level** *(implemented)*: the `repo` / `project` / `pr` / `issue` hosts
-in `desktop/src-tauri/src/deep_link.rs` validate the link's canonical form
+in `deep_link.rs` validate the link's canonical form
 (so a malformed link does not raise and focus the window for a navigation
 that would then be declined), then emit `deep-link-entity` with the URL
 verbatim. `useEntityDeepLinks` — sibling to `useMessageDeepLinks.ts`, mounted
