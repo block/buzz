@@ -373,6 +373,11 @@ mod postgres_tests {
         assert!(member_socket.cancellation_token().is_cancelled());
         assert!(agent_socket.cancellation_token().is_cancelled());
 
+        // The row is already gone, so this retry runs the revoke alone.
+        let (status, json) = down.write(&member, "remove").await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{json}");
+        assert_eq!(json["code"], "revoke_incomplete");
+
         let (status, json) = live.write(&member, "remove").await;
         assert_eq!(
             (status, &json["changed"]),
