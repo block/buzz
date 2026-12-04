@@ -3,6 +3,7 @@
 
 use std::time::Duration;
 
+use buzz_db::Scope;
 use nostr::Keys;
 use uuid::Uuid;
 
@@ -51,7 +52,7 @@ async fn maintainers_designate_official_channels_members_can_find() {
         .expect("B, same UUID");
     let members_before = state
         .db
-        .get_members(a.community(), channel_id)
+        .get_members(Scope::Channel(a.community(), channel_id))
         .await
         .expect("members")
         .len();
@@ -96,7 +97,7 @@ async fn maintainers_designate_official_channels_members_can_find() {
     assert_eq!(
         state
             .db
-            .get_members(a.community(), channel_id)
+            .get_members(Scope::Channel(a.community(), channel_id))
             .await
             .expect("members")
             .len(),
@@ -106,8 +107,7 @@ async fn maintainers_designate_official_channels_members_can_find() {
     assert!(state
         .db
         .get_member_role(
-            a.community(),
-            channel_id,
+            Scope::Channel(a.community(), channel_id),
             &maintainer.public_key().to_bytes()
         )
         .await
@@ -256,7 +256,7 @@ async fn an_official_edit_queued_after_a_revoke_is_refused() {
     assert!(
         !state
             .db
-            .get_channel_for_event_write(tenant.community(), channel_id)
+            .get_channel_for_event_write(Scope::Channel(tenant.community(), channel_id))
             .await
             .expect("channel")
             .official
