@@ -8071,53 +8071,143 @@ void main() {
         expect(find.widgetWithText(TextButton, 'Invite'), findsOneWidget);
       });
 
-      testWidgets(
-        'an offline DM text with an outside agent queues it as a reference',
-        (tester) async {
-          final queued = <List<String>>[];
-          await tester.pumpWidget(
-            _buildComposeBar(
-              relayConfig: () => _SwitchableRelayConfigNotifier(
-                RelayConfig(baseUrl: relayUrl, nsec: signer.nsec),
-              ),
-              uploadService: _testUploadService(signer.nsec),
-              currentPubkey: signer.public,
-              members: [me()],
-              relayAgents: [_testAgent(agentPubkey)],
-              channels: [
-                _makeCurrentChannel(channelType: 'dm'),
-                _makeSharedMemberChannel(),
-              ],
-              overrides: [
-                channelActionsProvider.overrideWithValue(_DmAgentAdds()),
-                relaySessionProvider.overrideWith(
-                  () => _ConnectedRelay(status: SessionStatus.disconnected),
-                ),
-                relayInformationProvider(relayUrl).overrideWith((ref) {
-                  return Future.error(const SocketException('offline'));
-                }),
-              ],
-              onSend: (_, _, {mediaTags = const <List<String>>[]}) async {
-                fail('Offline text should use the queue.');
-              },
-              onQueueText: (_, _, _, recipients, _, {possiblySent}) async {
-                queued.add(recipients);
-              },
+      /// Mounts a DM composer on [relay] whose text queues while offline,
+      /// recording what is queued and sent, and counting relay reads.
+      Future<
+        ({
+          List<({List<String> recipients, List<List<String>> tags})> queued,
+          List<List<String>> sent,
+          int Function() reads,
+        })
+      >
+      mountQueueingDm(WidgetTester tester, _ConnectedRelay relay) async {
+        final queued = <({List<String> recipients, List<List<String>> tags})>[];
+        final sent = <List<String>>[];
+        var reads = 0;
+        await tester.pumpWidget(
+          _buildComposeBar(
+            relayConfig: () => _SwitchableRelayConfigNotifier(
+              RelayConfig(baseUrl: relayUrl, nsec: signer.nsec),
             ),
-          );
-          await tester.pumpAndSettle();
-          await _selectAndSendAgentMention(tester);
-          await tester.pump();
-          await tester.pumpAndSettle();
-          expect(queued, hasLength(1));
-          expect(queued.single, isEmpty);
-          expect(
-            find.text('Not sent. Couldn’t check if agents can join.'),
-            findsNothing,
-          );
-          expect(find.byType(AlertDialog), findsNothing);
-        },
-      );
+            uploadService: _testUploadService(signer.nsec),
+            currentPubkey: signer.public,
+            members: [me()],
+            relayAgents: [_testAgent(agentPubkey)],
+            channels: [
+              _makeCurrentChannel(channelType: 'dm'),
+              _makeSharedMemberChannel(),
+            ],
+            overrides: [
+              channelActionsProvider.overrideWithValue(_DmAgentAdds()),
+              relaySessionProvider.overrideWith(() => relay),
+              relayInformationProvider(relayUrl).overrideWith((ref) {
+                reads++;
+                return relay.state.status == SessionStatus.connected
+                    ? Future.value(addsAgents)
+                    : Future.error(const SocketException('offline'));
+              }),
+            ],
+            onSend:
+                (_, recipients, {mediaTags = const <List<String>>[]}) async {
+                  sent.add(recipients);
+                },
+            onQueueText: (_, _, _, recipients, tags, {possiblySent}) async {
+              queued.add((recipients: recipients, tags: tags));
+            },
+          ),
+        );
+        await tester.pumpAndSettle();
+        return (queued: queued, sent: sent, reads: () => reads);
+      }
+
+      testWidgets('an offline DM text queues an outside agent as a reference, '
+          'asking nothing', (tester) async {
+        final dm = await mountQueueingDm(
+          tester,
+          _ConnectedRelay(status: SessionStatus.disconnected),
+        );
+        await _expandComposer(tester);
+        await tester.enterText(find.byType(TextField), 'hello @hel');
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Helper Bot'));
+        await tester.pumpAndSettle();
+        final readsBeforeSend = dm.reads();
+        await tester.tap(find.byIcon(BuzzIcons.arrowUp));
+        await tester.pumpAndSettle();
+
+        expect(dm.sent, isEmpty);
+        expect(dm.queued, hasLength(1));
+        expect(dm.queued.single.recipients, isNot(contains(agentPubkey)));
+        expect(
+          dm.queued.single.tags,
+          contains(orderedEquals(['mention', agentPubkey])),
+        );
+        expect(dm.reads(), readsBeforeSend);
+        expect(
+          find.text('Not sent. Couldn’t check if agents can join.'),
+          findsNothing,
+        );
+        expect(find.text('Mention agents outside this DM?'), findsNothing);
+      });
+
+      testWidgets('a restored DM text already claimed by the outbox queues '
+          'again online, asking nothing', (tester) async {
+        // A restart left the draft claimed for the outbox, so the send reuses
+        // that claim even though the relay is connected.
+        await _testPrefs.setString(
+          'compose_drafts_v1:$relayUrl:${signer.public}',
+          jsonEncode([
+            {
+              'key': 'channel-1',
+              'channel_id': 'channel-1',
+              'text': 'hello @Helper Bot ',
+              'mentions': [
+                {'start': 6, 'end': 17, 'pubkey': agentPubkey},
+              ],
+              'outbox_id': 'outbox-1',
+              'updated_at': 1,
+            },
+          ]),
+        );
+        final dm = await mountQueueingDm(tester, _ConnectedRelay());
+        await _expandComposer(tester);
+        await tester.tap(find.byIcon(BuzzIcons.arrowUp));
+        await tester.pumpAndSettle();
+
+        expect(dm.sent, isEmpty);
+        expect(dm.queued, hasLength(1));
+        expect(
+          dm.queued.single.tags,
+          contains(orderedEquals(['mention', agentPubkey])),
+        );
+        expect(dm.reads(), 0);
+        expect(find.text('Mention agents outside this DM?'), findsNothing);
+      });
+
+      testWidgets('a DM text picked offline and sent after reconnecting asks '
+          'about the agent', (tester) async {
+        final relay = _ConnectedRelay(status: SessionStatus.disconnected);
+        final dm = await mountQueueingDm(tester, relay);
+        await _expandComposer(tester);
+        await tester.enterText(find.byType(TextField), 'hello @hel');
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Helper Bot'));
+        await tester.pumpAndSettle();
+
+        // The reconnect rereads relay information, as the provider does
+        // (see relay_information_test.dart).
+        relay.setStatus(SessionStatus.connected);
+        ProviderScope.containerOf(
+          tester.element(find.byType(ComposeBar)),
+        ).invalidate(relayInformationProvider(relayUrl));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byIcon(BuzzIcons.arrowUp));
+        await tester.pumpAndSettle();
+
+        expect(dm.queued, isEmpty);
+        expect(dm.reads(), 2);
+        expect(find.widgetWithText(TextButton, 'Invite'), findsOneWidget);
+      });
 
       testWidgets('an edit while the relay lookup is pending sends nothing and '
           'asks nothing', (tester) async {

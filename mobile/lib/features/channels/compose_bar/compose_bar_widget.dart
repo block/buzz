@@ -616,7 +616,10 @@ class ComposeBar extends HookConsumerWidget {
           selectedMentions: selectedMentions,
           currentPubkey: currentPubkey,
           draftMembers: draftMembers,
-          queuesOffline: onQueueText != null && attachments.value.isEmpty,
+          queuesOffline:
+              onQueueText != null &&
+              attachments.value.isEmpty &&
+              outbox.shouldQueue(draft),
           outgoing: outgoing,
           channelActions: channelActions,
           draftChanged: () => draftRevision.value != submittedDraftRevision,

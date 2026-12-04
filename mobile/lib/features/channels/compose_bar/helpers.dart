@@ -868,6 +868,8 @@ List<MentionCandidate> _asked(
 /// Resolves which mentioned identities are non-members, and whether this
 /// identity may add them (see [Channel.canAddMembers]). Any member may add
 /// agents to a DM, except an archived one or the relay's moderation DM.
+/// [queuesOffline] says the text goes to the offline outbox, by the same
+/// decision the send makes: see [_shouldQueueText].
 Future<_NonMemberMentionScan> _scanNonMemberMentions(
   WidgetRef ref, {
   required String channelId,
@@ -946,12 +948,10 @@ Future<_NonMemberMentionScan> _scanNonMemberMentions(
     outside.add(candidate);
   }
 
-  // An offline DM text queues without asking about agents: the relay
-  // information that decides whether they can join can't be read offline.
-  final dmQueuesOffline =
-      channel.isDm &&
-      queuesOffline &&
-      ref.read(relaySessionProvider).status != SessionStatus.connected;
+  // A DM text bound for the outbox queues without asking about agents: the
+  // relay information that decides whether they can join can't be read
+  // offline.
+  final dmQueuesOffline = channel.isDm && queuesOffline;
 
   return _NonMemberMentionScan(
     channelId: channelId,
