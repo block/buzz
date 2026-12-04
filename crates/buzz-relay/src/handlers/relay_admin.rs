@@ -236,7 +236,8 @@ pub(crate) async fn add_member(
 /// Remove `target_hex`, the effect of a kind:9031 remove. Only a `Removed`
 /// outcome has side effects: it closes the member's and their agents' live
 /// sessions, announces kind:8001 and republishes the kind:13534 roster.
-/// `cause_id` names the removal in the disconnect.
+/// `cause_id` names the removal in the disconnect; `await_publish` is
+/// [`revoke_member_access`]'s.
 pub(crate) async fn remove_member(
     tenant: &TenantContext,
     state: &Arc<AppState>,
@@ -244,6 +245,7 @@ pub(crate) async fn remove_member(
     remove_as: RemoveAs,
     actor_hex: &str,
     cause_id: &str,
+    await_publish: bool,
 ) -> Result<RemoveResult, MemberWriteError> {
     // Both deletes are atomic and conditional, so a target promoted between a
     // role read and the delete cannot slip through; neither removes an owner.
@@ -284,7 +286,7 @@ pub(crate) async fn remove_member(
 
     // Removal ends access now: close the member's and their agents'
     // live sessions (agents hold membership through their owner).
-    let revoked = revoke_member_access(tenant, state, target_hex, cause_id).await;
+    let revoked = revoke_member_access(tenant, state, target_hex, cause_id, await_publish).await;
 
     if let Err(e) = publish_nip43_member_removed(tenant, state, target_hex).await {
         warn!(error = %e, "failed to publish NIP-43 member removed event");
@@ -294,24 +296,29 @@ pub(crate) async fn remove_member(
 }
 
 /// Close `target_hex`'s and their agents' live sessions in this community.
+/// With `await_publish`, a failed cross-pod publish is an error too, so the
+/// caller learns that another pod may still hold a session.
 pub(crate) async fn revoke_member_access(
     tenant: &TenantContext,
     state: &Arc<AppState>,
     target_hex: &str,
     cause_id: &str,
+    await_publish: bool,
 ) -> Result<(), MemberWriteError> {
     let target = hex::decode(target_hex)
         .map_err(|e| MemberWriteError::RevokeIncomplete(format!("invalid target pubkey: {e}")))?;
-    state
-        .revoke_live_access(
-            tenant,
-            &target,
-            cause_id,
-            "restricted: you were removed from this relay",
-        )
-        .await
-        .map(|_| ())
-        .map_err(MemberWriteError::RevokeIncomplete)
+    let reason = "restricted: you were removed from this relay";
+    if await_publish {
+        state
+            .revoke_live_access_awaited(tenant, &target, cause_id, reason)
+            .await
+    } else {
+        state
+            .revoke_live_access(tenant, &target, cause_id, reason)
+            .await
+            .map(|_| ())
+    }
+    .map_err(MemberWriteError::RevokeIncomplete)
 }
 
 /// Validate and execute a relay admin command (kinds 9030–9033).
@@ -506,6 +513,7 @@ async fn execute_relay_admin_command(
                 remove_as,
                 &sender_hex,
                 &event.id.to_hex(),
+                false,
             )
             .await
             .map_err(|e| match e {
