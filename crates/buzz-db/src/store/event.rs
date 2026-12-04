@@ -3640,6 +3640,15 @@ mod scope_rejection_tests {
             .await
             .expect_err("a user scope cannot own a replaceable event");
         assert!(matches!(err, DbError::InvalidData(_)), "{err:?}");
+
+        let err = crate::runtime::insert_mentions(
+            db.pool(),
+            Scope::User(community, keys.public_key()),
+            &event,
+        )
+        .await
+        .expect_err("mention rows live in a channel or Home");
+        assert!(matches!(err, DbError::InvalidData(_)), "{err:?}");
     }
 
     /// An artifact is accepted in its own home channel only. A scope for any
@@ -5197,9 +5206,13 @@ mod postgres_tests {
             insert_event(&pool, community, &event, Some(channel))
                 .await
                 .unwrap();
-            crate::runtime::insert_mentions(&pool, community, &event, Some(channel))
-                .await
-                .unwrap();
+            crate::runtime::insert_mentions(
+                &pool,
+                crate::Scope::Channel(community, channel),
+                &event,
+            )
+            .await
+            .unwrap();
             events.push((created, event.id.as_bytes().to_vec()));
         }
         // Production order: created_at DESC, id ASC. `newest` is the

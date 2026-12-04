@@ -120,7 +120,7 @@ async fn hydration_exact_pairs_across_months_and_scopes() {
     // Existing ID-only callers retain their contract.
     let raw = [jan.id.as_bytes().as_slice(), march.id.as_bytes().as_slice()];
     assert_eq!(
-        db.get_events_by_ids(Scope::Home(a), &raw)
+        db.get_events_by_ids(Scope::Community(a), &raw)
             .await
             .unwrap()
             .len(),

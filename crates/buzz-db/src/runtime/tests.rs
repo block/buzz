@@ -2176,18 +2176,16 @@ async fn routed_reads_are_confined_to_the_requested_community() {
         insert_top_level(pool, comm_a, chan_a, &a_shared).await;
         insert_mentions(
             pool,
-            CommunityId::from_uuid(comm_a),
+            crate::Scope::Channel(CommunityId::from_uuid(comm_a), chan_a),
             &a_shared,
-            Some(chan_a),
         )
         .await
         .expect("mentions a-shared");
         insert_top_level(pool, comm_b, chan_b, &b_shared).await;
         insert_mentions(
             pool,
-            CommunityId::from_uuid(comm_b),
+            crate::Scope::Channel(CommunityId::from_uuid(comm_b), chan_b),
             &b_shared,
-            Some(chan_b),
         )
         .await
         .expect("mentions b-shared");
@@ -2197,18 +2195,16 @@ async fn routed_reads_are_confined_to_the_requested_community() {
     insert_top_level(&replica, comm_a, chan_a, &a_replica_only).await;
     insert_mentions(
         &replica,
-        CommunityId::from_uuid(comm_a),
+        crate::Scope::Channel(CommunityId::from_uuid(comm_a), chan_a),
         &a_replica_only,
-        Some(chan_a),
     )
     .await
     .expect("mentions a-replica-only");
     insert_top_level(&replica, comm_b, chan_b, &b_replica_only).await;
     insert_mentions(
         &replica,
-        CommunityId::from_uuid(comm_b),
+        crate::Scope::Channel(CommunityId::from_uuid(comm_b), chan_b),
         &b_replica_only,
-        Some(chan_b),
     )
     .await
     .expect("mentions b-replica-only");
@@ -2221,18 +2217,16 @@ async fn routed_reads_are_confined_to_the_requested_community() {
     insert_top_level(&replica, comm_a, chan_a, &a_approval).await;
     insert_mentions(
         &replica,
-        CommunityId::from_uuid(comm_a),
+        crate::Scope::Channel(CommunityId::from_uuid(comm_a), chan_a),
         &a_approval,
-        Some(chan_a),
     )
     .await
     .expect("mentions a-approval");
     insert_top_level(&replica, comm_b, chan_b, &b_approval).await;
     insert_mentions(
         &replica,
-        CommunityId::from_uuid(comm_b),
+        crate::Scope::Channel(CommunityId::from_uuid(comm_b), chan_b),
         &b_approval,
-        Some(chan_b),
     )
     .await
     .expect("mentions b-approval");
@@ -3410,9 +3404,8 @@ async fn e_tag_fixture(prefix: &str) -> EtagFixture {
         insert_top_level(pool, community, channel, &reply).await;
         insert_mentions(
             pool,
-            CommunityId::from_uuid(community),
+            crate::Scope::Channel(CommunityId::from_uuid(community), channel),
             &reply,
-            Some(channel),
         )
         .await
         .expect("insert mentions");
