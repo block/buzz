@@ -1872,8 +1872,11 @@ pub struct ReadableNamedOnlyChannel {
 /// This runs on the writer for every strong query that opts in to system
 /// channels, so it never walks all of a community's channels. It is the union
 /// of three arms, each driven by an index, deduplicated by channel id:
-/// - the non-legacy channels where the pubkey is an active member, found from
-///   `idx_channel_members_pubkey` and joined to `channels` by primary key;
+/// - the non-legacy channels where the pubkey is an active member: the
+///   member ids come from `idx_channel_members_pubkey`, and `channels` is read
+///   by primary key for just those. The ids go in as an array on purpose. Joined
+///   plainly, the planner reads every channel of the community first, since
+///   few are non-legacy and `NOT IN` cannot use an index;
 /// - the non-legacy open listed channels, from
 ///   `idx_channels_community_visibility`;
 /// - the unlisted open channels of any type among `named`, by primary key.
@@ -1939,9 +1942,12 @@ fn named_only_channels_sql(with_named: bool) -> String {
         SELECT arms.id AS channel_id, arms.channel_type, bool_or(arms.opt_in) AS opt_in
         FROM (
           SELECT c.id, c.channel_type::text AS channel_type, TRUE AS opt_in
-          FROM channel_members cm
-          JOIN channels c ON c.community_id = cm.community_id AND c.id = cm.channel_id
-          WHERE cm.community_id = $1 AND cm.pubkey = $2 AND cm.removed_at IS NULL
+          FROM channels c
+          WHERE c.community_id = $1
+            AND c.id = ANY(ARRAY(
+              SELECT cm.channel_id FROM channel_members cm
+              WHERE cm.community_id = $1 AND cm.pubkey = $2 AND cm.removed_at IS NULL
+            ))
             AND c.deleted_at IS NULL AND NOT {legacy_types}
           UNION ALL
           SELECT c.id, c.channel_type::text AS channel_type, TRUE AS opt_in
