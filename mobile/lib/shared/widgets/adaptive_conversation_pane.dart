@@ -370,10 +370,11 @@ class AdaptiveConversationPane extends HookConsumerWidget {
                 usesConversationPanes(context, strip: strip);
             final book = wide ? bookDivisionOf(context) : null;
             final selected = controller.selectedId;
+            final detailActive = active && !expandList;
             if (ownerRoute != null) {
               _compactPaneNavigators[ownerRoute] =
-                  active && !wide && selected != null ? navigator : null;
-              _paneNavigators[ownerRoute] = active ? navigator : null;
+                  detailActive && !wide && selected != null ? navigator : null;
+              _paneNavigators[ownerRoute] = detailActive ? navigator : null;
             }
             // Pane surfaces meet at the fold so their header backdrops remain
             // continuous. Content insets below keep controls out of its bounds.
@@ -414,13 +415,14 @@ class AdaptiveConversationPane extends HookConsumerWidget {
                         valueListenable: coveringDetail,
                         builder: (context, covering, list) => Offstage(
                           offstage:
+                              !expandList &&
                               !wide &&
                               selected != null &&
                               (covering?.isActive ?? false),
                           child: list,
                         ),
                         child: _CoveredList(
-                          covered: !wide && selected != null,
+                          covered: !expandList && !wide && selected != null,
                           child: MediaQueryOverride(
                             transform: (media) => media.copyWith(
                               size: Size(
@@ -438,7 +440,8 @@ class AdaptiveConversationPane extends HookConsumerWidget {
                               ),
                               active:
                                   active &&
-                                  (selected == null ||
+                                  (expandList ||
+                                      selected == null ||
                                       (wide &&
                                           (persistentSelection ||
                                               listToolbarSlots > 0))) &&
@@ -477,7 +480,7 @@ class AdaptiveConversationPane extends HookConsumerWidget {
                               right: rightInset,
                             ),
                             active:
-                                active &&
+                                detailActive &&
                                 selected != null &&
                                 (ModalRoute.isCurrentOf(context) ?? true),
                             child: Semantics(
@@ -485,12 +488,12 @@ class AdaptiveConversationPane extends HookConsumerWidget {
                               explicitChildNodes: true,
                               child: PopScope<Object?>(
                                 canPop:
-                                    !active ||
+                                    !detailActive ||
                                     selected == null ||
                                     (wide && persistentSelection),
                                 onPopInvokedWithResult: (didPop, result) {
                                   if (!didPop &&
-                                      active &&
+                                      detailActive &&
                                       selected != null &&
                                       !(wide && persistentSelection)) {
                                     navigator.currentState!.maybePop(result);
@@ -499,7 +502,10 @@ class AdaptiveConversationPane extends HookConsumerWidget {
                                 child: ExcludeFocus(
                                   excluding: expandList || selected == null,
                                   child: NavigatorPopHandler<Object?>(
-                                    enabled: wide && persistentSelection,
+                                    enabled:
+                                        detailActive &&
+                                        wide &&
+                                        persistentSelection,
                                     onPopWithResult: (result) =>
                                         navigator.currentState!.pop(result),
                                     child: Navigator(

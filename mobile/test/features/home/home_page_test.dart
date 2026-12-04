@@ -511,6 +511,13 @@ void main() {
           .width,
       499,
     );
+    tester.view.physicalSize = const Size(466, 678);
+    await tester.pumpAndSettle();
+    expect(find.byType(CatchUpPage), findsOneWidget);
+    expect(find.text('Conversation content'), findsNothing);
+    expect(openNavigation, findsOneWidget);
+    tester.view.physicalSize = const Size(951, 669);
+    await tester.pumpAndSettle();
     // A new navigation request reveals even the previously selected chat.
     pane.open('sample', (_) => const SizedBox.shrink());
     await tester.pumpAndSettle();

@@ -2004,8 +2004,12 @@ void main() {
         expect(find.byType(ReorderableListView), findsOneWidget);
         await tester.binding.handlePopRoute();
         await tester.pumpAndSettle();
-        final newMenu = find.byKey(const ValueKey('messages-header-new'));
-        expect(ModalRoute.of(tester.element(newMenu))!.isCurrent, isTrue);
+        final options = find.byWidgetPredicate(
+          (w) =>
+              w is IosGlassNavigationButton &&
+              w.semanticLabel == 'Messages options',
+        );
+        expect(ModalRoute.of(tester.element(options))!.isCurrent, isTrue);
         expect(tester.takeException(), isNull);
       } finally {
         debugDefaultTargetPlatformOverride = null;

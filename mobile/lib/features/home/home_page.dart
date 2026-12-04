@@ -85,12 +85,10 @@ class HomePage extends HookConsumerWidget {
         defaultTargetPlatform == TargetPlatform.iOS && strip != null
         ? duoMessagesListWidth
         : null;
-    final showWorkspaceNavigation = wide || conversations.selectedId == null;
     // A phone's tab bar spans the window. Side by side, it belongs to the
     // sidebar, so it never covers the conversation's composer.
     final ios = defaultTargetPlatform == TargetPlatform.iOS;
     final hasRail = ios && strip != null;
-    final phoneNavigation = strip == null && !wide && showWorkspaceNavigation;
     final window = MediaQuery.sizeOf(context);
     final fullWidthHome =
         ios &&
@@ -103,13 +101,20 @@ class HomePage extends HookConsumerWidget {
     final selectedTab = useState(
       !ios && strip != null && !wide ? MobileTab.messages : MobileTab.home,
     );
+    final revealMessagesOnOpen = useRef(false);
+    revealMessagesOnOpen.value = hasRail || fullWidthHome;
     useEffect(() {
-      if (!fullWidthHome) return null;
-      conversations.onOpen = () => selectedTab.value = MobileTab.messages;
+      conversations.onOpen = () {
+        if (revealMessagesOnOpen.value) selectedTab.value = MobileTab.messages;
+      };
       return () => conversations.onOpen = null;
-    }, [conversations, fullWidthHome]);
+    }, [conversations]);
     final homeSelected =
         selectedTab.value == MobileTab.home && (ios || strip == null || wide);
+    final expandHome = homeSelected && (fullWidthHome || (hasRail && !wide));
+    final showWorkspaceNavigation =
+        expandHome || wide || conversations.selectedId == null;
+    final phoneNavigation = strip == null && !wide && showWorkspaceNavigation;
     final homeCommunityAvatar = useMemoized(GlobalKey.new);
     final communitySwitcher = useValueNotifier<VoidCallback?>(null);
     final hasUnreadInbox = ref.watch(inboxHasUnreadProvider);
@@ -500,7 +505,7 @@ class HomePage extends HookConsumerWidget {
                   controller: conversations,
                   strip: strip,
                   preferredListWidth: sidebarWidth,
-                  expandList: fullWidthHome && homeSelected,
+                  expandList: expandHome,
                   emptyContent: strip == null
                       ? null
                       : Image.asset(
