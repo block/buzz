@@ -221,9 +221,21 @@ class ChannelsNotifier extends AsyncNotifier<List<Channel>> {
   }
 
   /// Whether a Home swipe can advance a timestamp for this channel.
-  bool hasCompleteUnreadWindow(String id) =>
-      _settledUnreadGeneration == _subscriptionVersion &&
-      _completeWindows[id]?.generation == _subscriptionVersion;
+  ///
+  /// The window covers the mute state and read time it was requested with.
+  /// An unmute or an earlier read time since then can expose older posts the
+  /// window never fetched.
+  bool hasCompleteUnreadWindow(String id) {
+    final window = _completeWindows[id];
+    if (window == null ||
+        _settledUnreadGeneration != _subscriptionVersion ||
+        window.generation != _subscriptionVersion ||
+        window.muted != _mutedChannelIds().contains(id)) {
+      return false;
+    }
+    final readAt = _lifecycleRef.read(readStateProvider).effectiveTimestamp(id);
+    return window.baseline <= (readAt ?? -1) + 1;
+  }
 
   Map<String, Map<String, ObservedUnreadEvent>>
   get observedUnreadEventsByChannel => ObservedUnreadSnapshot({

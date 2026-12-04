@@ -39,6 +39,9 @@ class PresetAgentAvatar extends HookWidget {
         ).hasMatch(uri?.path ?? '') &&
         uri?.host == 'dwwgwmfqqjotj.cloudfront.net' &&
         !MediaQuery.disableAnimationsOf(context);
+    // A hidden tab pauses video as TickerMode does.
+    final animationsOn =
+        TickerMode.valuesOf(context).enabled && Visibility.of(context);
     final isIos = defaultTargetPlatform == TargetPlatform.iOS;
     final isAndroid = defaultTargetPlatform == TargetPlatform.android;
     final route = ModalRoute.of(context);
@@ -52,10 +55,7 @@ class PresetAgentAvatar extends HookWidget {
         (route?.secondaryAnimation == null ||
             route!.secondaryAnimation!.status == AnimationStatus.dismissed);
     final showNativeVideo =
-        !isIos ||
-        (routeSettled &&
-            route?.isCurrent != false &&
-            TickerMode.valuesOf(context).enabled);
+        !isIos || (routeSettled && route?.isCurrent != false && animationsOn);
     final videoUrl = canPlay
         ? uri!.replace(
             path: uri.path
@@ -99,7 +99,7 @@ class PresetAgentAvatar extends HookWidget {
     final lifecycle = useAppLifecycleState();
     final playing =
         showNativeVideo &&
-        TickerMode.valuesOf(context).enabled &&
+        animationsOn &&
         (lifecycle == null || lifecycle == AppLifecycleState.resumed);
     useEffect(() {
       if (controller == null) return null;

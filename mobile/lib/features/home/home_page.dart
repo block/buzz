@@ -24,6 +24,7 @@ import '../../shared/community/community_membership_provider.dart';
 import '../../shared/community/community_provider.dart';
 import '../../shared/shortcuts/keyboard_shortcuts.dart';
 import '../../shared/community/community_icon_provider.dart';
+import '../../shared/community/community_avatar.dart';
 import '../../shared/widgets/ios_message_create_button.dart';
 import '../../shared/widgets/ios_glass_navigation_button.dart';
 import '../../shared/widgets/bottom_up_page_route.dart';
@@ -194,8 +195,12 @@ class HomePage extends HookConsumerWidget {
         onSearch: openSearch,
         settingsPageBuilder: settingsPageBuilder,
         communitySwitcherAction: communitySwitcher,
-        communityAvatarDestination: homeCommunityAvatar,
-        messagesActionsBuilder: (_, _) {
+        // A folded Duo never shows Home, so its landing measures the
+        // Messages header menu below.
+        communityAvatarDestination: strip != null && !wide
+            ? null
+            : homeCommunityAvatar,
+        messagesActionsBuilder: (openSwitcher, avatarKey) {
           return [
             _NativeControlsGate(
               builder: (_, nativeControlsVisible) =>
@@ -299,6 +304,45 @@ class HomePage extends HookConsumerWidget {
                   trigger: const Icon(BuzzIcons.plus),
                   blurBackground: true,
                 ),
+            ] else ...[
+              // Home isn't a tab here, and the list's Home row is missing
+              // while the list fails to load, so keep Settings and
+              // community switching in the header.
+              const SizedBox(width: Grid.xs),
+              SizedBox(
+                key: avatarKey,
+                child: defaultTargetPlatform == TargetPlatform.iOS
+                    ? IosMessageCreateButton(
+                        actions: communityActions(openSwitcher),
+                        dividerBefore: OrganizationEnvironment.enabled
+                            ? const {}
+                            : const {1},
+                        icon: 'more',
+                        avatarUrl: communityIcon,
+                        avatarInitial: communityName.isEmpty
+                            ? '?'
+                            : communityName.characters.first.toUpperCase(),
+                        accessibilityLabel: 'Community menu',
+                        width: buzzNavigationActionSize,
+                        height: buzzNavigationActionSize,
+                        plain: false,
+                      )
+                    : AndroidExpandingMenuButton(
+                        label: 'Community menu',
+                        backgroundColor: context.colors.surfaceContainerHighest,
+                        actions: communityActions(openSwitcher),
+                        dividerBefore: OrganizationEnvironment.enabled
+                            ? const {}
+                            : const {1},
+                        width: 48,
+                        height: 48,
+                        trigger: CommunityAvatar(
+                          name: communityName,
+                          relayUrl: community?.relayUrl,
+                          size: 36,
+                        ),
+                      ),
+              ),
             ],
           ];
         },
