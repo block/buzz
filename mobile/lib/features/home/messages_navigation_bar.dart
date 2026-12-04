@@ -135,7 +135,7 @@ class MessagesNavigationBar extends HookWidget {
       child: Material(
         type: MaterialType.transparency,
         child: Padding(
-          padding: const EdgeInsets.all(2),
+          padding: const EdgeInsets.all(4),
           child: Stack(
             children: [
               Positioned.fill(

@@ -581,6 +581,16 @@ void main() {
       expect(find.text('General'), findsOneWidget);
       expect(find.byType(MessagesNavigationBar), findsOneWidget);
       expect(find.byTooltip('Community menu').hitTestable(), findsNothing);
+      final bar = find.byType(MessagesNavigationBar);
+      final selection = find.descendant(
+        of: bar,
+        matching: find.byType(FractionallySizedBox),
+      );
+      expect(tester.getSize(selection), const Size(64, 48));
+      final capsulePadding = find
+          .ancestor(of: selection, matching: find.byType(Padding))
+          .first;
+      expect(tester.getSize(capsulePadding), const Size(136, 56));
       expect(find.byIcon(CupertinoIcons.chat_bubble_fill), findsOneWidget);
       await tester.tap(find.byIcon(BuzzIcons.house300));
       await tester.pumpAndSettle();
