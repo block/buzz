@@ -467,9 +467,16 @@ void main() {
     final pane = ConversationPaneScope.maybeOf(
       tester.element(find.text('Personal workspace')),
     )!;
+    final composerFocus = FocusNode();
+    addTearDown(composerFocus.dispose);
     pane.open(
       'sample',
-      (_) => const Scaffold(body: Text('Conversation content')),
+      (_) => Scaffold(
+        body: Focus(
+          focusNode: composerFocus,
+          child: const Text('Conversation content'),
+        ),
+      ),
     );
     await tester.pumpAndSettle();
     expect(find.text('Conversation content'), findsOneWidget);
@@ -485,8 +492,13 @@ void main() {
       Axis.vertical,
     );
     final tabs = tester.widget<MessagesNavigationBar>(openNavigation);
+    composerFocus.requestFocus();
+    await tester.pump();
+    expect(composerFocus.hasFocus, isTrue);
     tabs.selectTab(MobileTab.home);
     await tester.pumpAndSettle();
+    expect(composerFocus.hasFocus, isFalse);
+    expect(composerFocus.canRequestFocus, isFalse);
     expect(find.text('Conversation content'), findsNothing);
     expect(
       tester
@@ -499,7 +511,8 @@ void main() {
           .width,
       499,
     );
-    tabs.selectTab(MobileTab.messages);
+    // A new navigation request reveals even the previously selected chat.
+    pane.open('sample', (_) => const SizedBox.shrink());
     await tester.pumpAndSettle();
     expect(find.text('Conversation content'), findsOneWidget);
     expect(pane.selectedId, 'sample');

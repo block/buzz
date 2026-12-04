@@ -181,6 +181,9 @@ bool popCompactConversationDestination(Route<dynamic> route) {
 /// Selection belongs to the workspace, rather than to a particular display pose.
 class ConversationPaneController extends ChangeNotifier {
   final _nativeHeaderKey = GlobalKey();
+
+  /// Reveals the pane for explicit navigation, including an already selected chat.
+  VoidCallback? onOpen;
   String? selectedId;
   WidgetBuilder? detailBuilder;
   bool animateSelection = true;
@@ -196,6 +199,7 @@ class ConversationPaneController extends ChangeNotifier {
     bool animate = true,
     bool reopen = false,
   }) {
+    onOpen?.call();
     if (id == selectedId && !reopen) return;
     if (reopen) _request++;
     selectedId = id;
@@ -493,13 +497,14 @@ class AdaptiveConversationPane extends HookConsumerWidget {
                                   }
                                 },
                                 child: ExcludeFocus(
-                                  excluding: selected == null,
+                                  excluding: expandList || selected == null,
                                   child: NavigatorPopHandler<Object?>(
                                     enabled: wide && persistentSelection,
                                     onPopWithResult: (result) =>
                                         navigator.currentState!.pop(result),
                                     child: Navigator(
-                                      requestFocus: selected != null,
+                                      requestFocus:
+                                          !expandList && selected != null,
                                       key: navigator,
                                       observers: [
                                         routeObserver,

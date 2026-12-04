@@ -103,6 +103,11 @@ class HomePage extends HookConsumerWidget {
     final selectedTab = useState(
       !ios && strip != null && !wide ? MobileTab.messages : MobileTab.home,
     );
+    useEffect(() {
+      if (!fullWidthHome) return null;
+      conversations.onOpen = () => selectedTab.value = MobileTab.messages;
+      return () => conversations.onOpen = null;
+    }, [conversations, fullWidthHome]);
     final homeSelected =
         selectedTab.value == MobileTab.home && (ios || strip == null || wide);
     final homeCommunityAvatar = useMemoized(GlobalKey.new);
