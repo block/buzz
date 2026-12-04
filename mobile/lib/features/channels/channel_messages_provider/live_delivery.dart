@@ -193,6 +193,9 @@ extension _ChannelLiveDelivery on ChannelMessagesNotifier {
           }
           if (legacyIds!.add(event.id)) {
             legacyEvents.add(event);
+            // Summary and deletion reconciliation below read the cached
+            // list, so let them see this batch's events as they arrive.
+            _lastKnownMessages = legacyEvents;
             legacyChanged = true;
           }
         }
