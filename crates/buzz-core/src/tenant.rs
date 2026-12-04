@@ -147,7 +147,8 @@ pub fn normalize_host(host: &str) -> String {
 
 /// Validate a client-typed community host (`name[:port]`) and return its
 /// normalized form. Accepts only DNS labels of `[a-z0-9-]` (1–63 chars, no
-/// leading or trailing hyphen, ≤ 253 total) and an optional port 1–65535, so
+/// leading or trailing hyphen, ≤ 253 total) and an optional port 1–65535,
+/// written without leading zeros, so
 /// schemes, paths, queries, userinfo, IP-literal brackets and whitespace are
 /// all rejected rather than normalized away.
 pub fn validate_community_host(raw: &str) -> Result<String, &'static str> {
@@ -157,7 +158,10 @@ pub fn validate_community_host(raw: &str) -> Result<String, &'static str> {
         None => (lower.as_str(), None),
     };
     if let Some(port) = port {
+        // No leading zero: `0443` would validate to a key distinct from the
+        // `443` it names, one that no request's `Host` resolves to.
         let valid = !port.is_empty()
+            && !port.starts_with('0')
             && port.bytes().all(|b| b.is_ascii_digit())
             && port.parse::<u16>().is_ok_and(|p| p > 0);
         if !valid {
@@ -258,6 +262,28 @@ mod tests {
                 validate_community_host(input).is_err(),
                 "{input:?} must be rejected"
             );
+        }
+    }
+
+    #[test]
+    fn validate_community_host_returns_one_key_per_endpoint() {
+        // A zero-padded port names the same endpoint as the bare port, so it
+        // must not validate to a second tenant key that no request resolves to.
+        for input in ["buzz.example:0443", "buzz.example:080", "localhost:03000"] {
+            assert!(
+                validate_community_host(input).is_err(),
+                "{input:?} must be rejected"
+            );
+        }
+        // The validated key is already in normalize_host form.
+        for input in [
+            "buzz.example",
+            "buzz.example:443",
+            "buzz.example:80",
+            "localhost:3000",
+        ] {
+            let host = validate_community_host(input).expect(input);
+            assert_eq!(normalize_host(&host), host, "{input}");
         }
     }
 
