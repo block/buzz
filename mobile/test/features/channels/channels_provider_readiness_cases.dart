@@ -84,6 +84,30 @@ void _unreadReadinessCases() {
       expect(notifier.hasCompleteUnreadWindow(_channelA), isFalse);
       readState.read({_channelA: 900});
       expect(notifier.hasCompleteUnreadWindow(_channelA), isTrue);
+
+      // A post skipped while muted is missing from the window after unmute.
+      mutes.mute(_channelA);
+      session.emit(_signedPost(950));
+      await _settle();
+      mutes.unmute();
+      expect(notifier.hasCompleteUnreadWindow(_channelA), isFalse);
+
+      // So is one skipped while a catch-up is out, whatever that fetch saw.
+      mutes.mute(_channelA);
+      await notifier.refresh();
+      await notifier.waitForUnreadCatchUp();
+      mutes.unmute();
+      session.pauseNextUnreadCatchUpQuery();
+      final refreshing = notifier.refresh();
+      await session.nextUnreadCatchUpQueryStarted;
+      mutes.mute(_channelA);
+      session.emit(_signedPost(960));
+      await _settle();
+      mutes.unmute();
+      session.resumePausedUnreadCatchUpQuery();
+      await refreshing;
+      await notifier.waitForUnreadCatchUp();
+      expect(notifier.hasCompleteUnreadWindow(_channelA), isFalse);
     },
   );
   test(

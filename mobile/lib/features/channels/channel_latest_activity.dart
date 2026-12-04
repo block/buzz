@@ -192,10 +192,12 @@ class _ChannelActivity {
     }
   }
 
-  void noteLive(NostrEvent event) {
+  bool noteLive(NostrEvent event) {
     final channelId = event.channelId;
-    if (channelId == null) return;
-    if (note(channelId, event, _isAuthentic)) _known.add(channelId);
+    if (channelId == null) return false;
+    if (!note(channelId, event, _isAuthentic)) return false;
+    _known.add(channelId);
+    return true;
   }
 
   /// Records an unread catch-up's outcome per channel. Returns whether that

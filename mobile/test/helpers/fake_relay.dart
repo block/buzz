@@ -446,11 +446,21 @@ class FakeRelay {
     rows.sort(_newestFirst);
     final page = rows.take(limit).toList();
     final hasMore = rows.length > limit;
+    final pageIds = {for (final row in page) row.id};
+    final summaries = filter['include_summaries'] == true
+        ? stored.where(
+            (e) =>
+                e.kind == EventKind.channelThreadSummary &&
+                e.channelId?.toLowerCase() == channel &&
+                pageIds.contains(e.getTagValue('e')),
+          )
+        : const <NostrEvent>[];
     final cursor = until == null || beforeId == null
         ? 'head'
         : '$until:${beforeId.toLowerCase()}';
     return [
       ...page,
+      ...summaries,
       NostrEvent(
         id: 'bounds-$channel-$cursor',
         pubkey: 'relay',

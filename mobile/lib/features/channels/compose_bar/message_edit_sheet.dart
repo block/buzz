@@ -50,14 +50,17 @@ class _MessageEditSheet extends HookConsumerWidget {
 
     final currentPubkey = ref.watch(currentPubkeyProvider);
     final userCache = ref.watch(userCacheProvider);
-    final channelsAsync = ref.watch(channelsProvider);
     final membersAsync = ref.watch(channelMembersProvider(channelId));
     final sessionStatus = ref.watch(relaySessionProvider).status;
-    final cachedMembers = channelsAsync.asData == null
-        ? const <ChannelMember>[]
-        : ref
-              .read(channelsProvider.notifier)
-              .cachedMembersForChannel(channelId);
+    final cachedMembers = ref.watch(
+      channelsProvider.select(
+        (async) => async.asData == null
+            ? const <ChannelMember>[]
+            : ref
+                  .read(channelsProvider.notifier)
+                  .cachedMembersForChannel(channelId),
+      ),
+    );
     final agentOwners = ref.watch(agentOwnersProvider).asData?.value;
     List<MentionCandidate> memberCandidates() => _typedMemberCandidates(
       membersAsync: membersAsync,

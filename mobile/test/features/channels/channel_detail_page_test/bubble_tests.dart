@@ -1033,6 +1033,157 @@ void bubbleLayoutTests() {
       );
     },
   );
+
+  testWidgets(
+    'live 39005 summary updates reply footer without republishing timeline or rebuilding untouched rows',
+    (tester) async {
+      final rootA = _textMsg(
+        id: threadIdRoot,
+        pubkey: 'alice',
+        content: 'Root with active thread',
+        createdAt: 1000,
+      );
+      final rootB = _textMsg(
+        id: threadIdOtherRoot,
+        pubkey: 'bob',
+        content: 'Untouched sibling message',
+        createdAt: 1005,
+      );
+      NostrEvent summaryEvent(int count, int createdAt) => NostrEvent(
+        id: 'summary-$count-$createdAt',
+        pubkey: 'relay',
+        createdAt: createdAt,
+        kind: EventKind.channelThreadSummary,
+        tags: [
+          ['h', _channelId],
+          ['e', rootA.id],
+        ],
+        content: jsonEncode({
+          'reply_count': count,
+          'descendant_count': count,
+          'last_reply_at': createdAt,
+          'participants': ['bob'],
+        }),
+        sig: 'sig',
+      );
+      final bounds = NostrEvent(
+        id: 'bounds-head',
+        pubkey: 'relay',
+        createdAt: 0,
+        kind: EventKind.channelWindowBounds,
+        tags: [
+          ['d', '${_channelId.toLowerCase()}:head'],
+        ],
+        content: jsonEncode({'has_more': false, 'next_cursor': null}),
+        sig: 'sig',
+      );
+
+      final session = _WindowSummaryRelaySession([
+        rootB,
+        rootA,
+        summaryEvent(1, 1010),
+        bounds,
+      ]);
+      await tester.pumpWidget(
+        _buildTestable(
+          messages: const [],
+          useRealEditProviders: true,
+          relaySessionNotifier: session,
+          extraOverrides: [
+            savedRelayAuthorProvider.overrideWith((ref) async => null),
+          ],
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.text('1 reply'), findsOneWidget);
+      final container = ProviderScope.containerOf(
+        tester.element(find.byType(ChannelDetailPage)),
+      );
+      final eventsBefore = container
+          .read(channelMessagesProvider(_channelId))
+          .value!;
+      final untouchedKey = ValueKey('channel-message-group-${rootB.id}');
+      final untouchedWidgetBefore = tester.widget(find.byKey(untouchedKey));
+
+      var untouchedContentRebuilds = 0;
+      final previousRebuildHook = debugOnRebuildDirtyWidget;
+      addTearDown(() => debugOnRebuildDirtyWidget = previousRebuildHook);
+      debugOnRebuildDirtyWidget = (element, builtOnce) {
+        if (element.widget is MessageContent &&
+            (element.widget as MessageContent).content ==
+                'Untouched sibling message') {
+          untouchedContentRebuilds++;
+        }
+        previousRebuildHook?.call(element, builtOnce);
+      };
+
+      session.emit(summaryEvent(4, 1020));
+      await tester.pumpAndSettle();
+
+      expect(find.text('1 reply'), findsNothing);
+      expect(find.text('4 replies'), findsOneWidget);
+      expect(
+        identical(
+          container.read(channelMessagesProvider(_channelId)).value,
+          eventsBefore,
+        ),
+        isTrue,
+      );
+      expect(
+        identical(
+          tester.widget(find.byKey(untouchedKey)),
+          untouchedWidgetBefore,
+        ),
+        isTrue,
+      );
+      expect(untouchedContentRebuilds, 0);
+    },
+  );
+}
+
+class _WindowSummaryRelaySession extends RelaySessionNotifier {
+  _WindowSummaryRelaySession(this._windowEvents);
+
+  final List<NostrEvent> _windowEvents;
+  final List<(NostrFilter, void Function(NostrEvent))> _listeners = [];
+
+  @override
+  SessionState build() => const SessionState(status: SessionStatus.connected);
+
+  @override
+  Future<List<NostrEvent>> fetchHistory(
+    NostrFilter filter, {
+    Duration timeout = const Duration(seconds: 8),
+  }) async => const [];
+
+  @override
+  Future<List<NostrEvent>> queryRelay(
+    List<NostrFilter> filters, {
+    Duration timeout = const Duration(seconds: 8),
+  }) async {
+    if (filters.any((f) => f.extensions['top_level'] == true)) {
+      return _windowEvents;
+    }
+    return const [];
+  }
+
+  @override
+  Future<void Function()> subscribe(
+    NostrFilter filter,
+    void Function(NostrEvent) onEvent, {
+    void Function(String message)? onClosed,
+  }) async {
+    final listener = (filter, onEvent);
+    _listeners.add(listener);
+    return () => _listeners.remove(listener);
+  }
+
+  void emit(NostrEvent event) {
+    for (final (filter, listener) in [..._listeners]) {
+      if (filter.kinds.contains(event.kind)) listener(event);
+    }
+  }
 }
 
 class _GroupedReactionActions implements ChannelActions {

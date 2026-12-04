@@ -42,6 +42,23 @@ class _HomeThreadRoots {
 }
 
 extension _UnreadCatchUp on ChannelsNotifier {
+  /// A muted channel doesn't count another author's live post, so no window
+  /// covers it: drop the current one, and fail any catch-up already out.
+  void _noteMutedSkip(
+    NostrEvent event,
+    String id,
+    String? myPk,
+    Set<String> mutedChannelIds,
+  ) {
+    if (!mutedChannelIds.contains(id) ||
+        !EventKind.channelMessageEventKinds.contains(event.kind) ||
+        event.pubkey.toLowerCase() == myPk?.toLowerCase()) {
+      return;
+    }
+    _completeWindows.remove(id);
+    _mutedSkips.update(id, (count) => count + 1, ifAbsent: () => 1);
+  }
+
   /// The window covers the mute state and read time it was requested with.
   /// An unmute or an earlier read time since then can expose older posts the
   /// window never fetched.
@@ -102,6 +119,7 @@ extension _UnreadCatchUp on ChannelsNotifier {
 
       final session = _lifecycleRef.read(relaySessionProvider.notifier);
       final mutedChannelIds = _mutedChannelIds();
+      final mutedSkipsAtStart = Map.of(_mutedSkips);
       final readState = _lifecycleRef.read(readStateProvider);
       final readAtByChannel = {
         for (final channel in activeChannels)
@@ -291,7 +309,7 @@ extension _UnreadCatchUp on ChannelsNotifier {
           }
           continue;
         }
-        if (!_recordUnreadEvent(channel, event, myPk)) continue;
+        if (!_recordUnreadEvent(channel, event, myPk).recorded) continue;
         recordedAtByChannel[channelId] = max(
           recordedAtByChannel[channelId] ?? 0,
           event.createdAt,
@@ -308,6 +326,7 @@ extension _UnreadCatchUp on ChannelsNotifier {
             previous.muted == muted;
         final complete =
             !failedChannelIds.contains(id) &&
+            _mutedSkips[id] == mutedSkipsAtStart[id] &&
             (windowSizeByChannel[id] ?? 0) < _unreadCatchUpLimit &&
             (_observedUnreadEventsByChannel[id]?.length ?? 0) <
                 _unreadCatchUpLimit &&
@@ -337,7 +356,7 @@ extension _UnreadCatchUp on ChannelsNotifier {
           quiet,
           myPk,
           countQuiet: true,
-        )) {
+        ).recorded) {
           recordedAtByChannel[channelId] = quiet.createdAt;
         }
       }
@@ -573,7 +592,7 @@ extension _UnreadCatchUp on ChannelsNotifier {
         }
         // Broadcast replies can already be recorded as ordinary unread.
         _observedUnreadEventsByChannel[channel.id]?.remove(event.id);
-        if (_recordUnreadEvent(channel, event, myPk)) {
+        if (_recordUnreadEvent(channel, event, myPk).recorded) {
           changed[channel.id] = max(changed[channel.id] ?? 0, event.createdAt);
         }
       }

@@ -95,6 +95,7 @@ pub(crate) async fn enqueue_mentions_in_transaction(
     tx: &mut CommunityTx,
     event: &Event,
 ) -> Result<u64> {
+    // scope-lint: manual: operator_listener_* are not tenant tables; outbox row binds community_id
     let community_id = tx.community();
     let kind = u32::from(event.kind.as_u16());
     if !is_listener_mention_kind(kind) {
@@ -137,6 +138,7 @@ pub async fn register_pubkeys(
     listener_pubkey: &[u8],
     target_pubkeys: &[Vec<u8>],
 ) -> Result<u64> {
+    // scope-lint: manual: operator_listener_pubkeys is deployment-global, not a tenant table
     if target_pubkeys.is_empty() {
         return Ok(0);
     }
@@ -168,6 +170,7 @@ pub async fn remove_pubkeys(
     listener_pubkey: &[u8],
     target_pubkeys: &[Vec<u8>],
 ) -> Result<u64> {
+    // scope-lint: manual: operator_listener_pubkeys is deployment-global, not a tenant table
     if target_pubkeys.is_empty() {
         return Ok(0);
     }

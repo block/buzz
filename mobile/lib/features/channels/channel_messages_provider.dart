@@ -19,6 +19,7 @@ import 'timeline_message.dart';
 part 'channel_messages_provider/thread_summaries.dart';
 part 'channel_messages_provider/pagination.dart';
 part 'channel_messages_provider/notices.dart';
+part 'channel_messages_provider/live_delivery.dart';
 
 /// How long a chat nobody shows keeps its live subscription. A brief cover,
 /// such as a profile pushed over the chat, returns without a catch-up fetch.
@@ -48,7 +49,27 @@ class ChannelMessagesNotifier extends Notifier<AsyncValue<List<NostrEvent>>>
   ChannelPageCursor? _legacyHistoryCursor;
   bool _initialWindowQueryInFlight = false;
   int _initVersion = 0;
-  ChannelWindowStore _windowStore = const ChannelWindowStore.empty();
+  ChannelWindowStore _store = const ChannelWindowStore.empty();
+  ChannelWindowStore get _windowStore => _store;
+
+  final List<_QueuedLiveEvent> _pendingLiveEvents = [];
+  bool _liveFlushScheduled = false;
+  bool _flushingLiveEvents = false;
+  final Set<void Function()> _summaryListeners = {};
+  bool _suppressSummaryNotify = false;
+  bool _deferredSummaryNotify = false;
+
+  void _updateWindowStore(
+    ChannelWindowStore Function(ChannelWindowStore store) update,
+  ) {
+    _drainPendingLiveEvents();
+    _store = update(_store);
+  }
+
+  void _resetWindowStore() {
+    _clearPendingLiveEvents();
+    _store = const ChannelWindowStore.empty();
+  }
 
   /// System notices read apart from the window pages (see `_fillNotices`).
   final Map<String, NostrEvent> _notices = {};
@@ -105,10 +126,7 @@ class ChannelMessagesNotifier extends Notifier<AsyncValue<List<NostrEvent>>>
         ref.mounted &&
         _hasListeners &&
         ref.read(relaySessionProvider).status == SessionStatus.connected,
-    onSettled: () {
-      final events = _lastKnownMessages;
-      if (events != null) state = AsyncData(events.toList());
-    },
+    onSettled: _notifySummaryListeners,
   );
 
   ChannelMessagesNotifier(this.channelId, {this.flatTimeline = false});
@@ -116,6 +134,28 @@ class ChannelMessagesNotifier extends Notifier<AsyncValue<List<NostrEvent>>>
   bool get _summaryMounted => ref.mounted;
   RelaySessionNotifier get _summarySession =>
       ref.read(relaySessionProvider.notifier);
+
+  void _pruneSavedTargets(
+    SavedMessageScope scope,
+    Set<String> targets, {
+    required bool edited,
+  }) =>
+      pruneSavedMessageTargets(ref, scope, channelId, targets, edited: edited);
+
+  void _invalidateThreadRoot(String root) => ref.invalidate(
+    threadRepliesProvider(
+      ThreadRepliesArgs(channelId: channelId, rootId: root),
+    ),
+  );
+
+  void _confirmLocalThreadReplies(String root, Set<String> ids) {
+    final localReplies = threadLocalRepliesProvider(
+      ThreadRepliesArgs(channelId: channelId, rootId: root),
+    );
+    if (ref.exists(localReplies)) {
+      ref.read(localReplies.notifier).confirm(ids);
+    }
+  }
 
   /// Last successfully loaded messages, preserved across reconnections so the
   /// UI can show stale data instead of a blank loading spinner.
@@ -164,9 +204,25 @@ class ChannelMessagesNotifier extends Notifier<AsyncValue<List<NostrEvent>>>
           : entry.value,
   };
 
+  /// Registers a callback invoked when [threadSummaries] changes without
+  /// necessarily republishing the message list. Returns a removal callback.
+  void Function() addSummaryListener(void Function() listener) {
+    _summaryListeners.add(listener);
+    return () => _summaryListeners.remove(listener);
+  }
+
+  void _notifySummaryListeners() {
+    if (_suppressSummaryNotify) {
+      _deferredSummaryNotify = true;
+      return;
+    }
+    for (final listener in List<void Function()>.of(_summaryListeners)) {
+      listener();
+    }
+  }
+
   void _publishSummaryChange() {
-    final events = _lastKnownMessages;
-    if (events != null) state = AsyncData(events.toList());
+    _notifySummaryListeners();
   }
 
   Map<String, ChannelWindowThreadSummary> get _baseThreadSummaries => {
@@ -214,6 +270,7 @@ class ChannelMessagesNotifier extends Notifier<AsyncValue<List<NostrEvent>>>
       _liveDetachTimer = null;
       _deletionOwnerQueue.pause();
       _summaryRefreshes.pause();
+      _clearPendingLiveEvents();
       _clearSubscription();
     });
 
@@ -222,6 +279,7 @@ class ChannelMessagesNotifier extends Notifier<AsyncValue<List<NostrEvent>>>
       _initInFlight = false;
       _initialWindowQueryInFlight = false;
       _liveSummaryRootsDuringInitialWindowQuery.clear();
+      _clearPendingLiveEvents();
       return _accessDenial ?? AsyncData(_lastKnownMessages ?? const []);
     }
 
@@ -229,7 +287,7 @@ class ChannelMessagesNotifier extends Notifier<AsyncValue<List<NostrEvent>>>
     if (_windowStore.pages.isNotEmpty) {
       _reconnectSummaries = channelWindowThreadSummaries(_windowStore);
     }
-    _windowStore = const ChannelWindowStore.empty();
+    _resetWindowStore();
     _notices.clear();
     _noticeAux.clear();
     _noticeCursor = null;
@@ -284,17 +342,7 @@ class ChannelMessagesNotifier extends Notifier<AsyncValue<List<NostrEvent>>>
           ),
           (event) {
             if (!_isCurrentInit(initVersion) || _accessDenial != null) return;
-            if (cacheScope != null &&
-                (event.channelId == null || event.channelId == channelId) &&
-                (event.kind == EventKind.deletion ||
-                    event.kind == EventKind.nip29DeleteEvent ||
-                    event.kind == EventKind.streamMessageEdit)) {
-              pruneSavedMessageTargets(ref, cacheScope, channelId, {
-                for (final tag in event.tags)
-                  if (tag.length > 1 && tag[0] == 'e') tag[1],
-              }, edited: event.kind == EventKind.streamMessageEdit);
-            }
-            _handleLiveEvent(event);
+            _enqueueLiveEvent(initVersion, event, cacheScope);
           },
           onClosed: (message) {
             if (!_isCurrentInit(initVersion) ||
@@ -367,6 +415,7 @@ class ChannelMessagesNotifier extends Notifier<AsyncValue<List<NostrEvent>>>
       // catching up.
       _initInFlight = false;
       state = AsyncData(merged);
+      _notifySummaryListeners();
       // An open the member left before it finished still took this long.
       openTimer?.finish();
       _openTimer = null;
@@ -440,7 +489,7 @@ class ChannelMessagesNotifier extends Notifier<AsyncValue<List<NostrEvent>>>
     openTimer?.finish(error: error);
     _lastKnownMessages = null;
     _hasLoadedHistory = false;
-    _windowStore = const ChannelWindowStore.empty();
+    _resetWindowStore();
     _usingChannelWindow = false;
     _legacyHistoryCursor = null;
     _reconnectSummaries = const {};
@@ -456,6 +505,7 @@ class ChannelMessagesNotifier extends Notifier<AsyncValue<List<NostrEvent>>>
     final denial = AsyncError<List<NostrEvent>>(error, stackTrace);
     _accessDenial = denial;
     state = denial;
+    _notifySummaryListeners();
   }
 
   Future<(List<NostrEvent>, List<NostrEvent>)> _fetchNewestHistory(
@@ -479,10 +529,12 @@ class ChannelMessagesNotifier extends Notifier<AsyncValue<List<NostrEvent>>>
       }
       final page = parseChannelWindowResponse(wireEvents, channelId, null);
       _initialWindowQueryInFlight = false;
-      _windowStore = replaceNewestChannelWindow(
-        _windowStore,
-        page,
-        retainLiveSummaryRootIds: _liveSummaryRootsDuringInitialWindowQuery,
+      _updateWindowStore(
+        (store) => replaceNewestChannelWindow(
+          store,
+          page,
+          retainLiveSummaryRootIds: _liveSummaryRootsDuringInitialWindowQuery,
+        ),
       );
       _reconnectSummaries = const {};
       _liveSummaryRootsDuringInitialWindowQuery.clear();
@@ -517,117 +569,17 @@ class ChannelMessagesNotifier extends Notifier<AsyncValue<List<NostrEvent>>>
     NostrEvent event, {
     bool authoritative = true,
     int? summaryVersion,
+  }) => _applyLiveEvents(
+    [event],
+    authoritative: authoritative,
+    summaryVersion: summaryVersion,
+  );
+
+  bool _mergeWindowEventIntoStore(
+    NostrEvent event, {
+    int? summaryVersion,
+    bool deferTrimAndReconcile = false,
   }) {
-    if (_accessDenial != null) return;
-    final before = _lastKnownMessages ?? const <NostrEvent>[];
-    _replyOwnership.record([event]);
-    // Invalidate the thread query independently of the selected channel-history
-    // path. The websocket fallback does not merge through the window store.
-    _invalidateThreadReplies(event);
-    // A live summary can race the initial channel-window query. Buffer it in
-    // the window store even before that query installs its first page, rather
-    // than treating metadata as an ordinary websocket timeline event.
-    if (event.kind == EventKind.channelThreadSummary && !_usingChannelWindow) {
-      final rootId = _initialWindowQueryInFlight
-          ? event.getTagValue('e')
-          : null;
-      if (_mergeWindowEventIntoStore(event, summaryVersion: summaryVersion)) {
-        if (rootId != null) {
-          _liveSummaryRootsDuringInitialWindowQuery.add(rootId);
-        }
-        if (_initInFlight) return;
-        final current =
-            state.value ?? _lastKnownMessages ?? const <NostrEvent>[];
-        _lastKnownMessages = current;
-        state = AsyncData(current);
-      }
-      return;
-    }
-
-    if (_usingChannelWindow) {
-      _handleWindowLiveEvent(event, summaryVersion: summaryVersion);
-    } else {
-      final current = state.value ?? _lastKnownMessages ?? const <NostrEvent>[];
-      final merged = _boundEventReplies(_mergeEvent(current, event));
-      _lastKnownMessages = merged;
-      state = AsyncData(merged);
-    }
-    final rootId = event.threadReference.rootId;
-    if (event.threadReference.parentId != null &&
-        rootId != null &&
-        cachedThreadReplyIds(rootId).length >= _maxCachedRepliesPerRoot) {
-      _queueOverflowSummary(rootId);
-    }
-    if (authoritative) {
-      if (event.kind == EventKind.deletion ||
-          event.kind == EventKind.nip29DeleteEvent) {
-        final targets = event.tags
-            .where((tag) => tag.length > 1 && tag[0] == 'e')
-            .map((tag) => tag[1])
-            .toSet();
-        _refreshDeletedSummaries(targets, before);
-      }
-      if (event.kind == EventKind.deletion ||
-          event.kind == EventKind.nip29DeleteEvent) {
-        _confirmIndexedLocalReplies(
-          event.tags
-              .where((tag) => tag.length > 1 && tag[0] == 'e')
-              .map((tag) => tag[1]),
-        );
-      }
-      _localReplyRoots.remove(event.id);
-      // Store the reply first so clearing its overlay cannot disable its root.
-      _confirmLocalMessages([event.id]);
-      final thread = event.threadReference;
-      if (thread.parentId != null && thread.rootId != null) {
-        final localReplies = threadLocalRepliesProvider(
-          ThreadRepliesArgs(channelId: channelId, rootId: thread.rootId!),
-        );
-        if (ref.exists(localReplies)) {
-          ref.read(localReplies.notifier).confirm({event.id});
-        }
-      }
-    }
-  }
-
-  void _handleWindowLiveEvent(NostrEvent event, {int? summaryVersion}) {
-    if (!_mergeWindowEventIntoStore(event, summaryVersion: summaryVersion)) {
-      return;
-    }
-    final windowEvents = _windowEvents();
-    // Flattening already orders the window. Only merge and sort again when
-    // there are retained deep-link events to include.
-    final flattened = _deepLinkEvents.isEmpty
-        ? windowEvents
-        : _withDeepLinkEvents(windowEvents);
-    _lastKnownMessages = flattened;
-    state = AsyncData(flattened);
-  }
-
-  void _invalidateThreadReplies(NostrEvent event) {
-    if (!EventKind.channelTimelineContentKinds.contains(event.kind)) return;
-    final thread = event.threadReference;
-    if (thread.parentId == null) return;
-
-    final rootId = thread.rootId;
-    if (rootId != null) {
-      ref.invalidate(
-        threadRepliesProvider(
-          ThreadRepliesArgs(channelId: channelId, rootId: rootId),
-        ),
-      );
-    }
-    final parentId = thread.parentId;
-    if (parentId != null && parentId != rootId) {
-      ref.invalidate(
-        threadRepliesProvider(
-          ThreadRepliesArgs(channelId: channelId, rootId: parentId),
-        ),
-      );
-    }
-  }
-
-  bool _mergeWindowEventIntoStore(NostrEvent event, {int? summaryVersion}) {
     final isTimelineRow = EventKind.channelTimelineContentKinds.contains(
       event.kind,
     );
@@ -649,24 +601,31 @@ class ChannelMessagesNotifier extends Notifier<AsyncValue<List<NostrEvent>>>
       return false;
     }
 
-    final next = mergeLiveChannelWindowEvent(
-      _windowStore,
-      event,
-      isTimelineRow: isTimelineRow,
-      // Deep-link roots stay visible independently of the newest window.
-      // Keep their reply evidence under the same payload bounds as other roots.
-      retainOutsideWindow:
-          thread?.parentId != null &&
-          _retainedDeepLinkEventIds.contains(thread?.rootId),
-    );
-    if (identical(next, _windowStore)) return false;
-    _windowStore = next;
+    var changed = false;
+    _updateWindowStore((store) {
+      final next = mergeLiveChannelWindowEvent(
+        store,
+        event,
+        isTimelineRow: isTimelineRow,
+        // Deep-link roots stay visible independently of the newest window.
+        // Keep their reply evidence under the same payload bounds as other roots.
+        retainOutsideWindow:
+            thread?.parentId != null &&
+            _retainedDeepLinkEventIds.contains(thread?.rootId),
+      );
+      if (identical(next, store)) return store;
+      changed = true;
+      return next;
+    });
+    if (!changed) return false;
     if (event.kind == EventKind.channelThreadSummary) {
       _applyLiveThreadSummary(event, summaryVersion);
     }
-    _trimReplyOverlay();
-    if (event.kind == EventKind.channelThreadSummary) {
-      _reconcileLiveSummaryPayloads(event);
+    if (!deferTrimAndReconcile) {
+      _trimReplyOverlay();
+      if (event.kind == EventKind.channelThreadSummary) {
+        _reconcileLiveSummaryPayloads(event);
+      }
     }
     return true;
   }
@@ -716,17 +675,19 @@ class ChannelMessagesNotifier extends Notifier<AsyncValue<List<NostrEvent>>>
     final retained = _boundedReplies(replies).map((event) => event.id).toSet();
     if (retained.length == replies.length) return;
     _reconcileEvictedReplies(replies, retained);
-    _windowStore = ChannelWindowStore(
-      pages: _windowStore.pages,
-      liveOverlay: _windowStore.liveOverlay
-          .where(
-            (event) =>
-                event.threadReference.parentId == null ||
-                retained.contains(event.id),
-          )
-          .toList(),
-      liveAux: _windowStore.liveAux,
-      liveThreadSummaries: _windowStore.liveThreadSummaries,
+    _updateWindowStore(
+      (store) => ChannelWindowStore(
+        pages: store.pages,
+        liveOverlay: store.liveOverlay
+            .where(
+              (event) =>
+                  event.threadReference.parentId == null ||
+                  retained.contains(event.id),
+            )
+            .toList(),
+        liveAux: store.liveAux,
+        liveThreadSummaries: store.liveThreadSummaries,
+      ),
     );
   }
 
@@ -811,7 +772,7 @@ class ChannelMessagesNotifier extends Notifier<AsyncValue<List<NostrEvent>>>
     Set<String> reconciledTargetIds = const {},
   }) {
     if (_accessDenial != null) return;
-    var events = state.value ?? _lastKnownMessages ?? const <NostrEvent>[];
+    List<NostrEvent>? events;
     for (final event in deletions) {
       final targets = event.tags
           .where((tag) => tag.length > 1 && tag[0] == 'e')
@@ -827,6 +788,8 @@ class ChannelMessagesNotifier extends Notifier<AsyncValue<List<NostrEvent>>>
               event.kind != EventKind.nip29DeleteEvent)) {
         throw StateError('Expected a deletion in channel $channelId.');
       }
+      _mergeWindowEventIntoStore(event);
+      events ??= state.value ?? _lastKnownMessages ?? const <NostrEvent>[];
       _replyOwnership.record(events);
       final affectedTargets = scopedStandardDeletion
           ? targets
@@ -834,7 +797,7 @@ class ChannelMessagesNotifier extends Notifier<AsyncValue<List<NostrEvent>>>
                   (id) =>
                       scopedTargetIds.contains(id) ||
                       _replyOwnership.rootFor(id) != null ||
-                      events.any((cached) => cached.id == id),
+                      events!.any((cached) => cached.id == id),
                 )
                 .toSet()
           : targets;
@@ -842,13 +805,15 @@ class ChannelMessagesNotifier extends Notifier<AsyncValue<List<NostrEvent>>>
       _retireDeferredDeletionTargets(reconciled);
       _rememberDeletionTargets(reconciled);
       final before = events;
-      _mergeWindowEventIntoStore(event);
       events = _mergeEvent(events, event);
       _refreshDeletedSummaries(affectedTargets, before);
       _confirmIndexedLocalReplies(affectedTargets);
     }
-    _lastKnownMessages = events;
-    state = AsyncData(events);
+    final updated =
+        events ?? state.value ?? _lastKnownMessages ?? const <NostrEvent>[];
+    _lastKnownMessages = updated;
+    state = AsyncData(updated);
+    _notifySummaryListeners();
   }
 
   void _pruneOffWindowReplies() {
@@ -872,23 +837,25 @@ class ChannelMessagesNotifier extends Notifier<AsyncValue<List<NostrEvent>>>
     bool keepReply(NostrEvent event) =>
         event.threadReference.parentId == null ||
         roots.contains(event.threadReference.rootId);
-    final overlay = _windowStore.liveOverlay.where(keepReply).toList();
-    final retainedIds = {...roots, ...overlay.map((event) => event.id)};
-    _windowStore = ChannelWindowStore(
-      pages: _windowStore.pages,
-      liveOverlay: overlay,
-      liveAux: _windowStore.liveAux
-          .where(
-            (event) => event.tags.any(
-              (tag) =>
-                  tag.length > 1 &&
-                  tag[0] == 'e' &&
-                  retainedIds.contains(tag[1]),
-            ),
-          )
-          .toList(),
-      liveThreadSummaries: _windowStore.liveThreadSummaries,
-    );
+    _updateWindowStore((store) {
+      final overlay = store.liveOverlay.where(keepReply).toList();
+      final retainedIds = {...roots, ...overlay.map((event) => event.id)};
+      return ChannelWindowStore(
+        pages: store.pages,
+        liveOverlay: overlay,
+        liveAux: store.liveAux
+            .where(
+              (event) => event.tags.any(
+                (tag) =>
+                    tag.length > 1 &&
+                    tag[0] == 'e' &&
+                    retainedIds.contains(tag[1]),
+              ),
+            )
+            .toList(),
+        liveThreadSummaries: store.liveThreadSummaries,
+      );
+    });
     // Keep the currently displayed snapshot intact until the next window
     // publication drops off-window roots and their reply evidence together.
   }
@@ -918,6 +885,16 @@ class ChannelMessagesNotifier extends Notifier<AsyncValue<List<NostrEvent>>>
       ..removeAll(provisionalReplyIds);
     _rememberDeletionTargets(missing);
     _retireDeferredDeletionTargets(missing);
+    _updateWindowStore(
+      (store) => ChannelWindowStore(
+        pages: store.pages,
+        liveOverlay: store.liveOverlay
+            .where((event) => !missing.contains(event.id))
+            .toList(),
+        liveAux: store.liveAux,
+        liveThreadSummaries: store.liveThreadSummaries,
+      ),
+    );
     final retainedIds = cachedThreadReplyIds(rootId);
     final later = _cachedThreadEvents
         .where(
@@ -929,14 +906,6 @@ class ChannelMessagesNotifier extends Notifier<AsyncValue<List<NostrEvent>>>
               !resultIds.contains(event.id),
         )
         .toList();
-    _windowStore = ChannelWindowStore(
-      pages: _windowStore.pages,
-      liveOverlay: _windowStore.liveOverlay
-          .where((event) => !missing.contains(event.id))
-          .toList(),
-      liveAux: _windowStore.liveAux,
-      liveThreadSummaries: _windowStore.liveThreadSummaries,
-    );
     final current = state.value ?? _lastKnownMessages ?? const <NostrEvent>[];
     final remaining = current
         .where((event) => !missing.contains(event.id))
@@ -974,7 +943,7 @@ class ChannelMessagesNotifier extends Notifier<AsyncValue<List<NostrEvent>>>
   void cacheConfirmedThreadReplies(Iterable<NostrEvent> replies) {
     if (_accessDenial != null) return;
     _replyOwnership.record(replies);
-    var events = state.value ?? _lastKnownMessages ?? const <NostrEvent>[];
+    List<NostrEvent>? events;
     for (final reply in _boundedReplies(replies)) {
       if (reply.channelId != channelId ||
           reply.threadReference.parentId == null) {
@@ -982,16 +951,20 @@ class ChannelMessagesNotifier extends Notifier<AsyncValue<List<NostrEvent>>>
       }
       _mergeWindowEventIntoStore(reply);
       if (!_usingChannelWindow) {
+        events ??= state.value ?? _lastKnownMessages ?? const <NostrEvent>[];
         events = _mergeEvent(events, reply);
       }
     }
     if (_usingChannelWindow) {
       events = _withDeepLinkEvents(_windowEvents());
+    } else {
+      events ??= state.value ?? _lastKnownMessages ?? const <NostrEvent>[];
     }
     events = _boundEventReplies(events);
     _lastKnownMessages = events;
     state = AsyncData(events);
     _confirmIndexedLocalReplies(replies.map((event) => event.id));
+    _notifySummaryListeners();
   }
 
   /// Adds a just-signed outgoing message before the relay acknowledges it.
@@ -1019,10 +992,9 @@ class ChannelMessagesNotifier extends Notifier<AsyncValue<List<NostrEvent>>>
       event.kind,
     );
     if (!_usingChannelWindow && isTimelineRow) {
-      _windowStore = mergeLiveChannelWindowEvent(
-        _windowStore,
-        event,
-        isTimelineRow: true,
+      _updateWindowStore(
+        (store) =>
+            mergeLiveChannelWindowEvent(store, event, isTimelineRow: true),
       );
     }
     _handleLiveEvent(event, authoritative: false);
@@ -1041,6 +1013,7 @@ class ChannelMessagesNotifier extends Notifier<AsyncValue<List<NostrEvent>>>
       if (root != null &&
           cachedThreadReplyIds(root).length >= _maxCachedRepliesPerRoot) {
         _queueOverflowSummary(root);
+        _notifySummaryListeners();
       }
     }
   }
@@ -1069,17 +1042,18 @@ class ChannelMessagesNotifier extends Notifier<AsyncValue<List<NostrEvent>>>
       return;
     }
 
-    final nextOverlay = _windowStore.liveOverlay
-        .where((event) => event.id != eventId)
-        .toList();
-    if (nextOverlay.length != _windowStore.liveOverlay.length) {
-      _windowStore = ChannelWindowStore(
-        pages: _windowStore.pages,
+    _updateWindowStore((store) {
+      final nextOverlay = store.liveOverlay
+          .where((event) => event.id != eventId)
+          .toList();
+      if (nextOverlay.length == store.liveOverlay.length) return store;
+      return ChannelWindowStore(
+        pages: store.pages,
         liveOverlay: nextOverlay,
-        liveAux: _windowStore.liveAux,
-        liveThreadSummaries: _windowStore.liveThreadSummaries,
+        liveAux: store.liveAux,
+        liveThreadSummaries: store.liveThreadSummaries,
       );
-    }
+    });
 
     final current = state.value ?? _lastKnownMessages ?? const <NostrEvent>[];
     final next = current.where((event) => event.id != eventId).toList();
@@ -1115,6 +1089,7 @@ class ChannelMessagesNotifier extends Notifier<AsyncValue<List<NostrEvent>>>
     _initInFlight = false;
     _initialWindowQueryInFlight = false;
     _liveSummaryRootsDuringInitialWindowQuery.clear();
+    _clearPendingLiveEvents();
     _clearSubscription();
   }
 

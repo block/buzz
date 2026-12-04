@@ -186,10 +186,12 @@ class _FeedCard extends HookConsumerWidget {
               )) {
                 return;
               }
-              // Forum kinds aren't timeline messages, so they keep Home's own.
-              final selected =
-                  timeline.where((m) => m.id == message.id).firstOrNull ??
-                  message;
+              // Forum kinds aren't timeline messages, so they keep Home's own
+              // and, as on the forum page, can't be edited here.
+              final resolved = timeline
+                  .where((m) => m.id == message.id)
+                  .firstOrNull;
+              final selected = resolved ?? message;
               final reactions = ref.read(
                 catchUpReactionsProvider((
                   channelId: channelId,
@@ -211,6 +213,7 @@ class _FeedCard extends HookConsumerWidget {
                   message.pubkey,
                   viewer,
                 ),
+                canEdit: resolved != null,
                 currentPubkey: viewer,
                 isMember: channel?.isMember ?? false,
                 isArchived: channel?.isArchived ?? false,

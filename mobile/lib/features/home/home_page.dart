@@ -438,17 +438,30 @@ class HomePage extends HookConsumerWidget {
     final destinations = IndexedStack(
       index: homeSelected ? 1 : 0,
       children: [
-        messages,
+        PauseWhenCovered(enabled: !homeSelected, child: messages),
         if (!ios && strip != null && !wide)
           const SizedBox.shrink()
         else
-          // Folding keeps the same wrapper, so the feed keeps its scroll.
-          OverflowBox(
-            minWidth: fullWidthHome ? window.width : null,
-            maxWidth: fullWidthHome ? window.width : null,
-            child: catchUp(
-              context,
-              visible: homeSelected && showWorkspaceNavigation,
+          // A cover pauses each tab only while it shows, so the hidden one's
+          // consumers don't rebuild on every conversation open and close.
+          PauseWhenCovered(
+            enabled: homeSelected,
+            // Home has no text field, so it ignores the keyboard instead of
+            // rebuilding on every keyboard frame. Rotation still applies.
+            child: MediaQueryOverride(
+              transform: (media) => media.copyWith(
+                viewInsets: EdgeInsets.zero,
+                padding: media.viewPadding,
+              ),
+              // Folding keeps the same wrapper, so the feed keeps its scroll.
+              child: OverflowBox(
+                minWidth: fullWidthHome ? window.width : null,
+                maxWidth: fullWidthHome ? window.width : null,
+                child: catchUp(
+                  context,
+                  visible: homeSelected && showWorkspaceNavigation,
+                ),
+              ),
             ),
           ),
       ],
@@ -585,6 +598,7 @@ class HomePage extends HookConsumerWidget {
                 opacity: communitySurfaceProgress.value == 0 ? 1 : 0,
                 child: AdaptiveConversationPane(
                   controller: conversations,
+                  pauseCoveredList: false,
                   strip: strip,
                   preferredListWidth: sidebarWidth,
                   expandList: expandHome,
@@ -647,12 +661,15 @@ class HomePage extends HookConsumerWidget {
                                     (!homeSelected &&
                                         (strip == null || wide)) ||
                                     !showWorkspaceNavigation,
-                                child: BestieTranscriptionControl(
-                                  key: ValueKey(voiceScope.cacheKey),
-                                  scope: voiceScope.cacheKey,
-                                  recipient: null,
-                                  recoveryOnly: true,
-                                  child: const SizedBox.shrink(),
+                                child: PauseWhenCovered(
+                                  enabled: true,
+                                  child: BestieTranscriptionControl(
+                                    key: ValueKey(voiceScope.cacheKey),
+                                    scope: voiceScope.cacheKey,
+                                    recipient: null,
+                                    recoveryOnly: true,
+                                    child: const SizedBox.shrink(),
+                                  ),
                                 ),
                               ),
                             ),

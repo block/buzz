@@ -107,6 +107,7 @@ extension _ChannelHistoryPagination on ChannelMessagesNotifier {
     _lastKnownMessages = merged;
     _reconcileRetainedSummaryPayloads(pinned);
     _historyState = AsyncData(merged);
+    _notifySummaryListeners();
   }
 
   bool _isDetachedTarget(String eventId) {
@@ -135,13 +136,14 @@ extension _ChannelHistoryPagination on ChannelMessagesNotifier {
         final pageVersion = ++_threadQuerySerial;
         final page = await _fetchWindowPage(session, cursor);
         if (!_isCurrentInit(initVersion)) return false;
-        _windowStore = appendOlderChannelWindow(_windowStore, page);
+        _updateWindowStore((store) => appendOlderChannelWindow(store, page));
         _reconcilePageSummaries(page, pageVersion);
         _reachedOldest = !channelWindowHasMore(_windowStore);
         final flattened = _withDeepLinkEvents(_windowEvents());
         _lastKnownMessages = flattened;
         _reconcileRetainedSummaryPayloads(page.rows.map((row) => row.event));
         _historyState = AsyncData(flattened);
+        _notifySummaryListeners();
         unawaited(_fillNotices());
         return page.rows.isNotEmpty || page.aux.isNotEmpty;
       } catch (error) {

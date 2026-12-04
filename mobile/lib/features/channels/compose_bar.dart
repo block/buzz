@@ -63,6 +63,7 @@ import '../../shared/drafts/compose_drafts_provider.dart';
 import 'camera_capture_cleanup.dart';
 import 'channel.dart';
 import 'channel_management_provider.dart';
+import 'channel_ids_by_name_provider.dart';
 import 'channels_provider.dart';
 import 'timeline_message.dart';
 import '../../shared/custom_emoji/custom_emoji_render.dart';
