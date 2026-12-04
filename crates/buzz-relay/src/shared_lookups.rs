@@ -85,6 +85,8 @@ pub(crate) fn lookup_key(query: &EventQuery) -> Option<LookupKey> {
         channel_ids_include_global,
         max_limit,
         shared_gated_reader,
+        // Unread: author-only kinds are never shareable (`latest_state_global`).
+        author_only_reader: _,
         notice_channel_types,
         exact_match,
     } = query;
@@ -110,6 +112,7 @@ pub(crate) fn lookup_key(query: &EventQuery) -> Option<LookupKey> {
     let latest_state_global = |kind: &i32| {
         u32::try_from(*kind).is_ok_and(|kind| {
             crate::handlers::ingest::is_global_only_kind(kind)
+                && !buzz_core::kind::AUTHOR_ONLY_KINDS.contains(&kind)
                 && (buzz_core::kind::is_replaceable(kind)
                     || buzz_core::kind::is_parameterized_replaceable(kind))
         })

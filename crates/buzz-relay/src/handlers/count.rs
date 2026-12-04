@@ -240,6 +240,7 @@ pub async fn handle_count(
             if needs_shared_gate_filtering {
                 query.shared_gated_reader = Some(pubkey_bytes.clone());
             }
+            query.author_only_reader = Some(pubkey_bytes.clone());
             let author_is_self = filter.authors.as_ref().is_some_and(|authors| {
                 !authors.is_empty()
                     && authors
@@ -332,6 +333,7 @@ pub async fn handle_count(
             if needs_shared_gate_filtering {
                 query.shared_gated_reader = Some(pubkey_bytes.clone());
             }
+            query.author_only_reader = Some(pubkey_bytes.clone());
 
             let author_is_self = filter.authors.as_ref().is_some_and(|authors| {
                 !authors.is_empty()
