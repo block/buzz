@@ -28,6 +28,7 @@ import 'package:buzz/shared/widgets/frosted_app_bar.dart';
 import 'package:buzz/shared/widgets/flapping_bee.dart';
 import 'package:buzz/shared/widgets/adaptive_conversation_pane.dart';
 import 'package:buzz/features/channels/channel_detail_page.dart';
+import 'package:buzz/features/channels/thread_detail_page.dart';
 import 'package:buzz/features/channels/channel_messages_provider.dart';
 import 'package:flutter/material.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
@@ -44,26 +45,6 @@ const root = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
 class _ConnectingRelay extends RelaySessionNotifier {
   @override
   SessionState build() => const SessionState(status: SessionStatus.connecting);
-}
-
-class _Reads extends ReadStateNotifier {
-  @override
-  ReadStateState build() => const ReadStateState(
-    isReady: true,
-    pubkey: 'reader',
-    contexts: {},
-    version: 0,
-  );
-
-  @override
-  void markContextRead(
-    String contextId,
-    int unixTimestamp, {
-    bool clearForcedMessages = false,
-    bool explicit = false,
-  }) {
-    state = state.copyWithContext(contextId, unixTimestamp);
-  }
 }
 
 class _Profiles extends UserCacheNotifier {
@@ -335,6 +316,48 @@ void main() {
     );
     expect(TickerMode.valuesOf(tester.element(hiddenArt)).enabled, isFalse);
   });
+
+  testWidgets(
+    'open Duo keeps the caught-up headline inside the greeting clip',
+    (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(951, 669);
+      tester.view.viewPadding = const FakeViewPadding(right: 76);
+      tester.view.padding = const FakeViewPadding(right: 76);
+      addTearDown(tester.view.reset);
+      final feed = ValueNotifier<List<CatchUpEntry>>([]);
+      final count = ValueNotifier(0);
+      addTearDown(feed.dispose);
+      addTearDown(count.dispose);
+      await _openHome(
+        tester,
+        liveFeed: feed,
+        liveCount: count,
+        page: const CatchUpPage(fullWidth: true),
+      );
+      final title = find.text('You’re all caught up.');
+      final introClip = find
+          .ancestor(of: title, matching: find.byType(ClipRect))
+          .first;
+      expect(
+        tester.getRect(introClip).bottom - tester.getRect(title).bottom,
+        greaterThanOrEqualTo(8),
+      );
+      expect(
+        tester.getRect(title).bottom,
+        lessThan(
+          tester
+              .getRect(
+                find.image(
+                  const AssetImage('assets/images/inbox-meditation.webp'),
+                ),
+              )
+              .top,
+        ),
+      );
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.iOS),
+  );
 
   testWidgets(
     'pending feed cycles loading phrases until the greeting is ready',
@@ -902,6 +925,221 @@ void main() {
       expect(page.channel.id, channel);
       expect(page.focusComposer, isTrue);
     });
+  }
+
+  testWidgets('Home opens a chat in the same centered Duo column', (
+    tester,
+  ) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(951, 669);
+    tester.view.viewPadding = const FakeViewPadding(right: 76);
+    tester.view.padding = const FakeViewPadding(right: 76);
+    addTearDown(tester.view.reset);
+    await _openHome(
+      tester,
+      page: const CatchUpPage(fullWidth: true),
+      timeline: const [],
+    );
+    final feed = tester.getRect(find.byType(CustomScrollView).first);
+    final card = find.ancestor(
+      of: find.text('Update in Walkthrough prep'),
+      matching: find.byType(Card),
+    );
+    final reply = find.descendant(of: card, matching: find.text('Reply'));
+    await tester.scrollUntilVisible(
+      reply,
+      260,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await Scrollable.ensureVisible(tester.element(reply), alignment: .5);
+    await tester.pumpAndSettle();
+    final button = tester.widget<TextButton>(
+      find.ancestor(of: reply, matching: find.byType(TextButton)).first,
+    );
+    expect(
+      button.style!.backgroundColor!.resolve({}),
+      AppTheme.light().colorScheme.surfaceContainerHighest,
+    );
+    await tester.tap(reply);
+    await tester.pump();
+    final fade = find.byKey(const ValueKey('conversation-backdrop-fade'));
+    double opacity() => tester.widget<Opacity>(fade).opacity;
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(opacity(), allOf(greaterThan(0), lessThan(1)));
+    await tester.pump(const Duration(milliseconds: 500));
+    final chatPage = find.byType(ChannelDetailPage);
+    final chat = tester.getRect(chatPage);
+    expect(feed.width, 499);
+    expect(chat.width, feed.width);
+    expect(chat.center.dx, feed.center.dx);
+    final back = find.byKey(const ValueKey('duo-toolbar-Back'));
+    expect(back, findsOneWidget);
+    expect(tester.getCenter(back), const Offset(951 - 76 / 2 - 6, 118 + 22));
+    expect(opacity(), 1);
+    expect(
+      tester
+          .widget<ColoredBox>(
+            find.descendant(of: fade, matching: find.byType(ColoredBox)),
+          )
+          .color,
+      AppTheme.light().scaffoldBackgroundColor,
+    );
+    // A thread the chat opens stays in its column, and Back returns to it.
+    final column = CenteredConversationRoute.ofFirstPage(
+      tester.element(chatPage),
+    )!;
+    expect(column.popGestureEnabled, isTrue);
+    Navigator.of(tester.element(chatPage)).push(
+      MaterialPageRoute<void>(builder: (_) => const Text('Follow-up thread')),
+    );
+    await tester.pumpAndSettle();
+    final followUp = find.text('Follow-up thread');
+    expect(tester.getCenter(followUp).dx, feed.center.dx);
+    expect(
+      tester
+          .getRect(
+            find.ancestor(of: followUp, matching: find.byType(Navigator)).first,
+          )
+          .width,
+      feed.width,
+    );
+    // System Back closes the column's top page first, and the swipe waits.
+    expect(column.popGestureEnabled, isFalse);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(followUp, findsNothing);
+    expect(chatPage, findsOneWidget);
+    expect(column.popGestureEnabled, isTrue);
+    // Folding keeps the open chat mounted, then Back closes it to Home.
+    final chatElement = tester.element(chatPage);
+    tester.view.physicalSize = const Size(466, 678);
+    await tester.pumpAndSettle();
+    expect(tester.element(chatPage), same(chatElement));
+    tester.view.physicalSize = const Size(951, 669);
+    await tester.pumpAndSettle();
+    expect(tester.element(chatPage), same(chatElement));
+    await tester.binding.handlePopRoute();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(opacity(), allOf(greaterThan(0), lessThan(1)));
+    await tester.pumpAndSettle();
+    expect(fade, findsNothing);
+    expect(find.byType(CatchUpPage), findsOneWidget);
+
+    // A thread whose root loads late opens only once nothing covers the chat,
+    // and replaces the chat so Back returns straight to Home.
+    final threadReply = find.descendant(
+      of: find.ancestor(
+        of: find.text('Keep the wide shot.'),
+        matching: find.byType(Card),
+      ),
+      matching: find.text('Reply'),
+    );
+    await tester.scrollUntilVisible(
+      threadReply,
+      260,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await Scrollable.ensureVisible(tester.element(threadReply), alignment: .5);
+    await tester.pumpAndSettle();
+    await tester.tap(threadReply);
+    await tester.pumpAndSettle();
+    final app = Navigator.of(tester.element(chatPage), rootNavigator: true);
+    app.push(
+      PageRouteBuilder<void>(
+        opaque: false,
+        pageBuilder: (_, _, _) => const Center(child: Text('Root cover')),
+      ),
+    );
+    await tester.pumpAndSettle();
+    // The covered chat neither reads nor keeps its rail controls.
+    expect(back, findsNothing);
+    expect(ConversationPaneScope.isActiveOf(tester.element(chatPage)), isFalse);
+    (ProviderScope.containerOf(
+              tester.element(chatPage),
+            ).read(channelMessagesProvider('mobile').notifier)
+            as _LoadedTimeline)
+        .deliver([
+          NostrEvent(
+            id: root,
+            pubkey: author,
+            createdAt: 50,
+            kind: 9,
+            tags: const [
+              ['h', 'mobile'],
+            ],
+            content: 'Thread head',
+            sig: '',
+          ),
+        ]);
+    await tester.pumpAndSettle();
+    expect(find.text('Root cover'), findsOneWidget);
+    expect(find.byType(ThreadDetailPage), findsNothing);
+    app.pop();
+    await tester.pumpAndSettle();
+    final thread = find.byType(ThreadDetailPage);
+    expect(thread, findsOneWidget);
+    expect(chatPage, findsNothing);
+    await Navigator.of(tester.element(thread)).maybePop();
+    await tester.pumpAndSettle();
+    expect(find.byType(CatchUpPage), findsOneWidget);
+    expect(chatPage, findsNothing);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+
+  for (final (name, features, closesAtOnce) in [
+    (
+      'disabled animations',
+      const FakeAccessibilityFeatures(disableAnimations: true),
+      true,
+    ),
+    // iOS reports Reduce Motion here, without disabling animations.
+    (
+      'iOS Reduce Motion',
+      const FakeAccessibilityFeatures(reduceMotion: true),
+      false,
+    ),
+  ]) {
+    testWidgets(
+      '$name paints the chat backdrop at once and fades it on close',
+      (tester) async {
+        tester.platformDispatcher.accessibilityFeaturesTestValue = features;
+        addTearDown(
+          tester.platformDispatcher.clearAccessibilityFeaturesTestValue,
+        );
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Builder(
+              builder: (context) => TextButton(
+                onPressed: () => Navigator.of(context).push(
+                  CenteredConversationRoute(builder: (_) => const Text('Chat')),
+                ),
+                child: const Text('Open'),
+              ),
+            ),
+          ),
+        );
+        final fade = find.byKey(const ValueKey('conversation-backdrop-fade'));
+        double opacity() => tester.widget<Opacity>(fade).opacity;
+        await tester.tap(find.text('Open'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 16));
+        expect(find.text('Chat'), findsOneWidget);
+        expect(opacity(), 1);
+        await tester.pumpAndSettle();
+        Navigator.of(tester.element(find.text('Chat'))).pop();
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 100));
+        // Disabled animations close at once; Reduce Motion reveals Home.
+        if (closesAtOnce) {
+          expect(fade, findsNothing);
+        } else {
+          expect(opacity(), allOf(greaterThan(0), lessThan(1)));
+        }
+        await tester.pumpAndSettle();
+        expect(find.text('Chat'), findsNothing);
+      },
+      variant: TargetPlatformVariant.only(TargetPlatform.iOS),
+    );
   }
 
   testWidgets('Reply and emoji actions share a height and an eight-point gap', (

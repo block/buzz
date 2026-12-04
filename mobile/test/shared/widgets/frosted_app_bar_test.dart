@@ -141,8 +141,8 @@ void main() {
     await tester.pump();
     for (final (index, label) in ['Profile'].indexed) {
       final control = find.byKey(ValueKey('duo-toolbar-$label'));
-      expect(tester.getTopLeft(control), Offset(694, 110 + index * 60));
-      expect(tester.getSize(control).height, 60);
+      expect(tester.getTopLeft(control), Offset(694, 118 + index * 60));
+      expect(tester.getSize(control).height, 44);
       final view = tester.widget<UiKitView>(
         find.descendant(of: control, matching: find.byType(UiKitView)),
       );
@@ -185,11 +185,11 @@ void main() {
     await tester.pump();
     expect(
       tester.getTopLeft(find.byKey(const ValueKey('duo-toolbar-Profile'))).dx,
-      684,
+      694,
     );
     expect(
       tester.getTopLeft(find.byKey(const ValueKey('duo-toolbar-Profile'))).dy,
-      217,
+      118,
     );
     // A measurement from another pose must not move the current controls.
     IosNavigationMetrics.updateRail(toolbarContext, {
@@ -205,7 +205,7 @@ void main() {
     );
     expect(
       tester.getTopLeft(find.byKey(const ValueKey('duo-toolbar-Profile'))).dy,
-      110,
+      118,
     );
     active.value = false;
     await tester.pump();
@@ -280,11 +280,11 @@ void main() {
     await tester.pumpAndSettle();
     expect(
       tester.getTopLeft(find.byKey(const ValueKey('duo-toolbar-Back'))).dy,
-      110,
+      118,
     );
     expect(
       tester.getTopLeft(find.byKey(const ValueKey('duo-toolbar-Options'))).dy,
-      170,
+      178,
     );
     await _nativeAction(
       tester,

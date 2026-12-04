@@ -172,9 +172,32 @@ class _Channels extends ChannelsNotifier {
   };
 }
 
+class _Reads extends ReadStateNotifier {
+  @override
+  ReadStateState build() => const ReadStateState(
+    isReady: true,
+    pubkey: 'reader',
+    contexts: {},
+    version: 0,
+  );
+
+  @override
+  void markContextRead(
+    String contextId,
+    int unixTimestamp, {
+    bool clearForcedMessages = false,
+    bool explicit = false,
+  }) {
+    state = state.copyWithContext(contextId, unixTimestamp);
+  }
+}
+
 class _LoadedTimeline extends ChannelMessagesNotifier {
   _LoadedTimeline(super.channelId, this.events);
   final List<NostrEvent> events;
   @override
   AsyncValue<List<NostrEvent>> build() => AsyncData(events);
+
+  /// Delivers history late, as a relay does after the chat opens.
+  void deliver(List<NostrEvent> events) => state = AsyncData(events);
 }

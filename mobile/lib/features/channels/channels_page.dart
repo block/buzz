@@ -712,13 +712,7 @@ class ChannelsPage extends HookConsumerWidget {
           alignWithStatusRegion: messages,
           nativeViewSuppressed: headerNativeSuppressed,
           alignLargeTitleWithActions: coverOptions,
-          nativeLeading: coverOptions
-              ? IosNavigationAction(
-                  label: 'Messages options',
-                  symbol: 'ellipsis',
-                  onPressed: displayOptions,
-                )
-              : messages
+          nativeLeading: messages
               ? null
               : IosNavigationAction(
                   label: 'Community settings',
@@ -782,7 +776,7 @@ class ChannelsPage extends HookConsumerWidget {
           // pinned gradient instead of turning into a white header.
           frosted: messages || !usesPinnedGradient || frostProgress > 0,
           alwaysFrosted: messages,
-          leading: coverOptions
+          leading: largeMessagesTitle && strip != null
               ? null
               : messages
               ? _MessagesOptionsButton(onPressed: displayOptions)
@@ -826,7 +820,9 @@ class ChannelsPage extends HookConsumerWidget {
                   ),
                 )
               : null,
-          actions: messages
+          actions: largeMessagesTitle && strip != null
+              ? [_MessagesOptionsButton(onPressed: displayOptions)]
+              : messages
               ? messagesActionsBuilder?.call(
                       openCommunityGrid,
                       communityAvatarKey,

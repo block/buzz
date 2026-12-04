@@ -42,13 +42,20 @@ extension on _MessageList {
         editAuthority.relayKey,
       ],
     );
+    // A head that loads while another screen covers the chat waits until
+    // the chat is shown again, so it never replaces the covering screen.
+    final shown =
+        (ModalRoute.isCurrentOf(context) ?? true) &&
+        ConversationPaneScope.isActiveOf(context);
     useEffect(() {
-      if (opened.value || head == null) return null;
+      if (opened.value || head == null || !shown) return null;
       var cancelled = false;
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (cancelled ||
             !context.mounted ||
-            ModalRoute.of(context)?.isCurrent != true) {
+            ModalRoute.of(context)?.isCurrent != true ||
+            CenteredConversationRoute.ofFirstPage(context)?.isCurrent ==
+                false) {
           return;
         }
         final error = ref.read(channelMessagesProvider(channelId)).error;
@@ -60,20 +67,29 @@ extension on _MessageList {
           if (current.isLoading || !identical(current.value, saved)) return;
         }
         opened.value = true;
-        final route = MaterialPageRoute<void>(
-          builder: (_) => ThreadDetailPage(
-            threadHead: head,
-            headFromSavedPage: channelHead == null,
-            allMessages: allMessages,
-            channelId: channelId,
-            currentPubkey: currentPubkey,
-            isMember: isMember,
-            isArchived: isArchived,
-            initialMessageId: initialMessageId,
-            focusComposer: focusComposer,
-          ),
+        final thread = ThreadDetailPage(
+          threadHead: head,
+          headFromSavedPage: channelHead == null,
+          allMessages: allMessages,
+          channelId: channelId,
+          currentPubkey: currentPubkey,
+          isMember: isMember,
+          isArchived: isArchived,
+          initialMessageId: initialMessageId,
+          focusComposer: focusComposer,
         );
-        final navigator = Navigator.of(context);
+        final replace =
+            initialThreadRouteBehavior ==
+            InitialThreadRouteBehavior.replaceCurrentRoute;
+        // A centered conversation's first page is replaced with its whole
+        // route, so Back from the thread still returns to Home.
+        final column = replace
+            ? CenteredConversationRoute.ofFirstPage(context)
+            : null;
+        final route = column != null
+            ? CenteredConversationRoute(builder: (_) => thread)
+            : MaterialPageRoute<void>(builder: (_) => thread);
+        final navigator = column?.navigator ?? Navigator.of(context);
         switch (initialThreadRouteBehavior) {
           case InitialThreadRouteBehavior.push:
             navigator.push(route);
@@ -82,6 +98,6 @@ extension on _MessageList {
         }
       });
       return () => cancelled = true;
-    }, [head, channelHead, allMessages, initialThreadRouteBehavior]);
+    }, [head, channelHead, allMessages, initialThreadRouteBehavior, shown]);
   }
 }

@@ -62,6 +62,9 @@ class IosNavigationMetrics {
   /// Aligns the shared rail with the status cluster in the reserved region.
   double railCenter(Size size, double fallback) {
     final center = windowSize == size ? railCenterX ?? fallback : fallback;
+    if (size.shortestSide >= 600 && windowSize == size && railCenterX != null) {
+      return center;
+    }
     return center + (center < size.width / 2 ? 6 : -6);
   }
 

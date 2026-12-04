@@ -10,9 +10,6 @@ import 'package:flutter_svg/flutter_svg.dart';
 
 import '../../shared/theme/theme.dart';
 import '../../shared/theme/buzz_icons.dart';
-import '../../shared/widgets/buzz_navigation_metrics.dart';
-import '../../shared/widgets/duo_toolbar.dart';
-import '../../shared/widgets/ios_message_create_button.dart';
 
 bool _reduceShortcutMotion(BuildContext context) =>
     MediaQuery.disableAnimationsOf(context) ||
@@ -25,73 +22,20 @@ const _nativeTabWidth = 192.0;
 // UIKit insets the glass capsule by 20 points on each side.
 const _navigationWidth = _nativeTabWidth - 40;
 
-/// Primary mobile navigation and the separate creation menu.
-class MessagesNavigationBar extends HookWidget {
+/// Home and Messages tabs for the bottom bar or Duo rail.
+class MessagesNavigationBar extends StatelessWidget {
   const MessagesNavigationBar({
     super.key,
-    required this.onSearch,
     required this.selectedTab,
     required this.selectTab,
-    required this.creationActions,
     this.axis = Axis.horizontal,
   });
   final MobileTab selectedTab;
   final ValueChanged<MobileTab> selectTab;
   final Axis axis;
-  final VoidCallback onSearch;
-  final List<({String label, String symbol, VoidCallback? onPressed})>
-  creationActions;
 
   @override
   Widget build(BuildContext context) {
-    final menuOpen = useState(false);
-    if (axis == Axis.vertical) {
-      final diameter = isCompactDuoWindow(context)
-          ? duoCoverRailActionSize
-          : 56.0;
-      return SizedBox(
-        width: 256,
-        height: 3 * diameter + Grid.xs * 2,
-        child: Stack(
-          clipBehavior: Clip.none,
-          children: [
-            Positioned(
-              right: 0,
-              child: IosMessageCreateButton(
-                key: const ValueKey('vertical-create-menu'),
-                mergingNavigation: true,
-                navigationAxis: Axis.vertical,
-                onMenuVisibilityChanged: (visible) => menuOpen.value = visible,
-                actions: creationActions,
-                dividerBefore: const {3},
-                accessibilityLabel: 'New',
-                width: diameter,
-                height: 3 * diameter + Grid.xs * 2,
-                plain: false,
-              ),
-            ),
-            Positioned(
-              right: 0,
-              top: 0,
-              width: diameter,
-              height: diameter + Grid.xs / 2,
-              child: ClipRect(
-                child: Align(
-                  alignment: Alignment.topCenter,
-                  child: _MenuNudge(
-                    axis: Axis.vertical,
-                    offset: menuOpen.value ? diameter + Grid.xs : 0,
-                    menuOpen: menuOpen.value,
-                    alignment: Alignment.center,
-                    child: _search(context, diameter),
-                  ),
-                ),
-              ),
-            ),
-          ],
-        ),
-      );
-    }
     Widget tab(
       String label,
       IconData icon,
@@ -136,6 +80,17 @@ class MessagesNavigationBar extends HookWidget {
       );
     }
 
+    if (axis == Axis.vertical) {
+      return SizedBox(
+        width: 50,
+        height: 118,
+        child: _IosHomeTabs(
+          selected: selectedTab,
+          onSelect: selectTab,
+          vertical: true,
+        ),
+      );
+    }
     if (defaultTargetPlatform == TargetPlatform.iOS) {
       return SizedBox(
         width: _navigationWidth,
@@ -200,69 +155,15 @@ class MessagesNavigationBar extends HookWidget {
       ),
     );
   }
-
-  Widget _search(BuildContext context, [double diameter = 56]) =>
-      SizedBox.square(
-        dimension: diameter,
-        child: IconButton(
-          tooltip: 'Search',
-          onPressed: () {
-            unawaited(HapticFeedback.lightImpact());
-            onSearch();
-          },
-          color: context.colors.onSurface,
-          icon: const Icon(BuzzIcons.search300, size: 24),
-        ),
-      );
-}
-
-class _MenuNudge extends StatelessWidget {
-  const _MenuNudge({
-    required this.offset,
-    this.axis = Axis.horizontal,
-    required this.menuOpen,
-    required this.alignment,
-    required this.child,
-  });
-  final double offset;
-  final Axis axis;
-  final bool menuOpen;
-  final Alignment alignment;
-  final Widget child;
-
-  @override
-  Widget build(BuildContext context) {
-    final duration = _reduceShortcutMotion(context)
-        ? Duration.zero
-        : const Duration(milliseconds: 180);
-    final scale = menuOpen ? .9 : 1.0;
-    return IgnorePointer(
-      ignoring: menuOpen,
-      child: ExcludeSemantics(
-        excluding: menuOpen,
-        child: AnimatedContainer(
-          duration: duration,
-          curve: Curves.easeOutCubic,
-          transformAlignment: alignment,
-          transform: Matrix4.translationValues(
-            axis == Axis.horizontal ? offset : 0,
-            axis == Axis.vertical ? offset : 0,
-            0,
-          )..scaleByDouble(scale, scale, 1, 1),
-          child: AnimatedOpacity(
-            duration: duration,
-            curve: Curves.easeOutCubic,
-            opacity: menuOpen ? 0 : 1,
-            child: child,
-          ),
-        ),
-      ),
-    );
-  }
 }
 
 class _IosHomeTabs extends HookWidget {
-  const _IosHomeTabs({required this.selected, required this.onSelect});
+  const _IosHomeTabs({
+    required this.selected,
+    required this.onSelect,
+    this.vertical = false,
+  });
+  final bool vertical;
   final MobileTab selected;
   final ValueChanged<MobileTab> onSelect;
 
@@ -273,6 +174,7 @@ class _IosHomeTabs extends HookWidget {
     final inactive = navigationSecondaryForeground(context).toARGB32();
     final appearance = {
       'selected': selected.name,
+      'vertical': vertical,
       'active': active,
       'inactive': inactive,
     };

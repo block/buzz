@@ -2,8 +2,8 @@ import 'package:flutter_svg/flutter_svg.dart';
 import 'package:buzz/shared/widgets/bee_refresh_indicator.dart';
 import 'package:buzz/features/home/catch_up_page.dart';
 import 'package:buzz/shared/theme/buzz_icons.dart';
-import 'package:buzz/shared/widgets/mobile_tab_footer_backdrop.dart';
 import 'package:buzz/shared/widgets/navigation_backdrop.dart';
+import 'package:buzz/shared/widgets/mobile_tab_footer_backdrop.dart';
 import 'package:buzz/shared/widgets/ios_glass_navigation_button.dart';
 import 'package:buzz/shared/widgets/adaptive_conversation_pane.dart';
 
@@ -44,14 +44,32 @@ import 'package:shared_preferences/shared_preferences.dart';
 void main() {
   final binding = TestWidgetsFlutterBinding.ensureInitialized();
   MethodChannel? homeTabs;
+  Map<Object?, Object?>? homeTabsParams;
+  Future<void> selectNativeTab(String name) async {
+    await binding.defaultBinaryMessenger.handlePlatformMessage(
+      homeTabs!.name,
+      const StandardMethodCodec().encodeMethodCall(
+        MethodCall('selected', name),
+      ),
+      (_) {},
+    );
+  }
+
   setUp(() {
     homeTabs = null;
+    homeTabsParams = null;
     binding.defaultBinaryMessenger.setMockMethodCallHandler(
       SystemChannels.platform_views,
       (call) async {
         if (call.method == 'create' &&
             call.arguments['viewType'] == 'buzz/home_tabs') {
           homeTabs = MethodChannel("buzz/home_tabs/${call.arguments['id']}");
+          final params = call.arguments['params'] as Uint8List;
+          homeTabsParams =
+              const StandardMessageCodec().decodeMessage(
+                    ByteData.sublistView(params),
+                  )
+                  as Map<Object?, Object?>;
           binding.defaultBinaryMessenger.setMockMethodCallHandler(
             homeTabs!,
             (_) async => null,
@@ -306,7 +324,7 @@ void main() {
         findsOneWidget,
       );
       expect(tester.getTopLeft(bar).dy, 0);
-      final bell = find.byWidgetPredicate(
+      final menu = find.byWidgetPredicate(
         (w) => w is IosGlassNavigationButton && w.semanticLabel == 'Activity',
       );
       final nativeTitle = find.byWidgetPredicate(
@@ -316,15 +334,60 @@ void main() {
       expect(navigation.alignCollapsedTitleToLeading, isFalse);
       final options = find.byTooltip('Messages options');
       final optionsAtRest = tester.getCenter(options);
-      expect(optionsAtRest.dx, lessThan(tester.getCenter(bar).dx));
+      expect(optionsAtRest.dx, greaterThan(tester.getCenter(bar).dx));
       expect(navigation.prefersSoftTopEdge, isTrue);
-      final controlsAtRest = tester.getCenter(bell);
+      final controlsAtRest = tester.getCenter(menu);
+      final tabs = tester.widget<MessagesNavigationBar>(
+        find.byType(MessagesNavigationBar),
+      );
+      final railPlus = find.byWidgetPredicate(
+        (w) => w is IosMessageCreateButton && w.accessibilityLabel == 'New',
+      );
+      final newPosition = tester.getCenter(railPlus);
+      expect(newPosition.dx, 951 - 76 / 2 - 6);
+      expect(controlsAtRest, Offset(newPosition.dx, 118 + 22));
+      expect(newPosition.dy, controlsAtRest.dy + 60);
+      tabs.selectTab(MobileTab.home);
+      await tester.pumpAndSettle();
+      final home = find.byType(CatchUpPage);
+      final feed = find.descendant(
+        of: home,
+        matching: find.byType(CustomScrollView),
+      );
+      expect(feed, findsOneWidget);
+      expect(tester.getSize(home).width, 951);
+      expect(tester.getSize(feed).width, 499);
+      expect(tester.getCenter(feed).dx, 951 / 2);
+      final feedScrollable = find
+          .descendant(of: feed, matching: find.byType(Scrollable))
+          .first;
+      final homeScrollState = tester.state<ScrollableState>(feedScrollable);
+      final homeNew = find.byWidgetPredicate(
+        (w) => w is IosMessageCreateButton && w.accessibilityLabel == 'New',
+      );
+      expect(tester.getCenter(homeNew), newPosition);
+      final community = find.byWidgetPredicate(
+        (w) =>
+            w is IosMessageCreateButton &&
+            w.accessibilityLabel == 'Community menu',
+      );
+      expect(tester.getCenter(community), controlsAtRest);
+      tabs.selectTab(MobileTab.messages);
+      await tester.pumpAndSettle();
+      tabs.selectTab(MobileTab.home);
+      await tester.pumpAndSettle();
+      expect(
+        tester.state<ScrollableState>(feedScrollable),
+        same(homeScrollState),
+      );
+      tabs.selectTab(MobileTab.messages);
+      await tester.pumpAndSettle();
       final originalHeaderRect = tester.getRect(bar);
       final scrollable = find.byType(Scrollable).first;
       await tester.drag(scrollable, const Offset(0, -250));
       await tester.pumpAndSettle();
       expect(tester.getSize(bar).height, lessThan(originalHeaderRect.height));
-      expect(tester.getCenter(bell), controlsAtRest);
+      expect(tester.getCenter(menu), controlsAtRest);
       expect(tester.getCenter(options), optionsAtRest);
       expect(
         find.byWidgetPredicate(
@@ -354,25 +417,17 @@ void main() {
             .alignCollapsedTitleToLeading,
         isTrue,
       );
-      expect(tester.getSize(find.byTooltip('Search')), const Size.square(48));
-      final coverMenu = tester.widget<IosMessageCreateButton>(
-        find.byKey(const ValueKey('vertical-create-menu')),
-      );
-      expect(coverMenu.width, 48);
+      expect(find.byTooltip('Search'), findsNothing);
       final closedHeaderRect = tester.getRect(bar);
       expect(closedHeaderRect.left, 0);
       expect(closedHeaderRect.right, 466);
       expect(tester.getRect(scrollable).right, lessThanOrEqualTo(390));
-      expect(tester.getRect(bell).right, lessThanOrEqualTo(466 - 76));
-      expect(tester.getCenter(bell).dy, closeTo(47.8, .01));
-      final railOptions = find.byKey(
-        const ValueKey('duo-toolbar-Messages options'),
-      );
+      expect(tester.getCenter(options).dy, closeTo(47.8, .01));
+      expect(tester.getCenter(menu).dx, greaterThan(390));
       expect(
-        tester.getCenter(railOptions).dx,
-        closeTo(tester.getCenter(find.byTooltip('Search')).dx, 1),
+        tester.getCenter(railPlus).dy,
+        greaterThan(tester.getCenter(menu).dy),
       );
-      expect(options, findsNothing);
       expect(
         tester.widget<FrostedAppBar>(bar).alignLargeTitleWithActions,
         isTrue,
@@ -393,7 +448,7 @@ void main() {
     variant: TargetPlatformVariant.only(TargetPlatform.iOS),
   );
 
-  testWidgets('folded Duo keeps the community menu in the Messages header', (
+  testWidgets('folded Duo reaches community settings from the rail', (
     tester,
   ) async {
     tester.view.devicePixelRatio = 1;
@@ -402,31 +457,20 @@ void main() {
     tester.view.padding = tester.view.viewPadding;
     addTearDown(tester.view.reset);
     await pumpMessages(tester, await buildHome());
+    tester
+        .widget<MessagesNavigationBar>(find.byType(MessagesNavigationBar))
+        .selectTab(MobileTab.home);
+    await tester.pumpAndSettle();
     final menu = tester.widget<IosMessageCreateButton>(
       find.byWidgetPredicate(
-        (widget) =>
-            widget is IosMessageCreateButton &&
-            widget.accessibilityLabel == 'Community menu',
+        (w) =>
+            w is IosMessageCreateButton &&
+            w.accessibilityLabel == 'Community menu',
       ),
     );
     expect(
       menu.actions.map((action) => action.label),
       containsAll(['Switch community', 'Agents', 'Settings']),
-    );
-    // The pushed Home leaves the menu to Messages, so it never goes stale.
-    await tester.tap(find.widgetWithText(ListTile, 'Home'));
-    await tester.pumpAndSettle();
-    expect(
-      tester
-          .widget<FrostedAppBar>(
-            find.descendant(
-              of: find.byType(CatchUpPage),
-              matching: find.byType(FrostedAppBar),
-            ),
-          )
-          .nativeActions!
-          .where((action) => action.label == 'Community menu'),
-      isEmpty,
     );
     menu.actions
         .singleWhere((action) => action.label == 'Settings')
@@ -448,53 +492,88 @@ void main() {
     await tester.pumpAndSettle();
     expect(
       tester
-          .widget<MessagesNavigationBar>(find.byType(MessagesNavigationBar))
-          .axis,
-      Axis.vertical,
+          .widgetList<MessagesNavigationBar>(find.byType(MessagesNavigationBar))
+          .map((bar) => bar.axis),
+      [Axis.vertical],
     );
-    expect(tester.getCenter(find.byTooltip('Search')).dx, greaterThan(390));
-    final create = tester.widget<IosMessageCreateButton>(
+    final rail = find.byType(MessagesNavigationBar);
+    expect(tester.getCenter(rail).dx, greaterThan(390));
+    expect(tester.getSize(rail), const Size(50, 118));
+    // Only the vertical flag makes UIKit build the rail's tab bar.
+    expect(homeTabsParams?['vertical'], isTrue);
+    await selectNativeTab('home');
+    await tester.pumpAndSettle();
+    final greeting = find
+        .descendant(
+          of: find.byType(CatchUpPage),
+          matching: find.byWidgetPredicate(
+            (w) => w is Semantics && w.properties.header == true,
+          ),
+        )
+        .first;
+    expect(tester.getTopLeft(greeting).dy, closeTo(29.3, .01));
+    // Cover landscape keeps the same rail-only feed, with no empty header,
+    // and the rail stays clear of the home indicator.
+    final feedState = tester.state<ScrollableState>(
+      find
+          .descendant(
+            of: find.byType(CatchUpPage),
+            matching: find.byType(Scrollable),
+          )
+          .first,
+    );
+    tester.view.physicalSize = const Size(678, 466);
+    tester.view.viewPadding = const FakeViewPadding(right: 76, bottom: 21);
+    tester.view.padding = tester.view.viewPadding;
+    await tester.pumpAndSettle();
+    expect(
       find.descendant(
-        of: find.byType(MessagesNavigationBar),
-        matching: find.byType(IosMessageCreateButton),
+        of: find.byType(CatchUpPage),
+        matching: find.byType(FrostedAppBar),
       ),
+      findsNothing,
     );
-    expect(create.mergingNavigation, isTrue);
-    expect(create.navigationAxis, Axis.vertical);
-    create.onMenuVisibilityChanged!(true);
-    await tester.pumpAndSettle();
     expect(
-      tester
-          .widgetList<IgnorePointer>(
-            find.ancestor(
-              of: find.byTooltip('Search'),
-              matching: find.byType(IgnorePointer),
-            ),
-          )
-          .any((widget) => widget.ignoring),
-      isTrue,
+      tester.state<ScrollableState>(
+        find
+            .descendant(
+              of: find.byType(CatchUpPage),
+              matching: find.byType(Scrollable),
+            )
+            .first,
+      ),
+      same(feedState),
     );
-    create.onMenuVisibilityChanged!(false);
+    expect(tester.getRect(rail).bottom, lessThanOrEqualTo(466 - 21));
+    tester.view.physicalSize = const Size(466, 678);
+    tester.view.viewPadding = const FakeViewPadding(right: 76);
+    tester.view.padding = tester.view.viewPadding;
     await tester.pumpAndSettle();
+    expect(find.byTooltip('Messages options'), findsNothing);
     expect(
-      tester
-          .widgetList<IgnorePointer>(
-            find.ancestor(
-              of: find.byTooltip('Search'),
-              matching: find.byType(IgnorePointer),
-            ),
-          )
-          .any((widget) => widget.ignoring),
-      isFalse,
+      find.byWidgetPredicate(
+        (w) =>
+            w is IosMessageCreateButton &&
+            w.accessibilityLabel == 'Community menu',
+      ),
+      findsOneWidget,
     );
-
+    tester.widget<MessagesNavigationBar>(rail).selectTab(MobileTab.messages);
+    await tester.pumpAndSettle();
     expect(find.text('Personal workspace'), findsOneWidget);
     final pane = ConversationPaneScope.maybeOf(
       tester.element(find.text('Personal workspace')),
     )!;
+    final composerFocus = FocusNode();
+    addTearDown(composerFocus.dispose);
     pane.open(
       'sample',
-      (_) => const Scaffold(body: Text('Conversation content')),
+      (_) => Scaffold(
+        body: Focus(
+          focusNode: composerFocus,
+          child: const Text('Conversation content'),
+        ),
+      ),
     );
     await tester.pumpAndSettle();
     expect(find.text('Conversation content'), findsOneWidget);
@@ -507,20 +586,71 @@ void main() {
     final openNavigation = find.byType(MessagesNavigationBar);
     expect(
       tester.widget<MessagesNavigationBar>(openNavigation).axis,
-      Axis.horizontal,
+      Axis.vertical,
     );
-    final openBounds = tester.getRect(openNavigation);
-    expect(openBounds.left, greaterThanOrEqualTo(0));
-    expect(openBounds.right, lessThanOrEqualTo(375));
-    expect(openBounds.center.dx, 375 / 2);
-    expect(669 - openBounds.bottom, mobileTabBarBottomGap);
-    final openCreate = tester.widget<IosMessageCreateButton>(
-      find.byKey(const ValueKey('messages-header-new')),
+    final tabs = tester.widget<MessagesNavigationBar>(openNavigation);
+    composerFocus.requestFocus();
+    await tester.pump();
+    expect(composerFocus.hasFocus, isTrue);
+    tabs.selectTab(MobileTab.home);
+    await tester.pumpAndSettle();
+    expect(composerFocus.hasFocus, isFalse);
+    expect(composerFocus.canRequestFocus, isFalse);
+    expect(find.text('Conversation content'), findsNothing);
+    // The hidden chat must not read messages that arrive meanwhile.
+    expect(
+      ConversationPaneScope.isActiveOf(
+        tester.element(find.text('Conversation content', skipOffstage: false)),
+      ),
+      isFalse,
     );
-    expect(openCreate.navigationAxis, Axis.horizontal);
-    expect(openCreate.icon, 'plus');
-    expect(openCreate.mergingNavigation, isFalse);
-    tester.widget<MessagesNavigationBar>(openNavigation).onSearch();
+    expect(
+      tester
+          .getSize(
+            find.descendant(
+              of: find.byType(CatchUpPage),
+              matching: find.byType(CustomScrollView),
+            ),
+          )
+          .width,
+      499,
+    );
+    // Rotating the open display keeps the Messages chat behind Home.
+    tester.view.physicalSize = const Size(669, 951);
+    tester.view.viewPadding = const FakeViewPadding(top: 82, bottom: 34);
+    tester.view.padding = const FakeViewPadding(top: 82, bottom: 34);
+    await tester.pumpAndSettle();
+    expect(find.byType(CatchUpPage), findsOneWidget);
+    expect(find.text('Conversation content'), findsNothing);
+    tester.view.viewPadding = const FakeViewPadding(right: 76);
+    tester.view.padding = const FakeViewPadding(right: 76);
+    tester.view.physicalSize = const Size(951, 669);
+    await tester.pumpAndSettle();
+    ScrollableState homeFeed() => tester.state<ScrollableState>(
+      find
+          .descendant(
+            of: find.byType(CatchUpPage),
+            matching: find.byType(Scrollable),
+          )
+          .first,
+    );
+    final openFeed = homeFeed();
+    tester.view.physicalSize = const Size(466, 678);
+    await tester.pumpAndSettle();
+    // Folding keeps Home's feed and its scroll position.
+    expect(homeFeed(), same(openFeed));
+    expect(find.byType(CatchUpPage), findsOneWidget);
+    expect(find.text('Conversation content'), findsNothing);
+    expect(openNavigation, findsOneWidget);
+    tester.view.physicalSize = const Size(951, 669);
+    await tester.pumpAndSettle();
+    // A new navigation request reveals even the previously selected chat.
+    pane.open('sample', (_) => const SizedBox.shrink());
+    await tester.pumpAndSettle();
+    expect(find.text('Conversation content'), findsOneWidget);
+    expect(pane.selectedId, 'sample');
+    expect(tester.getCenter(openNavigation).dx, greaterThan(875));
+    await tester.tap(find.bySemanticsLabel('Open search'));
     await tester.pumpAndSettle();
     expect(tester.getSize(find.byType(SearchPage)).width, 375);
     tester.view.physicalSize = const Size(466, 678);
@@ -554,6 +684,29 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('Personal workspace'), findsOneWidget);
     expect(find.text('Conversation content'), findsOneWidget);
+    // The rail holds the tabs, so the list reserves no bottom tab bar.
+    expect(find.byType(MobileTabFooterBackdrop), findsNothing);
+    expect(
+      MediaQuery.paddingOf(
+        tester.element(find.text('Personal workspace')),
+      ).bottom,
+      0,
+    );
+    // A chat opened over Home in portrait stays on screen after rotating.
+    tabs.selectTab(MobileTab.home);
+    tester.view.physicalSize = const Size(669, 951);
+    tester.view.viewPadding = const FakeViewPadding(top: 82, bottom: 34);
+    tester.view.padding = const FakeViewPadding(top: 82, bottom: 34);
+    await tester.pumpAndSettle();
+    expect(find.text('Conversation content'), findsNothing);
+    pane.open('sample', (_) => const Text('Home chat'), reopen: true);
+    await tester.pumpAndSettle();
+    expect(find.text('Home chat'), findsOneWidget);
+    tester.view.viewPadding = const FakeViewPadding(right: 76);
+    tester.view.padding = const FakeViewPadding(right: 76);
+    tester.view.physicalSize = const Size(951, 669);
+    await tester.pumpAndSettle();
+    expect(find.text('Home chat'), findsOneWidget);
 
     tester.view.physicalSize = const Size(466, 678);
     await tester.pumpAndSettle();
@@ -571,6 +724,14 @@ void main() {
           .axis,
       Axis.horizontal,
     );
+    // On a phone, a chat opened from Home shows over it.
+    tester
+        .widget<MessagesNavigationBar>(find.byType(MessagesNavigationBar))
+        .selectTab(MobileTab.home);
+    await tester.pumpAndSettle();
+    pane.open('sample', (_) => const Text('Phone chat'), reopen: true);
+    await tester.pumpAndSettle();
+    expect(find.text('Phone chat'), findsOneWidget);
     expect(tester.takeException(), isNull);
     debugDefaultTargetPlatformOverride = null;
   });
@@ -888,6 +1049,33 @@ void main() {
     await tap('message-bestie');
     expect(find.text('Open sheet'), findsNothing);
     expect(opened, [bestie]);
+
+    // So does a tap with a thread open inside a centered conversation.
+    Navigator.of(tester.element(find.byType(HomePage))).push(
+      CenteredConversationRoute(builder: (_) => const Text('Column chat')),
+    );
+    await tester.pumpAndSettle();
+    Navigator.of(tester.element(find.text('Column chat'))).push(
+      MaterialPageRoute<void>(builder: (_) => const Text('Column thread')),
+    );
+    await tester.pumpAndSettle();
+    await tap('message-bestie');
+    expect(find.text('Column thread'), findsNothing);
+    expect(find.text('Column chat'), findsNothing);
+    expect(opened, [bestie, bestie]);
+    opened.removeLast();
+    // A conversation that vetoes Back keeps the centered route open.
+    final vetoed = CenteredConversationRoute(
+      builder: (_) => const PopScope(canPop: false, child: Text('Draft chat')),
+    );
+    Navigator.of(tester.element(find.byType(HomePage))).push(vetoed);
+    await tester.pumpAndSettle();
+    expect(vetoed.popGestureEnabled, isFalse);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(find.text('Draft chat'), findsOneWidget);
+    vetoed.navigator!.removeRoute(vetoed);
+    await tester.pumpAndSettle();
     await tap('new-chat');
     expect(created, 2);
 
@@ -958,9 +1146,7 @@ void main() {
     // Search uses a pane even on an ordinary phone. Drive the real search
     // result and channel page, then dispatch each shortcut through the bridge.
     Future<void> openSearchResult() async {
-      tester
-          .widget<MessagesNavigationBar>(find.byType(MessagesNavigationBar))
-          .onSearch();
+      await tester.tap(find.bySemanticsLabel('Open search'));
       await tester.pumpAndSettle();
       await tester.enterText(find.byType(TextField), '#');
       // Advance the production search debounce, then settle its results.
@@ -1252,16 +1438,6 @@ void main() {
       );
       expect(find.bySemanticsLabel('Open search'), findsOneWidget);
       expect(find.byTooltip('Bestie'), findsNothing);
-      Future<void> selectNativeTab(String name) async {
-        await binding.defaultBinaryMessenger.handlePlatformMessage(
-          homeTabs!.name,
-          const StandardMethodCodec().encodeMethodCall(
-            MethodCall('selected', name),
-          ),
-          (_) {},
-        );
-      }
-
       await selectNativeTab('home');
       await tester.pumpAndSettle();
       expect(find.byTooltip('Bestie'), findsNothing);

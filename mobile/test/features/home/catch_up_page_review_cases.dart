@@ -1,6 +1,37 @@
 part of 'catch_up_page_test.dart';
 
 void _reviewRegressionTests() {
+  testWidgets(
+    'Opening a Home recap on the cover preserves the Messages selection',
+    (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(466, 678);
+      tester.view.viewPadding = const FakeViewPadding(right: 76);
+      tester.view.padding = const FakeViewPadding(right: 76);
+      addTearDown(tester.view.reset);
+      final pane = ConversationPaneController();
+      addTearDown(pane.dispose);
+      pane.open('previous', (_) => const Text('Previous conversation'));
+      await _openHome(tester, pane: pane, inbox: const []);
+      final row = find.text('Update in Walkthrough prep');
+      await tester.scrollUntilVisible(
+        row,
+        260,
+        scrollable: find.byType(Scrollable).first,
+      );
+      await Scrollable.ensureVisible(tester.element(row), alignment: .5);
+      await tester.pumpAndSettle();
+      await tester.tap(row);
+      await tester.pumpAndSettle();
+      expect(find.byType(ChannelDetailPage), findsOneWidget);
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+      expect(find.byType(CatchUpPage), findsOneWidget);
+      expect(pane.selectedId, 'previous');
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.iOS),
+  );
+
   test('reaction history reads only newly mounted message IDs', () async {
     final relay = _ReactionRelay();
     final container = ProviderContainer(

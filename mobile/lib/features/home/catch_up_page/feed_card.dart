@@ -16,6 +16,18 @@ class _FeedCard extends HookConsumerWidget {
   final GlobalKey anchor;
   @override
   Widget build(BuildContext context, WidgetRef ref) {
+    final duoRoute =
+        defaultTargetPlatform == TargetPlatform.iOS &&
+        (FoldGeometry.of(context).strip != null ||
+            context
+                    .findAncestorWidgetOfExactType<
+                      CenteredConversationColumn
+                    >() !=
+                null);
+    void openDuoRoute(WidgetBuilder builder) {
+      Navigator.of(context).push(CenteredConversationRoute(builder: builder));
+    }
+
     final item = this.item;
     if (item == null) return const SizedBox.shrink();
     final community = ref.watch(relayConfigProvider);
@@ -93,11 +105,13 @@ class _FeedCard extends HookConsumerWidget {
         initialMessageId: messageId,
         focusComposer: focusComposer,
         initialThreadRootId: item.threadId,
-        initialThreadRouteBehavior: compactThread || pane == null
+        initialThreadRouteBehavior: compactThread || duoRoute || pane == null
             ? InitialThreadRouteBehavior.replaceCurrentRoute
             : InitialThreadRouteBehavior.push,
       );
-      if (compactThread) {
+      if (duoRoute) {
+        openDuoRoute(destination);
+      } else if (compactThread) {
         Navigator.of(
           context,
         ).push(MaterialPageRoute<void>(builder: destination));
