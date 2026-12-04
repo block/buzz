@@ -2,6 +2,7 @@ import 'package:buzz/shared/widgets/bee_refresh_indicator.dart';
 import 'package:buzz/features/home/catch_up_page.dart';
 import 'package:buzz/shared/theme/buzz_icons.dart';
 import 'package:buzz/shared/widgets/navigation_backdrop.dart';
+import 'package:buzz/shared/widgets/mobile_tab_footer_backdrop.dart';
 import 'package:buzz/shared/widgets/ios_glass_navigation_button.dart';
 import 'package:buzz/shared/widgets/adaptive_conversation_pane.dart';
 
@@ -624,8 +625,19 @@ void main() {
     tester.view.padding = const FakeViewPadding(right: 76);
     tester.view.physicalSize = const Size(951, 669);
     await tester.pumpAndSettle();
+    ScrollableState homeFeed() => tester.state<ScrollableState>(
+      find
+          .descendant(
+            of: find.byType(CatchUpPage),
+            matching: find.byType(Scrollable),
+          )
+          .first,
+    );
+    final openFeed = homeFeed();
     tester.view.physicalSize = const Size(466, 678);
     await tester.pumpAndSettle();
+    // Folding keeps Home's feed and its scroll position.
+    expect(homeFeed(), same(openFeed));
     expect(find.byType(CatchUpPage), findsOneWidget);
     expect(find.text('Conversation content'), findsNothing);
     expect(openNavigation, findsOneWidget);
@@ -672,6 +684,7 @@ void main() {
     expect(find.text('Personal workspace'), findsOneWidget);
     expect(find.text('Conversation content'), findsOneWidget);
     // The rail holds the tabs, so the list reserves no bottom tab bar.
+    expect(find.byType(MobileTabFooterBackdrop), findsNothing);
     expect(
       MediaQuery.paddingOf(
         tester.element(find.text('Personal workspace')),
@@ -710,6 +723,14 @@ void main() {
           .axis,
       Axis.horizontal,
     );
+    // On a phone, a chat opened from Home shows over it.
+    tester
+        .widget<MessagesNavigationBar>(find.byType(MessagesNavigationBar))
+        .selectTab(MobileTab.home);
+    await tester.pumpAndSettle();
+    pane.open('sample', (_) => const Text('Phone chat'), reopen: true);
+    await tester.pumpAndSettle();
+    expect(find.text('Phone chat'), findsOneWidget);
     expect(tester.takeException(), isNull);
     debugDefaultTargetPlatformOverride = null;
   });
@@ -977,6 +998,18 @@ void main() {
     expect(find.text('Column chat'), findsNothing);
     expect(opened, [bestie, bestie]);
     opened.removeLast();
+    // A conversation that vetoes Back keeps the centered route open.
+    final vetoed = CenteredConversationRoute(
+      builder: (_) => const PopScope(canPop: false, child: Text('Draft chat')),
+    );
+    Navigator.of(tester.element(find.byType(HomePage))).push(vetoed);
+    await tester.pumpAndSettle();
+    expect(vetoed.popGestureEnabled, isFalse);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(find.text('Draft chat'), findsOneWidget);
+    vetoed.navigator!.removeRoute(vetoed);
+    await tester.pumpAndSettle();
     await tap('new-chat');
     expect(created, 2);
 

@@ -951,6 +951,10 @@ void main() {
       AppTheme.light().scaffoldBackgroundColor,
     );
     // A thread the chat opens stays in its column, and Back returns to it.
+    final column = CenteredConversationRoute.ofFirstPage(
+      tester.element(chatPage),
+    )!;
+    expect(column.popGestureEnabled, isTrue);
     Navigator.of(tester.element(chatPage)).push(
       MaterialPageRoute<void>(builder: (_) => const Text('Follow-up thread')),
     );
@@ -965,10 +969,13 @@ void main() {
           .width,
       feed.width,
     );
-    Navigator.of(tester.element(followUp)).pop();
+    // System Back closes the column's top page first, and the swipe waits.
+    expect(column.popGestureEnabled, isFalse);
+    await tester.binding.handlePopRoute();
     await tester.pumpAndSettle();
     expect(followUp, findsNothing);
     expect(chatPage, findsOneWidget);
+    expect(column.popGestureEnabled, isTrue);
     // Folding keeps the open chat mounted, then Back closes it to Home.
     final chatElement = tester.element(chatPage);
     tester.view.physicalSize = const Size(466, 678);
@@ -977,7 +984,7 @@ void main() {
     tester.view.physicalSize = const Size(951, 669);
     await tester.pumpAndSettle();
     expect(tester.element(chatPage), same(chatElement));
-    Navigator.of(tester.element(chatPage)).pop();
+    await tester.binding.handlePopRoute();
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 100));
     expect(opacity(), allOf(greaterThan(0), lessThan(1)));
@@ -1011,8 +1018,9 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
-    // The covered chat's rail controls leave with it.
+    // The covered chat neither reads nor keeps its rail controls.
     expect(back, findsNothing);
+    expect(ConversationPaneScope.isActiveOf(tester.element(chatPage)), isFalse);
     (ProviderScope.containerOf(
               tester.element(chatPage),
             ).read(channelMessagesProvider('mobile').notifier)

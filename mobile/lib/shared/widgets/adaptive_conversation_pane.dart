@@ -243,6 +243,7 @@ class CenteredConversationColumn extends StatelessWidget {
           child: DuoToolbarScope(
             strip: strip,
             active: active && (parent?.active ?? true),
+            leadingSlots: width == null ? parent?.leadingSlots ?? 0 : 0,
             contentInsets: width == null
                 ? duoContentInsetsOf(context)
                 : EdgeInsets.zero,
@@ -484,6 +485,8 @@ class AdaptiveConversationPane extends HookConsumerWidget {
             final book = wide ? bookDivisionOf(context) : null;
             final selected = controller.selectedId;
             final detailActive = active && !expandList;
+            final detailShown =
+                detailActive && (ModalRoute.isCurrentOf(context) ?? true);
             if (ownerRoute != null) {
               _compactPaneNavigators[ownerRoute] =
                   detailActive && !wide && selected != null ? navigator : null;
@@ -588,9 +591,7 @@ class AdaptiveConversationPane extends HookConsumerWidget {
                           // A conversation hidden behind Home must not read
                           // what arrives while the user is elsewhere.
                           child: _ConversationPaneActive(
-                            active:
-                                detailActive &&
-                                (ModalRoute.isCurrentOf(context) ?? true),
+                            active: detailShown,
                             child: DuoToolbarScope(
                               strip: strip,
                               leadingSlots: wide ? listToolbarSlots : 0,
@@ -598,10 +599,7 @@ class AdaptiveConversationPane extends HookConsumerWidget {
                                 left: wide ? (book?.width ?? 0) / 2 : leftInset,
                                 right: rightInset,
                               ),
-                              active:
-                                  detailActive &&
-                                  selected != null &&
-                                  (ModalRoute.isCurrentOf(context) ?? true),
+                              active: detailShown && selected != null,
                               child: Semantics(
                                 container: true,
                                 explicitChildNodes: true,
