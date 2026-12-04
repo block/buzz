@@ -210,7 +210,6 @@ class CatchUpPage extends HookConsumerWidget {
       borderRadius: BorderRadius.circular(40),
     );
     final cards = useMemoized(() => <String, Widget>{}, [
-      visible,
       viewer,
       theme,
       ref.watch(relayConfigProvider).baseUrl,
@@ -222,7 +221,6 @@ class CatchUpPage extends HookConsumerWidget {
         key: ValueKey(('card', row.id)),
         id: row.id,
         anchor: cardKeys[row.id]!,
-        visible: visible,
         strokeColor: context.colors.surface,
         cardColor: cardColor,
       ),
@@ -292,7 +290,7 @@ class CatchUpPage extends HookConsumerWidget {
     final pushed = route?.isFirst == false;
     final messageMenuOpen = isMessageActionsSheetOpen(route);
     final sharedHeader = defaultTargetPlatform == TargetPlatform.iOS && !pushed;
-    return FrostedScaffold(
+    final scaffold = FrostedScaffold(
       useUtilitySurfaceTheme: !dark,
       backgroundColor: dark
           ? theme.colorScheme.surface
@@ -602,5 +600,16 @@ class CatchUpPage extends HookConsumerWidget {
         ],
       ),
     );
+    return _HomeVisibility(visible: visible, child: scaffold);
   }
+}
+
+class _HomeVisibility extends InheritedWidget {
+  const _HomeVisibility({required this.visible, required super.child});
+  final bool visible;
+  static bool of(BuildContext context) =>
+      context.dependOnInheritedWidgetOfExactType<_HomeVisibility>()!.visible;
+  @override
+  bool updateShouldNotify(_HomeVisibility oldWidget) =>
+      oldWidget.visible != visible;
 }

@@ -5,14 +5,12 @@ class _FeedCard extends HookConsumerWidget {
     required super.key,
     required this.id,
     required this.anchor,
-    required this.visible,
     required this.strokeColor,
     required this.cardColor,
   });
   final String id;
   final Color strokeColor, cardColor;
   final GlobalKey anchor;
-  final bool visible;
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final item = ref
@@ -115,6 +113,7 @@ class _FeedCard extends HookConsumerWidget {
       double avatarGutter = 0,
     }) => HookConsumer(
       builder: (context, ref, _) {
+        final visible = _HomeVisibility.of(context);
         final aux = visible
             ? ref.watch(
                 catchUpMessageAuxProvider((
@@ -385,7 +384,6 @@ class _FeedCard extends HookConsumerWidget {
                           (item.section == 'DMs' && item.threadId != null))
                       ? _ThreadExchange(
                           item: item,
-                          visible: visible,
                           avatar: (author) => senderAvatar(
                             author,
                             size: item.channelMessages.isNotEmpty

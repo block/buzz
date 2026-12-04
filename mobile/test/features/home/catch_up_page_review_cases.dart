@@ -57,11 +57,32 @@ void _reviewRegressionTests() {
       channelId: 'room',
       messageId: 'root',
     ));
-    container.listen(provider, (_, _) {});
+    final sub = container.listen(provider, (_, _) {});
+    relay.parentEvents.add(
+      const NostrEvent(
+        id: 'root',
+        kind: 9,
+        pubkey: 'a',
+        createdAt: 1,
+        tags: [
+          ['h', 'room'],
+        ],
+        content: 'quoted',
+        sig: '',
+      ),
+    );
+
     expect(await container.read(provider.future), isNull);
     expect(relay.parents, isEmpty);
     relay.setStatus(SessionStatus.connected);
     await container.read(provider.future);
+    sub.close();
+    await container.pump();
+    relay.setStatus(SessionStatus.disconnected);
+    await container.pump();
+    expect((await container.read(provider.future))?.content, 'quoted');
+    relay.setStatus(SessionStatus.connected);
+    await container.pump();
     expect(relay.parents.single.ids, ['root']);
   });
 
@@ -152,6 +173,38 @@ void _reviewRegressionTests() {
     expect(auxCalls, inInclusiveRange(1, 12));
   });
 
+  testWidgets('tab visibility preserves mounted Home card widgets', (
+    tester,
+  ) async {
+    final visible = ValueNotifier(true);
+    addTearDown(visible.dispose);
+    await _openHome(
+      tester,
+      page: ValueListenableBuilder<bool>(
+        valueListenable: visible,
+        builder: (_, shown, _) => CatchUpPage(visible: shown),
+      ),
+    );
+    final cards = find.byWidgetPredicate(
+      (widget) =>
+          widget.key is ValueKey<(String, String)> &&
+          (widget.key! as ValueKey<(String, String)>).value.$1 == 'card',
+    );
+    final mounted = cards.evaluate().toList();
+    expect(mounted, isNotEmpty);
+    final rebuilt = <Element>{};
+    final previous = debugOnRebuildDirtyWidget;
+    debugOnRebuildDirtyWidget = (element, _) => rebuilt.add(element);
+    try {
+      for (final shown in [false, true]) {
+        visible.value = shown;
+        await tester.pumpAndSettle();
+      }
+    } finally {
+      debugOnRebuildDirtyWidget = previous;
+    }
+    expect(mounted.where(rebuilt.contains), isEmpty);
+  });
   testWidgets('an update in one channel rebuilds only its card', (
     tester,
   ) async {

@@ -1008,6 +1008,17 @@ void main() {
         final compactCenter = tester.getCenter(title);
         expect(compactCenter.dx, closeTo(195, 1));
         expect(compactCenter.dy, lessThan(expandedCenter.dy));
+        for (final width in [360.0, 390.0, 411.0]) {
+          tester.view.physicalSize = Size(width, 844);
+          await tester.pumpAndSettle();
+          expect(
+            tester.getSize(title).width,
+            isPositive,
+            reason: 'collapsed Messages at ${width}dp',
+          );
+        }
+        tester.view.physicalSize = const Size(390, 844);
+        await tester.pumpAndSettle();
         scroll.jumpTo(0);
         await tester.pumpAndSettle();
         expect(tester.getCenter(title), expandedCenter);

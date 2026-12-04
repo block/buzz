@@ -598,20 +598,18 @@ class _CardByline extends ConsumerWidget {
 
 class _ThreadExchange extends ConsumerWidget {
   const _ThreadExchange({
-    required this.visible,
     required this.item,
     required this.avatar,
     required this.reactionBubble,
   });
   final CatchUpEntry item;
-  final bool visible;
   final Widget Function(String author) avatar;
   final _BubbleBuilder reactionBubble;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final parent =
-        !visible ||
+        !_HomeVisibility.of(context) ||
             ModalRoute.isCurrentOf(context) == false ||
             item.channelMessages.isNotEmpty
         ? null

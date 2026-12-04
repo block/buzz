@@ -103,7 +103,7 @@ Future<void> _openHome(
   bool completeWindow = true,
   ValueNotifier<int>? liveCount,
   ValueNotifier<List<CatchUpEntry>>? liveFeed,
-  CatchUpPage page = const CatchUpPage(),
+  Widget page = const CatchUpPage(),
   bool extraChannel = false,
   bool includeDm = false,
   bool groupDm = false,

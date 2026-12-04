@@ -391,6 +391,30 @@ extension _UnreadCatchUp on ChannelsNotifier {
     _ChannelRefreshFence fence,
     int subscriptionGeneration,
   ) async {
+    if (!_lifecycleRef.mounted ||
+        _isCatchUpRetired(fence, subscriptionGeneration)) {
+      return;
+    }
+    _homeRoots.retry.cancelPending();
+    void retryRoots() {
+      if (!_lifecycleRef.mounted ||
+          _isCatchUpRetired(fence, subscriptionGeneration)) {
+        return;
+      }
+      final reads = _lifecycleRef.read(readStateProvider);
+      unawaited(
+        _recoverHomeThreadRoots(
+          session,
+          const [],
+          channelById,
+          {for (final id in channelById.keys) id: reads.effectiveTimestamp(id)},
+          myPk,
+          fence,
+          subscriptionGeneration,
+        ),
+      );
+    }
+
     try {
       // A new device may receive the reply long after the viewer's original
       // post has fallen outside this unread window. Enrich those replies after
@@ -452,7 +476,7 @@ extension _UnreadCatchUp on ChannelsNotifier {
         }
 
         if (roots == null) {
-          _homeRoots.retry.schedule(_retryUnreadCatchUp);
+          _homeRoots.retry.schedule(retryRoots);
           return;
         }
         for (final event in candidates) {
@@ -475,7 +499,7 @@ extension _UnreadCatchUp on ChannelsNotifier {
       if (_homeRoots.pending.isEmpty) {
         _homeRoots.retry.cancel();
       } else {
-        _homeRoots.retry.schedule(_retryUnreadCatchUp);
+        _homeRoots.retry.schedule(retryRoots);
       }
       if (recoveredInterest) _writeThreadInterestStores(myPk);
       final changed = <String, int>{};
@@ -517,7 +541,7 @@ extension _UnreadCatchUp on ChannelsNotifier {
     } catch (error) {
       if (_lifecycleRef.mounted &&
           !_isCatchUpRetired(fence, subscriptionGeneration)) {
-        _homeRoots.retry.schedule(_retryUnreadCatchUp);
+        _homeRoots.retry.schedule(retryRoots);
       }
       debugPrint('[ChannelsNotifier] Home thread lookup failed: $error');
     }

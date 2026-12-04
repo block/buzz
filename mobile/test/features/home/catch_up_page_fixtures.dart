@@ -2,6 +2,7 @@ part of 'catch_up_page_test.dart';
 
 class _ReactionRelay extends RelaySessionNotifier {
   void setStatus(SessionStatus status) => state = SessionState(status: status);
+  final parentEvents = <NostrEvent>[];
   final parents = <NostrFilter>[];
   final queries = <List<NostrFilter>>[];
   final observers = <void Function(NostrEvent)>[];
@@ -28,7 +29,7 @@ class _ReactionRelay extends RelaySessionNotifier {
     Duration timeout = const Duration(seconds: 8),
   }) async {
     parents.add(filter);
-    return const [];
+    return parentEvents;
   }
 
   void deliver(String channel, NostrEvent event) {

@@ -20,6 +20,8 @@ class _RootLookupRelay extends _FakeRelaySession {
         metadata: [_meta(id: _channelA, name: 'general')],
       );
   int attempts = 0;
+  int otherQueries = 0;
+  final retried = Completer<void>();
   bool fail = false;
   @override
   Future<List<NostrEvent>> queryRelay(
@@ -32,6 +34,7 @@ class _RootLookupRelay extends _FakeRelaySession {
         )) {
       attempts++;
       if (fail) throw RelayException(503, '{"error":"query timed out"}');
+      if (!retried.isCompleted) retried.complete();
       return [
         for (final id in filters.expand((f) => f.ids!))
           if (id.startsWith('a'))
@@ -48,6 +51,7 @@ class _RootLookupRelay extends _FakeRelaySession {
             ),
       ];
     }
+    otherQueries++;
     return super.queryRelay(filters, timeout: timeout);
   }
 }
@@ -81,8 +85,10 @@ void _threadInterestCases() {
       final notifier = container.read(channelsProvider.notifier);
       relay.fail = false;
       relay.recentMessages = [];
-      await notifier.refresh();
+      final previousQueries = relay.otherQueries;
+      await relay.retried.future.timeout(const Duration(seconds: 10));
       await _settle();
+      expect(relay.otherQueries, previousQueries);
       expect(relay.attempts, 2);
       expect(
         notifier

@@ -264,21 +264,26 @@ final catchUpParentProvider = FutureProvider.autoDispose
     ) async {
       ref.watch(relayConfigProvider);
       ref.watch(myPubkeyProvider);
-      if (!ref.watch(
-        relaySessionProvider.select((s) => s.status == SessionStatus.connected),
-      )) {
+      if (ref.read(relaySessionProvider).status != SessionStatus.connected) {
+        ref.watch(
+          relaySessionProvider.select(
+            (s) => s.status == SessionStatus.connected,
+          ),
+        );
         return null;
       }
       final events = await ref
           .watch(_parentBatchProvider)
           .read(target.messageId);
-      return events
+      final parent = events
           .where(
             (event) =>
                 event.id == target.messageId &&
                 event.channelId == target.channelId,
           )
           .firstOrNull;
+      if (parent != null && ref.mounted) ref.keepAlive();
+      return parent;
     });
 
 final _unreadHistoryReadyProvider = FutureProvider<bool>((ref) async {
