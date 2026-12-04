@@ -1,12 +1,12 @@
 //! Republishing relay-signed channel discovery events (kinds 39000–39002)
-//! that a failed post-commit emission left missing.
+//! that a failed post-commit emission left missing or with stale Official labels.
 //!
 //! The relay publishes a channel's discovery events after its write commits,
 //! best-effort. If that fails, the channel and its members are saved but
 //! clients cannot read its metadata, admins or roster, and a 1.x client
 //! refuses to confirm a DM it cannot see the roster of. Two paths repair
 //! that: reopening a DM checks the one DM it returns, and a startup sweep
-//! checks recently created channels.
+//! checks recently created or updated channels.
 
 use buzz_db::Scope;
 use std::sync::Arc;
@@ -22,8 +22,7 @@ use crate::state::AppState;
 /// Channels the startup sweep reads per statement.
 const SWEEP_PAGE: i64 = 200;
 
-/// Channels created this recently are skipped: their creation may still be
-/// publishing.
+/// Channels updated this recently are skipped: their events may still be publishing.
 const IN_FLIGHT_GRACE: chrono::Duration = chrono::Duration::minutes(1);
 
 /// The default startup sweep window, in hours.
@@ -56,7 +55,7 @@ pub fn lookback(hours: i64) -> chrono::Duration {
     chrono::Duration::try_hours(hours).unwrap_or(chrono::Duration::MAX)
 }
 
-/// Publish `channel_id`'s discovery events again if any of them is missing.
+/// Publish `channel_id`'s discovery events again if any are missing or the Official labels are stale.
 /// Returns whether it published. Healthy channels cost one indexed read and
 /// no writes. `path` names the caller in the republish metric.
 pub async fn republish_missing_discovery(
@@ -83,7 +82,7 @@ pub async fn republish_missing_discovery(
 }
 
 /// Republish discovery events for live channels in active communities that
-/// were created in the `lookback` before now and lack any of them.
+/// were created or updated in the `lookback` and need discovery repair.
 ///
 /// The scan reads [`SWEEP_PAGE`] channels per statement and moves past a
 /// channel whose repair fails, so it ends after one pass over the window.
@@ -105,12 +104,12 @@ pub(crate) async fn reconcile_missing_channel_discovery_paged(
     let now = Utc::now();
     // A window wider than the epoch covers every channel. Clamping keeps a
     // huge lookback from overflowing and gives Postgres a valid timestamp.
-    let created_since = now
+    let updated_since = now
         .checked_sub_signed(lookback)
         .map_or(DateTime::UNIX_EPOCH, |since| {
             since.max(DateTime::UNIX_EPOCH)
         });
-    let created_before = now - IN_FLIGHT_GRACE;
+    let updated_before = now - IN_FLIGHT_GRACE;
     let mut cursor: Option<(DateTime<Utc>, Uuid)> = None;
     let mut summary = ReconcileSummary::default();
 
@@ -120,8 +119,8 @@ pub(crate) async fn reconcile_missing_channel_discovery_paged(
             .list_channels_missing_discovery(
                 Scope::Fleet,
                 &relay_pubkey,
-                created_since,
-                created_before,
+                updated_since,
+                updated_before,
                 cursor,
                 page_size,
             )
@@ -143,7 +142,7 @@ pub(crate) async fn reconcile_missing_channel_discovery_paged(
         }
         match page.last() {
             Some(last) if page.len() as i64 == page_size => {
-                cursor = Some((last.created_at, last.channel_id));
+                cursor = Some((last.updated_at, last.channel_id));
             }
             _ => break,
         }
