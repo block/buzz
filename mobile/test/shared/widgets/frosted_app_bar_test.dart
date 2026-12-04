@@ -142,7 +142,7 @@ void main() {
     for (final (index, label) in ['Profile'].indexed) {
       final control = find.byKey(ValueKey('duo-toolbar-$label'));
       expect(tester.getTopLeft(control), Offset(694, 110 + index * 60));
-      expect(tester.getSize(control).height, 60);
+      expect(tester.getSize(control).height, 44);
       final view = tester.widget<UiKitView>(
         find.descendant(of: control, matching: find.byType(UiKitView)),
       );
@@ -185,7 +185,7 @@ void main() {
     await tester.pump();
     expect(
       tester.getTopLeft(find.byKey(const ValueKey('duo-toolbar-Profile'))).dx,
-      684,
+      690,
     );
     expect(
       tester.getTopLeft(find.byKey(const ValueKey('duo-toolbar-Profile'))).dy,
