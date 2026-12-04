@@ -287,18 +287,20 @@ void main() {
   testWidgets('empty Home shows the desktop meditation and caption', (
     tester,
   ) async {
-    await tester.pumpWidget(
-      ProviderScope(
-        overrides: [
-          myPubkeyProvider.overrideWithValue('reader'),
-          userCacheProvider.overrideWith(_Profiles.new),
-          catchUpFeedProvider.overrideWithValue(const []),
-          catchUpCountProvider.overrideWithValue(0),
-          catchUpCountReadyProvider.overrideWithValue(true),
-        ],
-        child: MaterialApp(theme: AppTheme.light(), home: const CatchUpPage()),
+    Widget home({required bool visible}) => ProviderScope(
+      overrides: [
+        myPubkeyProvider.overrideWithValue('reader'),
+        userCacheProvider.overrideWith(_Profiles.new),
+        catchUpFeedProvider.overrideWithValue(const []),
+        catchUpCountProvider.overrideWithValue(0),
+        catchUpCountReadyProvider.overrideWithValue(true),
+      ],
+      child: MaterialApp(
+        theme: AppTheme.light(),
+        home: CatchUpPage(visible: visible),
       ),
     );
+    await tester.pumpWidget(home(visible: true));
     expect(find.text('Hey'), findsOneWidget);
     final art = find.image(
       const AssetImage('assets/images/inbox-meditation.webp'),
@@ -316,6 +318,11 @@ void main() {
       find.image(const AssetImage('assets/images/inbox-meditation.webp')),
       findsOneWidget,
     );
+    expect(TickerMode.valuesOf(tester.element(art)).enabled, isTrue);
+
+    // The animated art stops while another tab covers Home.
+    await tester.pumpWidget(home(visible: false));
+    expect(TickerMode.valuesOf(tester.element(art)).enabled, isFalse);
   });
 
   testWidgets(
