@@ -337,9 +337,32 @@ void stackJourneyTests() {
           find.byKey(const ValueKey('message-media-stack-counter')),
           findsNothing,
         );
+        final frames = [
+          for (var i = 0; i < 3; i++)
+            tester.renderObject<RenderBox>(
+              find
+                  .descendant(
+                    of: find.byKey(ValueKey('stack-card:$i')),
+                    matching: find.byType(DecoratedBox),
+                  )
+                  .first,
+            ),
+        ];
+        final painted = frames
+            .map(
+              (frame) => MatrixUtils.transformRect(
+                frame.getTransformTo(null),
+                Offset.zero & frame.size,
+              ),
+            )
+            .reduce((a, b) => a.expandToInclude(b));
         expect(
-          own ? viewport.right - resting.right : resting.left - viewport.left,
-          closeTo(Grid.xs + Grid.half + Grid.twelve, 1),
+          own ? viewport.right - painted.right : painted.left - viewport.left,
+          closeTo(0, .001),
+        );
+        expect(
+          resting.center.dy - viewport.center.dy,
+          closeTo(Grid.quarter, .001),
         );
         // Sample the complete path, including either side of the layer swap.
         final sweep = await tester.startGesture(tester.getCenter(stack));

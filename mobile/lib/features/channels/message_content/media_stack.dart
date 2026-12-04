@@ -224,7 +224,7 @@ class _MessageImageStack extends HookConsumerWidget {
             int i,
             Matrix4 transform,
             double shadow, {
-            Offset? offset,
+            required Offset offset,
           }) {
             final item = items[i];
             Widget photo = item.isVideo && item.posterUrl == null
@@ -276,12 +276,7 @@ class _MessageImageStack extends HookConsumerWidget {
             return _StackPhotoCard(
               key: ValueKey('stack-card:$i'),
               transform: transform,
-              offset:
-                  offset ??
-                  Offset(
-                    mirrored ? -(Grid.xs + Grid.twelve) : Grid.xs + Grid.twelve,
-                    -Grid.half,
-                  ),
+              offset: offset,
               width: cardWidth,
               height: cardHeight,
               radius: radius,
@@ -389,6 +384,22 @@ class _MessageImageStack extends HookConsumerWidget {
                 adjustments: _stackTuningEnabled ? tuning : null,
               ),
           };
+          // Align the outer painted edge with the message, including the
+          // backing cards that fan farther out while the deck is swiped.
+          final cardBounds = Rect.fromCenter(
+            center: Offset.zero,
+            width: cardWidth,
+            height: cardHeight,
+          );
+          final bounds = poses.values
+              .map((pose) => MatrixUtils.transformRect(pose.matrix, cardBounds))
+              .reduce((a, b) => a.expandToInclude(b));
+          final stackOffset = Offset(
+            mirrored
+                ? cardBounds.right - bounds.right
+                : cardBounds.left - bounds.left,
+            Grid.quarter,
+          );
           // Keep the front pair ordered even arbitrarily close to an integer.
           // A transition epsilon briefly put the old photo back on top during
           // the spring's last frames, flashing it before the new index settled.
@@ -502,6 +513,7 @@ class _MessageImageStack extends HookConsumerWidget {
                                   : offsets[i]! < 0
                                   ? (1 + offsets[i]!).clamp(0.0, 1.0)
                                   : (3 - offsets[i]!).clamp(0.0, 1.0),
+                              offset: stackOffset,
                             ),
                           if (_stackTuningEnabled && showTuningControl)
                             Positioned(
