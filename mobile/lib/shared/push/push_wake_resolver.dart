@@ -8,8 +8,6 @@ import 'package:nostr/nostr.dart' as nostr;
 import '../community/community.dart';
 import '../community/community_storage.dart';
 import '../crypto/event_signing.dart' show verifySchnorrHex;
-import '../http/app_http_client.dart';
-import '../relay/media_auth.dart';
 import '../relay/nostr_models.dart';
 import '../relay/relay_call_error.dart' show RelayCall;
 import '../relay/relay_client.dart' show RelayException;
@@ -122,9 +120,9 @@ class PushWakeNotification {
   final PushWakeCategory category;
   final PushWakeTarget target;
 
-  /// The sender's profile picture as a bounded, circular PNG, or null when the
-  /// sender has none or it was not ready in time. Never filled in after the
-  /// wake returns.
+  /// The sender's profile picture as a bounded, circular PNG, from the avatar
+  /// cache, or null when the sender has none or it isn't cached yet. Never
+  /// filled in after the wake returns.
   final Uint8List? avatar;
 
   PushWakeNotification named({
@@ -151,6 +149,7 @@ class PushWakeResult {
     this.failedCommunityIds = const [],
     this.interrupted = false,
     this.unreported = false,
+    this.avatarFetches = const [],
   });
 
   /// Every eligible unshown message, newest first, within the caps.
@@ -173,6 +172,27 @@ class PushWakeResult {
   /// Whether the wake could not look everywhere. With no [notifications] the
   /// caller shows its generic notification, so the wake is never silent.
   bool get incomplete => interrupted || failedCommunityIds.isNotEmpty;
+
+  /// The avatars of [notifications]' senders that weren't cached, to fetch
+  /// after the notifications are posted (see `cachePushAvatars`).
+  final List<PushAvatarFetch> avatarFetches;
+}
+
+/// The fetches in [fetches] for any of [notifications], once per picture and
+/// community. The rest were for notifications the caps dropped, so their
+/// avatars would show nowhere.
+List<PushAvatarFetch> pushAvatarFetchesFor(
+  Iterable<PushAvatarFetch> fetches,
+  List<PushWakeNotification> notifications,
+) {
+  final shown = {for (final n in notifications) n.eventId};
+  final kept = <String, PushAvatarFetch>{};
+  for (final fetch in fetches) {
+    if (fetch.eventIds.any(shown.contains)) {
+      kept.putIfAbsent(fetch.id, () => fetch);
+    }
+  }
+  return kept.values.toList();
 }
 
 /// Sorts newest first and applies [pushWakeMaxPerConversation] and
@@ -208,7 +228,6 @@ class PushWakeTimeouts {
   const PushWakeTimeouts({
     this.request = const Duration(seconds: 3),
     this.metadata = const Duration(milliseconds: 1500),
-    this.avatar = const Duration(seconds: 1),
     this.total = const Duration(seconds: 5),
   });
 
@@ -219,11 +238,6 @@ class PushWakeTimeouts {
   /// the messages are fetched and recorded, so [request] plus this stays
   /// inside [total], and a slow lookup costs only the names.
   final Duration metadata;
-
-  /// Longest the lookup of sender avatars may take, after the names. Like
-  /// [metadata], a slow lookup costs only the avatars, and the notification
-  /// shows the sender's letter. It never extends [total].
-  final Duration avatar;
 
   /// Longest the whole wake may take, from the moment it starts, reading the
   /// community list included. At this point it returns what it has, after a
@@ -244,7 +258,8 @@ class PushWakeTimeouts {
 /// relay signs its channel metadata with (NIP-11 `self`); channel titles come
 /// only from that key's events, so a community whose key it doesn't know (or
 /// that has none) gets no titles. With [avatars], each notification also gets
-/// its sender's profile picture, within [PushWakeTimeouts.avatar].
+/// its sender's cached profile picture, and the result lists the pictures that
+/// weren't cached, to fetch once the notifications are posted.
 ///
 /// It runs headless, with no UI and no Riverpod state, so it is safe to run
 /// in a background engine. Callers run it one at a time per process; see
@@ -265,11 +280,6 @@ Future<PushWakeResult> resolvePushWake({
   final deadline = Completer<void>();
   final timer = Timer(timeouts.total, deadline.complete);
   final client = RelayHttpQueryClient(client: httpClient);
-  // Avatars come from many hosts, so they get their own media connection pool
-  // unless the caller supplied the client.
-  final avatarClient = avatars == null
-      ? null
-      : httpClient ?? newAppHttpClient(HttpTraffic.media);
   try {
     final communities = await Future.any<List<Community>?>([
       (loadCommunities ?? CommunityStorage().loadAll)(),
@@ -296,7 +306,6 @@ Future<PushWakeResult> resolvePushWake({
           relayHeaders: relayHeaders,
           relayMetadataKey: relayMetadataKey,
           avatars: avatars,
-          avatarClient: avatarClient,
           timeouts: timeouts,
           clock: clock,
         ).catchError((Object _) {
@@ -326,17 +335,18 @@ Future<PushWakeResult> resolvePushWake({
     for (final claimed in run.claimed.values) {
       run.notifications.addAll(claimed);
     }
+    final notifications = capPushWakeNotifications(run.notifications);
     return PushWakeResult(
-      notifications: capPushWakeNotifications(run.notifications),
+      notifications: notifications,
       failedCommunityIds: run.failed.toSet().toList()..sort(),
       unreported: unreported,
+      avatarFetches: pushAvatarFetchesFor(run.avatarFetches, notifications),
     );
   } finally {
     timer.cancel();
     // The caller may be in a long-lived process, and a request that outlived
     // the budget must not keep holding the connection.
     client.close();
-    if (httpClient == null) avatarClient?.close();
   }
 }
 
@@ -349,6 +359,7 @@ class _WakeRun {
   final failed = <String>[];
   final done = <String>{};
   final claims = <Future<void>>[];
+  final avatarFetches = <PushAvatarFetch>[];
 
   /// The message each community is claiming now, until its claim answers.
   /// A community claims one message at a time.
@@ -381,7 +392,6 @@ Future<void> _resolveCommunity(
   relayHeaders,
   required Future<String?> Function(Community community)? relayMetadataKey,
   required PushWakeAvatars? avatars,
-  required http.Client? avatarClient,
   required PushWakeTimeouts timeouts,
   required DateTime Function() clock,
 }) async {
@@ -713,33 +723,27 @@ Future<void> _resolveCommunity(
         // Keep the fallback labels.
       }
     }
-    // Avatars are looked up for the senders that will show, newest first, and
-    // only with what is left of the wake's budget: a slow lookup or a failed
-    // download leaves the sender's letter, and nothing is added later.
+    // Avatars are only read from the cache, newest sender first, so a picture
+    // never holds a notification up. One that isn't cached is fetched after
+    // the notifications are posted, for the sender's later notifications.
     var thumbnails = const <String, Uint8List>{};
-    final avatarBudget = timeouts.avatar < run.remaining(timeouts)
-        ? timeouts.avatar
-        : run.remaining(timeouts);
-    if (avatars != null &&
-        avatarClient != null &&
-        pictures.isNotEmpty &&
-        avatarBudget > Duration.zero) {
-      thumbnails = await loadPushAvatars(
+    if (avatars != null && pictures.isNotEmpty && !run.expired(timeouts)) {
+      final eventIds = <String, Set<String>>{};
+      for (final n in kept) {
+        (eventIds[senders[n.eventId]!] ??= {}).add(n.eventId);
+      }
+      final cached = await cachedPushAvatars(
         pictures: {
           for (final n in kept)
             senders[n.eventId]!: ?pictures[senders[n.eventId]],
         },
+        eventIds: eventIds,
         avatars: avatars,
         community: community,
-        mediaAuth: MediaGetAuthService(
-          baseUrl: community.relayUrl,
-          nsec: nsec,
-          pubkey: mine,
-        ),
         relayHeaders: extraHeaders,
-        client: avatarClient,
-        budget: avatarBudget,
       );
+      thumbnails = cached.found;
+      run.avatarFetches.addAll(cached.misses);
     }
     run.notifications.addAll([
       for (final n in kept)

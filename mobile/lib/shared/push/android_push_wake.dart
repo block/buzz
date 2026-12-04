@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:ui';
 
@@ -29,6 +30,23 @@ const wakeMethod = 'wake';
 /// The call Dart makes to the native handler to turn an avatar's image bytes
 /// into a bounded circular PNG, or null when they don't decode.
 const avatarThumbnailMethod = 'thumbnail';
+
+/// The call Dart makes to the native handler once it has finished fetching the
+/// avatars a wake's result said were pending (`avatarsPending`, with the same
+/// id), so the handler can end the run.
+const avatarsCachedMethod = 'avatarsCached';
+
+/// The longest the avatars a wake found uncached are fetched for, after its
+/// notifications are posted. Always inside what is left of the native budget.
+const pushAvatarCacheBudget = Duration(seconds: 2);
+
+/// Fetches avatars into the cache within [budget], stopping early on [cancel].
+typedef PushAvatarCacher =
+    Future<void> Function(
+      List<PushAvatarFetch> fetches, {
+      required Duration budget,
+      required Future<void> cancel,
+    });
 
 /// The time the native handler has left for a wake's lookup, which it sends
 /// as `remainingMillis`, or null when it sends none.
@@ -65,20 +83,67 @@ Map<String, Object?> pushWakeChannelPayload(PushWakeResult result) => {
 };
 
 /// Answers the native handler's wake requests from a [PushWakeRunner].
+///
+/// When a run's notifications had senders whose avatars weren't cached, its
+/// answer says `avatarsPending` (with an id), and [cacheAvatars] then fetches
+/// them, within [pushAvatarCacheBudget] and what is left of the run's budget.
+/// [avatarsCached] tells the handler, with that id, when it is done. A new wake
+/// stops it first, so it never competes with a lookup.
 class PushWakeChannelHandler {
-  PushWakeChannelHandler(this._runner);
+  PushWakeChannelHandler(
+    this._runner, {
+    PushAvatarCacher? cacheAvatars,
+    Future<void> Function(int id)? avatarsCached,
+  }) : _cacheAvatars = cacheAvatars,
+       _avatarsCached = avatarsCached;
 
   final PushWakeRunner _runner;
+  final PushAvatarCacher? _cacheAvatars;
+  final Future<void> Function(int id)? _avatarsCached;
   Future<PushWakeResult>? _latest;
+  Completer<void>? _stopCaching;
+  var _cachingId = 0;
 
   /// Runs a wake, or joins the one in progress, within [remaining] when the
   /// handler sends it.
   Future<Map<String, Object?>> wake({Duration? remaining}) {
+    final stop = _stopCaching;
+    if (stop != null && !stop.isCompleted) stop.complete();
+    final started = Stopwatch()..start();
     final run = _runner.wake(remaining: remaining);
     // The runner hands every caller of one run the same future.
     if (identical(run, _latest)) return run.then((_) => joinedWake);
     _latest = run;
-    return run.then(pushWakeChannelPayload);
+    return run.then((result) {
+      final payload = pushWakeChannelPayload(result);
+      final cache = _cacheAvatars;
+      if (cache == null || result.avatarFetches.isEmpty) return payload;
+      final left =
+          (remaining != null && remaining < _runner.budget
+              ? remaining
+              : _runner.budget) -
+          started.elapsed;
+      if (left <= Duration.zero) return payload;
+      final id = ++_cachingId;
+      final stop = _stopCaching = Completer<void>();
+      payload['avatarsPending'] = id;
+      unawaited(
+        cache(
+              result.avatarFetches,
+              budget: left < pushAvatarCacheBudget
+                  ? left
+                  : pushAvatarCacheBudget,
+              cancel: stop.future,
+            )
+            .catchError((Object error) {
+              debugPrint(
+                '[PushWake] avatar fetch failed: ${error.runtimeType}',
+              );
+            })
+            .whenComplete(() => _avatarsCached?.call(id)),
+      );
+      return payload;
+    });
   }
 }
 
@@ -95,16 +160,34 @@ Future<void> runAndroidPushWake() async {
   useDartIoHttpOnly();
   final store = await openShownMessageStore();
   final relayHeaders = _headlessRelayHeaders();
+  final avatars = _nativeAvatars();
   final handler = PushWakeChannelHandler(
     PushWakeRunner(
       (budget) => resolvePushWake(
         store: store,
         relayHeaders: relayHeaders,
         relayMetadataKey: _enrolledRelayMetadataKey(),
-        avatars: _nativeAvatars(),
+        avatars: avatars,
         timeouts: PushWakeTimeouts(total: budget),
       ),
     ),
+    cacheAvatars: (fetches, {required budget, required cancel}) async {
+      // Avatars come from many hosts, so they get their own media pool.
+      final client = newAppHttpClient(HttpTraffic.media);
+      try {
+        await cachePushAvatars(
+          fetches: fetches,
+          avatars: avatars,
+          client: client,
+          budget: budget,
+          cancel: cancel,
+        );
+      } finally {
+        client.close();
+      }
+    },
+    avatarsCached: (id) =>
+        androidPushWakeChannel.invokeMethod<void>(avatarsCachedMethod, id),
   );
   androidPushWakeChannel.setMethodCallHandler(
     (call) => switch (call.method) {

@@ -4,6 +4,8 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:buzz/shared/push/android_push_wake.dart';
+import 'package:buzz/shared/push/push_avatar_cache.dart';
+import 'package:buzz/shared/push/push_wake_avatars.dart';
 import 'package:buzz/shared/push/push_wake_resolver.dart';
 import 'package:buzz/shared/push/push_wake_runner.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -25,12 +27,15 @@ void main() {
     test('carries each notification with where its tap leads', () async {
       final relay = fixture.addCommunity();
       final room = relay.channel();
-      // The sender's picture goes to the handler as the finished thumbnail.
-      final friend = relay.person(
-        'Friend',
-        picture: 'data:image/png;base64,${base64.encode(utf8.encode('png'))}',
-      );
+      // The sender's cached picture goes to the handler as the finished
+      // thumbnail.
+      final picture =
+          'data:image/png;base64,${base64.encode(utf8.encode('png'))}';
+      final friend = relay.person('Friend', picture: picture);
       final avatar = Uint8List.fromList(utf8.encode('thumb:png'));
+      await PushAvatarCache(
+        fixture.avatarDirectory(relay.community),
+      ).write(picture, avatar);
       final dm = relay.dmChannel();
       final mention = relay.message(room, friend, 'look', mention: relay.me);
       final direct = relay.message(dm, friend, 'hello');
@@ -41,6 +46,7 @@ void main() {
       final payload = await handler.wake();
 
       expect(payload['incomplete'], isFalse);
+      expect(payload, isNot(contains('avatarsPending')));
       expect(payload['notifications'], [
         {
           'eventId': direct.id,
@@ -120,6 +126,108 @@ void main() {
         expect(payloads[1], joinedWake);
       },
     );
+
+    test('fetches uncached avatars after answering, and says when it is '
+        'done', () async {
+      final relay = fixture.addCommunity();
+      final hash = 'ab' * 32;
+      relay.media['/media/$hash.thumb.webp'] = utf8.encode('thumb');
+      final picture = 'https://${relay.host}/media/$hash.png';
+      relay.message(
+        relay.dmChannel(),
+        relay.person('Friend', picture: picture),
+        'hello',
+      );
+      final cached = <int>[];
+      final budgets = <Duration>[];
+      final handler = PushWakeChannelHandler(
+        PushWakeRunner((_) => fixture.wake()),
+        cacheAvatars: (fetches, {required budget, required cancel}) {
+          budgets.add(budget);
+          return cachePushAvatars(
+            fetches: fetches,
+            avatars: fixture.avatars,
+            client: fixture.client,
+            budget: budget,
+            cancel: cancel,
+            loadCommunities: () async => [relay.community],
+          );
+        },
+        avatarsCached: (id) async => cached.add(id),
+      );
+
+      final payload = await handler.wake(remaining: const Duration(seconds: 6));
+
+      final id = payload['avatarsPending'];
+      expect(id, isA<int>());
+      // The answer went out before the picture was fetched.
+      expect(
+        ((payload['notifications'] as List).single as Map),
+        isNot(contains('avatar')),
+      );
+      expect(cached, isEmpty);
+      await Future<void>.delayed(const Duration(milliseconds: 200));
+      expect(cached, [id]);
+      expect(budgets.single, lessThanOrEqualTo(pushAvatarCacheBudget));
+      expect(relay.mediaRequests, hasLength(1));
+    });
+
+    test('a new wake stops fetching avatars, and a stalled picture host never '
+        'costs a joined wake its pass', () async {
+      final relay = fixture.addCommunity();
+      final dm = relay.dmChannel();
+      final hash = 'ab' * 32;
+      relay.mediaHold = Completer<void>();
+      final friend = relay.person(
+        'Friend',
+        picture: 'https://${relay.host}/media/$hash.png',
+      );
+      relay.message(dm, friend, 'one');
+      final cancels = <Future<void>>[];
+      final cached = <int>[];
+      final handler = PushWakeChannelHandler(
+        PushWakeRunner((_) => fixture.wake()),
+        cacheAvatars: (fetches, {required budget, required cancel}) {
+          cancels.add(cancel);
+          return cachePushAvatars(
+            fetches: fetches,
+            avatars: fixture.avatars,
+            client: fixture.client,
+            budget: budget,
+            cancel: cancel,
+          );
+        },
+        avatarsCached: (id) async => cached.add(id),
+      );
+      final first = await handler.wake();
+      expect(first['avatarsPending'], isA<int>());
+      var stopped = false;
+      unawaited(cancels.single.then((_) => stopped = true));
+
+      // A wake that joins a run in progress still gets the run's second pass,
+      // with the picture host stalled throughout.
+      final hold = relay.hold = Completer<void>();
+      relay.message(dm, friend, 'two', age: const Duration(minutes: 4));
+      final second = handler.wake();
+      await Future<void>.delayed(Duration.zero);
+      expect(stopped, isTrue);
+      relay.message(
+        relay.dmChannel(),
+        relay.person('Other'),
+        'three',
+        age: const Duration(minutes: 3),
+      );
+      final third = handler.wake();
+      hold.complete();
+      final payloads = await Future.wait([second, third]);
+      expect([
+        for (final n in payloads[0]['notifications'] as List)
+          (n as Map)['body'],
+      ], unorderedEquals(['two', 'three']));
+      expect(payloads[1], joinedWake);
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      expect(cached, contains(first['avatarsPending']));
+    });
 
     test('after a run ends, the next wake gets its own result', () async {
       final relay = fixture.addCommunity();

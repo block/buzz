@@ -7,8 +7,10 @@ import 'package:flutter/foundation.dart' show debugPrint;
 import 'package:http/http.dart' as http;
 
 import '../community/community.dart';
+import '../community/community_storage.dart';
 import '../relay/media_auth.dart';
 import '../relay/media_image.dart' show relayThumbnailUrls;
+import '../relay/relay_provider.dart' show RelayConfig, pubkeyFromNsec;
 import '../utils/bounded_fetch.dart';
 import 'push_avatar_cache.dart';
 
@@ -23,8 +25,9 @@ const _maxSourceLength = 2048;
 /// plus its header.
 const _maxDataSourceLength = pushAvatarMaxDownloadBytes * 4 ~/ 3 + 128;
 
-/// Most senders whose avatars one community's wake looks up. The notifications
-/// of a busy wake are capped at 20, so most wakes have fewer senders.
+/// Most senders whose avatars one community's wake looks up, and later
+/// fetches. The notifications of a busy wake are capped at 20, so most wakes
+/// have fewer senders.
 const pushWakeMaxAvatars = 8;
 
 /// Makes a bounded, circular PNG of an image's bytes, or null when they are not
@@ -36,6 +39,11 @@ typedef PushAvatarThumbnailer = Future<Uint8List?> Function(Uint8List image);
 
 /// What a wake needs to show sender avatars, which only Android provides:
 /// where a community keeps its avatar cache and how to make a thumbnail.
+///
+/// A notification shows only an avatar already in the cache, so a picture
+/// never holds a notification up. A sender whose picture isn't cached gets
+/// their letter, and the picture is fetched after the notifications are
+/// posted ([cachePushAvatars]), so their later notifications show it.
 class PushWakeAvatars {
   const PushWakeAvatars({
     required this.cacheDirectory,
@@ -104,46 +112,145 @@ PushAvatarSource? parsePushAvatarSource(String picture) {
   return PushAvatarUrl(uri.removeFragment());
 }
 
-/// Thumbnails for [pictures] (sender pubkey to profile `picture`), by sender.
-///
-/// Every sender's lookup ends with [budget], whatever the network does: what
-/// is not ready by then is left out, and the notification shows its letter. The
-/// map it returns is a snapshot: a download still running afterwards is
-/// aborted and its result dropped, so an avatar never arrives after the
-/// notification it was for. A picture that can't be fetched or decoded is the
-/// same as a sender with none: the avatar is a presentation detail, so its
-/// failure never hides a message that is already recorded as shown.
-///
-/// A picture hosted on [community]'s relay (`/media/` on its own origin, and
-/// the same scheme) is read as the app reads it: the relay's thumbnail first,
-/// the original when the relay has none, with the media read signature and the
-/// [relayHeaders] the relay's other requests carry. Those credentials go only
-/// to that origin, and a request carrying them never follows a redirect. A
-/// picture on any other host is fetched with no credentials.
-Future<Map<String, Uint8List>> loadPushAvatars({
+/// The key [source] is cached under: the URL without its fragment, or the
+/// whole `data:` picture.
+String _cacheKey(PushAvatarSource source, String picture) => switch (source) {
+  PushAvatarUrl(:final url) => url.toString(),
+  PushAvatarData() => picture.trim(),
+};
+
+/// A sender avatar a wake found no cached thumbnail for, to fetch after the
+/// notifications it would have shown are posted.
+class PushAvatarFetch {
+  const PushAvatarFetch({
+    required this.community,
+    required this.source,
+    required this.cacheKey,
+    required this.relayHeaders,
+    required this.eventIds,
+  });
+
+  final Community community;
+  final PushAvatarSource source;
+  final String cacheKey;
+
+  /// The headers the community's relay requests carry, as the wake read them.
+  final Map<String, String> relayHeaders;
+
+  /// The notifications this sender's avatar is for. A fetch is kept only while
+  /// one of them is still returned.
+  final Set<String> eventIds;
+
+  /// One fetch per picture and community, however many senders share it.
+  String get id => '${community.id}\n$cacheKey';
+}
+
+/// The cached thumbnails for [pictures] (sender pubkey to profile `picture`),
+/// by sender, and a fetch for each sender with none. It reads only the
+/// community's cache on disk, never the network: a notification shows only an
+/// avatar that is ready. [eventIds] says which notifications each sender's
+/// avatar is for. A community with no cache directory gets neither, since
+/// nothing fetched for it could be kept.
+Future<({Map<String, Uint8List> found, List<PushAvatarFetch> misses})>
+cachedPushAvatars({
   required Map<String, String> pictures,
+  required Map<String, Set<String>> eventIds,
   required PushWakeAvatars avatars,
   required Community community,
-  required MediaGetAuthService mediaAuth,
   required Map<String, String> relayHeaders,
-  required http.Client client,
-  required Duration budget,
 }) async {
   final found = <String, Uint8List>{};
-  final stop = Completer<void>();
-  final timer = Timer(budget, () {
-    if (!stop.isCompleted) stop.complete();
-  });
-  final relayScheme = Uri.tryParse(community.relayUrl)?.scheme;
-  late final cache = avatars
-      .cacheDirectory(community)
-      .then(
-        (directory) => directory == null ? null : PushAvatarCache(directory),
-        onError: (Object _) => null,
+  final misses = <PushAvatarFetch>[];
+  final PushAvatarCache cache;
+  try {
+    final directory = await avatars.cacheDirectory(community);
+    if (directory == null) return (found: found, misses: misses);
+    cache = PushAvatarCache(directory);
+  } on Object catch (error) {
+    debugPrint('[PushWakeAvatars] no cache: ${error.runtimeType}');
+    return (found: found, misses: misses);
+  }
+  for (final MapEntry(key: sender, value: picture) in pictures.entries.take(
+    pushWakeMaxAvatars,
+  )) {
+    final source = parsePushAvatarSource(picture);
+    if (source == null) continue;
+    final key = _cacheKey(source, picture);
+    final saved = await cache.read(key);
+    if (saved != null && saved.length <= pushAvatarMaxThumbnailBytes) {
+      found[sender] = saved;
+    } else {
+      misses.add(
+        PushAvatarFetch(
+          community: community,
+          source: source,
+          cacheKey: key,
+          relayHeaders: relayHeaders,
+          eventIds: eventIds[sender] ?? const {},
+        ),
       );
+    }
+  }
+  return (found: found, misses: misses);
+}
 
-  Future<Uint8List?> download(Uri url, {required bool relayMedia}) async {
-    final candidates = relayMedia
+/// Whether [url] is on [base]'s origin: the same scheme, host and port,
+/// counting a default port the same whether or not it is written.
+bool _sameOrigin(Uri url, Uri base) {
+  String host(Uri uri) {
+    final host = uri.host.toLowerCase();
+    return host.endsWith('.') ? host.substring(0, host.length - 1) : host;
+  }
+
+  return url.scheme.toLowerCase() == base.scheme.toLowerCase() &&
+      host(url) == host(base) &&
+      url.port == base.port;
+}
+
+/// Fetches [fetches] into their communities' caches, so later notifications
+/// from those senders show their avatars. It runs after the notifications are
+/// posted and never changes them.
+///
+/// Everything ends with [budget] or [cancel], whatever the network does:
+/// downloads still running are aborted, and a picture that arrives later is
+/// neither decoded nor saved. Each picture is fetched once, however many
+/// senders share it, and a picture that can't be fetched or decoded is skipped.
+///
+/// A picture hosted on its community's relay (`/media/` on the relay's own
+/// origin: scheme, host and port) is read as the app reads it: the relay's
+/// thumbnail first, the original when the relay has none, with the media read
+/// signature and the headers the relay's other requests carry. Those
+/// credentials go only to that origin, and a request carrying them never
+/// follows a redirect. A picture on any other host is fetched with no
+/// credentials.
+///
+/// A community removed while its pictures were being fetched must not get its
+/// cache back: once the saves are done, [loadCommunities] is read again, and a
+/// community no longer there loses its avatar directory.
+Future<void> cachePushAvatars({
+  required List<PushAvatarFetch> fetches,
+  required PushWakeAvatars avatars,
+  required http.Client client,
+  required Duration budget,
+  Future<void>? cancel,
+  Future<List<Community>> Function()? loadCommunities,
+}) async {
+  final stop = Completer<void>();
+  void halt() {
+    if (!stop.isCompleted) stop.complete();
+  }
+
+  final timer = Timer(budget, halt);
+  unawaited(cancel?.then((_) => halt()));
+  final saves = <Future<void>>[];
+  final saved = <String, Community>{};
+
+  Future<Uint8List?> download(
+    Uri url, {
+    required MediaGetAuthService? mediaAuth,
+    required Map<String, String> relayHeaders,
+  }) async {
+    final candidates = mediaAuth != null
         ? [...relayThumbnailUrls(url.toString(), mediaAuth), url.toString()]
         : [url.toString()];
     for (final candidate in candidates) {
@@ -151,10 +258,10 @@ Future<Map<String, Uint8List>> loadPushAvatars({
         client,
         Uri.parse(candidate),
         maxBytes: pushAvatarMaxDownloadBytes,
-        headers: relayMedia
+        headers: mediaAuth != null
             ? {...mediaAuth.headersFor(candidate), ...relayHeaders}
             : const {},
-        followRedirects: !relayMedia,
+        followRedirects: mediaAuth == null,
         stallTimeout: budget,
         maxFetchDuration: budget,
         cancel: stop.future,
@@ -167,58 +274,109 @@ Future<Map<String, Uint8List>> loadPushAvatars({
     return null;
   }
 
-  Future<void> load(String sender, PushAvatarSource source) async {
+  /// The media read signature for a picture on [community]'s relay, or null
+  /// when the picture is anywhere else and gets no credentials.
+  MediaGetAuthService? relayMediaAuth(Community community, Uri url) {
+    final nsec = community.nsec?.trim();
+    if (nsec == null || nsec.isEmpty) return null;
+    // Invites store the relay's wss:// URL; its media is on the http origin.
+    final base = Uri.parse(
+      RelayConfig(baseUrl: community.relayUrl, nsec: nsec).baseUrl,
+    );
+    if (!_sameOrigin(url, base) || !url.path.startsWith('/media/')) {
+      return null;
+    }
+    return MediaGetAuthService(
+      baseUrl: base.toString(),
+      nsec: nsec,
+      pubkey: (community.pubkey ?? pubkeyFromNsec(nsec))?.toLowerCase(),
+    );
+  }
+
+  Future<void> load(PushAvatarFetch fetch) async {
     try {
-      final Uint8List? thumbnail;
-      switch (source) {
+      final Uint8List? image;
+      switch (fetch.source) {
         case PushAvatarData(:final bytes):
-          thumbnail = await avatars.thumbnail(bytes);
+          image = bytes;
         case PushAvatarUrl(:final url):
-          final key = url.toString();
-          final saved = await (await cache)?.read(key);
-          if (saved != null) {
-            thumbnail = saved;
-            break;
-          }
-          final relayMedia =
-              url.scheme == relayScheme &&
-              mediaAuth.isRelayMediaUrl(url.toString());
-          final image = await download(url, relayMedia: relayMedia);
-          // A picture that arrives after the budget is dropped before it costs
-          // the native decoder anything.
-          if (image == null || stop.isCompleted) return;
-          thumbnail = await avatars.thumbnail(image);
-          if (thumbnail != null && !stop.isCompleted) {
-            await (await cache)?.write(key, thumbnail);
-          }
+          image = await download(
+            url,
+            mediaAuth: relayMediaAuth(fetch.community, url),
+            relayHeaders: fetch.relayHeaders,
+          );
       }
+      // A picture that arrives too late is dropped before it costs the
+      // native decoder anything.
+      if (image == null || stop.isCompleted) return;
+      final thumbnail = await avatars.thumbnail(image);
       if (thumbnail == null ||
           thumbnail.isEmpty ||
-          thumbnail.length > pushAvatarMaxThumbnailBytes) {
+          thumbnail.length > pushAvatarMaxThumbnailBytes ||
+          stop.isCompleted) {
         return;
       }
-      found[sender] = thumbnail;
+      final directory = await avatars.cacheDirectory(fetch.community);
+      if (directory == null || stop.isCompleted) return;
+      saved[fetch.community.id] = fetch.community;
+      final save = PushAvatarCache(directory).write(fetch.cacheKey, thumbnail);
+      saves.add(save);
+      await save;
     } on Object catch (error) {
       // No picture, a failed download or an undecodable image leave the
-      // sender's letter, which is the notification without an avatar.
+      // sender's letter, as before.
       debugPrint('[PushWakeAvatars] no avatar: ${error.runtimeType}');
     }
   }
 
   try {
-    final loads = <Future<void>>[];
-    for (final MapEntry(key: sender, value: picture) in pictures.entries.take(
-      pushWakeMaxAvatars,
-    )) {
-      final source = parsePushAvatarSource(picture);
-      if (source != null) loads.add(load(sender, source));
+    final unique = <String, PushAvatarFetch>{};
+    final perCommunity = <String, int>{};
+    for (final fetch in fetches) {
+      if (unique.containsKey(fetch.id)) continue;
+      final count = perCommunity[fetch.community.id] ?? 0;
+      if (count >= pushWakeMaxAvatars) continue;
+      perCommunity[fetch.community.id] = count + 1;
+      unique[fetch.id] = fetch;
     }
-    await Future.any([Future.wait(loads), stop.future]);
-    return Map.of(found);
+    await Future.any([
+      Future.wait([for (final fetch in unique.values) load(fetch)]),
+      stop.future,
+    ]);
   } finally {
     timer.cancel();
     // Aborts whatever is still running, so a request that outlived the budget
-    // does not keep downloading.
-    if (!stop.isCompleted) stop.complete();
+    // does not keep downloading, and nothing more is saved.
+    halt();
+  }
+  // Saves already started finish (they are local and short) before the
+  // community list is read, so none can land after the check.
+  await Future.wait(saves);
+  if (saved.isEmpty) return;
+  try {
+    final stored = {
+      for (final community
+          in await (loadCommunities ?? CommunityStorage().loadAll)())
+        community.id,
+    };
+    for (final community in saved.values) {
+      if (stored.contains(community.id)) continue;
+      final directory = await avatars.cacheDirectory(community);
+      if (directory == null) continue;
+      if (await directory.exists()) await directory.delete(recursive: true);
+      // The save recreated the directories above it too (the cache's own and
+      // the community's), which are removed when nothing else is in them.
+      var parent = directory.parent;
+      for (var level = 0; level < 2; level++, parent = parent.parent) {
+        try {
+          await parent.delete();
+        } on FileSystemException {
+          break;
+        }
+      }
+    }
+  } on Object catch (error) {
+    // The launch sweep removes a removed community's caches.
+    debugPrint('[PushWakeAvatars] removal check failed: ${error.runtimeType}');
   }
 }

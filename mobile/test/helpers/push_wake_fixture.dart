@@ -103,6 +103,23 @@ class PushWakeFixture {
     timeouts: timeouts,
     now: () => at ?? pushWakeClock,
   );
+
+  /// Fetches the avatars [result] found uncached into the cache, as the
+  /// handler does once the notifications are posted.
+  Future<void> cacheAvatars(
+    PushWakeResult result, {
+    Duration budget = const Duration(seconds: 10),
+    Future<void>? cancel,
+    Future<List<Community>> Function()? loadCommunities,
+  }) => cachePushAvatars(
+    fetches: result.avatarFetches,
+    avatars: avatars,
+    client: client,
+    budget: budget,
+    cancel: cancel,
+    loadCommunities:
+        loadCommunities ?? () async => [for (final r in relays) r.community],
+  );
 }
 
 /// A web host that serves pictures to anyone, and records who asked.
@@ -185,12 +202,16 @@ class FakePushRelay {
   bool ignoresAuthors = false;
 
   String get host => 'relay-$index.example.org';
+
+  /// The scheme the community's relay URL is stored with: `https` as device
+  /// pairing stores it, `wss` as an invite join does.
+  String relayScheme = 'https';
   String get communityId => 'community-$index';
 
   Community get community => Community(
     id: communityId,
     name: 'Community $index',
-    relayUrl: 'https://$host',
+    relayUrl: '$relayScheme://$host',
     pubkey: me.pubkey,
     nsec: me.keys.nsec,
     pushSubscriptionState: BuzzPushLeaseSubscriptionState.desired(

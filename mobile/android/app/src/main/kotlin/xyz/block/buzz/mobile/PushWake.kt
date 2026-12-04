@@ -106,6 +106,12 @@ internal object PushWake {
         private var answered = false
         private var genericShown = false
         private var finished = false
+
+        // Avatars Dart is fetching into its cache after a result, by the id the
+        // result gave, and ids it reported done before their result was read.
+        // The run stays up for them, inside the watchdog, and posts nothing more.
+        private val cachingAvatars = mutableSetOf<Int>()
+        private val avatarsDone = mutableSetOf<Int>()
         private val genericCheck = Runnable {
             if (!answered) {
                 log("generic_after_${GENERIC_AFTER_MS}ms")
@@ -148,6 +154,10 @@ internal object PushWake {
                                 result.success(null)
                             }
                             "thumbnail" -> thumbnail(call.arguments, result)
+                            "avatarsCached" -> {
+                                result.success(null)
+                                avatarsCached(call.arguments as? Int)
+                            }
                             else -> result.notImplemented()
                         }
                     }
@@ -222,13 +232,24 @@ internal object PushWake {
                 answered = true
                 if (!genericShown) showGeneric()
             }
-            if (outstanding == 0) finish("done")
+            finishIfIdle()
+        }
+
+        private fun avatarsCached(id: Int?) {
+            if (finished || id == null) return
+            if (!cachingAvatars.remove(id)) avatarsDone += id
+            finishIfIdle()
+        }
+
+        private fun finishIfIdle() {
+            if (outstanding == 0 && cachingAvatars.isEmpty()) finish("done")
         }
 
         private fun handleResult(result: Any?) {
             val map = result as? Map<*, *> ?: throw IllegalArgumentException("Not a wake result")
             if (map["joined"] == true) return
             log("dart_result")
+            (map["avatarsPending"] as? Int)?.let { if (!avatarsDone.remove(it)) cachingAvatars += it }
             val notifications = (map["notifications"] as List<*>).map { WakeNotification.fromDart(it) }
             answered = true
             if (notifications.isNotEmpty()) {

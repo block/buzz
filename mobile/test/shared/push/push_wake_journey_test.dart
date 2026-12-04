@@ -477,11 +477,7 @@ void main() {
     expect(result.incomplete, isFalse);
   });
 
-  test('a sender\'s picture is the notification\'s avatar, and never holds '
-      'it up', () async {
-    final relay = fixture.addCommunity();
-    final dm = relay.dmChannel();
-    final web = fixture.web;
+  group('sender avatars', () {
     Uint8List bytes(String text) => Uint8List.fromList(utf8.encode(text));
     String? avatarOf(PushWakeResult result, String title) {
       final avatar = result.notifications
@@ -490,195 +486,329 @@ void main() {
       return avatar == null ? null : utf8.decode(avatar);
     }
 
-    int cacheFiles() {
+    int cacheFiles(FakePushRelay relay) {
       final directory = fixture.avatarDirectory(relay.community);
       return directory.existsSync() ? directory.listSync().length : 0;
     }
 
     const assertion = {'Nostr-Federated-Identity': 'Bearer assertion'};
-    const timeouts = PushWakeTimeouts(
-      request: Duration(seconds: 15),
-      metadata: Duration(seconds: 10),
-      avatar: Duration(seconds: 10),
-      total: Duration(seconds: 30),
-    );
     final hash = 'ab' * 32;
 
-    // A picture on the relay is read as the app reads it: the WebP thumbnail
-    // the relay lacks is a 404, so the JPEG one is taken, and both reads carry
-    // the media signature and the relay's own headers.
-    relay.media['/media/$hash.thumb.jpg'] = bytes('jpeg-thumb');
-    final friend = relay.person(
-      'Friend',
-      picture: 'https://${relay.host}/media/$hash.png',
-    );
-    relay.message(dm, friend, 'one');
-    var result = await fixture.wake(
-      relayHeaders: assertion,
-      timeouts: timeouts,
-    );
-    expect(avatarOf(result, 'Friend'), 'thumb:jpeg-thumb');
-    expect(relay.mediaRequests.map((r) => r.url.path), [
-      '/media/$hash.thumb.webp',
-      '/media/$hash.thumb.jpg',
-    ]);
-    for (final request in relay.mediaRequests) {
+    test('a picture is fetched after its notification, and shows on the '
+        'sender\'s next one', () async {
+      final relay = fixture.addCommunity();
+      final dm = relay.dmChannel();
+      // The relay lacks the WebP thumbnail, so the JPEG one is taken, and both
+      // reads carry the media signature and the relay's own headers.
+      relay.media['/media/$hash.thumb.jpg'] = bytes('jpeg-thumb');
+      final friend = relay.person(
+        'Friend',
+        picture: 'https://${relay.host}/media/$hash.png',
+      );
+      relay.message(dm, friend, 'one');
+
+      // The first notification shows the letter: nothing was cached, and the
+      // wake itself never asks for the picture.
+      var result = await fixture.wake(relayHeaders: assertion);
+      expect(avatarOf(result, 'Friend'), isNull);
+      expect(relay.mediaRequests, isEmpty);
+      expect(result.avatarFetches, hasLength(1));
+
+      await fixture.cacheAvatars(result);
+      expect(relay.mediaRequests.map((r) => r.url.path), [
+        '/media/$hash.thumb.webp',
+        '/media/$hash.thumb.jpg',
+      ]);
+      for (final request in relay.mediaRequests) {
+        expect(request.headers['Authorization'], startsWith('Nostr '));
+        expect(request.headers['Nostr-Federated-Identity'], 'Bearer assertion');
+        // A redirect would carry the credentials to another host.
+        expect(request.followRedirects, isFalse);
+      }
+
+      // The next notification from the same sender shows it with no request,
+      // until the saved thumbnail is a week old.
+      relay.message(dm, friend, 'two');
+      result = await fixture.wake(relayHeaders: assertion);
+      expect(avatarOf(result, 'Friend'), 'thumb:jpeg-thumb');
+      expect(result.avatarFetches, isEmpty);
+      expect(fixture.thumbnailed, hasLength(1));
+      final old = DateTime.now().subtract(const Duration(days: 8));
+      for (final file in fixture.avatarDirectory(relay.community).listSync()) {
+        (file as File).setLastModifiedSync(old);
+      }
+      relay.message(dm, friend, 'three');
+      result = await fixture.wake(relayHeaders: assertion);
+      expect(avatarOf(result, 'Friend'), isNull);
+      await fixture.cacheAvatars(result);
+      expect(relay.mediaRequests, hasLength(4));
+      expect(cacheFiles(relay), 1);
+    });
+
+    test('an invite-joined community reads its relay\'s thumbnails', () async {
+      // Invites store the relay's wss:// URL; its media is on the https one.
+      final relay = fixture.addCommunity()..relayScheme = 'wss';
+      relay.media['/media/$hash.thumb.webp'] = bytes('webp-thumb');
+      relay.message(
+        relay.dmChannel(),
+        relay.person(
+          'Friend',
+          picture: 'https://${relay.host}/media/$hash.png',
+        ),
+        'hi',
+      );
+
+      await fixture.cacheAvatars(await fixture.wake(relayHeaders: assertion));
+
+      final request = relay.mediaRequests.single;
+      expect(request.url.path, '/media/$hash.thumb.webp');
       expect(request.headers['Authorization'], startsWith('Nostr '));
       expect(request.headers['Nostr-Federated-Identity'], 'Bearer assertion');
-      // A redirect would carry the credentials to another host.
-      expect(request.followRedirects, isFalse);
-    }
+      expect(cacheFiles(relay), 1);
+    });
 
-    // The next notification from the same sender shows it with no request,
-    // until the saved thumbnail is a week old.
-    relay.message(dm, friend, 'two');
-    result = await fixture.wake(relayHeaders: assertion, timeouts: timeouts);
-    expect(avatarOf(result, 'Friend'), 'thumb:jpeg-thumb');
-    expect(relay.mediaRequests, hasLength(2));
-    expect(fixture.thumbnailed, hasLength(1));
-    final old = DateTime.now().subtract(const Duration(days: 8));
-    for (final file in fixture.avatarDirectory(relay.community).listSync()) {
-      (file as File).setLastModifiedSync(old);
-    }
-    relay.message(dm, friend, 'three');
-    result = await fixture.wake(relayHeaders: assertion, timeouts: timeouts);
-    expect(avatarOf(result, 'Friend'), 'thumb:jpeg-thumb');
-    expect(relay.mediaRequests, hasLength(4));
-    expect(cacheFiles(), 1);
+    test('relay credentials go only to the relay\'s own origin', () async {
+      final relay = fixture.addCommunity();
+      final web = fixture.web;
+      // A picture anywhere else is fetched with no credentials, and a relay
+      // URL on another scheme, host or port is anywhere else. An animated
+      // picture's fragment is dropped. Inline images need no request.
+      web.images['/a.webp'] = bytes('web-image');
+      web.images['/media/$hash.png'] = bytes('web-media');
+      relay.media['/media/$hash.png'] = bytes('relay-original');
+      final pictures = {
+        'Web': 'https://${web.host}/a.webp#still',
+        'WebMedia': 'https://${web.host}/media/$hash.png',
+        'Plain': 'http://${relay.host}/media/$hash.png',
+        'OtherPort': 'https://${relay.host}:80/media/$hash.png',
+        'Inline': 'data:image/png;base64,${base64.encode(bytes('inline'))}',
+      };
+      for (final MapEntry(:key, :value) in pictures.entries) {
+        relay.message(
+          relay.dmChannel(),
+          relay.person(key, picture: value),
+          key,
+        );
+      }
 
-    // A picture anywhere else is fetched with no credentials, and a relay URL
-    // on another scheme or host is anywhere else. An animated picture's
-    // fragment is dropped. Inline images need no request.
-    web.images['/a.webp'] = bytes('web-image');
-    web.images['/media/$hash.png'] = bytes('web-media');
-    relay.media['/media/$hash.png'] = bytes('relay-original');
-    final pictures = {
-      'Web': 'https://${web.host}/a.webp#still',
-      'WebMedia': 'https://${web.host}/media/$hash.png',
-      'Plain': 'http://${relay.host}/media/$hash.png',
-      'Inline': 'data:image/png;base64,${base64.encode(bytes('inline'))}',
-    };
-    for (final MapEntry(:key, :value) in pictures.entries) {
-      relay.message(relay.dmChannel(), relay.person(key, picture: value), key);
-    }
-    result = await fixture.wake(relayHeaders: assertion, timeouts: timeouts);
-    expect(
-      {for (final key in pictures.keys) key: avatarOf(result, key)},
-      {
-        'Web': 'thumb:web-image',
-        'WebMedia': 'thumb:web-media',
-        'Plain': 'thumb:relay-original',
-        'Inline': 'thumb:inline',
+      await fixture.cacheAvatars(await fixture.wake(relayHeaders: assertion));
+      for (final MapEntry(:key, :value) in pictures.entries) {
+        relay.message(
+          relay.dmChannel(),
+          relay.person(key, picture: value),
+          key,
+        );
+      }
+      // The second message from each sender is a different person here, with
+      // the same picture, so it is served from the cache.
+      final result = await fixture.wake(relayHeaders: assertion);
+
+      expect(
+        {for (final key in pictures.keys) key: avatarOf(result, key)},
+        {
+          'Web': 'thumb:web-image',
+          'WebMedia': 'thumb:web-media',
+          'Plain': 'thumb:relay-original',
+          'OtherPort': 'thumb:relay-original',
+          'Inline': 'thumb:inline',
+        },
+      );
+      expect(web.requests, hasLength(2));
+      expect(web.requests.first.url.hasFragment, isFalse);
+      expect(relay.mediaRequests, hasLength(2));
+      for (final request in [...web.requests, ...relay.mediaRequests]) {
+        expect(request.headers, isNot(contains('Authorization')));
+        expect(request.headers, isNot(contains('Nostr-Federated-Identity')));
+      }
+    });
+
+    test(
+      'pictures that can\'t be fetched or decoded leave the letter',
+      () async {
+        final relay = fixture.addCommunity();
+        final web = fixture.web;
+        // No request is made for a source that isn't an http(s) URL or a PNG,
+        // JPEG or WebP data image.
+        web.images['/bad.png'] = bytes('bad-image');
+        web.images['/huge.png'] = Uint8List(pushAvatarMaxDownloadBytes + 1);
+        final skipped = {
+          'Script': 'javascript:alert(1)',
+          'Ftp': 'ftp://${web.host}/a.webp',
+          'UserInfo': 'https://user:pw@${web.host}/a.webp',
+          'Svg': 'data:image/svg+xml;base64,${base64.encode(bytes('<svg/>'))}',
+          'NotBase64': 'data:image/png;base64,%%%',
+          'TooLong': 'https://${web.host}/${'a' * 3000}',
+          'Missing': 'https://${web.host}/missing.png',
+          'Undecodable': 'https://${web.host}/bad.png',
+          'Huge': 'https://${web.host}/huge.png',
+          'Broken': 'https://${relay.host}/media/${'cd' * 32}.png',
+        };
+        relay.mediaStatus = 500;
+        for (final MapEntry(:key, :value) in skipped.entries) {
+          relay.message(
+            relay.dmChannel(),
+            relay.person(key, picture: value),
+            key,
+          );
+        }
+
+        final first = await fixture.wake(relayHeaders: assertion);
+        // A wake looks up at most eight senders' pictures.
+        expect(
+          first.avatarFetches.length,
+          lessThanOrEqualTo(pushWakeMaxAvatars),
+        );
+        await fixture.cacheAvatars(first);
+
+        expect(
+          {for (final key in skipped.keys) key: avatarOf(first, key)},
+          {for (final key in skipped.keys) key: isNull},
+        );
+        expect(
+          web.requests.map((r) => r.url.path),
+          everyElement(isIn(['/missing.png', '/bad.png', '/huge.png'])),
+        );
+        expect(cacheFiles(relay), 0);
       },
     );
-    expect(web.requests, hasLength(2));
-    expect(web.requests.first.url.hasFragment, isFalse);
-    final plain = relay.mediaRequests.last;
-    for (final request in [...web.requests, plain]) {
-      expect(request.headers, isNot(contains('Authorization')));
-      expect(request.headers, isNot(contains('Nostr-Federated-Identity')));
-    }
 
-    // Pictures a wake doesn't fetch, and ones that fail, leave the letter and
-    // still notify. No request is made for a source that isn't an http(s) URL
-    // or a PNG, JPEG or WebP data image.
-    web.images['/bad.png'] = bytes('bad-image');
-    web.images['/huge.png'] = Uint8List(pushAvatarMaxDownloadBytes + 1);
-    final skipped = {
-      'Script': 'javascript:alert(1)',
-      'Ftp': 'ftp://${web.host}/a.webp',
-      'UserInfo': 'https://user:pw@${web.host}/a.webp',
-      'Svg': 'data:image/svg+xml;base64,${base64.encode(bytes('<svg/>'))}',
-      'NotBase64': 'data:image/png;base64,%%%',
-      'TooLong': 'https://${web.host}/${'a' * 3000}',
-      'Missing': 'https://${web.host}/missing.png',
-      'Undecodable': 'https://${web.host}/bad.png',
-      'Huge': 'https://${web.host}/huge.png',
-    };
-    final requestsBefore = web.requests.length;
-    for (final MapEntry(:key, :value) in skipped.entries) {
-      relay.message(relay.dmChannel(), relay.person(key, picture: value), key);
-    }
-    result = await fixture.wake(relayHeaders: assertion, timeouts: timeouts);
-    expect(
-      {for (final key in skipped.keys) key: avatarOf(result, key)},
-      {for (final key in skipped.keys) key: isNull},
-    );
-    expect(
-      web.requests.skip(requestsBefore).map((r) => r.url.path),
-      unorderedEquals(['/missing.png', '/bad.png', '/huge.png']),
-    );
-    relay.mediaStatus = 500;
-    relay.message(
-      dm,
-      relay.person(
-        'Broken',
-        picture: 'https://${relay.host}/media/${'cd' * 32}.png',
-      ),
-      'broken',
-    );
-    result = await fixture.wake(relayHeaders: assertion, timeouts: timeouts);
-    expect(avatarOf(result, 'Broken'), isNull);
-    relay.mediaStatus = null;
+    test('a slow picture never holds a notification up, and is dropped when it '
+        'arrives too late', () async {
+      final relay = fixture.addCommunity();
+      final dm = relay.dmChannel();
+      final slowHash = 'ef' * 32;
+      relay.media['/media/$slowHash.thumb.webp'] = bytes('late');
+      final held = relay.mediaHold = Completer<void>();
+      relay.message(
+        dm,
+        relay.person(
+          'Slow',
+          picture: 'https://${relay.host}/media/$slowHash.png',
+        ),
+        'slow',
+      );
 
-    // A picture that is slow to arrive costs only itself: the notification is
-    // returned inside the budget with the letter, the download is dropped, and
-    // nothing is saved or changed once the picture does arrive.
-    final slowHash = 'ef' * 32;
-    relay.media['/media/$slowHash.thumb.webp'] = bytes('late');
-    relay.message(
-      dm,
-      relay.person(
-        'Slow',
-        picture: 'https://${relay.host}/media/$slowHash.png',
-      ),
-      'slow',
-    );
-    final held = relay.mediaHold = Completer<void>();
-    final filesBefore = cacheFiles();
-    final thumbnailedBefore = fixture.thumbnailed.length;
-    final watch = Stopwatch()..start();
-    result = await fixture.wake(
-      relayHeaders: assertion,
-      timeouts: const PushWakeTimeouts(
-        request: Duration(seconds: 15),
-        metadata: Duration(seconds: 10),
-        avatar: Duration(milliseconds: 300),
-        total: Duration(seconds: 30),
-      ),
-    );
-    expect(watch.elapsed, lessThan(const Duration(seconds: 5)));
-    expect(avatarOf(result, 'Slow'), isNull);
-    held.complete();
-    await Future<void>.delayed(const Duration(milliseconds: 200));
-    expect(avatarOf(result, 'Slow'), isNull);
-    expect(cacheFiles(), filesBefore);
-    expect(fixture.thumbnailed, hasLength(thumbnailedBefore));
+      // The wake never waits on the picture's host, which never answers.
+      final result = await fixture
+          .wake(relayHeaders: assertion)
+          .timeout(const Duration(seconds: 5));
+      expect(avatarOf(result, 'Slow'), isNull);
+      expect(relay.mediaRequests, isEmpty);
 
-    // The same when the picture arrives in time and the decoder is slow.
-    final decodeHash = '12' * 32;
-    relay.media['/media/$decodeHash.thumb.webp'] = bytes('decoded-late');
-    relay.message(
-      dm,
-      relay.person(
-        'SlowDecode',
-        picture: 'https://${relay.host}/media/$decodeHash.png',
-      ),
-      'decode',
+      // Fetching it afterwards ends with its budget, and nothing is saved or
+      // decoded when the picture does arrive.
+      final watch = Stopwatch()..start();
+      await fixture.cacheAvatars(
+        result,
+        budget: const Duration(milliseconds: 300),
+      );
+      expect(watch.elapsed, lessThan(const Duration(seconds: 2)));
+      held.complete();
+      await Future<void>.delayed(const Duration(milliseconds: 200));
+      expect(cacheFiles(relay), 0);
+      expect(fixture.thumbnailed, isEmpty);
+
+      // The same when the picture arrives in time and the decoder is slow.
+      relay.mediaHold = null;
+      fixture.thumbnailDelay = const Duration(milliseconds: 600);
+      await fixture.cacheAvatars(
+        result,
+        budget: const Duration(milliseconds: 300),
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 700));
+      expect(cacheFiles(relay), 0);
+
+      // A new wake stops a fetch still running.
+      fixture.thumbnailDelay = Duration.zero;
+      final stalled = relay.mediaHold = Completer<void>();
+      final cancel = Completer<void>();
+      final fetching = fixture.cacheAvatars(result, cancel: cancel.future);
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      cancel.complete();
+      await fetching.timeout(const Duration(seconds: 2));
+      stalled.complete();
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      expect(cacheFiles(relay), 0);
+    });
+
+    test('a picture is fetched once, and only for notifications that are '
+        'shown', () async {
+      // Eight senders share one picture: one request, one decode.
+      final busy = fixture.addCommunity();
+      busy.media['/media/$hash.thumb.webp'] = bytes('shared');
+      for (var i = 0; i < 20; i++) {
+        busy.message(
+          busy.dmChannel(),
+          busy.person(
+            'Busy$i',
+            picture: 'https://${busy.host}/media/$hash.png',
+          ),
+          'new $i',
+        );
+      }
+      // An older message in another community falls past the cap of 20, so
+      // its sender's picture would show nowhere and is not fetched.
+      final quiet = fixture.addCommunity();
+      quiet.message(
+        quiet.dmChannel(),
+        quiet.person('Quiet', picture: 'https://${fixture.web.host}/quiet.png'),
+        'old',
+        age: const Duration(minutes: 8),
+      );
+
+      final result = await fixture.wake(relayHeaders: assertion);
+      expect(
+        result.notifications.map((n) => n.title),
+        isNot(contains('Quiet')),
+      );
+      expect(
+        result.avatarFetches.map((f) => f.community.id),
+        everyElement(busy.communityId),
+      );
+      await fixture.cacheAvatars(result);
+      expect(busy.mediaRequests, hasLength(1));
+      expect(fixture.web.requests, isEmpty);
+      expect(fixture.thumbnailed, hasLength(1));
+    });
+
+    test(
+      'a community removed while its picture downloads gets no cache back',
+      () async {
+        final relay = fixture.addCommunity();
+        relay.media['/media/$hash.thumb.webp'] = bytes('thumb');
+        relay.message(
+          relay.dmChannel(),
+          relay.person(
+            'Friend',
+            picture: 'https://${relay.host}/media/$hash.png',
+          ),
+          'hi',
+        );
+        final result = await fixture.wake(relayHeaders: assertion);
+        final held = relay.mediaHold = Completer<void>();
+        var stored = [relay.community];
+        final fetching = fixture.cacheAvatars(
+          result,
+          loadCommunities: () async => stored,
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+
+        // Removal updates the stored list first, then sweeps its caches.
+        stored = [];
+        final communityDirectory = fixture
+            .avatarDirectory(relay.community)
+            .parent
+            .parent;
+        if (communityDirectory.existsSync()) {
+          communityDirectory.deleteSync(recursive: true);
+        }
+        held.complete();
+        await fetching;
+
+        expect(fixture.avatarDirectory(relay.community).existsSync(), isFalse);
+        expect(communityDirectory.existsSync(), isFalse);
+      },
     );
-    fixture.thumbnailDelay = const Duration(milliseconds: 600);
-    result = await fixture.wake(
-      relayHeaders: assertion,
-      timeouts: const PushWakeTimeouts(
-        request: Duration(seconds: 15),
-        metadata: Duration(seconds: 10),
-        avatar: Duration(milliseconds: 300),
-        total: Duration(seconds: 30),
-      ),
-    );
-    expect(avatarOf(result, 'SlowDecode'), isNull);
-    await Future<void>.delayed(const Duration(milliseconds: 700));
-    expect(cacheFiles(), filesBefore);
   });
 
   test('a direct message does not wait for the relay key', () async {
