@@ -1560,7 +1560,7 @@ pub(crate) async fn community_authority(
 ) -> anyhow::Result<buzz_core::community::CommunityAuthority> {
     Ok(state
         .db
-        .get_relay_member(community, pubkey_hex)
+        .get_relay_member(Scope::Home(community), pubkey_hex)
         .await?
         .map(|member| member.authority())
         .unwrap_or_default())
