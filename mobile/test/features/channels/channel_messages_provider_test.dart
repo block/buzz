@@ -106,6 +106,63 @@ void main() {
       expect(notifier.isCatchingUp, isFalse);
     });
 
+    test('a live recount during the read after admission is kept', () async {
+      final second = Completer<List<NostrEvent>>();
+      final (:relay, :container, :ids) = open([
+        [
+          _event(id: 'root', createdAt: 20),
+          _summary(rootId: 'root', replyCount: 1, createdAt: 25),
+          _bounds(),
+        ],
+        second.future,
+      ]);
+      final notifier = container.read(
+        channelMessagesProvider(_channelId).notifier,
+      );
+      await _pumpEventQueue();
+      relay.eose();
+      await _pumpEventQueue();
+      expect(relay.operations, ['subscribe', 'query', 'query']);
+      // A reply lands in the second the read ran; its recount, signed in
+      // that same second, arrives first.
+      relay.emit(_summary(rootId: 'root', replyCount: 3, createdAt: 30));
+      second.complete([
+        _event(id: 'root', createdAt: 20),
+        _summary(rootId: 'root', replyCount: 2, createdAt: 30),
+        _bounds(),
+      ]);
+      await _pumpEventQueue();
+      expect(notifier.isCatchingUp, isFalse);
+      expect(notifier.threadSummaries['root']?.replyCount, 3);
+    });
+
+    test(
+      'a window read after admission may fall back to websocket history',
+      () async {
+        final (:relay, :container, :ids) = open([
+          [_event(id: 'a', createdAt: 10), _bounds()],
+          Exception('unsupported'),
+        ]);
+        final notifier = container.read(
+          channelMessagesProvider(_channelId).notifier,
+        );
+        await _pumpEventQueue();
+        expect(ids(), ['a']);
+        relay.completeHistory([
+          _event(id: 'a', createdAt: 10),
+          _event(id: 'gap', createdAt: 5),
+        ]);
+        relay.eose();
+        await _pumpEventQueue();
+        expect(relay.operations, ['subscribe', 'query', 'query', 'fetch']);
+        expect(ids(), ['gap', 'a']);
+        expect(notifier.isCatchingUp, isFalse);
+        relay.emit(_event(id: 'live', createdAt: 30));
+        await _pumpEventQueue();
+        expect(ids(), ['gap', 'a', 'live']);
+      },
+    );
+
     test('older pages wait for the read after admission', () async {
       final (:relay, :container, :ids) = open([
         [

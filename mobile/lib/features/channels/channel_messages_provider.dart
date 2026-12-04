@@ -267,7 +267,7 @@ class ChannelMessagesNotifier extends Notifier<AsyncValue<List<NostrEvent>>>
         ? null
         : cache.capture(cacheScope, (channelId: channelId, rootId: ''));
     ChannelOpenTimer? openTimer;
-    final refusal = ChannelOpenTimer.refusal(ref, loaded: _hasLoadedHistory);
+    var refusal = ChannelOpenTimer.refusal(ref, loaded: _hasLoadedHistory);
     _openRefusal = refusal;
     try {
       final session = ref.read(relaySessionProvider.notifier);
@@ -338,7 +338,10 @@ class ChannelMessagesNotifier extends Notifier<AsyncValue<List<NostrEvent>>>
       var admitted = false;
       final live = attachLive().whenComplete(() => admitted = true);
       // A REQ settled at once leaves an early read nothing to show first.
-      if (early) await Future<void>.delayed(Duration.zero);
+      if (early) {
+        await Future<void>.delayed(Duration.zero);
+        if (!_isCurrentInit(initVersion)) return;
+      }
       early = early && !admitted;
       final before = early ? state.value ?? const <NostrEvent>[] : null;
       if (!early) {
@@ -368,7 +371,7 @@ class ChannelMessagesNotifier extends Notifier<AsyncValue<List<NostrEvent>>>
         state = AsyncData(merged);
         // An open the member left before it finished still took this long.
         openTimer?.finish();
-        openTimer = _openTimer = _openRefusal = null;
+        openTimer = _openTimer = _openRefusal = refusal = null;
       }
 
       if (early) {
@@ -578,6 +581,13 @@ class ChannelMessagesNotifier extends Notifier<AsyncValue<List<NostrEvent>>>
   void _handleWindowLiveEvent(NostrEvent event, {int? summaryVersion}) {
     if (!_mergeWindowEventIntoStore(event, summaryVersion: summaryVersion)) {
       return;
+    }
+    // A recount signed in the same second as the page in flight still wins.
+    if (event.kind == EventKind.channelThreadSummary &&
+        _initialWindowQueryInFlight) {
+      if (event.getTagValue('e') case final rootId?) {
+        _liveSummaryRootsDuringInitialWindowQuery.add(rootId);
+      }
     }
     final windowEvents = _windowEvents();
     // Flattening already orders the window. Only merge and sort again when

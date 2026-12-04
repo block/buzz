@@ -377,6 +377,28 @@ void main() {
     }
   }
 
+  test('a refusal of the read after admission is not another open', () {
+    fakeAsync((async) {
+      final (:relay, :counts, :container, :opens) = _start(async);
+      final req = relay.holdReq();
+      final messages = container.listen(
+        channelMessagesProvider(_channel),
+        (_, _) {},
+      );
+      async.elapse(const Duration(milliseconds: 50));
+      expect(opens().single.outcome, NetworkOutcome.success);
+      relay.failQuery(
+        (_) => true,
+        body: 'restricted: not a channel member',
+        status: 403,
+      );
+      req.complete();
+      async.elapse(const Duration(seconds: 1));
+      expect(messages.read().hasError, isTrue);
+      expect(opens().single.outcome, NetworkOutcome.success);
+    });
+  });
+
   test('a thread refusal after the channel loaded is not another open', () {
     fakeAsync((async) {
       final (:relay, :counts, :container, :opens) = _start(async);

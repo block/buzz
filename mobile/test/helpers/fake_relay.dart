@@ -51,7 +51,9 @@ class FakeRelay {
   final _refusals =
       <({bool Function(Map<String, dynamic>) match, String message})>[];
   final _queryFailures =
-      <({bool Function(Map<String, dynamic>) match, String body})>[];
+      <
+        ({bool Function(Map<String, dynamic>) match, String body, int status})
+      >[];
   Completer<void>? _okHold;
   Completer<void>? _echoHold;
   Completer<void>? _reqHold;
@@ -113,7 +115,8 @@ class FakeRelay {
   void failQuery(
     bool Function(Map<String, dynamic> filter) match, {
     String body = 'unavailable',
-  }) => _queryFailures.add((match: match, body: body));
+    int status = 503,
+  }) => _queryFailures.add((match: match, body: body, status: status));
 
   void seed(Iterable<NostrEvent> events) => stored.addAll(events);
 
@@ -380,7 +383,8 @@ class FakeRelay {
     }
     final failure = _queryFailures.indexWhere((f) => filters.any(f.match));
     if (failure >= 0) {
-      return http.Response(_queryFailures.removeAt(failure).body, 503);
+      final (:body, :status, match: _) = _queryFailures.removeAt(failure);
+      return http.Response(body, status);
     }
     if (filters.length == 1 && filters.single['read_state_snapshot'] == 1) {
       expect(filters.single, {
