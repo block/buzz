@@ -329,6 +329,9 @@ pub enum MemberPutDenial {
 /// only owners and admins admit anyone or change a role; anyone else may only
 /// repeat an active member's current role, which changes nothing.
 ///
+/// A writer adding someone else is refused before any check that reads the
+/// target, so its denial never depends on whether the target has a row.
+///
 /// Returns the role to store. The last-owner rule needs the owner count and
 /// the target agent's `channel_add_policy` needs its own read; callers check
 /// both separately.
@@ -336,6 +339,19 @@ pub fn decide_member_put(put: MemberPut<'_>) -> Result<MemberRole, MemberPutDeni
     let actor_elevated = put.actor_role.is_some_and(|role| role.is_elevated());
     if put.private && put.actor_role.is_none() {
         return Err(MemberPutDenial::NotAMember);
+    }
+    if put.requested == Some(MemberRole::Writer) && !actor_elevated {
+        // Granting the write-only role, to someone new or as a role change, is
+        // for owners and admins. A self-join never gets it either.
+        return Err(MemberPutDenial::WriterGrant);
+    }
+    // A writer never adds anyone else, and is refused before every check that
+    // reads the target's row, `admin_adds` included. A writer reads no roster,
+    // so its denial must not depend on whether the target has a row, or the
+    // refusal text tells it who is in the channel. (A guest reads the roster,
+    // so its refusals keep their usual order.)
+    if !put.target_is_actor && put.actor_role == Some(MemberRole::Writer) {
+        return Err(MemberPutDenial::GuestCannotAdd);
     }
     if put.admin_adds && !actor_elevated {
         // A member's put that leaves an active member's role as it is stays
@@ -350,11 +366,7 @@ pub fn decide_member_put(put: MemberPut<'_>) -> Result<MemberRole, MemberPutDeni
             return Err(MemberPutDenial::AdminOnlyAdds);
         }
     }
-    if put.requested == Some(MemberRole::Writer) && !actor_elevated {
-        // Granting the write-only role, to someone new or as a role change, is
-        // for owners and admins. A self-join never gets it either.
-        return Err(MemberPutDenial::WriterGrant);
-    }
+
     if put.target_is_actor && put.actor_role.is_none() {
         // A joiner (open channels only; private ones are refused above).
         if put
@@ -1026,6 +1038,16 @@ mod tests {
             (true, Some(Member), false, None, Some(Guest), denied),
             (false, Some(Bot), false, None, None, denied),
             (false, Some(Guest), false, None, None, denied),
+            // A writer never adds anyone, and is told so before the
+            // `admin_adds` check reads the target's row.
+            (
+                true,
+                Some(Writer),
+                false,
+                Some("member"),
+                None,
+                Err(MemberPutDenial::GuestCannotAdd),
+            ),
             // A member promoting a guest: a role change.
             (
                 false,
@@ -1109,6 +1131,7 @@ mod tests {
         let put = |actor_role, target_role, requested, target_is_actor, join_role| MemberPut {
             private: true,
             join_role,
+            admin_adds: false,
             actor_role,
             target_is_actor,
             target_role,
@@ -1214,6 +1237,99 @@ mod tests {
                 ChannelJoinRole::Member
             )),
             Err(MemberPutDenial::GuestCannotAdd)
+        );
+    }
+
+    /// A writer adding anyone else gets the same denial whether or not the
+    /// target has a row, for every role the event can ask for. A writer reads
+    /// no roster, so a denial that varied with the target would tell it who
+    /// is in a private channel, one `p` tag at a time.
+    ///
+    /// Mutation: run the elevated-grant or `admin_adds` check before the
+    /// writer refusal in `decide_member_put` and a writer's `admin` request
+    /// for an absent target is refused as `ElevatedRoleGrant` or
+    /// `AdminOnlyAdds`, not `GuestCannotAdd`.
+    #[test]
+    fn a_refused_adder_is_refused_the_same_for_every_target() {
+        use MemberRole::*;
+        let targets = [
+            None,
+            Some("owner"),
+            Some("admin"),
+            Some("member"),
+            Some("bot"),
+            Some("guest"),
+            Some("writer"),
+        ];
+        let requests = [
+            None,
+            Some(Guest),
+            Some(Member),
+            Some(Bot),
+            Some(Admin),
+            Some(Owner),
+            Some(Writer),
+        ];
+        // (private, join_role, actor_role, admin_adds): a writer of a private
+        // or open channel, also with `admin_adds` on, whose own check reads
+        // the target's row. A guest or a non-member of an open channel can
+        // read the roster, so their refusals need not match.
+        let refused = [
+            (true, ChannelJoinRole::Member, Some(Writer), false),
+            (false, ChannelJoinRole::Guest, Some(Writer), false),
+            (false, ChannelJoinRole::Member, Some(Writer), false),
+            (true, ChannelJoinRole::Member, Some(Writer), true),
+            (false, ChannelJoinRole::Member, Some(Writer), true),
+        ];
+        for (private, join_role, actor_role, admin_adds) in refused {
+            for requested in requests {
+                let decide = |target_role| {
+                    decide_member_put(MemberPut {
+                        private,
+                        join_role,
+                        admin_adds,
+                        actor_role,
+                        target_is_actor: false,
+                        target_role,
+                        requested,
+                    })
+                };
+                // Several `p` tags in one event are decided one by one, so
+                // every person named gets the answer the absent one gets.
+                let absent = decide(None);
+                let expected = if requested == Some(Writer) {
+                    MemberPutDenial::WriterGrant
+                } else {
+                    MemberPutDenial::GuestCannotAdd
+                };
+                assert_eq!(
+                    absent,
+                    Err(expected),
+                    "private {private} actor {actor_role:?} requested {requested:?}"
+                );
+                for target_role in targets {
+                    assert_eq!(
+                        decide(target_role),
+                        absent,
+                        "private {private} actor {actor_role:?} requested \
+                         {requested:?} target {target_role:?}"
+                    );
+                }
+            }
+        }
+        // A writer re-adding itself with no role tag is not refused as an
+        // adder: it keeps its role.
+        assert_eq!(
+            decide_member_put(MemberPut {
+                private: true,
+                join_role: ChannelJoinRole::Member,
+                admin_adds: false,
+                actor_role: Some(Writer),
+                target_is_actor: true,
+                target_role: Some("writer"),
+                requested: None,
+            }),
+            Ok(Writer)
         );
     }
 

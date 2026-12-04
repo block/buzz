@@ -893,6 +893,60 @@ mod tests {
         }
     }
 
+    /// A writer adding people sees one reason for every person a kind:9000
+    /// names, whether or not that person has a row, so a probe of several `p`
+    /// tags in one event learns nothing about the roster. The reason is the
+    /// client-visible text.
+    ///
+    /// Mutation: decide the elevated-grant rule before the may-add rule in
+    /// `buzz_core::channel::decide_member_put` and an `admin` request for an
+    /// absent person is refused with a different reason than for a present one.
+    #[test]
+    fn a_writer_adding_people_gets_one_reason_for_everyone_named() {
+        use MemberRole::*;
+        // Present: an owner, an admin, a member, a guest and another writer.
+        // Absent: 20 and 21. The writer is 9.
+        let members = roster(&[
+            (1, "owner"),
+            (2, "admin"),
+            (3, "member"),
+            (4, "guest"),
+            (5, "writer"),
+            (9, "writer"),
+        ]);
+        for (admin_adds, requested) in [false, true].into_iter().flat_map(|admin_adds| {
+            [None, Some(Guest), Some(Member), Some(Admin), Some(Owner)]
+                .map(|requested| (admin_adds, requested))
+        }) {
+            let reasons: Vec<String> = [1, 2, 3, 4, 5, 20, 21]
+                .into_iter()
+                .map(|target| {
+                    decide_put_user(
+                        "private",
+                        ChannelJoinRole::Member,
+                        admin_adds,
+                        Some(Writer),
+                        requested,
+                        &members,
+                        &pk(target),
+                        &pk(9),
+                    )
+                    .expect_err("a writer adds nobody")
+                    .to_string()
+                })
+                .collect();
+            assert!(
+                reasons.iter().all(|reason| *reason == reasons[0]),
+                "admin_adds {admin_adds} requested {requested:?}: {reasons:?}"
+            );
+            assert_eq!(
+                reasons[0],
+                ChannelAuthzError::GuestCannotAdd.to_string(),
+                "admin_adds {admin_adds} requested {requested:?}"
+            );
+        }
+    }
+
     /// The target's agent `channel_add_policy`, evaluated for a third-party
     /// add. Self-adds never reach here.
     #[test]
@@ -951,6 +1005,9 @@ mod tests {
             (&[(1, "writer"), (2, "bot")], 1, 2, Deny),
             (&[(1, "writer"), (2, "member")], 1, 2, Deny),
             (&[(1, "writer"), (2, "owner")], 1, 2, Deny),
+            // The same answer for a target with no row: a writer's removal
+            // attempt does not reveal who is in the channel.
+            (&[(1, "writer"), (2, "member")], 1, 9, Deny),
             // A plain member, guest, or bot may only remove an agent they own.
             (&[(1, "member"), (2, "bot")], 1, 2, CheckAgentOwner),
             (&[(1, "guest"), (2, "bot")], 1, 2, CheckAgentOwner),
