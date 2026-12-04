@@ -451,27 +451,11 @@ async fn a_batch_runs_at_once_and_finishes_before_its_lease_ends() {
     }
 }
 
-/// A batch claimed after shutdown is released unattempted and keeps its
-/// attempts. A shutdown while handlers run lets them finish as usual.
+/// A shutdown while handlers run lets them finish as usual.
+/// `a_cancelled_worker_starts_no_new_claim_or_prune_round` covers the items
+/// of a claim that returns after shutdown.
 #[tokio::test(flavor = "current_thread", start_paused = true)]
-async fn shutdown_releases_unstarted_items_and_lets_started_ones_finish() {
-    let items = vec![item("done", 1), item("done", 1)];
-    let queue = FakeQueue::serving(items.clone());
-    let shutdown = CancellationToken::new();
-    shutdown.cancel();
-    let report = worker(&queue, policy())
-        .tick(&shutdown)
-        .await
-        .expect("tick");
-    assert_eq!((report.released, report.done), (2, 0));
-    let release = Finish::Release {
-        after: Duration::ZERO,
-    };
-    assert_eq!(
-        queue.finishes(),
-        vec![(items[0].id, release.clone()), (items[1].id, release)]
-    );
-
+async fn shutdown_lets_started_items_finish() {
     let items = vec![slow("done", 1, 1_000), slow("fail", 1, 2_000)];
     let queue = FakeQueue::serving(items.clone());
     let shutdown = CancellationToken::new();
