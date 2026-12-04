@@ -366,11 +366,13 @@ const LOCK: &str = "SET LOCAL lock_timeout = '5s';\n";
 
 /// Each case plants one change in a copy of the repository and runs the whole
 /// lint, so it also proves `lint()` dispatches every rule to the right files,
-/// on the right side of each exemption cutoff, with the right layout.
+/// on the right side of each exemption cutoff, with the right layout. Each
+/// rejected case uses the first enforced version, so raising a cutoff by one
+/// fails the test.
 #[test]
 fn lint_reports_planted_violations_and_honors_each_cutoff() {
     type Plant = fn(&Fixture);
-    let cases: [(&str, Plant, Option<&str>); 12] = [
+    let cases: [(&str, Plant, Option<&str>); 13] = [
         ("unchanged", |_| {}, None),
         (
             "function in 0104 is exempt",
@@ -383,16 +385,16 @@ fn lint_reports_planted_violations_and_honors_each_cutoff() {
             None,
         ),
         (
-            "trigger after 0104",
+            "trigger in 0105",
             |f| {
                 f.write(
-                    "migrations/9001_trigger.sql",
+                    "migrations/0105_planted_trigger.sql",
                     &format!(
                         "{LOCK}CREATE TRIGGER t AFTER INSERT ON events FOR EACH ROW EXECUTE FUNCTION f();\n"
                     ),
                 )
             },
-            Some("migrations/9001_trigger.sql:2: CREATE TRIGGER"),
+            Some("migrations/0105_planted_trigger.sql:2: CREATE TRIGGER"),
         ),
         (
             "data write in 0055 is exempt",
@@ -405,14 +407,14 @@ fn lint_reports_planted_violations_and_honors_each_cutoff() {
             None,
         ),
         (
-            "data write after 0055",
+            "data write in 0056",
             |f| {
                 f.write(
-                    "migrations/9002_write.sql",
+                    "migrations/0056_planted_write.sql",
                     &format!("{LOCK}UPDATE communities SET host = host;\n"),
                 )
             },
-            Some("migrations/9002_write.sql:2: UPDATE"),
+            Some("migrations/0056_planted_write.sql:2: UPDATE"),
         ),
         (
             "missing lock_timeout in 0066 is exempt",
@@ -420,9 +422,9 @@ fn lint_reports_planted_violations_and_honors_each_cutoff() {
             None,
         ),
         (
-            "missing lock_timeout after 0066",
-            |f| f.write("migrations/9003_no_lock.sql", "SELECT 1;\n"),
-            Some("migrations/9003_no_lock.sql: docs/database.md Rule 6"),
+            "missing lock_timeout in 0067",
+            |f| f.write("migrations/0067_planted_no_lock.sql", "SELECT 1;\n"),
+            Some("migrations/0067_planted_no_lock.sql: docs/database.md Rule 6"),
         ),
         (
             "missing lock_timeout in gateway 0006 is exempt",
@@ -435,14 +437,14 @@ fn lint_reports_planted_violations_and_honors_each_cutoff() {
             None,
         ),
         (
-            "missing lock_timeout after gateway 0006",
+            "missing lock_timeout in gateway 0007",
             |f| {
                 f.write(
-                    "crates/buzz-push-gateway/migrations/9000_no_lock.sql",
+                    "crates/buzz-push-gateway/migrations/0007_planted_no_lock.sql",
                     "SELECT 1;\n",
                 )
             },
-            Some("crates/buzz-push-gateway/migrations/9000_no_lock.sql: docs/database.md Rule 6"),
+            Some("crates/buzz-push-gateway/migrations/0007_planted_no_lock.sql: docs/database.md Rule 6"),
         ),
         (
             "CREATE EXTENSION in the relay manifest is allowed",
@@ -469,10 +471,22 @@ fn lint_reports_planted_violations_and_honors_each_cutoff() {
             |f| {
                 f.write(
                     "migrations/9004_widgets.sql",
-                    &format!("{LOCK}CREATE TABLE widgets (id UUID PRIMARY KEY);\n"),
+                    &format!("{LOCK}CREATE TABLE widgets (id UUID);\n"),
                 )
             },
             Some("migrations: widgets: every table not listed in _operator_global_tables"),
+        ),
+        (
+            "tenant key not led by community_id",
+            |f| {
+                f.write(
+                    "migrations/9005_gadgets.sql",
+                    &format!(
+                        "{LOCK}CREATE TABLE gadgets (community_id UUID NOT NULL, id UUID PRIMARY KEY);\n"
+                    ),
+                )
+            },
+            Some("migrations: gadgets: PrimaryKey constraint must lead with community_id"),
         ),
     ];
     for (index, (name, plant, expected)) in cases.into_iter().enumerate() {
