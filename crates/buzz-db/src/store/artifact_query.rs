@@ -9,6 +9,7 @@ use serde::Serialize;
 use sqlx::{pool::PoolConnection, Postgres, QueryBuilder, Row, Transaction};
 use uuid::Uuid;
 
+// scope-lint: manual: a prefix; every caller pushes predicates(), which filter on community_id
 const EVENT_COLUMNS: &str =
     "SELECT e.id,e.pubkey,e.created_at,e.kind,e.tags,e.content,e.sig,e.received_at,e.channel_id FROM events e ";
 
@@ -30,6 +31,7 @@ pub struct ArtifactSummary {
     cursor: Option<String>,
 }
 
+// scope-lint: manual: appends artifact_heads JOINs on a.community_id = e.community_id; push_scope binds e.community_id
 /// Own the visibility and tag rules for artifact queries and current-ID
 /// reads: the `query.view` join, then `push_scope` with the channels `#h`
 /// names.
@@ -69,6 +71,7 @@ pub(super) fn predicates(
     }
 }
 
+// scope-lint: manual: pushes WHERE e.community_id = <bound community>; channels and channel_members join on community_id
 /// Append the reader's permission scope and the exact tag predicates. A
 /// system channel, or an unlisted open channel the reader is not a member
 /// of, is readable only when `named_channels` names it (NIP-CL). This is the
@@ -93,6 +96,7 @@ fn push_scope(
     tag_predicates(qb, tags);
 }
 
+// scope-lint: manual: pushes tag tests on e.tags only; reads no table
 /// Apply exact artifact tag predicates after access is resolved.
 fn tag_predicates(qb: &mut QueryBuilder<Postgres>, tags: &[(String, Vec<String>)]) {
     for (name, values) in tags {
@@ -115,6 +119,7 @@ fn tag_predicates(qb: &mut QueryBuilder<Postgres>, tags: &[(String, Vec<String>)
     }
 }
 
+// scope-lint: manual: pushes a jsonb_array_elements subquery on e.tags; reads no table
 fn push_artifact_tag_value(qb: &mut QueryBuilder<Postgres>, name: &'static str) {
     qb.push("(SELECT tag->>1 FROM jsonb_array_elements(e.tags) tag WHERE tag->>0=")
         .push_bind(name)
@@ -181,6 +186,7 @@ impl ArtifactSnapshot {
         if self.done {
             return Ok(vec![]);
         }
+        // scope-lint: manual: push_scope() starts WHERE e.community_id = bind; join on community_id
         let mut qb = QueryBuilder::<Postgres>::new(
             "SELECT e.id,e.pubkey,e.created_at,e.kind,e.tags,e.content,e.sig,e.received_at,e.channel_id,a.artifact_id FROM events e ",
         );
@@ -228,6 +234,7 @@ impl Db {
             .execute(&mut *tx)
             .await?;
         let history = query.view == ArtifactView::History;
+        // scope-lint: manual: predicates() -> push_scope() starts WHERE e.community_id = bind
         let mut qb = QueryBuilder::<Postgres>::new("SELECT ");
         if history {
             push_artifact_tag_value(&mut qb, "d");
@@ -321,6 +328,7 @@ impl Db {
         sqlx::query("SET LOCAL statement_timeout='2s'")
             .execute(&mut *tx)
             .await?;
+        // scope-lint: manual: predicates() -> push_scope() starts WHERE e.community_id = bind
         let mut qb = QueryBuilder::<Postgres>::new(if count {
             "SELECT count(*) AS count FROM events e "
         } else {
@@ -356,6 +364,7 @@ impl Db {
     ) -> Result<Option<(StoredEvent, bool)>> {
         let community = scope.community_key()?;
         let mut connection = read_connection(self).await?;
+        // scope-lint: manual: push_scope() starts WHERE e.community_id = bind; join on community_id
         let mut qb = QueryBuilder::<Postgres>::new(
             "SELECT e.id,e.pubkey,e.created_at,e.kind,e.tags,e.content,e.sig,e.received_at,e.channel_id,a.deleted FROM events e ",
         );

@@ -48,6 +48,8 @@ jobs:
         run: just sqlx-boundary-check
       - name: Migration lint
         run: just migration-lint
+      - name: Scope lint
+        run: just scope-lint-check
 
   unit-tests:
     name: Unit Tests

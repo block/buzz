@@ -381,6 +381,7 @@ const PREFIX_RANK_WINDOW: i64 = 1000;
 /// one-character typeahead.
 const PREFIX_MIN_CHARS: i32 = 3;
 
+// scope-lint: manual: pushes a tsquery built from the bound text; reads no table
 /// `min_prefix_chars` applies to [`SearchMode::Prefix`] only; 0 disables it.
 fn push_tsquery(
     qb: &mut QueryBuilder<sqlx::Postgres>,
@@ -513,6 +514,7 @@ pub(crate) async fn search(pool: &PgPool, query: &SearchQuery) -> Result<SearchR
     let min_prefix_chars = if profile_only { 0 } else { PREFIX_MIN_CHARS };
     // One checkout for both statements, so a busy pool queues a search once.
     let mut conn = pool.acquire().await?;
+    // scope-lint: manual: builds a tsquery expression from bound text; reads no table
     let mut resolve: QueryBuilder<sqlx::Postgres> = QueryBuilder::new("SELECT (");
     push_tsquery(&mut resolve, query.mode, &search_text, min_prefix_chars);
     resolve.push(")::text");
@@ -526,6 +528,7 @@ pub(crate) async fn search(pool: &PgPool, query: &SearchQuery) -> Result<SearchR
         });
     };
 
+    // scope-lint: manual: events WHERE community_id bound; artifact_heads/users join on it
     let mut qb: QueryBuilder<sqlx::Postgres> = QueryBuilder::new(
         "SELECT id, kind, pubkey, channel_id, \
          EXTRACT(EPOCH FROM created_at)::bigint AS created_at_s, \
@@ -694,6 +697,7 @@ pub(crate) async fn search_profile_names(
     };
     let per_page = per_page.clamp(1, PROFILE_NAMES_PER_PAGE_MAX);
     let offset = ((page - 1) as i64) * (per_page as i64);
+    // scope-lint: manual: events, nip_fi_profile_heads and subselects each bind community_id
     let mut qb: QueryBuilder<sqlx::Postgres> = QueryBuilder::new("WITH search_query AS (SELECT ");
     push_tsquery(&mut qb, SearchMode::Prefix, &search_text, 0);
     qb.push(" AS query, ");
@@ -865,6 +869,7 @@ fn verified_names_tsv() -> String {
     format!("to_tsvector('simple', {names})")
 }
 
+// scope-lint: manual: pushes rank and tier expressions; reads no table
 /// Pushes `rank, created_at, tier` for one match over the `names` columns
 /// built by [`push_name_columns`] from the same `fields`.
 fn push_name_match(qb: &mut QueryBuilder<sqlx::Postgres>, fields: &[&str], created_at: &str) {
@@ -885,6 +890,7 @@ fn push_name_match(qb: &mut QueryBuilder<sqlx::Postgres>, fields: &[&str], creat
     qb.push(") AS tier");
 }
 
+// scope-lint: manual: pushes a LATERAL over the caller's fields row; reads no table
 /// Pushes the `names` lateral: the `simple` tsvector of `fields` and each
 /// field normalized for tiers ([`TIER_TEXT`]).
 fn push_name_columns(qb: &mut QueryBuilder<sqlx::Postgres>, fields: &[&str]) {

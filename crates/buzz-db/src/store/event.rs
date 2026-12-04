@@ -300,6 +300,7 @@ pub async fn huddle_started_links(
     parent_channel_ids: &[Uuid],
     ephemeral_channel_ids: &[Uuid],
 ) -> Result<Vec<(Uuid, Uuid, Vec<u8>)>> {
+    // scope-lint: manual: start.community_id = $1; channels joined on community_id
     if parent_channel_ids.is_empty() || ephemeral_channel_ids.is_empty() {
         return Ok(Vec::new());
     }
@@ -736,6 +737,7 @@ fn build_query_events_sql(
     range: Range,
     limit_val: i64,
 ) -> QueryBuilder<sqlx::Postgres> {
+    // scope-lint: manual: both branches bind e.community_id; helpers add only correlated filters
     let offset_val = q.offset.unwrap_or(0);
 
     let reference_tag_fence = reference_tag_fence(q);
@@ -756,6 +758,7 @@ fn build_query_events_sql(
         push_mention_join(&mut b, q, p_hex, range);
         b
     } else {
+        // scope-lint: manual: binds community_id on events; the per-channel lateral reads only unnest
         let mut b = QueryBuilder::new(if reference_tag_fence {
             "WITH m AS MATERIALIZED ("
         } else {
@@ -810,6 +813,7 @@ fn build_query_events_sql(
     qb
 }
 
+// scope-lint: manual: pushes tests on the caller's events row; the artifact_heads subquery joins on community_id
 /// AND every [`EventQuery`] predicate except the community, the `deleted_at`
 /// test, the channel scope (`push_channel_scope`) and the `#p` join, on
 /// columns qualified by `col_prefix` (`""` or `"e."`).
@@ -1011,6 +1015,7 @@ async fn is_recorded_reply(
     id: &[u8],
     deadline: ReadDeadline,
 ) -> Result<bool> {
+    // scope-lint: manual: tm.community_id = bind; events joined on community_id
     let mut qb = QueryBuilder::new(
         "SELECT tm.root_event_id IS NOT NULL AS has_root, e.tags FROM thread_metadata tm \
          LEFT JOIN events e ON e.community_id = tm.community_id \
@@ -1045,6 +1050,7 @@ async fn is_recorded_reply(
 /// every query predicate (the `#e` match included) before `LIMIT`. The page
 /// is a subset of the generic read's, in the same order.
 fn build_thread_reply_sql(q: &EventQuery, root: Vec<u8>) -> QueryBuilder<sqlx::Postgres> {
+    // scope-lint: manual: tm.community_id = bind; events lateral joined on community_id
     let mut qb = QueryBuilder::new(
         "SELECT e.id, e.pubkey, e.created_at, e.kind, e.tags, e.content, e.sig, e.received_at, \
          e.channel_id FROM thread_metadata tm \
@@ -1112,6 +1118,7 @@ fn per_channel_scope(q: &EventQuery) -> Option<&[Uuid]> {
     eligible.then_some(ids)
 }
 
+// scope-lint: manual: pushes e.community_id = and m.community_id = the bound community
 /// `#p` reads join `event_mentions` by the full event key, including
 /// `created_at`: mention rows copy the event's `created_at` at insert, so the
 /// equality is exact and turns each joined row into one primary-key probe on
@@ -1340,6 +1347,7 @@ pub(crate) async fn fetch_with_read_deadline(
     Ok(rows)
 }
 
+// scope-lint: manual: pushes tag tests on the caller's row; reads no table
 /// Match a tag whose first element is `name` and whose second is any of
 /// `values` (NIP-01), as one parenthesized predicate.
 ///
@@ -1386,6 +1394,7 @@ fn plans_with_bound_values(q: &EventQuery) -> bool {
         || q.d_tags.as_ref().is_some_and(|ds| !ds.is_empty())
 }
 
+// scope-lint: manual: pushes a d_tag test only; reads no table
 /// AND the NIP-33 `d` match: one value, or any of [`EventQuery::d_tags`] as
 /// one array bind, so the number of values does not change the SQL text.
 fn push_d_tag_filter(qb: &mut QueryBuilder<sqlx::Postgres>, col_prefix: &str, q: &EventQuery) {
@@ -1401,6 +1410,7 @@ fn push_d_tag_filter(qb: &mut QueryBuilder<sqlx::Postgres>, col_prefix: &str, q:
     }
 }
 
+// scope-lint: manual: pushes tag tests through push_exact_tag_match; reads no table
 /// AND one [`push_exact_tag_match`] per non-empty [`EventQuery::tag_values`]
 /// entry, so entries are ANDed and values within an entry are ORed.
 fn push_tag_value_filters(
@@ -1417,6 +1427,7 @@ fn push_tag_value_filters(
     }
 }
 
+// scope-lint: manual: pushes a channel_id test only; reads no table
 /// AND the [`EventQuery::channel_ids`] scope, before `LIMIT`. Access-scope
 /// queries retain channel-less global events; explicit multi-value `#h`
 /// filters do not.
@@ -1449,6 +1460,7 @@ fn push_channel_scope(qb: &mut QueryBuilder<sqlx::Postgres>, col_prefix: &str, q
         .push("))");
 }
 
+// scope-lint: manual: pushes kind and tag tests on the caller's row; reads no table
 /// Return only membership notices whose channel type the query may see
 /// (NIP-CL), as [`buzz_core::filter::notice_visible`] does in `filters_match`:
 /// `AND (kind NOT IN (44100, 44101) OR <type tag in visible types>
@@ -1497,6 +1509,7 @@ fn push_notice_visibility(qb: &mut QueryBuilder<sqlx::Postgres>, col_prefix: &st
     qb.push(")");
 }
 
+// scope-lint: manual: pushes kind and tag tests on the caller's row; reads no table
 /// Match `#d` on artifact rows before `LIMIT` while leaving other kinds to the
 /// caller's post-filter: `(kind NOT IN (artifact kinds) OR <exact d match>)`.
 fn push_artifact_d_tag_predicate(
@@ -1620,6 +1633,7 @@ pub(crate) async fn count_events_on(
 
 /// SQL for [`count_events_on`], after its match-nothing early returns.
 fn count_events_sql(q: &EventQuery) -> QueryBuilder<sqlx::Postgres> {
+    // scope-lint: manual: both branches bind events.community_id; mention join binds it too
     let mut qb: QueryBuilder<sqlx::Postgres> = if let Some(ref p_hex) = q.p_tag_hex {
         let mut b = QueryBuilder::new(
             "SELECT COUNT(*) as cnt FROM events e \
@@ -1628,6 +1642,7 @@ fn count_events_sql(q: &EventQuery) -> QueryBuilder<sqlx::Postgres> {
         push_mention_join(&mut b, q, p_hex, Range::All);
         b
     } else {
+        // scope-lint: manual: counts events WHERE community_id = the bound community
         let mut b = QueryBuilder::new("SELECT COUNT(*) as cnt FROM events WHERE community_id = ");
         b.push_bind(q.community_id.as_uuid());
         b.push(" AND deleted_at IS NULL");
@@ -1772,6 +1787,7 @@ pub async fn get_last_message_at_bulk(
     community_id: CommunityId,
     channel_ids: &[uuid::Uuid],
 ) -> Result<std::collections::HashMap<uuid::Uuid, DateTime<Utc>>> {
+    // scope-lint: manual: events WHERE community_id = bind
     if channel_ids.is_empty() {
         return Ok(std::collections::HashMap::new());
     }
@@ -1959,6 +1975,7 @@ pub(crate) async fn get_events_by_ids_on(
     community_id: CommunityId,
     ids: &[&[u8]],
 ) -> Result<Vec<StoredEvent>> {
+    // scope-lint: manual: events WHERE community_id = bind
     if ids.is_empty() {
         return Ok(vec![]);
     }

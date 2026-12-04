@@ -535,6 +535,31 @@ values, MUST be handled safely by the old one. This means ignoring them,
 leaving them for the new release, or failing closed. The old release MUST NOT
 misinterpret them.
 
+### 8. Every tenant statement filters on `community_id`
+
+A statement that reads or writes a tenant table (the deletion catalog lists
+them) MUST filter on `community_id`. `just scope-lint-check` checks every
+statement in `crates/buzz-db` and runs in CI. See
+[crates/buzz-scope-lint](../crates/buzz-scope-lint/src/lib.rs) for the rules.
+
+The lint fails closed: it passes a statement only when it can prove the
+filter. A store call whose first statement is `scope.fleet_key()?;` takes
+`Scope::Fleet` and may work across communities. Any other
+statement the lint cannot pass needs a comment with a reason:
+
+- `// scope-lint: fleet: <reason>` for cross-community work in a function that
+  takes no `Scope`, such as a background sweep.
+- `// scope-lint: manual: <reason>` for SQL built at run time, text the lint
+  cannot parse, or a filter it cannot prove, after checking by hand that it
+  filters on `community_id`. Inside a function body or above a function, a
+  `manual` comment covers only SQL the lint cannot check, and only the first
+  dynamic site after it, so a checkable statement or a second builder added
+  later is still checked. Call `sqlx` query functions by their full path
+  (`sqlx::query`); the lint fails a `use` that imports one. The
+  text a `sqlx` call sends is SQL as a whole when it resolves to static text (a
+  literal, an `include_str!` file, a `concat!` of literals, a const, or a `let`
+  of one); any other argument is a dynamic site.
+
 ## Review checklist
 
 A PR that touches the schema or a schema-dependent query states in its

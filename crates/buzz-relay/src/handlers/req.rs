@@ -183,7 +183,7 @@ pub async fn handle_admitted_req(
         &pubkey_bytes,
         &filters,
         &accessible_channels,
-        Some(&cached_access),
+        &cached_access,
         token_channel_ids.as_deref(),
     )
     .await

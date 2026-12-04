@@ -31,6 +31,7 @@ pub(crate) fn edit_target(alias: &str) -> String {
 }
 
 pub(super) fn latest_message_edit_sql() -> String {
+    // scope-lint: manual: events WHERE e.community_id=$1; only edit_target() is formatted
     format!("SELECT e.* FROM events e WHERE e.community_id=$1 AND e.channel_id=$2 AND e.kind=40003 AND e.deleted_at IS NULL AND {}=$3 ORDER BY e.created_at DESC,e.id DESC LIMIT 1", edit_target("e"))
 }
 
@@ -80,6 +81,7 @@ impl Db {
         // get_readable_named_only_channels}.
         // The channel is explicitly named by this read, so open unlisted and
         // named-only channels follow the normal explicit-channel read policy.
+        // scope-lint: manual: events/channels/channel_members all filtered by community_id = $1
         let original_sql = format!("SELECT e.* FROM events e JOIN channels c ON c.community_id=e.community_id AND c.id=e.channel_id WHERE e.community_id=$1 AND e.channel_id=$2 AND e.id=$3 AND e.kind IN ({}) AND e.deleted_at IS NULL AND c.deleted_at IS NULL AND (c.visibility='open' OR EXISTS (SELECT 1 FROM channel_members cm WHERE cm.community_id=c.community_id AND cm.channel_id=c.id AND cm.pubkey=$4 AND cm.removed_at IS NULL))", edit_governed_kinds_sql());
         let original = sqlx::query(sqlx::AssertSqlSafe(original_sql))
             .bind(community.as_uuid())
@@ -96,6 +98,7 @@ impl Db {
             .ok_or_else(|| DbError::InvalidData("unreadable original message row".into()))?
             .event;
         let sql = latest_message_edit_sql();
+        // scope-lint: manual: latest_message_edit_sql reads events WHERE e.community_id=$1
         let edit = sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(community.as_uuid())
             .bind(channel)
@@ -148,6 +151,7 @@ impl Db {
             crate::observability::WriterOperation::EventWrite,
         )
         .await?;
+        // scope-lint: manual: INSERT writes community_id = $1 from the scope
         sqlx::query("INSERT INTO media_publications (community_id,sha256) SELECT $1, unnest($2::text[]) ON CONFLICT DO NOTHING")
             .bind(community.as_uuid()).bind(hashes).execute(tx.conn()).await?;
         tx.commit().await?;
@@ -308,6 +312,7 @@ pub(super) fn media_reference_query(
     probe: usize,
     readable_only: bool,
 ) -> QueryBuilder<Postgres> {
+    // scope-lint: manual: outer events WHERE e.community_id = bound; subqueries join on community_id
     let mut query = QueryBuilder::<Postgres>::new("");
     query.push("SELECT id,pubkey,created_at,kind,tags,content,sig,received_at,channel_id,");
     query.push(if readable_only { "true" } else { "false" });

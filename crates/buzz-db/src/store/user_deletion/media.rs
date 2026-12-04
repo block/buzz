@@ -23,6 +23,7 @@ fn decode_key(key: &str) -> Result<Vec<u8>> {
         .map_err(|error| DbError::InvalidData(error.to_string()))
 }
 
+// scope-lint: fleet: user media cleanup reads the user's uploads in every community
 const CANDIDATES_SQL: &str = r#"WITH candidates AS MATERIALIZED (SELECT sha256 FROM (
                 SELECT sha256 COLLATE "C" AS sha256 FROM media_uploaders
                 WHERE pubkey = ANY($1::bytea[])
