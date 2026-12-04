@@ -271,7 +271,6 @@ class ChannelMessagesNotifier extends Notifier<AsyncValue<List<NostrEvent>>>
       _deletionOwnerQueue.pause();
       _summaryRefreshes.pause();
       _clearPendingLiveEvents();
-      _summaryListeners.clear();
       _clearSubscription();
     });
 

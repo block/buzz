@@ -7086,6 +7086,13 @@ void main() {
             _summary(rootId: threadIdOtherRoot, replyCount: 1, createdAt: 15),
             _bounds(),
           ],
+          [
+            _event(id: 'reconnect-marker', createdAt: 55),
+            _event(id: threadIdOtherRoot, createdAt: 11),
+            _event(id: threadIdRoot, createdAt: 10),
+            _summary(rootId: threadIdOtherRoot, replyCount: 3, createdAt: 50),
+            _bounds(),
+          ],
         ],
       );
       final container = _buildContainer(session);
@@ -7093,8 +7100,19 @@ void main() {
 
       var messagePublishes = 0;
       var summaryPublishes = 0;
-      container.listen(channelMessagesProvider(_channelId), (_, _) {
+      final initialLoaded = Completer<void>();
+      final reconnectedLoaded = Completer<void>();
+      container.listen(channelMessagesProvider(_channelId), (_, next) {
         messagePublishes++;
+        final events = next.value;
+        if (events != null && !initialLoaded.isCompleted) {
+          initialLoaded.complete();
+        }
+        if (events != null &&
+            events.any((e) => e.id == 'reconnect-marker') &&
+            !reconnectedLoaded.isCompleted) {
+          reconnectedLoaded.complete();
+        }
       });
       container.listen(
         channelThreadSummariesProvider((
@@ -7105,7 +7123,8 @@ void main() {
           summaryPublishes++;
         },
       );
-      await _pumpEventQueue();
+      await session.subscribed;
+      await initialLoaded.future;
       messagePublishes = 0;
       summaryPublishes = 0;
 
@@ -7186,6 +7205,34 @@ void main() {
       )[threadIdOtherRoot];
       expect(summary?.replyCount, 3);
       expect(summary?.descendantCount, 3);
+
+      // Step 4: after a reconnect rebuild of channelMessagesProvider,
+      // channelThreadSummariesProvider keeps receiving live 39005 updates.
+      session.setConnected(false);
+      session.setConnected(true);
+      await reconnectedLoaded.future;
+      messagePublishes = 0;
+      summaryPublishes = 0;
+      session.emit(
+        _summary(
+          rootId: threadIdOtherRoot,
+          replyCount: 4,
+          descendantCount: 4,
+          createdAt: 60,
+        ),
+      );
+      await Future<void>.microtask(() {});
+      expect(messagePublishes, 0);
+      expect(summaryPublishes, 1);
+      expect(notifier.threadSummaries[threadIdOtherRoot]?.replyCount, 4);
+      final afterReconnectSummary = container.read(
+        channelThreadSummariesProvider((
+          channelId: _channelId,
+          personal: false,
+        )),
+      )[threadIdOtherRoot];
+      expect(afterReconnectSummary?.replyCount, 4);
+      expect(afterReconnectSummary?.descendantCount, 4);
     },
   );
 }

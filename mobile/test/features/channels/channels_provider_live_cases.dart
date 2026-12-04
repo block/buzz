@@ -422,8 +422,8 @@ void _liveSubscriptionTests() {
       });
 
       await container.read(channelsProvider.future);
-      await _waitUntil(() => session.activeChannels.contains(_channelA));
-      await _settle();
+      await container.read(channelsProvider.notifier).waitForUnreadCatchUp();
+      expect(session.activeChannels, contains(_channelA));
       publications = 0;
 
       // Live reaction in a joined channel is a no-op for channelsProvider.

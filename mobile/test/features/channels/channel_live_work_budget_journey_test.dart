@@ -35,6 +35,7 @@ typedef _BurstCase = ({
   String name,
   List<NostrEvent> Function() buildEvents,
   int maxTimelinePublishes,
+  int minChannelsPublishes,
   int? maxChannelsPublishes,
   int maxComposeBuilds,
   bool expectUnchangedTimelineIdentity,
@@ -182,22 +183,37 @@ void main() {
     final container = ProviderScope.containerOf(
       tester.element(find.byType(ChannelDetailPage)),
     );
-    // Ensure channelsProvider is settled and subscribed to live events.
+    // Ensure channelsProvider is settled and both live subscriptions are open.
     await container.read(channelsProvider.future);
-    await tester.pump(const Duration(milliseconds: 50));
+    await container.read(channelsProvider.notifier).waitForUnreadCatchUp();
     await tester.pumpAndSettle();
 
-    // Stamp live bursts strictly at or after the max live `since` filter so
-    // both channelMessagesProvider and channelsProvider receive every event.
+    // Derive live burst timestamps strictly from established REQ `since`
+    // values (no wall-clock reads) and verify both expected live subscriptions
+    // are active before any burst runs.
+    final liveFilters = relay.reqs
+        .expand((req) => req.skip(2).cast<Map<String, dynamic>>())
+        .where((filter) => filter['since'] is int)
+        .toList();
+    bool coversChannel(Map<String, dynamic> filter, String channelId) {
+      final channels = filter['#h'];
+      return channels is List && channels.contains(channelId);
+    }
+
+    expect(
+      liveFilters.where((filter) => coversChannel(filter, _channelId)),
+      isNotEmpty,
+      reason: 'active channel live REQ must be established before bursts',
+    );
+    expect(
+      liveFilters.where((filter) => coversChannel(filter, _otherChannelId)),
+      isNotEmpty,
+      reason: 'other-channel live REQ must be established before bursts',
+    );
     var liveTs =
-        relay.reqs
-            .expand((req) => req.skip(2).cast<Map<String, dynamic>>())
-            .map((filter) => filter['since'] as int?)
-            .whereType<int>()
-            .fold<int>(
-              DateTime.now().millisecondsSinceEpoch ~/ 1000,
-              (maxTs, ts) => ts > maxTs ? ts : maxTs,
-            ) +
+        liveFilters
+            .map((filter) => filter['since'] as int)
+            .reduce((maxTs, ts) => ts > maxTs ? ts : maxTs) +
         10;
 
     var timelinePublishes = 0;
@@ -227,6 +243,7 @@ void main() {
     };
 
     final burstMessages = <NostrEvent>[];
+    late int otherLastTs;
     final cases = <_BurstCase>[
       (
         name: 'reactions burst',
@@ -248,6 +265,7 @@ void main() {
           return events;
         },
         maxTimelinePublishes: 1,
+        minChannelsPublishes: 0,
         maxChannelsPublishes: 0,
         maxComposeBuilds: 1,
         expectUnchangedTimelineIdentity: false,
@@ -274,6 +292,7 @@ void main() {
           return events;
         },
         maxTimelinePublishes: 1,
+        minChannelsPublishes: 0,
         maxChannelsPublishes: 0,
         maxComposeBuilds: 2,
         expectUnchangedTimelineIdentity: false,
@@ -307,6 +326,7 @@ void main() {
           return events;
         },
         maxTimelinePublishes: 1,
+        minChannelsPublishes: 0,
         maxChannelsPublishes: null,
         maxComposeBuilds: 1,
         expectUnchangedTimelineIdentity: false,
@@ -331,6 +351,7 @@ void main() {
           return events;
         },
         maxTimelinePublishes: 0,
+        minChannelsPublishes: 0,
         maxChannelsPublishes: 0,
         maxComposeBuilds: 1,
         expectUnchangedTimelineIdentity: true,
@@ -360,6 +381,7 @@ void main() {
           return events;
         },
         maxTimelinePublishes: 1,
+        minChannelsPublishes: 0,
         maxChannelsPublishes: null,
         maxComposeBuilds: 1,
         expectUnchangedTimelineIdentity: false,
@@ -383,6 +405,7 @@ void main() {
           return burstMessages;
         },
         maxTimelinePublishes: 1,
+        minChannelsPublishes: 1,
         maxChannelsPublishes: null,
         maxComposeBuilds: 1,
         expectUnchangedTimelineIdentity: false,
@@ -403,20 +426,48 @@ void main() {
                 author: alice,
               ),
           ];
+          otherLastTs = liveTs + 7;
           liveTs += 20;
           return events;
         },
         maxTimelinePublishes: 0,
+        minChannelsPublishes: 1,
         maxChannelsPublishes: null,
         maxComposeBuilds: 0,
         expectUnchangedTimelineIdentity: true,
         expectUntouchedRowReuse: false,
-        verifyVisible: null,
+        verifyVisible: (_) {
+          final otherChannel = container
+              .read(channelsProvider)
+              .value!
+              .firstWhere((channel) => channel.id == _otherChannelId);
+          expect(
+            otherChannel.lastMessageAt,
+            DateTime.fromMillisecondsSinceEpoch(
+              otherLastTs * 1000,
+              isUtc: true,
+            ),
+            reason:
+                'other-channel burst must advance lastMessageAt before '
+                'asserting zero composer rebuilds',
+          );
+          expect(
+            container
+                .read(channelsProvider.notifier)
+                .activityFor(_otherChannelId)
+                .at,
+            isNotNull,
+            reason:
+                'other-channel burst must advance channel activity before '
+                'asserting zero composer rebuilds',
+          );
+        },
       ),
       (
         name: 'duplicate message re-delivery burst',
         buildEvents: () => List<NostrEvent>.of(burstMessages.take(8)),
         maxTimelinePublishes: 0,
+        minChannelsPublishes: 0,
         maxChannelsPublishes: 0,
         maxComposeBuilds: 0,
         expectUnchangedTimelineIdentity: true,
@@ -467,6 +518,13 @@ void main() {
         lessThanOrEqualTo(scenario.maxTimelinePublishes),
         reason: '${scenario.name}: timeline publishes per flush',
       );
+      if (scenario.minChannelsPublishes > 0) {
+        expect(
+          channelsPublishes,
+          greaterThanOrEqualTo(scenario.minChannelsPublishes),
+          reason: '${scenario.name}: channelsProvider must observe delivery',
+        );
+      }
       if (scenario.maxChannelsPublishes != null) {
         expect(
           channelsPublishes,
