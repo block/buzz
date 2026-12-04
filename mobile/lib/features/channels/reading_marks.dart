@@ -127,9 +127,10 @@ Map<String, int> readingMarks({
 /// the `onCatchUp` for [readingMarks], which ends every mark the catch-up
 /// scope covers even when no frontier moves. A row already shown at the
 /// previous dwell, as when it was marked unread in place, keeps its mark;
-/// that guard resets whenever the page stops being [active]. Pages pass
-/// whether they are shown, so a sheet over one keeps the guard and an opaque
-/// route resets it. Android's non-opaque full-screen routes keep it too.
+/// that guard resets whenever the page stops being [active]. Pages stay
+/// active while they are current and in front, and while their own message
+/// actions sheet is open, so a mark unread made from that sheet holds; any
+/// other route over the page resets the guard.
 void Function(String scope) Function(Iterable<TimelineMessage> visible)
 useClearsCoveredUnread(WidgetRef ref, {required bool active}) {
   final previous = useRef<Set<String>>(const {});
