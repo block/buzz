@@ -699,6 +699,7 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
 
     let workflow_config = buzz_workflow::WorkflowConfig {
         agent_mentions: config.workflow_agent_mentions,
+        allow_http_webhooks: config.workflow_allow_http_webhooks,
         ..Default::default()
     };
     let workflow_engine = Arc::new(WorkflowEngine::new(db.clone(), workflow_config));

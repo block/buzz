@@ -69,6 +69,8 @@ pub struct WorkflowConfig {
     pub default_timeout_secs: u64,
     /// Which workflow runs may direct agents. Default: [`AgentMentions::Any`].
     pub agent_mentions: AgentMentions,
+    /// Permit plain HTTP for outbound workflow webhooks. Defaults to false.
+    pub allow_http_webhooks: bool,
 }
 
 /// Which workflow runs' messages carry agent-directing `buzz:workflow-mention`
@@ -102,6 +104,7 @@ impl Default for WorkflowConfig {
             max_concurrent: 100,
             default_timeout_secs: 300,
             agent_mentions: AgentMentions::Any,
+            allow_http_webhooks: false,
         }
     }
 }
@@ -1681,6 +1684,7 @@ steps:
             max_concurrent: 50,
             default_timeout_secs: 600,
             agent_mentions: AgentMentions::Owner,
+            allow_http_webhooks: true,
         };
         assert_eq!(cfg.max_concurrent, 50);
         assert_eq!(cfg.default_timeout_secs, 600);
