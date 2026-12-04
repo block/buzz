@@ -3,7 +3,22 @@ use super::*;
 
 #[tokio::test]
 #[ignore = "requires Postgres"]
-async fn direct_link_and_invite_claim_keep_the_first_personal_owner() {
+async fn direct_link_preserves_owner_after_conflicting_invite_claim() {
+    assert_first_personal_owner_wins(FirstOwner::Direct).await;
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn invite_claim_preserves_owner_after_conflicting_direct_link() {
+    assert_first_personal_owner_wins(FirstOwner::Invite).await;
+}
+
+enum FirstOwner {
+    Direct,
+    Invite,
+}
+
+async fn assert_first_personal_owner_wins(first: FirstOwner) {
     let pool = postgres_tests::setup_pool().await;
     let community = postgres_tests::make_test_community(&pool).await;
     let agent = postgres_tests::test_pubkey();
@@ -29,8 +44,9 @@ async fn direct_link_and_invite_claim_keep_the_first_personal_owner() {
     .unwrap();
     let hash = hash_v2_code(&invite.code);
     let relay_keys = nostr::Keys::generate();
-    let (direct, claim) = tokio::join!(
-        crate::user::set_agent_owner(&pool, community, &agent_bytes, &direct_owner_bytes),
+    let link_owner =
+        || crate::user::set_agent_owner(&pool, community, &agent_bytes, &direct_owner_bytes);
+    let claim_invite = || {
         claim_relay_invite_with_owner(
             &pool,
             community,
@@ -39,33 +55,26 @@ async fn direct_link_and_invite_claim_keep_the_first_personal_owner() {
             None,
             Some(&invite_owner),
             &relay_keys,
-        ),
-    );
-
-    let (winner, loser, uses) = if direct.expect("direct owner write") {
-        assert!(matches!(claim, Err(crate::DbError::InviteOwnerMismatch)));
-        (&direct_owner, &invite_owner, 0)
-    } else {
-        let claim = claim.expect("invite claim");
-        assert!(matches!(claim.outcome.outcome, ClaimOutcome::Joined { .. }));
-        assert!(claim.outcome.owner_link_created);
-        (&invite_owner, &direct_owner, 1)
+        )
     };
 
-    let conflicting_claim = claim_relay_invite_with_owner(
-        &pool,
-        community,
-        &hash,
-        &agent,
-        None,
-        Some(loser),
-        &relay_keys,
-    )
-    .await;
-    assert!(matches!(
-        conflicting_claim,
-        Err(crate::DbError::InviteOwnerMismatch)
-    ));
+    let (winner, uses) = match first {
+        FirstOwner::Direct => {
+            assert!(link_owner().await.expect("direct owner write"));
+            assert!(matches!(
+                claim_invite().await,
+                Err(crate::DbError::InviteOwnerMismatch)
+            ));
+            (&direct_owner, 0)
+        }
+        FirstOwner::Invite => {
+            let claim = claim_invite().await.expect("invite claim");
+            assert!(matches!(claim.outcome.outcome, ClaimOutcome::Joined { .. }));
+            assert!(claim.outcome.owner_link_created);
+            assert!(!link_owner().await.expect("conflicting direct owner write"));
+            (&invite_owner, 1)
+        }
+    };
     assert_eq!(
         postgres_tests::use_count(&pool, community, invite.invite_id).await,
         uses
