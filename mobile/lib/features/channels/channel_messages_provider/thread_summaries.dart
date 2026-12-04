@@ -142,16 +142,29 @@ extension _ThreadSummaryState on ChannelMessagesNotifier {
     _clearDeletionUncertainty(root, version);
   }
 
-  Iterable<NostrEvent> _visibleNestedRows(String root) =>
-      (_lastKnownMessages ?? const <NostrEvent>[]).where(
-        (event) =>
-            event.threadReference.rootId == root &&
-            event.threadReference.parentId != null &&
-            event.tags.any(
-              (tag) => tag.length > 1 && tag[0] == 'broadcast' && tag[1] == '1',
-            ) &&
-            _isVisibleRoot(event.id),
+  Iterable<NostrEvent> _visibleNestedRows(String root) {
+    bool nested(NostrEvent event) =>
+        event.threadReference.rootId == root &&
+        event.threadReference.parentId != null &&
+        event.tags.any(
+          (tag) => tag.length > 1 && tag[0] == 'broadcast' && tag[1] == '1',
+        ) &&
+        _isVisibleRoot(event.id);
+    final rows = (_lastKnownMessages ?? const <NostrEvent>[])
+        .where(nested)
+        .toList();
+    // A coalesced batch flattens the window once, at its end. Until then the
+    // rows it has merged are only in the overlay.
+    if (_flushingLiveEvents && _usingChannelWindow) {
+      final ids = {for (final row in rows) row.id};
+      rows.addAll(
+        _windowStore.liveOverlay.where(
+          (event) => nested(event) && ids.add(event.id),
+        ),
       );
+    }
+    return rows;
+  }
 
   void _reconcileNestedThreadSummaries(
     String root,
@@ -317,6 +330,7 @@ extension _ThreadSummaryState on ChannelMessagesNotifier {
       _overflowFloors.remove(_overflowFloors.keys.first);
     }
     _summaryRefreshes.enqueue(root);
+    if (_suppressSummaryNotify) _deferredSummaryNotify = true;
   }
 
   Future<void> _refreshOverflowSummary(String root, {int attempt = 0}) async {

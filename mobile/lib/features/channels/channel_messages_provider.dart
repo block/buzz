@@ -1013,6 +1013,7 @@ class ChannelMessagesNotifier extends Notifier<AsyncValue<List<NostrEvent>>>
       if (root != null &&
           cachedThreadReplyIds(root).length >= _maxCachedRepliesPerRoot) {
         _queueOverflowSummary(root);
+        _notifySummaryListeners();
       }
     }
   }
