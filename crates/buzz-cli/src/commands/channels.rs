@@ -1947,6 +1947,15 @@ fn collect_member_pubkeys(
     Ok(out)
 }
 
+/// The hex pubkeys in one list of a relay `members:` report.
+fn report_names(list: &serde_json::Value) -> Vec<String> {
+    list.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str().map(String::from))
+        .collect()
+}
+
 /// The combined report of a multi-person `channels add-member` run.
 #[derive(Default)]
 struct AddMembersReport {
@@ -1979,7 +1988,28 @@ impl AddMembersReport {
                 return true;
             }
             Err(error) => {
-                self.fail(chunk, error.to_string());
+                // A relay refuses an event naming several people when none of
+                // them may be added, with the same per-person report an
+                // accepted one carries. Nothing was stored.
+                let refused = match &error {
+                    CliError::Relay { status: 400, body } => body
+                        .strip_prefix("invalid: members: ")
+                        .and_then(|m| serde_json::from_str::<serde_json::Value>(m).ok()),
+                    _ => None,
+                };
+                let Some(members) = refused else {
+                    self.fail(chunk, error.to_string());
+                    return true;
+                };
+                let reported = self.reject(&members);
+                let rest: Vec<String> = chunk
+                    .iter()
+                    .filter(|p| !reported.contains(*p))
+                    .cloned()
+                    .collect();
+                if !rest.is_empty() {
+                    self.fail(&rest, error.to_string());
+                }
                 return true;
             }
         };
@@ -2004,30 +2034,30 @@ impl AddMembersReport {
             self.unknown.extend_from_slice(chunk);
             return message.starts_with("duplicate:");
         };
-        let mut reported = HashSet::new();
-        let names = |v: &serde_json::Value| {
-            v.as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|v| v.as_str().map(String::from))
-                .collect::<Vec<_>>()
-        };
+        let mut reported = self.reject(&members);
         for (key, list) in [
             ("added", &mut self.added),
             ("updated", &mut self.updated),
             ("already_member", &mut self.already_member),
         ] {
-            let found = names(&members[key]);
+            let found = report_names(&members[key]);
             reported.extend(found.iter().cloned());
             list.extend(found);
-        }
-        for rejected in members["rejected"].as_array().into_iter().flatten() {
-            reported.extend(names(&rejected["pubkeys"]));
-            self.rejected.push(rejected.clone());
         }
         self.unknown
             .extend(chunk.iter().filter(|p| !reported.contains(*p)).cloned());
         true
+    }
+
+    /// Fold in a `members:` report's `rejected` groups, returning the people
+    /// they name.
+    fn reject(&mut self, members: &serde_json::Value) -> HashSet<String> {
+        let mut reported = HashSet::new();
+        for rejected in members["rejected"].as_array().into_iter().flatten() {
+            reported.extend(report_names(&rejected["pubkeys"]));
+            self.rejected.push(rejected.clone());
+        }
+        reported
     }
 
     fn fail(&mut self, chunk: &[String], error: String) {
@@ -5529,6 +5559,35 @@ mod add_members_tests {
                 "failed": [{ "error": "relay error 403: denied", "pubkeys": [pk(4), pk(5)] }],
             })
         );
+    }
+
+    /// When nobody in a multi-person chunk may be added, the relay refuses the
+    /// event with the same per-person `members:` report an accepted one
+    /// carries. Those people are rejected, with their reasons, not failed.
+    #[test]
+    fn a_chunk_refused_for_everyone_reports_each_rejection() {
+        let mut report = AddMembersReport::default();
+        let reasons = json!({
+            "rejected": [
+                { "reason": "archived", "pubkeys": [pk(1)] },
+                { "reason": "policy:nobody", "pubkeys": [pk(2)] },
+            ],
+        });
+        report.record(
+            &[pk(1), pk(2), pk(3)],
+            Err(CliError::Relay {
+                status: 400,
+                body: format!("invalid: members: {reasons}"),
+            }),
+        );
+        let out = report.to_json();
+        assert_eq!(out["status"], "partial");
+        assert_eq!(out["rejected"], reasons["rejected"]);
+        // A refused event stores nothing: anyone the report leaves out was
+        // not added either.
+        assert_eq!(out["failed"].as_array().unwrap().len(), 1);
+        assert_eq!(out["failed"][0]["pubkeys"], json!([pk(3)]));
+        assert_eq!(out["unknown"], json!([]));
     }
 
     #[test]
