@@ -592,6 +592,7 @@ pub async fn handle_admitted_req(
                 if filter_can_match_shared_gated_kinds(filter) {
                     params.shared_gated_reader = Some(pubkey_bytes.clone());
                 }
+                params.author_only_reader = Some(pubkey_bytes.clone());
                 (idx, per_filter_channel, params)
             })
             .collect();

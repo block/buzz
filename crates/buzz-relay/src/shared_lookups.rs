@@ -85,6 +85,8 @@ pub(crate) fn lookup_key(query: &EventQuery) -> Option<LookupKey> {
         channel_ids_include_global,
         max_limit,
         shared_gated_reader,
+        // Unread: author-only kinds are never shareable (`latest_state_global`).
+        author_only_reader: _,
         notice_channel_types,
         exact_match,
     } = query;
@@ -110,6 +112,7 @@ pub(crate) fn lookup_key(query: &EventQuery) -> Option<LookupKey> {
     let latest_state_global = |kind: &i32| {
         u32::try_from(*kind).is_ok_and(|kind| {
             crate::handlers::ingest::is_global_only_kind(kind)
+                && !buzz_core::kind::AUTHOR_ONLY_KINDS.contains(&kind)
                 && (buzz_core::kind::is_replaceable(kind)
                     || buzz_core::kind::is_parameterized_replaceable(kind))
         })
@@ -304,7 +307,7 @@ mod tests {
     #[test]
     fn only_latest_state_author_lookups_share() {
         type Edit = fn(&mut EventQuery);
-        let cases: [(&str, Edit, bool); 22] = [
+        let cases: [(&str, Edit, bool); 23] = [
             ("profile of one member", |_| {}, true),
             (
                 "profiles of several members",
@@ -394,6 +397,11 @@ mod tests {
                 false,
             ),
             ("a raised page clamp", |q| q.max_limit = Some(5_001), false),
+            (
+                "an author-only kind",
+                |q| q.kinds = Some(vec![buzz_core::kind::KIND_EVENT_REMINDER as i32]),
+                false,
+            ),
         ];
         for (name, edit, shares) in cases {
             let mut query = profile_lookup();
@@ -408,6 +416,9 @@ mod tests {
         let mut other_viewer = profile_lookup();
         other_viewer.channel_ids = Some(vec![uuid::Uuid::from_u128(10), uuid::Uuid::from_u128(11)]);
         assert_eq!(lookup_key(&first), lookup_key(&other_viewer));
+        let mut other_reader = profile_lookup();
+        other_reader.author_only_reader = Some(author(5));
+        assert_eq!(lookup_key(&first), lookup_key(&other_reader));
 
         let order = |authors: Vec<Vec<u8>>| {
             let mut query = profile_lookup();
