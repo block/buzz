@@ -205,6 +205,36 @@ void main() {
     expect(homeBuilds, 0);
   });
 
+  testWidgets('a phone conversation leaves the hidden tab alone', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(402, 874);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    void open() => tester
+        .widget<AdaptiveConversationPane>(find.byType(AdaptiveConversationPane))
+        .controller
+        .open('sample', (_) => const Scaffold(body: Text('Conversation')));
+    BuildContext hidden(Type type) =>
+        tester.element(find.byType(type, skipOffstage: false));
+
+    // From Home, the covered Messages list stays paused.
+    await tester.pumpWidget(await buildHome());
+    await tester.pumpAndSettle();
+    open();
+    await tester.pumpAndSettle();
+    expect(TickerMode.valuesOf(hidden(ChannelsPage)).enabled, isFalse);
+    await tester.pumpWidget(const SizedBox.shrink());
+
+    // From Messages, hidden Home keeps its insets across the cover.
+    await pumpMessages(tester, await buildHome());
+    final before = MediaQuery.of(hidden(CatchUpPage));
+    open();
+    await tester.pumpAndSettle();
+    expect(find.text('Conversation'), findsOneWidget);
+    expect(MediaQuery.of(hidden(CatchUpPage)), before);
+  });
+
   for (final (name, size, rightInset, platform) in [
     ('phone', const Size(402, 874), 0.0, null),
     ('iOS Duo', const Size(951, 669), 76.0, TargetPlatform.iOS),

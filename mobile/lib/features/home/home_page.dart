@@ -90,6 +90,9 @@ class HomePage extends HookConsumerWidget {
     // A phone's tab bar spans the window. Side by side, it belongs to the
     // sidebar, so it never covers the conversation's composer.
     final phoneNavigation = strip == null && !wide && showWorkspaceNavigation;
+    final heldTabBarReserve = strip == null && !wide && !phoneNavigation
+        ? mobileTabBarHeight + mobileTabBarBottomGap
+        : 0.0;
 
     final communitySurfaceProgress = useState(0.0);
     final voiceScope = ref.watch(meSyncProvider);
@@ -394,7 +397,7 @@ class HomePage extends HookConsumerWidget {
     final destinations = IndexedStack(
       index: homeSelected ? 1 : 0,
       children: [
-        PauseWhenCovered(enabled: !homeSelected, child: messages),
+        PauseWhenCovered(enabled: true, child: messages),
         if (strip != null && !wide)
           const SizedBox.shrink()
         else
@@ -404,11 +407,19 @@ class HomePage extends HookConsumerWidget {
             enabled: homeSelected,
             // Home has no text field, so it ignores the keyboard instead of
             // rebuilding on every keyboard frame. Rotation still applies.
+            // A phone conversation drops the tab bar reserve; holding it keeps
+            // hidden Home from relaying out on every open and close.
             child: MediaQueryOverride(
-              transform: (media) => media.copyWith(
-                viewInsets: EdgeInsets.zero,
-                padding: media.viewPadding,
-              ),
+              transform: (media) {
+                final inset = media.viewPadding.copyWith(
+                  bottom: media.viewPadding.bottom + heldTabBarReserve,
+                );
+                return media.copyWith(
+                  viewInsets: EdgeInsets.zero,
+                  padding: inset,
+                  viewPadding: inset,
+                );
+              },
               child: catchUp(
                 context,
                 visible: homeSelected && showWorkspaceNavigation,

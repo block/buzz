@@ -43,7 +43,8 @@ class _HomeThreadRoots {
 
 extension _UnreadCatchUp on ChannelsNotifier {
   /// A muted channel doesn't count another author's live post, so no window
-  /// covers it: drop the current one, and fail any catch-up already out.
+  /// covers it: drop the current one, and fail any catch-up already out. A
+  /// post already counted, addressed or replayed, is covered either way.
   void _noteMutedSkip(
     NostrEvent event,
     String id,
@@ -52,7 +53,8 @@ extension _UnreadCatchUp on ChannelsNotifier {
   ) {
     if (!mutedChannelIds.contains(id) ||
         !EventKind.channelMessageEventKinds.contains(event.kind) ||
-        event.pubkey.toLowerCase() == myPk?.toLowerCase()) {
+        event.pubkey.toLowerCase() == myPk?.toLowerCase() ||
+        _observedUnreadEventsByChannel[id]?.containsKey(event.id) == true) {
       return;
     }
     _completeWindows.remove(id);
@@ -114,6 +116,7 @@ extension _UnreadCatchUp on ChannelsNotifier {
       };
       catchUpChannelIds = channelById.keys.toSet();
       _completeWindows.removeWhere((id, _) => !channelById.containsKey(id));
+      _mutedSkips.removeWhere((id, _) => !channelById.containsKey(id));
       final myPk = _lifecycleRef.read(myPubkeyProvider);
       if (myPk == null) return;
 

@@ -920,7 +920,6 @@ class ChannelsNotifier extends AsyncNotifier<List<Channel>> {
         EventKind.channelMessageEventKinds.contains(event.kind) &&
         _activity.noteLive(event);
     _noteThreadEvent(event, channel.id, myPk);
-    _noteMutedSkip(event, channel.id, myPk, mutedChannelIds);
 
     var unreadInserted = false;
     Channel? updatedChannel;
@@ -942,6 +941,7 @@ class ChannelsNotifier extends AsyncNotifier<List<Channel>> {
         if (!identical(next, channel)) updatedChannel = next;
       }
     }
+    _noteMutedSkip(event, channel.id, myPk, mutedChannelIds);
     if (updatedChannel == null && !activityChanged && !unreadInserted) return;
     final updated = List<Channel>.of(channels);
     if (updatedChannel != null) updated[idx] = updatedChannel;
