@@ -466,8 +466,7 @@ class _MessageList extends HookConsumerWidget {
     }
 
     bool latestIsAtBoundary() {
-      // Item 0's leading edge is the bottom boundary above the composer. A tall
-      // newest row pulled away from it must not snap back on live updates.
+      // Item 0's leading edge meets the composer; a row pulled off it stays.
       final boundary = latestAlignment();
       return itemPositionsListener.itemPositions.value.any(
         (position) =>
@@ -940,7 +939,10 @@ class _MessageList extends HookConsumerWidget {
               viewportFillPages.value = 0;
               hasUserScrolled.value = true;
               followsLatest.value = false;
-              checkOlderPages.value?.call(); // A clamped-edge drag moves none.
+              // A drag at a clamped older edge moves no positions.
+              if (notification.direction == ScrollDirection.reverse) {
+                checkOlderPages.value?.call();
+              }
               if (showUnreadNavigation) {
                 detachedWhileUnreadShown.value = true;
               }
@@ -1006,9 +1008,8 @@ class _MessageList extends HookConsumerWidget {
                 final entry = entryGroup.first;
                 final message = entry.message;
 
-                // Day boundary check — applies to all messages including system.
-                // Compare with the change that dates the previous group (see
-                // the day index above).
+                // Day boundary for all messages, against the change that
+                // dates the previous group (see the day index above).
                 final prevEntry = chronIdx > 0
                     ? displayEntries[chronIdx - 1].first
                     : null;

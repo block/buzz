@@ -9868,13 +9868,19 @@ void main() {
             ),
           );
           await tester.pumpAndSettle();
-          Future<void> dragUp() async {
+          Future<void> drag(double dy) async {
             await tester.drag(
               find.byKey(const ValueKey('channel-message-list')),
-              const Offset(0, 2000),
+              Offset(0, dy),
             );
             await tester.pumpAndSettle();
           }
+
+          Future<void> dragUp() => drag(2000);
+
+          // A drag toward newer messages pages nothing older.
+          await drag(-2000);
+          expect(messagesNotifier.fetchOlderCalls, 0);
 
           await dragUp();
           final reached = messagesNotifier.fetchOlderCalls;
