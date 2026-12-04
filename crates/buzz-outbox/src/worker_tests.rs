@@ -639,7 +639,7 @@ async fn a_prune_pass_skips_empty_communities_and_stops_at_its_round_cap() {
         .prunes
         .lock()
         .expect("prunes")
-        .extend(std::iter::once(Ok(0)).chain(std::iter::repeat_n(Ok(5), 20)));
+        .extend(std::iter::once(Ok(0)).chain((0..20).map(|_| Ok(5))));
     let worker = worker(&queue, policy());
 
     worker.prune(&CancellationToken::new()).await;
@@ -660,7 +660,9 @@ async fn a_prune_pass_skips_empty_communities_and_stops_at_its_round_cap() {
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn a_prune_pass_ends_on_an_empty_scan_or_an_error() {
     let shutdown = CancellationToken::new();
-    let down = || Err(DbError::InvalidData("down".into()));
+    fn down<T>() -> Result<T, DbError> {
+        Err(DbError::InvalidData("down".into()))
+    }
 
     let queue = FakeQueue::new([], []);
     queue
