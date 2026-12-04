@@ -5,7 +5,7 @@
 //! here as the oracle.
 
 use crate::channel_members::ReadableNamedOnlyChannel;
-use crate::Db;
+use crate::{Db, Scope};
 use buzz_core::CommunityId;
 use nostr::Keys;
 use sqlx::PgPool;
@@ -159,8 +159,7 @@ impl Fixture {
         sorted(
             self.db
                 .get_readable_named_only_channels(
-                    self.community,
-                    &reader.public_key().to_bytes(),
+                    Scope::User(self.community, reader.public_key()),
                     named,
                 )
                 .await
