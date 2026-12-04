@@ -700,7 +700,7 @@ void exactMentionTests() {
           .widget<TextField>(find.byType(TextField))
           .controller!;
       expect(controller.text, '@Scout ');
-      expect(find.text('@${labels.first}'), findsOneWidget);
+      expect(find.text(labels.first), findsOneWidget);
       expect(find.bySemanticsLabel('Mention: ${labels.first}'), findsOneWidget);
       await tester.tap(find.byIcon(BuzzIcons.arrowUp));
       await tester.pumpAndSettle();
@@ -713,8 +713,8 @@ void exactMentionTests() {
       await pick(tester, '@Scout @', last: true);
       expect(controller.text, '@Scout @Scout ');
       expect(controller.text, isNot(contains(hex64)));
-      expect(find.text('@${labels.first}'), findsOneWidget);
-      expect(find.text('@${labels.last}'), findsOneWidget);
+      expect(find.text(labels.first), findsOneWidget);
+      expect(find.text(labels.last), findsOneWidget);
       await tester.tap(find.byIcon(BuzzIcons.arrowUp));
       await tester.pumpAndSettle();
       expect(sentText, '@Scout ($first) @Scout ($second)');
@@ -737,7 +737,7 @@ void exactMentionTests() {
       );
       await tester.pumpAndSettle();
       expect(controller.text, '@Scout ');
-      expect(find.text('@${labels.last}'), findsOneWidget);
+      expect(find.text(labels.last), findsOneWidget);
       await tester.tap(find.byIcon(BuzzIcons.arrowUp));
       await tester.pumpAndSettle();
       expect(sentText, '@Scout');

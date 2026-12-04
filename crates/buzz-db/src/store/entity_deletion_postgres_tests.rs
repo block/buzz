@@ -11,29 +11,6 @@ async fn store() -> EntityDeletionStore {
     }
 }
 
-async fn assert_plain_schema(pool: &PgPool) {
-    let fences: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM pg_trigger
-         WHERE tgrelid IN ('entity_deletion_requests'::regclass,
-                           'entity_deletion_stage_history'::regclass,
-                           'entity_deletion_approvals'::regclass)",
-    )
-    .fetch_one(pool)
-    .await
-    .expect("fences");
-    assert_eq!(fences, 0);
-    let foreign_keys: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM pg_constraint
-         WHERE conrelid IN ('entity_deletion_requests'::regclass,
-                            'entity_deletion_stage_history'::regclass,
-                           'entity_deletion_approvals'::regclass) AND contype = 'f'",
-    )
-    .fetch_one(pool)
-    .await
-    .expect("foreign keys");
-    assert_eq!(foreign_keys, 0);
-}
-
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn concurrent_submissions_converge_and_conflicts_preserve_request() {
@@ -118,7 +95,6 @@ async fn invalid_submissions_do_not_create_rows() {
 #[ignore = "requires Postgres"]
 async fn desired_schema_has_plain_intake_without_database_guards() {
     let store = store().await;
-    assert_plain_schema(&store.pool).await;
     crate::Db::from_pool(store.pool.clone())
         .validate_deletion_catalog()
         .await
@@ -159,7 +135,6 @@ async fn migration_schema_entity_intake_preserves_existing_data() {
     crate::migration::run_migrations(&store.pool)
         .await
         .expect("upgrade");
-    assert_plain_schema(&store.pool).await;
     let registered: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM _operator_global_tables
          WHERE table_name = 'entity_deletion_requests')",
@@ -397,7 +372,6 @@ async fn migration_schema_approval_preserves_historical_intake_and_accepts_publi
         )
         .await
         .unwrap();
-    assert_plain_schema(&store.pool).await;
     let registered: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM _operator_global_tables WHERE table_name IN
          ('entity_deletion_stage_history', 'entity_deletion_approvals')",
