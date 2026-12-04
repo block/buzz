@@ -80,6 +80,9 @@ class _FeedCard extends HookConsumerWidget {
       String? selectedId,
     }) {
       final messageId = selectedId ?? item.messageId;
+      final centered =
+          context.findAncestorWidgetOfExactType<CenteredConversationColumn>() !=
+          null;
       final pane = ConversationPaneScope.maybeOf(context);
       final compactThread =
           item.threadId != null &&
@@ -92,11 +95,18 @@ class _FeedCard extends HookConsumerWidget {
         initialMessageId: messageId,
         focusComposer: focusComposer,
         initialThreadRootId: item.threadId,
-        initialThreadRouteBehavior: compactThread || pane == null
+        initialThreadRouteBehavior: compactThread || centered || pane == null
             ? InitialThreadRouteBehavior.replaceCurrentRoute
             : InitialThreadRouteBehavior.push,
       );
-      if (compactThread) {
+      if (centered) {
+        Navigator.of(context).push(
+          CenteredConversationRoute(
+            builder: (ctx) =>
+                CenteredConversationColumn(child: destination(ctx)),
+          ),
+        );
+      } else if (compactThread) {
         Navigator.of(
           context,
         ).push(MaterialPageRoute<void>(builder: destination));

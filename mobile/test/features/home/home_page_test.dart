@@ -1,7 +1,6 @@
 import 'package:buzz/shared/widgets/bee_refresh_indicator.dart';
 import 'package:buzz/features/home/catch_up_page.dart';
 import 'package:buzz/shared/theme/buzz_icons.dart';
-import 'package:buzz/shared/widgets/mobile_tab_footer_backdrop.dart';
 import 'package:buzz/shared/widgets/navigation_backdrop.dart';
 import 'package:buzz/shared/widgets/ios_glass_navigation_button.dart';
 import 'package:buzz/shared/widgets/adaptive_conversation_pane.dart';
@@ -305,7 +304,7 @@ void main() {
         findsOneWidget,
       );
       expect(tester.getTopLeft(bar).dy, 0);
-      final bell = find.byWidgetPredicate(
+      final menu = find.byWidgetPredicate(
         (w) => w is IosGlassNavigationButton && w.semanticLabel == 'Activity',
       );
       final nativeTitle = find.byWidgetPredicate(
@@ -315,15 +314,52 @@ void main() {
       expect(navigation.alignCollapsedTitleToLeading, isFalse);
       final options = find.byTooltip('Messages options');
       final optionsAtRest = tester.getCenter(options);
-      expect(optionsAtRest.dx, lessThan(tester.getCenter(bar).dx));
+      expect(optionsAtRest.dx, greaterThan(tester.getCenter(bar).dx));
       expect(navigation.prefersSoftTopEdge, isTrue);
-      final controlsAtRest = tester.getCenter(bell);
+      final controlsAtRest = tester.getCenter(menu);
+      final tabs = tester.widget<MessagesNavigationBar>(
+        find.byType(MessagesNavigationBar),
+      );
+      final railPlus = find.byWidgetPredicate(
+        (w) => w is IosMessageCreateButton && w.accessibilityLabel == 'New',
+      );
+      final newPosition = tester.getCenter(railPlus);
+      expect(newPosition.dx, greaterThan(875));
+      tabs.selectTab(MobileTab.home);
+      await tester.pumpAndSettle();
+      final home = find.byType(CatchUpPage);
+      final feed = find.descendant(
+        of: home,
+        matching: find.byType(CustomScrollView),
+      );
+      expect(feed, findsOneWidget);
+      expect(tester.getSize(home).width, 951);
+      expect(tester.getSize(feed).width, 499);
+      expect(tester.getCenter(feed).dx, 951 / 2);
+      final feedScrollable = find
+          .descendant(of: feed, matching: find.byType(Scrollable))
+          .first;
+      final homeScrollState = tester.state<ScrollableState>(feedScrollable);
+      final homeNew = find.byWidgetPredicate(
+        (w) => w is IosMessageCreateButton && w.accessibilityLabel == 'New',
+      );
+      expect(tester.getCenter(homeNew), newPosition);
+      tabs.selectTab(MobileTab.messages);
+      await tester.pumpAndSettle();
+      tabs.selectTab(MobileTab.home);
+      await tester.pumpAndSettle();
+      expect(
+        tester.state<ScrollableState>(feedScrollable),
+        same(homeScrollState),
+      );
+      tabs.selectTab(MobileTab.messages);
+      await tester.pumpAndSettle();
       final originalHeaderRect = tester.getRect(bar);
       final scrollable = find.byType(Scrollable).first;
       await tester.drag(scrollable, const Offset(0, -250));
       await tester.pumpAndSettle();
       expect(tester.getSize(bar).height, lessThan(originalHeaderRect.height));
-      expect(tester.getCenter(bell), controlsAtRest);
+      expect(tester.getCenter(menu), controlsAtRest);
       expect(tester.getCenter(options), optionsAtRest);
       expect(
         find.byWidgetPredicate(
@@ -353,25 +389,17 @@ void main() {
             .alignCollapsedTitleToLeading,
         isTrue,
       );
-      expect(tester.getSize(find.byTooltip('Search')), const Size.square(48));
-      final coverMenu = tester.widget<IosMessageCreateButton>(
-        find.byKey(const ValueKey('vertical-create-menu')),
-      );
-      expect(coverMenu.width, 48);
+      expect(find.byTooltip('Search'), findsNothing);
       final closedHeaderRect = tester.getRect(bar);
       expect(closedHeaderRect.left, 0);
       expect(closedHeaderRect.right, 466);
       expect(tester.getRect(scrollable).right, lessThanOrEqualTo(390));
-      expect(tester.getRect(bell).right, lessThanOrEqualTo(466 - 76));
-      expect(tester.getCenter(bell).dy, closeTo(47.8, .01));
-      final railOptions = find.byKey(
-        const ValueKey('duo-toolbar-Messages options'),
-      );
+      expect(tester.getCenter(options).dy, closeTo(47.8, .01));
+      expect(tester.getCenter(menu).dx, greaterThan(390));
       expect(
-        tester.getCenter(railOptions).dx,
-        closeTo(tester.getCenter(find.byTooltip('Search')).dx, 1),
+        tester.getCenter(railPlus).dy,
+        greaterThan(tester.getCenter(menu).dy),
       );
-      expect(options, findsNothing);
       expect(
         tester.widget<FrostedAppBar>(bar).alignLargeTitleWithActions,
         isTrue,
@@ -406,46 +434,35 @@ void main() {
     await tester.pumpAndSettle();
     expect(
       tester
-          .widget<MessagesNavigationBar>(find.byType(MessagesNavigationBar))
-          .axis,
-      Axis.vertical,
+          .widgetList<MessagesNavigationBar>(find.byType(MessagesNavigationBar))
+          .map((bar) => bar.axis),
+      [Axis.vertical],
     );
-    expect(tester.getCenter(find.byTooltip('Search')).dx, greaterThan(390));
-    final create = tester.widget<IosMessageCreateButton>(
-      find.descendant(
-        of: find.byType(MessagesNavigationBar),
-        matching: find.byType(IosMessageCreateButton),
+    final rail = find.byType(MessagesNavigationBar);
+    expect(tester.getCenter(rail).dx, greaterThan(390));
+    expect(tester.getSize(rail), const Size(50, 118));
+    tester.widget<MessagesNavigationBar>(rail).selectTab(MobileTab.home);
+    await tester.pumpAndSettle();
+    final greeting = find
+        .descendant(
+          of: find.byType(CatchUpPage),
+          matching: find.byWidgetPredicate(
+            (w) => w is Semantics && w.properties.header == true,
+          ),
+        )
+        .first;
+    expect(tester.getTopLeft(greeting).dy, closeTo(29.3, .01));
+    expect(find.byTooltip('Messages options'), findsNothing);
+    expect(
+      find.byWidgetPredicate(
+        (w) =>
+            w is IosMessageCreateButton &&
+            w.accessibilityLabel == 'Community menu',
       ),
+      findsOneWidget,
     );
-    expect(create.mergingNavigation, isTrue);
-    expect(create.navigationAxis, Axis.vertical);
-    create.onMenuVisibilityChanged!(true);
+    tester.widget<MessagesNavigationBar>(rail).selectTab(MobileTab.messages);
     await tester.pumpAndSettle();
-    expect(
-      tester
-          .widgetList<IgnorePointer>(
-            find.ancestor(
-              of: find.byTooltip('Search'),
-              matching: find.byType(IgnorePointer),
-            ),
-          )
-          .any((widget) => widget.ignoring),
-      isTrue,
-    );
-    create.onMenuVisibilityChanged!(false);
-    await tester.pumpAndSettle();
-    expect(
-      tester
-          .widgetList<IgnorePointer>(
-            find.ancestor(
-              of: find.byTooltip('Search'),
-              matching: find.byType(IgnorePointer),
-            ),
-          )
-          .any((widget) => widget.ignoring),
-      isFalse,
-    );
-
     expect(find.text('Personal workspace'), findsOneWidget);
     final pane = ConversationPaneScope.maybeOf(
       tester.element(find.text('Personal workspace')),
@@ -465,20 +482,29 @@ void main() {
     final openNavigation = find.byType(MessagesNavigationBar);
     expect(
       tester.widget<MessagesNavigationBar>(openNavigation).axis,
-      Axis.horizontal,
+      Axis.vertical,
     );
-    final openBounds = tester.getRect(openNavigation);
-    expect(openBounds.left, greaterThanOrEqualTo(0));
-    expect(openBounds.right, lessThanOrEqualTo(375));
-    expect(openBounds.center.dx, 375 / 2);
-    expect(669 - openBounds.bottom, mobileTabBarBottomGap);
-    final openCreate = tester.widget<IosMessageCreateButton>(
-      find.byKey(const ValueKey('messages-header-new')),
+    final tabs = tester.widget<MessagesNavigationBar>(openNavigation);
+    tabs.selectTab(MobileTab.home);
+    await tester.pumpAndSettle();
+    expect(find.text('Conversation content'), findsNothing);
+    expect(
+      tester
+          .getSize(
+            find.descendant(
+              of: find.byType(CatchUpPage),
+              matching: find.byType(CustomScrollView),
+            ),
+          )
+          .width,
+      499,
     );
-    expect(openCreate.navigationAxis, Axis.horizontal);
-    expect(openCreate.icon, 'plus');
-    expect(openCreate.mergingNavigation, isFalse);
-    tester.widget<MessagesNavigationBar>(openNavigation).onSearch();
+    tabs.selectTab(MobileTab.messages);
+    await tester.pumpAndSettle();
+    expect(find.text('Conversation content'), findsOneWidget);
+    expect(pane.selectedId, 'sample');
+    expect(tester.getCenter(openNavigation).dx, greaterThan(875));
+    await tester.tap(find.bySemanticsLabel('Open search'));
     await tester.pumpAndSettle();
     expect(tester.getSize(find.byType(SearchPage)).width, 375);
     tester.view.physicalSize = const Size(466, 678);

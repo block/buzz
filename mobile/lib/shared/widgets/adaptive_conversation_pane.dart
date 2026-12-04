@@ -52,6 +52,99 @@ Rect? bookDivisionOf(BuildContext context) {
   return native.windowSize == geometry.size ? native.bookDivision : null;
 }
 
+double _splitListWidth(
+  double width,
+  Rect? book,
+  double leftInset,
+  double? preferred,
+  double? fraction,
+) {
+  if (book != null) return book.center.dx - leftInset;
+  if (fraction != null) return (width - 1) * fraction;
+  return preferred?.clamp(0.0, (width - 1) / 2) ??
+      (width / 3).clamp(280.0, 360.0);
+}
+
+const duoMessagesListWidth = 375.0;
+
+/// Fades the whole window to the chat surface while the native route moves
+/// the centered conversation. Back gestures drive the same animation in reverse.
+class CenteredConversationRoute extends MaterialPageRoute<void> {
+  CenteredConversationRoute({required super.builder});
+
+  @override
+  Widget buildTransitions(
+    BuildContext context,
+    Animation<double> animation,
+    Animation<double> secondaryAnimation,
+    Widget child,
+  ) {
+    final backdrop = ColoredBox(
+      color: Theme.of(context).scaffoldBackgroundColor,
+    );
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        IgnorePointer(
+          child: MediaQuery.disableAnimationsOf(context)
+              ? backdrop
+              : FadeTransition(
+                  key: const ValueKey('conversation-backdrop-fade'),
+                  opacity: animation,
+                  child: backdrop,
+                ),
+        ),
+        super.buildTransitions(context, animation, secondaryAnimation, child),
+      ],
+    );
+  }
+}
+
+/// Centers the usable Messages detail width in the open Duo window.
+class CenteredConversationColumn extends StatelessWidget {
+  const CenteredConversationColumn({super.key, required this.child});
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    final view = View.of(context);
+    final size = view.physicalSize / view.devicePixelRatio;
+    final strip = FoldGeometry.of(context).strip;
+    final book = bookDivisionOf(context);
+    if (size.width <= size.height ||
+        (strip == null && book == null) ||
+        !usesConversationPanes(context, strip: strip, windowSize: size)) {
+      return child;
+    }
+    final available = size.width - (strip?.width ?? 0);
+    final leftInset = strip?.side == FoldStripSide.left ? strip!.width : 0.0;
+    final list = _splitListWidth(
+      available,
+      book,
+      leftInset,
+      strip == null ? null : duoMessagesListWidth,
+      null,
+    );
+    final width = available - list - (book == null ? 1 : book.width / 2);
+    return Center(
+      child: SizedBox(
+        width: width,
+        height: double.infinity,
+        child: MediaQuery(
+          data: MediaQuery.of(context).copyWith(
+            size: Size(width, size.height),
+            padding: MediaQuery.paddingOf(context).copyWith(left: 0, right: 0),
+            viewPadding: MediaQuery.viewPaddingOf(
+              context,
+            ).copyWith(left: 0, right: 0),
+          ),
+          child: DuoToolbarScope(strip: strip, active: true, child: child),
+        ),
+      ),
+    );
+  }
+}
+
 final _compactPaneNavigators = Expando<GlobalKey<NavigatorState>>();
 final _paneNavigators = Expando<GlobalKey<NavigatorState>>();
 
@@ -201,12 +294,14 @@ class AdaptiveConversationPane extends HookConsumerWidget {
     this.preferredListWidth,
     this.persistentSelection = false,
     this.requireFoldForSplit = false,
+    this.expandList = false,
     this.listToolbarSlots = 0,
     super.key,
   });
 
   final bool persistentSelection;
   final bool requireFoldForSplit;
+  final bool expandList;
 
   /// Rail slots reserved for workspace controls that stay active in wide mode.
   final int listToolbarSlots;
@@ -278,16 +373,14 @@ class AdaptiveConversationPane extends HookConsumerWidget {
             }
             // Pane surfaces meet at the fold so their header backdrops remain
             // continuous. Content insets below keep controls out of its bounds.
-            final listWidth = book != null
-                ? book.center.dx - leftInset
-                : wide
-                ? listWidthFraction == null
-                      ? preferredListWidth?.clamp(
-                              0.0,
-                              (contentWidth - 1) / 2,
-                            ) ??
-                            (contentWidth / 3).clamp(280.0, 360.0)
-                      : (contentWidth - 1) * listWidthFraction!
+            final listWidth = wide
+                ? _splitListWidth(
+                    contentWidth,
+                    book,
+                    leftInset,
+                    preferredListWidth,
+                    listWidthFraction,
+                  )
                 : constraints.maxWidth;
             final detailLeft =
                 book?.center.dx ?? (wide ? listWidth + leftInset + 1 : 0.0);
@@ -308,7 +401,11 @@ class AdaptiveConversationPane extends HookConsumerWidget {
                       left: 0,
                       top: 0,
                       bottom: 0,
-                      width: wide ? listWidth + leftInset : listWidth,
+                      width: expandList
+                          ? constraints.maxWidth
+                          : wide
+                          ? listWidth + leftInset
+                          : listWidth,
                       child: ValueListenableBuilder(
                         valueListenable: coveringDetail,
                         builder: (context, covering, list) => Offstage(
@@ -322,13 +419,16 @@ class AdaptiveConversationPane extends HookConsumerWidget {
                           covered: !wide && selected != null,
                           child: MediaQueryOverride(
                             transform: (media) => media.copyWith(
-                              size: Size(listWidth, constraints.maxHeight),
+                              size: Size(
+                                expandList ? constraints.maxWidth : listWidth,
+                                constraints.maxHeight,
+                              ),
                             ),
                             child: DuoToolbarScope(
                               strip: strip,
                               contentInsets: EdgeInsets.only(
                                 left: leftInset,
-                                right: wide
+                                right: wide && !expandList
                                     ? (book?.width ?? 0) / 2
                                     : rightInset,
                               ),
@@ -353,7 +453,9 @@ class AdaptiveConversationPane extends HookConsumerWidget {
                       child: ValueListenableBuilder<int>(
                         valueListenable: mountedDetails,
                         builder: (context, mounted, detail) {
-                          final shown = wide || selected != null || mounted > 0;
+                          final shown =
+                              !expandList &&
+                              (wide || selected != null || mounted > 0);
                           return Offstage(
                             offstage: !shown,
                             child: TickerMode(enabled: shown, child: detail!),
@@ -470,7 +572,7 @@ class AdaptiveConversationPane extends HookConsumerWidget {
                         ),
                       ),
                     ),
-                    if (wide)
+                    if (wide && !expandList)
                       Positioned(
                         left: listWidth + leftInset,
                         top: 0,

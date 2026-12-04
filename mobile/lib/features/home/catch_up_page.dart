@@ -1,4 +1,6 @@
 import 'dart:async';
+import 'package:duo_kit/duo_kit.dart';
+import '../../shared/widgets/duo_toolbar.dart';
 import '../../shared/widgets/skeleton.dart';
 import 'dart:ui' as ui;
 
@@ -63,6 +65,7 @@ class CatchUpPage extends HookConsumerWidget {
   const CatchUpPage({
     super.key,
     this.visible = true,
+    this.fullWidth = false,
     this.communityName = '',
     this.communityIcon,
     this.communityRelay,
@@ -71,6 +74,7 @@ class CatchUpPage extends HookConsumerWidget {
     this.creationActions = const [],
   });
   final bool visible;
+  final bool fullWidth;
   final String communityName;
   final String? communityIcon;
   final String? communityRelay;
@@ -198,7 +202,29 @@ class CatchUpPage extends HookConsumerWidget {
         ? utilitySheetThemeData(theme).scaffoldBackgroundColor
         : surfaces.colorScheme.surfaceContainerHighest;
     final controller = useScrollController(keepScrollOffset: false);
-    final navHeight = frostedAppBarHeight(context);
+    final fold = FoldGeometry.of(context);
+    final strip = DuoToolbarScope.maybeStripOf(context) ?? fold.strip;
+    final window =
+        View.of(context).physicalSize / View.of(context).devicePixelRatio;
+    final cover =
+        defaultTargetPlatform == TargetPlatform.iOS &&
+        strip != null &&
+        isCompactDuoWindow(context) &&
+        window.height > window.width;
+    final camera = cover
+        ? fold.occlusions
+              .where(
+                (rect) =>
+                    strip.rect.overlaps(rect) &&
+                    rect.width > 0 &&
+                    (rect.width - rect.height).abs() < 1 &&
+                    rect.center.dy < 100,
+              )
+              .firstOrNull
+        : null;
+    final navHeight = cover
+        ? (camera?.top ?? 29.3)
+        : frostedAppBarHeight(context);
     final heading = messageBodyTextStyle.copyWith(
       fontSize: 40,
       height: 1,
@@ -290,7 +316,7 @@ class CatchUpPage extends HookConsumerWidget {
     final pushed = route?.isFirst == false;
     final messageMenuOpen = isMessageActionsSheetOpen(route);
     final sharedHeader = defaultTargetPlatform == TargetPlatform.iOS && !pushed;
-    final scaffold = FrostedScaffold(
+    Widget summaryScaffold(Widget body) => FrostedScaffold(
       useUtilitySurfaceTheme: !dark,
       backgroundColor: dark
           ? theme.colorScheme.surface
@@ -372,235 +398,238 @@ class CatchUpPage extends HookConsumerWidget {
           ],
         ],
       ),
-      body: CustomScrollView(
-        controller: controller,
-        slivers: [
-          SliverLayoutBuilder(
-            builder: (context, constraints) => SliverToBoxAdapter(
-              child: Padding(
-                padding: EdgeInsets.only(top: navHeight),
-                child: ClipRect(
-                  child: _ScrollingIntro(
-                    scrollOffset: ordered.isEmpty
-                        ? 0
-                        : constraints.scrollOffset,
-                    availableHeight:
-                        constraints.viewportMainAxisExtent - navHeight,
-                    child: _IntroSize(
-                      animate: !reducedMotion,
-                      child: Padding(
-                        padding: EdgeInsets.fromLTRB(
-                          Grid.sm,
-                          Grid.sm,
-                          Grid.sm,
-                          caughtUp ? 0 : Grid.sm,
-                        ),
-                        child: _ScrollFade(
-                          offset: ordered.isEmpty
-                              ? 0
-                              : constraints.scrollOffset,
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Semantics(
-                                header: true,
-                                child: _LoadingTransition(
-                                  child: feedPending
-                                      ? _LoadingGreeting(
-                                          style: heading.copyWith(
-                                            color: context.colors.primary,
-                                          ),
-                                          waitingForConnection:
-                                              waitingForConnection.value,
-                                          index: phraseIndex.value,
-                                        )
-                                      : Column(
-                                          crossAxisAlignment:
-                                              CrossAxisAlignment.start,
-                                          children: [
-                                            _UpdateHeadline(
-                                              text: greeting,
-                                              hasUpdates: visible,
-                                              wipe: hasShownLoader.value,
-                                              count: 0,
-                                              style: heading.copyWith(
-                                                color: context
-                                                    .colors
-                                                    .onSurfaceVariant,
-                                              ),
-                                            ),
-                                            if (incomplete)
-                                              Text(
-                                                'Some updates couldn’t be loaded.',
-                                                style: heading,
-                                              )
-                                            else if (total != null)
-                                              _LoadingTransition(
-                                                child: caughtUp
-                                                    ? Text(
-                                                        headline,
-                                                        style: heading,
-                                                      )
-                                                    : _UpdateHeadline(
-                                                        text: headline,
-                                                        style: heading,
-                                                        hasUpdates: visible,
-                                                        wipe: hasShownLoader
-                                                            .value,
-                                                        count: total,
-                                                      ),
-                                              ),
-                                          ],
-                                        ),
-                                ),
-                              ),
-                              if (!caughtUp) const SizedBox(height: Grid.md),
-                              for (final section in sections.entries)
-                                _FeedEntrance(
-                                  key: ValueKey(('section', section.key)),
-                                  child: Column(
+      body: body,
+    );
+    final intro = SliverLayoutBuilder(
+      builder: (context, constraints) => SliverToBoxAdapter(
+        child: Padding(
+          padding: EdgeInsets.only(top: navHeight),
+          child: ClipRect(
+            child: _ScrollingIntro(
+              scrollOffset: ordered.isEmpty ? 0 : constraints.scrollOffset,
+              availableHeight: constraints.viewportMainAxisExtent - navHeight,
+              child: _IntroSize(
+                animate: !reducedMotion,
+                child: Padding(
+                  padding: EdgeInsets.fromLTRB(
+                    Grid.sm,
+                    cover ? 0 : Grid.sm,
+                    Grid.sm,
+                    caughtUp ? (fullWidth ? Grid.xxs : 0) : Grid.sm,
+                  ),
+                  child: _ScrollFade(
+                    offset: ordered.isEmpty ? 0 : constraints.scrollOffset,
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Semantics(
+                          header: true,
+                          child: _LoadingTransition(
+                            child: feedPending
+                                ? _LoadingGreeting(
+                                    style: heading.copyWith(
+                                      color: context.colors.primary,
+                                    ),
+                                    waitingForConnection:
+                                        waitingForConnection.value,
+                                    index: phraseIndex.value,
+                                  )
+                                : Column(
                                     crossAxisAlignment:
-                                        CrossAxisAlignment.stretch,
+                                        CrossAxisAlignment.start,
                                     children: [
-                                      const Divider(height: 1),
-                                      TextButton(
-                                        style: TextButton.styleFrom(
-                                          padding: EdgeInsets.zero,
-                                          alignment:
-                                              AlignmentDirectional.centerStart,
-                                          minimumSize: const Size(0, 48),
-                                        ),
-                                        onPressed: () =>
-                                            jumpToSection(section.value),
-                                        child: Row(
-                                          children: [
-                                            Expanded(
-                                              child: Text(
-                                                _sectionCount(
-                                                  section.key,
-                                                  section.value.length,
-                                                ),
-                                                style: summaryLabel,
-                                              ),
-                                            ),
-                                            const Icon(
-                                              Icons.chevron_right,
-                                              size: 20,
-                                            ),
-                                          ],
+                                      _UpdateHeadline(
+                                        text: greeting,
+                                        hasUpdates: visible,
+                                        wipe: hasShownLoader.value,
+                                        count: 0,
+                                        style: heading.copyWith(
+                                          color:
+                                              context.colors.onSurfaceVariant,
                                         ),
                                       ),
+                                      if (incomplete)
+                                        Text(
+                                          'Some updates couldn’t be loaded.',
+                                          style: heading,
+                                        )
+                                      else if (total != null)
+                                        _LoadingTransition(
+                                          child: caughtUp
+                                              ? Text(headline, style: heading)
+                                              : _UpdateHeadline(
+                                                  text: headline,
+                                                  style: heading,
+                                                  hasUpdates: visible,
+                                                  wipe: hasShownLoader.value,
+                                                  count: total,
+                                                ),
+                                        ),
+                                    ],
+                                  ),
+                          ),
+                        ),
+                        if (!caughtUp) const SizedBox(height: Grid.md),
+                        for (final section in sections.entries)
+                          _FeedEntrance(
+                            key: ValueKey(('section', section.key)),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              children: [
+                                const Divider(height: 1),
+                                TextButton(
+                                  style: TextButton.styleFrom(
+                                    padding: EdgeInsets.zero,
+                                    alignment: AlignmentDirectional.centerStart,
+                                    minimumSize: const Size(0, 48),
+                                  ),
+                                  onPressed: () => jumpToSection(section.value),
+                                  child: Row(
+                                    children: [
+                                      Expanded(
+                                        child: Text(
+                                          _sectionCount(
+                                            section.key,
+                                            section.value.length,
+                                          ),
+                                          style: summaryLabel,
+                                        ),
+                                      ),
+                                      const Icon(Icons.chevron_right, size: 20),
                                     ],
                                   ),
                                 ),
-                              if (sections.isNotEmpty)
-                                const SizedBox(height: Grid.sm),
-                              if (!feedPending && !caughtUp)
-                                const SizedBox(height: Grid.xl),
-                            ],
+                              ],
+                            ),
                           ),
-                        ),
-                      ),
+                        if (sections.isNotEmpty)
+                          const SizedBox(height: Grid.sm),
+                        if (!feedPending && !caughtUp)
+                          const SizedBox(height: Grid.xl),
+                      ],
                     ),
                   ),
                 ),
               ),
             ),
           ),
-          if (caughtUp)
-            SliverLayoutBuilder(
-              builder: (context, constraints) {
-                const imageSize = 144.0;
-                final gap = math.max(
-                  0.0,
-                  (constraints.viewportMainAxisExtent - imageSize) / 2 -
-                      constraints.precedingScrollExtent,
-                );
-                return SliverToBoxAdapter(
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: Grid.sm),
-                    child: Column(
-                      children: [
-                        SizedBox(height: gap),
-                        TweenAnimationBuilder<double>(
-                          tween: Tween(
-                            begin:
-                                hasShownCards.value &&
-                                    !MediaQuery.disableAnimationsOf(context)
-                                ? 0.0
-                                : 1.0,
-                            end: 1,
-                          ),
-                          duration: _feedRevealDuration,
-                          curve: Curves.easeInOutCubic,
-                          builder: (context, value, child) => Opacity(
-                            opacity: value,
-                            child: Transform.scale(
-                              scale: .9 + .1 * value,
-                              child: child,
-                            ),
-                          ),
-                          child: Column(
-                            children: [
-                              Image.asset(
-                                MediaQuery.disableAnimationsOf(context)
-                                    ? 'assets/images/inbox-meditation-still.webp'
-                                    : 'assets/images/inbox-meditation.webp',
-                                width: imageSize,
-                                height: imageSize,
-                                excludeFromSemantics: true,
-                              ),
-                              const SizedBox(height: Grid.xs),
-                              Text(
-                                'If anything needs you, it’ll show up here.',
-                                style: theme.textTheme.bodyMedium?.copyWith(
-                                  color: context.colors.onSurfaceVariant,
-                                ),
-                                textAlign: TextAlign.center,
-                              ),
-                            ],
-                          ),
-                        ),
-                        SizedBox(height: navHeight),
-                      ],
-                    ),
-                  ),
-                );
-              },
-            )
-          else if (feedPending)
-            SliverToBoxAdapter(child: content)
-          else ...[
-            for (final section in sections.values) ...[
-              // Keep one anchor per section so the summary can jump directly
-              // to it even before the remaining cards have been laid out.
-              SliverToBoxAdapter(
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: Grid.half),
-                  child: buildCard(section.first),
-                ),
-              ),
-              if (section.length > 1)
-                SliverPadding(
-                  padding: const EdgeInsets.symmetric(horizontal: Grid.half),
-                  sliver: SliverList.builder(
-                    itemCount: section.length - 1,
-                    findChildIndexCallback: (key) {
-                      final index = section.indexWhere(
-                        (entry) => ValueKey(('card', entry.id)) == key,
-                      );
-                      return index < 1 ? null : index - 1;
-                    },
-                    itemBuilder: (_, index) => buildCard(section[index + 1]),
-                  ),
-                ),
-            ],
-            const SliverToBoxAdapter(child: SizedBox(height: 190)),
-          ],
-        ],
+        ),
       ),
     );
-    return _HomeVisibility(visible: visible, child: scaffold);
+    final cardSlivers = <Widget>[
+      if (caughtUp)
+        SliverLayoutBuilder(
+          builder: (context, constraints) {
+            const imageSize = 144.0;
+            final gap = math.max(
+              0.0,
+              (constraints.viewportMainAxisExtent - imageSize) / 2 -
+                  constraints.precedingScrollExtent,
+            );
+            return SliverToBoxAdapter(
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: Grid.sm),
+                child: Column(
+                  children: [
+                    SizedBox(height: gap),
+                    TweenAnimationBuilder<double>(
+                      tween: Tween(
+                        begin:
+                            hasShownCards.value &&
+                                !MediaQuery.disableAnimationsOf(context)
+                            ? 0.0
+                            : 1.0,
+                        end: 1,
+                      ),
+                      duration: _feedRevealDuration,
+                      curve: Curves.easeInOutCubic,
+                      builder: (context, value, child) => Opacity(
+                        opacity: value,
+                        child: Transform.scale(
+                          scale: .9 + .1 * value,
+                          child: child,
+                        ),
+                      ),
+                      child: Column(
+                        children: [
+                          Image.asset(
+                            MediaQuery.disableAnimationsOf(context)
+                                ? 'assets/images/inbox-meditation-still.webp'
+                                : 'assets/images/inbox-meditation.webp',
+                            width: imageSize,
+                            height: imageSize,
+                            excludeFromSemantics: true,
+                          ),
+                          const SizedBox(height: Grid.xs),
+                          Text(
+                            'If anything needs you, it’ll show up here.',
+                            style: theme.textTheme.bodyMedium?.copyWith(
+                              color: context.colors.onSurfaceVariant,
+                            ),
+                            textAlign: TextAlign.center,
+                          ),
+                        ],
+                      ),
+                    ),
+                    SizedBox(height: navHeight),
+                  ],
+                ),
+              ),
+            );
+          },
+        )
+      else if (feedPending)
+        SliverToBoxAdapter(child: content)
+      else ...[
+        for (final section in sections.values) ...[
+          // Keep one anchor per section so the summary can jump directly
+          // to it even before the remaining cards have been laid out.
+          SliverToBoxAdapter(
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: Grid.half),
+              child: buildCard(section.first),
+            ),
+          ),
+          if (section.length > 1)
+            SliverPadding(
+              padding: const EdgeInsets.symmetric(horizontal: Grid.half),
+              sliver: SliverList.builder(
+                itemCount: section.length - 1,
+                findChildIndexCallback: (key) {
+                  final index = section.indexWhere(
+                    (entry) => ValueKey(('card', entry.id)) == key,
+                  );
+                  return index < 1 ? null : index - 1;
+                },
+                itemBuilder: (_, index) => buildCard(section[index + 1]),
+              ),
+            ),
+        ],
+        const SliverToBoxAdapter(child: SizedBox(height: 190)),
+      ],
+    ];
+    final feed = CustomScrollView(
+      controller: controller,
+      slivers: [intro, ...cardSlivers],
+    );
+    if (cover || fullWidth) {
+      final themedFeed = dark ? feed : Theme(data: surfaces, child: feed);
+      return _HomeVisibility(
+        visible: visible,
+        child: ColoredBox(
+          color: dark
+              ? theme.colorScheme.surface
+              : surfaces.scaffoldBackgroundColor,
+          child: fullWidth
+              ? CenteredConversationColumn(child: themedFeed)
+              : Padding(
+                  padding: duoContentInsetsOf(context),
+                  child: themedFeed,
+                ),
+        ),
+      );
+    }
+    return _HomeVisibility(visible: visible, child: summaryScaffold(feed));
   }
 }
 

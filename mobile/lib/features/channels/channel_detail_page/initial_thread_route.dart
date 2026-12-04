@@ -60,19 +60,26 @@ extension on _MessageList {
           if (current.isLoading || !identical(current.value, saved)) return;
         }
         opened.value = true;
-        final route = MaterialPageRoute<void>(
-          builder: (_) => ThreadDetailPage(
-            threadHead: head,
-            headFromSavedPage: channelHead == null,
-            allMessages: allMessages,
-            channelId: channelId,
-            currentPubkey: currentPubkey,
-            isMember: isMember,
-            isArchived: isArchived,
-            initialMessageId: initialMessageId,
-            focusComposer: focusComposer,
-          ),
+        final centered =
+            context
+                .findAncestorWidgetOfExactType<CenteredConversationColumn>() !=
+            null;
+        final thread = ThreadDetailPage(
+          threadHead: head,
+          headFromSavedPage: channelHead == null,
+          allMessages: allMessages,
+          channelId: channelId,
+          currentPubkey: currentPubkey,
+          isMember: isMember,
+          isArchived: isArchived,
+          initialMessageId: initialMessageId,
+          focusComposer: focusComposer,
         );
+        final route = centered
+            ? CenteredConversationRoute(
+                builder: (_) => CenteredConversationColumn(child: thread),
+              )
+            : MaterialPageRoute<void>(builder: (_) => thread);
         final navigator = Navigator.of(context);
         switch (initialThreadRouteBehavior) {
           case InitialThreadRouteBehavior.push:

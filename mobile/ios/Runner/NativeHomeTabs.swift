@@ -6,7 +6,10 @@ final class NativeHomeTabsFactory: NSObject, FlutterPlatformViewFactory {
   init(messenger: FlutterBinaryMessenger) { self.messenger = messenger }
   func createArgsCodec() -> FlutterMessageCodec & NSObjectProtocol { FlutterStandardMessageCodec.sharedInstance() }
   func create(withFrame frame: CGRect, viewIdentifier id: Int64, arguments args: Any?) -> FlutterPlatformView {
-    NativeHomeTabs(frame: frame, id: id, arguments: args, messenger: messenger)
+    if (args as? [String: Any])?["vertical"] as? Bool == true {
+      return NativeRailTabs(frame: frame, id: id, arguments: args, messenger: messenger)
+    }
+    return NativeHomeTabs(frame: frame, id: id, arguments: args, messenger: messenger)
   }
 }
 
@@ -112,4 +115,84 @@ private final class HomeTabHost: UIView {
     let itemCenter = frame.isEmpty ? bar.midY - 10 : convert(frame, from: nil).midY
     tabs.view.frame.origin.y += bounds.midY - itemCenter
   }
+}
+
+// Rotate only the UIKit control. Its Flutter host and hit-test frame stay vertical.
+private final class RailTabBarHost: UIView {
+  let bar = UITabBar()
+
+  override init(frame: CGRect) {
+    super.init(frame: frame)
+    bar.transform = CGAffineTransform(rotationAngle: .pi / 2)
+    bar.tintColor = .label
+    bar.unselectedItemTintColor = .secondaryLabel
+    addSubview(bar)
+  }
+
+  required init?(coder: NSCoder) { nil }
+
+  override func layoutSubviews() {
+    super.layoutSubviews()
+    // The floating tab bar includes a 20-point margin at each end.
+    // UIKit also reserves a bottom inset, which rotates onto the side of the rail.
+    let bottomInset: CGFloat = 22
+    bar.bounds = CGRect(x: 0, y: 0, width: bounds.height + 40, height: bounds.width + bottomInset)
+    bar.center = CGPoint(x: bounds.midX - bottomInset / 2, y: bounds.midY)
+    bar.layoutIfNeeded()
+    if let item = bar.items?.first, !item.accessibilityFrame.isEmpty, window != nil {
+      let hitFrame = convert(item.accessibilityFrame, from: nil)
+      bar.center.x += bounds.midX - hitFrame.midX
+    }
+  }
+}
+
+private final class NativeRailTabs: NSObject, FlutterPlatformView, UITabBarDelegate {
+  private let host: RailTabBarHost
+  private let channel: FlutterMethodChannel
+  private let names = ["home", "messages"]
+
+  init(frame: CGRect, id: Int64, arguments: Any?, messenger: FlutterBinaryMessenger) {
+    host = RailTabBarHost(frame: frame)
+    channel = FlutterMethodChannel(name: "buzz/home_tabs/\(id)", binaryMessenger: messenger)
+    super.init()
+    host.bar.items = names.enumerated().map { index, name in
+      let home = index == 0
+      let outline = NativeTabler.image(home ? "house" : "message.circle", size: 24)
+      let filled = UIImage(named: home ? "tabler-home-filled" : "tabler-message-circle-filled")
+      let item = UITabBarItem(title: nil, image: upright(outline), selectedImage: upright(filled))
+      item.tag = index
+      item.accessibilityLabel = name.capitalized
+      return item
+    }
+    host.bar.delegate = self
+    update(arguments)
+    channel.setMethodCallHandler { [weak self] call, result in
+      guard call.method == "update" else { result(FlutterMethodNotImplemented); return }
+      self?.update(call.arguments)
+      result(nil)
+    }
+  }
+
+  private func upright(_ icon: UIImage?) -> UIImage? {
+    guard let icon else { return nil }
+    return UIGraphicsImageRenderer(size: icon.size).image { renderer in
+      let ctx = renderer.cgContext
+      ctx.translateBy(x: icon.size.width / 2, y: icon.size.height / 2)
+      ctx.rotate(by: -.pi / 2)
+      icon.draw(at: CGPoint(x: -icon.size.width / 2, y: -icon.size.height / 2))
+    }.withRenderingMode(.alwaysTemplate)
+  }
+
+  private func update(_ arguments: Any?) {
+    guard let values = arguments as? [String: Any], let name = values["selected"] as? String,
+          let index = names.firstIndex(of: name), index != host.bar.selectedItem?.tag else { return }
+    host.bar.selectedItem = host.bar.items?[index]
+  }
+
+  func tabBar(_ tabBar: UITabBar, didSelect item: UITabBarItem) {
+    channel.invokeMethod("selected", arguments: names[item.tag])
+  }
+
+  func view() -> UIView { host }
+  deinit { channel.setMethodCallHandler(nil) }
 }

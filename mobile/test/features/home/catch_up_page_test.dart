@@ -311,6 +311,48 @@ void main() {
   });
 
   testWidgets(
+    'open Duo keeps the caught-up headline inside the greeting clip',
+    (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(951, 669);
+      tester.view.viewPadding = const FakeViewPadding(right: 76);
+      tester.view.padding = const FakeViewPadding(right: 76);
+      addTearDown(tester.view.reset);
+      final feed = ValueNotifier<List<CatchUpEntry>>([]);
+      final count = ValueNotifier(0);
+      addTearDown(feed.dispose);
+      addTearDown(count.dispose);
+      await _openHome(
+        tester,
+        liveFeed: feed,
+        liveCount: count,
+        page: const CatchUpPage(fullWidth: true),
+      );
+      final title = find.text('You’re all caught up.');
+      final introClip = find
+          .ancestor(of: title, matching: find.byType(ClipRect))
+          .first;
+      expect(
+        tester.getRect(introClip).bottom - tester.getRect(title).bottom,
+        greaterThanOrEqualTo(8),
+      );
+      expect(
+        tester.getRect(title).bottom,
+        lessThan(
+          tester
+              .getRect(
+                find.image(
+                  const AssetImage('assets/images/inbox-meditation.webp'),
+                ),
+              )
+              .top,
+        ),
+      );
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.iOS),
+  );
+
+  testWidgets(
     'pending feed cycles loading phrases until the greeting is ready',
     (tester) async {
       final ready = ValueNotifier(false);
@@ -861,6 +903,95 @@ void main() {
       expect(page.focusComposer, isTrue);
     });
   }
+
+  testWidgets('Home opens a chat in the same centered Duo column', (
+    tester,
+  ) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(951, 669);
+    tester.view.viewPadding = const FakeViewPadding(right: 76);
+    tester.view.padding = const FakeViewPadding(right: 76);
+    addTearDown(tester.view.reset);
+    await _openHome(tester, page: const CatchUpPage(fullWidth: true));
+    final feed = tester.getRect(find.byType(CustomScrollView).first);
+    final card = find.ancestor(
+      of: find.text('Update in Walkthrough prep'),
+      matching: find.byType(Card),
+    );
+    final reply = find.descendant(of: card, matching: find.text('Reply'));
+    await tester.scrollUntilVisible(
+      reply,
+      260,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await Scrollable.ensureVisible(tester.element(reply), alignment: .5);
+    await tester.pumpAndSettle();
+    final button = tester.widget<TextButton>(
+      find.ancestor(of: reply, matching: find.byType(TextButton)).first,
+    );
+    expect(
+      button.style!.backgroundColor!.resolve({}),
+      AppTheme.light().colorScheme.surfaceContainerHighest,
+    );
+    await tester.tap(reply);
+    await tester.pump();
+    final fade = find.byKey(const ValueKey('conversation-backdrop-fade'));
+    double opacity() => tester.widget<FadeTransition>(fade).opacity.value;
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(opacity(), allOf(greaterThan(0), lessThan(1)));
+    await tester.pump(const Duration(milliseconds: 500));
+    final chat = tester.getRect(find.byType(ChannelDetailPage));
+    expect(feed.width, 499);
+    expect(chat.width, feed.width);
+    expect(chat.center.dx, feed.center.dx);
+    final back = find.byKey(const ValueKey('duo-toolbar-Back'));
+    expect(back, findsOneWidget);
+    expect(tester.getCenter(back).dx, greaterThan(875));
+    expect(opacity(), 1);
+    expect(
+      tester
+          .widget<ColoredBox>(
+            find.descendant(of: fade, matching: find.byType(ColoredBox)),
+          )
+          .color,
+      AppTheme.light().scaffoldBackgroundColor,
+    );
+    Navigator.of(tester.element(find.byType(ChannelDetailPage))).pop();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(opacity(), allOf(greaterThan(0), lessThan(1)));
+    await tester.pumpAndSettle();
+    expect(fade, findsNothing);
+    expect(find.byType(CatchUpPage), findsOneWidget);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+
+  testWidgets('Reduce Motion paints the chat backdrop immediately', (
+    tester,
+  ) async {
+    tester.platformDispatcher.accessibilityFeaturesTestValue =
+        const FakeAccessibilityFeatures(disableAnimations: true);
+    addTearDown(tester.platformDispatcher.clearAccessibilityFeaturesTestValue);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Builder(
+          builder: (context) => TextButton(
+            onPressed: () => Navigator.of(context).push(
+              CenteredConversationRoute(builder: (_) => const Text('Chat')),
+            ),
+            child: const Text('Open'),
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.text('Open'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 16));
+    expect(find.text('Chat'), findsOneWidget);
+    expect(
+      find.byKey(const ValueKey('conversation-backdrop-fade')),
+      findsNothing,
+    );
+  });
 
   testWidgets('Reply and emoji actions share a height and an eight-point gap', (
     tester,
