@@ -306,12 +306,6 @@ class CatchUpPage extends HookConsumerWidget {
         nativeActions: sharedHeader
             ? const []
             : [
-                if (creationActions.isNotEmpty)
-                  IosNavigationAction(
-                    label: 'New',
-                    symbol: 'plus',
-                    children: creationActions.map(menuItem).toList(),
-                  ),
                 if (communityActions.isNotEmpty)
                   IosNavigationAction(
                     label: 'Community menu',
@@ -321,30 +315,14 @@ class CatchUpPage extends HookConsumerWidget {
                         : communityName.characters.first.toUpperCase(),
                     children: communityActions.map(menuItem).toList(),
                   ),
+                if (creationActions.isNotEmpty)
+                  IosNavigationAction(
+                    label: 'New',
+                    symbol: 'plus',
+                    children: creationActions.map(menuItem).toList(),
+                  ),
               ],
         actions: [
-          if (creationActions.isNotEmpty) ...[
-            if (sharedHeader)
-              IosMessageCreateButton(
-                keepVisibleBehindSheet: messageMenuOpen,
-                actions: creationActions,
-                dividerBefore: const {3},
-                accessibilityLabel: 'New',
-                width: 44,
-                height: 44,
-                plain: false,
-              )
-            else
-              AndroidExpandingMenuButton(
-                label: 'New',
-                actions: creationActions,
-                dividerBefore: const {3},
-                width: 48,
-                height: 48,
-                trigger: const Icon(BuzzIcons.plus),
-              ),
-            const SizedBox(width: Grid.xs),
-          ],
           if (sharedHeader && communityActions.isNotEmpty)
             IosMessageCreateButton(
               key: communityAvatarKey,
@@ -372,6 +350,28 @@ class CatchUpPage extends HookConsumerWidget {
                 size: 36,
               ),
             ),
+          if (creationActions.isNotEmpty) ...[
+            if (communityActions.isNotEmpty) const SizedBox(width: Grid.xs),
+            if (sharedHeader)
+              IosMessageCreateButton(
+                keepVisibleBehindSheet: messageMenuOpen,
+                actions: creationActions,
+                dividerBefore: const {3},
+                accessibilityLabel: 'New',
+                width: 44,
+                height: 44,
+                plain: false,
+              )
+            else
+              AndroidExpandingMenuButton(
+                label: 'New',
+                actions: creationActions,
+                dividerBefore: const {3},
+                width: 48,
+                height: 48,
+                trigger: const Icon(BuzzIcons.plus),
+              ),
+          ],
         ],
       ),
       body: CustomScrollView(

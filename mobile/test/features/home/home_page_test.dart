@@ -286,7 +286,7 @@ void main() {
   });
 
   testWidgets(
-    'Duo Messages keeps its title and switcher aligned across folds',
+    'Duo Messages keeps its title and activity button aligned across folds',
     (tester) async {
       tester.view.devicePixelRatio = 1;
       tester.view.physicalSize = const Size(951, 669);
@@ -305,10 +305,8 @@ void main() {
         findsOneWidget,
       );
       expect(tester.getTopLeft(bar).dy, 0);
-      final menu = find.byWidgetPredicate(
-        (widget) =>
-            widget is IosMessageCreateButton &&
-            widget.accessibilityLabel == 'Community menu',
+      final bell = find.byWidgetPredicate(
+        (w) => w is IosGlassNavigationButton && w.semanticLabel == 'Activity',
       );
       final nativeTitle = find.byWidgetPredicate(
         (w) => w is IosNavigationBar && w.title == 'Messages',
@@ -319,13 +317,13 @@ void main() {
       final optionsAtRest = tester.getCenter(options);
       expect(optionsAtRest.dx, lessThan(tester.getCenter(bar).dx));
       expect(navigation.prefersSoftTopEdge, isTrue);
-      final controlsAtRest = tester.getCenter(menu);
+      final controlsAtRest = tester.getCenter(bell);
       final originalHeaderRect = tester.getRect(bar);
       final scrollable = find.byType(Scrollable).first;
       await tester.drag(scrollable, const Offset(0, -250));
       await tester.pumpAndSettle();
       expect(tester.getSize(bar).height, lessThan(originalHeaderRect.height));
-      expect(tester.getCenter(menu), controlsAtRest);
+      expect(tester.getCenter(bell), controlsAtRest);
       expect(tester.getCenter(options), optionsAtRest);
       expect(
         find.byWidgetPredicate(
@@ -333,7 +331,7 @@ void main() {
               widget is IosMessageCreateButton &&
               widget.accessibilityLabel == 'Community menu',
         ),
-        findsOneWidget,
+        findsNothing,
       );
       final scrolled = tester
           .state<ScrollableState>(scrollable)
@@ -364,11 +362,7 @@ void main() {
       expect(closedHeaderRect.left, 0);
       expect(closedHeaderRect.right, 466);
       expect(tester.getRect(scrollable).right, lessThanOrEqualTo(390));
-      expect(tester.getRect(menu).right, lessThanOrEqualTo(466 - 76));
-      final bell = find.byWidgetPredicate(
-        (w) => w is IosGlassNavigationButton && w.semanticLabel == 'Activity',
-      );
-      expect(tester.getCenter(menu).dy, closeTo(47.8, .01));
+      expect(tester.getRect(bell).right, lessThanOrEqualTo(466 - 76));
       expect(tester.getCenter(bell).dy, closeTo(47.8, .01));
       final railOptions = find.byKey(
         const ValueKey('duo-toolbar-Messages options'),
@@ -1168,8 +1162,8 @@ void main() {
       final newTrigger = find.byKey(const ValueKey('messages-header-new'));
 
       expect(
-        tester.getRect(newTrigger).right,
-        lessThan(tester.getRect(inbox).left),
+        tester.getRect(inbox).right,
+        lessThan(tester.getRect(newTrigger).left),
       );
       await selectNativeTab('home');
       await tester.pumpAndSettle();
@@ -1190,8 +1184,8 @@ void main() {
       );
 
       expect(
-        tester.getRect(homeNew).right,
-        lessThan(tester.getRect(avatar).left),
+        tester.getRect(avatar).right,
+        lessThan(tester.getRect(homeNew).left),
       );
       expect(
         tester
