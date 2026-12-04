@@ -705,11 +705,36 @@ transfer:
   the pusher's pubkey rides in a `p` tag (buzz extension; NIP-34 does not
   define one). `land::land` inserts it in the transaction that swaps the
   repository row's manifest, after the swap and before the receipt, and fans
-  it out only after COMMIT. A failed insert rolls the land back and answers
-  503, so a push that committed always has its event and a client is never
-  told to retry one. The event's `created_at` is the manifest's
-  `published_at`, raised to one second past the newest kind:30618 for the
-  repository, read under the row lock.
+  it out only after COMMIT. If the event cannot be built the land rolls
+  back and answers 500; if it cannot be stored, or the insert stores no row,
+  the land rolls back and answers 503. Either way nothing committed, so a
+  push or default-branch change that committed always has its event and a
+  client is never told to retry one that landed. A retry that then lands a
+  ref change stores exactly one event; another writer or an expired
+  credential can still keep the retry from landing. A superseded or expired swap and a default-branch
+  no-op emit none. The event's `created_at` is the manifest's
+  `published_at`, raised to one second past the newest stored kind:30618
+  for the repository, read under the row lock. A kind:30617 that reserves a
+  name commits the repository's empty kind:30618 in the same transaction,
+  stamped the same way; if that event cannot be built or stored the relay
+  refuses the announcement and rolls back the reservation, so neither the
+  kind:30617 nor the kind:30618 is stored.
+- **Limits of the kind:30618 stream.** After COMMIT the relay attempts live
+  delivery, publishing to Redis and fanning out locally, with each subscriber
+  passing the same Git visibility check as a REQ. There is no durable replay:
+  a fan-out that fails, or never runs because the relay stops first, is not
+  retried, and the relay promises no delivery count per subscriber. An
+  authorized reader who misses live delivery can query the current ref
+  state. A repository whose stored event already disagreed with its
+  manifest before this change stays that way until its next ref change;
+  there is no repair pass. A reservation whose pointer seed fails after the
+  reservation committed releases the name but leaves its empty kind:30618; a
+  later reservation of the name stamps after it, so the effective event is
+  the new repository's. The ordering guarantee covers only the events the
+  relay signs. The desktop's `fetchRepoState` asks for one kind:30618 across
+  the owner's and the relay's signing keys, so a newer kind:30618 the owner
+  signs can be the one it displays. That is a trust choice, not a clock
+  assumption.
 - **kind:30618 order follows the manifest chain.** kind:30618 events are
   stored side by side, and readers take the one with the greatest
   `created_at` (lowest id on a tie). Stamping each event with the emitting
@@ -717,9 +742,10 @@ transfer:
   later push on a slower clock sorts first. Each published manifest therefore
   carries `published_at`, strictly greater than its parent's (`now + 1` after
   an unstamped parent, such as the announce-time seed), and the derived event
-  uses it as `created_at`. Since the manifests form a chain under CAS, the
-  newest event is the newest manifest regardless of which instance emits it
-  or when. The field is omitted when absent, so the shared empty seed and
+  uses it as `created_at`, raised past the newest stored event if one sorts
+  later. Since the manifests form a chain under CAS and each event is stored
+  with its land, the newest event is the newest manifest regardless of which
+  instance emits it or when. The field is omitted when absent, so the shared empty seed and
   manifests written before the field existed keep their digests. The argument
   for a manifest whose parent carries no stamp rests on an assumption about
   clocks; see "Order of ref-state events" in §Mechanized Verification.
@@ -1098,8 +1124,10 @@ clock, had the same effect.
 The implementation removes the dependence on storage order and on the emitting
 clock. Every manifest written by a push or by the default-branch setter carries
 `published_at`, computed by `next_published_at` as the later of the current
-time and one second after the parent's stamp, and the derived event uses that
-value as its `created_at`. Stamps therefore increase strictly along the chain
+time and one second after the parent's stamp. The derived event is stored in
+the transaction that installs the manifest, and `next_ref_state_at` gives it
+the later of that stamp and one second after the newest stored kind:30618 for
+the repository, read under the repository row lock. Stamps therefore increase strictly along the chain
 of manifests, and the chain is totally ordered by the conditional write
 (Theorem 3), so the event with the greatest `created_at` is the event of the
 manifest the pointer names. `refStateMatchesPointer` in the Quint model checks
@@ -1111,16 +1139,22 @@ empty manifest written when a repository is announced, whose bytes are shared
 by all repositories, and any manifest written before the field existed. The
 event of such a manifest was stamped with the clock of the instance that
 emitted it. Its successor takes the current time plus one second on the
-instance that writes it. The successor's event is selected over the
-parent's only if that value exceeds the parent event's `created_at`. This
-holds when one instance handles both, and otherwise when the writing
+instance that writes it. An event stamped with that value alone is selected
+over the parent's only if the value exceeds the parent event's `created_at`,
+which holds when one instance handles both, and otherwise when the writing
 instance's clock is not behind the other's by more than the time that passed
-between the two events. C1 states that it holds. It concerns one write per
+between the two events. It concerns one write per
 repository (the first after creation, or the first after the field was
-introduced); every later manifest has a stamped parent. C1 is established by
-reading the code. It is not modeled: the Quint model starts from a stamped
-manifest. If C1 fails, readers of the newest event see the parent's refs until
-the next push, and the pointer is unaffected.
+introduced); every later manifest has a stamped parent. The land now
+discharges C1 without any clock condition: `next_ref_state_at` stamps the
+successor's event at least one second past the newest stored kind:30618 at
+the same coordinate (community, relay signing key and repository name), read
+under the repository row lock, so the successor's event is selected even
+though its manifest parent has no stamp. The query keys on the relay's
+current signing key, so a kind:30618 signed under an earlier relay key is
+outside it, and rotating that key is not covered. This is established by reading the code and
+by the test `a_land_supersedes_a_shadowing_notice`. It is not modeled: the
+Quint model starts from a stamped manifest.
 
 ### Proposed extensions
 
@@ -1128,9 +1162,7 @@ the next push, and the pointer is unaffected.
   record, per request, the command list it approved, and have step 3 require
   that the observed ref changes are a subset of an approved list. This would
   replace assumption G1's clause about the hook with a check in the relay.
-- Remove assumption C1, for example by having the first push after an
-  unstamped manifest read the `created_at` of the stored event and exceed it,
-  and model the unstamped case in Quint.
+- Model the unstamped case of assumption C1 in Quint.
 - Run the Quint checks in CI with a pinned Quint and Apalache.
 - Run the storage-backed `finalize_push` tests in CI. Their fixture applies the
   migrations itself, which the CI database (built from the desired-state
@@ -1154,7 +1186,7 @@ model. They are kept as aliases in `GitOnObjectStore.tla`: `Inv_NoFork` and
 | Manifest reconstruction (T2) | TLC, finite instances; Lean (`closed`), unbounded | A1, A2, G1; git upstream |
 | Linearizable refs (T3) | TLC refinement, finite instances; Lean (`pointer_step_legal`), unbounded, pointer discipline only | A3, E1, H1, G1 |
 | Authorized publication (T4) | TLC, finite instances | G1; policy correctness not covered |
-| Landed write reported as landed; ref-state events ordered as the manifests | Quint, bounded | C1 |
+| Landed write reported as landed; ref-state events ordered as the manifests | Quint, bounded; unstamped parent (C1) by code and test | — |
 | Model matches the code | Tests and review | — |
 | A1/A2/A3 hold on backend | Empirical | Conformance probe (gate) |
 | Liveness / latency | Empirical | Benchmark (out of scope) |
