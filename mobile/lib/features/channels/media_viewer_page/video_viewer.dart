@@ -1,6 +1,11 @@
 part of '../media_viewer_page.dart';
 
 class MediaVideoViewerPage extends HookConsumerWidget {
+  final ValueChanged<int>? onSwipe;
+  final ValueChanged<double>? onPageDrag;
+  final Map<CustomSemanticsAction, VoidCallback>? pagingSemanticsActions;
+  final bool active;
+  final double pageOpacity;
   final String videoUrl;
   final String? posterUrl;
   final VoidCallback? onReply;
@@ -12,6 +17,11 @@ class MediaVideoViewerPage extends HookConsumerWidget {
   const MediaVideoViewerPage({
     super.key,
     required this.videoUrl,
+    this.onSwipe,
+    this.onPageDrag,
+    this.pagingSemanticsActions,
+    this.active = true,
+    this.pageOpacity = 1,
     this.posterUrl,
     this.onReply,
   });
@@ -26,6 +36,12 @@ class MediaVideoViewerPage extends HookConsumerWidget {
     // even when the async chain is suspended waiting for the initialized event
     // or for play() to return.
     final pendingController = useRef<VideoPlayerController?>(null);
+    final activePage = useRef(active)..value = active;
+    useEffect(() {
+      final player = controller.value;
+      if (player != null) unawaited(active ? player.play() : player.pause());
+      return null;
+    }, [active]);
     final videoFile = useRef<File?>(null);
     final downloadRequestAbort = useRef<Completer<void>?>(null);
     final downloadSubscription = useRef<StreamSubscription<List<int>>?>(null);
@@ -172,7 +188,7 @@ class MediaVideoViewerPage extends HookConsumerWidget {
               await deleteVideoFile();
               return;
             }
-            await localController.play();
+            if (activePage.value) await localController.play();
             if (disposed) {
               pendingController.value = null;
               await localController.dispose();
@@ -280,12 +296,44 @@ class MediaVideoViewerPage extends HookConsumerWidget {
       callback();
     }
 
+    Future<void> shareVideo() async {
+      final file = videoFile.value;
+      if (file == null) return;
+      final box = context.findRenderObject() as RenderBox?;
+      final origin = box == null || !box.hasSize
+          ? null
+          : box.localToGlobal(Offset.zero) & box.size;
+      try {
+        await SharePlus.instance.share(
+          ShareParams(files: [XFile(file.path)], sharePositionOrigin: origin),
+        );
+      } catch (error) {
+        debugPrint('[VideoViewer] share failed: $error');
+        if (context.mounted) {
+          showBuzzToast(
+            context,
+            'Could not share this video.',
+            kind: ToastKind.error,
+          );
+        }
+      }
+    }
+
+    // The local file exists once the download finishes, before playback.
+    final canShare = controller.value != null;
+    final android = defaultTargetPlatform == TargetPlatform.android;
+    final pointers = useRef(<int>{});
+    final multiTouch = useRef(false);
+    final filled = useState(false);
+    final safe = MediaQuery.paddingOf(context);
+    final scrubbing = useState(false);
     final controls = _useVideoControlsVisibility(context, controller.value);
 
     final viewportHeight = MediaQuery.sizeOf(context).height;
     final dragProgress = (dragOffset.value / viewportHeight).clamp(0.0, 1.0);
     final videoScale = 1 - (dragProgress * 0.1);
-    final chromeOpacity = (1 - (dragOffset.value / 160)).clamp(0.0, 1.0);
+    final chromeOpacity =
+        pageOpacity * (1 - (dragOffset.value / 160)).clamp(0.0, 1.0);
     return Scaffold(
       key: const ValueKey('message-media-video-viewer'),
       backgroundColor: Colors.black.withValues(
@@ -294,46 +342,66 @@ class MediaVideoViewerPage extends HookConsumerWidget {
           1.0,
         ),
       ),
-      body: Stack(
-        children: [
-          Positioned.fill(
-            child: Transform.translate(
-              offset: Offset(0, dragOffset.value),
-              child: Transform.scale(
-                scale: videoScale,
-                child: _VideoZoomSurface(
-                  key: ValueKey(videoUrl),
-                  onTap: controls.toggle,
-                  controlsVisible: controls.visible,
-                  onInteractionStart: controls.beginInteraction,
-                  onInteractionEnd: controls.endInteraction,
-                  onDismissStart: () {
-                    snapBackController.stop();
-                    isDragging.value = true;
-                  },
-                  onDismissUpdate: (delta) {
-                    if (!isDragging.value) return;
-                    dragOffset.value = (dragOffset.value + delta)
-                        .clamp(0.0, viewportHeight)
-                        .toDouble();
-                  },
-                  onDismissEnd: (velocity) {
-                    isDragging.value = false;
-                    if (dragOffset.value > _dismissThreshold ||
-                        velocity > _dismissVelocity) {
-                      controller.value?.pause();
-                      Navigator.of(context).maybePop();
-                      return;
-                    }
-                    animateSnapBack();
-                  },
-                  onDismissCancel: () {
-                    snapBackController.stop();
-                    isDragging.value = false;
-                    dragOffset.value = 0;
-                  },
-                  child: Padding(
-                    padding: _mediaViewerPadding(context),
+      body: Listener(
+        onPointerDown: (event) {
+          if (pointers.value.isEmpty) multiTouch.value = false;
+          pointers.value.add(event.pointer);
+          if (pointers.value.length > 1) {
+            multiTouch.value = true;
+            isDragging.value = false;
+            dragOffset.value = 0;
+          }
+        },
+        onPointerUp: (event) => pointers.value.remove(event.pointer),
+        onPointerCancel: (event) => pointers.value.remove(event.pointer),
+        child: Stack(
+          children: [
+            Positioned.fill(
+              child: Transform.translate(
+                offset: Offset(0, dragOffset.value),
+                child: Transform.scale(
+                  scale: videoScale,
+                  child: _VideoZoomSurface(
+                    key: ValueKey(videoUrl),
+                    onSwipe: onSwipe,
+                    onPageDrag: onPageDrag,
+                    pagingSemanticsActions: pagingSemanticsActions,
+                    filled: filled.value,
+                    onFillChanged: android
+                        ? (next) => filled.value = next
+                        : null,
+                    onTap: controls.toggle,
+                    controlsVisible: controls.visible,
+                    onInteractionStart: controls.beginInteraction,
+                    onInteractionEnd: controls.endInteraction,
+                    onDismissStart: () {
+                      snapBackController.stop();
+                      isDragging.value = true;
+                    },
+                    onDismissUpdate: (delta) {
+                      if (!isDragging.value) return;
+                      dragOffset.value = (dragOffset.value + delta)
+                          .clamp(0.0, viewportHeight)
+                          .toDouble();
+                    },
+                    onDismissEnd: (velocity) {
+                      isDragging.value = false;
+                      if (multiTouch.value) return;
+                      if (dragOffset.value > _dismissThreshold ||
+                          velocity > _dismissVelocity) {
+                        controller.value?.pause();
+                        Navigator.of(context).maybePop();
+                        return;
+                      }
+                      animateSnapBack();
+                    },
+                    onDismissCancel: () {
+                      snapBackController.stop();
+                      isDragging.value = false;
+                      dragOffset.value = 0;
+                    },
+                    // The video fills the screen; the chrome overlays it and
+                    // a tap on the video hides or shows it.
                     child: Center(
                       child: FutureBuilder<void>(
                         future: initializeFuture.value,
@@ -351,8 +419,65 @@ class MediaVideoViewerPage extends HookConsumerWidget {
                             return _VideoLoadingPoster(posterUrl: posterUrl);
                           }
 
+                          final ratio = videoController.value.aspectRatio;
+                          if (android) {
+                            final inset = EdgeInsets.fromLTRB(
+                              safe.left,
+                              safe.top + buzzNavigationRowHeight + Grid.xs,
+                              safe.right,
+                              safe.bottom + 96 + 4 * Grid.xxs,
+                            );
+                            return LayoutBuilder(
+                              builder: (context, constraints) {
+                                final screen =
+                                    Offset.zero & constraints.biggest;
+                                final landscape = screen.width > screen.height;
+                                final frame = landscape
+                                    ? screen
+                                    : inset.deflateRect(screen);
+                                final source = Size(ratio, 1);
+                                final fit = landscape
+                                    ? Size(ratio * screen.height, screen.height)
+                                    : applyBoxFit(
+                                        BoxFit.contain,
+                                        source,
+                                        frame.size,
+                                      ).destination;
+                                final scale =
+                                    screen.width / ratio > screen.height
+                                    ? screen.width / ratio
+                                    : screen.height;
+                                final target = filled.value
+                                    ? Rect.fromCenter(
+                                        center: screen.center,
+                                        width: ratio * scale,
+                                        height: scale,
+                                      )
+                                    : Alignment.center.inscribe(fit, frame);
+                                return SizedBox.expand(
+                                  child: TweenAnimationBuilder<Rect?>(
+                                    tween: RectTween(end: target),
+                                    duration:
+                                        MediaQuery.disableAnimationsOf(context)
+                                        ? Duration.zero
+                                        : const Duration(milliseconds: 240),
+                                    curve: Curves.easeInOutCubic,
+                                    child: VideoPlayer(videoController),
+                                    builder: (context, rect, video) => Stack(
+                                      children: [
+                                        Positioned.fromRect(
+                                          rect: rect!,
+                                          child: video!,
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                );
+                              },
+                            );
+                          }
                           return AspectRatio(
-                            aspectRatio: videoController.value.aspectRatio,
+                            aspectRatio: ratio,
                             child: VideoPlayer(videoController),
                           );
                         },
@@ -362,59 +487,86 @@ class MediaVideoViewerPage extends HookConsumerWidget {
                 ),
               ),
             ),
-          ),
-          if (defaultTargetPlatform == TargetPlatform.iOS)
-            Positioned(
-              top: 0,
-              left: 0,
-              right: 0,
-              height:
-                  MediaQuery.paddingOf(context).top +
-                  IosNavigationMetrics.of(context).compactHeight,
-              child: _VideoViewerChrome(
-                visible: controls.visible,
-                dragOpacity: chromeOpacity,
-                child: Theme(
-                  data: ThemeData.dark(),
-                  child: IosNavigationBar(
-                    title: 'Video',
-                    actions: [
-                      IosNavigationAction(
-                        label: 'Close video viewer',
-                        symbol: 'xmark',
-                        onPressed: () => Navigator.of(context).maybePop(),
-                      ),
-                    ],
+            if (defaultTargetPlatform == TargetPlatform.iOS)
+              Positioned(
+                top: 0,
+                left: 0,
+                right: 0,
+                height:
+                    MediaQuery.paddingOf(context).top +
+                    IosNavigationMetrics.of(context).compactHeight,
+                child: _VideoViewerChrome(
+                  visible: controls.visible && !scrubbing.value,
+                  dragOpacity: chromeOpacity,
+                  child: Theme(
+                    data: ThemeData.dark(),
+                    child: IosNavigationBar(
+                      title: 'Video',
+                      actions: [
+                        IosNavigationAction(
+                          label: 'Close video viewer',
+                          symbol: 'xmark',
+                          onPressed: () => Navigator.of(context).maybePop(),
+                        ),
+                        IosNavigationAction(
+                          label: 'Share video',
+                          symbol: 'square.and.arrow.up',
+                          onPressed: canShare
+                              ? () => unawaited(shareVideo())
+                              : null,
+                        ),
+                      ],
+                    ),
                   ),
                 ),
-              ),
-            )
-          else
-            Positioned(
-              top: 0,
-              left: 0,
-              right: 0,
-              child: _VideoViewerChrome(
-                visible: controls.visible,
-                dragOpacity: chromeOpacity,
-                child: Theme(
-                  data: ThemeData.dark(),
-                  child: NavigationBackdrop(
-                    child: SafeArea(
-                      bottom: false,
-                      child: Align(
-                        alignment: AlignmentDirectional.centerEnd,
-                        child: Padding(
-                          padding: const EdgeInsetsDirectional.only(
-                            top: Grid.sm,
-                            end: Grid.sm,
-                          ),
-                          child: _MediaViewerCloseButton(
-                            key: const ValueKey(
-                              'message-media-video-viewer-close',
+              )
+            else
+              Positioned(
+                top: 0,
+                left: 0,
+                right: 0,
+                child: _VideoViewerChrome(
+                  visible: controls.visible && !scrubbing.value,
+                  dragOpacity: chromeOpacity,
+                  child: Theme(
+                    data: ThemeData.dark(),
+                    child: NavigationBackdrop(
+                      active: defaultTargetPlatform != TargetPlatform.android,
+                      child: SafeArea(
+                        bottom: false,
+                        child: Align(
+                          alignment: AlignmentDirectional.centerEnd,
+                          child: Padding(
+                            padding: EdgeInsetsDirectional.only(
+                              top: android ? Grid.xxs : Grid.sm,
+                              end: android ? Grid.xs : Grid.sm,
                             ),
-                            tooltip: 'Close video viewer',
-                            onPressed: () => Navigator.of(context).maybePop(),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                _MediaViewerCircleButton(
+                                  key: const ValueKey(
+                                    'message-media-video-viewer-share',
+                                  ),
+                                  icon: BuzzIcons.share,
+                                  tooltip: 'Share video',
+                                  overVideo: true,
+                                  onPressed: canShare
+                                      ? () => unawaited(shareVideo())
+                                      : null,
+                                ),
+                                const SizedBox(width: Grid.xxs),
+                                _MediaViewerCloseButton(
+                                  key: const ValueKey(
+                                    'message-media-video-viewer-close',
+                                  ),
+                                  tooltip: 'Close video viewer',
+                                  overVideo: true,
+                                  onPressed: () =>
+                                      Navigator.of(context).maybePop(),
+                                ),
+                              ],
+                            ),
                           ),
                         ),
                       ),
@@ -422,28 +574,45 @@ class MediaVideoViewerPage extends HookConsumerWidget {
                   ),
                 ),
               ),
-            ),
-          PositionedDirectional(
-            bottom: 0,
-            start: 0,
-            end: 0,
-            child: _VideoViewerChrome(
-              key: const ValueKey('message-media-video-viewer-controls'),
-              visible: controls.visible,
-              dragOpacity: chromeOpacity,
-              child: SafeArea(
-                child: _VideoViewerBottomControls(
-                  controller: controller.value,
-                  onInteractionStart: controls.beginInteraction,
-                  onInteractionEnd: controls.endInteraction,
-                  onReply: onReply == null
-                      ? null
-                      : () => unawaited(replyInThread()),
+            if (defaultTargetPlatform == TargetPlatform.android &&
+                controller.value?.value.isInitialized == true)
+              Positioned.fill(
+                child: Center(
+                  child: _VideoViewerChrome(
+                    visible: controls.visible && !scrubbing.value,
+                    dragOpacity: chromeOpacity,
+                    child: _AndroidVideoPlaybackControls(
+                      controller: controller.value!,
+                      onInteraction: controls.endInteraction,
+                    ),
+                  ),
+                ),
+              ),
+            PositionedDirectional(
+              bottom: 0,
+              start: 0,
+              end: 0,
+              child: _VideoViewerChrome(
+                key: const ValueKey('message-media-video-viewer-controls'),
+                visible: controls.visible,
+                dragOpacity: chromeOpacity,
+                child: SafeArea(
+                  child: _VideoViewerBottomControls(
+                    onScrubChanged: (value) => scrubbing.value =
+                        defaultTargetPlatform == TargetPlatform.android &&
+                        value,
+                    controller: controller.value,
+                    onInteractionStart: controls.beginInteraction,
+                    onInteractionEnd: controls.endInteraction,
+                    onReply: onReply == null
+                        ? null
+                        : () => unawaited(replyInThread()),
+                  ),
                 ),
               ),
             ),
-          ),
-        ],
+          ],
+        ),
       ),
     );
   }
@@ -503,6 +672,99 @@ class _VideoLoadingPoster extends StatelessWidget {
         BuzzIcons.video,
         size: 40,
         color: context.colors.onSurfaceVariant,
+      ),
+    );
+  }
+}
+
+class _AndroidVideoCarousel extends HookWidget {
+  static const _previousVideo = CustomSemanticsAction(label: 'Previous video');
+  static const _nextVideo = CustomSemanticsAction(label: 'Next video');
+
+  const _AndroidVideoCarousel({
+    required this.videos,
+    required this.initialIndex,
+    this.onSelectionChanged,
+    this.onReply,
+  });
+  final List<({String url, String? poster})> videos;
+  final int initialIndex;
+  final ValueChanged<int>? onSelectionChanged;
+  final VoidCallback? onReply;
+
+  @override
+  Widget build(BuildContext context) {
+    final pages = usePageController(initialPage: initialIndex);
+    final selected = useState(initialIndex);
+    final settling = useRef(false);
+    Future<void> settle(int step) async {
+      if (settling.value) return;
+      final next = (selected.value + step).clamp(0, videos.length - 1);
+      settling.value = true;
+      try {
+        if (MediaQuery.disableAnimationsOf(context)) {
+          pages.jumpToPage(next);
+        } else {
+          await pages.animateToPage(
+            next,
+            duration: const Duration(milliseconds: 220),
+            curve: Curves.easeOutCubic,
+          );
+        }
+        if (context.mounted && next != selected.value) {
+          selected.value = next;
+          onSelectionChanged?.call(next);
+        }
+      } finally {
+        settling.value = false;
+      }
+    }
+
+    return PageView.builder(
+      controller: pages,
+      pageSnapping: false,
+      physics: const NeverScrollableScrollPhysics(),
+      itemCount: videos.length,
+      itemBuilder: (context, index) => AnimatedBuilder(
+        animation: pages,
+        builder: (context, _) {
+          final distance =
+              ((pages.hasClients && pages.position.hasContentDimensions
+                      ? pages.page
+                      : null) ??
+                  initialIndex.toDouble()) -
+              index;
+          final active = selected.value == index;
+          return ExcludeSemantics(
+            excluding: !active,
+            child: MediaVideoViewerPage(
+              key: ValueKey(index),
+              videoUrl: videos[index].url,
+              posterUrl: videos[index].poster,
+              active: active,
+              pageOpacity: (1 - 2 * distance.abs()).clamp(0.0, 1.0),
+              onReply: onReply,
+              onPageDrag: (dx) {
+                if (settling.value || index != selected.value) return;
+                final position = pages.position;
+                final width = position.viewportDimension;
+                final offset = index * width - dx.clamp(1 - width, width - 1);
+                pages.jumpTo(
+                  offset.clamp(
+                    position.minScrollExtent,
+                    position.maxScrollExtent,
+                  ),
+                );
+              },
+              onSwipe: settle,
+              pagingSemanticsActions: {
+                if (index > 0) _previousVideo: () => unawaited(settle(-1)),
+                if (index < videos.length - 1)
+                  _nextVideo: () => unawaited(settle(1)),
+              },
+            ),
+          );
+        },
       ),
     );
   }

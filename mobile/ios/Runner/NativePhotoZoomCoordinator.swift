@@ -8,6 +8,7 @@ final class NativePhotoZoomCoordinator {
   private weak var parent: UIViewController?
   private var active: UIViewController?
   private var activeSession: Int?
+  private weak var activeVideo: AVPlayerViewController?
 
   init(messenger: FlutterBinaryMessenger, parentViewController: UIViewController?) {
     channel = FlutterMethodChannel(name: "buzz/native_photo_zoom", binaryMessenger: messenger)
@@ -31,8 +32,46 @@ final class NativePhotoZoomCoordinator {
         result(nil)
         return
       }
+      if call.method == "presentVideo" {
+        guard self.active == nil, self.activeVideo == nil, let presenter = self.presentationController(),
+              presenter.view.window != nil, presenter.presentedViewController == nil,
+              let args = call.arguments as? [String: Any], let path = args["path"] as? String,
+              FileManager.default.fileExists(atPath: path) else { result("unavailable"); return }
+        let controller = AVPlayerViewController()
+        controller.modalPresentationStyle = .fullScreen
+        controller.allowsPictureInPicturePlayback = false
+        controller.player = AVPlayer(url: URL(fileURLWithPath: path))
+        let lifetime = VideoPresentationLifetime()
+        var thumbnail: UIImageView?
+        if #available(iOS 18.0, *), args["reduceMotion"] as? Bool != true, !UIAccessibility.isReduceMotionEnabled,
+           let window = presenter.view.window, let bytes = args["bytes"] as? FlutterStandardTypedData,
+           let image = UIImage(data: bytes.data), let x = args["x"] as? Double, let y = args["y"] as? Double,
+           let width = args["width"] as? Double, let height = args["height"] as? Double,
+           let angle = args["angle"] as? Double, [x, y, width, height, angle].allSatisfy({ $0.isFinite }),
+           width > 0, height > 0 {
+          let anchor = Self.thumbnailAnchor(image: image, x: x, y: y, width: width, height: height,
+                                            angle: angle, presenter: presenter, window: window)
+          thumbnail = anchor
+          controller.preferredTransition = .zoom { [weak anchor] _ in anchor }
+        }
+        lifetime.onClose = { [weak self, weak controller, weak thumbnail] in
+          thumbnail?.removeFromSuperview()
+          controller?.player?.pause()
+          controller?.player = nil
+          self?.activeVideo = nil
+          result("closed")
+        }
+        controller.addChild(lifetime)
+        controller.view.addSubview(lifetime.view)
+        lifetime.view.isHidden = true
+        lifetime.didMove(toParent: controller)
+        let animate = args["reduceMotion"] as? Bool != true && !UIAccessibility.isReduceMotionEnabled
+        self.activeVideo = controller
+        presenter.present(controller, animated: animate) { controller.player?.play() }
+        return
+      }
       guard call.method == "present" else { result(FlutterMethodNotImplemented); return }
-      guard #available(iOS 18.0, *), self.active == nil,
+      guard #available(iOS 18.0, *), self.active == nil, self.activeVideo == nil,
         let args = call.arguments as? [String: Any],
         let bytes = args["bytes"] as? FlutterStandardTypedData,
         let image = UIImage(data: bytes.data),
@@ -44,17 +83,8 @@ final class NativePhotoZoomCoordinator {
         let window = presenter.view.window
       else { result("unavailable"); return }
 
-      let anchor = UIImageView(image: image)
-      anchor.contentMode = .scaleAspectFill
-      anchor.clipsToBounds = true
-      anchor.layer.cornerRadius = 26
-      anchor.layer.cornerCurve = .continuous
-      anchor.bounds = CGRect(x: 0, y: 0, width: width, height: height)
-      anchor.center = presenter.view.convert(CGPoint(x: x, y: y), from: window)
-      anchor.transform = CGAffineTransform(rotationAngle: angle)
-      anchor.isUserInteractionEnabled = false
-      anchor.isAccessibilityElement = false
-      presenter.view.addSubview(anchor)
+      let anchor = Self.thumbnailAnchor(image: image, x: x, y: y, width: width, height: height,
+                                        angle: angle, presenter: presenter, window: window)
 
       let labels = args["labels"] as? [String] ?? ["Photo"]
       let initial = args["initialIndex"] as? Int ?? 0
@@ -125,6 +155,23 @@ final class NativePhotoZoomCoordinator {
     }
   }
 
+  private static func thumbnailAnchor(image: UIImage, x: Double, y: Double, width: Double,
+                                      height: Double, angle: Double, presenter: UIViewController,
+                                      window: UIWindow) -> UIImageView {
+    let anchor = UIImageView(image: image)
+    anchor.contentMode = .scaleAspectFill
+    anchor.clipsToBounds = true
+    anchor.layer.cornerRadius = 26
+    anchor.layer.cornerCurve = .continuous
+    anchor.bounds = CGRect(x: 0, y: 0, width: width, height: height)
+    anchor.center = presenter.view.convert(CGPoint(x: x, y: y), from: window)
+    anchor.transform = CGAffineTransform(rotationAngle: angle)
+    anchor.isUserInteractionEnabled = false
+    anchor.isAccessibilityElement = false
+    presenter.view.addSubview(anchor)
+    return anchor
+  }
+
   // Implicit-engine registration can happen before the Flutter view controller
   // exists. Resolve the active scene at presentation time, as the other native
   // presentation bridges do, instead of retaining that initial nil value.
@@ -147,6 +194,21 @@ final class NativePhotoZoomCoordinator {
     return nil
   }
 
+}
+
+/// Keeps the Flutter-owned media file alive until the system player closes.
+private final class VideoPresentationLifetime: UIViewController {
+  var onClose: (() -> Void)?
+
+  override func viewDidDisappear(_ animated: Bool) {
+    super.viewDidDisappear(animated)
+    if parent?.isBeingDismissed == true || parent?.presentingViewController == nil {
+      onClose?()
+      onClose = nil
+    }
+  }
+
+  deinit { onClose?() }
 }
 
 @available(iOS 18.0, *)

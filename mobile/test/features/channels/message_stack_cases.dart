@@ -174,6 +174,36 @@ void stackJourneyTests() {
     }
   });
 
+  testWidgets('single video uses the photo card and opens the video player', (
+    tester,
+  ) async {
+    const clip = 'https://example.com/clip.mp4';
+    await tester.pumpWidget(
+      _testable(
+        const MessageContent(bubble: true, content: '![Clip]($clip)'),
+        disableAnimations: true,
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('stack-card:0')), findsOneWidget);
+    expect(
+      find.byKey(const ValueKey('message-media-stack-video:$clip')),
+      findsOneWidget,
+    );
+    expect(
+      find.byKey(const ValueKey('message-media-stack-count')),
+      findsNothing,
+    );
+    await tester.tap(
+      find.byKey(const ValueKey('message-media-video-preview:$clip')),
+    );
+    await tester.pumpAndSettle();
+    expect(
+      find.byKey(const ValueKey('message-media-video-viewer')),
+      findsOneWidget,
+    );
+  });
+
   testWidgets('mixed stacks keep video order and return from the fallback player', (
     tester,
   ) async {
@@ -232,6 +262,84 @@ void stackJourneyTests() {
       find.byKey(const ValueKey('message-media-video-viewer')),
       findsOneWidget,
     );
+    final surface = find.byKey(
+      const ValueKey('message-media-video-viewer-gesture'),
+    );
+    final width = tester.getSize(surface).width;
+    final drag = await tester.startGesture(
+      tester.getCenter(surface) + const Offset(0, 60),
+    );
+    await drag.moveBy(const Offset(-30, 0));
+    await tester.pump();
+    await drag.moveBy(Offset(-width * 0.3, 0));
+    await tester.pump();
+    final pages = find.byType(MediaVideoViewerPage);
+    expect(pages, findsNWidgets(2));
+    final outgoing = tester.getRect(pages.first);
+    final incoming = tester.getRect(pages.last);
+    expect(outgoing.right, inExclusiveRange(0, width));
+    expect(incoming.left, closeTo(outgoing.right, 0.01));
+    expect(
+      tester.widget<MediaVideoViewerPage>(pages.first).pageOpacity,
+      inExclusiveRange(0, 1),
+    );
+    await drag.up();
+    await tester.pumpAndSettle();
+    expect(
+      tester
+          .widget<MediaVideoViewerPage>(find.byType(MediaVideoViewerPage))
+          .videoUrl,
+      'https://example.com/second.mov',
+    );
+    await tester.dragFrom(
+      tester.getCenter(surface) + const Offset(0, 60),
+      const Offset(180, 0),
+    );
+    await tester.pumpAndSettle();
+    expect(
+      tester
+          .widget<MediaVideoViewerPage>(find.byType(MediaVideoViewerPage))
+          .videoUrl,
+      clip,
+    );
+    Future<void> performVideoAction(CustomSemanticsAction action) async {
+      final video = tester.getSemantics(
+        find.bySemanticsLabel('Hide video controls'),
+      );
+      final actionId = CustomSemanticsAction.getIdentifier(action);
+      expect(video.getSemanticsData().customSemanticsActionIds, [actionId]);
+      video.owner!.performAction(
+        video.id,
+        SemanticsAction.customAction,
+        actionId,
+      );
+      await tester.pumpAndSettle();
+    }
+
+    final semantics = tester.ensureSemantics();
+    try {
+      await tester.pump();
+      await performVideoAction(
+        const CustomSemanticsAction(label: 'Next video'),
+      );
+      expect(
+        tester
+            .widget<MediaVideoViewerPage>(find.byType(MediaVideoViewerPage))
+            .videoUrl,
+        'https://example.com/second.mov',
+      );
+      await performVideoAction(
+        const CustomSemanticsAction(label: 'Previous video'),
+      );
+      expect(
+        tester
+            .widget<MediaVideoViewerPage>(find.byType(MediaVideoViewerPage))
+            .videoUrl,
+        clip,
+      );
+    } finally {
+      semantics.dispose();
+    }
     await tester.tap(
       find.byKey(const ValueKey('message-media-video-viewer-close')),
     );

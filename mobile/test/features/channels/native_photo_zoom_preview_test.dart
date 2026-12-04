@@ -550,139 +550,99 @@ void main() {
     debugDefaultTargetPlatformOverride = null;
   }, skip: !NativePhotoZoomPreview.enabled);
 
-  for (final posterMode in ['none', 'cached', 'pending']) {
-    final usePoster = posterMode != 'none';
-    testWidgets('video uses $posterMode poster without delaying presentation', (
-      tester,
-    ) async {
-      debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
-      final key = GlobalKey();
-      late BuildContext context;
-      await tester.pumpWidget(
-        MaterialApp(
-          home: Builder(
-            builder: (value) {
-              context = value;
-              return Center(
-                child: RepaintBoundary(
-                  key: key,
-                  child: const SizedBox(
-                    width: 100,
-                    height: 100,
-                    child: ColoredBox(color: Colors.black),
-                  ),
-                ),
-              );
-            },
+  testWidgets('video tap presents only AVKit, including in a mixed stack', (
+    tester,
+  ) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+
+    final key = GlobalKey();
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Center(
+          child: RepaintBoundary(
+            key: key,
+            child: const SizedBox(width: 80, height: 60),
           ),
         ),
-      );
-      final image = _PendingPreview();
-      final pendingPoster = _PendingPreview();
-      late Completer<void> posterUpdated;
-      final videos = <int>[];
-      const codec = StandardMethodCodec();
-      Future<Object?> nativeCall(String method, int session, int index) async {
-        final reply = Completer<Object?>();
-        await messenger.handlePlatformMessage(
-          NativePhotoZoomPreview.channel.name,
-          codec.encodeMethodCall(
-            MethodCall(method, {'session': session, 'index': index}),
-          ),
-          (data) => reply.complete(codec.decodeEnvelope(data!)),
-        );
-        return reply.future;
-      }
+      ),
+    );
+    final calls = <String>[];
+    messenger.setMockMethodCallHandler(NativePhotoZoomPreview.channel, (
+      call,
+    ) async {
+      calls.add(call.method);
+      if (call.method == 'isSupported') return true;
+      expect(call.arguments['path'], '/temporary/clip.mp4');
+      expect(call.arguments['bytes'], isA<Uint8List>());
+      expect(call.arguments['width'], 80);
+      expect(call.arguments['height'], 60);
+      return 'closed';
+    });
+    final poster = _PendingPreview();
+    final fallback = await tester.runAsync(
+      () => NativePhotoZoomPreview.open(
+        context: key.currentContext!,
+        sourceKeys: [GlobalKey(), key],
+        providers: [provider, poster],
+        urls: ['album.gif', 'clip.mp4'],
+        labels: ['Photo', 'Clip'],
+        initialIndex: 1,
+        videoIndices: {1},
+        loadVideo: (index) async {
+          expect(index, 1);
+          return '/temporary/clip.mp4';
+        },
+        onSelect: (_) async {},
+      ),
+    );
+    expect(fallback, isFalse);
+    expect(calls, ['isSupported', 'presentVideo']);
+    expect(poster.started, isFalse);
+    debugDefaultTargetPlatformOverride = null;
+  }, skip: !NativePhotoZoomPreview.enabled);
 
-      messenger.setMockMethodCallHandler(NativePhotoZoomPreview.channel, (
-        call,
-      ) async {
-        if (call.method == 'isSupported') return true;
-        if (call.method == 'imageFrame') {
-          posterUpdated.complete();
-          return null;
-        }
-        final args = call.arguments as Map;
-        if (posterMode == 'pending') {
-          expect(
-            pendingPoster.frame.isCompleted,
-            isFalse,
-            reason: 'Presentation must not wait for the remote poster',
-          );
-          final decoder = await ui.instantiateImageCodec(provider.bytes);
-          pendingPoster.frame.complete(
-            ImageInfo(image: (await decoder.getNextFrame()).image),
-          );
-          decoder.dispose();
-          await posterUpdated.future.timeout(const Duration(seconds: 5));
-        }
-        expect(args['videoIndices'], [0, 2]);
-        expect(args['bytes'], isA<Uint8List>());
-        if (posterMode == 'cached') {
-          final codec = await ui.instantiateImageCodec(
-            args['bytes'] as Uint8List,
-          );
-          final frame = await codec.getNextFrame();
-          expect(
-            frame.image.width,
-            2,
-            reason: 'Use the poster, not the 100-pixel source snapshot',
-          );
-          frame.image.dispose();
-          codec.dispose();
-        }
-        final session = args['session'] as int;
-        expect(await nativeCall('image', session, 0), isNull);
-        expect(await nativeCall('video', session, 1), isNull);
-        expect(await nativeCall('video', session, 2), isNull);
-        expect(await nativeCall('video', session - 1, 0), isNull);
-        expect(await nativeCall('video', session, 0), '/temporary/clip.mp4');
-        await nativeCall('select', session, 2);
-        expect(await nativeCall('video', session, 0), isNull);
-        expect(await nativeCall('video', session, 2), '/temporary/clip.mp4');
-        return 'closed';
-      });
-      await tester.runAsync(() async {
-        posterUpdated = Completer<void>();
-        if (posterMode == 'cached') await precacheImage(provider, context);
-        expect(
-          await NativePhotoZoomPreview.open(
-            context: context,
-            sourceKeys: [key, key, key],
-            providers: [image, provider, image],
-            previewProviders: usePoster
-                ? [
-                    posterMode == 'pending' ? pendingPoster : provider,
-                    provider,
-                    provider,
-                  ]
-                : null,
-            urls: [
-              'https://example.org/clip.mp4',
-              'https://example.org/photo.jpg',
-              'https://example.org/second.mov',
-            ],
-            labels: ['Clip', 'Photo', 'Second'],
-            initialIndex: 0,
-            videoIndices: {0, 2},
-            loadVideo: (index) async {
-              videos.add(index);
-              return '/temporary/clip.mp4';
-            },
-            onSelect: (_) async {},
-          ),
-          isFalse,
-        );
-      });
-      expect(videos, [0, 2]);
-      expect(
-        image.started,
-        isFalse,
-        reason: 'A video URL must never enter the image decoder',
-      );
-      debugDefaultTargetPlatformOverride = null;
-    }, skip: !NativePhotoZoomPreview.enabled);
-  }
+  testWidgets('cancelling a slow video load prevents late presentation', (
+    tester,
+  ) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
+    final key = GlobalKey();
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(body: SizedBox(key: key)),
+      ),
+    );
+    final calls = <String>[];
+    messenger.setMockMethodCallHandler(NativePhotoZoomPreview.channel, (
+      call,
+    ) async {
+      calls.add(call.method);
+      return true;
+    });
+    final download = Completer<String?>();
+    final opening = NativePhotoZoomPreview.open(
+      context: key.currentContext!,
+      sourceKeys: [key],
+      providers: [provider],
+      urls: ['clip.mp4'],
+      labels: ['Clip'],
+      initialIndex: 0,
+      videoIndices: {0},
+      loadVideo: (_) => download.future,
+      onSelect: (_) async {},
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    await tester.pumpAndSettle();
+    expect(find.text('Loading video…'), findsOneWidget);
+    await tester.tap(find.byType(TextButton));
+    await tester.pumpAndSettle();
+    expect(await opening, isFalse);
+    download.complete('/temporary/clip.mp4');
+    await tester.pump();
+    expect(calls, ['isSupported']);
+    debugDefaultTargetPlatformOverride = null;
+  }, skip: !NativePhotoZoomPreview.enabled);
 
   testWidgets(
     'unsupported platform preserves existing gallery without decoding',

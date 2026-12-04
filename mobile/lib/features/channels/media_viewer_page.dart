@@ -7,12 +7,15 @@ import 'package:duo_kit/duo_kit.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/physics.dart';
+import 'package:flutter/semantics.dart' show CustomSemanticsAction;
 import 'package:flutter/services.dart';
 import 'package:flutter_hooks/flutter_hooks.dart';
+import 'package:flutter_svg/flutter_svg.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:http/http.dart' as http;
 import 'package:buzz/shared/theme/buzz_icons.dart';
 import 'package:path_provider/path_provider.dart';
+import 'package:share_plus/share_plus.dart';
 import 'package:video_player/video_player.dart';
 
 import '../../shared/relay/relay.dart';
@@ -24,6 +27,7 @@ import '../../shared/widgets/duo_toolbar.dart';
 import '../../shared/widgets/ios_glass_navigation_button.dart';
 import '../../shared/widgets/ios_navigation_bar.dart';
 import '../../shared/widgets/navigation_backdrop.dart';
+import '../../shared/widgets/buzz_navigation_metrics.dart';
 import 'media_viewer_hero.dart';
 
 export 'media_viewer_hero.dart';
@@ -160,9 +164,14 @@ void openVideoViewer(
   BuildContext context, {
   required String videoUrl,
   String? posterUrl,
+  List<({String url, String? poster})> videos = const [],
+  int initialIndex = 0,
+  ValueChanged<int>? onSelectionChanged,
   VoidCallback? onReply,
 }) {
-  Navigator.of(context).push(
+  // The root navigator covers the whole window, so on a tablet or an unfolded
+  // foldable the video is full screen rather than inside the detail pane.
+  Navigator.of(context, rootNavigator: true).push(
     PageRouteBuilder<void>(
       transitionDuration: MediaQuery.disableAnimationsOf(context)
           ? Duration.zero
@@ -170,12 +179,37 @@ void openVideoViewer(
       reverseTransitionDuration: MediaQuery.disableAnimationsOf(context)
           ? Duration.zero
           : _imageViewerPopDuration,
-      pageBuilder: (context, animation, secondaryAnimation) =>
-          MediaVideoViewerPage(
-            videoUrl: videoUrl,
-            posterUrl: posterUrl,
+      pageBuilder: (context, animation, secondaryAnimation) => HookBuilder(
+        builder: (context) {
+          if (defaultTargetPlatform == TargetPlatform.android &&
+              videos.length > 1) {
+            return _AndroidVideoCarousel(
+              videos: videos,
+              initialIndex: initialIndex,
+              onSelectionChanged: onSelectionChanged,
+              onReply: onReply,
+            );
+          }
+          final index = useState(initialIndex);
+          final clip = videos.isEmpty
+              ? (url: videoUrl, poster: posterUrl)
+              : videos[index.value];
+          return MediaVideoViewerPage(
+            key: ValueKey(index.value),
+            videoUrl: clip.url,
+            posterUrl: clip.poster,
             onReply: onReply,
-          ),
+            onSwipe: videos.length < 2
+                ? null
+                : (step) {
+                    final next = index.value + step;
+                    if (next < 0 || next >= videos.length) return;
+                    index.value = next;
+                    onSelectionChanged?.call(next);
+                  },
+          );
+        },
+      ),
       transitionsBuilder: (context, animation, secondaryAnimation, child) =>
           _MediaViewerRouteTransition(animation: animation, child: child),
     ),

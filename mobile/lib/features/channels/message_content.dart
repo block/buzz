@@ -338,6 +338,10 @@ class MessageContent extends HookConsumerWidget {
             imetaByUrl,
             includeVideos: bubble,
             includeSinglePhoto: bubble,
+            includeSingleVideo:
+                bubble &&
+                (defaultTargetPlatform == TargetPlatform.android ||
+                    defaultTargetPlatform == TargetPlatform.iOS),
           )
         : null;
     final galleryText = trailingGallery?.content ?? normalizedContent;

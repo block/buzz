@@ -108,12 +108,16 @@ class _Player extends VideoPlayerPlatform {
   }
 }
 
+final _share = find.byKey(const ValueKey('message-media-video-viewer-share'));
 final _surface = find.byKey(
   const ValueKey('message-media-video-viewer-gesture'),
 );
 final _play = find.byKey(
   const ValueKey('message-media-video-viewer-play-pause'),
 );
+Offset _videoGesturePoint(WidgetTester tester) =>
+    tester.getCenter(_surface) - const Offset(0, 65);
+
 final _timeline = find.byKey(
   const ValueKey('message-media-video-viewer-timeline'),
 );
@@ -123,7 +127,9 @@ final _chrome = find.byKey(
 
 double _opacity(WidgetTester tester) => tester
     .widget<AnimatedOpacity>(
-      find.descendant(of: _chrome, matching: find.byType(AnimatedOpacity)),
+      find
+          .descendant(of: _chrome, matching: find.byType(AnimatedOpacity))
+          .first,
     )
     .opacity;
 
@@ -237,11 +243,11 @@ void main() {
       await tester.pump(const Duration(milliseconds: 200));
       expect(_play.hitTestable(), findsNothing);
       expect(find.bySemanticsLabel('Pause video'), findsNothing);
-      await tester.tap(_surface);
+      await tester.tapAt(_videoGesturePoint(tester));
       await tester.pumpAndSettle();
       expect(_opacity(tester), 1);
       expect(_play.hitTestable(), findsOneWidget);
-      await tester.tap(_surface);
+      await tester.tapAt(_videoGesturePoint(tester));
       await tester.pumpAndSettle();
       expect(_opacity(tester), 0);
       expect(
@@ -263,14 +269,14 @@ void main() {
       await tester.pump(const Duration(seconds: 5));
       expect(_opacity(tester), 1);
       expect(player.pauses, initialPauses + 1);
-      await tester.tap(_surface);
+      await tester.tapAt(_videoGesturePoint(tester));
       await tester.pumpAndSettle();
       expect(
         _opacity(tester),
         0,
         reason: 'Paused controls can still be hidden manually',
       );
-      await tester.tap(_surface);
+      await tester.tapAt(_videoGesturePoint(tester));
       await tester.pumpAndSettle();
       await tester.tap(_play);
       await tester.pump();
@@ -433,7 +439,7 @@ void main() {
       await _pumpVideo(tester, accessible: true, reduceMotion: true);
       await tester.pump(const Duration(seconds: 10));
       expect(_opacity(tester), 1);
-      await tester.tap(_surface);
+      await tester.tapAt(_videoGesturePoint(tester));
       await tester.pump();
       expect(_opacity(tester), 0);
       expect(find.bySemanticsLabel('Pause video'), findsNothing);
@@ -466,7 +472,9 @@ void main() {
         reason: 'One named restore stop, no anonymous duplicate',
       );
       final fade = tester.widget<AnimatedOpacity>(
-        find.descendant(of: _chrome, matching: find.byType(AnimatedOpacity)),
+        find
+            .descendant(of: _chrome, matching: find.byType(AnimatedOpacity))
+            .first,
       );
       expect(fade.duration, Duration.zero);
       semanticsOwner.performAction(restoreNode.id, SemanticsAction.tap);
@@ -573,7 +581,7 @@ void main() {
           isTrue,
         );
       }
-      await tester.tap(_surface);
+      await tester.tapAt(_videoGesturePoint(tester));
       await tester.pumpAndSettle();
       expect(_opacity(tester), 0);
       expect(_play.hitTestable(), findsNothing);
@@ -581,6 +589,22 @@ void main() {
       debugDefaultTargetPlatformOverride = null;
     },
   );
+
+  testWidgets('center buttons seek ten seconds and clamp at the start', (
+    tester,
+  ) async {
+    final player = await _pumpVideo(tester);
+    for (final (label, seconds) in [
+      ('Forward 10 seconds', 10),
+      ('Back 10 seconds', 0),
+      ('Back 10 seconds', 0),
+    ]) {
+      await tester.tap(find.byTooltip(label));
+      await tester.pump();
+      expect(player.position, Duration(seconds: seconds));
+    }
+    await _disposeVideo(tester);
+  });
 
   for (final width in [320.0, 420.0]) {
     testWidgets('transport and reply actions use two rows at $width pixels', (
@@ -591,7 +615,14 @@ void main() {
       addTearDown(tester.view.resetPhysicalSize);
       addTearDown(tester.view.resetDevicePixelRatio);
       await _pumpVideo(tester, onReply: () {});
-      final centerY = tester.getCenter(_play).dy;
+      expect(tester.getCenter(_play), Offset(width / 2, 350));
+      final back = find.byTooltip('Back 10 seconds');
+      final forward = find.byTooltip('Forward 10 seconds');
+      expect(tester.getCenter(back).dy, 350);
+      expect(tester.getCenter(forward).dy, 350);
+      expect(tester.getCenter(back).dx, lessThan(width / 2));
+      expect(tester.getCenter(forward).dx, greaterThan(width / 2));
+      final centerY = tester.getCenter(_timeline).dy;
       for (final control in [
         _timeline,
         find.byKey(const ValueKey('message-media-video-viewer-current-time')),
@@ -604,13 +635,15 @@ void main() {
       final reply = find.byKey(
         const ValueKey('message-media-video-viewer-reply-thread'),
       );
-      final lowerY = tester.getCenter(reply).dy;
-      expect(lowerY, greaterThan(centerY));
+      expect(tester.getSize(reply), const Size.square(48));
+      final actionsY = tester.getCenter(reply).dy;
+      expect(actionsY, lessThan(centerY));
       for (final control in [
         find.byKey(const ValueKey('message-media-video-viewer-speed')),
         find.byKey(const ValueKey('message-media-video-viewer-mute')),
       ]) {
-        expect(tester.getCenter(control).dy, closeTo(lowerY, 0.01));
+        expect(tester.getSize(control), const Size.square(48));
+        expect(tester.getCenter(control).dy, closeTo(actionsY, 0.01));
         expect(tester.getRect(control).right, lessThanOrEqualTo(width));
       }
       expect(tester.getSize(_timeline).width, greaterThanOrEqualTo(64));
@@ -619,15 +652,44 @@ void main() {
     });
   }
 
+  testWidgets('actions over the video have a dark backing on Android', (
+    tester,
+  ) async {
+    // A faint white circle disappears over light video such as a screen recording.
+    await _pumpVideo(tester, onReply: () {});
+    for (final key in [
+      'message-media-video-viewer-reply-thread',
+      'message-media-video-viewer-share',
+      'message-media-video-viewer-close',
+    ]) {
+      final backing = tester.widget<DecoratedBox>(
+        find
+            .descendant(
+              of: find.byKey(ValueKey(key)),
+              matching: find.byType(DecoratedBox),
+            )
+            .first,
+      );
+      final color = (backing.decoration as BoxDecoration).color!;
+      // Worst case is a white frame behind the button: the white icon still
+      // needs WCAG's 3:1 for non-text UI against the blended backing.
+      final behind = Color.alphaBlend(color, Colors.white).computeLuminance();
+      expect(1.05 / (behind + 0.05), greaterThanOrEqualTo(3), reason: key);
+    }
+    await _disposeVideo(tester);
+  });
+
   testWidgets(
     'pinch zoom and pan preserve playback and controls, then reset to fit',
     (tester) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.linux;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
       final player = await _pumpVideo(tester);
       final viewer = tester.widget<InteractiveViewer>(
         find.byKey(const ValueKey('message-media-video-viewer-zoom')),
       );
       final transform = viewer.transformationController!;
-      final center = tester.getCenter(_surface);
+      final center = _videoGesturePoint(tester);
       final pausesBefore = player.pauses;
 
       Future<void> pinch(double start, double end) async {
@@ -681,6 +743,7 @@ void main() {
       );
       expect(tester.takeException(), isNull);
       await _disposeVideo(tester);
+      debugDefaultTargetPlatformOverride = null;
     },
   );
 
@@ -688,6 +751,8 @@ void main() {
     testWidgets(
       'double tap recenters video and enables swipe to close (reduced motion: $reduceMotion)',
       (tester) async {
+        debugDefaultTargetPlatformOverride = TargetPlatform.linux;
+        addTearDown(() => debugDefaultTargetPlatformOverride = null);
         final player = await _pumpVideo(
           tester,
           pushRoute: true,
@@ -705,11 +770,15 @@ void main() {
         final initialPauses = player.pauses;
         final initialPlays = player.plays;
         // Reset while a zoomed pan still has momentum.
-        await tester.fling(_surface, const Offset(0, 120), 1500);
+        await tester.flingFrom(
+          _videoGesturePoint(tester),
+          const Offset(0, 120),
+          1500,
+        );
         await tester.pump(const Duration(milliseconds: 16));
-        await tester.tap(_surface);
+        await tester.tapAt(_videoGesturePoint(tester));
         await tester.pump(const Duration(milliseconds: 50));
-        await tester.tap(_surface);
+        await tester.tapAt(_videoGesturePoint(tester));
         await tester.pumpAndSettle();
         expect(
           transform.value.storage,
@@ -733,7 +802,7 @@ void main() {
               .panEnabled,
           isFalse,
         );
-        await tester.drag(_surface, const Offset(0, 160));
+        await tester.dragFrom(_videoGesturePoint(tester), const Offset(0, 160));
         await tester.pumpAndSettle();
         expect(
           find.byKey(const ValueKey('message-media-video-viewer')),
@@ -741,13 +810,14 @@ void main() {
         );
         expect(find.text('Viewer closed'), findsOneWidget);
         await _disposeVideo(tester);
+        debugDefaultTargetPlatformOverride = null;
       },
     );
   }
 
   testWidgets('a second finger cancels a video dismiss drag', (tester) async {
     final player = await _pumpVideo(tester, reduceMotion: true);
-    final center = tester.getCenter(_surface);
+    final center = _videoGesturePoint(tester);
     final pausesBefore = player.pauses;
     final first = await tester.startGesture(
       center - const Offset(40, 0),
@@ -777,23 +847,118 @@ void main() {
     await _disposeVideo(tester);
   });
 
-  testWidgets('portrait video uses the same bounded stage as photos', (
-    tester,
-  ) async {
+  for (final screen in [const Size(390, 844), const Size(844, 390)]) {
+    testWidgets('Android pinch snaps to fill and back on $screen', (
+      tester,
+    ) async {
+      tester.view.physicalSize = screen;
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      await _pumpVideo(tester);
+      Rect bounds() => tester.getRect(find.byType(VideoPlayer));
+      final original = bounds();
+      Future<void> pinch(double start, double end) async {
+        final point = _videoGesturePoint(tester);
+        final left = await tester.startGesture(
+          point - Offset(start, 0),
+          pointer: 1,
+        );
+        final right = await tester.startGesture(
+          point + Offset(start, 0),
+          pointer: 2,
+        );
+        for (var i = 1; i <= 5; i++) {
+          final distance = start + (end - start) * i / 5;
+          await left.moveTo(point - Offset(distance, 0));
+          await right.moveTo(point + Offset(distance, 0));
+          await tester.pump();
+        }
+        await left.up();
+        await right.up();
+        await tester.pump();
+      }
+
+      await pinch(25, 75);
+      await tester.pump(const Duration(milliseconds: 120));
+      final midway = bounds();
+      expect(midway.width, greaterThan(original.width));
+      await tester.pump(const Duration(milliseconds: 140));
+      expect(bounds().width, greaterThan(midway.width));
+      expect(bounds().width, greaterThanOrEqualTo(screen.width - 0.01));
+      expect(bounds().height, greaterThanOrEqualTo(screen.height - 0.01));
+      final full = bounds();
+      await pinch(75, 25);
+      await tester.pump(const Duration(milliseconds: 120));
+      expect(bounds().width, inExclusiveRange(original.width, full.width));
+      await tester.pump(const Duration(milliseconds: 140));
+      expect(bounds(), original);
+      await _disposeVideo(tester);
+    });
+  }
+
+  testWidgets('portrait video fits between controls', (tester) async {
     tester.view.physicalSize = const Size(390, 844);
     tester.view.devicePixelRatio = 1;
     tester.view.viewPadding = const FakeViewPadding(top: 59, bottom: 34);
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
     addTearDown(tester.view.resetViewPadding);
-    await _pumpVideo(tester, videoSize: const Size(900, 3000));
+    await _pumpVideo(tester, videoSize: const Size(1080, 1920));
     final bounds = tester.getRect(find.byType(VideoPlayer));
-    expect(bounds.top, closeTo(59 + 48 + 8, 0.01));
-    expect(bounds.bottom, closeTo(844 - 34 - 56 - 16, 0.01));
-    expect(bounds.width / bounds.height, closeTo(900 / 3000, 0.001));
-    await tester.tap(_surface);
+    expect(bounds.top, greaterThan(tester.getRect(_share).bottom));
+    expect(bounds.bottom, lessThan(tester.getRect(_timeline).top));
+    expect(bounds.width / bounds.height, closeTo(9 / 16, 0.001));
+    await tester.tapAt(_videoGesturePoint(tester));
     await tester.pumpAndSettle();
+    expect(_opacity(tester), 0);
     expect(tester.getRect(find.byType(VideoPlayer)), bounds);
+    await _disposeVideo(tester);
+  });
+
+  testWidgets('share button shares the downloaded video file', (tester) async {
+    const shareChannel = MethodChannel('dev.fluttercommunity.plus/share');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    final calls = <MethodCall>[];
+    messenger.setMockMethodCallHandler(shareChannel, (call) async {
+      calls.add(call);
+      return 'dev.fluttercommunity.plus/share/unavailable';
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(shareChannel, null));
+    await _pumpVideo(tester);
+    await tester.runAsync(() async {
+      await tester.tap(_share);
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+    });
+    await tester.pump();
+    expect(calls, hasLength(1));
+    final paths = (calls.single.arguments as Map)['paths'] as List;
+    expect(paths.single as String, contains('buzz-video-'));
+    await _disposeVideo(tester);
+  });
+
+  testWidgets('rotating into landscape fits video to the full screen height', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(440, 956);
+    tester.view.devicePixelRatio = 1;
+    tester.view.viewPadding = const FakeViewPadding(
+      left: 62,
+      right: 62,
+      bottom: 21,
+    );
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    addTearDown(tester.view.resetViewPadding);
+    await _pumpVideo(tester, videoSize: const Size(1600, 1000));
+    tester.view.physicalSize = const Size(956, 440);
+    await tester.pumpAndSettle();
+    final bounds = tester.getRect(find.byType(VideoPlayer));
+    expect(bounds.top, closeTo(0, 0.01));
+    expect(bounds.bottom, closeTo(440, 0.01));
+    expect(bounds.center.dx, closeTo(956 / 2, 0.01));
+    expect(bounds.width / bounds.height, closeTo(1600 / 1000, 0.001));
     await _disposeVideo(tester);
   });
 

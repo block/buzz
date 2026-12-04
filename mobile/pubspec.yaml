@@ -90,6 +90,10 @@ flutter:
     - shaders/toast_island.frag
     - shaders/onboarding_wordmark.frag
   assets:
+    - assets/images/tabler-rewind-backward-10.svg
+    - assets/images/tabler-rewind-forward-10.svg
+    - assets/images/tabler-player-play-filled.svg
+    - assets/images/tabler-player-pause-filled.svg
     - assets/images/welcome-bee.svg
     - assets/images/buzz-icon.png
     - assets/images/shell-gradient.png

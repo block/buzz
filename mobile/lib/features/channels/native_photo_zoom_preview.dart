@@ -54,6 +54,7 @@ class NativePhotoZoomPreview {
     if (!enabled || defaultTargetPlatform != TargetPlatform.iOS) return true;
     // Metadata wins over the extension (e.g. a GIF served at a .jpg URL).
     for (var i = 0; i < urls.length; i++) {
+      if (videoIndices.contains(initialIndex)) break;
       if (videoIndices.contains(i)) continue;
       final mime = mimeTypes?[i]?.split(';').first.trim().toLowerCase();
       final path = Uri.tryParse(urls[i])?.path.toLowerCase() ?? '';
@@ -83,6 +84,27 @@ class NativePhotoZoomPreview {
     try {
       if (await channel.invokeMethod<bool>('isSupported') != true) return true;
       if (!context.mounted) return false;
+      if (videoIndices.contains(initialIndex)) {
+        final route = ModalRoute.of(context);
+        final path = await _loadTappedVideo(
+          context,
+          () async => loadVideo?.call(initialIndex),
+        );
+        if (!context.mounted || route?.isCurrent == false || path == null) {
+          return false;
+        }
+        final key = sourceKeys[initialIndex];
+        final reduceMotion = MediaQuery.disableAnimationsOf(context);
+        final thumbnail = reduceMotion ? null : await _snapshot(key);
+        if (!context.mounted || route?.isCurrent == false) return false;
+        final result = await channel.invokeMethod<String>('presentVideo', {
+          ...?_geometry(key),
+          'bytes': thumbnail,
+          'path': path,
+          'reduceMotion': reduceMotion,
+        });
+        return result != 'closed';
+      }
       final configuration = createLocalImageConfiguration(context);
       final reduceMotion = MediaQuery.disableAnimationsOf(context);
       final railMetrics = IosNavigationMetrics.of(context);
@@ -99,22 +121,11 @@ class NativePhotoZoomPreview {
       });
       window = loads;
       final initialPoster = previewProvider ?? previewProviders?[initialIndex];
-      final isVideo = videoIndices.contains(initialIndex);
-      final posterLoad = isVideo && initialPoster != null
-          ? loads.load(initialIndex, initialPoster, preview: true)
-          : null;
-      // Only wait for PNG encoding when the poster was already decoded.
-      // Network-backed posters must never delay opening playable video.
-      final cachedPoster =
-          loads.loads[(initialIndex, true)]?.receivedFrame == true;
-      final bytes = isVideo
-          ? (cachedPoster ? await posterLoad : null) ??
-                await _snapshot(sourceKeys[initialIndex])
-          : await loads.load(
-              initialIndex,
-              initialPoster ?? providers[initialIndex],
-              preview: true,
-            );
+      final bytes = await loads.load(
+        initialIndex,
+        initialPoster ?? providers[initialIndex],
+        preview: true,
+      );
       if (bytes == null) return true;
       if (!context.mounted) return false;
       final geometry = _geometry(sourceKeys[initialIndex]);
@@ -180,19 +191,6 @@ class NativePhotoZoomPreview {
         'railWindowWidth': railMetrics.windowSize?.width,
         'railWindowHeight': railMetrics.windowSize?.height,
       });
-      if (posterLoad != null && !cachedPoster) {
-        unawaited(
-          posterLoad
-              .then((poster) async {
-                if (poster != null &&
-                    !loads.disposed &&
-                    loads.index == initialIndex) {
-                  await loads.onFrame(initialIndex, poster);
-                }
-              })
-              .catchError((Object _) {}),
-        );
-      }
       final result = await presentation;
       if (result == 'reply' && context.mounted) onReply?.call();
       return result == null || result == 'unavailable';
@@ -204,6 +202,61 @@ class NativePhotoZoomPreview {
       channel.setMethodCallHandler(null);
       _presenting = false;
     }
+  }
+
+  // Keep fast opens direct. For slower downloads the dialog can be dismissed
+  // while the caller disposes the request and its temporary file.
+  static Future<String?> _loadTappedVideo(
+    BuildContext context,
+    Future<String?> Function() load,
+  ) async {
+    final source = ModalRoute.of(context);
+    final navigator = Navigator.of(context);
+    final cancelled = Completer<String?>();
+    DialogRoute<void>? progress;
+    final timer = Timer(const Duration(milliseconds: 250), () {
+      if (!context.mounted || source?.isCurrent == false) {
+        cancelled.complete(null);
+        return;
+      }
+      final dialog = DialogRoute<void>(
+        context: context,
+        builder: (context) => AlertDialog(
+          content: const Text('Loading video…'),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context),
+              child: Text(MaterialLocalizations.of(context).cancelButtonLabel),
+            ),
+          ],
+        ),
+      );
+      progress = dialog;
+      unawaited(
+        navigator.push(dialog).then((_) {
+          if (!cancelled.isCompleted) cancelled.complete(null);
+        }),
+      );
+    });
+    String? path;
+    try {
+      path = await Future.any([load(), cancelled.future]);
+    } finally {
+      timer.cancel();
+      final dialog = progress;
+      if (dialog != null && dialog.isActive) navigator.removeRoute(dialog);
+    }
+    if (path == null &&
+        !cancelled.isCompleted &&
+        context.mounted &&
+        source?.isCurrent != false) {
+      ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+        const SnackBar(
+          content: Text('Video could not load. Tap the video to retry.'),
+        ),
+      );
+    }
+    return path;
   }
 
   static Future<Uint8List?> _snapshot(GlobalKey key) async {

@@ -4,12 +4,14 @@ class _VideoViewerBottomControls extends StatelessWidget {
   const _VideoViewerBottomControls({
     required this.controller,
     required this.onReply,
+    required this.onScrubChanged,
     required this.onInteractionStart,
     required this.onInteractionEnd,
   });
 
   final VideoPlayerController? controller;
   final VoidCallback? onReply;
+  final ValueChanged<bool> onScrubChanged;
   final VoidCallback onInteractionStart;
   final VoidCallback onInteractionEnd;
 
@@ -27,6 +29,7 @@ class _VideoViewerBottomControls extends StatelessWidget {
             _VideoTransportBar(
               controller: readyController,
               onReply: onReply,
+              onScrubChanged: onScrubChanged,
               onInteractionStart: onInteractionStart,
               onInteractionEnd: onInteractionEnd,
             ),
@@ -34,12 +37,7 @@ class _VideoViewerBottomControls extends StatelessWidget {
             const SizedBox(height: Grid.xxs),
             Align(
               alignment: AlignmentDirectional.centerStart,
-              child: _MediaViewerCircleButton(
-                key: const ValueKey('message-media-video-viewer-reply-thread'),
-                icon: BuzzIcons.messageSquareReply,
-                tooltip: 'Reply in thread',
-                onPressed: onReply,
-              ),
+              child: _VideoReplyButton(onReply: onReply!, height: 48),
             ),
           ],
         ],
@@ -52,12 +50,14 @@ class _VideoTransportBar extends HookConsumerWidget {
   const _VideoTransportBar({
     required this.controller,
     required this.onReply,
+    required this.onScrubChanged,
     required this.onInteractionStart,
     required this.onInteractionEnd,
   });
 
   final VideoPlayerController controller;
   final VoidCallback? onReply;
+  final ValueChanged<bool> onScrubChanged;
   final VoidCallback onInteractionStart;
   final VoidCallback onInteractionEnd;
 
@@ -73,6 +73,7 @@ class _VideoTransportBar extends HookConsumerWidget {
     final scrubGeneration = useRef(0);
 
     void beginScrub(double next) {
+      onScrubChanged(true);
       scrubGeneration.value++;
       ScaffoldMessenger.of(context).hideCurrentSnackBar();
       onInteractionStart();
@@ -101,6 +102,7 @@ class _VideoTransportBar extends HookConsumerWidget {
         }
       } finally {
         if (isCurrent()) {
+          onScrubChanged(false);
           scrubPosition.value = null;
           onInteractionEnd();
         }
@@ -116,8 +118,10 @@ class _VideoTransportBar extends HookConsumerWidget {
       color: Colors.white,
       fontFeatures: const [FontFeature.tabularFigures()],
     );
+    final android = defaultTargetPlatform == TargetPlatform.android;
     final speedStyle = context.textTheme.labelMedium!.copyWith(
       color: Colors.white,
+      fontFeatures: android ? const [FontFeature.tabularFigures()] : null,
     );
     final textScaler = MediaQuery.textScalerOf(context);
     final textDirection = Directionality.of(context);
@@ -138,6 +142,13 @@ class _VideoTransportBar extends HookConsumerWidget {
         speed: measure('0.75×', speedStyle),
       );
     }, [totalTime, timeStyle, speedStyle, textScaler, textDirection]);
+    Widget timestamp(Text text) => android
+        ? _VideoViewerChrome(
+            visible: scrubPosition.value == null,
+            dragOpacity: 1,
+            child: text,
+          )
+        : text;
     final timeline = Expanded(
       child: SliderTheme(
         data: SliderTheme.of(context).copyWith(
@@ -176,28 +187,12 @@ class _VideoTransportBar extends HookConsumerWidget {
         ),
       ),
     );
-    final playPause = IconButton(
-      key: const ValueKey('message-media-video-viewer-play-pause'),
-      onPressed: () {
-        onInteractionEnd();
-        if (value.isPlaying) {
-          unawaited(controller.pause());
-        } else {
-          unawaited(controller.play());
-        }
-      },
-      tooltip: value.isPlaying ? 'Pause video' : 'Play video',
-      icon: Icon(
-        value.isPlaying ? BuzzIcons.pause : BuzzIcons.play,
-        color: Colors.white,
-        size: 20,
-      ),
-    );
     const speeds = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0];
     final nextSpeed =
         speeds[(speeds.indexOf(value.playbackSpeed) + 1) % speeds.length];
     String speedLabel(double speed) =>
         '${speed.toString().replaceFirst(RegExp(r'\.0$'), '')}×';
+    final speedText = Text(speedLabel(value.playbackSpeed), style: speedStyle);
     final speed = Tooltip(
       message:
           'Playback speed: ${speedLabel(value.playbackSpeed)}. Tap for ${speedLabel(nextSpeed)}',
@@ -211,7 +206,15 @@ class _VideoTransportBar extends HookConsumerWidget {
           foregroundColor: Colors.white,
           padding: const EdgeInsets.symmetric(horizontal: Grid.xxs),
         ),
-        child: Text(speedLabel(value.playbackSpeed), style: speedStyle),
+        child: android
+            ? FittedBox(
+                fit: BoxFit.scaleDown,
+                child: SizedBox(
+                  width: labelSizes.speed.width.ceilToDouble(),
+                  child: Center(child: speedText),
+                ),
+              )
+            : speedText,
       ),
     );
     final mute = IconButton(
@@ -243,7 +246,11 @@ class _VideoTransportBar extends HookConsumerWidget {
         );
         // Keep both timestamps with the timeline. At large accessibility text
         // sizes the transport row can scroll without shrinking the text.
-        final minimumWidth = 48 + 64 + labelSizes.time.width * 2 + Grid.xxs;
+        final minimumWidth =
+            (android ? Grid.xxs : 48) +
+            64 +
+            labelSizes.time.width * 2 +
+            Grid.xxs;
         final rowWidth = constraints.maxWidth.clamp(
           minimumWidth,
           double.infinity,
@@ -253,35 +260,58 @@ class _VideoTransportBar extends HookConsumerWidget {
             width: rowWidth,
             height: height,
             child: Padding(
-              padding: const EdgeInsetsDirectional.only(end: Grid.xxs),
+              padding: EdgeInsetsDirectional.only(
+                start: android ? Grid.xxs : 0,
+                end: Grid.xxs,
+              ),
               child: Row(
                 children: [
-                  playPause,
-                  Text(
-                    currentTime,
-                    key: const ValueKey(
-                      'message-media-video-viewer-current-time',
+                  if (!android)
+                    IconButton(
+                      key: const ValueKey(
+                        'message-media-video-viewer-play-pause',
+                      ),
+                      tooltip: value.isPlaying ? 'Pause video' : 'Play video',
+                      onPressed: () {
+                        onInteractionEnd();
+                        unawaited(
+                          value.isPlaying
+                              ? controller.pause()
+                              : controller.play(),
+                        );
+                      },
+                      icon: Icon(
+                        value.isPlaying ? BuzzIcons.pause : BuzzIcons.play,
+                        color: Colors.white,
+                        size: 20,
+                      ),
                     ),
-                    style: timeStyle,
+                  timestamp(
+                    Text(
+                      currentTime,
+                      key: const ValueKey(
+                        'message-media-video-viewer-current-time',
+                      ),
+                      style: timeStyle,
+                    ),
                   ),
                   timeline,
-                  Text(
-                    totalTime,
-                    key: const ValueKey(
-                      'message-media-video-viewer-total-time',
+                  timestamp(
+                    Text(
+                      totalTime,
+                      key: const ValueKey(
+                        'message-media-video-viewer-total-time',
+                      ),
+                      style: timeStyle.copyWith(color: Colors.white70),
                     ),
-                    style: timeStyle.copyWith(color: Colors.white70),
                   ),
                 ],
               ),
             ),
           ),
         );
-        return Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            if (rowWidth > constraints.maxWidth)
-              NotificationListener<ScrollNotification>(
+        final timelineRow = rowWidth > constraints.maxWidth
+            ? NotificationListener<ScrollNotification>(
                 onNotification: (notification) {
                   if (notification.depth == 0) {
                     if (notification is ScrollStartNotification) {
@@ -297,34 +327,45 @@ class _VideoTransportBar extends HookConsumerWidget {
                   child: transport,
                 ),
               )
-            else
-              transport,
-            const SizedBox(height: Grid.xxs),
-            Row(
-              children: [
-                if (onReply != null)
-                  _MediaViewerCircleButton(
-                    key: const ValueKey(
-                      'message-media-video-viewer-reply-thread',
-                    ),
-                    icon: BuzzIcons.messageSquareReply,
-                    tooltip: 'Reply in thread',
-                    onPressed: onReply,
-                  ),
-                const Spacer(),
-                _VideoControlSurface(
-                  child: SizedBox(
-                    width: speedWidth,
-                    height: height,
-                    child: speed,
-                  ),
-                ),
-                const SizedBox(width: Grid.xxs),
-                _VideoControlSurface(
-                  child: SizedBox(width: 48, height: height, child: mute),
-                ),
-              ],
+            : transport;
+        final actions = Row(
+          children: [
+            if (onReply != null)
+              _VideoReplyButton(
+                onReply: onReply!,
+                height: android ? 48 : height,
+              ),
+            const Spacer(),
+            _VideoControlSurface(
+              child: SizedBox(
+                width: android ? 48 : speedWidth,
+                height: android ? 48 : height,
+                child: speed,
+              ),
             ),
+            const SizedBox(width: Grid.xxs),
+            _VideoControlSurface(
+              child: SizedBox(
+                width: 48,
+                height: android ? 48 : height,
+                child: mute,
+              ),
+            ),
+          ],
+        );
+        return Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (android)
+              _VideoViewerChrome(
+                visible: scrubPosition.value == null,
+                dragOpacity: 1,
+                child: actions,
+              )
+            else
+              timelineRow,
+            const SizedBox(height: Grid.xxs),
+            if (android) timelineRow else actions,
           ],
         );
       },
@@ -332,8 +373,44 @@ class _VideoTransportBar extends HookConsumerWidget {
   }
 }
 
+class _VideoReplyButton extends StatelessWidget {
+  const _VideoReplyButton({required this.onReply, required this.height});
+  final VoidCallback onReply;
+  final double height;
+
+  @override
+  Widget build(BuildContext context) {
+    const key = ValueKey('message-media-video-viewer-reply-thread');
+    if (defaultTargetPlatform != TargetPlatform.android) {
+      return _MediaViewerCircleButton(
+        key: key,
+        icon: BuzzIcons.messageSquareReply,
+        tooltip: 'Reply in thread',
+        overVideo: true,
+        onPressed: onReply,
+      );
+    }
+    return _VideoControlSurface(
+      key: key,
+      child: SizedBox(
+        width: 48,
+        height: height,
+        child: IconButton(
+          onPressed: onReply,
+          tooltip: 'Reply in thread',
+          icon: const Icon(
+            BuzzIcons.messageSquareReply,
+            color: Colors.white,
+            size: 20,
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 class _VideoControlSurface extends StatelessWidget {
-  const _VideoControlSurface({required this.child});
+  const _VideoControlSurface({super.key, required this.child});
   final Widget child;
 
   @override
@@ -359,7 +436,11 @@ class _VideoControlSurface extends StatelessWidget {
         filter: ImageFilter.blur(sigmaX: 16, sigmaY: 16),
         child: DecoratedBox(
           decoration: BoxDecoration(
-            color: Colors.black.withValues(alpha: 0.35),
+            color: Colors.black.withValues(
+              alpha: defaultTargetPlatform == TargetPlatform.android
+                  ? 0.48
+                  : 0.35,
+            ),
             border: Border.all(color: Colors.white.withValues(alpha: 0.10)),
             borderRadius: BorderRadius.circular(Radii.dialog),
           ),
@@ -413,4 +494,98 @@ String _formatVideoDuration(Duration duration) {
     return '$hours:${minutes.toString().padLeft(2, '0')}:$paddedSeconds';
   }
   return '${minutes.toString().padLeft(2, '0')}:$paddedSeconds';
+}
+
+class _AndroidVideoPlaybackControls extends StatelessWidget {
+  const _AndroidVideoPlaybackControls({
+    required this.controller,
+    required this.onInteraction,
+  });
+  final VideoPlayerController controller;
+  final VoidCallback onInteraction;
+
+  @override
+  Widget build(BuildContext context) {
+    return ValueListenableBuilder<VideoPlayerValue>(
+      valueListenable: controller,
+      builder: (context, value, _) {
+        Widget button(
+          String asset,
+          String tooltip,
+          double size,
+          VoidCallback? action, {
+          Key? key,
+        }) {
+          return IconButton(
+            key: key,
+            tooltip: tooltip,
+            onPressed: action,
+            style: IconButton.styleFrom(
+              backgroundColor: Colors.black54,
+              minimumSize: Size.square(size + 24),
+            ),
+            icon: SvgPicture.asset(
+              'assets/images/tabler-$asset.svg',
+              width: size,
+              height: size,
+              colorFilter: const ColorFilter.mode(
+                Colors.white,
+                BlendMode.srcIn,
+              ),
+              excludeFromSemantics: true,
+            ),
+          );
+        }
+
+        Future<void> skip(int seconds) async {
+          onInteraction();
+          try {
+            await controller.seekTo(
+              controller.value.position + Duration(seconds: seconds),
+            );
+          } catch (_) {
+            if (context.mounted) {
+              showBuzzToast(
+                context,
+                'Could not seek in this video.',
+                kind: ToastKind.error,
+              );
+            }
+          }
+        }
+
+        return Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            button(
+              'rewind-backward-10',
+              'Back 10 seconds',
+              26,
+              value.duration > Duration.zero ? () => skip(-10) : null,
+            ),
+            const SizedBox(width: Grid.xs),
+            button(
+              value.isPlaying ? 'player-pause-filled' : 'player-play-filled',
+              value.isPlaying ? 'Pause video' : 'Play video',
+              80,
+              () {
+                onInteraction();
+                unawaited(
+                  value.isPlaying ? controller.pause() : controller.play(),
+                );
+              },
+              key: const ValueKey('message-media-video-viewer-play-pause'),
+            ),
+            const SizedBox(width: Grid.xs),
+            button(
+              'rewind-forward-10',
+              'Forward 10 seconds',
+              26,
+              value.duration > Duration.zero ? () => skip(10) : null,
+            ),
+          ],
+        );
+      },
+    );
+  }
 }
