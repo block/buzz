@@ -398,7 +398,15 @@ class HomePage extends HookConsumerWidget {
         if (strip != null && !wide)
           const SizedBox.shrink()
         else
-          catchUp(context, visible: homeSelected && showWorkspaceNavigation),
+          // Home has no text field, so beside a detail pane it holds its
+          // insets instead of rebuilding on every keyboard frame.
+          CoveredRouteKeyboardInsets(
+            isCovered: true,
+            child: catchUp(
+              context,
+              visible: homeSelected && showWorkspaceNavigation,
+            ),
+          ),
       ],
     );
     final bottom = mobileTabBarBottom(context);

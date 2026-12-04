@@ -44,7 +44,8 @@ class _HomeThreadRoots {
 extension _UnreadCatchUp on ChannelsNotifier {
   /// The window covers the mute state and read time it was requested with.
   /// An unmute or an earlier read time since then can expose older posts the
-  /// window never fetched.
+  /// window never fetched. A live post in a muted channel isn't counted, so
+  /// it drops the window.
   bool _windowStillCovers(String id) {
     final window = _completeWindows[id];
     if (window == null ||

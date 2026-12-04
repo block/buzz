@@ -4937,6 +4937,8 @@ class _TestMutes extends ChannelMutesNotifier {
 
   void unmute() => state = _muted(const {});
 
+  void mute(String id) => state = _muted({id});
+
   static ChannelMutesState _muted(Set<String> channelIds) => ChannelMutesState(
     isReady: true,
     store: ChannelMuteStore(

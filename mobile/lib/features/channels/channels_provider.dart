@@ -919,7 +919,9 @@ class ChannelsNotifier extends AsyncNotifier<List<Channel>> {
       }
 
       _noteThreadEvent(event, channel.id, myPk);
-
+      if (mutedChannelIds.contains(channel.id)) {
+        _completeWindows.remove(channel.id);
+      }
       if (myPk != null &&
           shouldNotifyForEvent(
             event,

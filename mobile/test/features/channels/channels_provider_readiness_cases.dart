@@ -84,6 +84,13 @@ void _unreadReadinessCases() {
       expect(notifier.hasCompleteUnreadWindow(_channelA), isFalse);
       readState.read({_channelA: 900});
       expect(notifier.hasCompleteUnreadWindow(_channelA), isTrue);
+
+      // A post skipped while muted is missing from the window after unmute.
+      mutes.mute(_channelA);
+      session.emit(_signedPost(950));
+      await _settle();
+      mutes.unmute();
+      expect(notifier.hasCompleteUnreadWindow(_channelA), isFalse);
     },
   );
   test(
