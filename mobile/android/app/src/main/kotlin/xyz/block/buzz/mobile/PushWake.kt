@@ -13,7 +13,6 @@ import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.embedding.engine.dart.DartExecutor
 import io.flutter.plugin.common.MethodChannel
 import java.util.concurrent.CountDownLatch
-import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
 /**
@@ -106,12 +105,6 @@ internal object PushWake {
         private var answered = false
         private var genericShown = false
         private var finished = false
-
-        // Avatars Dart is fetching into its cache after a result, by the id the
-        // result gave, and ids it reported done before their result was read.
-        // The run stays up for them, inside the watchdog, and posts nothing more.
-        private val cachingAvatars = mutableSetOf<Int>()
-        private val avatarsDone = mutableSetOf<Int>()
         private val genericCheck = Runnable {
             if (!answered) {
                 log("generic_after_${GENERIC_AFTER_MS}ms")
@@ -119,10 +112,6 @@ internal object PushWake {
             }
         }
         private val watchdog = Runnable { finish("watchdog") }
-
-        // Decoding an avatar must not hold the main thread, and one at a time
-        // keeps a wake's decoding from competing with its own network work.
-        private val thumbnails = Executors.newSingleThreadExecutor()
 
         private fun log(stage: String) =
             Log.i(TAG, "stage=$stage t=${SystemClock.elapsedRealtime() - startedAt}ms")
@@ -153,11 +142,6 @@ internal object PushWake {
                                 }
                                 result.success(null)
                             }
-                            "thumbnail" -> thumbnail(call.arguments, result)
-                            "avatarsCached" -> {
-                                result.success(null)
-                                avatarsCached(call.arguments as? Int)
-                            }
                             else -> result.notImplemented()
                         }
                     }
@@ -171,34 +155,6 @@ internal object PushWake {
             } catch (error: Exception) {
                 Log.e(TAG, "background engine failed to start", error)
                 finish("engine_failed")
-            }
-        }
-
-        /**
-         * Answers Dart's request for an avatar's thumbnail: the PNG, or null
-         * when the bytes are not an image. A failure is an error Dart treats as
-         * a sender with no avatar, never one that fails the wake.
-         */
-        private fun thumbnail(image: Any?, result: MethodChannel.Result) {
-            val bytes = image as? ByteArray
-            if (bytes == null) {
-                result.error("bad_arguments", "Expected image bytes", null)
-                return
-            }
-            try {
-                thumbnails.execute {
-                    val outcome = runCatching { AvatarThumbnail.create(bytes) }
-                    // A result for a run that has finished has nobody to read it.
-                    main.post {
-                        if (finished) return@post
-                        outcome.fold(
-                            { result.success(it) },
-                            { result.error("thumbnail_failed", it.javaClass.simpleName, null) },
-                        )
-                    }
-                }
-            } catch (_: java.util.concurrent.RejectedExecutionException) {
-                // The run finished while the request was on its way.
             }
         }
 
@@ -232,24 +188,13 @@ internal object PushWake {
                 answered = true
                 if (!genericShown) showGeneric()
             }
-            finishIfIdle()
-        }
-
-        private fun avatarsCached(id: Int?) {
-            if (finished || id == null) return
-            if (!cachingAvatars.remove(id)) avatarsDone += id
-            finishIfIdle()
-        }
-
-        private fun finishIfIdle() {
-            if (outstanding == 0 && cachingAvatars.isEmpty()) finish("done")
+            if (outstanding == 0) finish("done")
         }
 
         private fun handleResult(result: Any?) {
             val map = result as? Map<*, *> ?: throw IllegalArgumentException("Not a wake result")
             if (map["joined"] == true) return
             log("dart_result")
-            (map["avatarsPending"] as? Int)?.let { if (!avatarsDone.remove(it)) cachingAvatars += it }
             val notifications = (map["notifications"] as List<*>).map { WakeNotification.fromDart(it) }
             answered = true
             if (notifications.isNotEmpty()) {
@@ -291,7 +236,6 @@ internal object PushWake {
             main.removeCallbacks(watchdog)
             // No result at all (watchdog, failed engine): the wake must not be silent.
             if (!answered) showGeneric()
-            thumbnails.shutdownNow()
             engine?.destroy()
             engine = null
             run = null

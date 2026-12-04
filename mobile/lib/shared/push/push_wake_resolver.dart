@@ -125,9 +125,8 @@ class PushWakeNotification {
   /// is sent once however many of their messages a wake returns.
   final String? sender;
 
-  /// The sender's profile picture as a bounded, circular PNG, from the avatar
-  /// cache, or null when the sender has none or it isn't cached yet. Never
-  /// filled in after the wake returns.
+  /// The sender's profile picture as a small circular PNG, from the avatar
+  /// cache the open app fills, or null when the sender has none there.
   final Uint8List? avatar;
 
   PushWakeNotification named({
@@ -156,7 +155,6 @@ class PushWakeResult {
     this.failedCommunityIds = const [],
     this.interrupted = false,
     this.unreported = false,
-    this.avatarFetches = const [],
   });
 
   /// Every eligible unshown message, newest first, within the caps.
@@ -179,27 +177,6 @@ class PushWakeResult {
   /// Whether the wake could not look everywhere. With no [notifications] the
   /// caller shows its generic notification, so the wake is never silent.
   bool get incomplete => interrupted || failedCommunityIds.isNotEmpty;
-
-  /// The avatars of [notifications]' senders that weren't cached, to fetch
-  /// after the notifications are posted (see `cachePushAvatars`).
-  final List<PushAvatarFetch> avatarFetches;
-}
-
-/// The fetches in [fetches] for any of [notifications], once per picture and
-/// community. The rest were for notifications the caps dropped, so their
-/// avatars would show nowhere.
-List<PushAvatarFetch> pushAvatarFetchesFor(
-  Iterable<PushAvatarFetch> fetches,
-  List<PushWakeNotification> notifications,
-) {
-  final shown = {for (final n in notifications) n.eventId};
-  final kept = <String, PushAvatarFetch>{};
-  for (final fetch in fetches) {
-    if (fetch.eventIds.any(shown.contains)) {
-      kept.putIfAbsent(fetch.id, () => fetch);
-    }
-  }
-  return kept.values.toList();
 }
 
 /// Sorts newest first and applies [pushWakeMaxPerConversation] and
@@ -265,8 +242,7 @@ class PushWakeTimeouts {
 /// relay signs its channel metadata with (NIP-11 `self`); channel titles come
 /// only from that key's events, so a community whose key it doesn't know (or
 /// that has none) gets no titles. With [avatars], each notification also gets
-/// its sender's cached profile picture, and the result lists the pictures that
-/// weren't cached, to fetch once the notifications are posted.
+/// its sender's profile picture when the open app has saved it.
 ///
 /// It runs headless, with no UI and no Riverpod state, so it is safe to run
 /// in a background engine. Callers run it one at a time per process; see
@@ -342,12 +318,10 @@ Future<PushWakeResult> resolvePushWake({
     for (final claimed in run.claimed.values) {
       run.notifications.addAll(claimed);
     }
-    final notifications = capPushWakeNotifications(run.notifications);
     return PushWakeResult(
-      notifications: notifications,
+      notifications: capPushWakeNotifications(run.notifications),
       failedCommunityIds: run.failed.toSet().toList()..sort(),
       unreported: unreported,
-      avatarFetches: pushAvatarFetchesFor(run.avatarFetches, notifications),
     );
   } finally {
     timer.cancel();
@@ -366,7 +340,6 @@ class _WakeRun {
   final failed = <String>[];
   final done = <String>{};
   final claims = <Future<void>>[];
-  final avatarFetches = <PushAvatarFetch>[];
 
   /// The message each community is claiming now, until its claim answers.
   /// A community claims one message at a time.
@@ -743,38 +716,29 @@ Future<void> _resolveCommunity(
     // a wake that ends during the read returns them with letters.
     run.claimed[community.id] = [for (final n in kept) named(n, null)];
     // Avatars are only read from the cache, newest sender first, and only in
-    // the time left, so a picture never holds a notification up. One that
-    // isn't cached is fetched after the notifications are posted, for the
-    // sender's later notifications.
-    var thumbnails = const <String, Uint8List>{};
+    // the time left, so a picture never holds a notification up.
+    Map<String, Uint8List>? thumbnails;
     final left = run.remaining(timeouts);
     if (avatars != null &&
         pictures.isNotEmpty &&
         !run.expired(timeouts) &&
         left > Duration.zero) {
-      final eventIds = <String, Set<String>>{};
-      for (final n in kept) {
-        (eventIds[senders[n.eventId]!] ??= {}).add(n.eventId);
-      }
-      final cached = await cachedPushAvatars(
-        pictures: {
-          for (final n in kept)
-            senders[n.eventId]!: ?pictures[senders[n.eventId]],
-        },
-        eventIds: eventIds,
-        avatars: avatars,
-        community: community,
-        relayHeaders: extraHeaders,
-      ).then<CachedPushAvatars?>((c) => c).timeout(left, onTimeout: () => null);
-      if (cached != null && !run.closed) {
-        thumbnails = cached.found;
-        run.avatarFetches.addAll(cached.misses);
-      }
+      thumbnails =
+          await cachedPushAvatars(
+                pictures: {
+                  for (final n in kept)
+                    senders[n.eventId]!: ?pictures[senders[n.eventId]],
+                },
+                avatars: avatars,
+                community: community,
+              )
+              .then<Map<String, Uint8List>?>((c) => c)
+              .timeout(left, onTimeout: () => null);
     }
     // A wake that already ended has returned the names recorded above.
     if (run.closed) return;
     run.notifications.addAll([
-      for (final n in kept) named(n, thumbnails[senders[n.eventId]]),
+      for (final n in kept) named(n, thumbnails?[senders[n.eventId]]),
     ]);
     run.claimed.remove(community.id);
     // A wake cut short leaves the community unfinished, so it is reported as
@@ -804,7 +768,7 @@ bool _hasValidIdAndSignature(NostrEvent event) {
 
 /// The name and picture each author's newest profile (kind 0) gives, by
 /// pubkey. Both are untrusted text: the name is capped, and the picture is
-/// checked when it is fetched.
+/// only a key into the avatar cache.
 Map<String, ({String? name, String? picture})> _profiles(
   List<NostrEvent> events,
 ) {

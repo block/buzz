@@ -13,8 +13,45 @@ import '../relay/media_disk_cache.dart' show MediaDiskCache;
 /// so the cache can't be filled by a few oversized files.
 const pushAvatarMaxThumbnailBytes = 256 * 1024;
 
-/// Bounded files of the sender avatars an Android wake has already fetched,
-/// so a later notification from the same sender shows it without a request.
+/// Longest a picture URL may be.
+const _maxSourceLength = 2048;
+
+/// Longest a `data:` picture may be.
+const _maxDataSourceLength = 3 * 1024 * 1024;
+
+/// The key a profile `picture` is cached under, or null when it is not one
+/// whose avatar is kept: an http(s) URL with no credentials, without its
+/// fragment (an animated avatar's fragment names its still frame, which is the
+/// URL itself), or a PNG, JPEG or WebP `data:` image, whole. The app saving a
+/// thumbnail and a wake reading one both use it, so they find the same file.
+String? pushAvatarCacheKey(String picture) {
+  final trimmed = picture.trim();
+  if (trimmed.startsWith('data:')) {
+    if (trimmed.length > _maxDataSourceLength) return null;
+    final comma = trimmed.indexOf(',');
+    if (comma < 0) return null;
+    const allowed = {
+      'data:image/png;base64',
+      'data:image/jpeg;base64',
+      'data:image/webp;base64',
+    };
+    return allowed.contains(trimmed.substring(0, comma).toLowerCase())
+        ? trimmed
+        : null;
+  }
+  if (trimmed.isEmpty || trimmed.length > _maxSourceLength) return null;
+  final uri = Uri.tryParse(trimmed);
+  if (uri == null ||
+      uri.host.isEmpty ||
+      uri.userInfo.isNotEmpty ||
+      (uri.scheme != 'http' && uri.scheme != 'https')) {
+    return null;
+  }
+  return uri.removeFragment().toString();
+}
+
+/// Bounded files of the sender avatars the open app has shown, so an Android
+/// wake can show them in notifications without a request.
 ///
 /// It holds the finished thumbnails (small PNGs), one file per picture source,
 /// named by a hash of the source. A cache belongs to one community and
@@ -22,28 +59,23 @@ const pushAvatarMaxThumbnailBytes = 256 * 1024;
 /// caches, so removing the community deletes it (see
 /// `MediaDiskCache.removeOrphans`).
 ///
-/// Several isolates or processes may use one directory (a wake and the
-/// foreground app's cleanup), so a save publishes its file with a rename, and
-/// nothing is kept in memory. A file is as old as the save that wrote it:
-/// [maxAge] expires it, so a picture served from a URL that changes in place
-/// is fetched again, and [maxFiles] and [maxBytes] evict the oldest saves.
+/// Several isolates or processes may use one directory (the app saving and a
+/// wake reading), so a save publishes its file with a rename, and nothing is
+/// kept in memory. A file is as old as the save that wrote it: [maxAge]
+/// expires it, so a picture served from a URL that changes in place is saved
+/// again, and [maxFiles] and [maxBytes] evict the oldest saves.
 class PushAvatarCache {
   PushAvatarCache(
     this.directory, {
     this.maxFiles = defaultMaxFiles,
     this.maxBytes = defaultMaxBytes,
     this.maxAge = defaultMaxAge,
-    this.missAge = defaultMissAge,
     DateTime Function()? now,
   }) : _now = now ?? DateTime.now;
 
   static const defaultMaxFiles = 64;
   static const defaultMaxBytes = 4 * 1024 * 1024;
   static const defaultMaxAge = Duration(days: 7);
-  static const defaultMissAge = Duration(hours: 1);
-
-  /// Most failure records kept; past it the oldest are dropped.
-  static const _maxMisses = 64;
 
   /// A save that left its part file behind, because the process ended
   /// mid-write, is removed once it is this old.
@@ -69,39 +101,11 @@ class PushAvatarCache {
   final int maxFiles;
   final int maxBytes;
   final Duration maxAge;
-
-  /// How long a source that failed is not fetched again.
-  final Duration missAge;
   final DateTime Function() _now;
 
   String _name(String source) => '${sha256.convert(utf8.encode(source))}';
   File _file(String source) =>
       File(p.join(directory.path, '${_name(source)}.png'));
-  File _missFile(String source) =>
-      File(p.join(directory.path, '${_name(source)}.miss'));
-
-  /// Whether fetching [source] failed within [missAge], so a wake doesn't
-  /// request a dead or too slow picture again on every push.
-  Future<bool> recentlyMissed(String source) async {
-    try {
-      final modified = await _missFile(source).lastModified();
-      return _now().difference(modified) <= missAge;
-    } on FileSystemException {
-      return false;
-    }
-  }
-
-  /// Records that fetching [source] failed. Like [write], a failure to record
-  /// costs only a later request, so it is logged, never thrown.
-  Future<void> writeMiss(String source) async {
-    try {
-      await directory.create(recursive: true);
-      await _missFile(source).writeAsBytes(const [], flush: true);
-      await _evict();
-    } on FileSystemException catch (error) {
-      debugPrint('[PushAvatarCache] miss save failed: ${error.runtimeType}');
-    }
-  }
 
   /// The thumbnail saved for [source], or null when there is none or it has
   /// expired.
@@ -135,12 +139,6 @@ class PushAvatarCache {
       final part = File('${target.path}.${const Uuid().v4()}.part');
       await part.writeAsBytes(thumbnail, flush: true);
       await part.rename(target.path);
-      // A picture that fetched is no longer one to skip.
-      try {
-        await _missFile(source).delete();
-      } on FileSystemException {
-        // There was none.
-      }
       await _evict();
     } on FileSystemException catch (error) {
       debugPrint('[PushAvatarCache] save failed: ${error.runtimeType}');
@@ -149,7 +147,6 @@ class PushAvatarCache {
 
   Future<void> _evict() async {
     final saves = <({File file, DateTime modified, int length})>[];
-    final misses = <({File file, DateTime modified})>[];
     await for (final entry in directory.list(followLinks: false)) {
       if (entry is! File) continue;
       try {
@@ -158,23 +155,9 @@ class PushAvatarCache {
           if (_now().difference(stat.modified) > _abandonedPartAge) {
             await entry.delete();
           }
-        } else if (entry.path.endsWith('.miss')) {
-          if (_now().difference(stat.modified) > missAge) {
-            await entry.delete();
-          } else {
-            misses.add((file: entry, modified: stat.modified));
-          }
         } else {
           saves.add((file: entry, modified: stat.modified, length: stat.size));
         }
-      } on FileSystemException {
-        // Removed by another writer since the listing.
-      }
-    }
-    misses.sort((a, b) => b.modified.compareTo(a.modified));
-    for (final miss in misses.skip(_maxMisses)) {
-      try {
-        await miss.file.delete();
       } on FileSystemException {
         // Removed by another writer since the listing.
       }

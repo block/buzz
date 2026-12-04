@@ -2,7 +2,6 @@ package xyz.block.buzz.mobile
 
 import android.Manifest
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.os.Build
 import android.os.SystemClock
@@ -17,14 +16,11 @@ import org.junit.runner.RunWith
 import java.io.ByteArrayOutputStream
 import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
-import kotlin.test.assertNull
-import kotlin.test.assertTrue
 import kotlin.test.fail
 
 /**
- * A sender's avatar on the real platform: the thumbnail made from each image
- * format Dart may hand over, and the notification manager showing it as the
- * sender's icon.
+ * A sender's avatar on the real platform: the notification manager showing it
+ * as the sender's icon.
  */
 @RunWith(AndroidJUnit4::class)
 class PushWakeAvatarTest {
@@ -46,38 +42,6 @@ class PushWakeAvatarTest {
     private fun image(width: Int, height: Int, format: Bitmap.CompressFormat): ByteArray {
         val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.RED) }
         return ByteArrayOutputStream().also { bitmap.compress(format, 100, it) }.toByteArray()
-    }
-
-    // Lossless WebP is API 30; the lossy one keeps the red near enough below.
-    @Suppress("DEPRECATION")
-    private val webp =
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) Bitmap.CompressFormat.WEBP_LOSSLESS else Bitmap.CompressFormat.WEBP
-
-    @Test fun thumbnailIsBoundedCircularAndOnlyMadeFromImages() {
-        // Every format a profile picture can be, large or small, ends as a PNG
-        // no larger than the thumbnail size whose corners are cut away.
-        val sources = listOf(
-            image(1000, 600, Bitmap.CompressFormat.PNG) to AvatarThumbnail.SIZE,
-            image(900, 1500, Bitmap.CompressFormat.JPEG) to AvatarThumbnail.SIZE,
-            image(640, 640, webp) to AvatarThumbnail.SIZE,
-            image(48, 32, Bitmap.CompressFormat.PNG) to 32,
-        )
-        for ((source, side) in sources) {
-            val png = assertNotNull(AvatarThumbnail.create(source))
-            assertTrue(png.size <= 256 * 1024, "${png.size} bytes")
-            val thumbnail = assertNotNull(BitmapFactory.decodeByteArray(png, 0, png.size))
-            assertEquals(side, thumbnail.width)
-            assertEquals(side, thumbnail.height)
-            assertEquals(0, Color.alpha(thumbnail.getPixel(0, 0)))
-            // JPEG is lossy, so the red is only near.
-            val center = thumbnail.getPixel(side / 2, side / 2)
-            assertTrue(Color.red(center) > 200 && Color.green(center) < 60 && Color.blue(center) < 60, "center $center")
-        }
-
-        // Bytes that are not an image, an empty file and an oversized one make nothing.
-        assertNull(AvatarThumbnail.create("not an image".toByteArray()))
-        assertNull(AvatarThumbnail.create(ByteArray(0)))
-        assertNull(AvatarThumbnail.create(ByteArray(AvatarThumbnail.MAX_SOURCE_BYTES + 1)))
     }
 
     private fun message(id: String, title: String, avatarKey: String?, conversation: String = title) = WakeNotification(
@@ -109,7 +73,7 @@ class PushWakeAvatarTest {
         fail("Conversation $conversation shows $seen, not $count messages")
     }
 
-    private val avatar by lazy { assertNotNull(AvatarThumbnail.create(image(300, 300, Bitmap.CompressFormat.PNG))) }
+    private val avatar by lazy { image(160, 160, Bitmap.CompressFormat.PNG) }
 
     @Test fun senderIconShowsOnceForEachRunOfMessages() {
         notifier.postConversations(

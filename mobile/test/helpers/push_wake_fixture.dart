@@ -1,7 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
-import 'dart:typed_data';
 
 import 'package:buzz/shared/community/community.dart';
 import 'package:buzz/shared/push/push_avatar_cache.dart';
@@ -28,60 +27,27 @@ class PushWakeFixture {
   final Directory directory;
   final relays = <FakePushRelay>[];
 
-  /// A host that is not a relay, where people keep pictures.
-  final web = FakeWebHost();
-
   late final http.Client client = MockClient(
-    (request) => request.url.host == web.host
-        ? web.handle(request)
-        : relays
-              .firstWhere((relay) => relay.host == request.url.host)
-              .handle(request),
+    (request) => relays
+        .firstWhere((relay) => relay.host == request.url.host)
+        .handle(request),
   );
-
-  /// The images the native thumbnailer was asked to make a thumbnail of.
-  final thumbnailed = <Uint8List>[];
-
-  /// Withholds thumbnails until completed, as a slow phone would.
-  Completer<void>? thumbnailHold;
 
   /// Withholds the avatar cache directory until completed, as slow storage
   /// would.
   Completer<void>? cacheHold;
 
-  /// Every thumbnail asked for, finished or not, so a test can wait for late
-  /// work to drain.
-  final thumbnails = <Future<void>>[];
+  /// The caches directory the app keeps media and saved avatars in.
+  Directory get caches => Directory('${directory.path}/caches');
 
-  /// The community's avatar cache, which sits under [directory].
+  /// The community's avatar cache, which sits under [caches].
   Directory avatarDirectory(Community community) =>
-      PushAvatarCache.directoryFor(
-        Directory('${directory.path}/caches'),
-        community.id,
-        community.pubkey!,
-      );
+      PushAvatarCache.directoryFor(caches, community.id, community.pubkey!);
 
-  /// The native step, in the fake: bytes that start with `bad` are not an
-  /// image, and any other image becomes `thumb:` followed by itself, so a
-  /// notification shows which picture it was made from.
   late final avatars = PushWakeAvatars(
     cacheDirectory: (community) async {
       await cacheHold?.future;
       return avatarDirectory(community);
-    },
-    thumbnail: (image) {
-      thumbnailed.add(image);
-      Future<Uint8List?> make() async {
-        await thumbnailHold?.future;
-        return utf8.decode(image.take(3).toList(), allowMalformed: true) ==
-                'bad'
-            ? null
-            : Uint8List.fromList([...utf8.encode('thumb:'), ...image]);
-      }
-
-      final made = make();
-      thumbnails.add(made);
-      return made;
     },
   );
 
@@ -103,8 +69,6 @@ class PushWakeFixture {
     PushWakeTimeouts timeouts = const PushWakeTimeouts(),
     Future<List<Community>> Function()? loadCommunities,
     Future<String?> Function(Community community)? relayMetadataKey,
-    Map<String, String> relayHeaders = const {},
-    bool withAvatars = true,
   }) => resolvePushWake(
     store: store ?? openStore(at: at),
     loadCommunities:
@@ -116,44 +80,11 @@ class PushWakeFixture {
             .firstWhere((relay) => relay.communityId == community.id)
             .relayKey
             .public,
-    relayHeaders: (_) async => relayHeaders,
-    avatars: withAvatars ? avatars : null,
+    avatars: avatars,
     httpClient: client,
     timeouts: timeouts,
     now: () => at ?? pushWakeClock,
   );
-
-  /// Fetches the avatars [result] found uncached into the cache, as the
-  /// handler does once the notifications are posted.
-  Future<void> cacheAvatars(
-    PushWakeResult result, {
-    Duration budget = const Duration(seconds: 10),
-    Future<void>? cancel,
-    Future<List<Community>> Function()? loadCommunities,
-  }) => cachePushAvatars(
-    fetches: result.avatarFetches,
-    avatars: avatars,
-    client: client,
-    budget: budget,
-    cancel: cancel,
-    loadCommunities:
-        loadCommunities ?? () async => [for (final r in relays) r.community],
-  );
-}
-
-/// A web host that serves pictures to anyone, and records who asked.
-class FakeWebHost {
-  String get host => 'cdn.example.org';
-  final images = <String, Uint8List>{};
-  final requests = <http.Request>[];
-
-  Future<http.Response> handle(http.Request request) async {
-    requests.add(request);
-    final bytes = images[request.url.path];
-    return bytes == null
-        ? http.Response('', 404)
-        : http.Response.bytes(bytes, 200);
-  }
 }
 
 class FakeChannel {
@@ -190,18 +121,6 @@ class FakePushRelay {
   /// Never answers.
   bool silent = false;
 
-  /// What `GET /media/...` returns, by path. A path not here is a 404.
-  final media = <String, Uint8List>{};
-
-  /// The media reads this relay saw, in order.
-  final mediaRequests = <http.Request>[];
-
-  /// Answers media reads with this status instead, as a failing relay would.
-  int? mediaStatus;
-
-  /// Withholds media answers until completed, as a slow link would.
-  Completer<void>? mediaHold;
-
   /// Refuses connections.
   bool unreachable = false;
 
@@ -221,16 +140,12 @@ class FakePushRelay {
   bool ignoresAuthors = false;
 
   String get host => 'relay-$index.example.org';
-
-  /// The scheme the community's relay URL is stored with: `https` as device
-  /// pairing stores it, `wss` as an invite join does.
-  String relayScheme = 'https';
   String get communityId => 'community-$index';
 
   Community get community => Community(
     id: communityId,
     name: 'Community $index',
-    relayUrl: '$relayScheme://$host',
+    relayUrl: 'https://$host',
     pubkey: me.pubkey,
     nsec: me.keys.nsec,
     pushSubscriptionState: BuzzPushLeaseSubscriptionState.desired(
@@ -349,16 +264,6 @@ class FakePushRelay {
   );
 
   Future<http.Response> handle(http.Request request) async {
-    if (request.method == 'GET' && request.url.path.startsWith('/media/')) {
-      mediaRequests.add(request);
-      await mediaHold?.future;
-      final bytes = media[request.url.path];
-      return mediaStatus != null
-          ? http.Response('', mediaStatus!)
-          : bytes == null
-          ? http.Response('', 404)
-          : http.Response.bytes(bytes, 200);
-    }
     if (unreachable || queries.length >= (unreachableAfter ?? 1 << 30)) {
       throw const SocketException('connection refused');
     }

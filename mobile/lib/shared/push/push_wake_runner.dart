@@ -1,6 +1,5 @@
 import 'dart:async';
 
-import 'push_wake_avatars.dart' show PushAvatarFetch;
 import 'push_wake_resolver.dart';
 
 /// Runs wakes one at a time in this process. A wake that arrives while one is
@@ -53,7 +52,6 @@ class PushWakeRunner {
   Future<PushWakeResult> _loop(Duration budget) async {
     final elapsed = Stopwatch()..start();
     final notifications = <PushWakeNotification>[];
-    final avatarFetches = <PushAvatarFetch>[];
     final failed = <String>{};
     var first = true;
     var interrupted = false;
@@ -76,7 +74,6 @@ class PushWakeRunner {
       }
       first = false;
       notifications.addAll(result.notifications);
-      avatarFetches.addAll(result.avatarFetches);
       // A message claimed but not returned stays lost whatever later passes
       // find, so any pass reports it.
       unreported = unreported || result.unreported;
@@ -88,10 +85,8 @@ class PushWakeRunner {
         ..clear()
         ..addAll(result.failedCommunityIds);
     } while (_rerun && budget - elapsed.elapsed >= minimumPass);
-    final kept = capPushWakeNotifications(notifications);
     return PushWakeResult(
-      notifications: kept,
-      avatarFetches: pushAvatarFetchesFor(avatarFetches, kept),
+      notifications: capPushWakeNotifications(notifications),
       failedCommunityIds: failed.toList()..sort(),
       // A wake that arrived during the last pass and got no rerun for lack of
       // budget was never looked up, so the caller must fall back for it.
