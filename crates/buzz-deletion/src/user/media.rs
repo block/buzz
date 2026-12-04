@@ -18,6 +18,11 @@ use inventory::{Inventory, PAGE_SIZE};
 
 const MAX_STORAGE_PAGES: usize = 100_000;
 
+/// Set BUZZ_MEDIA_SCAN_DATABASE_URL to use the operator's read-only upload
+/// index for candidate discovery. Its public.scans table or view exposes
+/// bucket, uploader_id (hex), community_id (UUID text), and content_hash.
+/// Historical or delayed uploads absent from this index and the relay tables
+/// cannot be discovered in indexed mode.
 /// Direct media-handler arguments; no workflow request is needed.
 #[derive(Debug, clap::Args)]
 pub struct Args {
@@ -68,8 +73,25 @@ pub(super) async fn handle_with_storage(
     ids: Option<&RowIds<'_>>,
 ) -> Result<Value> {
     let pubkey = buzz_db::user_deletion::normalize_user_deletion_pubkey(pubkey)?;
+    let index = match std::env::var("BUZZ_MEDIA_SCAN_DATABASE_URL") {
+        Ok(database_url) => Some((
+            Db::connect_cold_start(
+                DbConfig {
+                    database_url,
+                    max_connections: 1,
+                    default_transaction_read_only: true,
+                    ..DbConfig::default()
+                },
+                "user_media_index",
+            )
+            .await?,
+            crate::required_env("BUZZ_S3_BUCKET")?,
+        )),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(error) => return Err(error.into()),
+    };
     run_handler_with_inventory(
-        db,
+        &MediaDatabase { relay: db, index },
         media,
         &pubkey,
         delete,
@@ -83,6 +105,11 @@ pub(super) async fn handle_with_storage(
 // Fakes replace only external DB/storage boundaries; the tests run the same
 // candidate collection, prefix scans, bounded inventory and deletion loop.
 trait Database {
+    async fn indexed_candidates(
+        &self,
+        keys: &UserDeletionTargets,
+        inventory: &mut Inventory,
+    ) -> Result<bool>;
     async fn targets(&self, pubkey: &str) -> Result<UserDeletionTargets>;
     async fn candidates(
         &self,
@@ -93,9 +120,33 @@ trait Database {
         -> Result<Vec<String>>;
     async fn remove(&self, pubkeys: &UserDeletionTargets, hash: &str) -> Result<u64>;
 }
-impl Database for Db {
+struct MediaDatabase<'a> {
+    relay: &'a Db,
+    index: Option<(Db, String)>,
+}
+
+impl Database for MediaDatabase<'_> {
+    async fn indexed_candidates(
+        &self,
+        keys: &UserDeletionTargets,
+        inventory: &mut Inventory,
+    ) -> Result<bool> {
+        let Some((index, bucket)) = &self.index else {
+            return Ok(false);
+        };
+        let mut after = String::new();
+        loop {
+            let hashes = index
+                .user_media_scan_candidates(Scope::Fleet, bucket, keys, &after, PAGE_SIZE)
+                .await?;
+            let Some(last) = hashes.last() else { break };
+            after.clone_from(last);
+            inventory.add_candidates(&hashes).await?;
+        }
+        Ok(true)
+    }
     async fn targets(&self, pubkey: &str) -> Result<UserDeletionTargets> {
-        Ok(self.user_media_targets(Scope::Fleet, pubkey).await?)
+        Ok(self.relay.user_media_targets(Scope::Fleet, pubkey).await?)
     }
     async fn candidates(
         &self,
@@ -103,6 +154,7 @@ impl Database for Db {
         after: &str,
     ) -> Result<Vec<(String, bool)>> {
         Ok(self
+            .relay
             .user_media_candidates(Scope::Fleet, pubkeys, after, PAGE_SIZE)
             .await?)
     }
@@ -111,17 +163,32 @@ impl Database for Db {
         pubkeys: &UserDeletionTargets,
         hashes: &[String],
     ) -> Result<Vec<String>> {
-        Ok(self
+        let mut shared = self
+            .relay
             .user_media_shared_hashes(Scope::Fleet, pubkeys, hashes)
-            .await?)
+            .await?;
+        if let Some((index, bucket)) = &self.index {
+            shared.extend(
+                index
+                    .user_media_scan_shared(Scope::Fleet, bucket, pubkeys, hashes)
+                    .await?,
+            );
+        }
+        Ok(shared)
     }
     async fn remove(&self, pubkeys: &UserDeletionTargets, hash: &str) -> Result<u64> {
         Ok(self
+            .relay
             .remove_user_media_uploader(Scope::Fleet, pubkeys, hash)
             .await?)
     }
 }
 trait Storage {
+    async fn first_version_key(
+        &self,
+        prefix: &str,
+        after: Option<String>,
+    ) -> Result<Option<String>>;
     async fn list(
         &self,
         prefix: &str,
@@ -132,6 +199,19 @@ trait Storage {
     async fn delete(&self, entry: &ObjectVersionEntry) -> Result<()>;
 }
 impl Storage for MediaStorage {
+    async fn first_version_key(
+        &self,
+        prefix: &str,
+        after: Option<String>,
+    ) -> Result<Option<String>> {
+        let page = self
+            .list_prefix_versions_page(prefix, after, None, 1)
+            .await?;
+        if page.entries.len() > 1 || (page.is_truncated && page.entries.is_empty()) {
+            bail!("invalid community prefix listing");
+        }
+        Ok(page.entries.into_iter().next().map(|entry| entry.key))
+    }
     async fn list(
         &self,
         prefix: &str,
@@ -206,18 +286,30 @@ async fn run_handler_with_inventory(
     }
     // Finish discovery before classifying storage-only candidates. Historical
     // upload claims may precede the target's claim in the listing.
-    scan_storage(
-        media,
-        &keys.human,
-        &keys_set,
-        &mut inventory,
-        "_uploads/",
-        true,
-    )
-    .await?;
+    let indexed = db.indexed_candidates(&keys, &mut inventory).await?;
+    if !indexed {
+        scan_storage(
+            media,
+            &keys.human,
+            &keys_set,
+            &mut inventory,
+            "_uploads/",
+            true,
+        )
+        .await?;
+    }
     after.clear();
     loop {
-        let hashes = inventory.unchecked_candidates(&after).await?;
+        let hashes = if indexed {
+            inventory
+                .candidates(&after)
+                .await?
+                .into_iter()
+                .map(|(hash, _)| hash)
+                .collect()
+        } else {
+            inventory.unchecked_candidates(&after).await?
+        };
         let Some(last) = hashes.last() else {
             break;
         };
@@ -227,26 +319,22 @@ async fn run_handler_with_inventory(
             .await?;
     }
     if !inventory.candidates("").await?.is_empty() {
-        // These community-first namespaces cannot be looked up by hash alone.
-        // Keep complete historical coverage, including removed communities.
-        scan_storage(
-            media,
-            &keys.human,
-            &keys_set,
-            &mut inventory,
-            "_uploads/",
-            false,
-        )
-        .await?;
-        scan_storage(
-            media,
-            &keys.human,
-            &keys_set,
-            &mut inventory,
-            "_meta/",
-            false,
-        )
-        .await?;
+        for namespace in ["_uploads/", "_meta/"] {
+            if indexed {
+                scan_candidate_prefixes(media, &keys.human, &keys_set, &mut inventory, namespace)
+                    .await?;
+            } else {
+                scan_storage(
+                    media,
+                    &keys.human,
+                    &keys_set,
+                    &mut inventory,
+                    namespace,
+                    false,
+                )
+                .await?;
+            }
+        }
     }
     after.clear();
     loop {
@@ -273,6 +361,54 @@ async fn run_handler_with_inventory(
     let result = report::execute(db, media, &keys, delete, &mut inventory, output, ids).await?;
     inventory.close().await?;
     Ok(result)
+}
+
+// One version key identifies the next community, even when its current
+// objects have been deleted. Seek past that directory after looking up the
+// selected hashes. S3 orders keys bytewise and '0' immediately follows '/'.
+async fn scan_candidate_prefixes(
+    media: &impl Storage,
+    human: &str,
+    keys: &HashSet<(uuid::Uuid, String)>,
+    inventory: &mut Inventory,
+    namespace: &str,
+) -> Result<()> {
+    let mut marker = None;
+    for _ in 0..MAX_STORAGE_PAGES {
+        let Some(key) = media.first_version_key(namespace, marker.clone()).await? else {
+            return Ok(());
+        };
+        let relative = key
+            .strip_prefix(namespace)
+            .context("unexpected community prefix")?;
+        if marker.as_ref().is_some_and(|previous| &key <= previous) {
+            bail!("community prefix listing did not advance");
+        }
+        let Some((community, _)) = relative.split_once('/') else {
+            marker = Some(key);
+            continue;
+        };
+        marker = Some(format!("{namespace}{community}0"));
+        if uuid::Uuid::parse_str(community).is_err() {
+            continue;
+        }
+        let mut after = String::new();
+        loop {
+            let page = inventory.candidates(&after).await?;
+            let Some((last, _)) = page.last() else { break };
+            after.clone_from(last);
+            for (hash, _) in page {
+                let suffix = if namespace == "_uploads/" {
+                    "/"
+                } else {
+                    ".json"
+                };
+                let prefix = format!("{namespace}{community}/{hash}{suffix}");
+                scan_storage(media, human, keys, inventory, &prefix, false).await?;
+            }
+        }
+    }
+    bail!("media community listing exceeded page limit")
 }
 
 async fn scan_storage(
@@ -448,6 +584,7 @@ mod tests {
 
     #[derive(Default)]
     struct FakeDb {
+        indexed: Option<Vec<String>>,
         targets: Vec<(uuid::Uuid, String)>,
         target_calls: RefCell<usize>,
         candidates: Vec<String>,
@@ -456,6 +593,16 @@ mod tests {
         removed: RefCell<Vec<String>>,
     }
     impl Database for FakeDb {
+        async fn indexed_candidates(
+            &self,
+            _: &UserDeletionTargets,
+            inventory: &mut Inventory,
+        ) -> Result<bool> {
+            if let Some(hashes) = &self.indexed {
+                inventory.add_candidates(hashes).await?;
+            }
+            Ok(self.indexed.is_some())
+        }
         async fn targets(&self, pubkey: &str) -> Result<UserDeletionTargets> {
             *self.target_calls.borrow_mut() += 1;
             Ok(UserDeletionTargets {
@@ -539,6 +686,22 @@ mod tests {
         }
     }
     impl Storage for FakeStorage {
+        async fn first_version_key(
+            &self,
+            prefix: &str,
+            after: Option<String>,
+        ) -> Result<Option<String>> {
+            Ok(self
+                .entries
+                .borrow()
+                .iter()
+                .map(|entry| &entry.key)
+                .filter(|key| {
+                    key.starts_with(prefix) && after.as_ref().is_none_or(|marker| *key > marker)
+                })
+                .min()
+                .cloned())
+        }
         async fn list(
             &self,
             prefix: &str,
