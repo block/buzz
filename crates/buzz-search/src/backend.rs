@@ -132,7 +132,8 @@ pub(crate) enum Engine {
 }
 
 impl Engine {
-    fn label(self) -> &'static str {
+    /// The engine's name in metrics and logs.
+    pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Postgres => "postgres",
             Self::OpenSearch => "opensearch",
@@ -222,7 +223,7 @@ impl OpenSearchBackend {
 }
 
 /// Why `query` must run on Postgres whatever the setting, if it must.
-fn postgres_only(query: &SearchQuery) -> Option<&'static str> {
+pub(crate) fn postgres_only(query: &SearchQuery) -> Option<&'static str> {
     if !index_holds_kinds(query) {
         Some("unindexed_kinds")
     } else if query.mode == SearchMode::FullText && uses_search_syntax(&query.q) {
