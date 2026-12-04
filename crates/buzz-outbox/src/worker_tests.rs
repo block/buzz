@@ -1,5 +1,4 @@
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -31,7 +30,15 @@ struct FakeQueue {
     claim_calls: Mutex<Vec<(Scope, i64)>>,
     /// Each finish, and when it ran.
     finishes: Mutex<Vec<(Uuid, Finish, Instant)>>,
-    prune_scans: AtomicUsize,
+    /// `finished_scopes` answers in order, less skipped communities; an
+    /// empty scan once they run out.
+    finished: Mutex<VecDeque<Result<Vec<Scope>, DbError>>>,
+    /// The communities each `finished_scopes` call skipped.
+    prune_scan_calls: Mutex<Vec<Vec<CommunityId>>>,
+    /// `prune` answers in order; `Ok(0)` once they run out.
+    prunes: Mutex<VecDeque<Result<u64, DbError>>>,
+    /// The scope of each prune.
+    prune_calls: Mutex<Vec<Scope>>,
 }
 
 impl FakeQueue {
@@ -69,6 +76,30 @@ impl FakeQueue {
     fn scans(&self) -> usize {
         self.scan_calls.lock().expect("scan calls").len()
     }
+
+    fn prune_scans(&self) -> usize {
+        self.prune_scan_calls
+            .lock()
+            .expect("prune scan calls")
+            .len()
+    }
+
+    fn skips(&self) -> Vec<Vec<CommunityId>> {
+        self.scan_calls
+            .lock()
+            .expect("scan calls")
+            .iter()
+            .map(|(_, skip)| skip.clone())
+            .collect()
+    }
+}
+
+/// `scopes` less those in a community in `skip`, as the store scans.
+fn unskipped(scopes: Vec<Scope>, skip: &[CommunityId]) -> Vec<Scope> {
+    scopes
+        .into_iter()
+        .filter(|scope| !scope.community().is_some_and(|c| skip.contains(&c)))
+        .collect()
 }
 
 impl Queue for Arc<FakeQueue> {
@@ -89,17 +120,12 @@ impl Queue for Arc<FakeQueue> {
             .expect("scans")
             .pop_front()
             .unwrap_or_else(|| Ok(Vec::new()));
-        scan.map(|scopes| {
-            scopes
-                .into_iter()
-                .filter(|(community, _)| !skip.contains(community))
-                .collect()
-        })
+        scan.map(|scopes| unskipped(scopes, skip))
     }
 
     async fn claim(
         &self,
-        scope: Scope,
+        scope: &Scope,
         kind: &'static str,
         limit: i64,
         _: Duration,
@@ -108,7 +134,7 @@ impl Queue for Arc<FakeQueue> {
         self.claim_calls
             .lock()
             .expect("claim calls")
-            .push((scope, limit));
+            .push((scope.clone(), limit));
         let delay = self.claim_delays.lock().expect("claim delays").pop_front();
         if let Some(delay) = delay {
             tokio::time::sleep(delay).await;
@@ -138,25 +164,44 @@ impl Queue for Arc<FakeQueue> {
 
     async fn finished_scopes(
         &self,
-        _: &'static str,
+        kind: &'static str,
         _: Duration,
         _: Duration,
-        _: &[CommunityId],
+        skip: &[CommunityId],
         _: i64,
     ) -> Result<Vec<Scope>, DbError> {
-        self.prune_scans.fetch_add(1, Ordering::SeqCst);
-        Ok(Vec::new())
+        assert_eq!(kind, KIND);
+        self.prune_scan_calls
+            .lock()
+            .expect("prune scan calls")
+            .push(skip.to_vec());
+        let scan = self
+            .finished
+            .lock()
+            .expect("finished")
+            .pop_front()
+            .unwrap_or_else(|| Ok(Vec::new()));
+        scan.map(|scopes| unskipped(scopes, skip))
     }
 
     async fn prune(
         &self,
-        _: Scope,
-        _: &'static str,
+        scope: &Scope,
+        kind: &'static str,
         _: Duration,
         _: Duration,
         _: i64,
     ) -> Result<u64, DbError> {
-        Ok(0)
+        assert_eq!(kind, KIND);
+        self.prune_calls
+            .lock()
+            .expect("prune calls")
+            .push(scope.clone());
+        self.prunes
+            .lock()
+            .expect("prunes")
+            .pop_front()
+            .unwrap_or(Ok(0))
     }
 }
 
@@ -196,13 +241,18 @@ impl Handler for Arc<ScriptedHandler> {
     }
 }
 
+fn community(n: u128) -> CommunityId {
+    CommunityId::from_uuid(Uuid::from_u128(n))
+}
+
+/// The home scope of community `n`.
 fn scope(n: u128) -> Scope {
-    (CommunityId::from_uuid(Uuid::from_u128(n)), None)
+    Scope::Home(community(n))
 }
 
 fn item(outcome: &str, attempt: i32) -> ClaimedItem {
     ClaimedItem {
-        community: scope(1).0,
+        community: community(1),
         channel_id: None,
         id: Uuid::now_v7(),
         kind: KIND.to_owned(),
@@ -440,7 +490,8 @@ async fn shutdown_releases_unstarted_items_and_lets_started_ones_finish() {
 
 /// Claims take turns over the scanned scopes, each up to its share of the
 /// batch. A community whose claim admission refuses, such as a fenced one,
-/// is left out of later scans for `refused_skip`, across ticks.
+/// is left out of scans for `refused_skip`, across ticks, and the tick scans
+/// again at once without it.
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn claims_share_the_batch_and_skip_refused_communities() {
     let full = |n: usize| Claim {
@@ -464,30 +515,181 @@ async fn claims_share_the_batch_and_skip_refused_communities() {
     let shutdown = CancellationToken::new();
 
     let report = worker.tick(&shutdown).await.expect("first tick");
-    assert_eq!(report.claimed, 4);
+    assert_eq!(report.claimed, 6);
     assert!(report.more, "scope 1 filled its share");
     assert_eq!(
         *queue.claim_calls.lock().expect("claim calls"),
-        vec![(scope(1), 3), (scope(2), 3), (scope(3), 3)]
+        vec![(scope(1), 3), (scope(2), 3), (scope(3), 3), (scope(1), 6)],
+        "the refusal makes the tick scan again with the rest of the batch"
     );
     let report = worker.tick(&shutdown).await.expect("second tick");
-    assert_eq!((report.claimed, report.more), (2, false));
+    assert_eq!((report.claimed, report.more), (0, false));
     tokio::time::advance(Duration::from_secs(30)).await;
     worker.tick(&shutdown).await.expect("third tick");
     tokio::time::advance(Duration::from_secs(30)).await;
     worker.tick(&shutdown).await.expect("fourth tick");
-    let skips: Vec<Vec<CommunityId>> = queue
-        .scan_calls
-        .lock()
-        .expect("scan calls")
-        .iter()
-        .map(|(_, skip)| skip.clone())
-        .collect();
+    let skipped = vec![community(2)];
     assert_eq!(
-        skips,
-        vec![Vec::new(), vec![scope(2).0], vec![scope(2).0], Vec::new()],
+        queue.skips(),
+        vec![
+            Vec::new(),
+            skipped.clone(),
+            skipped.clone(),
+            skipped,
+            Vec::new()
+        ],
         "the refused community is skipped for a minute, across ticks"
     );
+}
+
+/// The scan reads a bounded number of rows before it groups them, so a
+/// refused community with many old rows can fill a scan that returns only
+/// its own scope. The tick still scans again at once without it.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_refusal_on_a_short_page_scans_again() {
+    let ready = item("done", 1);
+    let refused = Claim {
+        refused: true,
+        ..Claim::default()
+    };
+    let queue = FakeQueue::new(
+        [Ok(vec![scope(1)]), Ok(vec![scope(2)])],
+        [
+            refused,
+            Claim {
+                items: vec![ready.clone()],
+                ..Claim::default()
+            },
+        ],
+    );
+    let mut worker = worker(&queue, policy());
+
+    let report = worker.tick(&CancellationToken::new()).await.expect("tick");
+    assert_eq!(report.done, 1);
+    assert_eq!(queue.skips(), vec![Vec::new(), vec![community(1)]]);
+    assert_eq!(
+        queue.finishes(),
+        vec![(ready.id, Finish::Done { keep: true })]
+    );
+}
+
+/// Once shutdown is cancelled the worker starts no new claim: a claim in
+/// flight completes and its items are released, and later scopes are not
+/// claimed. A cancelled worker starts no tick or prune round.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_cancelled_worker_starts_no_new_claim_or_prune_round() {
+    let first = item("done", 1);
+    let queue = FakeQueue::new(
+        [Ok(vec![scope(1), scope(2)])],
+        [Claim {
+            items: vec![first.clone()],
+            ..Claim::default()
+        }],
+    );
+    queue
+        .claim_delays
+        .lock()
+        .expect("claim delays")
+        .push_back(Duration::from_millis(10));
+    let mut worker = worker(&queue, policy());
+    let shutdown = CancellationToken::new();
+    let cancel = shutdown.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        cancel.cancel();
+    });
+
+    let report = worker.tick(&shutdown).await.expect("tick");
+    assert_eq!((report.claimed, report.released), (1, 1));
+    assert_eq!(
+        *queue.claim_calls.lock().expect("claim calls"),
+        vec![(scope(1), 50)],
+        "scope 2 is not claimed after the cancel"
+    );
+    assert_eq!(
+        queue.finishes(),
+        vec![(
+            first.id,
+            Finish::Release {
+                after: Duration::ZERO
+            }
+        )]
+    );
+
+    worker.tick(&shutdown).await.expect("cancelled tick");
+    worker.prune(&shutdown).await;
+    assert_eq!(queue.scans(), 1);
+    assert_eq!(queue.prune_scans(), 0);
+    worker.run(shutdown).await;
+    assert_eq!((queue.scans(), queue.prune_scans()), (1, 0));
+}
+
+/// A prune pass scans for scopes with old records and prunes each. A
+/// community whose prune deletes nothing is skipped for the rest of the
+/// pass, and the pass stops after its round cap.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_prune_pass_skips_empty_communities_and_stops_at_its_round_cap() {
+    let queue = FakeQueue::new([], []);
+    queue
+        .finished
+        .lock()
+        .expect("finished")
+        .extend((0..20).map(|_| Ok(vec![scope(1), scope(2)])));
+    queue
+        .prunes
+        .lock()
+        .expect("prunes")
+        .extend(std::iter::once(Ok(0)).chain(std::iter::repeat_n(Ok(5), 20)));
+    let worker = worker(&queue, policy());
+
+    worker.prune(&CancellationToken::new()).await;
+    let rounds = PRUNE_ROUNDS_PER_PASS;
+    let mut skips = vec![Vec::new()];
+    skips.extend(std::iter::repeat_n(vec![community(1)], rounds - 1));
+    assert_eq!(
+        *queue.prune_scan_calls.lock().expect("prune scan calls"),
+        skips
+    );
+    let mut pruned = vec![scope(1)];
+    pruned.extend(std::iter::repeat_n(scope(2), rounds));
+    assert_eq!(*queue.prune_calls.lock().expect("prune calls"), pruned);
+}
+
+/// A prune pass ends when a scan finds nothing or a call fails; the next
+/// pass tries again.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_prune_pass_ends_on_an_empty_scan_or_an_error() {
+    let shutdown = CancellationToken::new();
+    let down = || Err(DbError::InvalidData("down".into()));
+
+    let queue = FakeQueue::new([], []);
+    queue
+        .finished
+        .lock()
+        .expect("finished")
+        .extend([Ok(vec![scope(1), scope(2)]), Ok(vec![scope(1), scope(2)])]);
+    queue.prunes.lock().expect("prunes").push_back(down());
+    worker(&queue, policy()).prune(&shutdown).await;
+    assert_eq!(queue.prune_scans(), 1);
+    assert_eq!(
+        *queue.prune_calls.lock().expect("prune calls"),
+        vec![scope(1)],
+        "a failed prune ends the pass"
+    );
+
+    let queue = FakeQueue::new([], []);
+    queue
+        .finished
+        .lock()
+        .expect("finished")
+        .extend([down(), Ok(vec![scope(1)])]);
+    worker(&queue, policy()).prune(&shutdown).await;
+    assert_eq!(queue.prune_scans(), 1, "a failed scan ends the pass");
+    assert!(queue.prune_calls.lock().expect("prune calls").is_empty());
+
+    let queue = FakeQueue::new([], []);
+    worker(&queue, policy()).prune(&shutdown).await;
+    assert_eq!(queue.prune_scans(), 1, "an empty scan ends the pass");
 }
 
 /// An empty claim that admission did not refuse means another worker took
@@ -496,14 +698,14 @@ async fn claims_share_the_batch_and_skip_refused_communities() {
 /// tick, well before `refused_skip`.
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn an_empty_claim_skips_only_its_scope_for_the_tick() {
-    let community = scope(1).0;
+    let community = community(1);
     let (a, b) = (
-        (community, Some(Uuid::from_u128(1))),
-        (community, Some(Uuid::from_u128(2))),
+        Scope::Channel(community, Uuid::from_u128(1)),
+        Scope::Channel(community, Uuid::from_u128(2)),
     );
     let ready = item("done", 1);
     let queue = FakeQueue::new(
-        [Ok(vec![a]), Ok(vec![b])],
+        [Ok(vec![a.clone()]), Ok(vec![b.clone()])],
         [
             Claim::default(),
             Claim {
@@ -529,17 +731,10 @@ async fn an_empty_claim_skips_only_its_scope_for_the_tick() {
         .lock()
         .expect("claim calls")
         .iter()
-        .map(|(scope, _)| *scope)
+        .map(|(scope, _)| scope.clone())
         .collect();
     assert_eq!(claimed, vec![a, b]);
-    let skips: Vec<Vec<CommunityId>> = queue
-        .scan_calls
-        .lock()
-        .expect("scan calls")
-        .iter()
-        .map(|(_, skip)| skip.clone())
-        .collect();
-    assert_eq!(skips, vec![Vec::<CommunityId>::new(); 2]);
+    assert_eq!(queue.skips(), vec![Vec::<CommunityId>::new(); 2]);
     assert_eq!(
         queue.finishes(),
         vec![(ready.id, Finish::Done { keep: true })]
@@ -688,26 +883,23 @@ impl Queue for Arc<FencedQueue> {
         limit: i64,
     ) -> Result<Vec<Scope>, DbError> {
         let finished = !self.finishes.lock().expect("finishes").is_empty();
-        let ready = (!finished).then_some(self.ready);
-        Ok(self
-            .fenced
-            .iter()
-            .copied()
-            .chain(ready)
-            .filter(|(community, _)| !skip.contains(community))
+        let ready = (!finished).then(|| self.ready.clone());
+        let scopes = self.fenced.iter().cloned().chain(ready).collect();
+        Ok(unskipped(scopes, skip)
+            .into_iter()
             .take(usize::try_from(limit).unwrap_or(usize::MAX))
             .collect())
     }
 
     async fn claim(
         &self,
-        scope: Scope,
+        scope: &Scope,
         _: &'static str,
         _: i64,
         _: Duration,
     ) -> Result<Claim, DbError> {
         let finished = !self.finishes.lock().expect("finishes").is_empty();
-        let items = if scope == self.ready && !finished {
+        let items = if *scope == self.ready && !finished {
             vec![self.item.clone()]
         } else {
             Vec::new()
@@ -715,7 +907,7 @@ impl Queue for Arc<FencedQueue> {
         Ok(Claim {
             items,
             abandoned: Vec::new(),
-            refused: self.fenced.contains(&scope),
+            refused: self.fenced.contains(scope),
         })
     }
 
@@ -737,7 +929,7 @@ impl Queue for Arc<FencedQueue> {
 
     async fn prune(
         &self,
-        _: Scope,
+        _: &Scope,
         _: &'static str,
         _: Duration,
         _: Duration,
@@ -752,15 +944,15 @@ impl Queue for Arc<FencedQueue> {
 /// community and runs the ready item while the fenced rows remain.
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn a_fenced_community_does_not_starve_other_scopes() {
-    let fenced = scope(1).0;
-    let ready = (scope(2).0, Some(Uuid::from_u128(17)));
+    let fenced = community(1);
     let mut ready_item = item("done", 1);
-    (ready_item.community, ready_item.channel_id) = ready;
+    ready_item.community = community(2);
+    ready_item.channel_id = Some(Uuid::from_u128(17));
     let queue = Arc::new(FencedQueue {
         fenced: (0..16)
-            .map(|n| (fenced, Some(Uuid::from_u128(n + 1))))
+            .map(|n| Scope::Channel(fenced, Uuid::from_u128(n + 1)))
             .collect(),
-        ready,
+        ready: Scope::Channel(community(2), Uuid::from_u128(17)),
         item: ready_item.clone(),
         finishes: Mutex::new(Vec::new()),
     });
@@ -807,11 +999,7 @@ async fn run_backs_off_on_database_errors_and_wakes_when_idle() {
 
     tokio::task::yield_now().await;
     assert_eq!(calls(), 1, "first scan fails at once");
-    assert_eq!(
-        queue.prune_scans.load(Ordering::SeqCst),
-        1,
-        "prunes at start"
-    );
+    assert_eq!(queue.prune_scans(), 1, "prunes at start");
     waker.notify_one();
     tokio::task::yield_now().await;
     assert_eq!(calls(), 1, "a wake does not cut a backoff short");
@@ -880,5 +1068,5 @@ async fn a_zero_policy_still_waits_between_queue_calls() {
     for gap in times.windows(2) {
         assert_eq!(gap[1] - gap[0], crate::MIN_INTERVAL);
     }
-    assert!(queue.prune_scans.load(Ordering::SeqCst) <= times.len());
+    assert!(queue.prune_scans() <= times.len());
 }

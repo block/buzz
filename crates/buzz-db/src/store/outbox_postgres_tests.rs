@@ -1,7 +1,7 @@
 //! PostgreSQL contract for the generic outbox: enqueue, scope scans, claim,
 //! finish and prune. The community-deletion fence and purge are covered in
 //! `deletion::postgres_tests::outbox_is_fenced_and_purged`.
-use std::collections::BTreeSet;
+use std::collections::HashSet;
 use std::time::Duration;
 
 use buzz_core::CommunityId;
@@ -11,9 +11,9 @@ use uuid::Uuid;
 
 use crate::observability::WriterOperation;
 use crate::outbox::{
-    self, AbandonReason, Claim, ClaimedItem, Finish, Finished, NewOutboxItem, Scope, MAX_ERROR_LEN,
+    self, AbandonReason, Claim, ClaimedItem, Finish, Finished, NewOutboxItem, MAX_ERROR_LEN,
 };
-use crate::{Db, DbConfig};
+use crate::{Db, DbConfig, DbError, Scope, WriteScope};
 
 const LEASE: Duration = Duration::from_secs(300);
 const HOUR: Duration = Duration::from_secs(3600);
@@ -88,7 +88,8 @@ async fn enqueue(pool: &PgPool, community: CommunityId, item: &NewOutboxItem<'_>
     enqueue_all(pool, community, std::slice::from_ref(item)).await[0]
 }
 
-async fn claim(pool: &PgPool, (community, channel): Scope, kind: &str, lease: Duration) -> Claim {
+async fn claim(pool: &PgPool, scope: &Scope, kind: &str, lease: Duration) -> Claim {
+    let (community, channel) = scope.channel_or_home_key().expect("channel or home scope");
     outbox::claim_due(pool, community, channel, &[kind], 10, lease)
         .await
         .expect("claim")
@@ -168,17 +169,17 @@ async fn assert_lifecycle() {
     );
     assert!(enqueue(pool, community, &new_item(&kind, &payload)).await);
 
-    let found: BTreeSet<Scope> = scopes(pool, &kind, &[], 10).await.into_iter().collect();
-    let expected: BTreeSet<Scope> = [
-        (community, Some(channel_a)),
-        (community, Some(channel_b)),
-        (community, None),
+    let found: HashSet<Scope> = scopes(pool, &kind, &[], 10).await.into_iter().collect();
+    let expected: HashSet<Scope> = [
+        Scope::Channel(community, channel_a),
+        Scope::Channel(community, channel_b),
+        Scope::Home(community),
     ]
     .into_iter()
     .collect();
     assert_eq!(found, expected);
 
-    let first = claim(pool, (community, Some(channel_a)), &kind, LEASE).await;
+    let first = claim(pool, &Scope::Channel(community, channel_a), &kind, LEASE).await;
     assert!(first.abandoned.is_empty());
     assert_eq!(first.items.len(), 1, "only this scope and kind are claimed");
     let keyed_item = first.items[0].clone();
@@ -189,11 +190,11 @@ async fn assert_lifecycle() {
     assert_eq!((keyed_item.attempt, keyed_item.max_attempts), (1, 3));
     assert_eq!(keyed_item.id.get_version_num(), 7);
     assert_eq!(
-        claim(pool, (community, Some(channel_a)), &kind, LEASE).await,
+        claim(pool, &Scope::Channel(community, channel_a), &kind, LEASE).await,
         Claim::default(),
         "leased items wait"
     );
-    let plain_item = claim(pool, (community, None), &kind, LEASE)
+    let plain_item = claim(pool, &Scope::Home(community), &kind, LEASE)
         .await
         .items
         .remove(0);
@@ -260,7 +261,7 @@ async fn retries_releases_and_defers_count_attempts() {
     let pool = db.pool();
     let kind = unique_kind();
     let community = create_community(pool).await;
-    let scope = (community, None);
+    let scope = Scope::Home(community);
     let payload = json!({});
     let two_attempts = NewOutboxItem {
         max_attempts: 2,
@@ -268,7 +269,7 @@ async fn retries_releases_and_defers_count_attempts() {
     };
     assert!(enqueue(pool, community, &two_attempts).await);
 
-    let first = claim(pool, scope, &kind, LEASE).await.items.remove(0);
+    let first = claim(pool, &scope, &kind, LEASE).await.items.remove(0);
     let release = Finish::Release {
         after: Duration::ZERO,
     };
@@ -278,7 +279,7 @@ async fn retries_releases_and_defers_count_attempts() {
             .expect("release"),
         Finished::Released
     );
-    let again = claim(pool, scope, &kind, LEASE).await.items.remove(0);
+    let again = claim(pool, &scope, &kind, LEASE).await.items.remove(0);
     assert_eq!(again.attempt, 1, "a release does not count the attempt");
     let defer = Finish::Release { after: HOUR };
     assert_eq!(
@@ -286,12 +287,12 @@ async fn retries_releases_and_defers_count_attempts() {
         Finished::Released
     );
     assert_eq!(
-        claim(pool, scope, &kind, LEASE).await,
+        claim(pool, &scope, &kind, LEASE).await,
         Claim::default(),
         "a deferral waits its delay"
     );
     make_due(pool, &kind).await;
-    let deferred = claim(pool, scope, &kind, LEASE).await.items.remove(0);
+    let deferred = claim(pool, &scope, &kind, LEASE).await.items.remove(0);
     assert_eq!(deferred.attempt, 1, "a deferral does not count the attempt");
 
     let retry = Finish::Retry {
@@ -314,7 +315,7 @@ async fn retries_releases_and_defers_count_attempts() {
         )
     );
     assert_eq!(
-        claim(pool, scope, &kind, LEASE).await,
+        claim(pool, &scope, &kind, LEASE).await,
         Claim::default(),
         "a retry waits its delay"
     );
@@ -322,12 +323,12 @@ async fn retries_releases_and_defers_count_attempts() {
 
     // A zero lease ends at once: the next claim exhausts the item, and the
     // first claim can no longer finish it.
-    let lapsed = claim(pool, scope, &kind, Duration::ZERO)
+    let lapsed = claim(pool, &scope, &kind, Duration::ZERO)
         .await
         .items
         .remove(0);
     assert_eq!(lapsed.attempt, 2);
-    let taken = claim(pool, scope, &kind, Duration::ZERO).await;
+    let taken = claim(pool, &scope, &kind, Duration::ZERO).await;
     assert_eq!(taken.abandoned.len(), 1, "{taken:?}");
     assert_eq!(taken.abandoned[0].reason, AbandonReason::Exhausted);
     assert_eq!(
@@ -348,7 +349,7 @@ async fn retries_releases_and_defers_count_attempts() {
         ..new_item(&kind, &payload)
     };
     assert!(enqueue(pool, community, &one_attempt).await);
-    let last = claim(pool, scope, &kind, LEASE).await.items.remove(0);
+    let last = claim(pool, &scope, &kind, LEASE).await.items.remove(0);
     let long = Finish::Retry {
         after: Duration::ZERO,
         error: "x\0".repeat(MAX_ERROR_LEN),
@@ -377,14 +378,14 @@ async fn after_the_lease_only_an_untaken_release_lands() {
     let pool = db.pool();
     let kind = unique_kind();
     let community = create_community(pool).await;
-    let scope = (community, None);
+    let scope = Scope::Home(community);
     let payload = json!({});
     let last_attempt = NewOutboxItem {
         max_attempts: 1,
         ..new_item(&kind, &payload)
     };
     assert!(enqueue(pool, community, &last_attempt).await);
-    let expired = claim(pool, scope, &kind, Duration::ZERO)
+    let expired = claim(pool, &scope, &kind, Duration::ZERO)
         .await
         .items
         .remove(0);
@@ -426,7 +427,7 @@ async fn after_the_lease_only_an_untaken_release_lands() {
         ("pending".to_owned(), 0, None, None),
         "the release restores the attempt"
     );
-    let again = claim(pool, scope, &kind, Duration::ZERO).await;
+    let again = claim(pool, &scope, &kind, Duration::ZERO).await;
     assert!(again.abandoned.is_empty(), "{again:?}");
     let again = again.items[0].clone();
     assert_eq!((again.id, again.attempt), (expired.id, 1));
@@ -437,7 +438,7 @@ async fn after_the_lease_only_an_untaken_release_lands() {
         .execute(pool)
         .await
         .expect("leave an attempt for the takeover");
-    let taker = claim(pool, scope, &kind, LEASE).await.items.remove(0);
+    let taker = claim(pool, &scope, &kind, LEASE).await.items.remove(0);
     assert_eq!(taker.id, again.id);
     assert_eq!(
         outbox::finish(pool, &again, release)
@@ -453,11 +454,11 @@ async fn after_the_lease_only_an_untaken_release_lands() {
     // The lease of a last attempt ended and another claim exhausted the
     // item: the release is lost and the item stays failed.
     assert!(enqueue(pool, community, &last_attempt).await);
-    let stalled = claim(pool, scope, &kind, Duration::ZERO)
+    let stalled = claim(pool, &scope, &kind, Duration::ZERO)
         .await
         .items
         .remove(0);
-    let exhausted = claim(pool, scope, &kind, LEASE).await;
+    let exhausted = claim(pool, &scope, &kind, LEASE).await;
     assert!(exhausted.items.is_empty(), "{exhausted:?}");
     assert_eq!(exhausted.abandoned.len(), 1);
     assert_eq!(exhausted.abandoned[0].reason, AbandonReason::Exhausted);
@@ -491,7 +492,7 @@ async fn a_finish_that_waits_for_the_row_past_the_lease_is_lost() {
     let community = create_community(pool).await;
     let payload = json!({});
     assert!(enqueue(pool, community, &new_item(&kind, &payload)).await);
-    let item = claim(pool, (community, None), &kind, Duration::from_secs(2))
+    let item = claim(pool, &Scope::Home(community), &kind, Duration::from_secs(2))
         .await
         .items
         .remove(0);
@@ -576,7 +577,7 @@ async fn a_claim_passes_over_a_locked_row() {
     for _ in 0..2 {
         assert!(enqueue(pool, community, &new_item(&kind, &payload)).await);
     }
-    let scope = (community, None);
+    let scope = Scope::Home(community);
     let mut holder = pool.begin().await.expect("begin holder");
     let oldest: Uuid = sqlx::query_scalar(
         "SELECT id FROM outbox WHERE kind = $1 ORDER BY next_attempt_at, id LIMIT 1 FOR UPDATE",
@@ -595,7 +596,7 @@ async fn a_claim_passes_over_a_locked_row() {
     assert_ne!(next[0].id, oldest, "the locked row is passed over");
     assert_eq!(claim_one().await, Claim::default());
     holder.rollback().await.expect("release the lock");
-    let freed = claim(pool, scope, &kind, LEASE).await.items;
+    let freed = claim(pool, &scope, &kind, LEASE).await.items;
     assert_eq!(freed.len(), 1);
     assert_eq!(freed[0].id, oldest);
 }
@@ -628,20 +629,27 @@ async fn scans_find_scopes_and_claims_and_prunes_keep_to_theirs() {
         .await,
         vec![true, true]
     );
-    let (a, b) = ((community, Some(channel_a)), (community, Some(channel_b)));
+    let (a, b) = (
+        Scope::Channel(community, channel_a),
+        Scope::Channel(community, channel_b),
+    );
 
     let found = scopes(pool, &kind, &[], 10).await;
     assert_eq!(found.len(), 3, "{found:?}");
-    assert_eq!(found[0], (older, None), "the oldest due item comes first");
     assert_eq!(
-        found[1..].iter().copied().collect::<BTreeSet<_>>(),
-        [a, b].into_iter().collect()
+        found[0],
+        Scope::Home(older),
+        "the oldest due item comes first"
     );
-    assert_eq!(scopes(pool, &kind, &[], 1).await, vec![(older, None)]);
+    assert_eq!(
+        found[1..].iter().cloned().collect::<HashSet<_>>(),
+        [a.clone(), b.clone()].into_iter().collect()
+    );
+    assert_eq!(scopes(pool, &kind, &[], 1).await, vec![Scope::Home(older)]);
     assert_eq!(scopes(pool, &kind, &[older], 1).await.len(), 1);
     assert_eq!(scopes(pool, &kind, &[older, community], 10).await, vec![]);
 
-    let claimed = claim(pool, a, &kind, LEASE).await.items;
+    let claimed = claim(pool, &a, &kind, LEASE).await.items;
     assert_eq!(claimed.len(), 1);
     assert_eq!(claimed[0].channel_id, Some(channel_a));
     let b_rows: Vec<(i32, Option<Uuid>)> =
@@ -655,7 +663,7 @@ async fn scans_find_scopes_and_claims_and_prunes_keep_to_theirs() {
     outbox::finish(pool, &claimed[0], Finish::Done { keep: true })
         .await
         .expect("finish a");
-    let other = claim(pool, b, &kind, LEASE).await.items.remove(0);
+    let other = claim(pool, &b, &kind, LEASE).await.items.remove(0);
     outbox::finish(pool, &other, Finish::Done { keep: true })
         .await
         .expect("finish b");
@@ -667,12 +675,15 @@ async fn scans_find_scopes_and_claims_and_prunes_keep_to_theirs() {
                 .await
                 .expect("finished scopes")
                 .into_iter()
-                .collect::<BTreeSet<_>>()
+                .collect::<HashSet<_>>()
         }
     };
-    assert_eq!(finished(Vec::new()).await, [a, b].into_iter().collect());
-    assert_eq!(finished(vec![community]).await, BTreeSet::new());
-    let (community_a, channel) = a;
+    assert_eq!(
+        finished(Vec::new()).await,
+        [a.clone(), b.clone()].into_iter().collect()
+    );
+    assert_eq!(finished(vec![community]).await, HashSet::new());
+    let (community_a, channel) = a.channel_or_home_key().expect("channel scope");
     assert_eq!(
         outbox::prune(
             pool,
@@ -703,28 +714,28 @@ async fn delays_expiry_and_failure_records() {
     let pool = db.pool();
     let kind = unique_kind();
     let community = create_community(pool).await;
-    let scope = (community, None);
+    let scope = Scope::Home(community);
     let payload = json!({});
     let delayed = NewOutboxItem {
         run_after: HOUR,
         ..new_item(&kind, &payload)
     };
     assert!(enqueue(pool, community, &delayed).await);
-    assert_eq!(claim(pool, scope, &kind, LEASE).await, Claim::default());
+    assert_eq!(claim(pool, &scope, &kind, LEASE).await, Claim::default());
     assert_eq!(scopes(pool, &kind, &[], 10).await, vec![]);
     let expiring = NewOutboxItem {
         expires_after: Some(Duration::ZERO),
         ..new_item(&kind, &payload)
     };
     assert!(enqueue(pool, community, &expiring).await);
-    let expired = claim(pool, scope, &kind, LEASE).await;
+    let expired = claim(pool, &scope, &kind, LEASE).await;
     assert!(expired.items.is_empty());
     assert_eq!(expired.abandoned.len(), 1);
     assert_eq!(expired.abandoned[0].reason, AbandonReason::Expired);
     assert_eq!(expired.abandoned[0].kind, kind);
 
     assert!(enqueue(pool, community, &new_item(&kind, &payload)).await);
-    let item = claim(pool, scope, &kind, LEASE).await.items.remove(0);
+    let item = claim(pool, &scope, &kind, LEASE).await.items.remove(0);
     let fail = Finish::Fail {
         error: "bad\0payload".into(),
     };
@@ -761,7 +772,9 @@ async fn prune_removes_old_finished_records_of_its_kind() {
     for _ in 0..2 {
         assert!(enqueue(pool, community, &new_item(&kind, &payload)).await);
     }
-    let claimed = claim(pool, (community, None), &kind, LEASE).await.items;
+    let claimed = claim(pool, &Scope::Home(community), &kind, LEASE)
+        .await
+        .items;
     assert_eq!(claimed.len(), 2);
     outbox::finish(pool, &claimed[0], Finish::Done { keep: true })
         .await
@@ -822,4 +835,70 @@ async fn concurrent_claims_lease_disjoint_items() {
     ids.dedup();
     assert_eq!(ids.len(), leased, "an item was leased twice");
     assert_eq!(leased, 40, "eight claims of five drain the scope");
+}
+
+/// An item is queued only inside its writer's scope: a channel write may
+/// queue for its own channel, a home write for no channel, and a write
+/// outside the item's scope is refused and queues nothing.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn enqueue_keeps_to_the_transaction_scope() {
+    let db = connect().await;
+    let pool = db.pool();
+    let kind = unique_kind();
+    let payload = json!({});
+    let community = create_community(pool).await;
+    let (channel, other) = (Uuid::new_v4(), Uuid::new_v4());
+    let in_channel = |channel| NewOutboxItem {
+        channel_id: Some(channel),
+        ..new_item(&kind, &payload)
+    };
+    let cases = [
+        (
+            WriteScope::Channel(community, channel),
+            in_channel(channel),
+            true,
+        ),
+        (
+            WriteScope::Channel(community, channel),
+            in_channel(other),
+            false,
+        ),
+        (
+            WriteScope::Channel(community, channel),
+            new_item(&kind, &payload),
+            false,
+        ),
+        (WriteScope::Home(community), new_item(&kind, &payload), true),
+        (WriteScope::Home(community), in_channel(other), false),
+    ];
+    for (scope, item, ok) in cases {
+        let mut tx = db
+            .begin_event_write_transaction(scope)
+            .await
+            .expect("admit enqueue");
+        let queued = outbox::enqueue_in_transaction(&mut tx, &item).await;
+        match queued {
+            Ok(inserted) => {
+                assert!(ok, "{scope:?} queued {:?}", item.channel_id);
+                assert!(inserted);
+                tx.commit().await.expect("commit enqueue");
+            }
+            Err(DbError::InvalidData(_)) => {
+                assert!(!ok, "{scope:?} refused {:?}", item.channel_id);
+                tx.rollback().await.expect("roll back enqueue");
+            }
+            Err(error) => panic!("enqueue: {error}"),
+        }
+    }
+    assert_eq!(
+        scopes(pool, &kind, &[], 10)
+            .await
+            .into_iter()
+            .collect::<HashSet<_>>(),
+        [Scope::Channel(community, channel), Scope::Home(community)]
+            .into_iter()
+            .collect(),
+        "only the items inside their scope were queued"
+    );
 }

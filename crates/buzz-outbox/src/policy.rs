@@ -58,7 +58,8 @@ pub struct Policy {
     pub db_backoff_max: Duration,
     /// How long the worker leaves out a community whose claim admission
     /// refused because its deletion has started, so its due rows cannot hide
-    /// other scopes from the scan. At least [`MIN_INTERVAL`].
+    /// other scopes from the scan. At least [`MIN_INTERVAL`] and twice the
+    /// poll interval, so a skip outlasts the idle wait before the next tick.
     pub refused_skip: Duration,
 }
 
@@ -86,16 +87,17 @@ impl Policy {
     /// This policy with its batch clamped to 1 to `MAX_BATCH`, its lease
     /// between [`MIN_LEASE`] and `MAX_INTERVAL`, and its poll interval,
     /// prune interval, database backoff and refused-community skip at least
-    /// [`MIN_INTERVAL`]. A
-    /// [`crate::Worker`] runs the normalized policy.
+    /// [`MIN_INTERVAL`], and its refused-community skip at least twice the
+    /// poll interval. A [`crate::Worker`] runs the normalized policy.
     pub fn normalized(self) -> Self {
+        let poll_interval = self.poll_interval.max(MIN_INTERVAL);
         Self {
             batch: self.batch.clamp(1, MAX_BATCH),
             lease: self.lease.clamp(MIN_LEASE, MAX_INTERVAL),
-            poll_interval: self.poll_interval.max(MIN_INTERVAL),
+            poll_interval,
             prune_interval: self.prune_interval.max(MIN_INTERVAL),
             db_backoff_max: self.db_backoff_max.max(MIN_INTERVAL),
-            refused_skip: self.refused_skip.max(MIN_INTERVAL),
+            refused_skip: self.refused_skip.max(poll_interval.saturating_mul(2)),
             ..self
         }
     }
@@ -205,7 +207,7 @@ mod tests {
         assert_eq!(zero.poll_interval, MIN_INTERVAL);
         assert_eq!(zero.prune_interval, MIN_INTERVAL);
         assert_eq!(zero.db_backoff_max, MIN_INTERVAL);
-        assert_eq!(zero.refused_skip, MIN_INTERVAL);
+        assert_eq!(zero.refused_skip, MIN_INTERVAL * 2);
         assert_eq!(zero.lease_margin(), Duration::from_millis(500));
 
         let huge = Policy {

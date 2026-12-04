@@ -22,4 +22,4 @@ CREATE TABLE outbox (
 );
 CREATE INDEX outbox_due ON outbox (kind, next_attempt_at);
 CREATE INDEX outbox_scope_due ON outbox (community_id, channel_id, kind, next_attempt_at);
-CREATE INDEX outbox_finished ON outbox (finished_at);
+CREATE INDEX outbox_finished ON outbox (kind, finished_at);

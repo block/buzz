@@ -614,8 +614,9 @@ events (indexing is the `search_tsv` generated column on the `events` insert).
 Runs the generic transactional outbox in `buzz-db` (`store/outbox.rs`). A
 writer queues an item in the admitted transaction that makes the change, so
 the change and its follow-up work commit together. Every item belongs to one
-scope, a community and channel, and its dedup key is unique within that
-channel and kind.
+`buzz_db::Scope`, a channel or the community's home, and its dedup key is
+unique within that scope and kind. The writer's `CommunityTx` scope must
+cover the item's scope.
 
 A `Worker` for one kind scans for scopes with due items, the one read across
 scopes, and claims up to one batch from them in turn, each claim keyed by its
@@ -646,9 +647,9 @@ itself, one scope at a time.
 Every claim, finish and prune runs under community admission, so a community
 whose deletion has started is refused and its rows go with the deletion
 purge. The scans apply no admission; the worker leaves a community whose
-claim admission refuses out of its scans for a minute, and scans again at
-once when a full page of scopes yields nothing, so such rows cannot hide
-other scopes. A scope whose claim comes back empty without a refusal is left
+claim admission refuses out of its scans for a minute, and after a refusal
+scans again at once without it, so such rows cannot hide other scopes. Once
+shutdown starts the worker begins no new claim or prune round. A scope whose claim comes back empty without a refusal is left
 out only for the rest of that tick. The crate has no SQL: `Queue` is the storage seam, and
 `buzz_db::outbox::OutboxStore` (from `Db::outbox_store()`) implements it. Metrics: `buzz_outbox_items_total{kind,outcome}` and
 `buzz_outbox_age_seconds{kind}`.

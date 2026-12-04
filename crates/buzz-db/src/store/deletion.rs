@@ -10854,7 +10854,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         let found = outbox::due_scopes(&db.pool, &["test.fence"], &[], 10)
             .await
             .expect("scan before fence");
-        assert!(found.contains(&(community, None)), "{found:?}");
+        assert!(found.contains(&Scope::Home(community)), "{found:?}");
 
         // The fence lands between the scan and the claim.
         let token = fence_and_drain(&store, &request, &inventory).await;

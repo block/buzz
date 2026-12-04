@@ -35,9 +35,8 @@ use std::time::Duration;
 use buzz_core::CommunityId;
 pub use buzz_db::outbox::{
     AbandonReason, AbandonedItem, Claim, ClaimedItem, Finish, Finished, NewOutboxItem, OutboxStore,
-    Scope,
 };
-pub use buzz_db::DbError;
+pub use buzz_db::{DbError, Scope};
 
 mod policy;
 mod worker;
@@ -99,7 +98,7 @@ pub trait Queue: Send + Sync + 'static {
     /// Lease up to `limit` due items of `kind` in one scope.
     fn claim(
         &self,
-        scope: Scope,
+        scope: &Scope,
         kind: &'static str,
         limit: i64,
         lease: Duration,
@@ -127,7 +126,7 @@ pub trait Queue: Send + Sync + 'static {
     /// their retention.
     fn prune(
         &self,
-        scope: Scope,
+        scope: &Scope,
         kind: &'static str,
         done_age: Duration,
         failed_age: Duration,
@@ -149,12 +148,12 @@ impl Queue for OutboxStore {
 
     async fn claim(
         &self,
-        (community, channel_id): Scope,
+        scope: &Scope,
         kind: &'static str,
         limit: i64,
         lease: Duration,
     ) -> Result<Claim, DbError> {
-        OutboxStore::claim_due(self, community, channel_id, &[kind], limit, lease).await
+        OutboxStore::claim_due(self, scope, &[kind], limit, lease).await
     }
 
     async fn finish(&self, item: &ClaimedItem, finish: Finish) -> Result<Finished, DbError> {
@@ -174,15 +173,12 @@ impl Queue for OutboxStore {
 
     async fn prune(
         &self,
-        (community, channel_id): Scope,
+        scope: &Scope,
         kind: &'static str,
         done_age: Duration,
         failed_age: Duration,
         limit: i64,
     ) -> Result<u64, DbError> {
-        OutboxStore::prune(
-            self, community, channel_id, kind, done_age, failed_age, limit,
-        )
-        .await
+        OutboxStore::prune(self, scope, kind, done_age, failed_age, limit).await
     }
 }

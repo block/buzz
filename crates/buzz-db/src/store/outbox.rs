@@ -9,7 +9,8 @@
 //! [`finished_scopes`](OutboxStore::finished_scopes) and [`prune`](OutboxStore::prune) remove finished items once they are old
 //! enough.
 //!
-//! Every item belongs to one [`Scope`]: a community and one of its channels.
+//! Every item belongs to one [`Scope`]: a [`Scope::Channel`] or the
+//! community's [`Scope::Home`] for an item with no channel.
 //! [`claim_due`](OutboxStore::claim_due), [`finish`](OutboxStore::finish) and [`prune`](OutboxStore::prune) each read and write one scope, so
 //! they stay on the shard that holds it. [`due_scopes`](OutboxStore::due_scopes) and
 //! [`finished_scopes`](OutboxStore::finished_scopes) are the only reads across scopes: plain scans of this
@@ -30,8 +31,8 @@
 //! counted.
 //!
 //! Every write runs under community admission (`docs/database.md`): writers
-//! pass their [`AdmittedTx`], and the claim, finish and prune paths admit the
-//! scope's community. A community whose deletion has started is refused; its
+//! pass their [`CommunityTx`], whose [`WriteScope`] must cover the item's
+//! channel, and the claim, finish and prune paths admit the scope's community. A community whose deletion has started is refused; its
 //! rows go with the deletion purge.
 //!
 //! The SQL avoids `RETURNING`, `= ANY`, casts and partial indexes where that
@@ -45,7 +46,7 @@ use sqlx::{PgPool, Postgres, QueryBuilder};
 use uuid::Uuid;
 
 use crate::observability::WriterOperation;
-use crate::{AdmittedTx, DbError, Result};
+use crate::{CommunityTx, DbError, Result, Scope, WriteScope, HOME_CHANNEL_ID};
 
 /// Longest `kind`, in characters. The table checks the same bound.
 pub const MAX_KIND_LEN: usize = 64;
@@ -67,15 +68,9 @@ pub const MAX_BATCH: i64 = 1000;
 /// to it.
 pub const MAX_INTERVAL: Duration = Duration::from_secs(365 * 24 * 60 * 60);
 
-/// Channel id stored for an item that belongs to no channel.
-const NO_CHANNEL: Uuid = Uuid::nil();
-
 /// Rows a scope scan reads, oldest first, before it groups them by scope.
 /// This bounds the scan's cost whatever the backlog.
 const SCAN_ROWS: i64 = 10 * MAX_BATCH;
-
-/// A community and a channel in it, or `None` for community-level work.
-pub type Scope = (CommunityId, Option<Uuid>);
 
 /// An item to queue.
 #[derive(Debug, Clone)]
@@ -310,6 +305,7 @@ fn validate_skip(skip: &[CommunityId]) -> Result<()> {
 }
 
 /// Append ` IN (v1, v2, ...)` for `values`, which must not be empty.
+// scope-lint: manual: appends only an IN list; callers add the community filter
 fn push_in_list<T>(qb: &mut QueryBuilder<Postgres>, values: impl IntoIterator<Item = T>)
 where
     T: for<'q> sqlx::Encode<'q, Postgres> + sqlx::Type<Postgres>,
@@ -322,18 +318,19 @@ where
     qb.push(")");
 }
 
-/// Append ` WHERE community_id = .. AND channel_id = ..` for `scope`.
+/// Append ` WHERE community_id = .. AND channel_id = ..` for one scope.
+// scope-lint: manual: appends the community_id filter itself
 fn push_scope(qb: &mut QueryBuilder<Postgres>, community: CommunityId, channel_id: Option<Uuid>) {
     qb.push(" WHERE community_id = ");
     qb.push_bind(community.as_uuid());
     qb.push(" AND channel_id = ");
-    qb.push_bind(channel_id.unwrap_or(NO_CHANNEL));
+    qb.push_bind(channel_id.unwrap_or(HOME_CHANNEL_ID));
 }
 
 fn scope(community: Uuid, channel: Uuid) -> Scope {
-    (
+    Scope::channel_or_home(
         CommunityId::from_uuid(community),
-        (channel != NO_CHANNEL).then_some(channel),
+        (channel != HOME_CHANNEL_ID).then_some(channel),
     )
 }
 
@@ -402,14 +399,16 @@ impl OutboxStore {
     /// A lease that ends without a finish or release counts as an attempt, the
     /// same as a crash; the worker releases a late batch at once, so this
     /// happens only when the release itself is delayed past the lease.
+    ///
+    /// `scope` must be a [`Scope::Channel`] or [`Scope::Home`].
     pub async fn claim_due(
         &self,
-        community: CommunityId,
-        channel_id: Option<Uuid>,
+        scope: &Scope,
         kinds: &[&str],
         limit: i64,
         lease: Duration,
     ) -> Result<Claim> {
+        let (community, channel_id) = scope.channel_or_home_key()?;
         claim_due(&self.pool, community, channel_id, kinds, limit, lease).await
     }
 
@@ -430,16 +429,17 @@ impl OutboxStore {
     /// finished more than `done_age` ago and failed items finished more than
     /// `failed_age` ago, oldest first. Returns how many it deleted, which is 0
     /// when the community's deletion has started; call it again while that
-    /// equals `limit`.
+    /// equals `limit`. `scope` must be a [`Scope::Channel`] or
+    /// [`Scope::Home`].
     pub async fn prune(
         &self,
-        community: CommunityId,
-        channel_id: Option<Uuid>,
+        scope: &Scope,
         kind: &str,
         done_age: Duration,
         failed_age: Duration,
         limit: i64,
     ) -> Result<u64> {
+        let (community, channel_id) = scope.channel_or_home_key()?;
         prune(
             &self.pool, community, channel_id, kind, done_age, failed_age, limit,
         )
@@ -450,11 +450,24 @@ impl OutboxStore {
 /// Queue `item` in `tx`'s community. Returns `false`, queuing nothing, when
 /// an item of the same channel and kind already holds its dedup key.
 ///
+/// `tx`'s [`WriteScope`] must cover the item's channel: the same channel, the
+/// home for an item with no channel, or the whole community.
+///
 /// The item is due `item.run_after` after the transaction's start, by the
 /// database clock. Its id is a new UUIDv7.
-pub async fn enqueue_in_transaction(tx: &mut AdmittedTx, item: &NewOutboxItem<'_>) -> Result<bool> {
+pub async fn enqueue_in_transaction(
+    tx: &mut CommunityTx,
+    item: &NewOutboxItem<'_>,
+) -> Result<bool> {
     validate(item)?;
     let community = tx.community();
+    if !covers(tx.scope(), item.channel_id) {
+        return Err(invalid(format!(
+            "outbox item for channel {:?} is outside the transaction's scope {:?}",
+            item.channel_id,
+            tx.scope()
+        )));
+    }
     let inserted = sqlx::query(
         "INSERT INTO outbox \
          (community_id, channel_id, id, kind, dedup_key, payload, state, attempts, \
@@ -463,7 +476,7 @@ pub async fn enqueue_in_transaction(tx: &mut AdmittedTx, item: &NewOutboxItem<'_
          ON CONFLICT DO NOTHING",
     )
     .bind(community.as_uuid())
-    .bind(item.channel_id.unwrap_or(NO_CHANNEL))
+    .bind(item.channel_id.unwrap_or(HOME_CHANNEL_ID))
     .bind(Uuid::now_v7())
     .bind(item.kind)
     .bind(item.dedup_key)
@@ -477,7 +490,18 @@ pub async fn enqueue_in_transaction(tx: &mut AdmittedTx, item: &NewOutboxItem<'_
     Ok(inserted == 1)
 }
 
+/// Whether a write in `scope` may queue an item in `channel_id`.
+fn covers(scope: WriteScope, channel_id: Option<Uuid>) -> bool {
+    match scope {
+        WriteScope::Community(_) => true,
+        WriteScope::Channel(_, channel) => channel_id == Some(channel),
+        WriteScope::Home(_) => channel_id.is_none(),
+        WriteScope::User(..) => false,
+    }
+}
+
 /// Group the rows `inner` selects by scope, oldest `order_by` first.
+// scope-lint: fleet: groups a scan of every community's outbox rows into scopes
 async fn scan_scopes(
     pool: &PgPool,
     mut qb: QueryBuilder<Postgres>,
@@ -518,6 +542,7 @@ pub(crate) async fn due_scopes(
     if kinds.is_empty() || limit == 0 {
         return Ok(Vec::new());
     }
+    // scope-lint: fleet: finds scopes with due items in every community
     let mut qb = QueryBuilder::<Postgres>::new(
         "SELECT community_id, channel_id FROM ( \
          SELECT community_id, channel_id, next_attempt_at FROM outbox \
@@ -528,6 +553,7 @@ pub(crate) async fn due_scopes(
 }
 
 /// Append the filter for finished items of `kind` old enough to prune.
+// scope-lint: manual: appends AND terms only; callers add the community filter
 fn push_finished(
     qb: &mut QueryBuilder<Postgres>,
     kind: &str,
@@ -536,7 +562,7 @@ fn push_finished(
 ) {
     let (done_age, failed_age) = (interval(done_age), interval(failed_age));
     // The redundant bound on the younger age lets the planner use the
-    // `finished_at` index.
+    // `(kind, finished_at)` index.
     qb.push(" AND kind = ");
     qb.push_bind(kind.to_owned());
     qb.push(" AND finished_at < now() - ");
@@ -563,6 +589,7 @@ pub(crate) async fn finished_scopes(
     if limit == 0 {
         return Ok(Vec::new());
     }
+    // scope-lint: fleet: finds scopes with old finished items in every community
     let mut qb = QueryBuilder::<Postgres>::new(
         "SELECT community_id, channel_id FROM ( \
          SELECT community_id, channel_id, finished_at FROM outbox WHERE TRUE",
@@ -617,13 +644,14 @@ pub(crate) async fn claim_due(
 }
 
 async fn claim_in_scope(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     channel_id: Option<Uuid>,
     kinds: &[&str],
     limit: i64,
     lease: Duration,
 ) -> Result<Claim> {
     let community = tx.community();
+    // scope-lint: manual: push_scope adds community_id = the scope's community
     let mut qb = QueryBuilder::<Postgres>::new(
         "SELECT id, kind, payload, attempts, max_attempts, created_at, \
                 (expires_at IS NOT NULL AND expires_at <= now()) AS expired \
@@ -681,6 +709,7 @@ async fn claim_in_scope(
         if ids.is_empty() {
             continue;
         }
+        // scope-lint: manual: push_scope adds community_id = the scope's community
         let mut qb = QueryBuilder::<Postgres>::new(
             "UPDATE outbox SET state = 'failed', finished_at = now(), \
              next_attempt_at = NULL, claim_id = NULL, last_error = ",
@@ -693,6 +722,7 @@ async fn claim_in_scope(
     }
 
     if !leased.is_empty() {
+        // scope-lint: manual: push_scope adds community_id = the scope's community
         let mut qb = QueryBuilder::<Postgres>::new("UPDATE outbox SET claim_id = ");
         qb.push_bind(claim_id);
         qb.push(", attempts = attempts + 1, next_attempt_at = now() + ");
@@ -722,6 +752,7 @@ pub(crate) async fn finish(pool: &PgPool, item: &ClaimedItem, finish: Finish) ->
     // recompute it for a row the holder did not change, so a check in the
     // locking statement would pass for a finish that waited past the end of
     // the lease.
+    // scope-lint: manual: push_scope adds community_id = the scope's community
     let mut qb = QueryBuilder::<Postgres>::new("SELECT claim_id FROM outbox");
     push_scope(&mut qb, item.community, item.channel_id);
     qb.push(" AND id = ");
@@ -733,6 +764,7 @@ pub(crate) async fn finish(pool: &PgPool, item: &ClaimedItem, finish: Finish) ->
     let live = match held {
         Some(_) if matches!(finish, Finish::Release { .. }) => true,
         Some(_) => {
+            // scope-lint: manual: push_scope adds community_id = the scope's community
             let mut qb = QueryBuilder::<Postgres>::new(
                 "SELECT COALESCE(next_attempt_at > clock_timestamp(), FALSE) FROM outbox",
             );
@@ -754,8 +786,11 @@ pub(crate) async fn finish(pool: &PgPool, item: &ClaimedItem, finish: Finish) ->
         Finish::Retry { error, .. } if exhausted => Finish::Fail { error },
         finish => finish,
     };
+    // Each arm builds the statement; push_scope below adds community_id.
     let (mut qb, finished) = match &finish {
+        // scope-lint: manual: push_scope adds community_id = the scope's community
         Finish::Done { keep: false } => (QueryBuilder::new("DELETE FROM outbox"), Finished::Done),
+        // scope-lint: manual: push_scope adds community_id = the scope's community
         Finish::Done { keep: true } => (
             QueryBuilder::new(
                 "UPDATE outbox SET state = 'done', finished_at = now(), \
@@ -764,6 +799,7 @@ pub(crate) async fn finish(pool: &PgPool, item: &ClaimedItem, finish: Finish) ->
             Finished::Done,
         ),
         Finish::Retry { after, error } => {
+            // scope-lint: manual: push_scope adds community_id = the scope's community
             let mut qb =
                 QueryBuilder::new("UPDATE outbox SET claim_id = NULL, next_attempt_at = now() + ");
             qb.push_bind(interval(*after));
@@ -772,6 +808,7 @@ pub(crate) async fn finish(pool: &PgPool, item: &ClaimedItem, finish: Finish) ->
             (qb, Finished::Retrying)
         }
         Finish::Release { after } => {
+            // scope-lint: manual: push_scope adds community_id = the scope's community
             let mut qb = QueryBuilder::new(
                 "UPDATE outbox SET claim_id = NULL, attempts = attempts - 1, \
                  next_attempt_at = now() + ",
@@ -780,6 +817,7 @@ pub(crate) async fn finish(pool: &PgPool, item: &ClaimedItem, finish: Finish) ->
             (qb, Finished::Released)
         }
         Finish::Fail { error } => {
+            // scope-lint: manual: push_scope adds community_id = the scope's community
             let mut qb = QueryBuilder::new(
                 "UPDATE outbox SET state = 'failed', finished_at = now(), \
                  next_attempt_at = NULL, claim_id = NULL, last_error = ",
@@ -822,6 +860,7 @@ pub(crate) async fn prune(
     else {
         return Ok(0);
     };
+    // scope-lint: manual: push_scope adds community_id = the scope's community
     let mut qb = QueryBuilder::<Postgres>::new("DELETE FROM outbox");
     push_scope(&mut qb, community, channel_id);
     qb.push(" AND id IN (SELECT id FROM outbox");
@@ -934,6 +973,35 @@ mod tests {
         for (case, ok) in cases {
             assert_eq!(validate(&case).is_ok(), ok, "{case:?}");
         }
+    }
+
+    #[test]
+    fn a_write_scope_covers_only_its_own_channel_or_home() {
+        let community = CommunityId::from_uuid(Uuid::new_v4());
+        let (channel, other) = (Uuid::new_v4(), Uuid::new_v4());
+        let pubkey = nostr::Keys::generate().public_key();
+        let cases = [
+            (WriteScope::Community(community), Some(channel), true),
+            (WriteScope::Community(community), None, true),
+            (WriteScope::Channel(community, channel), Some(channel), true),
+            (WriteScope::Channel(community, channel), Some(other), false),
+            (WriteScope::Channel(community, channel), None, false),
+            (WriteScope::Home(community), None, true),
+            (WriteScope::Home(community), Some(channel), false),
+            (WriteScope::User(community, pubkey), None, false),
+            (WriteScope::User(community, pubkey), Some(channel), false),
+        ];
+        for (scope, channel_id, ok) in cases {
+            assert_eq!(covers(scope, channel_id), ok, "{scope:?} {channel_id:?}");
+        }
+    }
+
+    #[test]
+    fn scanned_rows_map_the_nil_channel_to_home() {
+        let (community, channel) = (Uuid::new_v4(), Uuid::new_v4());
+        let id = CommunityId::from_uuid(community);
+        assert_eq!(scope(community, channel), Scope::Channel(id, channel));
+        assert_eq!(scope(community, HOME_CHANNEL_ID), Scope::Home(id));
     }
 
     #[test]

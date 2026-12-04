@@ -93,8 +93,11 @@ impl<Q: Queue, H: Handler> Worker<Q, H> {
         let mut next_prune = Instant::now();
         while !shutdown.is_cancelled() {
             if Instant::now() >= next_prune {
-                self.prune().await;
+                self.prune(&shutdown).await;
                 next_prune = Instant::now() + self.policy.prune_interval;
+                if shutdown.is_cancelled() {
+                    break;
+                }
             }
             match self.tick(&shutdown).await {
                 Ok(report) => {
@@ -125,11 +128,14 @@ impl<Q: Queue, H: Handler> Worker<Q, H> {
     /// its item retried; an item whose deadline passed before its handler
     /// started, such as one from a claim that came back late, is released
     /// with its attempt. A community whose claim admission refuses is left
-    /// out of scans for `refused_skip`, and when a full page of scopes
-    /// yields nothing because of such communities, the tick scans again at
-    /// once without them, a few times at most. A scope whose claim comes
+    /// out of scans for `refused_skip`, and after a scan with such a refusal
+    /// the tick scans again at once without those communities, a few times
+    /// at most, while batch is left. A scope whose claim comes
     /// back empty without a refusal is left out only for the rest of the
     /// tick, since another worker most likely took its items.
+    ///
+    /// Once `shutdown` is cancelled the tick starts no new claim; the items
+    /// already claimed are released or finished as [`Self::run`] says.
     ///
     /// On a database error the items already claimed are still run and
     /// finished, then the first error is returned; items a failed finish
@@ -157,6 +163,9 @@ impl<Q: Queue, H: Handler> Worker<Q, H> {
         let mut budget = policy.batch;
         let mut filled = false;
         for _ in 0..SCANS_PER_TICK {
+            if shutdown.is_cancelled() || budget == 0 {
+                break;
+            }
             let skip: Vec<CommunityId> = skipped.iter().map(|(community, _)| *community).collect();
             let scan = match queue.due_scopes(kind, &skip, SCOPES_PER_TICK).await {
                 Ok(scan) => scan,
@@ -165,13 +174,15 @@ impl<Q: Queue, H: Handler> Worker<Q, H> {
                     break;
                 }
             };
-            let full_page = i64::try_from(scan.len()).unwrap_or(i64::MAX) >= SCOPES_PER_TICK;
-            filled = full_page;
+            filled |= i64::try_from(scan.len()).unwrap_or(i64::MAX) >= SCOPES_PER_TICK;
             let scopes: Vec<Scope> = scan.into_iter().filter(|s| !empty.contains(s)).collect();
             let scope_count = i64::try_from(scopes.len()).unwrap_or(i64::MAX);
             let share = (policy.batch / scope_count.max(1)).max(1);
-            let (mut took, mut refused) = (false, false);
+            let mut refused = false;
             for scope in scopes {
+                if shutdown.is_cancelled() {
+                    break;
+                }
                 if budget == 0 {
                     filled = true;
                     break;
@@ -181,14 +192,16 @@ impl<Q: Queue, H: Handler> Worker<Q, H> {
                 // Run the items already claimed while this claim is pending.
                 // The claim future is never dropped before it completes, so
                 // rows it has leased are always returned.
-                let pending = queue.claim(scope, kind, limit, lease);
-                tokio::pin!(pending);
-                let claim = loop {
-                    tokio::select! {
-                        biased;
-                        claim = &mut pending => break claim,
-                        Some(result) = in_flight.next(), if !in_flight.is_empty() => {
-                            results.push(result);
+                let claim = {
+                    let pending = queue.claim(&scope, kind, limit, lease);
+                    tokio::pin!(pending);
+                    loop {
+                        tokio::select! {
+                            biased;
+                            claim = &mut pending => break claim,
+                            Some(result) = in_flight.next(), if !in_flight.is_empty() => {
+                                results.push(result);
+                            }
                         }
                     }
                 };
@@ -205,11 +218,11 @@ impl<Q: Queue, H: Handler> Worker<Q, H> {
                 filled |= taken_i64 >= limit;
                 if claim.refused {
                     refused = true;
-                    skip_community(skipped, scope.0, Instant::now() + policy.refused_skip);
+                    if let Some(community) = scope.community() {
+                        skip_community(skipped, community, Instant::now() + policy.refused_skip);
+                    }
                 } else if taken == 0 {
                     empty.push(scope);
-                } else {
-                    took = true;
                 }
                 for abandoned in &claim.abandoned {
                     let outcome = match abandoned.reason {
@@ -228,9 +241,11 @@ impl<Q: Queue, H: Handler> Worker<Q, H> {
                     in_flight.push(run_item(queue, handler, policy, item, deadline, shutdown));
                 }
             }
-            // Scan again only when a full page held nothing but communities
-            // that are now skipped.
-            if error.is_some() || took || !full_page || !refused {
+            // Scan again only when a claim was refused: the scan reads a
+            // bounded number of rows before it groups them, so a refused
+            // community's rows may have hidden other scopes even on a short
+            // page.
+            if error.is_some() || !refused {
                 break;
             }
         }
@@ -297,8 +312,8 @@ impl<Q: Queue, H: Handler> Worker<Q, H> {
 
     /// Delete records past their retention, a bounded amount per pass. A
     /// community whose prune deletes nothing is skipped for the rest of the
-    /// pass.
-    async fn prune(&self) {
+    /// pass. Stops early once `shutdown` is cancelled.
+    async fn prune(&self, shutdown: &CancellationToken) {
         let (kind, done_age, failed_age) = (
             self.policy.kind,
             self.policy.done_retention,
@@ -306,6 +321,9 @@ impl<Q: Queue, H: Handler> Worker<Q, H> {
         );
         let mut skip: Vec<CommunityId> = Vec::new();
         for _ in 0..PRUNE_ROUNDS_PER_PASS {
+            if shutdown.is_cancelled() {
+                return;
+            }
             let scopes = match self
                 .queue
                 .finished_scopes(kind, done_age, failed_age, &skip, SCOPES_PER_TICK)
@@ -320,13 +338,20 @@ impl<Q: Queue, H: Handler> Worker<Q, H> {
                 }
             };
             for scope in scopes {
+                if shutdown.is_cancelled() {
+                    return;
+                }
                 match self
                     .queue
-                    .prune(scope, kind, done_age, failed_age, MAX_BATCH)
+                    .prune(&scope, kind, done_age, failed_age, MAX_BATCH)
                     .await
                 {
-                    Ok(0) if skip.len() < MAX_SKIPPED && !skip.contains(&scope.0) => {
-                        skip.push(scope.0);
+                    Ok(0) => {
+                        if let Some(community) = scope.community() {
+                            if skip.len() < MAX_SKIPPED && !skip.contains(&community) {
+                                skip.push(community);
+                            }
+                        }
                     }
                     Ok(_) => {}
                     Err(error) => {
