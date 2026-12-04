@@ -2436,6 +2436,64 @@ impl AppState {
         }
     }
 
+    /// [`Self::revoke_live_access`] that awaits each cross-pod publish, for a
+    /// caller that must report whether every pod was told. A failed publish or
+    /// agent lookup does not stop the rest: every local socket still closes,
+    /// and the first error is returned so the caller can retry.
+    pub async fn revoke_live_access_awaited(
+        &self,
+        tenant: &TenantContext,
+        pubkey: &[u8],
+        event_id: &str,
+        reason: &str,
+    ) -> Result<(), String> {
+        let mut first_err = self
+            .disconnect_pubkey_clusterwide_awaited(tenant, pubkey, event_id, reason)
+            .await
+            .err();
+        match self
+            .db
+            .list_agents_for_owner(Scope::Home(tenant.community()), pubkey)
+            .await
+        {
+            Ok(agents) => {
+                for agent in &agents {
+                    if let Err(e) = self
+                        .disconnect_pubkey_clusterwide_awaited(tenant, agent, event_id, reason)
+                        .await
+                    {
+                        first_err.get_or_insert(e);
+                    }
+                }
+            }
+            Err(e) => {
+                first_err.get_or_insert(format!("owned-agent lookup failed: {e}"));
+            }
+        }
+        first_err.map_or(Ok(()), Err)
+    }
+
+    async fn disconnect_pubkey_clusterwide_awaited(
+        &self,
+        tenant: &TenantContext,
+        pubkey: &[u8],
+        event_id: &str,
+        reason: &str,
+    ) -> Result<(), String> {
+        self.disconnect_pubkey_local(tenant.community(), pubkey, event_id, reason, false);
+        let command = ConnControl::DisconnectPubkey {
+            pubkey: pubkey.to_vec(),
+            event_id: event_id.to_string(),
+            reason: reason.to_string(),
+            unowned_only: false,
+        };
+        self.pubsub
+            .publish_conn_control(tenant, &command)
+            .await
+            .map(|_| ())
+            .map_err(|e| format!("conn-control publish failed: {e}"))
+    }
+
     async fn disconnect_owned_agents(
         &self,
         tenant: &TenantContext,

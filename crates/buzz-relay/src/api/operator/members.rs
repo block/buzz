@@ -146,13 +146,14 @@ pub async fn write_community_member(
                 RemoveAs::Owner,
                 &operator.to_hex(),
                 &cause_id,
+                true,
             )
             .await
             .map_err(revoke_incomplete)?
             {
                 RemoveResult::Removed => true,
                 RemoveResult::NotFound => {
-                    revoke_member_access(&tenant, &state, &pubkey, &cause_id)
+                    revoke_member_access(&tenant, &state, &pubkey, &cause_id, true)
                         .await
                         .map_err(revoke_incomplete)?;
                     false

@@ -12,9 +12,17 @@ mod postgres_tests {
         community: CommunityId,
     }
 
+    /// Test state on the lane's Redis, so cross-pod disconnects publish.
+    async fn live_state(operator: &Keys) -> Option<Arc<AppState>> {
+        let redis_url =
+            std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:6379".to_owned());
+        operator_test_state_with_policy_and_redis(std::slice::from_ref(operator), None, &redis_url)
+            .await
+    }
+
     async fn fixture() -> Option<Fixture> {
         let operator = Keys::generate();
-        let state = operator_test_state(std::slice::from_ref(&operator)).await?;
+        let state = live_state(&operator).await?;
         let owner = Keys::generate();
         let host = format!("members-{}.example", Uuid::new_v4().simple());
         assert_eq!(
@@ -121,7 +129,7 @@ mod postgres_tests {
     /// agents' sockets, and repeating either is a no-op.
     /// Mutation: drop the revoke from the shared remove → sockets stay open → RED.
     #[tokio::test]
-    #[ignore = "requires Postgres"]
+    #[ignore = "requires Postgres and Redis"]
     async fn operator_adds_and_removes_a_member_idempotently() {
         let Some(f) = fixture().await else {
             return;
@@ -165,7 +173,7 @@ mod postgres_tests {
     /// The operator removes admins but never the owner.
     /// Mutation: remove with admin authority → admin removal refused → RED.
     #[tokio::test]
-    #[ignore = "requires Postgres"]
+    #[ignore = "requires Postgres and Redis"]
     async fn operator_removes_admins_but_not_the_owner() {
         let Some(f) = fixture().await else {
             return;
@@ -198,7 +206,7 @@ mod postgres_tests {
     /// Only an operator may read or write the roster, and bad input gets a
     /// coded refusal.
     #[tokio::test]
-    #[ignore = "requires Postgres"]
+    #[ignore = "requires Postgres and Redis"]
     async fn member_routes_refuse_non_operators_and_bad_input() {
         let Some(f) = fixture().await else {
             return;
@@ -245,12 +253,12 @@ mod postgres_tests {
     /// isolated schema, so the member write itself still succeeds.
     /// Mutation: ignore the revoke error on the already-removed arm → 200 → RED.
     #[tokio::test]
-    #[ignore = "requires Postgres"]
+    #[ignore = "requires Postgres and Redis"]
     async fn retried_removal_reports_and_finishes_an_incomplete_revoke() {
         use sqlx::postgres::PgConnectOptions;
 
         let operator = Keys::generate();
-        let Some(mut state) = operator_test_state(std::slice::from_ref(&operator)).await else {
+        let Some(mut state) = live_state(&operator).await else {
             return;
         };
         let admin = state.db.pool().clone();
@@ -334,10 +342,49 @@ mod postgres_tests {
             .expect("drop schema");
     }
 
+    /// A removal whose cross-pod disconnect can't be published still closes
+    /// this pod's sockets but reports 503, and a retry once Redis is back
+    /// publishes it and succeeds.
+    /// Mutation: fire-and-forget the publish → first remove returns 200 → RED.
+    #[tokio::test]
+    #[ignore = "requires Postgres and Redis"]
+    async fn removal_reports_an_unpublished_cross_pod_disconnect() {
+        let Some(live) = fixture().await else {
+            return;
+        };
+        let (member, agent) = (Keys::generate(), Keys::generate());
+        assert_eq!(live.write(&member, "add").await.0, StatusCode::OK);
+        live.own_agent(&member, &agent).await;
+
+        let down = Fixture {
+            state: operator_test_state(std::slice::from_ref(&live.operator))
+                .await
+                .expect("dead-Redis state"),
+            operator: live.operator.clone(),
+            owner: live.owner.clone(),
+            community: live.community,
+        };
+        let (member_socket, _g1) = down.socket(&member);
+        let (agent_socket, _g2) = down.socket(&agent);
+        let (status, json) = down.write(&member, "remove").await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{json}");
+        assert_eq!(json["code"], "revoke_incomplete");
+        assert_eq!(live.role(&member).await, None);
+        assert!(member_socket.cancellation_token().is_cancelled());
+        assert!(agent_socket.cancellation_token().is_cancelled());
+
+        let (status, json) = live.write(&member, "remove").await;
+        assert_eq!(
+            (status, &json["changed"]),
+            (StatusCode::OK, &Value::Bool(false)),
+            "{json}"
+        );
+    }
+
     /// Keyset pages cover every member once, and an exact-multiple last page
     /// ends the walk.
     #[tokio::test]
-    #[ignore = "requires Postgres"]
+    #[ignore = "requires Postgres and Redis"]
     async fn member_list_pages_by_pubkey() {
         let Some(f) = fixture().await else {
             return;
