@@ -66,14 +66,17 @@ async fn person_and_agent(state: &AppState, tenant: &TenantContext) -> (Keys, Ke
     for keys in [&owner, &agent] {
         state
             .db
-            .ensure_user(tenant.community(), keys.public_key().as_bytes())
+            .ensure_user(
+                buzz_db::Scope::Home(tenant.community()),
+                keys.public_key().as_bytes(),
+            )
             .await
             .expect("ensure user");
     }
     state
         .db
         .set_agent_owner(
-            tenant.community(),
+            buzz_db::Scope::Home(tenant.community()),
             agent.public_key().as_bytes(),
             owner.public_key().as_bytes(),
         )

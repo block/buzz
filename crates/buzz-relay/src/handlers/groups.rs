@@ -136,7 +136,7 @@ pub(crate) async fn require_people(
 ) -> anyhow::Result<()> {
     let users = state
         .db
-        .get_agent_channel_policies(community, pubkeys)
+        .get_agent_channel_policies(buzz_db::Scope::Home(community), pubkeys)
         .await?;
     if users.values().any(|(_, owner)| owner.is_some()) {
         anyhow::bail!(GROUP_PEOPLE_ONLY);

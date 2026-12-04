@@ -110,7 +110,7 @@ pub(crate) async fn try_make_group(
     for pubkey in std::iter::once(&creator_bytes).chain(&member_bytes) {
         state
             .db
-            .ensure_user(tenant.community(), pubkey)
+            .ensure_user(buzz_db::Scope::Home(tenant.community()), pubkey)
             .await
             .expect("ensure user");
     }
