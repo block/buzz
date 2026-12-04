@@ -204,7 +204,7 @@ impl EventQuery {
         match &self.channel_ids {
             Some(channels) => {
                 let mut keys = channels.clone();
-                if self.channel_ids_include_global {
+                if self.channel_ids_include_global && !keys.contains(&crate::HOME_CHANNEL_ID) {
                     keys.push(crate::HOME_CHANNEL_ID);
                 }
                 Scope::Channels(community, keys)
@@ -3614,6 +3614,14 @@ mod scope_rejection_tests {
         );
         q.channel_ids_include_global = false;
         assert_eq!(q.scope(), Scope::Channels(community, vec![channel]));
+
+        // A list that already names the home channel does not repeat it.
+        let mut q = base.clone();
+        q.channel_ids = Some(vec![crate::HOME_CHANNEL_ID, channel]);
+        assert_eq!(
+            q.scope(),
+            Scope::Channels(community, vec![crate::HOME_CHANNEL_ID, channel])
+        );
     }
 
     /// Writes refuse a scope that cannot own a row before they wait for a
