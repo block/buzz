@@ -427,8 +427,8 @@ async fn channel_created_unlisted_is_never_listed() {
 /// named-only halves together must equal the uncached read with no names,
 /// and their implicit halves the accessible set, for a member and a non-member.
 /// Mutation: restrict `get_member_channels_read_at` or
-/// `get_listed_open_channels_read_at` to legacy types, or drop `NOT unlisted`
-/// from the latter → RED.
+/// `get_listed_open_channels_read_at` to legacy types, drop `NOT unlisted`
+/// from the latter, or drop `deleted_at IS NULL` from the former → RED.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn cached_channel_sets_match_the_uncached_named_only_read() {
@@ -461,6 +461,23 @@ async fn cached_channel_sets_match_the_uncached_named_only_read() {
     let stream_private = f
         .channel("stream-private", ChannelVisibility::Private)
         .await;
+    // The owner stays a member of deleted channels; no set may include them.
+    for deleted in [
+        f.typed_channel(
+            "system-deleted",
+            ChannelType::System,
+            ChannelVisibility::Private,
+        )
+        .await,
+        f.channel("stream-deleted", ChannelVisibility::Private)
+            .await,
+    ] {
+        assert!(f
+            .db
+            .soft_delete_channel(Scope::Channel(f.community, deleted))
+            .await
+            .expect("delete channel"));
+    }
 
     let sorted = |mut ids: Vec<Uuid>| {
         ids.sort_unstable();

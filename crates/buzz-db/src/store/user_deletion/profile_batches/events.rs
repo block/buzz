@@ -57,6 +57,7 @@ pub(super) async fn select(
           OR (kind IN (9035,9036,8002,8003) AND tag->>0='replaced-by' AND lower(tag->>1)=ANY($3::text[]))))
         ORDER BY created_at,id LIMIT $4";
     // Bound payload memory before materializing candidate tags. The query remains read-only.
+    // scope-lint: manual: budget wraps candidate_sql, which filters events by community_id = $1
     let budget_sql = format!("SELECT count(*) AS count, COALESCE(sum(pg_column_size(tags)),0)::bigint AS bytes FROM ({candidate_sql}) candidates");
     let budget = sqlx::query(sqlx::AssertSqlSafe(budget_sql))
         .bind(scope.community)

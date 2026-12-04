@@ -66,6 +66,7 @@ pub(crate) async fn insert_mentions_in_transaction(
     event: &nostr::Event,
     channel_id: Option<Uuid>,
 ) -> Result<()> {
+    // scope-lint: manual: INSERT writes community_id (bound from tx) on every event_mentions row
     let community_id = tx.community();
     let p_tags: Vec<&str> = event
         .tags
@@ -1878,6 +1879,7 @@ impl Db {
             Ok(connection) => connection,
         };
 
+        // scope-lint: manual: callers pass a readiness probe (SELECT 1) that reads no table
         match tokio::time::timeout_at(deadline, sqlx::query(query).execute(&mut *connection)).await
         {
             Err(_) => DbReadinessOutcome::QueryTimeout,

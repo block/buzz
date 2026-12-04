@@ -55,6 +55,7 @@ const EVENT_COLS: &str =
 const EVENT_COLS_UNALIASED: &str =
     "id, pubkey, created_at, kind, tags, content, sig, received_at, channel_id";
 
+// scope-lint: manual: pushes a channel_id test only; reads no table
 /// Append channel visibility filtering for feed queries.
 ///
 /// Feed reads may include channel-less community-global events, plus events in
@@ -95,6 +96,7 @@ fn build_mentions_query(
     let limit = limit.min(FEED_MAX_LIMIT);
     let pubkey_hex = hex::encode(pubkey_bytes);
 
+    // scope-lint: manual: events and event_mentions both filtered by community_id = bound param
     let mut qb: QueryBuilder<sqlx::Postgres> = QueryBuilder::new(format!(
         "SELECT {EVENT_COLS} FROM events e \
          INNER JOIN event_mentions m ON e.community_id = m.community_id AND e.id = m.event_id \
@@ -185,6 +187,7 @@ fn build_needs_action_query(
     let limit = limit.min(FEED_MAX_LIMIT);
     let pubkey_hex = hex::encode(pubkey_bytes);
 
+    // scope-lint: manual: events and event_mentions both filtered by community_id = bound param
     let mut qb: QueryBuilder<sqlx::Postgres> = QueryBuilder::new(format!(
         "SELECT {EVENT_COLS} FROM events e \
          INNER JOIN event_mentions m ON e.community_id = m.community_id AND e.id = m.event_id \
@@ -269,6 +272,7 @@ fn build_activity_query(
     limit: i64,
 ) -> QueryBuilder<sqlx::Postgres> {
     let limit = limit.min(FEED_MAX_LIMIT);
+    // scope-lint: manual: events filtered by WHERE community_id = bound param
     let mut qb: QueryBuilder<sqlx::Postgres> = QueryBuilder::new(format!(
         "SELECT {EVENT_COLS_UNALIASED} FROM events WHERE community_id = "
     ));
