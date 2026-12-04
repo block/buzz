@@ -414,6 +414,13 @@ pub async fn hook_policy_check(
         }
     };
 
+    // A writer is write-only in chat: it never pushes. `evaluate_push` also
+    // refuses it (it meets no role above `writer`), but deny it here first so
+    // the refusal does not depend on the rules in force.
+    if role == MemberRole::Writer {
+        return (StatusCode::FORBIDDEN, "writers cannot push").into_response();
+    }
+
     // 8. Effective git role: bots intentionally added to a channel push as members.
     // Protection rules (push:admin, no-force-push, require-patch, etc.) still apply.
     // Bot is a designation (what it is), not a permission tier (what it can do).

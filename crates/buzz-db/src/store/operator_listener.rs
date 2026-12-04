@@ -321,7 +321,8 @@ pub async fn load_deliverable_event(
                  AND (c.visibility = 'open' OR EXISTS ( \
                      SELECT 1 FROM channel_members m \
                      WHERE m.community_id = c.community_id AND m.channel_id = c.id \
-                       AND m.pubkey = r.target_pubkey AND m.removed_at IS NULL))))",
+                       AND m.pubkey = r.target_pubkey AND m.removed_at IS NULL \
+                       AND m.role::text <> 'writer'))))",
     )
     .bind(&delivery.listener_pubkey)
     .bind(&delivery.target_pubkey)
