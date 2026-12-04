@@ -4,6 +4,7 @@
 use std::sync::Arc;
 
 use buzz_core::TenantContext;
+use buzz_db::Scope;
 use nostr::Keys;
 use uuid::Uuid;
 
@@ -155,7 +156,7 @@ async fn restricted_creation_allows_only_personal_channels_for_members() {
     assert_eq!(
         state
             .db
-            .get_channel_for_event_write(a.community(), dm)
+            .get_channel_for_event_write(Scope::Channel(a.community(), dm))
             .await
             .expect("DM row")
             .visibility,
@@ -253,7 +254,10 @@ async fn restricted_creation_gates_converting_personal_channels() {
     }
     assert!(state
         .db
-        .get_member_role(tenant.community(), solo, &friend.public_key().to_bytes())
+        .get_member_role(
+            Scope::Channel(tenant.community(), solo),
+            &friend.public_key().to_bytes()
+        )
         .await
         .expect("role")
         .is_none());
@@ -338,7 +342,7 @@ async fn a_refused_outside_add_does_not_block_a_personal_role_change() {
         if archive_before_write {
             state
                 .db
-                .archive_channel(tenant.community(), channel)
+                .archive_channel(Scope::Channel(tenant.community(), channel))
                 .await
                 .expect("archive before the write");
         }
@@ -350,7 +354,10 @@ async fn a_refused_outside_add_does_not_block_a_personal_role_change() {
         assert_eq!(
             state
                 .db
-                .get_member_role(tenant.community(), channel, agent.public_key().as_bytes())
+                .get_member_role(
+                    Scope::Channel(tenant.community(), channel),
+                    agent.public_key().as_bytes()
+                )
                 .await
                 .expect("agent role")
                 .as_deref(),
@@ -359,8 +366,7 @@ async fn a_refused_outside_add_does_not_block_a_personal_role_change() {
         assert!(state
             .db
             .get_member_role(
-                tenant.community(),
-                channel,
+                Scope::Channel(tenant.community(), channel),
                 outsider.public_key().as_bytes()
             )
             .await
