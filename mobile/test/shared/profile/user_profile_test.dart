@@ -20,6 +20,7 @@ void main() {
       (displayName: '   ', label: shortPubkey(b0b), initial: 'B'),
       (displayName: 'Carol', label: 'Carol', initial: 'C'),
       (displayName: ' Carol ', label: ' Carol ', initial: 'C'),
+      (displayName: '🌻 Jamie', label: '🌻 Jamie', initial: '🌻'),
     ];
 
     for (final testCase in cases) {
