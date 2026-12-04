@@ -273,6 +273,16 @@ async fn the_sweep_repairs_official_labels_after_marking_and_unmarking() {
             )
             .await
             .expect("change designation");
+        let before = live_discovery(&state, &tenant, channel).await;
+        assert_eq!(before.len(), 3);
+        let tags = group_state_tags(&state, &tenant, channel, 39000).await;
+        for label in &labels {
+            assert_eq!(tags.contains(label), !official);
+        }
+        reconcile_missing_channel_discovery_paged(&state, chrono::Duration::minutes(30), 1)
+            .await
+            .expect("sweep during edit grace period");
+        assert_eq!(live_discovery(&state, &tenant, channel).await, before);
         sqlx::query(
             "UPDATE channels SET updated_at = NOW() - INTERVAL '10 minutes'
              WHERE community_id = $1 AND id = $2",
@@ -282,12 +292,6 @@ async fn the_sweep_repairs_official_labels_after_marking_and_unmarking() {
         .execute(state.db.pool())
         .await
         .expect("backdate the edit past the in-flight grace period");
-        let before = live_discovery(&state, &tenant, channel).await;
-        assert_eq!(before.len(), 3);
-        let tags = group_state_tags(&state, &tenant, channel, 39000).await;
-        for label in &labels {
-            assert_eq!(tags.contains(label), !official);
-        }
         reconcile_missing_channel_discovery_paged(&state, chrono::Duration::minutes(30), 1)
             .await
             .expect("sweep");
