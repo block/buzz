@@ -774,6 +774,22 @@ void main() {
       expect(page.channel.id, 'mobile');
       pane.clear();
       final digestRow = find.byKey(const ValueKey('source:mobile'));
+      final scroll = tester
+          .widget<CustomScrollView>(find.byType(CustomScrollView))
+          .controller!;
+      final startOffset = scroll.offset;
+      final diagonal = await tester.startGesture(tester.getCenter(digestRow));
+      await diagonal.moveBy(const Offset(-24, 12));
+      await tester.pump();
+      await diagonal.moveBy(const Offset(-5, 36));
+      await tester.pump();
+      await diagonal.moveBy(const Offset(-25, 80));
+      await diagonal.up();
+      await tester.pumpAndSettle();
+      expect(scroll.offset, lessThan(startOffset));
+      expect(find.text('Update in mobile'), findsOneWidget);
+      scroll.jumpTo(startOffset);
+      await tester.pumpAndSettle();
       await tester.drag(
         digestRow,
         Offset(-tester.getSize(digestRow).width * .8, 0),

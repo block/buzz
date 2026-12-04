@@ -1,3 +1,4 @@
+import 'package:flutter_svg/flutter_svg.dart';
 import 'package:buzz/shared/widgets/bee_refresh_indicator.dart';
 import 'package:buzz/features/home/catch_up_page.dart';
 import 'package:buzz/shared/theme/buzz_icons.dart';
@@ -738,6 +739,9 @@ void main() {
   testWidgets(
     'Messages lists its inventory and opens Search and Settings above it',
     (tester) async {
+      tester.view.physicalSize = const Size(402, 874);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
       var soloReads = 0;
       void onSoloRead() => soloReads++;
       await pumpMessages(tester, await buildHome(onSoloRead: onSoloRead));
@@ -771,7 +775,7 @@ void main() {
       final beforeRefresh = soloReads;
       await tester.timedDrag(
         search,
-        const Offset(0, 320),
+        Offset(0, tester.view.physicalSize.height * 0.6),
         const Duration(milliseconds: 500),
       );
       await tester.pumpAndSettle();
@@ -807,8 +811,52 @@ void main() {
       expect(find.text('General'), findsOneWidget);
       expect(search.hitTestable(), findsOneWidget);
       expect(find.byType(MessagesNavigationBar), findsOneWidget);
+      expect(find.byTooltip('Community menu').hitTestable(), findsNothing);
+      final bar = find.byType(MessagesNavigationBar);
+      final selection = find.descendant(
+        of: bar,
+        matching: find.byType(FractionallySizedBox),
+      );
+      expect(tester.getSize(selection), const Size(64, 48));
+      final capsulePadding = find
+          .ancestor(of: selection, matching: find.byType(Padding))
+          .first;
+      expect(tester.getSize(capsulePadding), const Size(136, 56));
+      expect(
+        find.byWidgetPredicate(
+          (widget) =>
+              widget is SvgPicture &&
+              widget.bytesLoader ==
+                  const SvgAssetLoader(
+                    'ios/Runner/Assets.xcassets/tabler-message-circle-filled.imageset/icon.svg',
+                  ),
+        ),
+        findsOneWidget,
+      );
+      final pill = find.descendant(
+        of: selection,
+        matching: find.byType(DecoratedBox),
+      );
+      final messagesX = tester.getCenter(pill).dx;
+      final clicks = <Object?>[];
+      final messenger = tester.binding.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+        if (call.method == 'HapticFeedback.vibrate') clicks.add(call.arguments);
+        return null;
+      });
+      addTearDown(
+        () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
+      );
       await tester.tap(find.byIcon(BuzzIcons.house300));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 60));
+      final movingX = tester.getCenter(pill).dx;
       await tester.pumpAndSettle();
+      expect(movingX, inExclusiveRange(tester.getCenter(pill).dx, messagesX));
+      expect(clicks, ['HapticFeedbackType.selectionClick']);
+      await tester.tapAt(tester.getCenter(pill));
+      await tester.pumpAndSettle();
+      expect(clicks, hasLength(1));
       await tester.tap(find.byTooltip('Community menu'));
       await tester.pumpAndSettle();
       expect(find.text('Switch community'), findsOneWidget);
@@ -819,8 +867,26 @@ void main() {
       expect(find.text('Your profile destination'), findsOneWidget);
       Navigator.of(tester.element(find.text('Your profile destination'))).pop();
       await tester.pumpAndSettle();
+      expect(
+        find.byWidgetPredicate(
+          (widget) =>
+              widget is SvgPicture &&
+              widget.bytesLoader ==
+                  const SvgAssetLoader(
+                    'ios/Runner/Assets.xcassets/tabler-home-filled.imageset/icon.svg',
+                  ),
+        ),
+        findsOneWidget,
+      );
+      clicks.clear();
+      final homeX = tester.getCenter(pill).dx;
       await tester.tap(find.byIcon(BuzzIcons.messageCircle));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 60));
+      expect(tester.getCenter(pill).dx, inExclusiveRange(homeX, messagesX));
       await tester.pumpAndSettle();
+      expect(tester.getCenter(pill).dx, messagesX);
+      expect(clicks, ['HapticFeedbackType.selectionClick']);
       expect(find.text('General'), findsOneWidget);
       await pumpMessages(
         tester,

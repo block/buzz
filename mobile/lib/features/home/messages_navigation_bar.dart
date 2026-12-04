@@ -1,12 +1,20 @@
+import 'dart:async';
+
 import '../../shared/widgets/navigation_button_surface.dart';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hooks/flutter_hooks.dart';
+import 'package:flutter_svg/flutter_svg.dart';
 
 import '../../shared/theme/theme.dart';
 import '../../shared/theme/buzz_icons.dart';
+
+bool _reduceShortcutMotion(BuildContext context) =>
+    MediaQuery.disableAnimationsOf(context) ||
+    (defaultTargetPlatform == TargetPlatform.iOS &&
+        View.of(context).platformDispatcher.accessibilityFeatures.reduceMotion);
 
 enum MobileTab { messages, home }
 
@@ -28,9 +36,19 @@ class MessagesNavigationBar extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    Widget tab(String label, IconData icon, MobileTab destination) {
+    Widget tab(
+      String label,
+      IconData icon,
+      String filledAsset,
+      MobileTab destination,
+    ) {
       final selected = selectedTab == destination;
-      void select() => selectTab(destination);
+      void select() {
+        if (selected) return;
+        unawaited(HapticFeedback.selectionClick());
+        selectTab(destination);
+      }
+
       return Semantics(
         label: label,
         selected: selected,
@@ -40,15 +58,23 @@ class MessagesNavigationBar extends StatelessWidget {
           excludeFromSemantics: true,
           borderRadius: BorderRadius.circular(Radii.full),
           onTap: select,
-          child: Container(
-            constraints: const BoxConstraints(minWidth: 64, minHeight: 48),
-            decoration: BoxDecoration(
-              color: selected
-                  ? context.colors.onSurface.withValues(alpha: 0.1)
-                  : null,
-              borderRadius: BorderRadius.circular(Radii.full),
+          child: SizedBox(
+            width: 64,
+            height: 48,
+            child: Center(
+              child: selected
+                  ? SvgPicture.asset(
+                      filledAsset,
+                      width: 24,
+                      height: 24,
+                      colorFilter: ColorFilter.mode(
+                        IconTheme.of(context).color!,
+                        BlendMode.srcIn,
+                      ),
+                      excludeFromSemantics: true,
+                    )
+                  : Icon(icon, size: 24),
             ),
-            child: Icon(icon, size: 24),
           ),
         ),
       );
@@ -82,12 +108,47 @@ class MessagesNavigationBar extends StatelessWidget {
       child: Material(
         type: MaterialType.transparency,
         child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: Grid.half),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
+          padding: const EdgeInsets.all(4),
+          child: Stack(
             children: [
-              tab('Home', BuzzIcons.house300, MobileTab.home),
-              tab('Messages', BuzzIcons.messageCircle, MobileTab.messages),
+              Positioned.fill(
+                child: AnimatedAlign(
+                  alignment: selectedTab == MobileTab.home
+                      ? AlignmentDirectional.centerStart
+                      : AlignmentDirectional.centerEnd,
+                  duration: _reduceShortcutMotion(context)
+                      ? Duration.zero
+                      : const Duration(milliseconds: 280),
+                  curve: Curves.easeInOut,
+                  child: FractionallySizedBox(
+                    widthFactor: 0.5,
+                    heightFactor: 1,
+                    child: DecoratedBox(
+                      decoration: ShapeDecoration(
+                        shape: const StadiumBorder(),
+                        color: context.colors.onSurface.withValues(alpha: 0.1),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  tab(
+                    'Home',
+                    BuzzIcons.house300,
+                    'ios/Runner/Assets.xcassets/tabler-home-filled.imageset/icon.svg',
+                    MobileTab.home,
+                  ),
+                  tab(
+                    'Messages',
+                    BuzzIcons.messageCircle,
+                    'ios/Runner/Assets.xcassets/tabler-message-circle-filled.imageset/icon.svg',
+                    MobileTab.messages,
+                  ),
+                ],
+              ),
             ],
           ),
         ),
