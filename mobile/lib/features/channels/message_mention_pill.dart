@@ -112,6 +112,8 @@ class MessageMentionPill extends ConsumerWidget {
                         .profileFor(key)
                         ?.avatarUrl);
     final hasPicture = picture != null && picture.isNotEmpty;
+    final personAvatar = !isAgent && showPortrait && key != null;
+    final hasAvatar = hasPicture || personAvatar;
     // The enclosing span already scales the chip.
     final size = fontSize;
     final icon = !isAgent
@@ -125,7 +127,7 @@ class MessageMentionPill extends ConsumerWidget {
       child: Container(
         margin: EdgeInsets.symmetric(horizontal: fontSize / 17),
         padding: EdgeInsetsDirectional.fromSTEB(
-          hasPicture ? Grid.quarter : Grid.quarter * 1.5,
+          hasAvatar ? Grid.quarter : Grid.quarter * 1.5,
           Grid.quarter,
           Grid.quarter * 3,
           Grid.quarter,
@@ -137,16 +139,31 @@ class MessageMentionPill extends ConsumerWidget {
         child: Row(
           mainAxisSize: MainAxisSize.min,
           children: [
-            if (hasPicture) ...[
-              ExcludeSemantics(
-                child: AvatarImage(
-                  key: ValueKey((key, picture)),
-                  imageUrl: picture,
-                  radius: size / 2,
-                  backgroundColor: Colors.transparent,
-                  fallback: icon,
-                  isAgent: isAgent,
-                  fallbackWhileLoading: true,
+            if (hasAvatar) ...[
+              IgnoreBaseline(
+                child: ExcludeSemantics(
+                  child: AvatarImage(
+                    key: ValueKey((key, picture)),
+                    imageUrl: picture,
+                    radius: size / 2,
+                    backgroundColor: personAvatar
+                        ? context.controlSurface
+                        : Colors.transparent,
+                    fallback: personAvatar
+                        ? Text(
+                            profile?.initial ??
+                                (label.trim().characters.firstOrNull ?? '?')
+                                    .toUpperCase(),
+                            style: TextStyle(
+                              fontSize: size * 0.4,
+                              fontWeight: FontWeight.w600,
+                              color: context.colors.onPrimaryContainer,
+                            ),
+                          )
+                        : icon,
+                    isAgent: isAgent,
+                    fallbackWhileLoading: true,
+                  ),
                 ),
               ),
               const SizedBox(width: Grid.quarter),
@@ -154,7 +171,7 @@ class MessageMentionPill extends ConsumerWidget {
               icon,
             Flexible(
               child: Text(
-                composer && !isAgent && !hasPicture ? '@$label' : label,
+                composer && !isAgent && !hasAvatar ? '@$label' : label,
                 style: style,
                 semanticsLabel: semanticsLabel,
               ),
