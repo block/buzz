@@ -25,10 +25,12 @@ NostrEvent _event(
   int kind = EventKind.streamMessage,
   String? deletionTarget,
   bool isRoot = false,
+  int? createdAt,
 }) => NostrEvent.fromJson(
   signNostrEvent(
     secretKey:
         '0000000000000000000000000000000000000000000000000000000000000001',
+    createdAt: createdAt,
     kind: kind,
     content: content,
     tags: [
@@ -70,8 +72,15 @@ class _Relay extends RelaySessionNotifier {
       writerFilters.addAll(filters);
       return writerEvents;
     }
+    if (windowPages.isNotEmpty) return windowPages.removeFirst();
     return channelQuery.future;
   }
+
+  /// Channel window pages, answered in order before [channelQuery].
+  final windowPages = Queue<Future<List<NostrEvent>>>();
+
+  /// When set, [subscribe] waits for it, as a REQ the relay has yet to admit.
+  Completer<void>? admission;
 
   @override
   Future<void Function()> subscribe(
@@ -82,6 +91,7 @@ class _Relay extends RelaySessionNotifier {
     emit = onEvent;
     closeChannel = onClosed!;
     subscribed.complete();
+    await admission?.future;
     return () {};
   }
 }
@@ -138,7 +148,8 @@ void main() {
           saved.every((event) => ids.contains(event.id))) {
         return saved;
       }
-      // Yield to the write worker while observing the durable result.
+      // Yield to the write worker, and draw the frame a save waits for.
+      await paint();
       await Future<void>.delayed(const Duration(milliseconds: 1));
     } while (elapsed.elapsed < const Duration(seconds: 2));
     return saved;
@@ -192,6 +203,46 @@ void main() {
       },
     );
   }
+
+  test('only the read after admission is saved', () async {
+    // Fixed times keep each read in relay order, newest first.
+    final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    final a = _event('A', isRoot: true, createdAt: now - 30);
+    final deleted = _event('Deleted', isRoot: true, createdAt: now - 20);
+    final gap = _event(
+      'Stored before admission',
+      isRoot: true,
+      createdAt: now - 10,
+    );
+    final bounds = NostrEvent(
+      id: 'bounds',
+      pubkey: 'relay',
+      createdAt: 0,
+      kind: EventKind.channelWindowBounds,
+      tags: const [
+        ['d', 'channel:head'],
+      ],
+      content: '{"has_more":false,"next_cursor":null}',
+      sig: 'sig',
+    );
+    relay.admission = Completer<void>();
+    relay.windowPages.addAll([
+      Future.value([deleted, a, bounds]),
+      Future.value([gap, a, bounds]),
+    ]);
+    container.listen(channelMessagesProvider('channel'), (_, _) {});
+    relay.connect();
+    await relay.subscribed.future;
+    for (var i = 0; i < 3; i++) {
+      await paint();
+    }
+    const page = (channelId: 'channel', rootId: '');
+    expect(await store.read(store.capture(_scope, page)), isNull);
+
+    relay.admission!.complete();
+    final saved = await waitForSaved(page, [a, gap]);
+    expect(saved?.map((event) => event.id), unorderedEquals([a.id, gap.id]));
+  });
 
   test('a new scan saves the signed root and edits from the writer', () async {
     final head = _event('Older thread head', isRoot: true);

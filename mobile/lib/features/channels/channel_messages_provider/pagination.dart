@@ -120,6 +120,65 @@ extension _ChannelHistoryPagination on ChannelMessagesNotifier {
         isOlderThanChannelCursor(event, floor);
   }
 
+  Future<(List<NostrEvent>, List<NostrEvent>)> _fetchNewestHistory(
+    RelaySessionNotifier session,
+    int initVersion, {
+    bool fallback = true,
+  }) async {
+    if (flatTimeline) {
+      _usingChannelWindow = false;
+      final history = await session.fetchHistory(
+        NostrFilters.messages(channelId),
+      );
+      history.sort(compareChannelTimelineEventsChronologically);
+      return (history, history.reversed.toList());
+    }
+    try {
+      _initialWindowQueryInFlight = true;
+      final pageVersion = ++_threadQuerySerial;
+      final wireEvents = await session.queryRelay([_channelWindowFilter(null)]);
+      if (!_isCurrentInit(initVersion)) {
+        return const (<NostrEvent>[], <NostrEvent>[]);
+      }
+      final page = parseChannelWindowResponse(wireEvents, channelId, null);
+      _initialWindowQueryInFlight = false;
+      _windowStore = replaceNewestChannelWindow(
+        _windowStore,
+        page,
+        retainLiveSummaryRootIds: _liveSummaryRootsDuringInitialWindowQuery,
+      );
+      _reconnectSummaries = const {};
+      _liveSummaryRootsDuringInitialWindowQuery.clear();
+      _pruneOffWindowReplies();
+      _usingChannelWindow = true;
+      _reconcilePageSummaries(page, pageVersion);
+      _reachedOldest = !channelWindowHasMore(_windowStore);
+      return (_windowEvents(), wireEvents);
+    } catch (error) {
+      if (!_isCurrentInit(initVersion)) rethrow;
+      _initialWindowQueryInFlight = false;
+      _liveSummaryRootsDuringInitialWindowQuery.clear();
+      // Legacy history would re-run the timed-out work another way.
+      // An access refusal must reach the outer cache-clearing handler. A
+      // second transport cannot turn that refusal into a transient failure.
+      // A read before the live REQ is admitted leaves it to the read after.
+      if (!fallback ||
+          isRelayDeadlineError(error) ||
+          isRelayChannelAccessDenied(error)) {
+        rethrow;
+      }
+      debugPrint(
+        '[ChannelMessagesNotifier] channel window unavailable for $channelId, falling back to WS history: $error',
+      );
+      _usingChannelWindow = false;
+      final history = await session.fetchHistory(
+        NostrFilters.messages(channelId),
+      );
+      history.sort(compareChannelTimelineEventsChronologically);
+      return (history, history.reversed.toList());
+    }
+  }
+
   Future<bool> _fetchOlder() async {
     if (_reachedOldest || _initInFlight || _accessDenial != null) return false;
     final initVersion = _initVersion;

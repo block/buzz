@@ -63,17 +63,19 @@ void main() {
           container.read(relaySessionProvider).status,
           SessionStatus.connected,
         );
-        // History waits for the live EOSE, so a message committed before the
-        // relay admits the REQ is read, however long ago it was signed.
-        expect(relay.queries, isEmpty);
+        // History does not wait for the live REQ. A message committed after
+        // that read and before the relay admits the REQ reaches neither, so
+        // the read after admission finds it, however it was dated.
+        expect(timeline(), ['first', 'second']);
+        expect(relay.queries, hasLength(1));
         relay.seed([message('committed as it opened', now - 60)]);
         admitted.complete();
         settle();
         expect(timeline(), ['committed as it opened', 'first', 'second']);
         expect(
           relay.queries,
-          hasLength(2),
-          reason: 'read the channel window, then its system notices',
+          hasLength(3),
+          reason: 'read the channel window again, then its system notices',
         );
         expect(
           relay.reqs.where((req) => (req[1] as String).startsWith('h-')),

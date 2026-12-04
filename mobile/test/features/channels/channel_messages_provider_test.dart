@@ -51,6 +51,136 @@ void test(String description, Future<void> Function() body) {
 }
 
 void main() {
+  group('a cold open shows history before the live REQ is admitted', () {
+    ({
+      _RecordingRelaySessionNotifier relay,
+      ProviderContainer container,
+      List<String>? Function() ids,
+    })
+    open(List<Object> queryResults, {bool held = true}) {
+      final relay = _RecordingRelaySessionNotifier(queryResults: queryResults);
+      if (held) relay.holdLive();
+      final container = _buildContainer(relay);
+      addTearDown(container.dispose);
+      final provider = channelMessagesProvider(_channelId);
+      container.listen(provider, (_, _) {});
+      return (
+        relay: relay,
+        container: container,
+        ids: () => container.read(provider).value?.map((e) => e.id).toList(),
+      );
+    }
+
+    test('the read after admission replaces the first page', () async {
+      final (:relay, :container, :ids) = open([
+        [
+          _event(id: 'root', createdAt: 20),
+          _summary(rootId: 'root', replyCount: 2),
+          _event(id: 'deleted', createdAt: 15),
+          _event(id: 'a', createdAt: 10),
+          _bounds(),
+        ],
+        // Before admission: one row stored (backdated), one deleted, and the
+        // thread's replies deleted, which the relay shows only by omission.
+        [
+          _event(id: 'root', createdAt: 20),
+          _event(id: 'a', createdAt: 10),
+          _event(id: 'gap', createdAt: 5),
+          _bounds(),
+        ],
+      ]);
+      final notifier = container.read(
+        channelMessagesProvider(_channelId).notifier,
+      );
+      await _pumpEventQueue();
+      expect(relay.operations, ['subscribe', 'query']);
+      expect(ids(), ['a', 'deleted', 'root']);
+      expect(notifier.isCatchingUp, isTrue);
+      expect(relay.liveFilters.single.limit, 200);
+
+      relay.eose();
+      await _pumpEventQueue();
+      expect(relay.operations, ['subscribe', 'query', 'query']);
+      expect(ids(), ['gap', 'a', 'root']);
+      expect(notifier.threadSummaries['root']?.replyCount ?? 0, 0);
+      expect(notifier.isCatchingUp, isFalse);
+    });
+
+    test('older pages wait for the read after admission', () async {
+      final (:relay, :container, :ids) = open([
+        [
+          _event(id: 'b', createdAt: 20),
+          _bounds(hasMore: true, cursorCreatedAt: 20, cursorId: 'b'),
+        ],
+        [
+          _event(id: 'b', createdAt: 20),
+          _bounds(hasMore: true, cursorCreatedAt: 20, cursorId: 'b'),
+        ],
+        [
+          _event(id: 'a', createdAt: 10),
+          _bounds(dTag: '${_channelId.toLowerCase()}:20:b'),
+        ],
+      ]);
+      final notifier = container.read(
+        channelMessagesProvider(_channelId).notifier,
+      );
+      await _pumpEventQueue();
+      expect(await notifier.fetchOlder(), isFalse);
+      relay.eose();
+      await _pumpEventQueue();
+      await notifier.fetchOlder();
+      expect(ids(), ['a', 'b']);
+    });
+
+    test('a failed read after admission keeps the page, marked', () async {
+      final (:relay, :container, :ids) = open([
+        [_event(id: 'a', createdAt: 10), _bounds()],
+        RelayException(503, '{"error":"query timed out"}'),
+      ]);
+      final notifier = container.read(
+        channelMessagesProvider(_channelId).notifier,
+      );
+      await _pumpEventQueue();
+      relay.eose();
+      await _pumpEventQueue();
+      expect(ids(), ['a']);
+      expect(notifier.historyRefreshFailed, isTrue);
+    });
+
+    test('the websocket fallback waits for admission', () async {
+      final (:relay, :container, :ids) = open([
+        Exception('unsupported'),
+        Exception('unsupported'),
+      ]);
+      relay.completeHistory([_event(id: 'a', createdAt: 10)]);
+      await _pumpEventQueue();
+      expect(relay.operations, ['subscribe', 'query']);
+      expect(ids(), isNull);
+      relay.eose();
+      await _pumpEventQueue();
+      expect(relay.operations, ['subscribe', 'query', 'query', 'fetch']);
+      expect(relay.historyFilters.single.limit, 200);
+      expect(ids(), ['a']);
+    });
+
+    test('a refused first read denies access', () async {
+      final denial = RelayException(403, 'restricted: not a channel member');
+      final (:relay, :container, :ids) = open([denial]);
+      await _pumpEventQueue();
+      final state = container.read(channelMessagesProvider(_channelId));
+      expect(state.error, same(denial));
+    });
+
+    test('a REQ admitted at once reads once', () async {
+      final (:relay, :container, :ids) = open([
+        [_event(id: 'a', createdAt: 10), _bounds()],
+      ], held: false);
+      await _pumpEventQueue();
+      expect(relay.operations, ['subscribe', 'query']);
+      expect(ids(), ['a']);
+    });
+  });
+
   testWidgets('preview starts its read after one connected grace period', (
     tester,
   ) async {
@@ -7353,6 +7483,7 @@ class _RecordingRelaySessionNotifier extends RelaySessionNotifier {
     }
     _listeners.add(onEvent);
     if (onClosed != null) _closeListeners.add(onClosed);
+    await _admission?.future;
     return () {
       _listeners.remove(onEvent);
       if (onClosed != null) _closeListeners.remove(onClosed);
@@ -7360,6 +7491,11 @@ class _RecordingRelaySessionNotifier extends RelaySessionNotifier {
   }
 
   final _closeListeners = <void Function(String)>[];
+
+  /// Holds [subscribe] until [eose], as a relay that has yet to admit it.
+  Completer<void>? _admission;
+  void holdLive() => _admission = Completer<void>();
+  void eose() => _admission?.complete();
 
   void closeLive(String message) {
     for (final listener in List.of(_closeListeners)) {
