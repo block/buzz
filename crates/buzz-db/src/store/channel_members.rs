@@ -1868,6 +1868,19 @@ pub struct ReadableNamedOnlyChannel {
 /// loaded; an unlisted channel is loaded only when named, since a community
 /// can have many, and it is marked so the opt-in never adds it for a
 /// non-member ([`ReadableNamedOnlyChannel::opt_in`]).
+///
+/// This runs on the writer for every strong query that opts in to system
+/// channels, so it never walks all of a community's channels. It is the union
+/// of three arms, each driven by an index, deduplicated by channel id:
+/// - the non-legacy channels where the pubkey is an active member, found from
+///   `idx_channel_members_pubkey` and joined to `channels` by primary key;
+/// - the non-legacy open listed channels, from
+///   `idx_channels_community_visibility`;
+/// - the unlisted open channels of any type among `named`, by primary key.
+///   Skipped when `named` is empty.
+///
+/// A channel in several arms is one row, and its `opt_in` is true if any arm
+/// says so (`NOT unlisted OR is_member`).
 pub async fn get_readable_named_only_channels(
     pool: &PgPool,
     community_id: CommunityId,
@@ -1879,37 +1892,16 @@ pub async fn get_readable_named_only_channels(
         crate::observability::WriterOperation::Authorization,
     )
     .await?;
-    let sql = format!(
-        r#"
-        SELECT c.id AS channel_id, c.channel_type::text AS channel_type,
-               (NOT c.unlisted OR {is_member}) AS opt_in
-        FROM channels c
-        WHERE c.community_id = $1 AND c.deleted_at IS NULL
-          AND (
-            (
-              NOT {legacy_types}
-              AND (
-                (c.visibility = 'open' AND (NOT c.unlisted OR c.id = ANY($3)))
-                OR {is_member}
-              )
-            )
-            OR ({legacy_types} AND c.visibility = 'open' AND c.unlisted AND c.id = ANY($3))
-          )
-        "#,
-        legacy_types = crate::store::channel::legacy_channel_type_sql("c.channel_type"),
-        is_member = "EXISTS (
-                  SELECT 1 FROM channel_members cm
-                  WHERE cm.community_id = c.community_id AND cm.channel_id = c.id
-                    AND cm.pubkey = $2 AND cm.removed_at IS NULL
-                )",
-    );
-    // Built only from constants.
-    let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+    let sql = named_only_channels_sql(!named.is_empty());
+    let query = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(community_id.as_uuid())
-        .bind(pubkey)
-        .bind(named)
-        .fetch_all(&mut *connection)
-        .await?;
+        .bind(pubkey);
+    let query = if named.is_empty() {
+        query
+    } else {
+        query.bind(named)
+    };
+    let rows = query.fetch_all(&mut *connection).await?;
 
     rows.into_iter()
         .map(|r| {
@@ -1920,6 +1912,46 @@ pub async fn get_readable_named_only_channels(
             })
         })
         .collect()
+}
+
+/// The SQL of [`get_readable_named_only_channels`]. `$1` is the community,
+/// `$2` the pubkey and, with `with_named`, `$3` the named channel ids.
+fn named_only_channels_sql(with_named: bool) -> String {
+    let legacy_types = crate::store::channel::legacy_channel_type_sql("c.channel_type");
+    // Built only from constants.
+    let named_arm = if with_named {
+        "
+          UNION ALL
+          SELECT c.id, c.channel_type::text AS channel_type,
+                 EXISTS (
+                   SELECT 1 FROM channel_members cm
+                   WHERE cm.community_id = c.community_id AND cm.channel_id = c.id
+                     AND cm.pubkey = $2 AND cm.removed_at IS NULL
+                 ) AS opt_in
+          FROM channels c
+          WHERE c.community_id = $1 AND c.id = ANY($3)
+            AND c.visibility = 'open' AND c.unlisted AND c.deleted_at IS NULL"
+    } else {
+        ""
+    };
+    format!(
+        r#"
+        SELECT arms.id AS channel_id, arms.channel_type, bool_or(arms.opt_in) AS opt_in
+        FROM (
+          SELECT c.id, c.channel_type::text AS channel_type, TRUE AS opt_in
+          FROM channel_members cm
+          JOIN channels c ON c.community_id = cm.community_id AND c.id = cm.channel_id
+          WHERE cm.community_id = $1 AND cm.pubkey = $2 AND cm.removed_at IS NULL
+            AND c.deleted_at IS NULL AND NOT {legacy_types}
+          UNION ALL
+          SELECT c.id, c.channel_type::text AS channel_type, TRUE AS opt_in
+          FROM channels c
+          WHERE c.community_id = $1 AND c.visibility = 'open' AND NOT c.unlisted
+            AND c.deleted_at IS NULL AND NOT {legacy_types}{named_arm}
+        ) arms
+        GROUP BY arms.id, arms.channel_type
+        "#,
+    )
 }
 
 /// The type of channel `channel_id`, deleted or not, or `None` when no such
