@@ -18,6 +18,7 @@ import '../channels/reaction_row.dart';
 import '../channels/message_footer_layout.dart';
 import '../channels/timeline_message.dart';
 import 'dart:math' as math;
+import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/material.dart';
@@ -311,6 +312,10 @@ class CatchUpPage extends HookConsumerWidget {
     final pushed = route?.isFirst == false;
     final messageMenuOpen = isMessageActionsSheetOpen(route);
     final sharedHeader = defaultTargetPlatform == TargetPlatform.iOS && !pushed;
+    final androidButtonColor =
+        defaultTargetPlatform == TargetPlatform.android && !dark
+        ? Colors.white
+        : null;
     final scaffold = FrostedScaffold(
       useUtilitySurfaceTheme: !dark,
       backgroundColor: dark
@@ -358,6 +363,7 @@ class CatchUpPage extends HookConsumerWidget {
             )
           else if (communityActions.isNotEmpty)
             AndroidExpandingMenuButton(
+              backgroundColor: androidButtonColor,
               key: communityAvatarKey,
               label: 'Community menu',
               width: 48,
@@ -383,6 +389,7 @@ class CatchUpPage extends HookConsumerWidget {
               )
             else
               AndroidExpandingMenuButton(
+                backgroundColor: androidButtonColor,
                 label: 'New',
                 actions: creationActions,
                 dividerBefore: const {3},
