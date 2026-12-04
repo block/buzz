@@ -134,6 +134,28 @@ async fn grant_write_failure_is_reported_as_a_server_error() {
     assert!(grants(&state, &tenant, &member).await.is_empty());
 }
 
+async fn roster_tags(state: &AppState, tenant: &TenantContext) -> Vec<Vec<String>> {
+    let roster = state
+        .db
+        .query_events(
+            buzz_db::Scope::Home(tenant.community()),
+            &EventQuery {
+                kinds: Some(vec![buzz_core::kind::KIND_NIP43_MEMBERSHIP_LIST as i32]),
+                limit: Some(1),
+                global_only: true,
+                ..EventQuery::for_community(tenant.community())
+            },
+        )
+        .await
+        .expect("roster");
+    roster[0]
+        .event
+        .tags
+        .iter()
+        .map(|t| t.as_slice().to_vec())
+        .collect()
+}
+
 /// Owners and admins appoint maintainers; an admin cannot touch another
 /// admin's grants; the target must be a member of the same community; and the
 /// relay-signed roster lists the grant. A grant in one community gives
@@ -199,25 +221,7 @@ async fn owners_and_admins_appoint_maintainers_within_their_community() {
         .expect("read")
         .is_none());
 
-    let roster = state
-        .db
-        .query_events(
-            buzz_db::Scope::Home(a.community()),
-            &EventQuery {
-                kinds: Some(vec![buzz_core::kind::KIND_NIP43_MEMBERSHIP_LIST as i32]),
-                limit: Some(1),
-                global_only: true,
-                ..EventQuery::for_community(a.community())
-            },
-        )
-        .await
-        .expect("roster");
-    let tags: Vec<Vec<String>> = roster[0]
-        .event
-        .tags
-        .iter()
-        .map(|t| t.as_slice().to_vec())
-        .collect();
+    let tags = roster_tags(&state, &a).await;
     assert!(tags.contains(&strs(&[
         "grant",
         &member.public_key().to_hex(),
@@ -240,6 +244,17 @@ async fn owners_and_admins_appoint_maintainers_within_their_community() {
     .await
     .expect("moderator is independent");
     assert_eq!(grants(&state, &a, &member).await, vec!["moderator"]);
+    let tags = roster_tags(&state, &a).await;
+    assert!(tags.contains(&strs(&[
+        "grant",
+        &member.public_key().to_hex(),
+        "moderator"
+    ])));
+    assert!(!tags.contains(&strs(&[
+        "grant",
+        &member.public_key().to_hex(),
+        "maintainer"
+    ])));
 }
 
 /// kind:9034 decides the signer's role again inside its transaction: a
