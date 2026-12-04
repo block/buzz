@@ -533,6 +533,9 @@ void main() {
   testWidgets(
     'Messages lists its inventory and opens Search and Settings above it',
     (tester) async {
+      tester.view.physicalSize = const Size(402, 874);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
       await pumpMessages(tester, await buildHome());
       await tester.pumpAndSettle();
       expect(find.byTooltip('Messages'), findsNothing);
@@ -576,6 +579,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('General'), findsOneWidget);
       expect(find.byType(MessagesNavigationBar), findsOneWidget);
+      expect(find.byTooltip('Community menu').hitTestable(), findsNothing);
       await tester.tap(find.byIcon(BuzzIcons.house300));
       await tester.pumpAndSettle();
       await tester.tap(find.byTooltip('Community menu'));

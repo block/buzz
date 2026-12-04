@@ -485,7 +485,9 @@ class _ChannelRecap extends StatelessWidget {
         if (item.channelMessages.isNotEmpty &&
             item.marks.length > item.channelMessages.length)
           Text(
-            'Latest ${item.channelMessages.length} of ${item.marks.length} unread messages',
+            defaultTargetPlatform == TargetPlatform.android
+                ? '${item.marks.length} unread'
+                : 'Latest ${item.channelMessages.length} of ${item.marks.length} unread messages',
             style: Theme.of(context).textTheme.bodySmall,
           ),
         if (sender != null) ...[sender!, const SizedBox(height: Grid.twelve)],

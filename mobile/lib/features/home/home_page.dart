@@ -304,41 +304,44 @@ class HomePage extends HookConsumerWidget {
                     ],
                   ),
           ),
-          const SizedBox(width: Grid.xs),
-          SizedBox(
-            key: avatarKey,
-            child: defaultTargetPlatform == TargetPlatform.iOS
-                ? IosMessageCreateButton(
-                    actions: moreActions,
-                    dividerBefore: OrganizationEnvironment.enabled
-                        ? const {}
-                        : const {1},
-                    icon: 'more',
-                    avatarUrl: communityIcon,
-                    avatarInitial: communityName.isEmpty
-                        ? '?'
-                        : communityName.characters.first.toUpperCase(),
-                    accessibilityLabel: 'Community menu',
-                    width: buzzNavigationActionSize,
-                    height: buzzNavigationActionSize,
-                    plain: false,
-                  )
-                : AndroidExpandingMenuButton(
-                    label: 'Community menu',
-                    backgroundColor: context.colors.surfaceContainerHighest,
-                    actions: moreActions,
-                    dividerBefore: OrganizationEnvironment.enabled
-                        ? const {}
-                        : const {1},
-                    width: 48,
-                    height: 48,
-                    trigger: CommunityAvatar(
-                      name: communityName,
-                      relayUrl: community?.relayUrl,
-                      size: 36,
+          if (defaultTargetPlatform != TargetPlatform.android ||
+              !phoneNavigation) ...[
+            const SizedBox(width: Grid.xs),
+            SizedBox(
+              key: avatarKey,
+              child: defaultTargetPlatform == TargetPlatform.iOS
+                  ? IosMessageCreateButton(
+                      actions: moreActions,
+                      dividerBefore: OrganizationEnvironment.enabled
+                          ? const {}
+                          : const {1},
+                      icon: 'more',
+                      avatarUrl: communityIcon,
+                      avatarInitial: communityName.isEmpty
+                          ? '?'
+                          : communityName.characters.first.toUpperCase(),
+                      accessibilityLabel: 'Community menu',
+                      width: buzzNavigationActionSize,
+                      height: buzzNavigationActionSize,
+                      plain: false,
+                    )
+                  : AndroidExpandingMenuButton(
+                      label: 'Community menu',
+                      backgroundColor: context.colors.surfaceContainerHighest,
+                      actions: moreActions,
+                      dividerBefore: OrganizationEnvironment.enabled
+                          ? const {}
+                          : const {1},
+                      width: 48,
+                      height: 48,
+                      trigger: CommunityAvatar(
+                        name: communityName,
+                        relayUrl: community?.relayUrl,
+                        size: 36,
+                      ),
                     ),
-                  ),
-          ),
+            ),
+          ],
         ];
       },
       soloSliver: strip != null && !wide
