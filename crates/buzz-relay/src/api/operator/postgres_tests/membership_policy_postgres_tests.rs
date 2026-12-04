@@ -78,7 +78,7 @@ mod postgres_tests {
         Arc::make_mut(&mut Arc::get_mut(&mut state).unwrap().config).relay_private_key =
             Some(Keys::generate().secret_key().to_secret_hex());
 
-        // A host that maps to another community is not found.
+        // An unknown community is not found.
         let mut elsewhere = close.clone();
         elsewhere["community_id"] = serde_json::json!(Uuid::new_v4());
         assert_eq!(
@@ -89,6 +89,22 @@ mod postgres_tests {
             .await,
             "community_not_found"
         );
+
+        // A wrong host conflicts, even for the no-op reopen.
+        for desired in [true, false] {
+            let mut wrong_host = close.clone();
+            wrong_host["expected_host"] =
+                serde_json::json!(format!("other-{}.example", Uuid::new_v4().simple()));
+            wrong_host["require_relay_membership"] = serde_json::json!(desired);
+            assert_eq!(
+                code(
+                    post(&state, &operator, wrong_host).await,
+                    StatusCode::CONFLICT
+                )
+                .await,
+                "host_conflict"
+            );
+        }
 
         // Close, read back, retry, and reopen.
         for _ in 0..2 {

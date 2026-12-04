@@ -613,7 +613,8 @@ impl CommunityConnectionRegistry {
     }
 
     /// Authenticated principals of this registry's sockets in `community`,
-    /// each with its admission-recorded owner. Root sockets leave these unset.
+    /// each with its NIP-OA tag-proven owner and token owner. Root sockets
+    /// leave these unset.
     fn live_principals(&self, community_id: CommunityId) -> Vec<LivePrincipal> {
         self.connections
             .iter()
@@ -886,7 +887,6 @@ where
     (closed, failures)
 }
 
-/// A socket's authenticated pubkey and its admission-recorded owner.
 /// A live socket's authenticated principal, the owner its own NIP-OA tag
 /// proved, and the owner its NIP-FI token asserted, if any.
 struct LivePrincipal {
@@ -1111,7 +1111,8 @@ impl ConnectionManager {
     }
 
     /// Authenticated principals of root sockets in `community`, each with its
-    /// admission-recorded owner. Unauthenticated sockets are skipped.
+    /// NIP-OA tag-proven owner and token owner. Unauthenticated sockets are
+    /// skipped.
     fn live_principals(&self, community: CommunityId) -> Vec<LivePrincipal> {
         self.connections
             .iter()

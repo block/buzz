@@ -87,19 +87,11 @@ pub async fn set_community_membership_policy(
             "members-only communities need a stable relay key",
         ));
     }
-    let current = state
-        .db
-        .community_auth_policy_for_host(Scope::Fleet, &host)
-        .await
-        .map_err(unavailable)?;
-    if current.is_none_or(|policy| policy.community_id != request.community_id) {
-        return Err(not_found());
-    }
     let community = CommunityId::from_uuid(request.community_id);
     match state
         .db
         .set_community_require_relay_membership(
-            Scope::Home(CommunityId::from_uuid(request.community_id)),
+            Scope::Home(community),
             &host,
             request.require_relay_membership,
         )
