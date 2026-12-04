@@ -314,6 +314,8 @@ final catchUpFeedProvider = Provider<List<CatchUpEntry>>((ref) {
     final events = <NostrEvent>[];
     for (final record
         in observed[c.id]?.values ?? const <ObservedUnreadEvent>[]) {
+      // Addressed messages have their own mention or thread card.
+      if (!c.isDm && record.activityEvent != null) continue;
       final event = record.recapEvent;
       if (event != null &&
           event.content.trim().isNotEmpty &&

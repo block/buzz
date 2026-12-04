@@ -372,26 +372,43 @@ class CatchUpPage extends HookConsumerWidget {
       final source = item.id == 'source:${item.channel.id}';
       final groupedThread =
           item.kind == 'Threads' || item.id.startsWith('dm-thread:');
-      final frontier = source
-          ? item.channel.id
-          : groupedThread
-          ? threadContextKey(item.replyRootId)
-          : null;
+      final ordinaryRecap = source && !item.channel.isDm;
+      String? frontier;
+      if (ordinaryRecap) {
+        final observed = ref
+            .read(channelsProvider.notifier)
+            .observedUnreadEventsByChannel[item.channel.id];
+        // This marker covers ordinary posts only. Broadcast replies require
+        // individual message marks even when shown in a channel recap.
+        if (item.marks.keys.every(
+          (id) => observed?[id]?.channelCatchUp == true,
+        )) {
+          frontier = activityContextKey(item.channel.id);
+        }
+      } else if (source) {
+        frontier = item.channel.id;
+      } else if (groupedThread) {
+        frontier = threadContextKey(item.replyRootId);
+      }
       final current = ref.read(catchUpFeedProvider);
       final overlapping = current
           .where(
             (entry) =>
                 entry.channel.id == item.channel.id &&
-                (source ||
-                    entry.replyRootId == item.replyRootId ||
-                    entry.id == 'source:${entry.channel.id}'),
+                (ordinaryRecap
+                    ? entry.id == item.id
+                    : source ||
+                          entry.replyRootId == item.replyRootId ||
+                          entry.id == 'source:${entry.channel.id}'),
           )
           .expand((entry) => entry.marks.entries)
           .any(
             (mark) =>
                 mark.value <= item.at && !item.marks.containsKey(mark.key),
           );
-      if (frontier != null && !overlapping) {
+      if (frontier != null &&
+          !overlapping &&
+          ref.read(catchUpCountReadyProvider)) {
         ref
             .read(readStateProvider.notifier)
             .markContextRead(frontier, item.at, explicit: true);

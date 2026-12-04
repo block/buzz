@@ -98,6 +98,7 @@ Future<void> _openHome(
   bool hasExistingReaction = true,
   bool dark = false,
   bool settle = true,
+  bool historyReady = true,
   ValueNotifier<int>? liveCount,
   ValueNotifier<List<CatchUpEntry>>? liveFeed,
   CatchUpPage page = const CatchUpPage(),
@@ -170,7 +171,7 @@ Future<void> _openHome(
             ref.onDispose(() => liveCount.removeListener(ref.invalidateSelf));
             return liveCount.value;
           }),
-        catchUpCountReadyProvider.overrideWithValue(true),
+        catchUpCountReadyProvider.overrideWithValue(historyReady),
         savedPrefsProvider.overrideWithValue(prefs),
         catchUpParentProvider.overrideWith(
           (ref, target) async => NostrEvent(

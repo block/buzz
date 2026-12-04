@@ -75,6 +75,39 @@ void _reviewRegressionTests() {
     expect(auxCalls, inInclusiveRange(1, 12));
   });
 
+  for (final ready in [true, false]) {
+    testWidgets(
+      'swiping a channel recap preserves its mention and thread reply (history ready: $ready)',
+      (tester) async {
+        await tester.binding.setSurfaceSize(const Size(500, 1200));
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+        await _openHome(tester, historyReady: ready);
+        final container = ProviderScope.containerOf(
+          tester.element(find.byType(CatchUpPage)),
+          listen: false,
+        );
+        final before = container.read(catchUpFeedProvider);
+        expect(before.singleWhere((e) => e.id == 'source:mobile').marks.keys, [
+          'mobile',
+        ]);
+        await tester.tap(find.text('1 unread channel'));
+        await tester.pumpAndSettle();
+        final card = find.byKey(const ValueKey('source:mobile'));
+        await tester.drag(card, Offset(-tester.getSize(card).width * .8, 0));
+        await tester.pumpAndSettle();
+        final after = container
+            .read(catchUpFeedProvider)
+            .where((e) => e.channel.id == 'mobile');
+        expect(
+          after.map((e) => e.section),
+          unorderedEquals(['Mentions', 'Thread replies']),
+        );
+        expect(container.read(readStateProvider).contexts, {
+          (ready ? 'activity:mobile' : 'msg:mobile'): 100,
+        });
+      },
+    );
+  }
   for (final at in [100, 101]) {
     testWidgets('a message arriving at $at during a swipe remains unread', (
       tester,
@@ -133,7 +166,7 @@ void _reviewRegressionTests() {
           .singleWhere((e) => e.id == 'source:Walkthrough prep');
       expect(entry.marks.keys, ['new']);
       final markers = container.read(readStateProvider).contexts;
-      if (at > 100) expect(markers, {'Walkthrough prep': 100});
+      if (at > 100) expect(markers, {'activity:Walkthrough prep': 100});
     });
   }
   testWidgets('an incomplete empty load reports the gap', (tester) async {

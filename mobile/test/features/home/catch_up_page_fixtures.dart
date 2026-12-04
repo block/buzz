@@ -75,11 +75,37 @@ class _Channels extends ChannelsNotifier {
       ),
   ];
 
+  ObservedUnreadEvent _addressed(String id) {
+    final event = NostrEvent(
+      id: id,
+      pubkey: author,
+      createdAt: 99,
+      kind: 9,
+      tags: [
+        ['h', 'mobile'],
+        ['e', root, '', 'reply'],
+      ],
+      content: id,
+      sig: '',
+    );
+    return ObservedUnreadEvent(
+      id: id,
+      createdAt: event.createdAt,
+      rootId: root,
+      highPriority: true,
+      countsTowardBadge: true,
+      activityEvent: event,
+      recapEvent: event,
+    );
+  }
+
   @override
   Map<String, Map<String, ObservedUnreadEvent>>
   get observedUnreadEventsByChannel => {
     for (final name in names)
       name: {
+        if (name == 'mobile')
+          for (final id in ['mention', 'reply']) id: _addressed(id),
         if (name == 'Walkthrough prep' && incoming != null)
           incoming!.id: incoming!,
         if (name == 'design' || name == 'Walkthrough prep' || name == 'DM')
@@ -89,6 +115,7 @@ class _Channels extends ChannelsNotifier {
             rootId: null,
             highPriority: false,
             countsTowardBadge: false,
+            channelCatchUp: name != 'DM',
             recapEvent: NostrEvent(
               id: 'earlier',
               pubkey: name == 'DM' ? author : 'other',
@@ -107,6 +134,7 @@ class _Channels extends ChannelsNotifier {
           rootId: null,
           highPriority: false,
           countsTowardBadge: false,
+          channelCatchUp: name != 'DM',
           recapEvent: NostrEvent(
             id: name,
             pubkey: author,
