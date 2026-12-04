@@ -2177,7 +2177,7 @@ void main() {
       navigator.pop();
       await tester.pumpAndSettle();
       if (find.byType(TextField).evaluate().isEmpty) {
-        await tester.tap(find.textContaining('@Scout').first);
+        await tester.tap(find.textContaining('Scout').first);
         await tester.pumpAndSettle();
       }
       expect(
