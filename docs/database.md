@@ -80,11 +80,10 @@ fails CI when a relay migration (`migrations/`) numbered after `0104` contains `
 `OR REPLACE`), `CREATE CONSTRAINT TRIGGER`, `CREATE EVENT TRIGGER`,
 `REFERENCES`, or `FOREIGN KEY`. It names the file and line. Comments, quoted
 identifiers, and string values are skipped; a string passed to `EXECUTE` or
-`format(` is checked as SQL. The layout rule of the lint applies the same check
-to every file under the relay's `schema/`. It does not check the push gateway's
-migrations or table files for these constructs. The gateway's layout rule
-allows only `CREATE TABLE` and `CREATE INDEX` statements, which rules out a
-trigger or function there but not a `REFERENCES` clause.
+`format(` is checked as SQL. The lint applies the same check to push gateway
+migrations (`crates/buzz-push-gateway/migrations/`) numbered after `0008`,
+which dropped the gateway's last foreign key, and to every file under the
+relay's `schema/` and the gateway's `schema/`.
 `admin_schema_parity_between_desired_state_and_migrations` stays the
 live-catalog backstop: it asserts that both bootstrap paths leave no trigger,
 function, rule, or foreign key.
@@ -324,7 +323,7 @@ apply:
 
 | Location | What goes there |
 |---|---|
-| `migrations/NNNN_<name>.sql` | The forward migration for existing databases. Use the next free number; rebase and renumber on a collision. Never edit a merged migration: its checksum changes, and relays that run the migrator fail with sqlx `VersionMismatch`. Fix forward in a new migration. |
+| `migrations/NNNN_<name>.sql` | The forward migration for existing databases. Use the next free number; rebase and renumber on a collision. `just migration-lint` fails when the versions in a migrations directory do not run 1..N with no gap or duplicate. Never edit a merged migration: its checksum changes, and relays that run the migrator fail with sqlx `VersionMismatch`. Fix forward in a new migration. |
 | `schema/tables/public/<table>.sql` | The table's final `CREATE TABLE` and its `CREATE INDEX` statements, one table per file. This is the declarative schema source. |
 | `schema/schema.sql` | An `\i` line for each new file, after the tables it depends on. |
 | `schema/types/`, `schema/sequences/`, `schema/partitions/`, `schema/seeds/` | The matching non-table objects. The layout lint permits nothing else here. `schema/` has no `functions/` or `triggers/` directory, and Rule 1 forbids adding one. |

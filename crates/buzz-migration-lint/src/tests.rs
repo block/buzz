@@ -368,11 +368,15 @@ const LOCK: &str = "SET LOCAL lock_timeout = '5s';\n";
 /// lint, so it also proves `lint()` dispatches every rule to the right files,
 /// on the right side of each exemption cutoff, with the right layout. Each
 /// rejected case uses the first enforced version, so raising a cutoff by one
-/// fails the test.
+/// fails the test. A rejected case expects exactly one violation that starts
+/// with the first string and contains the second.
 #[test]
 fn lint_reports_planted_violations_and_honors_each_cutoff() {
     type Plant = fn(&Fixture);
-    let cases: [(&str, Plant, Option<&str>); 13] = [
+    const GATEWAY: &str = "crates/buzz-push-gateway/migrations";
+    const FOREIGN_KEY: &str = "ALTER TABLE push_gateway_delegations ADD COLUMN planted UUID \
+         REFERENCES push_gateway_installations (id);";
+    let cases: [(&str, Plant, Option<(&str, &str)>); 18] = [
         ("unchanged", |_| {}, None),
         (
             "function in 0104 is exempt",
@@ -387,14 +391,12 @@ fn lint_reports_planted_violations_and_honors_each_cutoff() {
         (
             "trigger in 0105",
             |f| {
-                f.write(
-                    "migrations/0105_planted_trigger.sql",
-                    &format!(
-                        "{LOCK}CREATE TRIGGER t AFTER INSERT ON events FOR EACH ROW EXECUTE FUNCTION f();\n"
-                    ),
+                Fixture::append(
+                    &f.file_with_prefix("migrations", "0105_"),
+                    "CREATE TRIGGER t AFTER INSERT ON events FOR EACH ROW EXECUTE FUNCTION f();",
                 )
             },
-            Some("migrations/0105_planted_trigger.sql:2: CREATE TRIGGER"),
+            Some(("migrations/0105_", ": CREATE TRIGGER")),
         ),
         (
             "data write in 0055 is exempt",
@@ -409,12 +411,12 @@ fn lint_reports_planted_violations_and_honors_each_cutoff() {
         (
             "data write in 0056",
             |f| {
-                f.write(
-                    "migrations/0056_planted_write.sql",
-                    &format!("{LOCK}UPDATE communities SET host = host;\n"),
+                Fixture::append(
+                    &f.file_with_prefix("migrations", "0056_"),
+                    "UPDATE communities SET host = host;",
                 )
             },
-            Some("migrations/0056_planted_write.sql:2: UPDATE"),
+            Some(("migrations/0056_", ": UPDATE")),
         ),
         (
             "missing lock_timeout in 0066 is exempt",
@@ -423,28 +425,64 @@ fn lint_reports_planted_violations_and_honors_each_cutoff() {
         ),
         (
             "missing lock_timeout in 0067",
-            |f| f.write("migrations/0067_planted_no_lock.sql", "SELECT 1;\n"),
-            Some("migrations/0067_planted_no_lock.sql: docs/database.md Rule 6"),
+            |f| Fixture::prepend(&f.file_with_prefix("migrations", "0067_"), "SELECT 1;\n"),
+            Some(("migrations/0067_", ": docs/database.md Rule 6")),
         ),
         (
             "missing lock_timeout in gateway 0006 is exempt",
-            |f| {
-                Fixture::prepend(
-                    &f.file_with_prefix("crates/buzz-push-gateway/migrations", "0006_"),
-                    "SELECT 1;\n",
-                )
-            },
+            |f| Fixture::prepend(&f.file_with_prefix(GATEWAY, "0006_"), "SELECT 1;\n"),
             None,
         ),
         (
             "missing lock_timeout in gateway 0007",
+            |f| Fixture::prepend(&f.file_with_prefix(GATEWAY, "0007_"), "SELECT 1;\n"),
+            Some((
+                "crates/buzz-push-gateway/migrations/0007_",
+                ": docs/database.md Rule 6",
+            )),
+        ),
+        (
+            "foreign key in gateway 0008 is exempt",
+            |f| Fixture::append(&f.file_with_prefix(GATEWAY, "0008_"), FOREIGN_KEY),
+            None,
+        ),
+        (
+            "foreign key in gateway 0009",
+            |f| Fixture::append(&f.file_with_prefix(GATEWAY, "0009_"), FOREIGN_KEY),
+            Some(("crates/buzz-push-gateway/migrations/0009_", ": REFERENCES")),
+        ),
+        (
+            "foreign key in a gateway table file",
             |f| {
-                f.write(
-                    "crates/buzz-push-gateway/migrations/0007_planted_no_lock.sql",
-                    "SELECT 1;\n",
-                )
+                let path = f.path(
+                    "crates/buzz-push-gateway/schema/tables/public/push_gateway_delegations.sql",
+                );
+                let text = std::fs::read_to_string(&path).expect("read table file");
+                let planted = text.replacen(
+                    "installation_id UUID NOT NULL",
+                    "installation_id UUID NOT NULL REFERENCES push_gateway_installations (id)",
+                    1,
+                );
+                assert_ne!(planted, text, "plant the foreign key");
+                std::fs::write(&path, planted).expect("write table file");
             },
-            Some("crates/buzz-push-gateway/migrations/0007_planted_no_lock.sql: docs/database.md Rule 6"),
+            Some((
+                "crates/buzz-push-gateway/schema/tables/public/push_gateway_delegations.sql:",
+                ": REFERENCES",
+            )),
+        ),
+        (
+            "duplicate migration version",
+            |f| f.write("migrations/0105_duplicate.sql", LOCK),
+            Some(("migrations/0105_", "expected version 106")),
+        ),
+        (
+            "gap in gateway migration versions",
+            |f| f.write(&format!("{GATEWAY}/0099_gap.sql"), LOCK),
+            Some((
+                "crates/buzz-push-gateway/migrations/0099_gap.sql",
+                "expected version",
+            )),
         ),
         (
             "CREATE EXTENSION in the relay manifest is allowed",
@@ -464,29 +502,36 @@ fn lint_reports_planted_violations_and_honors_each_cutoff() {
                     "CREATE EXTENSION IF NOT EXISTS pgcrypto;",
                 )
             },
-            Some("crates/buzz-push-gateway/schema/schema.sql: may only hold \\i includes"),
+            Some((
+                "crates/buzz-push-gateway/schema/schema.sql",
+                ": may only hold \\i includes",
+            )),
         ),
         (
             "tenant table without community_id",
             |f| {
-                f.write(
-                    "migrations/9004_widgets.sql",
-                    &format!("{LOCK}CREATE TABLE widgets (id UUID);\n"),
+                Fixture::append(
+                    &f.file_with_prefix("migrations", "0105_"),
+                    "CREATE TABLE widgets (id UUID);",
                 )
             },
-            Some("migrations: widgets: every table not listed in _operator_global_tables"),
+            Some((
+                "migrations: widgets",
+                "every table not listed in _operator_global_tables",
+            )),
         ),
         (
             "tenant key not led by community_id",
             |f| {
-                f.write(
-                    "migrations/9005_gadgets.sql",
-                    &format!(
-                        "{LOCK}CREATE TABLE gadgets (community_id UUID NOT NULL, id UUID PRIMARY KEY);\n"
-                    ),
+                Fixture::append(
+                    &f.file_with_prefix("migrations", "0105_"),
+                    "CREATE TABLE gadgets (community_id UUID NOT NULL, id UUID PRIMARY KEY);",
                 )
             },
-            Some("migrations: gadgets: PrimaryKey constraint must lead with community_id"),
+            Some((
+                "migrations: gadgets",
+                "PrimaryKey constraint must lead with community_id",
+            )),
         ),
     ];
     for (index, (name, plant, expected)) in cases.into_iter().enumerate() {
@@ -499,9 +544,12 @@ fn lint_reports_planted_violations_and_honors_each_cutoff() {
                 "{name}: expected no violations, got:\n{}",
                 violations.join("\n")
             ),
-            Some(expected) => assert!(
-                violations.len() == 1 && violations[0].starts_with(expected),
-                "{name}: expected one violation starting with {expected:?}, got:\n{}",
+            Some((prefix, fragment)) => assert!(
+                violations.len() == 1
+                    && violations[0].starts_with(prefix)
+                    && violations[0].contains(fragment),
+                "{name}: expected one violation starting with {prefix:?} and containing \
+                 {fragment:?}, got:\n{}",
                 violations.join("\n")
             ),
         }

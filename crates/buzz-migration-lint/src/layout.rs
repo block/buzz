@@ -7,7 +7,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
 
-use crate::rules::desired_state_file_violations;
+use crate::rules::{desired_state_file_violations, forbidden_schema_objects};
 use crate::sql::strip_sql_comments;
 
 /// Which `schema/` directory is being checked. The two share the layout rule;
@@ -261,6 +261,7 @@ fn relay_only_checks(
 
 /// `file` is the table file for `table`: it creates exactly that table and
 /// plain indexes on it. SchemaBot refuses `IF NOT EXISTS` and `CONCURRENTLY`.
+/// A push gateway table file also may not declare a foreign key.
 fn table_file_checks(
     rel_dir: &str,
     file: &str,
@@ -270,6 +271,12 @@ fn table_file_checks(
     out: &mut Vec<String>,
 ) {
     let path = format!("{rel_dir}/{file}");
+    // `relay_only_checks` already scans every relay schema file.
+    if layout == Layout::PushGateway {
+        for (line, construct) in forbidden_schema_objects(text) {
+            out.push(format!("{path}:{line}: {construct}"));
+        }
+    }
     let mut creates = 0;
     for statement in strip_sql_comments(text)
         .split(';')

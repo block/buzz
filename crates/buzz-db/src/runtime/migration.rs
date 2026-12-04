@@ -1694,6 +1694,36 @@ mod postgres_tests {
             "column parity mismatch for channels: schema.sql desired state has drifted \
              from the migrations; update schema/tables/public/channels.sql to match"
         );
+        // The channel-id lookup index (0027) serves tenant-independent channel
+        // lookups. Its shapes differ only by that `INCLUDE`, so check that each
+        // path builds it as a partial index on live rows.
+        for (name, pool) in [("desired state", &desired), ("migrations", &migrated)] {
+            let definition = index_definition(pool, "idx_channels_id_live")
+                .await
+                .unwrap_or_else(|| panic!("the {name} must create idx_channels_id_live"));
+            assert!(
+                definition.contains("(id)") && definition.contains("WHERE (deleted_at IS NULL)"),
+                "the {name} must build idx_channels_id_live on live channel ids: {definition}"
+            );
+        }
+        // Every action the relay audits must pass the moderation_actions CHECK,
+        // or recording that action fails at insert time.
+        for (name, pool) in [("desired state", &desired), ("migrations", &migrated)] {
+            let check: String = sqlx::query_scalar(
+                "SELECT pg_get_constraintdef(oid) FROM pg_constraint \
+                 WHERE conrelid = 'public.moderation_actions'::regclass \
+                 AND conname = 'moderation_actions_action_check'",
+            )
+            .fetch_one(pool)
+            .await
+            .expect("read the moderation_actions action CHECK");
+            for action in crate::moderation::MODERATION_ACTION_CHECK_VOCAB {
+                assert!(
+                    check.contains(&format!("'{action}'")),
+                    "the {name} moderation_actions CHECK must allow {action}: {check}"
+                );
+            }
+        }
         // The listed-name index (0083) is compared on its own for that reason.
         let listed_name = |shapes: Vec<(String, String, String)>| {
             shapes

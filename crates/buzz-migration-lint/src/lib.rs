@@ -40,13 +40,20 @@ const RULE_4: &str = "docs/database.md Rule 4";
 const RULE_6: &str = "docs/database.md Rule 6: start each migration with \
      `SET LOCAL lock_timeout = '5s';` before any other statement";
 
-/// Migration directories that must start with a bounded `lock_timeout`, with
-/// the last version that predates the rule. The push gateway's migrations
-/// follow the same rules.
-const LOCK_TIMEOUT_ROOTS: [(&str, u32); 2] = [
-    ("migrations", 66),
-    ("crates/buzz-push-gateway/migrations", 6),
-];
+/// The relay's migration directory.
+const RELAY_MIGRATIONS: &str = "migrations";
+/// The push gateway's migration directory. Its migrations follow the same
+/// rules as the relay's, with their own exemption cutoffs.
+const GATEWAY_MIGRATIONS: &str = "crates/buzz-push-gateway/migrations";
+
+/// The last relay migration that predates Rule 6 (`lock_timeout`).
+const RELAY_LAST_WITHOUT_LOCK_TIMEOUT: i64 = 66;
+/// The last gateway migration that predates Rule 6 (`lock_timeout`).
+const GATEWAY_LAST_WITHOUT_LOCK_TIMEOUT: i64 = 6;
+/// The gateway migration that dropped its last foreign key. Rules 1 and 2
+/// forbid later gateway migrations from adding a trigger, function, rule or
+/// foreign key.
+const GATEWAY_LAST_SCHEMA_OBJECT_RETIREMENT_MIGRATION: i64 = 8;
 
 /// Checks the repository at `repo_root` against the `docs/database.md`
 /// migration and schema rules. Returns every violation as a `path:line:
@@ -55,12 +62,35 @@ const LOCK_TIMEOUT_ROOTS: [(&str, u32); 2] = [
 pub fn lint(repo_root: &Path) -> Vec<String> {
     let mut violations = Vec::new();
 
-    lock_timeout_rule(repo_root, &mut violations);
+    let relay = load_migrations(repo_root, RELAY_MIGRATIONS, &mut violations);
+    let gateway = load_migrations(repo_root, GATEWAY_MIGRATIONS, &mut violations);
 
-    let migrations = load_migrations(repo_root, &mut violations);
-    schema_objects_rule(&migrations, &mut violations);
-    data_writes_rule(&migrations, &mut violations);
-    tenant_rules(&migrations, &mut violations);
+    lock_timeout_rule(
+        RELAY_MIGRATIONS,
+        &relay,
+        RELAY_LAST_WITHOUT_LOCK_TIMEOUT,
+        &mut violations,
+    );
+    lock_timeout_rule(
+        GATEWAY_MIGRATIONS,
+        &gateway,
+        GATEWAY_LAST_WITHOUT_LOCK_TIMEOUT,
+        &mut violations,
+    );
+    schema_objects_rule(
+        RELAY_MIGRATIONS,
+        &relay,
+        LAST_SCHEMA_OBJECT_RETIREMENT_MIGRATION,
+        &mut violations,
+    );
+    schema_objects_rule(
+        GATEWAY_MIGRATIONS,
+        &gateway,
+        GATEWAY_LAST_SCHEMA_OBJECT_RETIREMENT_MIGRATION,
+        &mut violations,
+    );
+    data_writes_rule(&relay, &mut violations);
+    tenant_rules(&relay, &mut violations);
 
     layout::check(repo_root, "schema", Layout::Relay, &mut violations);
     layout::check(
@@ -76,9 +106,10 @@ pub fn lint(repo_root: &Path) -> Vec<String> {
     violations
 }
 
-/// One file of `migrations/`.
+/// One migration file.
 struct Migration {
-    name: String,
+    /// The file's path from the repository root.
+    path: String,
     version: i64,
     sql: String,
 }
@@ -101,28 +132,39 @@ fn sql_file_names(repo_root: &Path, dir: &str, violations: &mut Vec<String>) -> 
     names
 }
 
-/// Every migration in `migrations/`, in version order.
-fn load_migrations(repo_root: &Path, violations: &mut Vec<String>) -> Vec<Migration> {
+/// Every migration in `dir`, in version order. The versions must run 1..N:
+/// SQLx refuses a duplicate version at startup, and a gap means a lost file.
+fn load_migrations(repo_root: &Path, dir: &str, violations: &mut Vec<String>) -> Vec<Migration> {
     let mut migrations = Vec::new();
-    for name in sql_file_names(repo_root, "migrations", violations) {
+    for name in sql_file_names(repo_root, dir, violations) {
+        let path = format!("{dir}/{name}");
         let Some(version) = name.split('_').next().and_then(|v| v.parse::<i64>().ok()) else {
-            violations.push(format!(
-                "migrations/{name}: file name has no version prefix"
-            ));
+            violations.push(format!("{path}: file name has no version prefix"));
             continue;
         };
-        match fs::read_to_string(repo_root.join("migrations").join(&name)) {
-            Ok(sql) => migrations.push(Migration { name, version, sql }),
-            Err(error) => violations.push(format!("migrations/{name}: cannot read: {error}")),
+        match fs::read_to_string(repo_root.join(&path)) {
+            Ok(sql) => migrations.push(Migration { path, version, sql }),
+            Err(error) => violations.push(format!("{path}: cannot read: {error}")),
         }
     }
     migrations.sort_by_key(|migration| migration.version);
+    if let Some((expected, migration)) = (1..)
+        .zip(&migrations)
+        .find(|(expected, migration)| migration.version != *expected)
+    {
+        violations.push(format!(
+            "{}: expected version {expected}: migration versions must run 1..N \
+             with no gap or duplicate",
+            migration.path
+        ));
+    }
     migrations
 }
 
 /// The migrations numbered after `version`. A missing `version` means the
 /// exemption constant is stale, which is a violation.
 fn migrations_after<'a>(
+    dir: &str,
     migrations: &'a [Migration],
     version: i64,
     violations: &mut Vec<String>,
@@ -131,59 +173,54 @@ fn migrations_after<'a>(
         .iter()
         .any(|migration| migration.version == version)
     {
-        violations.push(format!("migrations: migration {version} is missing"));
+        violations.push(format!("{dir}: migration {version} is missing"));
         return Vec::new();
     }
+
     migrations
         .iter()
         .filter(|migration| migration.version > version)
         .collect()
 }
 
-fn lock_timeout_rule(repo_root: &Path, violations: &mut Vec<String>) {
-    for (dir, last_exempt) in LOCK_TIMEOUT_ROOTS {
-        for name in sql_file_names(repo_root, dir, violations) {
-            let Some(version) = name
-                .strip_suffix(".sql")
-                .and_then(|stem| stem.split('_').next())
-                .and_then(|version| version.parse::<u32>().ok())
-            else {
-                continue;
-            };
-            if version <= last_exempt {
-                continue;
-            }
-            match fs::read_to_string(repo_root.join(dir).join(&name)) {
-                Ok(sql) if starts_with_bounded_lock_timeout(&sql) => {}
-                Ok(_) => violations.push(format!("{dir}/{name}: {RULE_6}")),
-                Err(error) => violations.push(format!("{dir}/{name}: cannot read: {error}")),
-            }
+fn lock_timeout_rule(
+    dir: &str,
+    migrations: &[Migration],
+    last_exempt: i64,
+    violations: &mut Vec<String>,
+) {
+    for migration in migrations_after(dir, migrations, last_exempt, violations) {
+        if !starts_with_bounded_lock_timeout(&migration.sql) {
+            violations.push(format!("{}: {RULE_6}", migration.path));
         }
     }
 }
 
-fn schema_objects_rule(migrations: &[Migration], violations: &mut Vec<String>) {
-    for migration in migrations_after(
-        migrations,
-        LAST_SCHEMA_OBJECT_RETIREMENT_MIGRATION,
-        violations,
-    ) {
+fn schema_objects_rule(
+    dir: &str,
+    migrations: &[Migration],
+    last_exempt: i64,
+    violations: &mut Vec<String>,
+) {
+    for migration in migrations_after(dir, migrations, last_exempt, violations) {
         for (line, construct) in forbidden_schema_objects(&migration.sql) {
             violations.push(format!(
-                "migrations/{}:{line}: {construct} ({RULES_1_AND_2})",
-                migration.name
+                "{}:{line}: {construct} ({RULES_1_AND_2})",
+                migration.path
             ));
         }
     }
 }
 
 fn data_writes_rule(migrations: &[Migration], violations: &mut Vec<String>) {
-    for migration in migrations_after(migrations, LAST_MIGRATION_WITH_DATA_WRITES, violations) {
+    for migration in migrations_after(
+        RELAY_MIGRATIONS,
+        migrations,
+        LAST_MIGRATION_WITH_DATA_WRITES,
+        violations,
+    ) {
         for (line, write) in migration_data_writes(&migration.sql) {
-            violations.push(format!(
-                "migrations/{}:{line}: {write} ({RULE_3})",
-                migration.name
-            ));
+            violations.push(format!("{}:{line}: {write} ({RULE_3})", migration.path));
         }
     }
 }
