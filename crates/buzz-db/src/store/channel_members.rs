@@ -3,6 +3,8 @@
 //! Membership mutations share one advisory-lock namespace. Relay-authored
 //! roster snapshots hold that same lock through replacement publication.
 
+use std::collections::HashMap;
+
 use chrono::{DateTime, Utc};
 use sqlx::{PgConnection, PgPool, Row};
 use uuid::Uuid;
@@ -753,7 +755,7 @@ pub async fn put_members(
     // sequence against concurrent membership writes and archives of this
     // channel.
     lock_channel_for_member_put(&mut tx, channel_id).await?;
-    let results = put_members_on(&mut tx, channel_id, targets, invited_by, None).await?;
+    let results = put_members_on(&mut tx, channel_id, targets, invited_by, None, None).await?;
     tx.commit().await?;
     Ok(results)
 }
@@ -833,7 +835,7 @@ async fn put_first_member_with_pending(
         pubkey,
         requested: None,
     };
-    let put = put_members_on(&mut tx, channel_id, &[target], None, None)
+    let put = put_members_on(&mut tx, channel_id, &[target], None, None, None)
         .await?
         .pop()
         .ok_or_else(|| DbError::InvalidData("membership put returned no result".to_string()))?;
@@ -853,12 +855,23 @@ async fn put_first_member_with_pending(
     }
 }
 
+/// Preflight refusals for a signed membership event.
+#[derive(Default)]
+pub struct MemberPutRefusals {
+    /// Refusals against the tentative preflight roster.
+    pub preflight: HashMap<Vec<u8>, String>,
+    /// Target agent policies, which do not depend on that roster.
+    pub agent_policy: HashMap<Vec<u8>, String>,
+}
+
 /// A signed kind:9000 command for [`Db::put_members_with_event`].
 pub struct MemberPutCommand<'a> {
     /// The signed event; its author is the actor.
     pub event: &'a nostr::Event,
     /// The people to write, each at most once.
     pub targets: &'a [MemberPut<'a>],
+    /// Refusals evaluated during relay validation.
+    pub refusals: Option<&'a MemberPutRefusals>,
     /// Thread metadata stored with the event.
     pub thread_meta: Option<crate::event::ThreadMetadataParams<'a>>,
     /// The relay's pubkey, set when an add that turns a personal channel into
@@ -901,6 +914,7 @@ pub(crate) async fn put_members_with_event(
     let MemberPutCommand {
         event,
         targets,
+        refusals,
         thread_meta,
         creation_policy_relay,
     } = command;
@@ -936,10 +950,22 @@ pub(crate) async fn put_members_with_event(
     let actor = event.pubkey.to_bytes();
     let results = match (creation_policy_relay, personal_creator) {
         (Some(relay), Some(creator)) => {
-            put_personal_channel_members(&mut tx, channel_id, targets, &actor, relay, &creator)
-                .await?
+            put_personal_channel_members(
+                &mut tx, channel_id, targets, &actor, relay, &creator, refusals,
+            )
+            .await?
         }
-        _ => put_members_on(&mut tx, channel_id, targets, Some(&actor), None).await?,
+        _ => {
+            put_members_on(
+                &mut tx,
+                channel_id,
+                targets,
+                Some(&actor),
+                None,
+                refusals.map(|refusals| &refusals.preflight),
+            )
+            .await?
+        }
     };
     if results.iter().all(Result::is_err) {
         tx.rollback().await?;
@@ -958,11 +984,20 @@ async fn put_personal_channel_members(
     actor: &[u8],
     relay: nostr::PublicKey,
     creator: &[u8],
+    refusals: Option<&MemberPutRefusals>,
 ) -> Result<Vec<Result<PutMemberResult>>> {
     sqlx::query("SAVEPOINT personal_member_put")
         .execute(tx.conn())
         .await?;
-    let results = put_members_on(tx, channel_id, targets, Some(actor), None).await?;
+    let results = put_members_on(
+        tx,
+        channel_id,
+        targets,
+        Some(actor),
+        None,
+        refusals.map(|refusals| &refusals.preflight),
+    )
+    .await?;
     if !crate::channel::has_member_besides_person_and_agents(tx, channel_id, creator).await? {
         return Ok(results);
     }
@@ -982,6 +1017,8 @@ async fn put_personal_channel_members(
             sqlx::query("ROLLBACK TO SAVEPOINT personal_member_put")
                 .execute(tx.conn())
                 .await?;
+            // A refused grant can change the roles seen by later targets.
+            // Recheck those roles, keeping the independent agent-policy refusals.
             let keys: Vec<_> = targets.iter().map(|target| target.pubkey).collect();
             let agents = crate::channel::agents_owned_by(tx, &keys, creator).await?;
             put_members_on(
@@ -990,6 +1027,7 @@ async fn put_personal_channel_members(
                 targets,
                 Some(actor),
                 Some((creator, &agents)),
+                refusals.map(|refusals| &refusals.agent_policy),
             )
             .await
         }
@@ -1054,6 +1092,7 @@ async fn put_members_on(
     targets: &[MemberPut<'_>],
     invited_by: Option<&[u8]>,
     personal_only: Option<(&[u8], &std::collections::HashSet<Vec<u8>>)>,
+    refusals: Option<&HashMap<Vec<u8>, String>>,
 ) -> Result<Vec<Result<PutMemberResult>>> {
     let community_id = tx.community();
     let channel = get_channel_tx(tx.conn(), community_id, channel_id).await?;
@@ -1086,6 +1125,10 @@ async fn put_members_on(
 
     let mut decided: Vec<Result<(Option<String>, MemberRole)>> = Vec::with_capacity(targets.len());
     for target in targets {
+        if let Some(reason) = refusals.and_then(|refusals| refusals.get(target.pubkey)) {
+            decided.push(Err(DbError::AccessDenied(reason.clone())));
+            continue;
+        }
         if target.pubkey.len() != 32 {
             decided.push(Err(DbError::InvalidData(format!(
                 "pubkey must be 32 bytes, got {}",
@@ -3305,6 +3348,7 @@ mod postgres_tests {
         MemberPutCommand {
             event,
             targets,
+            refusals: None,
             thread_meta: None,
             creation_policy_relay: None,
         }
@@ -5105,7 +5149,7 @@ mod postgres_tests {
             pubkey: &joiner,
             requested: None,
         }];
-        let admitted = put_members_on(&mut admission, channel.id, &targets, None, None)
+        let admitted = put_members_on(&mut admission, channel.id, &targets, None, None, None)
             .await
             .expect("admission");
         assert!(admitted[0].is_ok(), "{admitted:?}");
