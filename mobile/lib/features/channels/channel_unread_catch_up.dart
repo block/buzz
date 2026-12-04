@@ -23,6 +23,13 @@ class _HistoryStatus extends Notifier<bool> {
   void setIncomplete(bool value) => state = value;
 }
 
+typedef _UnreadWindow = ({
+  int generation,
+  int sentAt,
+  int baseline,
+  bool muted,
+});
+
 class _HomeThreadRoots {
   final resolved = <(String, String)>{};
   final pending = <String, NostrEvent>{};
@@ -62,7 +69,7 @@ extension _UnreadCatchUp on ChannelsNotifier {
     if (!_lifecycleRef.mounted) return;
     // A catch-up that misses channels is retried, as a list read.
     var incomplete = false;
-    _completeWindows.clear();
+    _settledUnreadGeneration = null;
     var catchUpChannelIds = const <String>{};
     try {
       // Before any read that can throw, so a failed setup marks them unknown.
@@ -74,6 +81,7 @@ extension _UnreadCatchUp on ChannelsNotifier {
         for (final channel in activeChannels) channel.id: channel,
       };
       catchUpChannelIds = channelById.keys.toSet();
+      _completeWindows.removeWhere((id, _) => !channelById.containsKey(id));
       final myPk = _lifecycleRef.read(myPubkeyProvider);
       if (myPk == null) return;
 
@@ -276,14 +284,26 @@ extension _UnreadCatchUp on ChannelsNotifier {
       }
       for (final id in channelById.keys) {
         final baseline = (readAtByChannel[id] ?? -1) + 1;
+        final previous = _completeWindows[id];
+        final muted = mutedChannelIds.contains(id);
+        final extendsPrevious =
+            previous != null &&
+            previous.sentAt == cursorsAtStart[id]?.sentAt &&
+            previous.baseline <= baseline &&
+            previous.muted == muted;
         final complete =
             !failedChannelIds.contains(id) &&
             (windowSizeByChannel[id] ?? 0) < _unreadCatchUpLimit &&
             (_observedUnreadEventsByChannel[id]?.length ?? 0) <
                 _unreadCatchUpLimit &&
-            sinceByChannel[id]! <= baseline;
+            (sinceByChannel[id]! <= baseline || extendsPrevious);
         if (complete) {
-          _completeWindows[id] = subscriptionGeneration;
+          _completeWindows[id] = (
+            generation: subscriptionGeneration,
+            sentAt: requestedAt,
+            baseline: baseline,
+            muted: muted,
+          );
         } else {
           _completeWindows.remove(id);
         }
@@ -391,6 +411,35 @@ extension _UnreadCatchUp on ChannelsNotifier {
     _ChannelRefreshFence fence,
     int subscriptionGeneration,
   ) async {
+    if (!_lifecycleRef.mounted ||
+        _isCatchUpRetired(fence, subscriptionGeneration)) {
+      return;
+    }
+    _homeRoots.retry.cancelPending();
+    void retryRoots() {
+      if (!_lifecycleRef.mounted ||
+          _isCatchUpRetired(fence, subscriptionGeneration)) {
+        return;
+      }
+      if (!_lifecycleRef.read(appForegroundProvider) ||
+          _lifecycleRef.read(relaySessionProvider).status !=
+              SessionStatus.connected) {
+        return;
+      }
+      final reads = _lifecycleRef.read(readStateProvider);
+      unawaited(
+        _recoverHomeThreadRoots(
+          session,
+          const [],
+          channelById,
+          {for (final id in channelById.keys) id: reads.effectiveTimestamp(id)},
+          myPk,
+          fence,
+          subscriptionGeneration,
+        ),
+      );
+    }
+
     try {
       // A new device may receive the reply long after the viewer's original
       // post has fallen outside this unread window. Enrich those replies after
@@ -452,7 +501,7 @@ extension _UnreadCatchUp on ChannelsNotifier {
         }
 
         if (roots == null) {
-          _homeRoots.retry.schedule(_retryUnreadCatchUp);
+          _homeRoots.retry.schedule(retryRoots);
           return;
         }
         for (final event in candidates) {
@@ -475,7 +524,7 @@ extension _UnreadCatchUp on ChannelsNotifier {
       if (_homeRoots.pending.isEmpty) {
         _homeRoots.retry.cancel();
       } else {
-        _homeRoots.retry.schedule(_retryUnreadCatchUp);
+        _homeRoots.retry.schedule(retryRoots);
       }
       if (recoveredInterest) _writeThreadInterestStores(myPk);
       final changed = <String, int>{};
@@ -517,7 +566,7 @@ extension _UnreadCatchUp on ChannelsNotifier {
     } catch (error) {
       if (_lifecycleRef.mounted &&
           !_isCatchUpRetired(fence, subscriptionGeneration)) {
-        _homeRoots.retry.schedule(_retryUnreadCatchUp);
+        _homeRoots.retry.schedule(retryRoots);
       }
       debugPrint('[ChannelsNotifier] Home thread lookup failed: $error');
     }

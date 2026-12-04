@@ -1,4 +1,6 @@
 import 'package:flutter/semantics.dart';
+import 'package:buzz/features/home/home_page.dart';
+import 'package:buzz/features/home/messages_navigation_bar.dart';
 import 'package:buzz/features/channels/channel_management_provider.dart';
 import 'package:buzz/features/channels/reaction_row.dart';
 import 'package:buzz/features/channels/message_footer_layout.dart';
@@ -26,6 +28,7 @@ import 'package:buzz/shared/widgets/frosted_app_bar.dart';
 import 'package:buzz/shared/widgets/flapping_bee.dart';
 import 'package:buzz/shared/widgets/adaptive_conversation_pane.dart';
 import 'package:buzz/features/channels/channel_detail_page.dart';
+import 'package:buzz/features/channels/channel_messages_provider.dart';
 import 'package:flutter/material.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -103,12 +106,13 @@ Future<void> _openHome(
   bool completeWindow = true,
   ValueNotifier<int>? liveCount,
   ValueNotifier<List<CatchUpEntry>>? liveFeed,
-  CatchUpPage page = const CatchUpPage(),
+  Widget page = const CatchUpPage(),
   bool extraChannel = false,
   bool includeDm = false,
   bool groupDm = false,
   List<InboxItem>? inbox,
   List<NostrEvent> history = const [],
+  List<NostrEvent>? timeline,
   String viewer = 'reader',
   String mentionBody = 'Which frame?',
 }) async {
@@ -165,6 +169,10 @@ Future<void> _openHome(
                   ),
           ],
         ),
+        if (timeline != null)
+          channelMessagesProvider(
+            'mobile',
+          ).overrideWith(() => _LoadedTimeline('mobile', timeline)),
         myPubkeyProvider.overrideWithValue(viewer),
         if (liveFeed != null)
           catchUpFeedProvider.overrideWith((ref) {
@@ -900,6 +908,22 @@ void main() {
     expect(emoji.height, reply.height);
     expect(emoji.top, reply.top);
     expect(emoji.left - reply.right, 8);
+    expect(reply.height, greaterThanOrEqualTo(48));
+    tester.platformDispatcher.textScaleFactorTestValue = 3;
+    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+    await tester.pumpAndSettle();
+    await tester.scrollUntilVisible(
+      card,
+      250,
+      scrollable: find.byType(Scrollable).first,
+    );
+    final button = find.descendant(
+      of: card,
+      matching: find.widgetWithText(TextButton, 'Reply'),
+    );
+    final label = find.descendant(of: button, matching: find.text('Reply'));
+    expect(tester.getSize(button).height, greaterThan(reply.height));
+    expect(tester.getRect(button).contains(tester.getCenter(label)), isTrue);
   });
 
   testWidgets(

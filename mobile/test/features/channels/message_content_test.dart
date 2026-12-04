@@ -3487,9 +3487,7 @@ Photos
           ),
         );
 
-        // The desktop-style mention chip renders the prefix and label
-        // separately so they can be aligned independently.
-        expect(find.text('@'), findsOneWidget);
+        expect(find.text('A'), findsOneWidget);
         expect(find.text('Alice'), findsOneWidget);
       });
 
@@ -3542,7 +3540,7 @@ Photos
           ),
         );
 
-        expect(find.text('@'), findsOneWidget);
+        expect(find.text('K'), findsOneWidget);
         expect(find.text('Kenny Lopez'), findsOneWidget);
         expect(find.text('@Kenny'), findsNothing);
         expect(_allRichText(tester), isNot(contains('Lopez Lopez')));
@@ -3885,7 +3883,7 @@ Photos
         // Excluding the link-label scope must not disable the components
         // everywhere else: the bare tokens keep their pills.
         expect(find.byIcon(BuzzIcons.hash), findsOneWidget);
-        expect(find.text('@'), findsOneWidget);
+        expect(find.text('A'), findsOneWidget);
         expect(find.text('Alice'), findsOneWidget);
         expect(_findRich('#2959'), findsOneWidget);
       });
@@ -3903,7 +3901,7 @@ Photos
         );
 
         expect(_hasBoldSpan(tester, 'Important'), isTrue);
-        expect(find.text('@'), findsOneWidget);
+        expect(find.text('A'), findsOneWidget);
         expect(find.text('Alice'), findsOneWidget);
       });
 
@@ -3917,7 +3915,7 @@ Photos
           ),
         );
 
-        expect(find.text('@'), findsOneWidget);
+        expect(find.text('A'), findsOneWidget);
         expect(find.text('Alice'), findsOneWidget);
         expect(_allRichText(tester), isNot(contains('**')));
       });

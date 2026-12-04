@@ -393,6 +393,36 @@ void main() {
     variant: TargetPlatformVariant.only(TargetPlatform.iOS),
   );
 
+  testWidgets('folded Duo reaches community settings through the Home row', (
+    tester,
+  ) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(466, 678);
+    tester.view.viewPadding = const FakeViewPadding(right: 76);
+    tester.view.padding = tester.view.viewPadding;
+    addTearDown(tester.view.reset);
+    await pumpMessages(tester, await buildHome());
+    await tester.tap(find.widgetWithText(ListTile, 'Home'));
+    await tester.pumpAndSettle();
+    final bar = tester.widget<FrostedAppBar>(
+      find.descendant(
+        of: find.byType(CatchUpPage),
+        matching: find.byType(FrostedAppBar),
+      ),
+    );
+    final menu = bar.nativeActions!.singleWhere(
+      (action) => action.label == 'Community menu',
+    );
+    expect(
+      menu.children.map((action) => action.label),
+      containsAll(['Switch community', 'Agents', 'Settings']),
+    );
+    menu.children
+        .singleWhere((action) => action.label == 'Settings')
+        .onPressed!();
+    await tester.pumpAndSettle();
+    expect(find.text('Your profile destination'), findsOneWidget);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
   testWidgets('Duo rail retains unified Messages selection across folds', (
     tester,
   ) async {
@@ -1074,6 +1104,17 @@ void main() {
         final compactCenter = tester.getCenter(title);
         expect(compactCenter.dx, closeTo(195, 1));
         expect(compactCenter.dy, lessThan(expandedCenter.dy));
+        for (final width in [360.0, 390.0, 411.0]) {
+          tester.view.physicalSize = Size(width, 844);
+          await tester.pumpAndSettle();
+          expect(
+            tester.getSize(title).width,
+            isPositive,
+            reason: 'collapsed Messages at ${width}dp',
+          );
+        }
+        tester.view.physicalSize = const Size(390, 844);
+        await tester.pumpAndSettle();
         scroll.jumpTo(0);
         await tester.pumpAndSettle();
         expect(tester.getCenter(title), expandedCenter);

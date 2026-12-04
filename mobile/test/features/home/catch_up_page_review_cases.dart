@@ -57,11 +57,32 @@ void _reviewRegressionTests() {
       channelId: 'room',
       messageId: 'root',
     ));
-    container.listen(provider, (_, _) {});
+    final sub = container.listen(provider, (_, _) {});
+    relay.parentEvents.add(
+      const NostrEvent(
+        id: 'root',
+        kind: 9,
+        pubkey: 'a',
+        createdAt: 1,
+        tags: [
+          ['h', 'room'],
+        ],
+        content: 'quoted',
+        sig: '',
+      ),
+    );
+
     expect(await container.read(provider.future), isNull);
     expect(relay.parents, isEmpty);
     relay.setStatus(SessionStatus.connected);
     await container.read(provider.future);
+    sub.close();
+    await container.pump();
+    relay.setStatus(SessionStatus.disconnected);
+    await container.pump();
+    expect((await container.read(provider.future))?.content, 'quoted');
+    relay.setStatus(SessionStatus.connected);
+    await container.pump();
     expect(relay.parents.single.ids, ['root']);
   });
 
@@ -152,6 +173,56 @@ void _reviewRegressionTests() {
     expect(auxCalls, inInclusiveRange(1, 12));
   });
 
+  testWidgets(
+    'HomePage tab switches reuse both inventories and visible message bodies',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(390, 844));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      await _openHome(
+        tester,
+        page: HomePage(
+          settingsPageBuilder: (_) => const SizedBox(),
+          onAgents: (_) {},
+          openBestieConversation: (_, _, _) async {},
+        ),
+      );
+      final mounted = find
+          .byWidgetPredicate(
+            (widget) => const {
+              '_FeedCard',
+              '_ChannelRecap',
+              '_CardMessage',
+              'MessageContent',
+              'ChannelsPage',
+              '_ChannelTile',
+            }.contains(widget.runtimeType.toString()),
+            skipOffstage: false,
+          )
+          .evaluate()
+          .toList();
+      expect(
+        mounted.map((e) => e.widget.runtimeType.toString()),
+        containsAll(['_FeedCard', 'MessageContent', 'ChannelsPage']),
+      );
+      final rebuilt = <Element>{};
+      final previous = debugOnRebuildDirtyWidget;
+      debugOnRebuildDirtyWidget = (element, _) => rebuilt.add(element);
+      try {
+        for (final tab in [MobileTab.messages, MobileTab.home]) {
+          tester
+              .widget<MessagesNavigationBar>(find.byType(MessagesNavigationBar))
+              .selectTab(tab);
+          await tester.pumpAndSettle();
+        }
+      } finally {
+        debugOnRebuildDirtyWidget = previous;
+      }
+      expect(
+        mounted.where(rebuilt.contains).map((e) => e.widget.runtimeType),
+        isEmpty,
+      );
+    },
+  );
   testWidgets('an update in one channel rebuilds only its card', (
     tester,
   ) async {

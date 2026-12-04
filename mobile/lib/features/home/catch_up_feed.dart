@@ -229,20 +229,27 @@ final catchUpMessageAuxProvider = Provider.autoDispose
 final catchUpReactionsProvider = Provider.autoDispose
     .family<List<TimelineReaction>, CatchUpReactionTarget>((ref, target) {
       final events = ref.watch(catchUpMessageAuxProvider(target));
-      final deleted = {
-        for (final e in events)
-          if (e.kind == EventKind.deletion ||
-              e.kind == EventKind.nip29DeleteEvent)
-            for (final tag in e.tags)
-              if (tag.length >= 2 && tag.first == 'e') tag[1],
-      };
-      return timelineReactionsByMessage(
-            events,
-            deleted,
-            ref.watch(myPubkeyProvider),
-          )[target.messageId] ??
-          const [];
+      return catchUpMessageReactions(
+        events,
+        target.messageId,
+        ref.watch(myPubkeyProvider),
+      );
     });
+
+List<TimelineReaction> catchUpMessageReactions(
+  List<NostrEvent> events,
+  String messageId,
+  String? viewer,
+) {
+  final deleted = {
+    for (final e in events)
+      if (e.kind == EventKind.deletion || e.kind == EventKind.nip29DeleteEvent)
+        for (final tag in e.tags)
+          if (tag.length >= 2 && tag.first == 'e') tag[1],
+  };
+  return timelineReactionsByMessage(events, deleted, viewer)[messageId] ??
+      const [];
+}
 
 final _parentBatchProvider = Provider.autoDispose((ref) {
   final session = ref.watch(relaySessionProvider.notifier);
@@ -264,21 +271,26 @@ final catchUpParentProvider = FutureProvider.autoDispose
     ) async {
       ref.watch(relayConfigProvider);
       ref.watch(myPubkeyProvider);
-      if (!ref.watch(
-        relaySessionProvider.select((s) => s.status == SessionStatus.connected),
-      )) {
+      if (ref.read(relaySessionProvider).status != SessionStatus.connected) {
+        ref.watch(
+          relaySessionProvider.select(
+            (s) => s.status == SessionStatus.connected,
+          ),
+        );
         return null;
       }
       final events = await ref
           .watch(_parentBatchProvider)
           .read(target.messageId);
-      return events
+      final parent = events
           .where(
             (event) =>
                 event.id == target.messageId &&
                 event.channelId == target.channelId,
           )
           .firstOrNull;
+      if (parent != null && ref.mounted) ref.keepAlive();
+      return parent;
     });
 
 final _unreadHistoryReadyProvider = FutureProvider<bool>((ref) async {

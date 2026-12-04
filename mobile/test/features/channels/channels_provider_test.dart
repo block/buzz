@@ -5723,6 +5723,7 @@ class _ActivityReadState extends ReadStateNotifier {
 }
 
 class _FakeAppLifecycleNotifier extends AppLifecycleNotifier {
+  void pause() => state = AppLifecycleState.paused;
   @override
   AppLifecycleState build() => AppLifecycleState.resumed;
 }

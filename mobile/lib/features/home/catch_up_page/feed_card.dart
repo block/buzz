@@ -5,14 +5,12 @@ class _FeedCard extends HookConsumerWidget {
     required super.key,
     required this.id,
     required this.anchor,
-    required this.visible,
     required this.strokeColor,
     required this.cardColor,
   });
   final String id;
   final Color strokeColor, cardColor;
   final GlobalKey anchor;
-  final bool visible;
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final item = ref
@@ -113,98 +111,84 @@ class _FeedCard extends HookConsumerWidget {
       Widget Function(double, TimelineMessage) child, {
       Widget Function(Widget)? wrapMessage,
       double avatarGutter = 0,
-    }) => HookConsumer(
-      builder: (context, ref, _) {
-        final aux = visible
-            ? ref.watch(
-                catchUpMessageAuxProvider((
+    }) => _VisibleHomeValue<List<NostrEvent>>(
+      key: ValueKey((channelId, event.id)),
+      initial: const [],
+      equals: listEquals,
+      read: (ref) => ref.watch(
+        catchUpMessageAuxProvider((channelId: channelId, messageId: event.id)),
+      ),
+      builder: (aux) => HookConsumer(
+        builder: (context, ref, _) {
+          final hasEdit = aux.any((e) => e.kind == EventKind.streamMessageEdit);
+          final events = hasEdit ? [event, ...aux] : const <NostrEvent>[];
+          final authority = useEditAuthority(ref, events);
+          final message =
+              (hasEdit
+                  ? formatTimeline(
+                      events,
+                      agentOwners: authority.owners,
+                      relayPubkey: authority.relayKey,
+                    ).where((m) => m.id == event.id).firstOrNull
+                  : null) ??
+              _originalMessage(event);
+          return _ReactionBubble(
+            live: catchUpMessageReactions(aux, event.id, viewer),
+            wrapMessage: wrapMessage,
+            avatarGutter: avatarGutter,
+            strokeColor: strokeColor,
+            channelId: channelId,
+            message: message,
+            onReact: reactTo(channelId, message),
+            onActions: () {
+              final channel = ref.read(channelByIdProvider(channelId));
+              final timeline = formatTimeline(
+                ref.read(channelMessagesProvider(channelId)).value ?? [],
+                currentPubkey: viewer,
+              );
+              final reactions = ref.read(
+                catchUpReactionsProvider((
                   channelId: channelId,
-                  messageId: event.id,
+                  messageId: message.id,
                 )),
-              )
-            : const <NostrEvent>[];
-        final hasEdit = aux.any((e) => e.kind == EventKind.streamMessageEdit);
-        final events = hasEdit ? [event, ...aux] : const <NostrEvent>[];
-        final authority = useEditAuthority(ref, events);
-        final message =
-            (hasEdit
-                ? formatTimeline(
-                    events,
-                    agentOwners: authority.owners,
-                    relayPubkey: authority.relayKey,
-                  ).where((m) => m.id == event.id).firstOrNull
-                : null) ??
-            _originalMessage(event);
-        return _ReactionBubble(
-          loadReactions: visible,
-          wrapMessage: wrapMessage,
-          avatarGutter: avatarGutter,
-          strokeColor: strokeColor,
-          channelId: channelId,
-          message: message,
-          onReact: reactTo(channelId, message),
-          onActions: () {
-            final channel = ref.read(channelByIdProvider(channelId));
-            final timeline = formatTimeline(
-              ref.read(channelMessagesProvider(channelId)).value ?? [],
-              currentPubkey: viewer,
-            );
-            final thread = parseThreadReference(message.tags);
-            final reactions = ref.read(
-              catchUpReactionsProvider((
+              );
+              showMessageActions(
+                context: context,
+                ref: ref,
+                message: message,
+                onReply: () => openMessage(
+                  item,
+                  focusComposer: true,
+                  selectedId: message.id,
+                ),
                 channelId: channelId,
-                messageId: message.id,
-              )),
-            );
-            final selectedMessage =
-                timeline.where((m) => m.id == message.id).firstOrNull ??
-                TimelineMessage(
-                  id: message.id,
-                  pubkey: message.pubkey,
-                  createdAt: message.createdAt,
-                  content: message.content,
-                  tags: message.tags,
-                  rootId: thread.rootId,
-                  parentId: thread.parentId,
-                  reactions: reactions,
-                  mentionPubkeys: mentionedPubkeysFromTags(
-                    message.tags,
-                  ).toList(),
-                );
-            showMessageActions(
-              context: context,
-              ref: ref,
-              message: selectedMessage,
-              onReply: () => openMessage(
-                item,
-                focusComposer: true,
-                selectedId: message.id,
-              ),
-              channelId: channelId,
-              canManageMessage: readCanManageMessage(
-                ref,
-                selectedMessage.pubkey,
-                viewer,
-              ),
-              currentPubkey: viewer,
-              isMember: channel?.isMember ?? false,
-              isArchived: channel?.isArchived ?? false,
-              reactions: reactions,
-              allMessages: timeline.contains(selectedMessage)
-                  ? timeline
-                  : [...timeline, selectedMessage],
-            );
-          },
-          selected: selected.value == message.id,
-          onLanded: (completed) {
-            if (context.mounted && entrance.value == completed) {
-              entrance.value = null;
-            }
-          },
-          entrance: entrance.value?.id == message.id ? entrance.value : null,
-          child: (inset) => child(inset, message),
-        );
-      },
+                canManageMessage: readCanManageMessage(
+                  ref,
+                  message.pubkey,
+                  viewer,
+                ),
+                currentPubkey: viewer,
+                isMember: channel?.isMember ?? false,
+                isArchived: channel?.isArchived ?? false,
+                reactions: reactions,
+                allMessages: [
+                  for (final other in timeline)
+                    if (other.id != message.id) other,
+                  message,
+                ],
+              );
+            },
+            selected: selected.value == message.id,
+            onLanded: (completed) {
+              if (context.mounted && entrance.value == completed) {
+                entrance.value = null;
+              }
+            },
+            entrance: entrance.value?.id == message.id ? entrance.value : null,
+            child: (inset) => child(inset, message),
+          );
+        },
+      ),
     );
     Widget senderAvatar(String author, {double size = 64}) {
       return ExcludeSemantics(
@@ -385,7 +369,6 @@ class _FeedCard extends HookConsumerWidget {
                           (item.section == 'DMs' && item.threadId != null))
                       ? _ThreadExchange(
                           item: item,
-                          visible: visible,
                           avatar: (author) => senderAvatar(
                             author,
                             size: item.channelMessages.isNotEmpty
