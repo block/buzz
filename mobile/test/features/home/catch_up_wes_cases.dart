@@ -55,6 +55,62 @@ void _wesRegressionTests() {
     },
   );
   testWidgets(
+    'Edit opens the revision shown on Home with older channel history loaded',
+    (tester) async {
+      final id = 'c' * 64;
+      final tags = [
+        ['h', 'mobile'],
+      ];
+      await _openHome(
+        tester,
+        viewer: author,
+        inbox: buildInboxItems([feedMessage(id, 'original')]),
+        timeline: [
+          NostrEvent(
+            id: id,
+            kind: 9,
+            pubkey: author,
+            createdAt: 100,
+            tags: tags,
+            content: 'original',
+            sig: '',
+          ),
+        ],
+        history: [
+          NostrEvent(
+            id: 'edit',
+            kind: EventKind.streamMessageEdit,
+            pubkey: author,
+            createdAt: 101,
+            tags: [
+              ...tags,
+              ['e', id],
+            ],
+            content: 'latest revision',
+            sig: '',
+          ),
+        ],
+      );
+      await Scrollable.ensureVisible(
+        tester.element(find.text('latest revision')),
+        alignment: .5,
+      );
+      await tester.pumpAndSettle();
+      await tester.longPress(find.text('latest revision'));
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(find.text('Edit message'));
+      await tester.tap(find.text('Edit message'));
+      await tester.pumpAndSettle();
+      expect(
+        tester
+            .widget<EditableText>(find.byType(EditableText).last)
+            .controller
+            .text,
+        'latest revision',
+      );
+    },
+  );
+  testWidgets(
     'summary jump reaches the channel after twelve variable-height mentions',
     (tester) async {
       await tester.binding.setSurfaceSize(const Size(390, 844));

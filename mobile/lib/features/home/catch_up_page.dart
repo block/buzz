@@ -642,3 +642,33 @@ class _HomeVisibility extends InheritedWidget {
   bool updateShouldNotify(_HomeVisibility oldWidget) =>
       oldWidget.visible != visible;
 }
+
+/// Only this leaf watches visibility. Preserve the rendered child when
+/// resubscribing delivers the same value as before the tab switch.
+class _VisibleHomeValue<T> extends HookConsumerWidget {
+  const _VisibleHomeValue({
+    super.key,
+    required this.read,
+    required this.initial,
+    required this.builder,
+    this.equals,
+    this.requireCurrentRoute = false,
+  });
+  final T Function(WidgetRef) read;
+  final T initial;
+  final Widget Function(T) builder;
+  final bool Function(T, T)? equals;
+  final bool requireCurrentRoute;
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final latest = useRef<T>(initial);
+    if (_HomeVisibility.of(context) &&
+        (!requireCurrentRoute || ModalRoute.isCurrentOf(context) != false)) {
+      final next = read(ref);
+      if (!(equals?.call(latest.value, next) ?? (latest.value == next))) {
+        latest.value = next;
+      }
+    }
+    return useMemoized(() => builder(latest.value), [builder, latest.value]);
+  }
+}

@@ -191,3 +191,10 @@ class _Reads extends ReadStateNotifier {
     state = state.copyWithContext(contextId, unixTimestamp);
   }
 }
+
+class _LoadedTimeline extends ChannelMessagesNotifier {
+  _LoadedTimeline(super.channelId, this.events);
+  final List<NostrEvent> events;
+  @override
+  AsyncValue<List<NostrEvent>> build() => AsyncData(events);
+}

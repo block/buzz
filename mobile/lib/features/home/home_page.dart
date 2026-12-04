@@ -155,7 +155,7 @@ class HomePage extends HookConsumerWidget {
     final canInvite = role.hasError || canManageCommunityInvites(role.value);
     void openPage(WidgetBuilder builder) =>
         Navigator.of(context).push(MaterialPageRoute<void>(builder: builder));
-    final solo = mePageBuilder?.call(context, newChat, newWorkspace);
+
     void openInbox() => Navigator.of(context).push(
       BottomUpPageRoute<void>(
         builder: (_) => AdaptiveConversationDestination(
@@ -291,85 +291,99 @@ class HomePage extends HookConsumerWidget {
               ],
             ),
     );
-    final messages = ChannelsPage(
-      onSearch: openSearch,
-      settingsPageBuilder: settingsPageBuilder,
-      communitySwitcherAction: communitySwitcher,
-      communityAvatarDestination: homeSelected ? homeCommunityAvatar : null,
-      messagesActionsBuilder: (_, _) {
-        if (hasRail) return [];
-        return [
-          activityButton(),
-          if (strip == null || wide) ...[
-            const SizedBox(width: Grid.xs),
-            if (defaultTargetPlatform == TargetPlatform.iOS)
-              IosMessageCreateButton(
-                key: const ValueKey('messages-header-new'),
-                actions: creationActions,
-                dividerBefore: const {3},
-                accessibilityLabel: 'New',
-                width: buzzNavigationActionSize,
-                height: buzzNavigationActionSize,
-                plain: false,
-              )
-            else
-              AndroidExpandingMenuButton(
-                actions: creationActions,
-                dividerBefore: const {3},
-                width: 48,
-                height: 48,
-                trigger: const Icon(BuzzIcons.plus),
-                blurBackground: true,
-              ),
-          ],
-        ];
-      },
-      soloSliver: !ios && strip != null && !wide
-          ? SliverMainAxisGroup(
-              slivers: [
-                SliverToBoxAdapter(
-                  child: ListTile(
-                    leading: const Icon(BuzzIcons.house300),
-                    title: const Text('Home'),
-                    onTap: () => openPage(catchUp),
-                  ),
+    Widget buildMessages() {
+      final solo = mePageBuilder?.call(context, newChat, newWorkspace);
+      return ChannelsPage(
+        onSearch: openSearch,
+        settingsPageBuilder: settingsPageBuilder,
+        communitySwitcherAction: communitySwitcher,
+        communityAvatarDestination: homeCommunityAvatar,
+        messagesActionsBuilder: (_, _) {
+          if (hasRail) return [];
+          return [
+            activityButton(),
+            if (strip == null || wide) ...[
+              const SizedBox(width: Grid.xs),
+              if (defaultTargetPlatform == TargetPlatform.iOS)
+                IosMessageCreateButton(
+                  key: const ValueKey('messages-header-new'),
+                  actions: creationActions,
+                  dividerBefore: const {3},
+                  accessibilityLabel: 'New',
+                  width: buzzNavigationActionSize,
+                  height: buzzNavigationActionSize,
+                  plain: false,
+                )
+              else
+                AndroidExpandingMenuButton(
+                  actions: creationActions,
+                  dividerBefore: const {3},
+                  width: 48,
+                  height: 48,
+                  trigger: const Icon(BuzzIcons.plus),
+                  blurBackground: true,
                 ),
-                ?solo,
-              ],
-            )
-          : solo,
-      newChannelAction: newChannel,
-      newDmAction: newDm,
-      conversationStepper: conversationStepper,
-      communityInvitePageBuilder: communityInvitePageBuilder,
-      communityAppearancePageBuilder: communityAppearancePageBuilder,
-      onSettingsTransitionProgress: (progress) {
-        communitySurfaceProgress.value = progress;
-      },
-    );
+            ],
+          ];
+        },
+        soloSliver: !ios && strip != null && !wide
+            ? SliverMainAxisGroup(
+                slivers: [
+                  SliverToBoxAdapter(
+                    child: ListTile(
+                      leading: const Icon(BuzzIcons.house300),
+                      title: const Text('Home'),
+                      onTap: () => openPage(catchUp),
+                    ),
+                  ),
+                  ?solo,
+                ],
+              )
+            : solo,
+        newChannelAction: newChannel,
+        newDmAction: newDm,
+        conversationStepper: conversationStepper,
+        communityInvitePageBuilder: communityInvitePageBuilder,
+        communityAppearancePageBuilder: communityAppearancePageBuilder,
+        onSettingsTransitionProgress: (progress) {
+          communitySurfaceProgress.value = progress;
+        },
+      );
+    }
+
+    final messages = useMemoized(buildMessages, [
+      this,
+      community,
+      communityIcon,
+      canInvite,
+      wide,
+      strip,
+      hasRail,
+      hasUnreadInbox,
+      reducedMotion,
+      Theme.of(context),
+      newChat.value,
+      newWorkspace.value,
+      newDm.value,
+      newChannel.value,
+    ]);
     final destinations = IndexedStack(
       index: homeSelected ? 1 : 0,
       children: [
-        TickerMode(enabled: !homeSelected, child: messages),
-        // Keep the Messages inventory mounted for its existing creation actions.
-        TickerMode(
-          enabled: homeSelected,
-          child: !ios && strip != null && !wide
-              ? const SizedBox.shrink()
-              : fullWidthHome
-              ? OverflowBox(
-                  minWidth: window.width,
-                  maxWidth: window.width,
-                  child: catchUp(
-                    context,
-                    visible: homeSelected && showWorkspaceNavigation,
-                  ),
-                )
-              : catchUp(
-                  context,
-                  visible: homeSelected && showWorkspaceNavigation,
-                ),
-        ),
+        messages,
+        if (!ios && strip != null && !wide)
+          const SizedBox.shrink()
+        else if (fullWidthHome)
+          OverflowBox(
+            minWidth: window.width,
+            maxWidth: window.width,
+            child: catchUp(
+              context,
+              visible: homeSelected && showWorkspaceNavigation,
+            ),
+          )
+        else
+          catchUp(context, visible: homeSelected && showWorkspaceNavigation),
       ],
     );
     final bottom = mobileTabBarBottom(context);
@@ -534,6 +548,20 @@ class HomePage extends HookConsumerWidget {
                             ),
                             child: destinations,
                           ),
+                          if (wide || phoneNavigation)
+                            Positioned(
+                              left: 0,
+                              right: 0,
+                              bottom: 0,
+                              child: IgnorePointer(
+                                child: MobileTabFooterBackdrop(
+                                  height: mobileTabFooterBackdropHeight(
+                                    context,
+                                  ),
+                                  tint: paneContext.controlSurface,
+                                ),
+                              ),
+                            ),
                           if (voiceScope.config.nsec?.isNotEmpty == true)
                             Positioned(
                               right: insets.right + Grid.sm,
@@ -553,19 +581,6 @@ class HomePage extends HookConsumerWidget {
                               ),
                             ),
                           if (wide && !hasRail) ...[
-                            Positioned(
-                              left: 0,
-                              right: 0,
-                              bottom: 0,
-                              child: IgnorePointer(
-                                child: MobileTabFooterBackdrop(
-                                  height: mobileTabFooterBackdropHeight(
-                                    paneContext,
-                                  ),
-                                  tint: paneContext.controlSurface,
-                                ),
-                              ),
-                            ),
                             Positioned(
                               left: insets.left,
                               right: insets.right,
@@ -593,18 +608,6 @@ class HomePage extends HookConsumerWidget {
                 ),
               ),
             ),
-            if (phoneNavigation)
-              Positioned(
-                left: 0,
-                right: 0,
-                bottom: 0,
-                child: IgnorePointer(
-                  child: MobileTabFooterBackdrop(
-                    height: mobileTabFooterBackdropHeight(context),
-                    tint: context.controlSurface,
-                  ),
-                ),
-              ),
           ],
         ),
       ),
