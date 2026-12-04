@@ -9,6 +9,7 @@ class _ChannelTile extends ConsumerWidget {
   /// replies also sent to the channel from the reader's threads. They show as
   /// a dot without bolding the label.
   final bool hasAttention;
+  final bool hasActivityTarget;
   final bool isMuted;
   final String? currentPubkey;
   final VoidCallback onTap;
@@ -23,6 +24,7 @@ class _ChannelTile extends ConsumerWidget {
     required this.boldUnread,
     required this.currentPubkey,
     this.hasAttention = false,
+    this.hasActivityTarget = false,
     required this.onTap,
     this.isMuted = false,
     this.sectionId,
@@ -30,8 +32,10 @@ class _ChannelTile extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
+    final messages = MessagesSectionOptions.active(context);
     final showAttention =
         hasAttention &&
+        !hasActivityTarget &&
         (!isMuted ||
             !ref.watch(
               channelMutesProvider.select(
@@ -72,7 +76,9 @@ class _ChannelTile extends ConsumerWidget {
                   ? () => _showChannelActions(context, ref)
                   : null,
               selected: selected,
-              value: hasAttention ? 'Needs your attention' : null,
+              value: hasAttention || hasActivityTarget
+                  ? 'Needs your attention'
+                  : null,
               child: InkWell(
                 borderRadius: BorderRadius.circular(Radii.container),
                 onTap: onTap,
@@ -105,13 +111,21 @@ class _ChannelTile extends ConsumerWidget {
                           width: _kChannelLeadingWidth,
                           child: Align(
                             alignment: Alignment.centerLeft,
-                            child: Icon(
-                              channel.visibility == 'private'
+                            child: ConversationRowIcon(
+                              glyph: channel.visibility == 'private'
                                   ? BuzzIcons.lock
                                   : BuzzIcons.hash,
-                              key: ValueKey('channel-icon-${channel.id}'),
+                              iconKey: ValueKey('channel-icon-${channel.id}'),
                               size: _kChannelIconSize,
-                              color: navigationRowIconForeground(context),
+                              color: messages && boldUnread
+                                  ? isMuted
+                                        ? contentColor
+                                        : channelNavigationForeground(
+                                            context,
+                                            unread: true,
+                                          )
+                                  : navigationRowIconForeground(context),
+                              emphasized: messages && boldUnread,
                             ),
                           ),
                         ),
@@ -249,7 +263,7 @@ class _ChannelTile extends ConsumerWidget {
         context,
         channel,
         currentPubkey,
-        isUnread: isUnread || hasAttention,
+        isUnread: isUnread || hasAttention || hasActivityTarget,
         sectionId: sectionId,
         nativeSession: session,
         personal:
@@ -260,8 +274,9 @@ class _ChannelTile extends ConsumerWidget {
     showChannelActionsSheet(
       context: context,
       channel: channel,
+      showDmReadAction: MessagesSectionOptions.active(context),
       // Mark read also clears the dot: the channel mark reads every reply.
-      isUnread: isUnread || hasAttention,
+      isUnread: isUnread || hasAttention || hasActivityTarget,
       sectionId: sectionId,
     );
   }
