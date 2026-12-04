@@ -544,7 +544,10 @@ statement the lint cannot pass needs a comment with a reason:
   cannot parse, or a filter it cannot prove, after checking by hand that it
   filters on `community_id`. Inside a function body, a `manual` comment covers
   only SQL the lint cannot check, and only the first dynamic site after it, so
-  a checkable statement or a second builder added later is still checked.
+  a checkable statement or a second builder added later is still checked. The
+  text a `sqlx` call sends is SQL as a whole when it resolves to static text (a
+  literal, an `include_str!` file, a `concat!` of literals, a const, or a `let`
+  of one); any other argument is a dynamic site.
 
 ## Review checklist
 

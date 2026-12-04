@@ -1879,6 +1879,7 @@ impl Db {
             Ok(connection) => connection,
         };
 
+        // scope-lint: manual: callers pass a readiness probe (SELECT 1) that reads no table
         match tokio::time::timeout_at(deadline, sqlx::query(query).execute(&mut *connection)).await
         {
             Err(_) => DbReadinessOutcome::QueryTimeout,

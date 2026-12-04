@@ -545,13 +545,24 @@ impl<'a> Checker<'a> {
             }
         }
         let output = self.set_expr(&query.body, &env);
-        for subquery in subqueries(&query.order_by)
-            .into_iter()
-            .chain(subqueries(&query.limit_clause))
-        {
+        for subquery in self.report_only(&query.order_by) {
+            self.query(&subquery, &env);
+        }
+        for subquery in self.report_only(&query.limit_clause) {
             self.query(&subquery, &env);
         }
         output
+    }
+
+    /// The subqueries of `node` whose check only reports. Inside a proof the
+    /// reports are dropped, so they are skipped: one proof per nested level,
+    /// not one per level and per check, keeps the work linear in the depth.
+    fn report_only(&self, node: &impl Visit) -> Vec<Query> {
+        if self.depth > 0 {
+            Vec::new()
+        } else {
+            subqueries(node)
+        }
     }
 
     /// Checks `query` for its output only: what it reports is dropped,
@@ -582,7 +593,7 @@ impl<'a> Checker<'a> {
                 left.both(right)
             }
             SetExpr::Values(values) => {
-                for subquery in subqueries(values) {
+                for subquery in self.report_only(values) {
                     self.query(&subquery, env);
                 }
                 let width = values.rows.first().map_or(0, Vec::len);
@@ -605,7 +616,9 @@ impl<'a> Checker<'a> {
             SetExpr::Table(table) => {
                 if let Some(name) = &table.table_name {
                     let name = name.to_lowercase();
-                    if self.tenant.contains(&name) && !env.ctes.contains_key(&name) {
+                    // A CTE shadows only an unqualified name.
+                    let cte = table.schema_name.is_none() && env.ctes.contains_key(&name);
+                    if self.tenant.contains(&name) && !cte {
                         self.missing.push(name);
                     }
                 }
@@ -623,7 +636,7 @@ impl<'a> Checker<'a> {
         let anchored = self.lateral(&mut frame, env);
         self.report(&frame, &anchored);
         let inner = env.enclosing(&frame, &anchored);
-        for subquery in subqueries(select) {
+        for subquery in self.report_only(select) {
             self.query(&subquery, &inner);
         }
         frame.output(&select.projection, &anchored, env)
@@ -1820,6 +1833,16 @@ mod tests {
     }
 
     #[test]
+    fn table_reads_a_cte_only_by_its_bare_name() {
+        let cte = "WITH events AS (SELECT id FROM events WHERE community_id = $1)";
+        filtered(&[&format!("{cte} TABLE events")]);
+        assert_eq!(
+            unfiltered(&format!("{cte} TABLE public.events")),
+            ["events"]
+        );
+    }
+
+    #[test]
     fn the_key_must_be_the_real_column() {
         filtered(&[
             "SELECT id FROM events e WHERE e.community_id::uuid = $1",
@@ -1862,14 +1885,15 @@ mod tests {
             let tenant = tenant();
             let mut checker = Checker::new(&tenant);
             checker.statement(&statements[0], &Env::default());
-            // Proofs deeper than the bound fail closed.
-            assert!(!checker.missing.is_empty());
-            checker.visits
+            (checker.visits, checker.missing.is_empty())
         };
-        // Without the bound, each level checks the next one twice, so one
-        // more level almost doubles the work.
-        let (shallow, deep) = (visits(7), visits(8));
-        assert!(deep * 2 < shallow * 3, "{shallow} then {deep} visits");
+        let runs: Vec<(usize, bool)> = (6..=9).map(visits).collect();
+        // Each level adds the same work: its own check and a bounded proof.
+        // Without the proof bound, each level's proof is one level longer.
+        let added: Vec<usize> = runs.windows(2).map(|pair| pair[1].0 - pair[0].0).collect();
+        assert!(added.windows(2).all(|pair| pair[0] == pair[1]), "{added:?}");
+        // Proofs deeper than the bound fail closed.
+        assert!(runs.iter().all(|(_, filtered)| !filtered));
         // A statement nested past the depth limit fails.
         let mut sql = "SELECT 1".to_owned();
         for _ in 0..MAX_QUERY_DEPTH + 2 {

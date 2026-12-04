@@ -508,6 +508,7 @@ pub(crate) async fn replace_addressable_event_under_lock(
     // historical data where prior bugs may have left multiple live rows.
     let (head_sql, supersede_sql) =
         replacement_sql(channel_id.is_some(), hard_deletes_superseded(kind_i32));
+    // scope-lint: manual: replacement_sql head read: events WHERE community_id = $1 (replacement_scope!)
     let mut head = sqlx::query_as(head_sql)
         .bind(community_id.as_uuid())
         .bind(kind_i32)
@@ -540,6 +541,7 @@ pub(crate) async fn replace_addressable_event_under_lock(
 
     // Retire the old event (if any): soft-delete it, or delete a relay-owned
     // list's head (`hard_deletes_superseded`).
+    // scope-lint: manual: replacement_sql supersede: events and event_mentions pin community_id = $1
     let mut supersede = sqlx::query(supersede_sql)
         .bind(community_id.as_uuid())
         .bind(kind_i32)
@@ -693,6 +695,7 @@ impl Db {
                 } else {
                     replacement_head_sql!(global)
                 };
+                // scope-lint: manual: replacement_head_sql! reads events WHERE community_id = $1
                 let mut head = sqlx::query_as(head_sql)
                     .bind(community_id.as_uuid())
                     .bind(kind)

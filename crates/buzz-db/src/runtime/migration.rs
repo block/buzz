@@ -165,6 +165,7 @@ async fn build_indexes_before_migration(
                 sqlx::raw_sql("SET LOCAL lock_timeout = '1s'; SET LOCAL statement_timeout = '5s'")
                     .execute(&mut *tx)
                     .await?;
+                // scope-lint: fleet: CREATE INDEX from the fixed prebuild list is schema work for every community
                 sqlx::raw_sql(*definition).execute(&mut *tx).await?;
                 tx.commit().await?;
             }

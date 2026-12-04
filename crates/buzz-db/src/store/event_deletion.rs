@@ -336,6 +336,7 @@ async fn purge_retention_free_events(
             d_tag,
             created_at_or_before,
         } => {
+            // scope-lint: manual: purge_retention_free_sql! deletes events and event_mentions WHERE community_id = $1
             sqlx::query_scalar(purge_retention_free_sql!(
                 "kind = $2 AND pubkey = $3 AND d_tag = $4 AND created_at <= $5"
             ))

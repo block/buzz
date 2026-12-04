@@ -1197,6 +1197,7 @@ pub(crate) async fn write_nip43_membership_snapshot(
     // unconditionally. A superseded list is deleted, not soft-deleted.
     let (_, supersede_sql) =
         replaceable::replacement_sql(false, replaceable::hard_deletes_superseded(kind_i32));
+    // scope-lint: manual: replacement_sql supersede: events and event_mentions pin community_id = $1
     sqlx::query(supersede_sql)
         .bind(community_id.as_uuid())
         .bind(kind_i32)

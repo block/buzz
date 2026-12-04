@@ -488,6 +488,7 @@ impl LockedMemberSnapshot {
             true,
             crate::replaceable::hard_deletes_superseded(kind),
         );
+        // scope-lint: manual: replacement_sql head read: events WHERE community_id = $1 (replacement_scope!)
         let existing: Option<(chrono::DateTime<Utc>, Vec<u8>)> = sqlx::query_as(head_sql)
             .bind(community_id.as_uuid())
             .bind(kind)
@@ -520,6 +521,7 @@ impl LockedMemberSnapshot {
         )
         .await?;
         // A superseded roster is deleted, not soft-deleted.
+        // scope-lint: manual: replacement_sql supersede: events and event_mentions pin community_id = $1
         sqlx::query(supersede_sql)
             .bind(community_id.as_uuid())
             .bind(kind)
