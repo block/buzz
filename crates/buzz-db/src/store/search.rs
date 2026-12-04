@@ -58,16 +58,16 @@ impl SearchStore {
             .read_database_url
             .as_deref()
             .unwrap_or(&config.database_url);
-        let connect = |url: &str| {
-            pool_options()
+        let connect = |options: PgPoolOptions, url: &str| {
+            options
                 .acquire_timeout(std::time::Duration::from_secs(config.acquire_timeout_secs))
                 .connect_lazy(url)
         };
-        let pool = connect(url)?;
+        let pool = connect(pool_options(), url)?;
         let writer = config
             .read_database_url
             .as_ref()
-            .map(|_| connect(&config.database_url))
+            .map(|_| connect(pool_options().max_connections(2), &config.database_url))
             .transpose()?;
         Ok(Self { pool, writer })
     }
@@ -78,16 +78,14 @@ impl SearchStore {
         Self { pool, writer: None }
     }
 
-    /// Pool utilisation, for the relay's pool metrics.
+    /// Utilization of the ordinary search pool.
     pub fn pool_stats(&self) -> DbPoolStats {
-        let mut stats = DbPoolStats::from_pool(&self.pool);
-        if let Some(writer) = &self.writer {
-            let writer_stats = DbPoolStats::from_pool(writer);
-            stats.size += writer_stats.size;
-            stats.idle += writer_stats.idle;
-            stats.max += writer_stats.max;
-        }
-        stats
+        DbPoolStats::from_pool(&self.pool)
+    }
+
+    /// Utilization of the dedicated primary search pool, when configured.
+    pub fn primary_pool_stats(&self) -> Option<DbPoolStats> {
+        self.writer.as_ref().map(DbPoolStats::from_pool)
     }
 
     /// Execute a community-scoped FTS query.
@@ -652,7 +650,7 @@ pub(crate) async fn search(
     }
 
     if let Some(reader) = git_reader {
-        crate::git_visibility::push_filter(&mut qb, "events", reader);
+        crate::git_visibility::push_filter(&mut qb, "events", &reader);
     }
 
     if let Some(window) = rank_window {
@@ -957,6 +955,15 @@ mod tests {
         };
         let store = SearchStore::connect(&config).expect("lazy construction must not dial");
         assert_eq!(store.pool.connect_options().get_host(), "192.0.2.1");
+        assert_eq!(
+            store
+                .writer
+                .as_ref()
+                .unwrap()
+                .options()
+                .get_max_connections(),
+            2
+        );
         assert_eq!(
             store.pool.options().get_acquire_timeout(),
             std::time::Duration::from_secs(config.acquire_timeout_secs),

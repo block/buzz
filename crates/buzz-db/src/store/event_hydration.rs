@@ -63,7 +63,7 @@ async fn lookup_on(
     // varies with the batch size, which would fill the statement cache.
     let mut query = lookup_sql(community, keys);
     if let Some(reader) = reader {
-        crate::git_visibility::push_filter(&mut query, "events", reader);
+        crate::git_visibility::push_filter(&mut query, "events", &reader);
     }
     let rows = query.build().persistent(false).fetch_all(conn).await?;
     let mut events = Vec::with_capacity(rows.len());

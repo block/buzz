@@ -237,25 +237,18 @@ async fn check_fanout_access(
     };
 
     let matches = if buzz_db::git_visibility::KINDS.contains(&(kind as i32)) {
-        let readers: std::collections::HashSet<_> = matches
-            .iter()
-            .filter_map(|(conn_id, _)| {
-                state
-                    .conn_manager
-                    .pubkey_for_conn(*conn_id)
-                    .and_then(|key| <[u8; 32]>::try_from(key.as_slice()).ok())
-            })
+        let ids: std::collections::HashSet<_> = matches.iter().map(|(id, _)| *id).collect();
+        let recipients: Vec<_> = ids
+            .into_iter()
+            .filter_map(|id| state.conn_manager.git_subscription_reader(id))
             .collect();
-        let readers: Vec<_> = readers.into_iter().collect();
         let relay = state.relay_keypair.public_key().to_bytes();
         let allowed = match state
             .db
-            .git_metadata_readers(community_id, stored_event, &readers, &relay)
+            .git_metadata_recipients(community_id, stored_event, &recipients, &relay)
             .await
         {
-            Ok(readers) => readers
-                .into_iter()
-                .collect::<std::collections::HashSet<_>>(),
+            Ok(ids) => ids.into_iter().collect::<std::collections::HashSet<_>>(),
             Err(error) => {
                 warn!(error_kind = %error.kind(), "Git metadata access lookup failed");
                 return FanoutAccess {
@@ -266,12 +259,7 @@ async fn check_fanout_access(
         };
         matches
             .into_iter()
-            .filter(|(conn_id, _)| {
-                state
-                    .conn_manager
-                    .pubkey_for_conn(*conn_id)
-                    .is_some_and(|key| allowed.contains(key.as_slice()))
-            })
+            .filter(|(id, _)| allowed.contains(id))
             .collect()
     } else {
         matches

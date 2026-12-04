@@ -683,11 +683,19 @@ pub enum DbPoolRole {
     Audit,
     /// Independent pool used for Postgres full-text search queries.
     Search,
+    /// Optional primary pool for searches requiring current Git authorization.
+    SearchPrimary,
 }
 
 impl DbPoolRole {
     /// Every physical pool role, in stable metrics-contract order.
-    pub const ALL: [Self; 4] = [Self::Writer, Self::Reader, Self::Audit, Self::Search];
+    pub const ALL: [Self; 5] = [
+        Self::Writer,
+        Self::Reader,
+        Self::Audit,
+        Self::Search,
+        Self::SearchPrimary,
+    ];
 
     /// Stable low-cardinality metrics label for this role.
     pub const fn as_str(self) -> &'static str {
@@ -696,6 +704,7 @@ impl DbPoolRole {
             Self::Reader => "reader",
             Self::Audit => "audit",
             Self::Search => "search",
+            Self::SearchPrimary => "search_primary",
         }
     }
 }
@@ -2391,7 +2400,7 @@ mod pool_role_tests {
     fn database_pool_role_vocabulary_is_exact() {
         assert_eq!(
             DbPoolRole::ALL.map(DbPoolRole::as_str),
-            ["writer", "reader", "audit", "search"]
+            ["writer", "reader", "audit", "search", "search_primary"]
         );
     }
 

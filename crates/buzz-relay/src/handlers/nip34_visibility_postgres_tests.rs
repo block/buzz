@@ -409,3 +409,101 @@ async fn nip34_visibility_follows_current_binding() {
         [issue_id]
     );
 }
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn nip34_credential_scope_is_per_session() {
+    use crate::connection::AuthState;
+
+    let state = state().await;
+    let tenant = community(&state, "nip34-credential-scope").await;
+    let same_member = Keys::generate();
+    let repo_channel =
+        create_channel(&state, &tenant, &same_member, &[&["visibility", "private"]]).await;
+    let other_channel =
+        create_channel(&state, &tenant, &same_member, &[&["visibility", "private"]]).await;
+    let announcement = announce(
+        &state,
+        &tenant,
+        &same_member,
+        "scoped",
+        Some(repo_channel),
+        Timestamp::now().as_secs(),
+    )
+    .await;
+    let id = announcement.event.id;
+    let filter = nostr::Filter::new().id(id);
+    let mut sessions = Vec::new();
+    for (channel, expect_visible) in [(repo_channel, true), (other_channel, false)] {
+        let (conn, mut rx) = test_conn(&tenant, &same_member);
+        if let AuthState::Authenticated(auth) = &mut *conn.auth_state.lock().unwrap() {
+            auth.channel_ids = Some(vec![channel]);
+        }
+        state.conn_manager.register(
+            conn.conn_id,
+            conn.send_tx.clone(),
+            conn.ctrl_tx.clone(),
+            conn.terminal_ctrl_tx.clone(),
+            None,
+            conn.cancel.clone(),
+            tenant.community(),
+            conn.backpressure_count.clone(),
+            conn.subscriptions.clone(),
+            conn.grace_limit,
+            conn.community_control.clone(),
+        );
+        state
+            .conn_manager
+            .set_authenticated_pubkey(conn.conn_id, same_member.public_key().to_bytes().to_vec());
+        super::req::handle_req(
+            "git".into(),
+            vec![filter.clone()],
+            vec![None],
+            conn.clone(),
+            state.clone(),
+        )
+        .await;
+        let mut delivered = false;
+        loop {
+            let axum::extract::ws::Message::Text(frame) = rx.try_recv().expect("history reply")
+            else {
+                panic!("expected a text frame");
+            };
+            let frame: Value = serde_json::from_str(&frame).unwrap();
+            match frame[0].as_str() {
+                Some("EVENT") => {
+                    assert_eq!(frame[2]["id"], id.to_hex());
+                    delivered = true;
+                }
+                Some("EOSE") => break,
+                kind => panic!("unexpected history reply {kind:?}: {frame}"),
+            }
+        }
+        assert_eq!(
+            delivered, expect_visible,
+            "history must follow the session credential"
+        );
+
+        super::count::handle_count("c".into(), vec![filter.clone()], conn, state.clone()).await;
+        let axum::extract::ws::Message::Text(frame) = rx.try_recv().expect("COUNT reply") else {
+            panic!("expected a text frame");
+        };
+        let frame: Value = serde_json::from_str(&frame).unwrap();
+        assert_eq!(frame[0], "COUNT");
+        assert_eq!(frame[2]["count"], u64::from(expect_visible));
+        sessions.push((rx, expect_visible));
+    }
+
+    super::event::fan_out_event_to_local_subscribers(&state, tenant.community(), &announcement)
+        .await;
+    for (rx, expect_visible) in &mut sessions {
+        if *expect_visible {
+            expect_delivery(rx, &announcement.event);
+        } else {
+            assert!(
+                rx.try_recv().is_err(),
+                "restricted session received private metadata"
+            );
+        }
+    }
+}

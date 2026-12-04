@@ -5,6 +5,7 @@
 
 use buzz_core::{CommunityId, StoredEvent};
 use sqlx::{Postgres, QueryBuilder};
+use uuid::Uuid;
 
 use crate::{Db, Result};
 
@@ -26,12 +27,24 @@ pub const KINDS: [i32; 10] = {
 };
 
 /// Keys needed to determine the visibility of NIP-34 metadata on this relay.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+#[derive(Clone, Debug)]
 pub struct Reader {
     /// The authenticated reader.
     pub pubkey: [u8; 32],
+    /// Private channels permitted by the credential, if it is restricted.
+    pub channel_ids: Option<Vec<Uuid>>,
     /// The signer of this relay's derived ref-state events.
     pub relay: [u8; 32],
+}
+
+/// A connection and its authenticated credential for live delivery.
+pub struct Recipient {
+    /// Connection ID.
+    pub id: Uuid,
+    /// Authenticated key.
+    pub pubkey: [u8; 32],
+    /// Credential's channel bound, if restricted.
+    pub channel_ids: Option<Vec<Uuid>>,
 }
 
 /// Whether a query can return NIP-34 metadata.
@@ -39,13 +52,18 @@ pub fn can_match(kinds: Option<&[i32]>) -> bool {
     kinds.is_none_or(|kinds| kinds.is_empty() || kinds.iter().any(|kind| KINDS.contains(kind)))
 }
 
-pub(crate) fn push_filter(q: &mut QueryBuilder<Postgres>, event: &str, reader: Reader) {
+pub(crate) fn push_filter(q: &mut QueryBuilder<Postgres>, event: &str, reader: &Reader) {
     q.push(format!(" AND (CASE WHEN {event}.kind = ANY("));
     q.push_bind(KINDS.to_vec());
     q.push(") THEN ");
     q.push("NOT EXISTS (SELECT 1 FROM (");
     push_required_channels(q, event, &reader.relay);
     q.push(") AS required WHERE ");
+    if let Some(channels) = &reader.channel_ids {
+        q.push("NOT COALESCE(required.channel_id = ANY(")
+            .push_bind(channels.clone())
+            .push("), FALSE) OR ");
+    }
     push_missing_membership(q, event, Some(&reader.pubkey));
     q.push(")");
     q.push(" ELSE TRUE END)");
@@ -109,26 +127,33 @@ fn push_missing_membership(q: &mut QueryBuilder<Postgres>, event: &str, reader: 
     if let Some(reader) = reader {
         q.push_bind(reader.to_vec());
     } else {
-        q.push("recipient.pubkey");
+        q.push("decode(recipient.pubkey, 'hex')");
     }
     q.push(")");
 }
 
 impl Db {
-    /// Return the readers allowed to receive this Git metadata event now.
-    pub async fn git_metadata_readers(
+    /// Return the sessions allowed to receive this Git metadata event now.
+    pub async fn git_metadata_recipients(
         &self,
         community: CommunityId,
         event: &StoredEvent,
-        readers: &[[u8; 32]],
+        recipients: &[Recipient],
         relay: &[u8; 32],
-    ) -> Result<Vec<Vec<u8>>> {
-        if readers.is_empty() {
+    ) -> Result<Vec<Uuid>> {
+        if recipients.is_empty() {
             return Ok(Vec::new());
         }
         let tags = serde_json::to_value(&event.event.tags)?;
         let name = crate::event::extract_d_tag(&event.event);
-        let readers: Vec<_> = readers.iter().map(|key| key.to_vec()).collect();
+        let recipients: Vec<_> = recipients
+            .iter()
+            .map(|recipient| {
+                serde_json::json!({
+                    "id": recipient.id, "pubkey": hex::encode(recipient.pubkey), "channels": recipient.channel_ids,
+                })
+            })
+            .collect();
         let mut q = QueryBuilder::new("WITH candidate AS (SELECT ");
         q.push_bind(*community.as_uuid());
         q.push(" AS community_id, ")
@@ -139,9 +164,14 @@ impl Db {
         q.push(" AS d_tag, ").push_bind(tags);
         q.push(" AS tags), required AS MATERIALIZED (SELECT channels.channel_id FROM candidate CROSS JOIN LATERAL (");
         push_required_channels(&mut q, "candidate", relay);
-        q.push(") AS channels) SELECT recipient.pubkey FROM candidate CROSS JOIN unnest(");
-        q.push_bind(readers);
-        q.push("::bytea[]) AS recipient(pubkey) WHERE NOT EXISTS (SELECT 1 FROM required WHERE ");
+        q.push(") AS channels) SELECT recipient.id FROM candidate CROSS JOIN jsonb_to_recordset(");
+        q.push_bind(sqlx::types::Json(recipients));
+        q.push(concat!(
+            ") AS recipient(id uuid, pubkey text, channels uuid[]) ",
+            "WHERE NOT EXISTS (SELECT 1 FROM required WHERE ",
+            "(recipient.channels IS NOT NULL ",
+            "AND NOT COALESCE(required.channel_id = ANY(recipient.channels), FALSE)) OR ",
+        ));
         push_missing_membership(&mut q, "candidate", None);
         q.push(")");
         let mut tx = self.pool.begin().await?;
@@ -150,8 +180,8 @@ impl Db {
             .bind(true)
             .execute(&mut *tx)
             .await?;
-        let readers = q.build_query_scalar().fetch_all(&mut *tx).await?;
+        let allowed = q.build_query_scalar().fetch_all(&mut *tx).await?;
         tx.commit().await?;
-        Ok(readers)
+        Ok(allowed)
     }
 }

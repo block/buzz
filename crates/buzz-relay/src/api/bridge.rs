@@ -1925,6 +1925,7 @@ async fn query_member_events(
                 "mixed search and non-search filters not supported",
             ));
         }
+        let search_pubkey = pubkey.to_bytes();
         let search = handle_bridge_search(
             state,
             &raw_filters,
@@ -1933,7 +1934,7 @@ async fn query_member_events(
             &named_only,
             tenant,
             &authed_pubkey_hex,
-            &pubkey_bytes,
+            &search_pubkey,
         );
         return state
             .search_slots
@@ -2240,7 +2241,8 @@ async fn query_member_events(
 
         let mut query = crate::handlers::req::build_event_query_from_filter(
             filter,
-            &pubkey_bytes,
+            &pubkey.to_bytes(),
+            None,
             state,
             tenant.community(),
         )
@@ -2640,7 +2642,8 @@ async fn count_member_events(
             // Channel is accessible — count with pushability check.
             let mut query = crate::handlers::req::build_event_query_from_filter(
                 filter,
-                &pubkey_bytes,
+                &pubkey.to_bytes(),
+                None,
                 state,
                 tenant.community(),
             )
@@ -2721,7 +2724,8 @@ async fn count_member_events(
             // only events in accessible channels (+ global events).
             let mut query = crate::handlers::req::build_event_query_from_filter(
                 filter,
-                &pubkey_bytes,
+                &pubkey.to_bytes(),
+                None,
                 state,
                 tenant.community(),
             )
@@ -2846,7 +2850,7 @@ async fn handle_bridge_search(
     named_only: &crate::handlers::system_channels::NamedOnlyChannels,
     tenant: &buzz_core::tenant::TenantContext,
     reader_pubkey_hex: &str,
-    pubkey_bytes: &[u8],
+    pubkey_bytes: &[u8; 32],
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let mut events: Vec<Value> = Vec::new();
     let mut seen_ids: std::collections::HashSet<[u8; 32]> = std::collections::HashSet::new();
@@ -2915,7 +2919,7 @@ async fn handle_bridge_search(
         let until = filter.until.map(|u| u.as_secs() as i64);
 
         let git_reader =
-            crate::handlers::req::git_metadata_reader(kinds.as_deref(), pubkey_bytes, state);
+            crate::handlers::req::git_metadata_reader(kinds.as_deref(), pubkey_bytes, None, state);
         let search_query = buzz_search::SearchQuery {
             community: tenant.community(),
             q: search_text,
@@ -2938,7 +2942,7 @@ async fn handle_bridge_search(
 
         let search_result = state
             .search
-            .search_with_git_reader(&search_query, git_reader)
+            .search_with_git_reader(&search_query, git_reader.clone())
             .await
             .map_err(|e| search_read_error("search error", &e))?;
 
@@ -12018,7 +12022,8 @@ pub(crate) mod postgres_tests {
         let filter: nostr::Filter = serde_json::from_value(raw[0].clone()).expect("filter");
         let mut query = crate::handlers::req::build_event_query_from_filter(
             &filter,
-            &[],
+            &[0; 32],
+            None,
             &state,
             tenant.community(),
         )

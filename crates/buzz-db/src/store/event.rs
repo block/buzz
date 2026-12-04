@@ -781,7 +781,7 @@ fn build_query_events_sql(
     // Use unqualified column names when no join, qualified when joined.
     let col_prefix = if q.p_tag_hex.is_some() { "e." } else { "" };
     push_event_filters(&mut qb, col_prefix, q);
-    if let Some(reader) = q.git_reader {
+    if let Some(reader) = q.git_reader.as_ref() {
         let table = col_prefix.strip_suffix('.').unwrap_or("events");
         crate::git_visibility::push_filter(&mut qb, table, reader);
     }
@@ -1730,7 +1730,7 @@ fn count_events_sql(q: &EventQuery) -> QueryBuilder<sqlx::Postgres> {
     }
 
     push_d_tag_filter(&mut qb, col_prefix, q);
-    if let Some(reader) = q.git_reader {
+    if let Some(reader) = q.git_reader.as_ref() {
         let table = col_prefix.strip_suffix('.').unwrap_or("events");
         crate::git_visibility::push_filter(&mut qb, table, reader);
     }
@@ -2571,6 +2571,15 @@ impl Db {
         .await
     }
 
+    // Count a forced route only when replica reads are configured. This is
+    // an upper bound on traffic shifted to the primary, since a configured
+    // replica can still be stale or unavailable.
+    fn git_read_needs_primary(&self, query: &EventQuery) -> bool {
+        query.git_reader.is_some()
+            && self.read_pool.is_some()
+            && self.replica_read_max_age.is_some()
+    }
+
     /// [`Db::query_events`] with replica routing — the opt-in fast path for
     /// display reads.
     ///
@@ -2602,7 +2611,7 @@ impl Db {
         if let Some(answer) = crate::event::answer_without_db(q) {
             return answer;
         }
-        if q.git_reader.is_some() {
+        if self.git_read_needs_primary(q) {
             Self::record_route(path, "writer", "git_visibility");
             return self.query_events(scope, q).await;
         }
@@ -2678,7 +2687,7 @@ impl Db {
         if let Some(answer) = crate::event::answer_without_db(q) {
             return answer;
         }
-        if q.git_reader.is_some() {
+        if self.git_read_needs_primary(q) {
             Self::record_route(path, "writer", "git_visibility");
             return self.query_events(scope, q).await;
         }
@@ -2762,7 +2771,7 @@ impl Db {
         q: &EventQuery,
     ) -> Result<i64> {
         check_query_scope(&scope, q)?;
-        if q.git_reader.is_some() {
+        if self.git_read_needs_primary(q) {
             Self::record_route(path, "writer", "git_visibility");
             return self.count_events(scope, q).await;
         }
