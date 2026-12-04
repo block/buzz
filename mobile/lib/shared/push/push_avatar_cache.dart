@@ -61,9 +61,11 @@ String? pushAvatarCacheKey(String picture) {
 ///
 /// Several isolates or processes may use one directory (the app saving and a
 /// wake reading), so a save publishes its file with a rename, and nothing is
-/// kept in memory. A file is as old as the save that wrote it: [maxAge]
-/// expires it, so a picture served from a URL that changes in place is saved
-/// again, and [maxFiles] and [maxBytes] evict the oldest saves.
+/// kept in memory. A file's modified time is when it was saved: after [maxAge]
+/// the app saves it again when it shows the picture ([isFresh]), so a picture
+/// served from a URL that changes in place is refreshed, but a wake still
+/// shows the older file until then. Its access time is when the app last
+/// showed it, and [maxFiles] and [maxBytes] evict the least recently shown.
 class PushAvatarCache {
   PushAvatarCache(
     this.directory, {
@@ -107,17 +109,11 @@ class PushAvatarCache {
   File _file(String source) =>
       File(p.join(directory.path, '${_name(source)}.png'));
 
-  /// The thumbnail saved for [source], or null when there is none or it has
-  /// expired.
+  /// The thumbnail saved for [source], however old, or null when there is
+  /// none.
   Future<Uint8List?> read(String source) async {
-    final file = _file(source);
     try {
-      final modified = await file.lastModified();
-      if (_now().difference(modified) > maxAge) {
-        await file.delete();
-        return null;
-      }
-      final bytes = await file.readAsBytes();
+      final bytes = await _file(source).readAsBytes();
       return bytes.isEmpty ? null : bytes;
     } on FileSystemException {
       // Not saved, or removed by an eviction or the community's removal since.
@@ -125,20 +121,29 @@ class PushAvatarCache {
     }
   }
 
-  /// Whether [source] has a saved thumbnail that has not expired.
+  /// Whether [source] has a thumbnail saved within [maxAge]. One that has is
+  /// marked as shown now, so eviction keeps it over pictures shown less
+  /// recently.
   Future<bool> isFresh(String source) async {
+    final file = _file(source);
     try {
-      final modified = await _file(source).lastModified();
-      return _now().difference(modified) <= maxAge;
+      final modified = await file.lastModified();
+      if (_now().difference(modified) > maxAge) return false;
+      await file.setLastAccessed(_now());
+      return true;
     } on FileSystemException {
       return false;
     }
   }
 
-  /// Saves [thumbnail] for [source], then evicts the oldest saves past the
-  /// limits. A save that fails costs only a later request, so it is logged,
-  /// never thrown.
-  Future<void> write(String source, Uint8List thumbnail) async {
+  /// Saves [thumbnail] for [source], then, with [evict], evicts the least
+  /// recently shown saves past the limits. A save that fails costs only that
+  /// sender's picture, so it is logged, never thrown.
+  Future<void> write(
+    String source,
+    Uint8List thumbnail, {
+    bool evict = true,
+  }) async {
     if (thumbnail.isEmpty || thumbnail.length > pushAvatarMaxThumbnailBytes) {
       return;
     }
@@ -149,14 +154,24 @@ class PushAvatarCache {
       final part = File('${target.path}.${const Uuid().v4()}.part');
       await part.writeAsBytes(thumbnail, flush: true);
       await part.rename(target.path);
-      await _evict();
+      if (evict) await this.evict();
     } on FileSystemException catch (error) {
       debugPrint('[PushAvatarCache] save failed: ${error.runtimeType}');
     }
   }
 
+  /// Deletes the least recently shown saves past [maxFiles] and [maxBytes],
+  /// and part files a save abandoned. Never throws.
+  Future<void> evict() async {
+    try {
+      await _evict();
+    } on FileSystemException catch (error) {
+      debugPrint('[PushAvatarCache] eviction failed: ${error.runtimeType}');
+    }
+  }
+
   Future<void> _evict() async {
-    final saves = <({File file, DateTime modified, int length})>[];
+    final saves = <({File file, DateTime shown, int length})>[];
     await for (final entry in directory.list(followLinks: false)) {
       if (entry is! File) continue;
       try {
@@ -166,13 +181,17 @@ class PushAvatarCache {
             await entry.delete();
           }
         } else {
-          saves.add((file: entry, modified: stat.modified, length: stat.size));
+          // A save counts as shown when it is written.
+          final shown = stat.accessed.isAfter(stat.modified)
+              ? stat.accessed
+              : stat.modified;
+          saves.add((file: entry, shown: shown, length: stat.size));
         }
       } on FileSystemException {
         // Removed by another writer since the listing.
       }
     }
-    saves.sort((a, b) => b.modified.compareTo(a.modified));
+    saves.sort((a, b) => b.shown.compareTo(a.shown));
     var total = 0;
     var count = 0;
     for (final save in saves) {

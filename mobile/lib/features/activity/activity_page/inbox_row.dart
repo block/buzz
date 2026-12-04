@@ -604,6 +604,7 @@ class _RowAvatar extends StatelessWidget {
     return AvatarImage(
       imageUrl: profile?.avatarUrl,
       radius: activityAvatarSize / 2,
+      notificationSender: pubkey,
       backgroundColor: context.controlSurface,
       fallback: Text(
         initial,

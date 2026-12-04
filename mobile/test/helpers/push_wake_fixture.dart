@@ -44,8 +44,12 @@ class PushWakeFixture {
   Directory avatarDirectory(Community community) =>
       PushAvatarCache.directoryFor(caches, community.id, community.pubkey!);
 
+  /// How many times a wake has opened an avatar cache.
+  int cacheReads = 0;
+
   late final avatars = PushWakeAvatars(
     cacheDirectory: (community) async {
+      cacheReads++;
       await cacheHold?.future;
       return avatarDirectory(community);
     },

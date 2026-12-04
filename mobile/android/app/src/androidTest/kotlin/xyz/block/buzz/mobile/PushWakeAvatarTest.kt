@@ -44,8 +44,8 @@ class PushWakeAvatarTest {
         return ByteArrayOutputStream().also { bitmap.compress(format, 100, it) }.toByteArray()
     }
 
-    private fun message(id: String, title: String, avatarKey: String?, conversation: String = title) = WakeNotification(
-        eventId = id.repeat(64),
+    private fun message(id: String, title: String, senderKey: String?, conversation: String = title) = WakeNotification(
+        eventId = id.padEnd(64, '0'),
         // The platform ignores a notification with an old time.
         createdAtMillis = System.currentTimeMillis(),
         title = title,
@@ -53,8 +53,8 @@ class PushWakeAvatarTest {
         conversationId = "community:$conversation",
         conversationTitle = null,
         category = WakeCategory.DIRECT_MESSAGE,
-        target = mapOf("communityId" to "community", "channelId" to conversation, "eventId" to id.repeat(64)),
-        avatarKey = avatarKey,
+        target = mapOf("communityId" to "community", "channelId" to conversation, "eventId" to id.padEnd(64, '0')),
+        senderKey = senderKey,
     )
 
     /** Whether each message the conversation shows has a sender icon, once it shows [count]. */
@@ -80,7 +80,7 @@ class PushWakeAvatarTest {
             listOf(
                 message("a", "WithAvatar", "community:alice"),
                 message("c", "WithAvatar", "community:alice"),
-                message("b", "Letter", null),
+                message("b", "Letter", "community:carol"),
             ),
             mapOf("community:alice" to avatar),
             silent = false,
@@ -104,7 +104,7 @@ class PushWakeAvatarTest {
     // posted conversation, so this checks what the notification carries.
     @Test fun conversationThatBeganWithTheLetterCarriesTheAvatar() {
         // The sender's avatar wasn't cached for their first message.
-        notifier.postConversations(listOf(message("e", "Bob", null)), emptyMap(), silent = false)
+        notifier.postConversations(listOf(message("e", "Bob", "community:bob")), emptyMap(), silent = false)
         assertEquals(listOf(false), senderIcons("Bob", 1))
 
         notifier.postConversations(
@@ -113,5 +113,42 @@ class PushWakeAvatarTest {
             silent = false,
         )
         assertEquals(listOf(true, false), senderIcons("Bob", 2))
+    }
+
+    @Test fun sendersWithOneNameKeepTheirOwnPictures() {
+        // Two people named Alex in one channel: only the second has an avatar.
+        notifier.postConversations(
+            listOf(
+                message("g", "Alex", "community:alex1", conversation = "Channel"),
+                message("h", "Alex", "community:alex2", conversation = "Channel"),
+            ),
+            mapOf("community:alex2" to avatar),
+            silent = false,
+        )
+        assertEquals(listOf(false, true), senderIcons("Channel", 2))
+    }
+
+    @Test fun aRunKeepsItsIconWhenItsFirstMessageIsDropped() {
+        val max = NotificationCompat.MessagingStyle.MAXIMUM_RETAINED_MESSAGES
+        notifier.postConversations(
+            (0 until max).map { message("i$it", "Dana", "community:dana") },
+            mapOf("community:dana" to avatar),
+            silent = false,
+        )
+        assertEquals(listOf(true) + List(max - 1) { false }, senderIcons("Dana", max))
+
+        // One more drops the message that carried the icon.
+        notifier.postConversations(listOf(message("j", "Dana", "community:dana")), emptyMap(), silent = true)
+        val deadline = SystemClock.elapsedRealtime() + 5_000
+        while (SystemClock.elapsedRealtime() < deadline) {
+            val posted = manager.activeNotifications.first { it.tag == "conversation:community:Dana" }
+            val style = assertNotNull(NotificationCompat.MessagingStyle.extractMessagingStyleFromNotification(posted.notification))
+            if (style.messages.last().text == "hello j") {
+                assertEquals(listOf(true) + List(max - 1) { false }, style.messages.map { it.person!!.icon != null })
+                return
+            }
+            Thread.sleep(50)
+        }
+        fail("The 26th message never posted")
     }
 }

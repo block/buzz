@@ -534,6 +534,7 @@ class _UserAvatar extends StatelessWidget {
     return AvatarImage(
       imageUrl: avatarUrl,
       radius: size / 2,
+      notificationSender: pubkey,
       backgroundColor: context.controlSurface,
       fallback: Text(
         initial,

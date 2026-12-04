@@ -32,6 +32,9 @@ class AvatarImage extends StatelessWidget {
   /// See [AvatarImageContent.fallbackWhileLoading].
   final bool fallbackWhileLoading;
 
+  /// See [AvatarImageContent.notificationSender].
+  final String? notificationSender;
+
   const AvatarImage({
     super.key,
     required this.imageUrl,
@@ -40,6 +43,7 @@ class AvatarImage extends StatelessWidget {
     this.backgroundColor,
     this.isAgent = false,
     this.fallbackWhileLoading = false,
+    this.notificationSender,
   });
 
   @override
@@ -53,6 +57,8 @@ class AvatarImage extends StatelessWidget {
         fallback: fallback,
         preferThumbnail: true,
         fallbackWhileLoading: fallbackWhileLoading,
+        // An agent's artwork is not a person's picture.
+        notificationSender: isAgent ? null : notificationSender,
       ),
     );
     final clipped = AvatarClip(
@@ -97,6 +103,12 @@ class AvatarImageContent extends ConsumerStatefulWidget {
   /// keeping the old picture.
   final bool fallbackWhileLoading;
 
+  /// The pubkey of the person this avatar shows, set where they appear as
+  /// someone who may message the user (messages, the inbox, DMs). On Android
+  /// the bytes this widget loads are then saved for their notifications (see
+  /// [PushAvatarWriter]); the writer never fetches. Null saves nothing.
+  final String? notificationSender;
+
   const AvatarImageContent({
     super.key,
     required this.imageUrl,
@@ -104,6 +116,7 @@ class AvatarImageContent extends ConsumerStatefulWidget {
     this.fit = BoxFit.cover,
     this.preferThumbnail = false,
     this.fallbackWhileLoading = false,
+    this.notificationSender,
   });
 
   @override
@@ -125,21 +138,28 @@ class _AvatarImageContentState extends ConsumerState<AvatarImageContent> {
     if (widget.imageUrl != oldWidget.imageUrl) _parse();
   }
 
-  /// Avatars shown here are saved for Android notifications from the bytes
-  /// this widget already has: an inline image once parsed, a network image
-  /// once loaded (see [build]). The writer never fetches.
+  /// A sender's inline image is saved for notifications once parsed, and a
+  /// network one once loaded (see [build]).
   void _parse() {
     final source = _source = _AvatarSource.parse(widget.imageUrl);
-    if (source is _RasterDataAvatarSource) {
+    final sender = widget.notificationSender;
+    if (source is _RasterDataAvatarSource && sender != null) {
       final writer = ref.read(pushAvatarWriterProvider);
-      unawaited(writer?.save(widget.imageUrl!, source.bytes));
+      unawaited(
+        writer?.save(
+          sender: sender,
+          picture: widget.imageUrl!,
+          image: source.bytes,
+        ),
+      );
     }
   }
 
   @override
   Widget build(BuildContext context) {
     final centeredFallback = Center(child: widget.fallback);
-    final writer = ref.watch(pushAvatarWriterProvider);
+    final sender = widget.notificationSender;
+    final writer = sender == null ? null : ref.watch(pushAvatarWriterProvider);
 
     return switch (_source) {
       _EmojiAvatarSource(:final emoji, :final color) => ColoredBox(
@@ -173,7 +193,9 @@ class _AvatarImageContentState extends ConsumerState<AvatarImageContent> {
         preferThumbnail: widget.preferThumbnail,
         onShownBytesLoaded: writer == null
             ? null
-            : (bytes) => unawaited(writer.save(url, bytes)),
+            : (bytes) => unawaited(
+                writer.save(sender: sender!, picture: url, image: bytes),
+              ),
         frameBuilder: widget.fallbackWhileLoading
             ? (_, child, frame, synchronous) =>
                   synchronous || frame != null ? child : centeredFallback

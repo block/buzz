@@ -213,6 +213,7 @@ class PushWakeTimeouts {
     this.request = const Duration(seconds: 3),
     this.metadata = const Duration(milliseconds: 1500),
     this.total = const Duration(seconds: 5),
+    this.avatars = const Duration(milliseconds: 300),
   });
 
   /// Longest one HTTP request to a relay may take, including its body.
@@ -227,6 +228,12 @@ class PushWakeTimeouts {
   /// community list included. At this point it returns what it has, after a
   /// short grace for claims already running.
   final Duration total;
+
+  /// Longest a community's read of its saved avatars may take, cut to what
+  /// is left of [total]. Short, so slow storage costs only the pictures: the
+  /// notifications still return well before the native handler's generic
+  /// alert, and a wake that joined the run still gets its pass.
+  final Duration avatars;
 }
 
 /// Reads the configured communities and returns every eligible message not
@@ -712,13 +719,17 @@ Future<void> _resolveCommunity(
           sender: senders[n.eventId],
           avatar: avatar,
         );
-    // The names are recorded first, so a slow cache read can't cost them:
-    // a wake that ends during the read returns them with letters.
+    // The names are recorded, and the community counts as read, before the
+    // avatars: a wake that ends during the read returns them with letters,
+    // and reports the community complete.
     run.claimed[community.id] = [for (final n in kept) named(n, null)];
-    // Avatars are only read from the cache, newest sender first, and only in
-    // the time left, so a picture never holds a notification up.
+    if (complete) run.done.add(community.id);
+    // Avatars are only read from the cache, newest sender first, and for at
+    // most [PushWakeTimeouts.avatars], so a picture never holds a
+    // notification up.
     Map<String, Uint8List>? thumbnails;
-    final left = run.remaining(timeouts);
+    final remaining = run.remaining(timeouts);
+    final left = remaining < timeouts.avatars ? remaining : timeouts.avatars;
     if (avatars != null &&
         pictures.isNotEmpty &&
         !run.expired(timeouts) &&
@@ -741,9 +752,6 @@ Future<void> _resolveCommunity(
       for (final n in kept) named(n, thumbnails?[senders[n.eventId]]),
     ]);
     run.claimed.remove(community.id);
-    // A wake cut short leaves the community unfinished, so it is reported as
-    // incomplete and the next wake looks again.
-    if (complete) run.done.add(community.id);
   }();
   // The wake waits for this without its error, which reaches the community's
   // own handler through the await below, so one community can't discard the

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
 import 'dart:ui' as ui;
@@ -52,11 +53,11 @@ void main() {
     final loaded = await _png(400, 300);
     final writer = PushAvatarWriter(Future.value(avatars));
 
-    await writer.save(picture, loaded);
+    await writer.save(sender: 'friend', picture: picture, image: loaded);
     final file = saved(avatars).single;
     final written = file.lastModifiedSync();
     // Shown again this session, or by another widget: nothing is redone.
-    await writer.save(picture, loaded);
+    await writer.save(sender: 'friend', picture: picture, image: loaded);
     expect(saved(avatars).single.lastModifiedSync(), written);
     expect(await _size(file.readAsBytesSync()), (width: 160, height: 160));
 
@@ -76,13 +77,17 @@ void main() {
       final avatars = fixture.avatarDirectory(relay.community);
       const picture = 'https://cdn.example.org/friend.png';
       final loaded = await _png(80, 80);
-      await PushAvatarWriter(Future.value(avatars)).save(picture, loaded);
+      await PushAvatarWriter(
+        Future.value(avatars),
+      ).save(sender: 'friend', picture: picture, image: loaded);
       final file = saved(avatars).single;
 
       // Still fresh: a new session leaves it alone.
       final fresh = DateTime.now().subtract(const Duration(days: 1));
       file.setLastModifiedSync(fresh);
-      await PushAvatarWriter(Future.value(avatars)).save(picture, loaded);
+      await PushAvatarWriter(
+        Future.value(avatars),
+      ).save(sender: 'friend', picture: picture, image: loaded);
       expect(file.lastModifiedSync(), fresh);
 
       // Expired: the next session saves it again, at its own size.
@@ -91,25 +96,99 @@ void main() {
           PushAvatarCache.defaultMaxAge + const Duration(days: 1),
         ),
       );
-      await PushAvatarWriter(Future.value(avatars)).save(picture, loaded);
+      await PushAvatarWriter(
+        Future.value(avatars),
+      ).save(sender: 'friend', picture: picture, image: loaded);
       expect(file.lastModifiedSync().isAfter(fresh), isTrue);
       expect(await _size(file.readAsBytesSync()), (width: 80, height: 80));
     },
   );
 
-  test('pictures a wake never looks up, and bytes that do not decode, save '
-      'nothing', () async {
+  test('pictures a wake never looks up, the user\'s own, large inline ones '
+      'and bytes that do not decode save nothing', () async {
     final relay = fixture.addCommunity();
     final avatars = fixture.avatarDirectory(relay.community);
-    final writer = PushAvatarWriter(Future.value(avatars));
+    final writer = PushAvatarWriter(Future.value(avatars), self: 'me');
+    final image = await _png(8, 8);
     await writer.save(
-      'https://user:secret@cdn.example.org/a.png',
-      await _png(8, 8),
+      sender: 'friend',
+      picture: 'https://user:secret@cdn.example.org/a.png',
+      image: image,
     );
     await writer.save(
-      'https://cdn.example.org/b.png',
-      Uint8List.fromList([1, 2]),
+      sender: 'friend',
+      picture: 'https://cdn.example.org/b.png',
+      image: Uint8List.fromList([1, 2]),
+    );
+    await writer.save(
+      sender: 'ME',
+      picture: 'https://cdn.example.org/me.png',
+      image: image,
+    );
+    await writer.save(
+      sender: 'friend',
+      picture:
+          'data:image/png;base64,${'A' * PushAvatarWriter.maxInlinePicture}',
+      image: image,
     );
     expect(saved(avatars), isEmpty);
+  });
+
+  test('saves run one at a time from a bounded queue, and a dropped picture '
+      'is queued again on its next load', () async {
+    final relay = fixture.addCommunity();
+    final avatars = fixture.avatarDirectory(relay.community);
+    final opened = Completer<Directory?>();
+    final writer = PushAvatarWriter(opened.future);
+    final image = await _png(8, 8);
+    String picture(int i) => 'https://cdn.example.org/$i.png';
+    final queued = [
+      for (var i = 0; i <= PushAvatarWriter.maxQueued; i++)
+        writer.save(sender: 'friend', picture: picture(i), image: image),
+    ];
+    opened.complete(avatars);
+    await Future.wait(queued);
+    expect(saved(avatars), hasLength(PushAvatarWriter.maxQueued));
+
+    // The one the full queue dropped saves on its next load.
+    await writer.save(
+      sender: 'friend',
+      picture: picture(PushAvatarWriter.maxQueued),
+      image: image,
+    );
+    expect(saved(avatars), hasLength(PushAvatarWriter.maxQueued + 1));
+  });
+
+  test('a wake still shows an avatar saved more than a week ago', () async {
+    final relay = fixture.addCommunity();
+    final cache = PushAvatarCache(fixture.avatarDirectory(relay.community));
+    final thumb = Uint8List.fromList([1]);
+    await cache.write('old', thumb);
+    final saveTime = DateTime.now().subtract(PushAvatarCache.defaultMaxAge * 2);
+    saved(cache.directory).single.setLastModifiedSync(saveTime);
+    // The app would save it again, but until then a wake reads it.
+    expect(await cache.isFresh('old'), isFalse);
+    expect(await cache.read('old'), thumb);
+  });
+
+  test('the cache keeps the avatars shown most recently', () async {
+    final relay = fixture.addCommunity();
+    final directory = fixture.avatarDirectory(relay.community);
+    final cache = PushAvatarCache(directory, maxFiles: 2);
+    final thumb = Uint8List.fromList([1]);
+    await cache.write('first', thumb);
+    await cache.write('second', thumb);
+    final saveTime = DateTime.now().subtract(const Duration(days: 1));
+    for (final file in saved(directory)) {
+      file
+        ..setLastModifiedSync(saveTime)
+        ..setLastAccessedSync(saveTime);
+    }
+    // Shown again since, so it outlasts a save shown less recently.
+    expect(await cache.isFresh('first'), isTrue);
+    await cache.write('third', thumb);
+    expect(await cache.read('first'), thumb);
+    expect(await cache.read('third'), thumb);
+    expect(await cache.read('second'), isNull);
   });
 }

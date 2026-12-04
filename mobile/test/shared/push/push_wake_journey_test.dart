@@ -509,33 +509,61 @@ void main() {
       expect(avatarOf(result, 'Stranger'), isNull);
     });
 
-    test('slow storage costs the avatars, never the names', () async {
-      final relay = fixture.addCommunity();
-      final dm = relay.dmChannel();
-      final picture = 'data:image/png;base64,${base64.encode(bytes('png'))}';
-      final friend = relay.person('Friend', picture: picture);
-      await PushAvatarCache(
-        fixture.avatarDirectory(relay.community),
-      ).write(picture, bytes('thumb:png'));
-      relay.message(dm, friend, 'one');
+    test(
+      'slow storage costs the avatars, never the names or the time',
+      () async {
+        final relay = fixture.addCommunity();
+        final dm = relay.dmChannel();
+        final picture = 'data:image/png;base64,${base64.encode(bytes('png'))}';
+        final friend = relay.person('Friend', picture: picture);
+        await PushAvatarCache(
+          fixture.avatarDirectory(relay.community),
+        ).write(picture, bytes('thumb:png'));
+        relay.message(dm, friend, 'one');
 
-      // The cache can't be read before the wake's budget ends, so the
-      // notification goes out named, with the letter, and the community
-      // counts as read.
-      final held = fixture.cacheHold = Completer<void>();
-      final result = await fixture.wake(
-        timeouts: const PushWakeTimeouts(total: Duration(seconds: 1)),
-      );
-      expect(result.notifications.single.title, 'Friend');
-      expect(avatarOf(result, 'Friend'), isNull);
-      expect(result.failedCommunityIds, isEmpty);
-      held.complete();
-      fixture.cacheHold = null;
+        // The cache never answers, so the notification goes out named, with
+        // the letter, once the short avatar read gives up, long before the
+        // wake's budget, and the community counts as read.
+        final held = fixture.cacheHold = Completer<void>();
+        const timeouts = PushWakeTimeouts(avatars: Duration(milliseconds: 20));
+        final clock = Stopwatch()..start();
+        final result = await fixture.wake(timeouts: timeouts);
+        expect(clock.elapsed, lessThan(const Duration(seconds: 1)));
+        expect(held.isCompleted, isFalse);
+        expect(result.notifications.single.title, 'Friend');
+        expect(avatarOf(result, 'Friend'), isNull);
+        expect(result.failedCommunityIds, isEmpty);
 
-      // Read in time, the same cache gives the next notification its avatar.
-      relay.message(dm, friend, 'two');
-      expect(avatarOf(await fixture.wake(), 'Friend'), 'thumb:png');
-    });
+        // A wake that joins the run while the read is held still gets its
+        // pass, so its message is not left for a later push.
+        final runner = PushWakeRunner(
+          (budget) => fixture.wake(
+            timeouts: PushWakeTimeouts(
+              total: budget,
+              avatars: timeouts.avatars,
+            ),
+          ),
+        );
+        relay.message(dm, friend, 'two');
+        final reads = fixture.cacheReads;
+        final first = runner.wake();
+        while (fixture.cacheReads == reads) {
+          await Future<void>.delayed(Duration.zero);
+        }
+        final three = relay.message(dm, friend, 'three');
+        final joined = await runner.wake();
+        expect(await first, same(joined));
+        expect(joined.notifications.map((n) => n.body), ['three', 'two']);
+        expect(joined.incomplete, isFalse);
+        expect(three.id, joined.notifications.first.eventId);
+        held.complete();
+        fixture.cacheHold = null;
+
+        // Read in time, the same cache gives the next notification its avatar.
+        relay.message(dm, friend, 'four');
+        expect(avatarOf(await fixture.wake(), 'Friend'), 'thumb:png');
+      },
+    );
   });
 
   test('a direct message does not wait for the relay key', () async {

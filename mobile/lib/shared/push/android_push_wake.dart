@@ -41,17 +41,18 @@ Duration? wakeRemaining(Object? arguments) {
 /// tells the handler to post nothing for it.
 const joinedWake = <String, Object?>{'joined': true};
 
-/// Each sender's avatar is sent once, in `avatars`, and each of their
-/// notifications names it by `avatarKey`, so the handler decodes it once.
+/// Each notification with a sender names them by `senderKey`, scoped to the
+/// community, and each sender's avatar is sent once, in `avatars` under that
+/// key, so the handler keeps same-named senders apart and decodes an avatar
+/// once.
 Map<String, Object?> pushWakeChannelPayload(PushWakeResult result) {
   final avatars = <String, Uint8List>{};
-  String? avatarKey(PushWakeNotification notification) {
-    final avatar = notification.avatar;
+  String? senderKey(PushWakeNotification notification) {
     final sender = notification.sender;
-    if (avatar == null || sender == null) return null;
-    // Each community has its own cache, so its own key.
+    if (sender == null) return null;
     final key = '${notification.target.communityId}:$sender';
-    avatars[key] = avatar;
+    final avatar = notification.avatar;
+    if (avatar != null) avatars[key] = avatar;
     return key;
   }
 
@@ -66,7 +67,7 @@ Map<String, Object?> pushWakeChannelPayload(PushWakeResult result) {
         'conversationTitle': ?notification.conversationTitle,
         'category': notification.category.name,
         'target': notification.target.toMap(),
-        'avatarKey': ?avatarKey(notification),
+        'senderKey': ?senderKey(notification),
       },
   ];
   return {

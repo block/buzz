@@ -1,7 +1,9 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
+import 'package:buzz/shared/push/push_avatar_cache.dart';
 import 'package:buzz/shared/push/push_avatar_writer.dart';
 import 'package:buzz/shared/relay/media_auth.dart';
 import 'package:buzz/shared/relay/media_image.dart';
@@ -576,8 +578,8 @@ void main() {
     expect(rebuiltMemory.bytes, same(firstMemory.bytes));
   });
 
-  testWidgets('an avatar shown on Android is saved for notifications from '
-      'the bytes it loaded, with no other request', (tester) async {
+  testWidgets('a sender\'s avatar shown on Android is saved for notifications '
+      'from the bytes it loaded, with no other request', (tester) async {
     const relay = 'https://relay.example';
     const url = 'https://cdn.example.org/friend.png';
     final directory = (await tester.runAsync(
@@ -589,6 +591,7 @@ void main() {
       requested.add(request.url.toString());
       return http.Response.bytes(_pngBytes, 200);
     });
+    final writer = _RecordingWriter(Future.value(directory));
     await tester.pumpWidget(
       ProviderScope(
         overrides: [
@@ -596,9 +599,7 @@ void main() {
             MediaGetAuthService(baseUrl: relay, nsec: null),
           ),
           mediaHttpClientProvider.overrideWithValue(client),
-          pushAvatarWriterProvider.overrideWithValue(
-            PushAvatarWriter(Future.value(directory)),
-          ),
+          pushAvatarWriterProvider.overrideWithValue(writer),
         ],
         child: MaterialApp(
           home: Column(
@@ -609,24 +610,59 @@ void main() {
                   imageUrl: url,
                   radius: radius,
                   fallback: const Text('R'),
+                  notificationSender: 'friend',
                 ),
+              // Not a sender: shown, never saved.
+              AvatarImage(
+                imageUrl: 'https://cdn.example.org/icon.png',
+                radius: 16,
+                fallback: const Text('C'),
+              ),
             ],
           ),
         ),
       ),
     );
-    for (var i = 0; i < 6; i++) {
+    // Both sizes' loads decode, each reporting its bytes once, and the saves
+    // they queued finish. The writer runs in the test's zone, so it is pumped
+    // until then rather than awaited.
+    var saved = false;
+    for (var i = 0; i < 200 && !saved; i++) {
+      if (writer.saves.length == 2 && writer.done == 2) saved = true;
       await tester.runAsync(
-        () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        () => Future<void>.delayed(const Duration(milliseconds: 1)),
       );
       await tester.pump();
     }
+    expect(saved, isTrue);
 
-    // Two sizes share one download, and saving it requests nothing more.
-    expect(requested, [url]);
-    final saved = (await tester.runAsync(
-      () => directory.list().where((entry) => entry is File).toList(),
-    ))!;
-    expect(saved, hasLength(1));
+    // Two sizes share one download, and saving requests nothing more.
+    expect(requested..sort(), [url, 'https://cdn.example.org/icon.png']);
+    expect(writer.pictures, [url, url]);
+    final thumbnail = await tester.runAsync(
+      () => PushAvatarCache(directory).read(pushAvatarCacheKey(url)!),
+    );
+    expect(thumbnail, isNotNull);
+    expect(thumbnail!.sublist(1, 4), 'PNG'.codeUnits);
   });
+}
+
+class _RecordingWriter extends PushAvatarWriter {
+  _RecordingWriter(super.directory);
+
+  final saves = <Future<void>>[];
+  final pictures = <String>[];
+  var done = 0;
+
+  @override
+  Future<void> save({
+    required String sender,
+    required String picture,
+    required Uint8List image,
+  }) {
+    pictures.add(picture);
+    final save = super.save(sender: sender, picture: picture, image: image);
+    saves.add(save.whenComplete(() => done++));
+    return save;
+  }
 }

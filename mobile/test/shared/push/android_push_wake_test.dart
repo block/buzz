@@ -23,6 +23,35 @@ void main() {
   tearDown(() => directory.deleteSync(recursive: true));
 
   group('the wake the native handler receives', () {
+    test('keeps two senders with one name apart', () async {
+      final relay = fixture.addCommunity();
+      final room = relay.channel();
+      final picture =
+          'data:image/png;base64,${base64.encode(utf8.encode('png'))}';
+      final pictured = relay.person('Alex', picture: picture);
+      final other = relay.person('Alex');
+      final avatar = Uint8List.fromList(utf8.encode('thumb:png'));
+      await PushAvatarCache(
+        fixture.avatarDirectory(relay.community),
+      ).write(picture, avatar);
+      relay.message(room, pictured, 'one', mention: relay.me);
+      relay.message(room, other, 'two', mention: relay.me);
+
+      final payload = await PushWakeChannelHandler(
+        PushWakeRunner((_) => fixture.wake()),
+      ).wake();
+
+      final keys = {
+        for (final n in payload['notifications']! as List)
+          (n as Map)['body']: n['senderKey'],
+      };
+      expect(keys, {
+        'one': '${relay.communityId}:${pictured.pubkey}',
+        'two': '${relay.communityId}:${other.pubkey}',
+      });
+      expect(payload['avatars'], {keys['one']: avatar});
+    });
+
     test('carries each notification with where its tap leads', () async {
       final relay = fixture.addCommunity();
       final room = relay.channel();
@@ -45,8 +74,8 @@ void main() {
       final payload = await handler.wake();
 
       expect(payload['incomplete'], isFalse);
-      final avatarKey = '${relay.communityId}:${friend.pubkey}';
-      expect(payload['avatars'], {avatarKey: avatar});
+      final senderKey = '${relay.communityId}:${friend.pubkey}';
+      expect(payload['avatars'], {senderKey: avatar});
       expect(payload['notifications'], [
         {
           'eventId': direct.id,
@@ -60,7 +89,7 @@ void main() {
             'channelId': dm.id,
             'eventId': direct.id,
           },
-          'avatarKey': avatarKey,
+          'senderKey': senderKey,
         },
         {
           'eventId': mention.id,
@@ -75,7 +104,7 @@ void main() {
             'channelId': room.id,
             'eventId': mention.id,
           },
-          'avatarKey': avatarKey,
+          'senderKey': senderKey,
         },
       ]);
     });

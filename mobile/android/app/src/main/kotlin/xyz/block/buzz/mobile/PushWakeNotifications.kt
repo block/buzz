@@ -69,11 +69,12 @@ internal data class WakeNotification(
     val category: WakeCategory,
     val target: Map<String, String>,
     /**
-     * Which of the result's avatars is the sender's, or null for the letter
-     * placeholder. Dart sends each sender's avatar once, however many of their
-     * messages it found.
+     * The sender, scoped to their community, or null when the wake has none.
+     * It keys the sender's `Person`, so two senders with one display name stay
+     * apart, and names their avatar among the result's, which Dart sends once
+     * per sender however many of their messages it found.
      */
-    val avatarKey: String? = null,
+    val senderKey: String? = null,
 ) {
     companion object {
         fun fromDart(value: Any?): WakeNotification {
@@ -93,7 +94,7 @@ internal data class WakeNotification(
                 target = target.entries.associate { (key, value) ->
                     key as String to value as String
                 },
-                avatarKey = map["avatarKey"] as? String,
+                senderKey = map["senderKey"] as? String,
             )
         }
     }
@@ -113,7 +114,6 @@ internal class WakeNotifier(private val context: Context) {
         private const val GENERIC_ID = 2
         private const val GENERIC_TAG = "generic"
         private const val EVENT_ID_EXTRA = "eventId"
-        private const val AVATAR_KEY_EXTRA = "avatarKey"
         private const val LOST_EXTRA = "xyz.block.buzz.mobile.lost"
 
         private fun conversationTag(conversationId: String) = "conversation:$conversationId"
@@ -147,7 +147,7 @@ internal class WakeNotifier(private val context: Context) {
 
     /**
      * Posts each conversation's messages, added to what its notification
-     * already shows, with the senders' [avatars] (PNGs by avatar key). [silent]
+     * already shows, with the senders' [avatars] (PNGs by sender key). [silent]
      * keeps them from alerting, for a result that replaces the generic
      * notification, which already did.
      */
@@ -181,10 +181,7 @@ internal class WakeNotifier(private val context: Context) {
             val shown = retained.mapNotNull { it.extras.getString(EVENT_ID_EXTRA) }.toSet()
             val added = oldestFirst.filter { it.eventId !in shown }.map { message ->
                 NotificationCompat.MessagingStyle.Message(message.body, message.createdAtMillis, sender(message))
-                    .also {
-                        it.extras.putString(EVENT_ID_EXTRA, message.eventId)
-                        message.avatarKey?.let { key -> it.extras.putString(AVATAR_KEY_EXTRA, key) }
-                    }
+                    .also { it.extras.putString(EVENT_ID_EXTRA, message.eventId) }
             }
             for (message in withRunIcons(retained + added, ::icon)) style.addMessage(message)
             val tap = PendingIntent.getActivity(
@@ -212,18 +209,20 @@ internal class WakeNotifier(private val context: Context) {
     }
 
     /**
-     * The message's sender, with their avatar as its icon. An avatar that
-     * didn't decode leaves the letter, since the notification must post.
+     * The message's sender, keyed by their sender key, else by the title. Its
+     * icon is set by [withRunIcons].
      */
     private fun sender(message: WakeNotification): Person =
-        Person.Builder().setName(message.title).setKey(message.title).build()
+        Person.Builder().setName(message.title).setKey(message.senderKey ?: message.title).build()
 
     /**
      * [messages] with one icon on the first message of each run of messages
      * from one sender, the one Android draws for the run, and none on the
      * rest, so an update doesn't parcel an icon per retained message. The
-     * icon is the sender's newest: from this post's avatars ([icon], by avatar
-     * key), else the one an earlier post gave them. A conversation that began
+     * icon is the sender's newest: from this post's avatars ([icon], by
+     * person key), else the one an earlier post gave them, even on a message
+     * the style no longer keeps. An avatar that doesn't decode leaves the
+     * letter, since the notification must post. A conversation that began
      * with the sender's letter carries their avatar once one arrives, though
      * SystemUI on Android 17 keeps drawing the letter it drew first.
      */
@@ -231,15 +230,19 @@ internal class WakeNotifier(private val context: Context) {
         messages: List<NotificationCompat.MessagingStyle.Message>,
         icon: (String) -> IconCompat?,
     ): List<NotificationCompat.MessagingStyle.Message> {
-        // Only the newest are kept, as the style itself would.
-        val kept = messages.takeLast(NotificationCompat.MessagingStyle.MAXIMUM_RETAINED_MESSAGES)
-        // Runs and icons go by the sender's person key; the newest icon wins.
+        // Runs and icons go by the sender's person key. Icons are collected
+        // before trimming, so a run whose first message is dropped keeps its
+        // icon, and this post's avatar wins over an earlier one.
         val icons = mutableMapOf<String, IconCompat>()
-        for (message in kept) {
+        for (message in messages) {
             val sender = message.person?.key ?: continue
             message.person?.icon?.let { icons[sender] = it }
-            message.extras.getString(AVATAR_KEY_EXTRA)?.let(icon)?.let { icons[sender] = it }
         }
+        for (sender in messages.mapNotNull { it.person?.key }.toSet()) {
+            icon(sender)?.let { icons[sender] = it }
+        }
+        // Only the newest are kept, as the style itself would.
+        val kept = messages.takeLast(NotificationCompat.MessagingStyle.MAXIMUM_RETAINED_MESSAGES)
         return kept.mapIndexed { index, message ->
             val person = message.person ?: return@mapIndexed message
             val first = index == 0 || kept[index - 1].person?.key != person.key
