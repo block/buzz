@@ -591,6 +591,9 @@ fn map_relay_admin_error(error: super::relay_admin::RelayAdminError) -> IngestEr
             IngestError::AuthFailed("blocked: you are banned from this community".to_string()),
         ),
         RelayAdminError::Rejected(reason) => IngestError::Rejected(format!("invalid: {reason}")),
+        RelayAdminError::GrantWriteFailed => {
+            IngestError::Internal("error: failed to set grant".to_string())
+        }
         // Only the restriction lookup produces this arm.
         RelayAdminError::Internal(reason) => IngestError::ban(
             BanRefusal::Unavailable,
