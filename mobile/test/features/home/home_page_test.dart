@@ -393,7 +393,7 @@ void main() {
     variant: TargetPlatformVariant.only(TargetPlatform.iOS),
   );
 
-  testWidgets('folded Duo reaches community settings through the Home row', (
+  testWidgets('folded Duo keeps the community menu in the Messages header', (
     tester,
   ) async {
     tester.view.devicePixelRatio = 1;
@@ -402,22 +402,33 @@ void main() {
     tester.view.padding = tester.view.viewPadding;
     addTearDown(tester.view.reset);
     await pumpMessages(tester, await buildHome());
-    await tester.tap(find.widgetWithText(ListTile, 'Home'));
-    await tester.pumpAndSettle();
-    final bar = tester.widget<FrostedAppBar>(
-      find.descendant(
-        of: find.byType(CatchUpPage),
-        matching: find.byType(FrostedAppBar),
+    final menu = tester.widget<IosMessageCreateButton>(
+      find.byWidgetPredicate(
+        (widget) =>
+            widget is IosMessageCreateButton &&
+            widget.accessibilityLabel == 'Community menu',
       ),
     );
-    final menu = bar.nativeActions!.singleWhere(
-      (action) => action.label == 'Community menu',
-    );
     expect(
-      menu.children.map((action) => action.label),
+      menu.actions.map((action) => action.label),
       containsAll(['Switch community', 'Agents', 'Settings']),
     );
-    menu.children
+    // The pushed Home leaves the menu to Messages, so it never goes stale.
+    await tester.tap(find.widgetWithText(ListTile, 'Home'));
+    await tester.pumpAndSettle();
+    expect(
+      tester
+          .widget<FrostedAppBar>(
+            find.descendant(
+              of: find.byType(CatchUpPage),
+              matching: find.byType(FrostedAppBar),
+            ),
+          )
+          .nativeActions!
+          .where((action) => action.label == 'Community menu'),
+      isEmpty,
+    );
+    menu.actions
         .singleWhere((action) => action.label == 'Settings')
         .onPressed!();
     await tester.pumpAndSettle();

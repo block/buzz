@@ -187,7 +187,10 @@ class HomePage extends HookConsumerWidget {
       communityIcon: communityIcon,
       communityRelay: community?.relayUrl,
       communityAvatarKey: strip != null && !wide ? null : homeCommunityAvatar,
-      communityActions: communityActions(() => communitySwitcher.value?.call()),
+      // A folded Duo pushes Home over Messages, whose header owns this menu.
+      communityActions: strip != null && !wide
+          ? const []
+          : communityActions(() => communitySwitcher.value?.call()),
     );
     Widget buildMessages() {
       final solo = mePageBuilder?.call(context, newChat, newWorkspace);
@@ -195,11 +198,10 @@ class HomePage extends HookConsumerWidget {
         onSearch: openSearch,
         settingsPageBuilder: settingsPageBuilder,
         communitySwitcherAction: communitySwitcher,
-        // A folded Duo never shows Home, so its landing measures the
-        // Messages header menu below.
-        communityAvatarDestination: strip != null && !wide
-            ? null
-            : homeCommunityAvatar,
+        // Land on Home's avatar only while Home is showing. A folded Duo
+        // measures the Messages header menu below; Messages elsewhere has
+        // no community avatar, so its landing waits for the list instead.
+        communityAvatarDestination: homeSelected ? homeCommunityAvatar : null,
         messagesActionsBuilder: (openSwitcher, avatarKey) {
           return [
             _NativeControlsGate(

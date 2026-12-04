@@ -51,6 +51,42 @@ void _unreadReadinessCases() {
     },
   );
   test(
+    'recap watermark needs the mute state and read time its window used',
+    () async {
+      final session = _FakeRelaySession(
+        memberships: [_membership(_channelA, 'me')],
+        metadata: [_meta(id: _channelA, name: 'Alpha')],
+      );
+      final mutes = _TestMutes(initiallyMuted: {_channelA});
+      final container = _buildContainer(
+        session: session,
+        mutes: mutes,
+        overrides: [readStateProvider.overrideWith(_ReadyReadState.new)],
+      );
+      addTearDown(container.dispose);
+      final notifier = container.read(channelsProvider.notifier);
+      final readState =
+          container.read(readStateProvider.notifier) as _ReadyReadState;
+      readState.read({_channelA: 500});
+      await container.read(channelsProvider.future);
+      await notifier.waitForUnreadCatchUp();
+      expect(notifier.hasCompleteUnreadWindow(_channelA), isTrue);
+
+      // Unmuting exposes older backlog the muted window never asked for.
+      mutes.unmute();
+      expect(notifier.hasCompleteUnreadWindow(_channelA), isFalse);
+      await notifier.refresh();
+      await notifier.waitForUnreadCatchUp();
+      expect(notifier.hasCompleteUnreadWindow(_channelA), isTrue);
+
+      // So does a read time that moved back: the window starts after it.
+      readState.read({_channelA: 100});
+      expect(notifier.hasCompleteUnreadWindow(_channelA), isFalse);
+      readState.read({_channelA: 900});
+      expect(notifier.hasCompleteUnreadWindow(_channelA), isTrue);
+    },
+  );
+  test(
     'retired unread completion cannot overwrite destination settlement',
     () async {
       final session = _FakeRelaySession(

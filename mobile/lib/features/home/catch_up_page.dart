@@ -99,20 +99,24 @@ class CatchUpPage extends HookConsumerWidget {
         : 'Hey, ${name.split(RegExp(r'\s+')).first}';
     // While hidden, hold what Home last showed instead of rebuilding for
     // each post that arrives, and catch up when it shows again.
-    final (digest, total, ready, incomplete) = _useWhileVisible(visible, () {
-      final ready = ref.watch(catchUpCountReadyProvider);
-      return (
-        ref.watch(_feedLayoutProvider).rows,
-        ref.watch(catchUpCountProvider),
-        ready,
-        !ready && ref.watch(catchUpIncompleteProvider),
-      );
-    });
+    final (digest, total, ready, incomplete) = _useWhileVisible(
+      visible,
+      (const <_FeedRow>[], 0, false, false),
+      () {
+        final ready = ref.watch(catchUpCountReadyProvider);
+        return (
+          ref.watch(_feedLayoutProvider).rows,
+          ref.watch(catchUpCountProvider),
+          ready,
+          !ready && ref.watch(catchUpIncompleteProvider),
+        );
+      },
+    );
     final dataPending =
         viewer != null && digest.isEmpty && !ready && !incomplete;
     final phraseIndex = useState(0);
     final hasShownLoader = useRef(false);
-    if (dataPending) hasShownLoader.value = true;
+    if (dataPending && visible) hasShownLoader.value = true;
     final sessionStatus = ref.watch(
       relaySessionProvider.select((s) => s.status),
     );
@@ -635,11 +639,12 @@ class CatchUpPage extends HookConsumerWidget {
 }
 
 /// Reads through [read] while [visible], and otherwise returns the last
-/// value read without watching anything, so hidden Home does no work.
-T _useWhileVisible<T>(bool visible, T Function() read) {
-  final held = useRef<(T,)?>(null);
-  if (visible || held.value == null) held.value = (read(),);
-  return held.value!.$1;
+/// value read, or [initial] before Home first shows, without watching
+/// anything, so hidden Home does no work.
+T _useWhileVisible<T>(bool visible, T initial, T Function() read) {
+  final held = useRef(initial);
+  if (visible) held.value = read();
+  return held.value;
 }
 
 class _HomeVisibility extends InheritedWidget {

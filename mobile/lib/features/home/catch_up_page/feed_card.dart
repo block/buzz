@@ -161,9 +161,11 @@ class _FeedCard extends HookConsumerWidget {
                 agentOwners: authority.owners,
                 relayPubkey: authority.relayKey,
               );
-              final selected =
-                  timeline.where((m) => m.id == message.id).firstOrNull ??
-                  message;
+              final selected = timeline
+                  .where((m) => m.id == message.id)
+                  .firstOrNull;
+              // A deletion already in the channel cache drops the target.
+              if (selected == null) return;
               final reactions = ref.read(
                 catchUpReactionsProvider((
                   channelId: channelId,
@@ -189,10 +191,7 @@ class _FeedCard extends HookConsumerWidget {
                 isMember: channel?.isMember ?? false,
                 isArchived: channel?.isArchived ?? false,
                 reactions: reactions,
-                allMessages: [
-                  ...timeline,
-                  if (!timeline.any((m) => m.id == message.id)) selected,
-                ],
+                allMessages: timeline,
               );
             },
             selected: selected.value == message.id,

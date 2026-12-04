@@ -272,6 +272,71 @@ void _reviewRegressionTests() {
     expect(built, isNot(contains(unchanged)));
     expect(built, isNot(contains(page)));
   });
+  testWidgets('a post arriving while Home is hidden waits for its return', (
+    tester,
+  ) async {
+    await tester.binding.setSurfaceSize(const Size(500, 4000));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final shown = ValueNotifier(true);
+    addTearDown(shown.dispose);
+    await _openHome(
+      tester,
+      page: ValueListenableBuilder(
+        valueListenable: shown,
+        builder: (_, visible, _) => IndexedStack(
+          index: visible ? 0 : 1,
+          children: [
+            CatchUpPage(visible: visible),
+            const SizedBox(),
+          ],
+        ),
+      ),
+    );
+    final container = ProviderScope.containerOf(
+      tester.element(find.byType(CatchUpPage)),
+      listen: false,
+    );
+    shown.value = false;
+    await tester.pumpAndSettle();
+    final home = find.descendant(
+      of: find.byType(CatchUpPage, skipOffstage: false),
+      matching: find.byWidgetPredicate((_) => true, skipOffstage: false),
+    );
+    final hidden = tester.elementList(home).toSet();
+    final built = <Element>{};
+    final previous = debugOnRebuildDirtyWidget;
+    debugOnRebuildDirtyWidget = (element, _) => built.add(element);
+    try {
+      (container.read(channelsProvider.notifier) as _Channels).deliver(
+        ObservedUnreadEvent(
+          id: 'next',
+          createdAt: 102,
+          rootId: null,
+          highPriority: false,
+          countsTowardBadge: false,
+          recapEvent: const NostrEvent(
+            id: 'next',
+            createdAt: 102,
+            pubkey: 'another',
+            kind: 9,
+            tags: [
+              ['h', 'Walkthrough prep'],
+            ],
+            content: 'Next message',
+            sig: '',
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+    } finally {
+      debugOnRebuildDirtyWidget = previous;
+    }
+    expect(built.intersection(hidden), isEmpty);
+    expect(find.text('Next message', skipOffstage: false), findsNothing);
+    shown.value = true;
+    await tester.pumpAndSettle();
+    expect(find.text('Next message'), findsOneWidget);
+  });
   for (final (ready, complete) in [
     (true, true),
     (true, false),

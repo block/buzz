@@ -13,6 +13,7 @@ import '../emoji/emoji_avatar.dart';
 import '../emoji/native_emoji_glyph.dart';
 import '../relay/relay.dart';
 import 'avatar_shape.dart';
+import 'pause_when_hidden.dart';
 
 part 'avatar_image_native.dart';
 
@@ -165,10 +166,12 @@ class _AvatarImageContentState extends ConsumerState<AvatarImageContent> {
   }
 
   Widget _rasterImage({required Uint8List bytes, required Widget fallback}) {
-    return Image.memory(
-      bytes,
-      fit: widget.fit,
-      errorBuilder: (_, _, _) => fallback,
+    return PauseWhenHidden(
+      child: Image.memory(
+        bytes,
+        fit: widget.fit,
+        errorBuilder: (_, _, _) => fallback,
+      ),
     );
   }
 }
