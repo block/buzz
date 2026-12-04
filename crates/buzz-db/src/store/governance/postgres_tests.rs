@@ -298,7 +298,7 @@ async fn membership_and_delegation_independently_authorize_repo_documents() {
     }
     // Removing membership leaves only delegation, capped by the owner.
     f.role(f.channel, &f.agent, None).await;
-    let manage = f.only("manage", Some(&repo), 600).await;
+    f.only("manage", Some(&repo), 600).await;
     f.check(false, false, "owner absent").await;
     f.role(f.channel, &f.owner, Some("guest")).await;
     f.check(true, false, "owner guest").await;
@@ -307,7 +307,9 @@ async fn membership_and_delegation_independently_authorize_repo_documents() {
     f.check(true, false, "read grant").await;
     f.only("push", Some(&repo), 600).await;
     f.check(true, false, "push grant").await;
-    f.only("manage", Some(&repo), 600).await;
+    // The cap is this grant's own expiry: an earlier grant's can differ by a
+    // second when the clock crosses a boundary between the two inserts.
+    let manage = f.only("manage", Some(&repo), 600).await;
     f.check(true, true, "manage grant").await;
     assert_eq!(
         f.prepare(false).await.expect("delegated rules").valid_until,
