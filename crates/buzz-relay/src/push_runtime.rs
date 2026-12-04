@@ -144,7 +144,7 @@ async fn load_match_context(
 ) -> anyhow::Result<MatchContext> {
     let leases = state
         .db
-        .active_push_match_leases(Scope::Home(batch.community))
+        .active_push_match_leases(Scope::Community(batch.community))
         .await?;
     let mut channels: Vec<uuid::Uuid> = batch
         .jobs
@@ -260,7 +260,7 @@ async fn process_match_batch(state: &AppState, batch: buzz_db::push::ClaimedMatc
     // (the outbox dedup key absorbs any wakes that did commit elsewhere).
     match state
         .db
-        .enqueue_push_wakes(Scope::Home(community), &wakes)
+        .enqueue_push_wakes(Scope::Community(community), &wakes)
         .await
     {
         Ok(outcomes) => {
@@ -584,7 +584,11 @@ async fn deliver_one(
         Ok(buzz_db::push::RevalidateWakeOutcome::Suppressed) => {
             let _ = state
                 .db
-                .fail_push_wake(Scope::Home(claimed.community), claimed.id, claimed.claim_id)
+                .fail_push_wake(
+                    Scope::Community(claimed.community),
+                    claimed.id,
+                    claimed.claim_id,
+                )
                 .await;
             record_delivery("suppressed");
             return;
@@ -609,7 +613,11 @@ async fn deliver_one(
             Ok(false) => {
                 let _ = state
                     .db
-                    .fail_push_wake(Scope::Home(outcome.community), outcome.id, outcome.claim_id)
+                    .fail_push_wake(
+                        Scope::Community(outcome.community),
+                        outcome.id,
+                        outcome.claim_id,
+                    )
                     .await;
                 record_delivery("suppressed");
                 return;
@@ -619,7 +627,7 @@ async fn deliver_one(
                 let _ = state
                     .db
                     .retry_push_wake(
-                        Scope::Home(outcome.community),
+                        Scope::Community(outcome.community),
                         outcome.id,
                         outcome.claim_id,
                         Utc::now() + TimeDelta::seconds(2),
@@ -645,7 +653,11 @@ async fn deliver_one(
         Ok(buzz_db::push::RevalidateWakeOutcome::Suppressed) => {
             let _ = state
                 .db
-                .fail_push_wake(Scope::Home(outcome.community), outcome.id, outcome.claim_id)
+                .fail_push_wake(
+                    Scope::Community(outcome.community),
+                    outcome.id,
+                    outcome.claim_id,
+                )
                 .await;
             record_delivery("suppressed");
             return;
@@ -668,7 +680,11 @@ async fn deliver_one(
             warn!(wake=%outcome.id, %error, "push delivery suppressed by community deletion fence");
             let _ = state
                 .db
-                .fail_push_wake(Scope::Home(outcome.community), outcome.id, outcome.claim_id)
+                .fail_push_wake(
+                    Scope::Community(outcome.community),
+                    outcome.id,
+                    outcome.claim_id,
+                )
                 .await;
             record_delivery("suppressed");
             return;
@@ -720,7 +736,7 @@ async fn deliver_one(
                 let _ = state
                     .db
                     .complete_push_wake(
-                        Scope::Home(outcome.community),
+                        Scope::Community(outcome.community),
                         outcome.id,
                         outcome.claim_id,
                     )
@@ -730,7 +746,11 @@ async fn deliver_one(
             _ => {
                 let _ = state
                     .db
-                    .fail_push_wake(Scope::Home(outcome.community), outcome.id, outcome.claim_id)
+                    .fail_push_wake(
+                        Scope::Community(outcome.community),
+                        outcome.id,
+                        outcome.claim_id,
+                    )
                     .await;
                 record_delivery("failed");
             }
@@ -755,7 +775,11 @@ async fn deliver_one(
             }
             let _ = state
                 .db
-                .fail_push_wake(Scope::Home(outcome.community), outcome.id, outcome.claim_id)
+                .fail_push_wake(
+                    Scope::Community(outcome.community),
+                    outcome.id,
+                    outcome.claim_id,
+                )
                 .await;
             record_delivery("invalid_endpoint");
         }
@@ -781,7 +805,11 @@ async fn deliver_one(
         Ok(r) if r.status() == reqwest::StatusCode::NOT_FOUND && outcome.attempt > 1 => {
             let _ = state
                 .db
-                .complete_push_wake(Scope::Home(outcome.community), outcome.id, outcome.claim_id)
+                .complete_push_wake(
+                    Scope::Community(outcome.community),
+                    outcome.id,
+                    outcome.claim_id,
+                )
                 .await;
             record_delivery("replay_terminal");
         }
@@ -791,7 +819,11 @@ async fn deliver_one(
         _ => {
             let _ = state
                 .db
-                .fail_push_wake(Scope::Home(outcome.community), outcome.id, outcome.claim_id)
+                .fail_push_wake(
+                    Scope::Community(outcome.community),
+                    outcome.id,
+                    outcome.claim_id,
+                )
                 .await;
             record_delivery("failed");
         }
@@ -847,7 +879,7 @@ async fn retry_or_fail(
     if wake.attempt >= MAX_ATTEMPTS {
         let _ = state
             .db
-            .fail_push_wake(Scope::Home(wake.community), wake.id, wake.claim_id)
+            .fail_push_wake(Scope::Community(wake.community), wake.id, wake.claim_id)
             .await;
         "exhausted"
     } else {
@@ -855,7 +887,7 @@ async fn retry_or_fail(
         let _ = state
             .db
             .retry_push_wake(
-                Scope::Home(wake.community),
+                Scope::Community(wake.community),
                 wake.id,
                 wake.claim_id,
                 Utc::now() + TimeDelta::seconds(secs),

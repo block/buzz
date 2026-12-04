@@ -343,14 +343,14 @@ async fn publish_once(
 }
 
 /// The most specific scope for the channels a request names: the channel
-/// when there is one, the list when there are several, the community home
+/// when there is one, the list when there are several, the whole community
 /// when there are none.
 pub(crate) fn channels_scope(
     community: buzz_core::CommunityId,
     channels: &[Uuid],
 ) -> buzz_db::Scope {
     match channels {
-        [] => buzz_db::Scope::Home(community),
+        [] => buzz_db::Scope::Community(community),
         [channel] => buzz_db::Scope::Channel(community, *channel),
         _ => buzz_db::Scope::Channels(community, channels.to_vec()),
     }
@@ -920,7 +920,7 @@ mod tests {
 
         assert_eq!(
             channels_scope(community, &[]),
-            buzz_db::Scope::Home(community)
+            buzz_db::Scope::Community(community)
         );
         assert_eq!(
             channels_scope(community, &[a]),
@@ -940,7 +940,7 @@ mod tests {
         );
         assert_eq!(
             query_scope(community, &query(&["not-a-uuid".into()])),
-            buzz_db::Scope::Home(community)
+            buzz_db::Scope::Community(community)
         );
         let no_h = ArtifactQuery {
             tags: vec![],
@@ -948,7 +948,7 @@ mod tests {
         };
         assert_eq!(
             query_scope(community, &no_h),
-            buzz_db::Scope::Home(community)
+            buzz_db::Scope::Community(community)
         );
     }
 

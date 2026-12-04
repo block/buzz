@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:io';
 
 import 'package:buzz/features/settings/settings_page.dart';
@@ -11,6 +12,7 @@ import 'package:buzz/shared/diagnostics/diagnostic_reporter.dart';
 import 'package:buzz/shared/hosted/account_identity_store.dart';
 import 'package:buzz/shared/hosted/hosted_environment.dart';
 import 'package:buzz/shared/hosted/hosted_flow_provider.dart';
+import 'package:buzz/shared/outbox/text_outbox_store.dart';
 import 'package:buzz/shared/relay/nostr_models.dart';
 import 'package:buzz/shared/relay/relay_session.dart';
 import 'package:buzz/shared/theme/theme.dart';
@@ -36,7 +38,6 @@ void main() {
       tester.view.devicePixelRatio = 1;
       tester.view.physicalSize = const Size(390, 1600);
       addTearDown(tester.view.reset);
-      FlutterSecureStorage.setMockInitialValues({});
       SharedPreferences.setMockInitialValues({});
       PackageInfo.setMockInitialValues(
         appName: 'Buzz',
@@ -58,6 +59,16 @@ void main() {
         name: 'Other',
         relayUrl: 'wss://other.example.org',
         nsec: otherKeys.nsec,
+      );
+      // Records whether the outbox was fenced when each key was copied.
+      final fencedAtKeyCopy = <bool>[];
+      late TextOutboxStore outbox;
+      FlutterSecureStorage.setMockInitialValues(
+        _ObservedWrites((key) {
+          if (key.startsWith('${AccountIdentityStore.storageKey}_pairing_')) {
+            fencedAtKeyCopy.add(outbox.isRetiring(active.id));
+          }
+        }),
       );
       final storage = CommunityStorage();
       await storage.save(active);
@@ -127,6 +138,9 @@ void main() {
       // show it or be interrupted by its end.
       final sessionAtRemoval = <bool>[];
       final removed = <String>[];
+      // Every community is fenced before the first key is copied, so no
+      // queued send can start while sign-out runs.
+      final fencedAtRemoval = <bool>[];
       late SavedMessageStore cache;
       late SavedMessageTicket signOutInFlight;
       // Revocations stay in flight until the landing has been checked.
@@ -146,6 +160,9 @@ void main() {
             ) async {
               removed.add(community.id);
               sessionAtRemoval.add(hosted?.account.account != null);
+              fencedAtRemoval.add(
+                outbox.isRetiring(active.id) && outbox.isRetiring(other.id),
+              );
               if (community.id == active.id) {
                 signOutInFlight = cache.capture((
                   communityId: active.id,
@@ -170,9 +187,11 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
-      cache = ProviderScope.containerOf(
+      final container = ProviderScope.containerOf(
         tester.element(find.byType(_Root)),
-      ).read(savedMessageStoreProvider);
+      );
+      cache = container.read(savedMessageStoreProvider);
+      outbox = container.read(textOutboxStoreProvider);
       await tester.tap(find.text('Open Settings'));
       await tester.pumpAndSettle();
 
@@ -263,6 +282,9 @@ void main() {
       expect(find.textContaining('Signed in as'), findsNothing);
       // The active community goes last, so nothing switches to the other.
       expect(removed, [other.id, active.id]);
+      expect(fencedAtKeyCopy, [true, true]);
+      expect(fencedAtRemoval, [true, true]);
+      expect(outbox.isRetiring(active.id), isFalse);
       await tester.runAsync(
         () => cache.save(signOutInFlight, [
           _savedMessage(activeKeys.secret),
@@ -336,6 +358,32 @@ class _AccountStorage extends FlutterSecureStorage {
     }
     return super.delete(key: key);
   }
+}
+
+/// Secure storage contents that report each written key.
+class _ObservedWrites extends MapBase<String, String> {
+  _ObservedWrites(this.onWrite);
+
+  final void Function(String key) onWrite;
+  final _values = <String, String>{};
+
+  @override
+  String? operator [](Object? key) => _values[key];
+
+  @override
+  void operator []=(String key, String value) {
+    onWrite(key);
+    _values[key] = value;
+  }
+
+  @override
+  void clear() => _values.clear();
+
+  @override
+  Iterable<String> get keys => _values.keys;
+
+  @override
+  String? remove(Object? key) => _values.remove(key);
 }
 
 /// Swaps in the Sign in landing once the device is signed out, as the app does.
