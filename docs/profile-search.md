@@ -85,3 +85,7 @@ CREATE INDEX CONCURRENTLY idx_nip_fi_profile_heads_names
 
 If the build fails, drop the invalid index and build it again. The migration
 then checks that the index is valid and has this definition.
+
+An operator can also deliver a current issuer assertion to refresh a verified
+name without the device reconnecting; see
+[operator-verified-profiles.md](operator-verified-profiles.md).

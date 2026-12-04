@@ -1692,18 +1692,19 @@ mod wrong_scope_tests {
         invalid_data(db.find_direct_action(other.clone(), &direct).await);
 
         let now = chrono::Utc::now();
-        let profile = crate::store::verified_profiles::ProfileAdmission {
+        let profile = crate::store::verified_profiles::ProfileVerification {
             community,
             issuer: "issuer",
             pubkey: "a",
             issued_at: now,
-            admitted_at: now,
+            verified_at: now,
             display_name: "Name",
             username: "name",
             full_name: None,
             label: "Label",
             refresh_seconds: 60,
             membership_required: false,
+            allowlist_required: false,
         };
         invalid_data(
             db.publish_verified_profile(other, profile, &nostr::Keys::generate())

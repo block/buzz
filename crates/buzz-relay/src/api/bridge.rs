@@ -7764,18 +7764,19 @@ pub(crate) mod postgres_tests {
         let verified = rt
             .block_on(advertised.db.publish_verified_profile(
                 buzz_db::Scope::Home(community),
-                buzz_db::verified_profiles::ProfileAdmission {
+                buzz_db::verified_profiles::ProfileVerification {
                     community,
                     issuer: "https://issuer.test",
                     pubkey: &subject.public_key().to_hex(),
                     issued_at: now,
-                    admitted_at: now,
+                    verified_at: now,
                     display_name: "fname",
                     username: "fname",
                     full_name: Some("Fake Name"),
                     label: "Example",
                     refresh_seconds: 3600,
                     membership_required: false,
+                    allowlist_required: false,
                 },
                 &advertised.relay_keypair,
             ))
