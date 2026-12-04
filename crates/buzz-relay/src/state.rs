@@ -602,6 +602,20 @@ impl CommunityConnectionRegistry {
         closed
     }
 
+    /// Authenticated principals of this registry's sockets in `community`,
+    /// each with its admission-recorded owner. Root sockets leave these unset.
+    fn live_principals(&self, community_id: CommunityId) -> Vec<LivePrincipal> {
+        self.connections
+            .iter()
+            .filter(|entry| entry.value().0 == community_id)
+            .filter_map(|entry| {
+                let control = &entry.value().1;
+                let pubkey = control.pubkey.get()?;
+                Some((pubkey.to_vec(), control.owner.get().copied()))
+            })
+            .collect()
+    }
+
     /// Returns the distinct communities with live sockets on this pod.
     pub fn bound_communities(&self) -> HashSet<CommunityId> {
         self.connections
@@ -844,6 +858,9 @@ where
     (closed, failures)
 }
 
+/// A socket's authenticated pubkey and its admission-recorded owner.
+type LivePrincipal = (Vec<u8>, Option<[u8; 32]>);
+
 /// Tracks active Nostr WebSocket connections and provides message routing by connection ID.
 pub struct ConnectionManager {
     connections: DashMap<Uuid, ConnEntry>,
@@ -1056,6 +1073,19 @@ impl ConnectionManager {
         if let Some(entry) = self.connections.get(&conn_id) {
             entry.cancel.cancel();
         }
+    }
+
+    /// Authenticated principals of root sockets in `community`, each with its
+    /// admission-recorded owner. Unauthenticated sockets are skipped.
+    fn live_principals(&self, community: CommunityId) -> Vec<LivePrincipal> {
+        self.connections
+            .iter()
+            .filter(|entry| entry.community_id == community)
+            .filter_map(|entry| {
+                let pubkey = entry.authenticated_pubkey.read().ok()?.clone()?;
+                Some((pubkey, entry.admitted_owner.get().copied()))
+            })
+            .collect()
     }
 
     /// Disconnect every live connection authenticated as `pubkey`, or
@@ -2707,7 +2737,8 @@ impl AppState {
             .await
     }
 
-    /// Revalidate lifecycle and effective FI policy for every locally bound community.
+    /// Revalidate lifecycle, effective FI policy and members-only admission
+    /// for every locally bound community.
     ///
     /// Reads the writer by immutable ID, independent of host-cache/pubsub delivery.
     /// Failed reads retain sockets until a later sweep; late registrations are
@@ -2716,58 +2747,56 @@ impl AppState {
         let (closed, failures) = revalidate_registered_communities(
             &self.community_connections,
             |community_id| async move {
-                let mode = self.config.nip_fi.mode;
-                if mode.evaluates() {
-                    let policy = match tokio::time::timeout(
-                        crate::nip_fi_policy::POLICY_READ_BUDGET,
-                        self.db.community_auth_policy(Scope::Home(community_id)),
-                    )
-                    .await
-                    {
-                        Ok(Ok(policy)) => policy,
-                        Ok(Err(error)) => {
+                let policy = match tokio::time::timeout(
+                    crate::nip_fi_policy::POLICY_READ_BUDGET,
+                    self.db.community_auth_policy(Scope::Home(community_id)),
+                )
+                .await
+                {
+                    Ok(Ok(policy)) => policy,
+                    Ok(Err(error)) => {
+                        if self.config.nip_fi.mode.evaluates() {
                             metrics::counter!(
                                 "buzz_community_auth_policy_checks_total",
                                 "outcome" => "error",
                             ).increment(1);
-                            return Err(error);
                         }
-                        Err(_) => {
+                        return Err(error);
+                    }
+                    Err(_) => {
+                        if self.config.nip_fi.mode.evaluates() {
                             metrics::counter!(
                                 "buzz_community_auth_policy_checks_total",
                                 "outcome" => "timeout",
                             ).increment(1);
-                            tracing::warn!(%community_id, "community policy read timed out; retaining sockets until next tick");
-                            return Ok(0);
                         }
-                    };
-                    let required = policy.as_ref().is_some_and(|policy| {
-                        self.config
+                        tracing::warn!(%community_id, "community policy read timed out; retaining sockets until next tick");
+                        return Ok(0);
+                    }
+                };
+                if let Some(policy) = policy {
+                    let mut closed = 0;
+                    if self.config.nip_fi.mode.evaluates() {
+                        let required = self
+                            .config
                             .nip_fi
                             .effective_mode(policy.community_id, policy.requires_nip_fi)
-                            .enforces()
-                    });
-                    let outcome = if required {
-                        "required"
-                    } else if policy.is_some() {
-                        "optional"
-                    } else {
-                        "inactive"
-                    };
-                    metrics::counter!("buzz_community_auth_policy_checks_total", "outcome" => outcome).increment(1);
-                    if policy.is_some() {
-                        let closed = if required {
-                            self.community_connections.disconnect_auth_policy(community_id)
-                        } else {
-                            0
-                        };
+                            .enforces();
+                        let outcome = if required { "required" } else { "optional" };
+                        metrics::counter!("buzz_community_auth_policy_checks_total", "outcome" => outcome).increment(1);
+                        if required {
+                            closed = self.community_connections.disconnect_auth_policy(community_id);
+                        }
                         // Counts cancellation requests, not transport retirement or fleet completion.
                         metrics::counter!("buzz_community_auth_policy_disconnects_total").increment(closed as u64);
-                        return Ok(closed);
                     }
-                } else if self.db.is_community_active(Scope::Home(community_id)).await? {
-                    // Off and repair mode retain their existing lifecycle-only behavior.
-                    return Ok(0);
+                    if policy.members_only(self.config.require_relay_membership) {
+                        closed += self.disconnect_non_members(community_id).await?;
+                    }
+                    return Ok(closed);
+                }
+                if self.config.nip_fi.mode.evaluates() {
+                    metrics::counter!("buzz_community_auth_policy_checks_total", "outcome" => "inactive").increment(1);
                 }
                 // Recheck inactive rows under the existing archive/deletion fence.
                 self.disconnect_if_inactive(community_id)
@@ -2780,6 +2809,64 @@ impl AppState {
             tracing::warn!(%community_id, %error, "community lifecycle or auth policy revalidation failed; retaining its sockets until next tick");
         }
         closed
+    }
+
+    /// Close this pod's sockets in a members-only community whose principal
+    /// is not on the roster and was not admitted through an owner who is.
+    /// One roster read covers every live principal.
+    pub(crate) async fn disconnect_non_members(
+        &self,
+        community_id: CommunityId,
+    ) -> Result<usize, buzz_db::DbError> {
+        let live: Vec<LivePrincipal> = self
+            .conn_manager
+            .live_principals(community_id)
+            .into_iter()
+            .chain(self.community_connections.live_principals(community_id))
+            .collect();
+        if live.is_empty() {
+            return Ok(0);
+        }
+        let mut keys: Vec<String> = live
+            .iter()
+            .flat_map(|(pubkey, owner)| {
+                std::iter::once(hex::encode(pubkey)).chain(owner.map(hex::encode))
+            })
+            .collect();
+        keys.sort_unstable();
+        keys.dedup();
+        let members = self
+            .db
+            .relay_members_among_writer(community_id, &keys)
+            .await?;
+        let is_member = |key: &[u8]| members.contains(&hex::encode(key));
+        // Per denied principal: whether another of its sockets was admitted
+        // through a member owner, which must stay open.
+        let mut denied: HashMap<Vec<u8>, bool> = HashMap::new();
+        for (pubkey, owner) in &live {
+            if !is_member(pubkey) && !owner.is_some_and(|owner| is_member(&owner)) {
+                denied.entry(pubkey.clone()).or_insert(false);
+            }
+        }
+        for (pubkey, owner) in &live {
+            if let Some(keep_owned) = denied.get_mut(pubkey) {
+                *keep_owned |= owner.is_some_and(|owner| is_member(&owner));
+            }
+        }
+        // No client event triggered this close; label the `OK` like a ban.
+        let event_id = "0".repeat(64);
+        Ok(denied
+            .into_iter()
+            .map(|(pubkey, keep_owned)| {
+                self.disconnect_pubkey_local(
+                    community_id,
+                    &pubkey,
+                    &event_id,
+                    "restricted: not a member of this community",
+                    keep_owned,
+                )
+            })
+            .sum())
     }
 
     /// Get accessible channel IDs with a 10-second cache. Falls back to DB on miss.

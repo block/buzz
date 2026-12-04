@@ -265,7 +265,8 @@ pub async fn claim_deliveries(
 /// relay's connection gate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DeliveryAdmission {
-    /// The target (or its owner, below) must be a community member.
+    /// Deployment-wide floor: the target (or its owner, below) must be a
+    /// community member. A members-only community requires it regardless.
     pub require_membership: bool,
     /// An agent whose recorded owner is a member counts as a member (NIP-OA).
     pub allow_owner_membership: bool,
@@ -309,7 +310,7 @@ pub async fn load_deliverable_event(
                SELECT 1 FROM community_bans b \
                WHERE b.community_id = $3 AND b.pubkey IN (SELECT pubkey FROM principals) \
                  AND b.banned AND (b.ban_expires_at IS NULL OR b.ban_expires_at > now())) \
-           AND (NOT $6 OR EXISTS ( \
+           AND (NOT ($6 OR co.require_relay_membership) OR EXISTS ( \
                SELECT 1 FROM relay_members rm \
                WHERE rm.community_id = $3 AND rm.pubkey IN ( \
                    SELECT encode(p.pubkey, 'hex') FROM principals p \

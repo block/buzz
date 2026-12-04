@@ -1426,6 +1426,30 @@ impl Db {
         }
     }
 
+    /// The subset of `pubkeys` (hex) with a roster row in `community`, read
+    /// from the writer in one query.
+    #[datastore_span(name = "relay_members_among_writer", system = "postgresql")]
+    pub async fn relay_members_among_writer(
+        &self,
+        community: CommunityId,
+        pubkeys: &[String],
+    ) -> Result<std::collections::HashSet<String>> {
+        let mut conn = observability::acquire_writer(
+            &self.pool,
+            observability::WriterOperation::Authorization,
+        )
+        .await?;
+        Ok(sqlx::query_scalar(
+            "SELECT pubkey FROM relay_members WHERE community_id = $1 AND pubkey = ANY($2)",
+        )
+        .bind(community.as_uuid())
+        .bind(pubkeys)
+        .fetch_all(&mut *conn)
+        .await?
+        .into_iter()
+        .collect())
+    }
+
     /// Writer-authoritative [`Db::is_relay_member`]: never replica-routed.
     /// For admission fences that run after a removal's disconnect may already
     /// have passed, where a stale replica answer would grant lasting access.

@@ -479,8 +479,14 @@ pub(crate) async fn nip11_document(
             ));
         }
     }
-    let (relay_self, advertise_nip43) = nip11_facts(state);
     let tenant = policy.tenant(raw_host);
+    let members_only = match tenant.as_ref() {
+        Some(tenant) => crate::members_only::for_tenant(state, tenant)
+            .await
+            .unwrap_or(state.config.require_relay_membership),
+        None => state.config.require_relay_membership,
+    };
+    let (relay_self, advertise_nip43) = nip11_facts(state, members_only);
     let icon = match tenant.as_ref() {
         Some(tenant) => workspace_icon_for_tenant(state, tenant).await,
         None => None,
@@ -588,15 +594,18 @@ async fn workspace_icon_for_tenant(
 ///   and NIP-43, among others. Ephemeral keys are excluded because they
 ///   change on restart, leaving previously-signed events unverifiable.
 /// - `advertise_nip43`: whether to list NIP-43 in `supported_nips`. True
-///   only when membership is actually enforced AND we have a stable key
+///   only when this community enforces membership AND we have a stable key
 ///   (NIP-43 events must be verifiable against `self`).
 ///
 /// Centralised so the content-negotiated root handler and the dedicated
 /// `/info` endpoint can't drift apart.
-pub(crate) fn nip11_facts(state: &crate::state::AppState) -> (Option<String>, bool) {
+pub(crate) fn nip11_facts(
+    state: &crate::state::AppState,
+    members_only: bool,
+) -> (Option<String>, bool) {
     let has_stable_key = state.config.relay_private_key.is_some();
     let relay_self = has_stable_key.then(|| state.relay_keypair.public_key().to_hex());
-    let advertise_nip43 = has_stable_key && state.config.require_relay_membership;
+    let advertise_nip43 = has_stable_key && members_only;
     (relay_self, advertise_nip43)
 }
 

@@ -981,7 +981,7 @@ async fn run_active_audio_connection(
     let mut nip_oa_owner = None;
     let relay_refusal = match crate::api::relay_members::check_relay_membership(
         &state,
-        tenant.community(),
+        &tenant,
         pubkey.as_bytes(),
         auth_tag_json.as_deref(),
         Some(signed_auth_created_at),
@@ -4494,6 +4494,10 @@ mod tests {
             nostr::Keys::generate(),
             media_storage,
         );
+        // The nil community these tests bind is open, so the members-only
+        // read never reaches the unreachable database.
+        let mut state = state;
+        state.nip_fi_policy = Arc::new(crate::nip_fi_policy::OptionalPolicy);
         Arc::new(state)
     }
 
@@ -5545,7 +5549,10 @@ mod tests {
         let assertion = deadline.map(|deadline| {
             buzz_auth::VerifiedAssertion::for_test(Some(key.public_key()), vec![deadline])
         });
-        let state = audio_test_state().await;
+        let mut state = audio_test_state().await;
+        Arc::get_mut(&mut state)
+            .expect("unshared state")
+            .nip_fi_policy = Arc::new(crate::nip_fi_policy::OpenPolicy(community_uuid));
         let community = buzz_core::tenant::CommunityId::from_uuid(community_uuid);
         let tenant =
             buzz_core::tenant::TenantContext::resolved(community, "test.local".to_string());
@@ -7232,10 +7239,14 @@ mod tests {
         let assertion = VerifiedAssertion::for_test(Some(key.public_key()), vec![deadline]);
 
         // State with deny map; key is absent (not denied).
-        let state = audio_deny_state(None).await;
+        let mut state = audio_deny_state(None).await;
 
         // Unique community so hook and registry slots don't collide with parallel tests.
         let community = buzz_core::tenant::CommunityId::from_uuid(uuid::Uuid::new_v4());
+        std::sync::Arc::get_mut(&mut state)
+            .expect("unshared state")
+            .nip_fi_policy =
+            std::sync::Arc::new(crate::nip_fi_policy::OpenPolicy(*community.as_uuid()));
         let tenant =
             buzz_core::tenant::TenantContext::resolved(community, "test.local".to_string());
 
@@ -7469,9 +7480,12 @@ mod tests {
         }
 
         // State with deny map; key is absent (not denied) — the check must pass.
-        let state = audio_deny_state(None).await;
+        let mut state = audio_deny_state(None).await;
 
         let community = buzz_core::tenant::CommunityId::from_uuid(uuid::Uuid::new_v4());
+        Arc::get_mut(&mut state)
+            .expect("unshared state")
+            .nip_fi_policy = Arc::new(crate::nip_fi_policy::OpenPolicy(*community.as_uuid()));
         let tenant =
             buzz_core::tenant::TenantContext::resolved(community, "test.local".to_string());
 
