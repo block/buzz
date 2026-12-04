@@ -26,6 +26,7 @@ import 'package:flutter/foundation.dart';
 import '../../shared/widgets/ios_message_create_button.dart';
 import 'package:flutter_hooks/flutter_hooks.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
+import 'package:hooks_riverpod/misc.dart' show ProviderListenable;
 
 import '../../shared/widgets/android_expanding_menu_button.dart';
 import '../../shared/community/community_avatar.dart';
@@ -99,19 +100,17 @@ class CatchUpPage extends HookConsumerWidget {
         : 'Hey, ${name.split(RegExp(r'\s+')).first}';
     // While hidden, hold what Home last showed instead of rebuilding for
     // each post that arrives, and catch up when it shows again.
-    final (digest, total, ready, incomplete) = _useWhileVisible(
-      visible,
-      (const <_FeedRow>[], 0, false, false),
-      () {
-        final ready = ref.watch(catchUpCountReadyProvider);
-        return (
-          ref.watch(_feedLayoutProvider).rows,
-          ref.watch(catchUpCountProvider),
-          ready,
-          !ready && ref.watch(catchUpIncompleteProvider),
-        );
-      },
-    );
+    final (digest, total, ready, incomplete) = _useWhileVisible(ref, visible, (
+      get,
+    ) {
+      final ready = get(catchUpCountReadyProvider);
+      return (
+        get(_feedLayoutProvider).rows,
+        get(catchUpCountProvider),
+        ready,
+        !ready && get(catchUpIncompleteProvider),
+      );
+    });
     final dataPending =
         viewer != null && digest.isEmpty && !ready && !incomplete;
     final phraseIndex = useState(0);
@@ -638,13 +637,21 @@ class CatchUpPage extends HookConsumerWidget {
   }
 }
 
-/// Reads through [read] while [visible], and otherwise returns the last
-/// value read, or [initial] before Home first shows, without watching
+/// Watches through [read] while [visible]. Hidden, it returns the last value
+/// it read, or a one-time snapshot on a hidden first mount, without watching
 /// anything, so hidden Home does no work.
-T _useWhileVisible<T>(bool visible, T initial, T Function() read) {
-  final held = useRef(initial);
-  if (visible) held.value = read();
-  return held.value;
+T _useWhileVisible<T>(
+  WidgetRef ref,
+  bool visible,
+  T Function(R Function<R>(ProviderListenable<R> provider) get) read,
+) {
+  final held = useRef<(T,)?>(null);
+  if (visible) {
+    held.value = (read(ref.watch),);
+  } else {
+    held.value ??= (read(ref.read),);
+  }
+  return held.value!.$1;
 }
 
 class _HomeVisibility extends InheritedWidget {

@@ -182,7 +182,7 @@ class _MarkReadSwipe extends HookWidget {
     final reducedMotion = MediaQuery.disableAnimationsOf(context);
     final accent = context.appColors.success;
     final android = defaultTargetPlatform == TargetPlatform.android;
-    final media = MediaQuery.of(context);
+    final gestures = MediaQuery.gestureSettingsOf(context);
     final swipe = Dismissible(
       dragStartBehavior: android
           ? DragStartBehavior.down
@@ -277,14 +277,20 @@ class _MarkReadSwipe extends HookWidget {
           ),
         ),
       ),
-      child: android ? MediaQuery(data: media, child: child) : child,
+      child: android
+          ? MediaQueryOverride(
+              transform: (media) => media.copyWith(gestureSettings: gestures),
+              child: child,
+            )
+          : child,
     );
     if (!android) return swipe;
     // Give the feed a chance to claim diagonal drags at its normal scroll slop.
-    return MediaQuery(
-      data: media.copyWith(
+    // Leaf overrides keep keyboard frames from rebuilding every card.
+    return MediaQueryOverride(
+      transform: (media) => media.copyWith(
         gestureSettings: DeviceGestureSettings(
-          touchSlop: 2 * (media.gestureSettings.touchSlop ?? kTouchSlop),
+          touchSlop: 2 * (gestures.touchSlop ?? kTouchSlop),
         ),
       ),
       child: swipe,

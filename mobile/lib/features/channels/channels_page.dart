@@ -198,8 +198,9 @@ class ChannelsPage extends HookConsumerWidget {
   /// The workspace's Home menu can open the shared community switcher.
   final ValueNotifier<VoidCallback?>? communitySwitcherAction;
 
-  /// The visible Home avatar to use for the community-switcher flight.
-  final GlobalKey? communityAvatarDestination;
+  /// The visible Home avatar to use for the community-switcher flight, read
+  /// when the flight starts so it follows the selected tab.
+  final GlobalKey? Function()? communityAvatarDestination;
 
   /// Reports Settings route progress so its foreground and Home's background
   /// render from the same timeline.
@@ -363,7 +364,7 @@ class ChannelsPage extends HookConsumerWidget {
             ? MatrixUtils.transformRect(header.getTransformTo(null), bounds)
             : null;
       }
-      final avatar = (communityAvatarDestination ?? communityAvatarKey)
+      final avatar = (communityAvatarDestination?.call() ?? communityAvatarKey)
           .currentContext
           ?.findRenderObject();
       return avatar is RenderBox && avatar.hasSize
@@ -413,7 +414,7 @@ class ChannelsPage extends HookConsumerWidget {
         await WidgetsBinding.instance.endOfFrame;
         if (!context.mounted) return null;
         final ready =
-            communityAvatarDestination != null ||
+            communityAvatarDestination?.call() != null ||
             (ref.read(_communityContentReadyProvider).value == true &&
                 bodyReady.value &&
                 (messages ||

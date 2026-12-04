@@ -99,6 +99,8 @@ class HomePage extends HookConsumerWidget {
     final homeSelected =
         selectedTab.value == MobileTab.home && (strip == null || wide);
     final homeCommunityAvatar = useMemoized(GlobalKey.new);
+    // Read by the memoized Messages page, which a tab switch doesn't rebuild.
+    final homeShown = useRef(homeSelected)..value = homeSelected;
     final communitySwitcher = useValueNotifier<VoidCallback?>(null);
     final hasUnreadInbox = ref.watch(inboxHasUnreadProvider);
     final inboxLabel = hasUnreadInbox ? 'Activity, unread items' : 'Activity';
@@ -201,7 +203,8 @@ class HomePage extends HookConsumerWidget {
         // Land on Home's avatar only while Home is showing. A folded Duo
         // measures the Messages header menu below; Messages elsewhere has
         // no community avatar, so its landing waits for the list instead.
-        communityAvatarDestination: homeSelected ? homeCommunityAvatar : null,
+        communityAvatarDestination: () =>
+            homeShown.value ? homeCommunityAvatar : null,
         messagesActionsBuilder: (openSwitcher, avatarKey) {
           return [
             _NativeControlsGate(

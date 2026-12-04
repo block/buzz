@@ -161,11 +161,21 @@ class _FeedCard extends HookConsumerWidget {
                 agentOwners: authority.owners,
                 relayPubkey: authority.relayKey,
               );
-              final selected = timeline
-                  .where((m) => m.id == message.id)
-                  .firstOrNull;
-              // A deletion already in the channel cache drops the target.
-              if (selected == null) return;
+              // A deletion may reach the channel cache before Home drops it.
+              if (events.any(
+                (e) =>
+                    (e.kind == EventKind.deletion ||
+                        e.kind == EventKind.nip29DeleteEvent) &&
+                    e.tags.any(
+                      (t) => t.length > 1 && t[0] == 'e' && t[1] == message.id,
+                    ),
+              )) {
+                return;
+              }
+              // Forum kinds aren't timeline messages, so they keep Home's own.
+              final selected =
+                  timeline.where((m) => m.id == message.id).firstOrNull ??
+                  message;
               final reactions = ref.read(
                 catchUpReactionsProvider((
                   channelId: channelId,
@@ -191,7 +201,10 @@ class _FeedCard extends HookConsumerWidget {
                 isMember: channel?.isMember ?? false,
                 isArchived: channel?.isArchived ?? false,
                 reactions: reactions,
-                allMessages: timeline,
+                allMessages: [
+                  ...timeline,
+                  if (!timeline.any((m) => m.id == message.id)) selected,
+                ],
               );
             },
             selected: selected.value == message.id,
