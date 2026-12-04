@@ -25,11 +25,24 @@ String _composerDraftIdentity(WidgetRef ref) =>
     ':${ref.watch(myPubkeyProvider) ?? 'anon'}';
 
 void _useComposerFocusRestorer({
+  required bool focusOnOpen,
   required ValueChanged<VoidCallback>? onChanged,
   required ValueNotifier<bool> isExpanded,
   required FocusNode focusNode,
   required VoidCallback expand,
 }) {
+  final context = useContext();
+  final latestExpand = useRef(expand)..value = expand;
+  useEffect(() {
+    if (!focusOnOpen) return null;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (context.mounted && ModalRoute.of(context)?.isCurrent == true) {
+        latestExpand.value();
+      }
+    });
+    return null;
+  }, [focusOnOpen]);
+
   useEffect(() {
     if (onChanged == null) return null;
 
@@ -47,8 +60,6 @@ void _useComposerFocusRestorer({
     return () => isCurrent = false;
   }, [onChanged, focusNode]);
   // Mod+L on a hardware keyboard focuses the composer the same way.
-  final latestExpand = useRef(expand)..value = expand;
-  final context = useContext();
   useEffect(
     () => registerShortcutComposer(context, () {
       isExpanded.value ? focusNode.requestFocus() : latestExpand.value();

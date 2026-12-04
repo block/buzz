@@ -1,3 +1,5 @@
+import '../../helpers/widget_helpers.dart';
+
 import 'package:buzz/shared/widgets/ios_glass_navigation_button.dart';
 import 'package:buzz/features/channels/channel_sections/section_show_more.dart';
 import 'package:buzz/shared/widgets/app_list.dart';
@@ -13,7 +15,6 @@ import 'package:buzz/shared/hosted/builderlab_account.dart';
 import 'package:buzz/shared/hosted/hosted_relay_auth.dart';
 import 'package:buzz/shared/hosted/known_communities_provider.dart';
 import 'package:buzz/shared/hosted/organization_sign_in.dart';
-import 'package:buzz/features/channels/default_agent_launcher.dart';
 import 'package:buzz/features/agents/agents_page.dart';
 
 import 'package:nostr/nostr.dart' as nostr;
@@ -193,9 +194,6 @@ void main() {
             ? HomePage(
                 onAgents: showAgents,
                 openBestieConversation: (_, _, _) async {},
-                defaultAgentBuilder: (context) => DefaultAgentLauncher(
-                  onChooseAgent: () => showAgents(context),
-                ),
                 settingsPageBuilder: _buildSettingsPage,
               )
             : pane == null
@@ -585,6 +583,7 @@ void main() {
           ],
         ),
       );
+      WidgetHelpers.selectMessagesTab(tester);
       await tester.pumpAndSettle();
       final container = ProviderScope.containerOf(
         tester.element(find.byType(HomePage)),
@@ -1583,6 +1582,7 @@ void main() {
         ],
       ),
     );
+    WidgetHelpers.selectMessagesTab(tester);
     await tester.pumpAndSettle();
     final position = tester
         .state<ScrollableState>(
@@ -1926,6 +1926,7 @@ void main() {
             ],
           ),
         );
+        WidgetHelpers.selectMessagesTab(tester);
         await tester.pumpAndSettle();
         Future<void> menuAction(
           String trigger,
@@ -1988,7 +1989,7 @@ void main() {
         expect(find.byType(ReorderableListView), findsOneWidget);
         await tester.binding.handlePopRoute();
         await tester.pumpAndSettle();
-        final newMenu = find.byKey(const ValueKey('horizontal-create-menu'));
+        final newMenu = find.byKey(const ValueKey('messages-header-new'));
         expect(ModalRoute.of(tester.element(newMenu))!.isCurrent, isTrue);
         expect(tester.takeException(), isNull);
       } finally {

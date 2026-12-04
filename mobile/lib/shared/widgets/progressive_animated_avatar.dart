@@ -16,12 +16,14 @@ class ProgressiveAnimatedAvatar extends HookWidget {
     required this.fallback,
     this.fit = BoxFit.cover,
     this.loadingImage,
+    this.preferPosterThumbnail = true,
     this.onAnimationReady,
   });
 
   final AnimatedAvatarDescriptor descriptor;
   final Widget fallback;
   final BoxFit fit;
+  final bool preferPosterThumbnail;
 
   /// A local image shown instead of the poster while remote media warms up.
   final ImageProvider? loadingImage;
@@ -80,7 +82,7 @@ class ProgressiveAnimatedAvatar extends HookWidget {
           AvatarImageContent(
             key: const ValueKey('progressive-animated-avatar-poster'),
             imageUrl: descriptor.posterUrl,
-            preferThumbnail: true,
+            preferThumbnail: preferPosterThumbnail,
             fallback: fallback,
             fit: fit,
           ),

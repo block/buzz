@@ -16,7 +16,6 @@ import 'package:buzz/features/agents/agent_card.dart';
 import 'package:buzz/features/profile/user_profile_sheet.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/foundation.dart';
-import 'package:buzz/features/home/home_page.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -450,15 +449,12 @@ void main() {
       tester,
       directory: [existing],
       overrides: [savedPrefsProvider.overrideWithValue(prefs)],
-      home: HomePage(
-        onAgents: showAgents,
-        openBestieConversation: (_, _, _) async {},
-        defaultAgentBuilder: (context) => DefaultAgentLauncher(
-          onChooseAgent: () => showAgents(context, createOnOpen: true),
+      home: Builder(
+        builder: (context) => Scaffold(
+          body: DefaultAgentLauncher(
+            onChooseAgent: () => showAgents(context, createOnOpen: true),
+          ),
         ),
-        settingsPageBuilder: (_) => const SizedBox.shrink(),
-        mePageBuilder: (_, _, _) =>
-            const SliverToBoxAdapter(child: Text('Solo workspace')),
       ),
     );
     await tester.tap(find.byTooltip('Bestie'));
@@ -472,6 +468,6 @@ void main() {
     expect(find.byType(UserProfileSheet), findsNothing);
     await tester.tap(find.byTooltip('Close agents'));
     await tester.pumpAndSettle();
-    expect(find.byTooltip('Search'), findsOneWidget);
+    expect(find.byType(DefaultAgentLauncher), findsOneWidget);
   });
 }

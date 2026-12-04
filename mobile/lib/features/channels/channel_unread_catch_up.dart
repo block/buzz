@@ -133,6 +133,61 @@ extension _UnreadCatchUp on ChannelsNotifier {
         return;
       }
 
+      // A new device may receive the reply long after the viewer's original
+      // post has fallen outside this unread window. Resolve those roots before
+      // advancing the catch-up cursor or deciding which replies belong in Home.
+      final windowIds = {for (final event in events) event.id};
+      final missingRoots = <String, Set<String>>{};
+      for (final event in events) {
+        final channel = event.channelId;
+        final root = event.threadReference.rootId;
+        if (!EventKind.channelMessageEventKinds.contains(event.kind) ||
+            event.pubkey.toLowerCase() == myPk.toLowerCase() ||
+            isQuietAgentMessage(event.tags) ||
+            channel == null ||
+            !channelById.containsKey(channel) ||
+            root == null ||
+            windowIds.contains(root) ||
+            event.createdAt <= (readAtByChannel[channel] ?? 0) ||
+            _authoredRootIds.contains(root) ||
+            _participatedRootIds.contains(root)) {
+          continue;
+        }
+        missingRoots.putIfAbsent(channel, () => {}).add(root);
+      }
+      var recoveredInterest = false;
+      if (missingRoots.isNotEmpty) {
+        final roots = await _fetchChannelHistoryBatch(
+          session,
+          [
+            for (final entry in missingRoots.entries)
+              NostrFilter(
+                kinds: EventKind.channelMessageEventKinds,
+                authors: [myPk],
+                ids: entry.value.toList(),
+                tags: {
+                  '#h': [entry.key],
+                },
+                limit: entry.value.length,
+              ),
+          ],
+          operation: 'thread root lookup',
+          failedChannelIds: failedChannelIds,
+        );
+        if (!_lifecycleRef.mounted ||
+            _isCatchUpRetired(fence, subscriptionGeneration)) {
+          return;
+        }
+        if (roots == null) failedChannelIds.addAll(missingRoots.keys);
+        for (final root in roots ?? const <NostrEvent>[]) {
+          if (root.pubkey.toLowerCase() == myPk.toLowerCase() &&
+              missingRoots[root.channelId]?.contains(root.id) == true &&
+              _addSelfThreadInterest(root)) {
+            recoveredInterest = true;
+          }
+        }
+      }
+
       _recordUnreadCaughtUp(
         readAtByChannel,
         requestedAt,
@@ -173,7 +228,7 @@ extension _UnreadCatchUp on ChannelsNotifier {
         }
       }
 
-      var threadInterestChanged = false;
+      var threadInterestChanged = recoveredInterest;
       for (final event in events) {
         if (batchDeletedIds.contains(event.id)) continue;
         if (EventKind.channelMessageEventKinds.contains(event.kind) &&

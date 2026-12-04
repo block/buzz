@@ -70,6 +70,7 @@ extension on _MessageList {
             isMember: isMember,
             isArchived: isArchived,
             initialMessageId: initialMessageId,
+            focusComposer: focusComposer,
           ),
         );
         final navigator = Navigator.of(context);

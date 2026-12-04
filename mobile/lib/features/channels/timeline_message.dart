@@ -404,58 +404,11 @@ List<TimelineMessage> formatTimeline(
     }
   }
 
-  // 3. Aggregate reactions: targetId → { emoji → { pubkey → eventId } }.
-  final reactionMap = <String, Map<String, Map<String, String>>>{};
-  final reactionEmojiUrls = <String, Map<String, String>>{};
-  for (final event in events) {
-    if (event.kind != EventKind.reaction) continue;
-    if (deletedIds.contains(event.id)) continue;
-
-    final targetId = _lastETag(event.tags);
-    if (targetId == null || deletedIds.contains(targetId)) continue;
-
-    final emoji = event.content.trim();
-    if (emoji.isEmpty) continue;
-
-    reactionMap
-            .putIfAbsent(targetId, () => {})
-            .putIfAbsent(emoji, () => {})[event.pubkey.toLowerCase()] =
-        event.id;
-
-    final shortcode = normalizeShortcode(emoji);
-    if (shortcode != null) {
-      for (final tag in event.tags) {
-        if (tag.length < 3 || tag[0] != 'emoji') continue;
-        if (normalizeShortcode(tag[1]) == shortcode) {
-          reactionEmojiUrls.putIfAbsent(targetId, () => {})[emoji] = tag[2];
-          break;
-        }
-      }
-    }
-  }
-
-  final normalizedCurrentPubkey = currentPubkey?.toLowerCase();
-
-  List<TimelineReaction> reactionsFor(String eventId) {
-    final emojiMap = reactionMap[eventId];
-    if (emojiMap == null) return const [];
-
-    return [
-      for (final entry in emojiMap.entries)
-        TimelineReaction(
-          emoji: entry.key,
-          count: entry.value.length,
-          reactedByCurrentUser:
-              normalizedCurrentPubkey != null &&
-              entry.value.containsKey(normalizedCurrentPubkey),
-          userPubkeys: entry.value.keys.toList(),
-          emojiUrl: reactionEmojiUrls[eventId]?[entry.key],
-          currentUserReactionId: normalizedCurrentPubkey != null
-              ? entry.value[normalizedCurrentPubkey]
-              : null,
-        ),
-    ];
-  }
+  final reactions = timelineReactionsByMessage(
+    events,
+    deletedIds,
+    currentPubkey,
+  );
 
   // 4. Filter to visible content events and build TimelineMessages.
   final result = <TimelineMessage>[];
@@ -478,7 +431,7 @@ List<TimelineMessage> formatTimeline(
             tags: event.tags,
             isSystem: true,
             systemEvent: systemEvent,
-            reactions: reactionsFor(event.id),
+            reactions: reactions[event.id] ?? const [],
           ),
         );
       }
@@ -499,7 +452,7 @@ List<TimelineMessage> formatTimeline(
             tags: event.tags,
             isSystem: true,
             systemEvent: systemEvent,
-            reactions: reactionsFor(event.id),
+            reactions: reactions[event.id] ?? const [],
           ),
         );
       }
@@ -528,7 +481,7 @@ List<TimelineMessage> formatTimeline(
           tags: effectiveTags,
           edited: edit != null,
           mentionPubkeys: mentions,
-          reactions: reactionsFor(event.id),
+          reactions: reactions[event.id] ?? const [],
           parentId: threadRef.parentId,
           rootId: threadRef.rootId,
         ),
@@ -894,4 +847,61 @@ String? _canonicalHuddleRoomId(Object? value) {
     return null;
   }
   return text.toLowerCase();
+}
+
+Map<String, List<TimelineReaction>> timelineReactionsByMessage(
+  List<NostrEvent> events,
+  Set<String> deletedIds,
+  String? currentPubkey,
+) {
+  // 3. Aggregate reactions: targetId → { emoji → { pubkey → eventId } }.
+  final reactionMap = <String, Map<String, Map<String, String>>>{};
+  final reactionEmojiUrls = <String, Map<String, String>>{};
+  for (final event in events) {
+    if (event.kind != EventKind.reaction) continue;
+    if (deletedIds.contains(event.id)) continue;
+
+    final targetId = _lastETag(event.tags);
+    if (targetId == null || deletedIds.contains(targetId)) continue;
+
+    final emoji = event.content.trim();
+    if (emoji.isEmpty) continue;
+
+    reactionMap
+            .putIfAbsent(targetId, () => {})
+            .putIfAbsent(emoji, () => {})[event.pubkey.toLowerCase()] =
+        event.id;
+
+    final shortcode = normalizeShortcode(emoji);
+    if (shortcode != null) {
+      for (final tag in event.tags) {
+        if (tag.length < 3 || tag[0] != 'emoji') continue;
+        if (normalizeShortcode(tag[1]) == shortcode) {
+          reactionEmojiUrls.putIfAbsent(targetId, () => {})[emoji] = tag[2];
+          break;
+        }
+      }
+    }
+  }
+
+  final normalizedCurrentPubkey = currentPubkey?.toLowerCase();
+
+  return {
+    for (final message in reactionMap.entries)
+      message.key: [
+        for (final entry in message.value.entries)
+          TimelineReaction(
+            emoji: entry.key,
+            count: entry.value.length,
+            reactedByCurrentUser:
+                normalizedCurrentPubkey != null &&
+                entry.value.containsKey(normalizedCurrentPubkey),
+            userPubkeys: entry.value.keys.toList(),
+            emojiUrl: reactionEmojiUrls[message.key]?[entry.key],
+            currentUserReactionId: normalizedCurrentPubkey != null
+                ? entry.value[normalizedCurrentPubkey]
+                : null,
+          ),
+      ],
+  };
 }

@@ -1,3 +1,5 @@
+import '../../helpers/widget_helpers.dart';
+
 import 'dart:async';
 import 'dart:convert';
 
@@ -104,7 +106,6 @@ void main() {
           home: HomePage(
             settingsPageBuilder: (_) => const SizedBox(),
             onAgents: (_) {},
-            defaultAgentBuilder: (_) => const SizedBox(),
             openBestieConversation: (_, _, _) async {},
             mePageBuilder: (_, chat, project) => MePage(
               sliver: true,
@@ -115,6 +116,7 @@ void main() {
         ),
       ),
     );
+    WidgetHelpers.selectMessagesTab(tester);
     await tester.pumpAndSettle();
 
     Finder inList(String text) => find.descendant(

@@ -712,6 +712,7 @@ extension _ObservedUnreadRecording on ChannelsNotifier {
         // earn attention, including replies also sent to the channel, which
         // earn it only here. Ordinary channel traffic and quiet backlog
         // markers stay out.
+        recapEvent: countQuiet ? null : event,
         activityEvent:
             !countQuiet && (channel.isDm || isThreadedReply || isHighPriority)
             ? event

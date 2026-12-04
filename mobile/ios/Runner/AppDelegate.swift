@@ -329,6 +329,10 @@ import os.log
       )
     }
 
+    engineBridge.pluginRegistry.registrar(forPlugin: "BuzzHomeTabs")?.register(
+      NativeHomeTabsFactory(messenger: messenger), withId: "buzz/home_tabs"
+    )
+
     if let segmentedControlRegistrar = engineBridge.pluginRegistry.registrar(
       forPlugin: "BuzzNativeSegmentedControl"
     ) {

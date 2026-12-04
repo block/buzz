@@ -106,6 +106,7 @@ enum NativeTabler {
     "doc": 0xeaa4, // file
     "plus": 0xeb0b, // plus
     "building.2.crop.circle": 0xebf6, // building-community
+    "house": 0xeac1, // home
     "message.circle": 0xeaed, // message-circle
     "person.circle": 0xef68, // user-circle
     "archive": 0xea0b,

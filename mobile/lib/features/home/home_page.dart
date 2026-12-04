@@ -1,6 +1,5 @@
 import 'dart:async';
 import '../../shared/widgets/native_route_controls.dart';
-import 'dart:ui' as ui;
 
 import 'package:duo_kit/duo_kit.dart';
 
@@ -32,6 +31,7 @@ import '../activity/activity_page.dart';
 import '../activity/inbox_unread_provider.dart';
 import '../channels/channels_page.dart';
 import '../search/search_page.dart';
+import 'catch_up_page.dart';
 import 'home_screen_shortcut_host.dart';
 import 'messages_navigation_bar.dart';
 import '../../shared/widgets/covered_route_keyboard_insets.dart';
@@ -40,7 +40,6 @@ class HomePage extends HookConsumerWidget {
   const HomePage({
     required this.settingsPageBuilder,
     required this.onAgents,
-    required this.defaultAgentBuilder,
     required this.openBestieConversation,
     this.communityInvitePageBuilder,
     this.mePageBuilder,
@@ -51,7 +50,6 @@ class HomePage extends HookConsumerWidget {
 
   final WidgetBuilder settingsPageBuilder;
   final ValueChanged<BuildContext> onAgents;
-  final WidgetBuilder defaultAgentBuilder;
 
   /// Opens the direct conversation with the Bestie, for the app shortcut.
   final Future<void> Function(BuildContext, WidgetRef, String pubkey)
@@ -92,7 +90,13 @@ class HomePage extends HookConsumerWidget {
     final phoneNavigation = strip == null && !wide && showWorkspaceNavigation;
 
     final communitySurfaceProgress = useState(0.0);
-    final recordingFocus = useState(false);
+    final selectedTab = useState(
+      strip != null && !wide ? MobileTab.messages : MobileTab.home,
+    );
+    final homeSelected =
+        selectedTab.value == MobileTab.home && (strip == null || wide);
+    final homeCommunityAvatar = useMemoized(GlobalKey.new);
+    final communitySwitcher = useValueNotifier<VoidCallback?>(null);
     final hasUnreadInbox = ref.watch(inboxHasUnreadProvider);
     final inboxLabel = hasUnreadInbox ? 'Activity, unread items' : 'Activity';
     final newChat = useValueNotifier<VoidCallback?>(null);
@@ -142,37 +146,80 @@ class HomePage extends HookConsumerWidget {
         reducedMotion: reducedMotion,
       ),
     );
+    List<({String label, String symbol, VoidCallback onPressed})>
+    communityActions(VoidCallback openSwitcher) => [
+      // An internal build reaches only its organization's community.
+      if (!OrganizationEnvironment.enabled)
+        (
+          label: 'Switch community',
+          symbol: 'arrow.left.arrow.right',
+          onPressed: openSwitcher,
+        ),
+      if (canInvite && communityInvitePageBuilder != null)
+        (
+          label: 'Invite',
+          symbol: 'person.badge.plus',
+          onPressed: () => openPage(communityInvitePageBuilder!),
+        ),
+      (label: 'Agents', symbol: 'agent', onPressed: () => onAgents(context)),
+      if (communityAppearancePageBuilder != null)
+        (
+          label: 'Appearance',
+          symbol: 'circle.lefthalf.filled',
+          onPressed: () => openPage(communityAppearancePageBuilder!),
+        ),
+      (label: 'Settings', symbol: 'gearshape', onPressed: openSettings),
+    ];
+    final creationActions = [
+      (label: 'New chat', symbol: 'message.circle', onPressed: newChat.value),
+      (label: 'New channel', symbol: 'number', onPressed: newChannel.value),
+      (label: 'New DM', symbol: 'person.circle', onPressed: newDm.value),
+      (label: 'New workspace', symbol: 'folder', onPressed: newWorkspace.value),
+    ];
+    Widget catchUp(BuildContext _, {bool visible = true}) => CatchUpPage(
+      key: ValueKey(communityId),
+      visible: visible,
+      creationActions: creationActions,
+      communityName: communityName,
+      communityIcon: communityIcon,
+      communityRelay: community?.relayUrl,
+      communityAvatarKey: strip != null && !wide ? null : homeCommunityAvatar,
+      communityActions: communityActions(() => communitySwitcher.value?.call()),
+    );
     final messages = ChannelsPage(
       settingsPageBuilder: settingsPageBuilder,
+      communitySwitcherAction: communitySwitcher,
+      communityAvatarDestination: homeSelected ? homeCommunityAvatar : null,
       messagesActionsBuilder: (openSwitcher, avatarKey) {
-        final moreActions = [
-          // An internal build reaches only its organization's community.
-          if (!OrganizationEnvironment.enabled)
-            (
-              label: 'Switch community',
-              symbol: 'arrow.left.arrow.right',
-              onPressed: openSwitcher,
-            ),
-          if (canInvite && communityInvitePageBuilder != null)
-            (
-              label: 'Invite',
-              symbol: 'person.badge.plus',
-              onPressed: () => openPage(communityInvitePageBuilder!),
-            ),
-          (
-            label: 'Agents',
-            symbol: 'agent',
-            onPressed: () => onAgents(context),
-          ),
-          if (communityAppearancePageBuilder != null)
-            (
-              label: 'Appearance',
-              symbol: 'circle.lefthalf.filled',
-              onPressed: () => openPage(communityAppearancePageBuilder!),
-            ),
-          (label: 'Settings', symbol: 'gearshape', onPressed: openSettings),
-        ];
+        final moreActions = communityActions(openSwitcher);
         return [
+          if (strip == null || wide) ...[
+            IconButton(
+              tooltip: 'Search',
+              onPressed: openSearch,
+              icon: const Icon(BuzzIcons.search300),
+            ),
+            if (defaultTargetPlatform == TargetPlatform.iOS)
+              IosMessageCreateButton(
+                key: const ValueKey('messages-header-new'),
+                actions: creationActions,
+                dividerBefore: const {3},
+                accessibilityLabel: 'New',
+                width: buzzNavigationActionSize,
+                height: buzzNavigationActionSize,
+                plain: false,
+              )
+            else
+              AndroidExpandingMenuButton(
+                actions: creationActions,
+                dividerBefore: const {3},
+                width: 48,
+                height: 48,
+                trigger: const Icon(BuzzIcons.plus),
+                blurBackground: true,
+              ),
+            const SizedBox(width: Grid.xs),
+          ],
           _NativeControlsGate(
             builder: (_, nativeControlsVisible) =>
                 defaultTargetPlatform == TargetPlatform.iOS &&
@@ -181,8 +228,7 @@ class HomePage extends HookConsumerWidget {
                 : Stack(
                     alignment: Alignment.center,
                     children: [
-                      defaultTargetPlatform == TargetPlatform.iOS &&
-                              !recordingFocus.value
+                      defaultTargetPlatform == TargetPlatform.iOS
                           ? IosGlassNavigationButton(
                               icon: IosGlassNavigationIcon.bell,
                               semanticLabel: inboxLabel,
@@ -258,9 +304,7 @@ class HomePage extends HookConsumerWidget {
           const SizedBox(width: Grid.xs),
           SizedBox(
             key: avatarKey,
-            child:
-                defaultTargetPlatform == TargetPlatform.iOS &&
-                    !recordingFocus.value
+            child: defaultTargetPlatform == TargetPlatform.iOS
                 ? IosMessageCreateButton(
                     actions: moreActions,
                     dividerBefore: OrganizationEnvironment.enabled
@@ -275,26 +319,6 @@ class HomePage extends HookConsumerWidget {
                     width: buzzNavigationActionSize,
                     height: buzzNavigationActionSize,
                     plain: false,
-                  )
-                : recordingFocus.value &&
-                      defaultTargetPlatform == TargetPlatform.iOS
-                ? SizedBox.square(
-                    dimension: buzzNavigationActionSize,
-                    child: DecoratedBox(
-                      decoration: BoxDecoration(
-                        shape: BoxShape.circle,
-                        color: context.colors.surfaceContainerHighest,
-                      ),
-                      child: Center(
-                        child: ClipOval(
-                          child: CommunityAvatar(
-                            name: communityName,
-                            relayUrl: community?.relayUrl,
-                            size: 36,
-                          ),
-                        ),
-                      ),
-                    ),
                   )
                 : AndroidExpandingMenuButton(
                     label: 'Community menu',
@@ -314,7 +338,20 @@ class HomePage extends HookConsumerWidget {
           ),
         ];
       },
-      soloSliver: solo,
+      soloSliver: strip != null && !wide
+          ? SliverMainAxisGroup(
+              slivers: [
+                SliverToBoxAdapter(
+                  child: ListTile(
+                    leading: const Icon(BuzzIcons.house300),
+                    title: const Text('Home'),
+                    onTap: () => openPage(catchUp),
+                  ),
+                ),
+                ?solo,
+              ],
+            )
+          : solo,
       newChannelAction: newChannel,
       newDmAction: newDm,
       conversationStepper: conversationStepper,
@@ -324,48 +361,26 @@ class HomePage extends HookConsumerWidget {
         communitySurfaceProgress.value = progress;
       },
     );
-    final focusedMessages = Stack(
+    final destinations = IndexedStack(
+      index: homeSelected ? 1 : 0,
       children: [
-        ImageFiltered(
-          key: const ValueKey('voice-recording-focus'),
-          enabled: recordingFocus.value,
-          imageFilter: ui.ImageFilter.blur(sigmaX: 6, sigmaY: 6),
-          child: ExcludeSemantics(
-            excluding: recordingFocus.value,
-            child: messages,
-          ),
-        ),
-        Positioned.fill(
-          child: IgnorePointer(
-            ignoring: !recordingFocus.value,
-            child: ColoredBox(
-              color: recordingFocus.value
-                  ? context.colors.surface.withValues(alpha: 0.18)
-                  : Colors.transparent,
-            ),
-          ),
+        TickerMode(enabled: !homeSelected, child: messages),
+        // Keep the Messages inventory mounted for its existing creation actions.
+        TickerMode(
+          enabled: homeSelected,
+          child: strip != null && !wide
+              ? const SizedBox.shrink()
+              : catchUp(context, visible: homeSelected),
         ),
       ],
     );
     final bottom = mobileTabBarBottom(context);
     Widget navigationBar(Axis axis) => MessagesNavigationBar(
       axis: axis,
-      onRecordingChanged: (value) => recordingFocus.value = value,
+      selectedTab: homeSelected ? MobileTab.home : MobileTab.messages,
+      selectTab: (selected) => selectedTab.value = selected,
       onSearch: openSearch,
-      agent: ConversationPaneScope(
-        controller: conversations,
-        child: Builder(builder: defaultAgentBuilder),
-      ),
-      creationActions: [
-        (label: 'New chat', symbol: 'message.circle', onPressed: newChat.value),
-        (label: 'New channel', symbol: 'number', onPressed: newChannel.value),
-        (label: 'New DM', symbol: 'person.circle', onPressed: newDm.value),
-        (
-          label: 'New workspace',
-          symbol: 'folder',
-          onPressed: newWorkspace.value,
-        ),
-      ],
+      creationActions: creationActions,
     );
     final workspace = DuoWorkspaceScaffold(
       navigationOverflow: 100,
@@ -501,7 +516,7 @@ class HomePage extends HookConsumerWidget {
                                 bottom: paneMedia.viewPadding.bottom + footer,
                               ),
                             ),
-                            child: focusedMessages,
+                            child: destinations,
                           ),
                           if (wide) ...[
                             Positioned(
@@ -563,7 +578,11 @@ class HomePage extends HookConsumerWidget {
     bool Function()? step({required bool forward, bool unreadOnly = false}) =>
         switch (conversationStepper.step) {
           null => null,
-          final step => () => step(forward: forward, unreadOnly: unreadOnly),
+          final step => () {
+            if (!step(forward: forward, unreadOnly: unreadOnly)) return false;
+            selectedTab.value = MobileTab.messages;
+            return true;
+          },
         };
     VoidCallback? stepCommunity(int by) {
       if (OrganizationEnvironment.enabled) return null;

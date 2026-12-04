@@ -1,6 +1,6 @@
 import 'dart:async';
 
-import '../../shared/widgets/agent_navigation_overlay.dart';
+import '../../shared/widgets/navigation_button_surface.dart';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
@@ -9,10 +9,8 @@ import 'package:flutter_hooks/flutter_hooks.dart';
 
 import '../../shared/theme/theme.dart';
 import '../../shared/theme/buzz_icons.dart';
-import '../../shared/widgets/navigation_button_surface.dart';
 import '../../shared/widgets/buzz_navigation_metrics.dart';
 import '../../shared/widgets/duo_toolbar.dart';
-import '../../shared/widgets/android_expanding_menu_button.dart';
 import '../../shared/widgets/ios_message_create_button.dart';
 
 bool _reduceShortcutMotion(BuildContext context) =>
@@ -20,223 +18,131 @@ bool _reduceShortcutMotion(BuildContext context) =>
     (defaultTargetPlatform == TargetPlatform.iOS &&
         View.of(context).platformDispatcher.accessibilityFeatures.reduceMotion);
 
-/// Separate glass shortcuts for search and creation.
+enum MobileTab { messages, home }
+
+const _nativeTabWidth = 192.0;
+// UIKit insets the glass capsule by 20 points on each side.
+const _navigationWidth = _nativeTabWidth - 40;
+
+/// Primary mobile navigation and the separate creation menu.
 class MessagesNavigationBar extends HookWidget {
   const MessagesNavigationBar({
     super.key,
     required this.onSearch,
+    required this.selectedTab,
+    required this.selectTab,
     required this.creationActions,
-    required this.agent,
-    this.onRecordingChanged,
     this.axis = Axis.horizontal,
   });
+  final MobileTab selectedTab;
+  final ValueChanged<MobileTab> selectTab;
   final Axis axis;
   final VoidCallback onSearch;
-  final Widget agent;
-  final ValueChanged<bool>? onRecordingChanged;
   final List<({String label, String symbol, VoidCallback? onPressed})>
   creationActions;
 
   @override
   Widget build(BuildContext context) {
     final menuOpen = useState(false);
-    final menuMoving = useState(false);
-    void menuVisibilityChanged(bool visible) {
-      if (menuOpen.value == visible) return;
-      menuMoving.value = !_reduceShortcutMotion(context);
-      menuOpen.value = visible;
-    }
-
-    useEffect(() {
-      menuOpen.value = false;
-      menuMoving.value = false;
-      return null;
-    }, [axis]);
-    final overlay = useState(false);
-    Widget hideDuringVoice(Widget child) => ExcludeSemantics(
-      excluding: overlay.value,
-      child: IgnorePointer(
-        ignoring: overlay.value,
-        child: Opacity(opacity: overlay.value ? 0 : 1, child: child),
-      ),
-    );
-    return AgentNavigationOverlay(
-      active: overlay,
-      menuOpen: menuOpen.value || menuMoving.value,
-      onRecordingChanged: onRecordingChanged,
-      child: Builder(
-        builder: (context) {
-          if (axis == Axis.vertical) {
-            final diameter = isCompactDuoWindow(context)
-                ? duoCoverRailActionSize
-                : 56.0;
-            return SizedBox(
-              width: 256,
-              height: 3 * diameter + Grid.xs * 2,
-              child: Stack(
-                clipBehavior: Clip.none,
-                children: [
-                  Positioned(
-                    right: 0,
-                    child: hideDuringVoice(
-                      IosMessageCreateButton(
-                        key: const ValueKey('vertical-create-menu'),
-                        mergingNavigation: true,
-                        navigationAxis: Axis.vertical,
-                        onMenuVisibilityChanged: menuVisibilityChanged,
-                        actions: creationActions,
-                        dividerBefore: const {3},
-                        accessibilityLabel: 'New',
-                        width: diameter,
-                        height: 3 * diameter + Grid.xs * 2,
-                        plain: false,
-                      ),
-                    ),
-                  ),
-                  Positioned(
-                    right: 0,
-                    top: 0,
-                    width: diameter,
-                    height: diameter + Grid.xs / 2,
-                    child: ClipRect(
-                      child: Align(
-                        alignment: Alignment.topCenter,
-                        child: _MenuNudge(
-                          axis: Axis.vertical,
-                          offset: menuOpen.value ? diameter + Grid.xs : 0,
-                          menuOpen: menuOpen.value,
-                          alignment: Alignment.center,
-                          child: hideDuringVoice(_search(context, diameter)),
-                        ),
-                      ),
-                    ),
-                  ),
-                  Positioned(
-                    bottom: 0,
-                    right: 0,
-                    width: 256,
-                    height: diameter,
-                    child: OverflowBox(
-                      alignment: Alignment.centerRight,
-                      minWidth: 0,
-                      maxWidth: 256,
-                      child: Align(
-                        widthFactor: 1,
-                        alignment: Alignment.centerRight,
-                        child: _MenuNudge(
-                          axis: Axis.vertical,
-                          offset: menuOpen.value ? -diameter - Grid.xs : 0,
-                          menuOpen: menuOpen.value,
-                          alignment: Alignment.center,
-                          onEnd: () => menuMoving.value = false,
-                          child: NavigationGlassGroup(
-                            diameter: diameter,
-                            child: agent,
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
-                ],
+    if (axis == Axis.vertical) {
+      final diameter = isCompactDuoWindow(context)
+          ? duoCoverRailActionSize
+          : 56.0;
+      return SizedBox(
+        width: 256,
+        height: 3 * diameter + Grid.xs * 2,
+        child: Stack(
+          clipBehavior: Clip.none,
+          children: [
+            Positioned(
+              right: 0,
+              child: IosMessageCreateButton(
+                key: const ValueKey('vertical-create-menu'),
+                mergingNavigation: true,
+                navigationAxis: Axis.vertical,
+                onMenuVisibilityChanged: (visible) => menuOpen.value = visible,
+                actions: creationActions,
+                dividerBefore: const {3},
+                accessibilityLabel: 'New',
+                width: diameter,
+                height: 3 * diameter + Grid.xs * 2,
+                plain: false,
               ),
-            );
-          }
-          if (defaultTargetPlatform == TargetPlatform.iOS) {
-            return SizedBox(
-              width: 256,
-              height: 56,
-              child: Stack(
-                clipBehavior: Clip.none,
-                children: [
-                  hideDuringVoice(
-                    IosMessageCreateButton(
-                      key: const ValueKey('horizontal-create-menu'),
-                      mergingNavigation: true,
-                      onMenuVisibilityChanged: menuVisibilityChanged,
-                      actions: creationActions,
-                      dividerBefore: const {3},
-                      label: 'New',
-                      showIconWithLabel: true,
-                      accessibilityLabel: 'New',
-                      width: 256,
-                      height: 56,
-                      plain: false,
-                    ),
-                  ),
-                  Positioned(
-                    left: 0,
-                    width: 72,
-                    top: 0,
-                    bottom: 0,
-                    child: ClipRect(
-                      child: Align(
-                        alignment: Alignment.centerLeft,
-                        child: _MenuNudge(
-                          offset: menuOpen.value ? 100 : 0,
-                          menuOpen: menuOpen.value,
-                          alignment: Alignment.center,
-                          child: hideDuringVoice(_search(context)),
-                        ),
-                      ),
-                    ),
-                  ),
-                  Positioned(
-                    right: 0,
-                    width: 256,
-                    top: 0,
-                    bottom: 0,
-                    child: OverflowBox(
-                      alignment: Alignment.centerRight,
-                      minWidth: 0,
-                      maxWidth: 256,
-                      child: Align(
-                        widthFactor: 1,
-                        alignment: Alignment.centerRight,
-                        child: _MenuNudge(
-                          offset: menuOpen.value ? -100 : 0,
-                          menuOpen: menuOpen.value,
-                          alignment: Alignment.center,
-                          onEnd: () => menuMoving.value = false,
-                          child: NavigationGlassGroup(child: agent),
-                        ),
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-            );
-          }
-          return SizedBox(
-            width: 224 + Grid.xs * 2,
-            height: 56,
-            child: Stack(
-              clipBehavior: Clip.none,
-              children: [
-                hideDuringVoice(
-                  Builder(
-                    builder: (controlsContext) => Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        NavigationButtonSurface(child: _search(context)),
-                        const SizedBox(width: Grid.xs),
-                        AndroidExpandingMenuButton(
-                          blurBackground:
-                              defaultTargetPlatform == TargetPlatform.android,
-                          expansionBoundsContext: controlsContext,
-                          actions: creationActions,
-                          dividerBefore: const {3},
-                        ),
-                        const SizedBox(width: Grid.xs),
-                        const SizedBox.square(dimension: 56),
-                      ],
-                    ),
+            ),
+            Positioned(
+              right: 0,
+              top: 0,
+              width: diameter,
+              height: diameter + Grid.xs / 2,
+              child: ClipRect(
+                child: Align(
+                  alignment: Alignment.topCenter,
+                  child: _MenuNudge(
+                    axis: Axis.vertical,
+                    offset: menuOpen.value ? diameter + Grid.xs : 0,
+                    menuOpen: menuOpen.value,
+                    alignment: Alignment.center,
+                    child: _search(context, diameter),
                   ),
                 ),
-                Positioned(right: 0, top: 0, child: agent),
-              ],
+              ),
             ),
-          );
-        },
+          ],
+        ),
+      );
+    }
+    Widget tab(String label, IconData icon, MobileTab destination) {
+      final selected = selectedTab == destination;
+      void select() => selectTab(destination);
+      return Semantics(
+        label: label,
+        selected: selected,
+        button: true,
+        onTap: select,
+        child: InkWell(
+          excludeFromSemantics: true,
+          borderRadius: BorderRadius.circular(Radii.full),
+          onTap: select,
+          child: Container(
+            constraints: const BoxConstraints(minWidth: 64, minHeight: 48),
+            decoration: BoxDecoration(
+              color: selected
+                  ? context.colors.onSurface.withValues(alpha: 0.1)
+                  : null,
+              borderRadius: BorderRadius.circular(Radii.full),
+            ),
+            child: Icon(icon, size: 24),
+          ),
+        ),
+      );
+    }
+
+    if (defaultTargetPlatform == TargetPlatform.iOS) {
+      return SizedBox(
+        width: _navigationWidth,
+        height: 56,
+        child: OverflowBox(
+          alignment: Alignment.center,
+          minWidth: _nativeTabWidth,
+          maxWidth: _nativeTabWidth,
+          child: _IosHomeTabs(selected: selectedTab, onSelect: selectTab),
+        ),
+      );
+    }
+    return NavigationButtonSurface(
+      capsule: true,
+      child: Material(
+        type: MaterialType.transparency,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: Grid.half),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              tab('Home', BuzzIcons.house300, MobileTab.home),
+              tab('Messages', BuzzIcons.messageCircle, MobileTab.messages),
+            ],
+          ),
+        ),
       ),
     );
   }
@@ -263,9 +169,7 @@ class _MenuNudge extends StatelessWidget {
     required this.menuOpen,
     required this.alignment,
     required this.child,
-    this.onEnd,
   });
-  final VoidCallback? onEnd;
   final double offset;
   final Axis axis;
   final bool menuOpen;
@@ -283,7 +187,6 @@ class _MenuNudge extends StatelessWidget {
       child: ExcludeSemantics(
         excluding: menuOpen,
         child: AnimatedContainer(
-          onEnd: onEnd,
           duration: duration,
           curve: Curves.easeOutCubic,
           transformAlignment: alignment,
@@ -300,6 +203,51 @@ class _MenuNudge extends StatelessWidget {
           ),
         ),
       ),
+    );
+  }
+}
+
+class _IosHomeTabs extends HookWidget {
+  const _IosHomeTabs({required this.selected, required this.onSelect});
+  final MobileTab selected;
+  final ValueChanged<MobileTab> onSelect;
+
+  @override
+  Widget build(BuildContext context) {
+    final bridge = useState<MethodChannel?>(null);
+    final active = navigationPrimaryForeground(context).toARGB32();
+    final inactive = navigationSecondaryForeground(context).toARGB32();
+    final appearance = {
+      'selected': selected.name,
+      'active': active,
+      'inactive': inactive,
+    };
+    final callback = useRef(onSelect)..value = onSelect;
+    useEffect(() {
+      final channel = bridge.value;
+      if (channel == null) return null;
+      channel.setMethodCallHandler((call) async {
+        if (call.method == 'selected') {
+          switch (call.arguments) {
+            case 'home':
+              callback.value(MobileTab.home);
+            case 'messages':
+              callback.value(MobileTab.messages);
+          }
+        }
+      });
+      return () => channel.setMethodCallHandler(null);
+    }, [bridge.value]);
+    useEffect(() {
+      bridge.value?.invokeMethod<void>('update', appearance);
+      return null;
+    }, [bridge.value, selected, active, inactive]);
+    return UiKitView(
+      viewType: 'buzz/home_tabs',
+      creationParamsCodec: const StandardMessageCodec(),
+      creationParams: appearance,
+      onPlatformViewCreated: (id) =>
+          bridge.value = MethodChannel('buzz/home_tabs/$id'),
     );
   }
 }

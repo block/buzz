@@ -13,6 +13,7 @@ class ChannelDetailPage extends ConsumerWidget {
   final String? initialAssistant;
   final String? initialMessageId;
   final String? initialThreadRootId;
+  final bool focusComposer;
   final InitialThreadRouteBehavior initialThreadRouteBehavior;
 
   const ChannelDetailPage({
@@ -22,6 +23,7 @@ class ChannelDetailPage extends ConsumerWidget {
     this.placement = ChannelRoutePlacement.lookup,
     this.initialAssistant,
     this.initialMessageId,
+    this.focusComposer = false,
     this.initialThreadRootId,
     this.initialThreadRouteBehavior = InitialThreadRouteBehavior.push,
   });
@@ -64,6 +66,7 @@ class ChannelDetailPage extends ConsumerWidget {
         initialMessageId: initialMessageId,
         initialThreadRootId: initialThreadRootId,
         initialThreadRouteBehavior: initialThreadRouteBehavior,
+        focusComposer: focusComposer,
       ),
     );
   }

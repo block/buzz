@@ -18,10 +18,12 @@ class PresetAgentAvatar extends HookWidget {
     required this.size,
     required this.fallback,
     this.posterPlaceholder,
+    this.artworkScale = animatedAvatarArtworkScale,
   });
 
   final String imageUrl;
   final double size;
+  final double artworkScale;
   final Widget fallback;
 
   /// A preloaded poster for spatial transitions in the character picker.
@@ -184,7 +186,7 @@ class PresetAgentAvatar extends HookWidget {
       dimension: size,
       child: clipArtwork(
         Transform.scale(
-          scale: animatedAvatarArtworkScale,
+          scale: artworkScale,
           child: isAndroid && videoUrl != null
               ? AndroidTransparentAvatar(
                   key: ValueKey(videoUrl),
