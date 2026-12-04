@@ -246,7 +246,7 @@ class _FeedCard extends HookConsumerWidget {
                 dimension: size,
                 child: Padding(
                   padding: const EdgeInsets.all(inset),
-                  child: artwork,
+                  child: _PauseWhileHidden(child: artwork),
                 ),
               );
             }

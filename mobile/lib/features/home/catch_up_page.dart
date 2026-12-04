@@ -552,13 +552,15 @@ class CatchUpPage extends HookConsumerWidget {
                       ),
                       child: Column(
                         children: [
-                          Image.asset(
-                            MediaQuery.disableAnimationsOf(context)
-                                ? 'assets/images/inbox-meditation-still.webp'
-                                : 'assets/images/inbox-meditation.webp',
-                            width: imageSize,
-                            height: imageSize,
-                            excludeFromSemantics: true,
+                          _PauseWhileHidden(
+                            child: Image.asset(
+                              MediaQuery.disableAnimationsOf(context)
+                                  ? 'assets/images/inbox-meditation-still.webp'
+                                  : 'assets/images/inbox-meditation.webp',
+                              width: imageSize,
+                              height: imageSize,
+                              excludeFromSemantics: true,
+                            ),
                           ),
                           const SizedBox(height: Grid.xs),
                           Text(
@@ -646,6 +648,17 @@ class _HomeVisibility extends InheritedWidget {
   @override
   bool updateShouldNotify(_HomeVisibility oldWidget) =>
       oldWidget.visible != visible;
+}
+
+/// Pauses a looping leaf, such as an animated image or avatar video, while
+/// Home is hidden. Keep it on leaves: a [TickerMode] change rebuilds every
+/// Consumer beneath it.
+class _PauseWhileHidden extends StatelessWidget {
+  const _PauseWhileHidden({required this.child});
+  final Widget child;
+  @override
+  Widget build(BuildContext context) =>
+      TickerMode(enabled: _HomeVisibility.of(context), child: child);
 }
 
 /// Only this leaf watches visibility. Preserve the rendered child when
