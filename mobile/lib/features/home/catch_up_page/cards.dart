@@ -149,6 +149,7 @@ class _MarkReadSwipe extends HookWidget {
   @override
   Widget build(BuildContext context) {
     const threshold = .58;
+    final gestureRead = useRef<VoidCallback?>(null);
     final progress = useValueNotifier(0.0);
     final pulse = useAnimationController(
       duration: const Duration(milliseconds: 180),
@@ -159,8 +160,17 @@ class _MarkReadSwipe extends HookWidget {
       key: ValueKey(id),
       direction: DismissDirection.endToStart,
       dismissThresholds: const {DismissDirection.endToStart: threshold},
-      onDismissed: (_) => onRead(),
+      confirmDismiss: (_) async {
+        (gestureRead.value ?? onRead)();
+        gestureRead.value = null;
+        return false;
+      },
       onUpdate: (details) {
+        if (details.progress == 0) {
+          gestureRead.value = null;
+        } else {
+          gestureRead.value ??= onRead;
+        }
         progress.value = (details.progress / threshold).clamp(0.0, 1.0);
         if (details.reached == details.previousReached) return;
         if (details.reached) {
@@ -472,6 +482,12 @@ class _ChannelRecap extends StatelessWidget {
       children: [
         Text(source, style: typography.copyWith(fontWeight: FontWeight.w600)),
         const SizedBox(height: Grid.xs),
+        if (item.channelMessages.isNotEmpty &&
+            item.marks.length > item.channelMessages.length)
+          Text(
+            'Latest ${item.channelMessages.length} of ${item.marks.length} unread messages',
+            style: Theme.of(context).textTheme.bodySmall,
+          ),
         if (sender != null) ...[sender!, const SizedBox(height: Grid.twelve)],
         if (senderTitle case final title?) ...[
           Semantics(

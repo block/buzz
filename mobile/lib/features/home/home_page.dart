@@ -1,4 +1,6 @@
 import 'dart:async';
+import '../../shared/me/me_sync.dart';
+import '../channels/bestie_transcription_control.dart';
 import '../../shared/widgets/native_route_controls.dart';
 
 import 'package:duo_kit/duo_kit.dart';
@@ -90,6 +92,7 @@ class HomePage extends HookConsumerWidget {
     final phoneNavigation = strip == null && !wide && showWorkspaceNavigation;
 
     final communitySurfaceProgress = useState(0.0);
+    final voiceScope = ref.watch(meSyncProvider);
     final selectedTab = useState(
       strip != null && !wide ? MobileTab.messages : MobileTab.home,
     );
@@ -568,6 +571,21 @@ class HomePage extends HookConsumerWidget {
                   child: MobileTabFooterBackdrop(
                     height: mobileTabFooterBackdropHeight(context),
                     tint: context.controlSurface,
+                  ),
+                ),
+              ),
+            if (voiceScope.config.nsec?.isNotEmpty == true)
+              Positioned(
+                right: Grid.sm,
+                bottom: mobileTabBarHeight + Grid.sm,
+                child: ConversationPaneScope(
+                  controller: conversations,
+                  child: BestieTranscriptionControl(
+                    key: ValueKey(voiceScope.cacheKey),
+                    scope: voiceScope.cacheKey,
+                    recipient: null,
+                    recoveryOnly: true,
+                    child: const SizedBox.shrink(),
                   ),
                 ),
               ),

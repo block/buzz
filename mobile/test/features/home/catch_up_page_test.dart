@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:buzz/features/channels/channel_management_provider.dart';
 import 'package:buzz/features/channels/reaction_row.dart';
 import 'package:buzz/features/channels/message_footer_layout.dart';
@@ -29,6 +30,9 @@ import 'package:flutter/material.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+part 'catch_up_page_review_cases.dart';
+part 'catch_up_page_fixtures.dart';
+
 const author =
     'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
 const root = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
@@ -36,132 +40,6 @@ const root = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
 class _ConnectingRelay extends RelaySessionNotifier {
   @override
   SessionState build() => const SessionState(status: SessionStatus.connecting);
-}
-
-class _ReactionRelay extends RelaySessionNotifier {
-  final _byChannel = <String, void Function(NostrEvent)>{};
-
-  @override
-  SessionState build() => const SessionState(status: SessionStatus.connected);
-
-  @override
-  Future<void Function()> subscribe(
-    NostrFilter filter,
-    void Function(NostrEvent) onEvent, {
-    void Function(String message)? onClosed,
-  }) async {
-    final channels = filter.tags['#h'];
-    if (channels?.length != 1 ||
-        !filter.kinds.contains(EventKind.reaction) ||
-        filter.limit != 0) {
-      return () {};
-    }
-    final channel = channels!.single;
-    _byChannel[channel] = onEvent;
-    return () => _byChannel.remove(channel);
-  }
-
-  @override
-  Future<List<NostrEvent>> queryRelay(
-    List<NostrFilter> filters, {
-    Duration timeout = const Duration(seconds: 8),
-  }) async => const [];
-
-  @override
-  Future<List<NostrEvent>> fetchHistory(
-    NostrFilter filter, {
-    Duration timeout = const Duration(seconds: 8),
-  }) async => const [];
-
-  void deliver(String channel, NostrEvent event) => _byChannel[channel]!(event);
-}
-
-class _Reactions extends Fake implements ChannelActions {
-  String? target;
-  @override
-  Future<void> addReaction(
-    String eventId,
-    String emoji, {
-    required String targetAuthor,
-  }) async {
-    target = eventId;
-  }
-}
-
-class _Channels extends ChannelsNotifier {
-  _Channels({this.extraChannel = false, this.includeDm = false});
-  final bool includeDm;
-  final bool extraChannel;
-  List<String> get names => [
-    'mobile',
-    'Walkthrough prep',
-    if (extraChannel) 'design',
-    if (includeDm) 'DM',
-  ];
-
-  @override
-  Future<List<Channel>> build() async => [
-    for (final name in names)
-      Channel(
-        id: name,
-        name: name,
-        channelType: name == 'DM' ? 'dm' : 'stream',
-        participantPubkeys: name == 'DM' ? [root, author] : [],
-        visibility: 'private',
-        description: '',
-        createdBy: author,
-        createdAt: DateTime(2026),
-        memberCount: 2,
-        isMember: true,
-        labels: name == 'Walkthrough prep' ? ['buzz.solo'] : [],
-      ),
-  ];
-
-  @override
-  Map<String, Map<String, ObservedUnreadEvent>>
-  get observedUnreadEventsByChannel => {
-    for (final name in names)
-      name: {
-        if (name == 'design' || name == 'Walkthrough prep' || name == 'DM')
-          'earlier': ObservedUnreadEvent(
-            id: 'earlier',
-            createdAt: 90,
-            rootId: null,
-            highPriority: false,
-            countsTowardBadge: false,
-            recapEvent: NostrEvent(
-              id: 'earlier',
-              pubkey: name == 'DM' ? author : 'other',
-              createdAt: 90,
-              kind: 9,
-              tags: [
-                ['h', name],
-              ],
-              content: 'Earlier $name message',
-              sig: '',
-            ),
-          ),
-        name: ObservedUnreadEvent(
-          id: name,
-          createdAt: 100,
-          rootId: null,
-          highPriority: false,
-          countsTowardBadge: false,
-          recapEvent: NostrEvent(
-            id: name,
-            pubkey: author,
-            createdAt: 100,
-            kind: 9,
-            tags: [
-              ['h', name],
-              if (name == 'design') ['p', author],
-            ],
-            content: 'Update in $name',
-            sig: '',
-          ),
-        ),
-      },
-  };
 }
 
 class _Reads extends ReadStateNotifier {
@@ -256,7 +134,9 @@ Future<void> _openHome(
         if (reactions != null)
           channelActionsProvider.overrideWithValue(reactions),
         if (relay != null) relaySessionProvider.overrideWith(() => relay),
-        catchUpChannelReactionHistoryProvider.overrideWith(
+        if (relay != null)
+          catchUpLiveAuxProvider.overrideWith((ref) => relay.updates.stream),
+        catchUpReactionHistoryProvider.overrideWith(
           (ref, channelId) async => [
             if (reactions != null)
               for (final target in ['Walkthrough prep', 'earlier'])
@@ -329,6 +209,7 @@ Future<void> _openHome(
 }
 
 void main() {
+  _reviewRegressionTests();
   testWidgets(
     'Home counts top-level and threaded DMs once and shows their conversation layouts',
     (tester) async {
@@ -337,6 +218,11 @@ void main() {
       final top = find.byKey(const ValueKey('source:DM'));
       final thread = find.byKey(const ValueKey('dm-thread:DM:$root'));
       for (final card in [top, thread]) {
+        await tester.scrollUntilVisible(
+          card,
+          280,
+          scrollable: find.byType(Scrollable).first,
+        );
         expect(
           find.descendant(of: card, matching: find.text('DM with Honey')),
           findsOneWidget,
@@ -423,6 +309,7 @@ void main() {
             userCacheProvider.overrideWith(_Profiles.new),
             catchUpFeedProvider.overrideWithValue(const []),
             catchUpCountProvider.overrideWithValue(4),
+            catchUpIncompleteProvider.overrideWithValue(false),
             catchUpCountReadyProvider.overrideWith((ref) {
               ready.addListener(ref.invalidateSelf);
               ref.onDispose(() => ready.removeListener(ref.invalidateSelf));
@@ -441,10 +328,7 @@ void main() {
       expect(find.byType(FlappingBee), findsNothing);
       ready.value = true;
       await tester.pump();
-      await tester.pump(const Duration(milliseconds: 2699));
-      expect(find.text('Hey'), findsNothing);
-      expect(find.text('You have 4 updates.'), findsNothing);
-      await tester.pump(const Duration(milliseconds: 1));
+
       expect(find.text('You have 4 updates.'), findsOneWidget);
       await tester.pump(const Duration(milliseconds: 120));
       expect(
@@ -758,6 +642,11 @@ void main() {
     (tester) async {
       await _openHome(tester, extraChannel: true, reactions: _Reactions());
       for (final channel in ['mobile', 'design']) {
+        await tester.scrollUntilVisible(
+          find.text('Update in $channel'),
+          280,
+          scrollable: find.byType(Scrollable).first,
+        );
         final card = find.ancestor(
           of: find.text('Update in $channel'),
           matching: find.byType(Card),
@@ -810,7 +699,6 @@ void main() {
       addTearDown(() => tester.binding.setSurfaceSize(null));
       final pane = ConversationPaneController();
       await _openHome(tester, pane: pane);
-      expect(find.text('Update in mobile'), findsOneWidget);
       expect(find.text('You have 4 updates.'), findsOneWidget);
       final summaryPositions = [
         '1 mention',
@@ -941,6 +829,11 @@ void main() {
         matching: find.byType(Card),
       );
       final reply = find.descendant(of: card, matching: find.text('Reply'));
+      await tester.scrollUntilVisible(
+        reply,
+        260,
+        scrollable: find.byType(Scrollable).first,
+      );
       await Scrollable.ensureVisible(tester.element(reply), alignment: .5);
       await tester.pumpAndSettle();
       await tester.tap(reply);
@@ -960,6 +853,11 @@ void main() {
   ) async {
     await _openHome(tester);
     final card = find.byKey(const ValueKey('source:Walkthrough prep'));
+    await tester.scrollUntilVisible(
+      card,
+      260,
+      scrollable: find.byType(Scrollable).first,
+    );
     final reply = tester.getRect(
       find.descendant(
         of: card,
@@ -1006,6 +904,11 @@ void main() {
         hasExistingReaction: false,
       );
       final text = find.text('Update in Walkthrough prep');
+      await tester.scrollUntilVisible(
+        text,
+        260,
+        scrollable: find.byType(Scrollable).first,
+      );
       await Scrollable.ensureVisible(tester.element(text), alignment: .5);
       await tester.pumpAndSettle();
       final bubble = find
@@ -1100,6 +1003,11 @@ void main() {
       of: card,
       matching: find.text('Update in Walkthrough prep'),
     );
+    await tester.scrollUntilVisible(
+      message,
+      260,
+      scrollable: find.byType(Scrollable).first,
+    );
     await Scrollable.ensureVisible(tester.element(message), alignment: .5);
     await tester.pumpAndSettle();
     final rows = find.descendant(of: card, matching: find.byType(ReactionRow));
@@ -1156,6 +1064,11 @@ void main() {
         ),
       );
       final target = find.text('Update in Walkthrough prep');
+      await tester.scrollUntilVisible(
+        target,
+        260,
+        scrollable: find.byType(Scrollable).first,
+      );
       await Scrollable.ensureVisible(tester.element(target), alignment: .5);
       await tester.pumpAndSettle();
       final controls = find.byWidgetPredicate(
@@ -1184,6 +1097,11 @@ void main() {
         matching: action == 'React'
             ? find.text('Update in Walkthrough prep')
             : find.byTooltip(action),
+      );
+      await tester.scrollUntilVisible(
+        target,
+        260,
+        scrollable: find.byType(Scrollable).first,
       );
       await Scrollable.ensureVisible(tester.element(target), alignment: .5);
       await tester.pumpAndSettle();

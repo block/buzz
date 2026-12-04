@@ -1,0 +1,125 @@
+part of 'catch_up_page_test.dart';
+
+class _ReactionRelay extends RelaySessionNotifier {
+  final queries = <List<NostrFilter>>[];
+  final updates = StreamController<List<NostrEvent>>.broadcast();
+  final events = <NostrEvent>[];
+  @override
+  SessionState build() => const SessionState(status: SessionStatus.connected);
+
+  @override
+  Future<List<NostrEvent>> queryRelay(
+    List<NostrFilter> filters, {
+    Duration timeout = const Duration(seconds: 8),
+  }) async {
+    queries.add(filters);
+    return const [];
+  }
+
+  @override
+  Future<List<NostrEvent>> fetchHistory(
+    NostrFilter filter, {
+    Duration timeout = const Duration(seconds: 8),
+  }) async => const [];
+
+  void deliver(String channel, NostrEvent event) {
+    events.add(event);
+    updates.add(List.of(events));
+  }
+}
+
+class _Reactions extends Fake implements ChannelActions {
+  String? target;
+  @override
+  Future<void> addReaction(
+    String eventId,
+    String emoji, {
+    required String targetAuthor,
+  }) async {
+    target = eventId;
+  }
+}
+
+class _Channels extends ChannelsNotifier {
+  _Channels({this.extraChannel = false, this.includeDm = false});
+  final bool includeDm;
+  final bool extraChannel;
+  ObservedUnreadEvent? incoming;
+  void deliver(ObservedUnreadEvent event) {
+    incoming = event;
+    state = AsyncData([...state.requireValue]);
+  }
+
+  List<String> get names => [
+    'mobile',
+    'Walkthrough prep',
+    if (extraChannel) 'design',
+    if (includeDm) 'DM',
+  ];
+
+  @override
+  Future<List<Channel>> build() async => [
+    for (final name in names)
+      Channel(
+        id: name,
+        name: name,
+        channelType: name == 'DM' ? 'dm' : 'stream',
+        participantPubkeys: name == 'DM' ? [root, author] : [],
+        visibility: 'private',
+        description: '',
+        createdBy: author,
+        createdAt: DateTime(2026),
+        memberCount: 2,
+        isMember: true,
+        labels: name == 'Walkthrough prep' ? ['buzz.solo'] : [],
+      ),
+  ];
+
+  @override
+  Map<String, Map<String, ObservedUnreadEvent>>
+  get observedUnreadEventsByChannel => {
+    for (final name in names)
+      name: {
+        if (name == 'Walkthrough prep' && incoming != null)
+          incoming!.id: incoming!,
+        if (name == 'design' || name == 'Walkthrough prep' || name == 'DM')
+          'earlier': ObservedUnreadEvent(
+            id: 'earlier',
+            createdAt: 90,
+            rootId: null,
+            highPriority: false,
+            countsTowardBadge: false,
+            recapEvent: NostrEvent(
+              id: 'earlier',
+              pubkey: name == 'DM' ? author : 'other',
+              createdAt: 90,
+              kind: 9,
+              tags: [
+                ['h', name],
+              ],
+              content: 'Earlier $name message',
+              sig: '',
+            ),
+          ),
+        name: ObservedUnreadEvent(
+          id: name,
+          createdAt: 100,
+          rootId: null,
+          highPriority: false,
+          countsTowardBadge: false,
+          recapEvent: NostrEvent(
+            id: name,
+            pubkey: author,
+            createdAt: 100,
+            kind: 9,
+            tags: [
+              ['h', name],
+              if (name == 'design') ['p', author],
+            ],
+            content: 'Update in $name',
+            sig: '',
+          ),
+        ),
+      },
+  };
+}

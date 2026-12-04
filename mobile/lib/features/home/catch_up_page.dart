@@ -123,7 +123,12 @@ class CatchUpPage extends HookConsumerWidget {
         },
         onAdded: (emoji) {
           if (!context.mounted) return;
-          ref.invalidate(catchUpChannelReactionHistoryProvider(channelId));
+          ref.invalidate(
+            catchUpReactionHistoryProvider((
+              channelId: channelId,
+              messageId: message.id,
+            )),
+          );
         },
         onFailed: () {
           if (context.mounted && entrance.value?.id == message.id) {
@@ -214,20 +219,13 @@ class CatchUpPage extends HookConsumerWidget {
         : 'Hey, ${name.split(RegExp(r'\s+')).first}';
     final digest = ref.watch(catchUpFeedProvider);
     final total = ref.watch(catchUpCountProvider);
+    final ready = ref.watch(catchUpCountReadyProvider);
+    final incomplete = !ready && ref.watch(catchUpIncompleteProvider);
     final dataPending =
-        viewer != null &&
-        digest.isEmpty &&
-        !ref.watch(catchUpCountReadyProvider);
-    final pending = useRef(dataPending)..value = dataPending;
-    final phraseIndex = useState<int?>(dataPending ? 0 : null);
-    final hasShownLoader = useRef(dataPending);
-    useEffect(() {
-      if (dataPending && phraseIndex.value == null) {
-        hasShownLoader.value = true;
-        phraseIndex.value = 0;
-      }
-      return null;
-    }, [dataPending]);
+        viewer != null && digest.isEmpty && !ready && !incomplete;
+    final phraseIndex = useState(0);
+    final hasShownLoader = useRef(false);
+    if (dataPending) hasShownLoader.value = true;
     final sessionStatus = ref.watch(
       relaySessionProvider.select((s) => s.status),
     );
@@ -244,41 +242,21 @@ class CatchUpPage extends HookConsumerWidget {
       );
       return timer.cancel;
     }, [offline, visible]);
-    final feedPending = phraseIndex.value != null;
-    useEffect(
-      () {
-        if (!feedPending || !visible) return null;
-        if (waitingForConnection.value) {
-          if (!pending.value) phraseIndex.value = null;
-          return null;
-        }
-        final timer = Timer.periodic(const Duration(seconds: 3), (timer) {
-          if (!pending.value) timer.cancel();
-          phraseIndex.value = pending.value
-              ? (phraseIndex.value! + 1) % _LoadingGreeting.phrases.length
-              : null;
-        });
-        return timer.cancel;
-      },
-      [
-        feedPending,
-        visible,
-        waitingForConnection.value,
-        waitingForConnection.value && dataPending,
-      ],
-    );
-    final caughtUp = !feedPending && total == 0 && digest.isEmpty;
+    final feedPending = dataPending;
+    useEffect(() {
+      if (!dataPending || !visible || waitingForConnection.value) return null;
+      final timer = Timer.periodic(const Duration(seconds: 3), (_) {
+        phraseIndex.value =
+            (phraseIndex.value + 1) % _LoadingGreeting.phrases.length;
+      });
+      return timer.cancel;
+    }, [dataPending, visible, waitingForConnection.value]);
+    final caughtUp = ready && total == 0 && digest.isEmpty;
     final hasShownCards = useRef(false);
     if (!feedPending && digest.isNotEmpty) hasShownCards.value = true;
     final headline = caughtUp
         ? 'You’re all caught up.'
         : 'You have $total ${total == 1 ? 'update' : 'updates'}.';
-    ref.read(userCacheProvider.notifier).requestLinked({
-      for (final item in digest) ...[
-        item.author,
-        ...item.channelMessages.map((event) => event.pubkey),
-      ],
-    });
     Widget senderAvatar(String author, {double size = 64}) {
       final profile = profiles[author];
       final isAgent = profile?.ownerPubkey != null;
@@ -382,10 +360,43 @@ class CatchUpPage extends HookConsumerWidget {
     );
     final summaryLabel = rowTitleStyle.copyWith(fontWeight: FontWeight.w500);
     void markRead(CatchUpEntry item) {
+      if (!context.mounted ||
+          ref.read(myPubkeyProvider) != viewer ||
+          ref.read(relayConfigProvider).baseUrl != community.baseUrl) {
+        return;
+      }
       ref.read(inboxLocalStateProvider.notifier).clearUnread([
         item.id,
         ...item.marks.keys,
       ]);
+      final source = item.id == 'source:${item.channel.id}';
+      final groupedThread =
+          item.kind == 'Threads' || item.id.startsWith('dm-thread:');
+      final frontier = source
+          ? item.channel.id
+          : groupedThread
+          ? threadContextKey(item.replyRootId)
+          : null;
+      final current = ref.read(catchUpFeedProvider);
+      final overlapping = current
+          .where(
+            (entry) =>
+                entry.channel.id == item.channel.id &&
+                (source ||
+                    entry.replyRootId == item.replyRootId ||
+                    entry.id == 'source:${entry.channel.id}'),
+          )
+          .expand((entry) => entry.marks.entries)
+          .any(
+            (mark) =>
+                mark.value <= item.at && !item.marks.containsKey(mark.key),
+          );
+      if (frontier != null && !overlapping) {
+        ref
+            .read(readStateProvider.notifier)
+            .markContextRead(frontier, item.at, explicit: true);
+        return;
+      }
       for (final entry in item.marks.entries) {
         ref
             .read(readStateProvider.notifier)
@@ -431,6 +442,81 @@ class CatchUpPage extends HookConsumerWidget {
     final cardShape = RoundedRectangleBorder(
       borderRadius: BorderRadius.circular(40),
     );
+    Widget buildCard(CatchUpEntry item) {
+      ref.read(userCacheProvider.notifier).requestLinked({
+        item.author,
+        ...item.channelMessages.map((event) => event.pubkey),
+      });
+      return KeyedSubtree(
+        key: ValueKey(('card', item.id)),
+        child: Semantics(
+          key: cardKeys[item.id],
+          customSemanticsActions: {
+            const CustomSemanticsAction(label: 'Mark as read'): () =>
+                markRead(item),
+          },
+          child: Padding(
+            padding: const EdgeInsets.only(bottom: Grid.half),
+            child: _MarkReadSwipe(
+              id: item.id,
+              onRead: () => markRead(item),
+              child: Card(
+                margin: EdgeInsets.zero,
+                elevation: 0,
+                color: cardColor,
+                shape: cardShape,
+                clipBehavior: Clip.antiAlias,
+                child: GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onTap: () => openMessage(item),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: Grid.sm,
+                      vertical: Grid.md,
+                    ),
+                    child: _ChannelRecap(
+                      exchange:
+                          (item.section == 'Thread replies' ||
+                              item.section == 'Channels' ||
+                              (item.section == 'DMs' && item.threadId != null))
+                          ? _ThreadExchange(
+                              item: item,
+                              avatar: (author) => senderAvatar(
+                                author,
+                                size: item.channelMessages.isNotEmpty
+                                    ? messageAvatarSize
+                                    : 64,
+                              ),
+                              reactionBubble: reactionBubble,
+                            )
+                          : null,
+                      sender:
+                          (item.section == 'Thread replies' ||
+                              item.section == 'Channels' ||
+                              (item.section == 'DMs' && item.threadId != null))
+                          ? null
+                          : senderAvatar(item.author),
+                      senderTitle: item.section == 'Mentions'
+                          ? profiles[item.author]?.label ??
+                                shortPubkey(item.author)
+                          : null,
+                      source: item.source,
+                      item: item,
+                      reactionBubble: reactionBubble,
+                      footer: _ReplyFooter(
+                        onReact: reactTo(item.channel.id, _recapMessage(item)),
+                        onReply: () => openMessage(item, focusComposer: true),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+
     final content = Padding(
       padding: const EdgeInsets.fromLTRB(Grid.half, 0, Grid.half, 190),
       child: _LoadingTransition(
@@ -481,81 +567,6 @@ class CatchUpPage extends HookConsumerWidget {
                     ),
                   ),
                 ),
-            for (final item in ordered)
-              KeyedSubtree(
-                key: ValueKey(('card', item.id)),
-                child: Semantics(
-                  key: cardKeys[item.id],
-                  customSemanticsActions: {
-                    const CustomSemanticsAction(label: 'Mark as read'): () =>
-                        markRead(item),
-                  },
-                  child: Padding(
-                    padding: const EdgeInsets.only(bottom: Grid.half),
-                    child: _MarkReadSwipe(
-                      id: item.id,
-                      onRead: () => markRead(item),
-                      child: Card(
-                        margin: EdgeInsets.zero,
-                        elevation: 0,
-                        color: cardColor,
-                        shape: cardShape,
-                        clipBehavior: Clip.antiAlias,
-                        child: GestureDetector(
-                          behavior: HitTestBehavior.opaque,
-                          onTap: () => openMessage(item),
-                          child: Padding(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: Grid.sm,
-                              vertical: Grid.md,
-                            ),
-                            child: _ChannelRecap(
-                              exchange:
-                                  (item.section == 'Thread replies' ||
-                                      item.section == 'Channels' ||
-                                      (item.section == 'DMs' &&
-                                          item.threadId != null))
-                                  ? _ThreadExchange(
-                                      item: item,
-                                      avatar: (author) => senderAvatar(
-                                        author,
-                                        size: item.channelMessages.isNotEmpty
-                                            ? messageAvatarSize
-                                            : 64,
-                                      ),
-                                      reactionBubble: reactionBubble,
-                                    )
-                                  : null,
-                              sender:
-                                  (item.section == 'Thread replies' ||
-                                      item.section == 'Channels' ||
-                                      (item.section == 'DMs' &&
-                                          item.threadId != null))
-                                  ? null
-                                  : senderAvatar(item.author),
-                              senderTitle: item.section == 'Mentions'
-                                  ? profiles[item.author]?.label ??
-                                        shortPubkey(item.author)
-                                  : null,
-                              source: item.source,
-                              item: item,
-                              reactionBubble: reactionBubble,
-                              footer: _ReplyFooter(
-                                onReact: reactTo(
-                                  item.channel.id,
-                                  _recapMessage(item),
-                                ),
-                                onReply: () =>
-                                    openMessage(item, focusComposer: true),
-                              ),
-                            ),
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-              ),
           ],
         ),
       ),
@@ -693,7 +704,7 @@ class CatchUpPage extends HookConsumerWidget {
                                           ),
                                           waitingForConnection:
                                               waitingForConnection.value,
-                                          index: phraseIndex.value!,
+                                          index: phraseIndex.value,
                                         )
                                       : Column(
                                           crossAxisAlignment:
@@ -710,7 +721,12 @@ class CatchUpPage extends HookConsumerWidget {
                                                     .onSurfaceVariant,
                                               ),
                                             ),
-                                            if (total != null)
+                                            if (incomplete)
+                                              Text(
+                                                'Some updates couldn’t be loaded.',
+                                                style: heading,
+                                              )
+                                            else if (total != null)
                                               _LoadingTransition(
                                                 child: caughtUp
                                                     ? Text(
@@ -844,8 +860,35 @@ class CatchUpPage extends HookConsumerWidget {
                 );
               },
             )
-          else
-            SliverToBoxAdapter(child: content),
+          else if (feedPending)
+            SliverToBoxAdapter(child: content)
+          else ...[
+            for (final section in sections.values) ...[
+              // Keep one anchor per section so the summary can jump directly
+              // to it even before the remaining cards have been laid out.
+              SliverToBoxAdapter(
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: Grid.half),
+                  child: buildCard(section.first),
+                ),
+              ),
+              if (section.length > 1)
+                SliverPadding(
+                  padding: const EdgeInsets.symmetric(horizontal: Grid.half),
+                  sliver: SliverList.builder(
+                    itemCount: section.length - 1,
+                    findChildIndexCallback: (key) {
+                      final index = section.indexWhere(
+                        (entry) => ValueKey(('card', entry.id)) == key,
+                      );
+                      return index < 1 ? null : index - 1;
+                    },
+                    itemBuilder: (_, index) => buildCard(section[index + 1]),
+                  ),
+                ),
+            ],
+            const SliverToBoxAdapter(child: SizedBox(height: 190)),
+          ],
         ],
       ),
     );

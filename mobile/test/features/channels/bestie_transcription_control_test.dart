@@ -155,7 +155,7 @@ void main() {
     );
   }
 
-  Future<void> mount(WidgetTester tester) async {
+  Future<void> mount(WidgetTester tester, {bool recoveryOnly = false}) async {
     await tester.pumpWidget(
       ProviderScope(
         overrides: [
@@ -209,6 +209,7 @@ void main() {
                       builder: (_, visible, _) => !visible
                           ? const SizedBox()
                           : BestieTranscriptionControl(
+                              recoveryOnly: recoveryOnly,
                               scope: sync.cacheKey,
                               recipient: 'a' * 64,
                               child: SizedBox(
@@ -360,7 +361,8 @@ void main() {
       audioPath: '/saved.wav',
       text: 'Retained text',
     );
-    await mount(tester);
+    await mount(tester, recoveryOnly: true);
+    expect(find.text('Retry transcript'), findsOneWidget);
     final surface = tester.widget<BestieTranscriptionSurface>(
       find.byType(BestieTranscriptionSurface),
     );

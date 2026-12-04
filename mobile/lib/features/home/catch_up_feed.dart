@@ -1,7 +1,5 @@
 import 'dart:async';
 
-import 'package:flutter/foundation.dart';
-
 import '../channels/dm_channel_labels.dart';
 import '../../shared/identity_names/identity_names_provider.dart';
 import '../channels/channel_messages_provider.dart';
@@ -46,124 +44,94 @@ typedef CatchUpEntry = ({
 /// A message whose reactions can appear in a Home recap.
 typedef CatchUpReactionTarget = ({String channelId, String messageId});
 
-/// Read auxiliary events once for the message and parent IDs of a channel's
-/// current recaps, without opening the full conversation to fill Home.
-final catchUpChannelReactionHistoryProvider = FutureProvider.autoDispose
-    .family<List<NostrEvent>, String>((ref, channelId) async {
-      ref.watch(relayConfigProvider);
-      ref.watch(myPubkeyProvider);
-      final connected = ref.watch(
-        relaySessionProvider.select((s) => s.status == SessionStatus.connected),
-      );
-      final ids = ref.watch(_recapMessageIdsProvider(channelId));
-      if (!connected || ids.isEmpty) return const [];
-      final session = ref.read(relaySessionProvider.notifier);
-      // Start the live stream before reading history so they overlap.
-      await ref.watch(_liveRecapReactionsProvider(channelId).future);
-      if (!ref.mounted) return const [];
-      return readChannelMessageAux(session, channelId, ids.split('\n'));
-    });
+// Cards built in one frame share a relay read. Providers for individual IDs
+// retain their results while mounted when another card gains a message.
+class _HomeHistoryBatch {
+  _HomeHistoryBatch(this.fetch);
+  final Future<List<NostrEvent>> Function(List<String>) fetch;
+  final _pending = <String, Completer<List<NostrEvent>>>{};
 
-final _recapMessageIdsProvider = Provider.autoDispose.family<String, String>(
-  (ref, channelId) => ref.watch(
-    catchUpFeedProvider.select((entries) {
-      final ids = <String>{
-        for (final entry in entries)
-          if (entry.channel.id == channelId) ...[
-            entry.messageId,
-            entry.replyHeadId,
-            for (final message in entry.channelMessages) message.id,
-          ],
-      }.toList()..sort();
-      return ids.join('\n');
-    }),
-  ),
-);
+  Future<List<NostrEvent>> read(String id) {
+    if (_pending.isEmpty) scheduleMicrotask(_flush);
+    return _pending.putIfAbsent(id, Completer<List<NostrEvent>>.new).future;
+  }
 
-final _liveRecapReactionsProvider = StreamProvider.autoDispose
-    .family<List<NostrEvent>, String>((ref, channelId) {
-      ref.watch(relayConfigProvider);
-      ref.watch(myPubkeyProvider);
-      final connected = ref.watch(
-        relaySessionProvider.select((s) => s.status == SessionStatus.connected),
-      );
-      final ids = ref.watch(_recapMessageIdsProvider(channelId));
-      if (!connected || ids.isEmpty) return Stream.value(const []);
-      final targets = ids.split('\n').toSet();
-      final session = ref.read(relaySessionProvider.notifier);
-      final controller = StreamController<List<NostrEvent>>();
-      final events = <String, NostrEvent>{};
-      VoidCallback? closeSubscription;
-      ref.onDispose(() {
-        closeSubscription?.call();
-        unawaited(controller.close());
-      });
-      unawaited(() async {
-        try {
-          final close = await session.subscribe(
-            NostrFilter(
-              kinds: const [
-                EventKind.reaction,
-                EventKind.deletion,
-                EventKind.nip29DeleteEvent,
-              ],
-              tags: {
-                '#h': [channelId],
-              },
-              limit: 0,
-            ),
-            (event) {
-              if (!ref.mounted) return;
-              // Buzz routes tagless reactions and deletions by their stored
-              // channel. Their signed payload often has no #h tag.
-              if (event.channelId != null && event.channelId != channelId) {
-                return;
-              }
-              if (event.kind == EventKind.reaction &&
-                  !targets.contains(
-                    event.tags
-                        .where((tag) => tag.length > 1 && tag.first == 'e')
-                        .lastOrNull?[1],
-                  )) {
-                return;
-              }
-              events[event.id] = event;
-              // History remains the source for earlier events. Keep this
-              // lightweight subscription's replay buffer bounded.
-              if (events.length > 200) events.remove(events.keys.first);
-              controller.add(events.values.toList());
-            },
-          );
-          if (ref.mounted) {
-            closeSubscription = close;
-            controller.add(events.values.toList());
-          } else {
-            close();
-          }
-        } catch (error, stack) {
-          if (ref.mounted) controller.addError(error, stack);
+  Future<void> _flush() async {
+    final pending = Map.of(_pending);
+    _pending.clear();
+    final ids = pending.keys.toList();
+    for (var i = 0; i < ids.length; i += 32) {
+      final batch = ids.skip(i).take(32).toList();
+      try {
+        final events = await fetch(batch);
+        for (final id in batch) {
+          pending[id]!.complete(events);
         }
-      }());
-      return controller.stream;
+      } catch (error, stack) {
+        for (final id in batch) {
+          pending[id]!.completeError(error, stack);
+        }
+      }
+    }
+  }
+}
+
+final _auxBatchProvider = Provider.autoDispose
+    .family<_HomeHistoryBatch, String>((ref, channelId) {
+      final session = ref.watch(relaySessionProvider.notifier);
+      return _HomeHistoryBatch(
+        (ids) => readChannelMessageAux(session, channelId, ids),
+      );
     });
+
+final catchUpReactionHistoryProvider = FutureProvider.autoDispose
+    .family<List<NostrEvent>, CatchUpReactionTarget>((ref, target) async {
+      ref.watch(relayConfigProvider);
+      ref.watch(myPubkeyProvider);
+      final connected = ref.watch(
+        relaySessionProvider.select((s) => s.status == SessionStatus.connected),
+      );
+      if (!connected) return const [];
+      return ref
+          .watch(_auxBatchProvider(target.channelId))
+          .read(target.messageId);
+    });
+
+final catchUpLiveAuxProvider = StreamProvider.autoDispose<List<NostrEvent>>((
+  ref,
+) {
+  ref.watch(relayConfigProvider);
+  ref.watch(myPubkeyProvider);
+  final session = ref.watch(relaySessionProvider.notifier);
+  final stream = StreamController<List<NostrEvent>>();
+  final events = <String, NostrEvent>{};
+  final remove = session.addLiveEventObserver((event) {
+    if (!NostrFilters.channelAuxKinds.contains(event.kind) ||
+        events.containsKey(event.id)) {
+      return;
+    }
+    events[event.id] = event;
+    if (events.length > 256) events.remove(events.keys.first);
+    stream.add(events.values.toList());
+  });
+  ref.onDispose(() {
+    remove();
+    unawaited(stream.close());
+  });
+  return stream.stream;
+});
 
 final catchUpReactionsProvider = Provider.autoDispose
     .family<List<TimelineReaction>, CatchUpReactionTarget>((ref, target) {
       final history =
-          ref
-              .watch(catchUpChannelReactionHistoryProvider(target.channelId))
-              .value ??
+          ref.watch(catchUpReactionHistoryProvider(target)).value ??
           const <NostrEvent>[];
       final live =
-          ref.watch(_liveRecapReactionsProvider(target.channelId)).value ??
-          const <NostrEvent>[];
+          ref.watch(catchUpLiveAuxProvider).value ?? const <NostrEvent>[];
       final events = mergeThreadEvents(
         history,
         live.where(
-          (e) =>
-              e.kind == EventKind.reaction ||
-              e.kind == EventKind.deletion ||
-              e.kind == EventKind.nip29DeleteEvent,
+          (e) => e.channelId == null || e.channelId == target.channelId,
         ),
       );
       final deleted = {
@@ -181,6 +149,19 @@ final catchUpReactionsProvider = Provider.autoDispose
           const [];
     });
 
+final _parentBatchProvider = Provider.autoDispose((ref) {
+  final session = ref.watch(relaySessionProvider.notifier);
+  return _HomeHistoryBatch(
+    (ids) => session.fetchHistory(
+      NostrFilter(
+        ids: ids,
+        kinds: EventKind.channelMessageEventKinds,
+        limit: ids.length,
+      ),
+    ),
+  );
+});
+
 final catchUpParentProvider = FutureProvider.autoDispose
     .family<NostrEvent?, ({String channelId, String messageId})>((
       ref,
@@ -189,17 +170,8 @@ final catchUpParentProvider = FutureProvider.autoDispose
       ref.watch(relayConfigProvider);
       ref.watch(myPubkeyProvider);
       final events = await ref
-          .watch(relaySessionProvider.notifier)
-          .fetchHistory(
-            NostrFilter(
-              ids: [target.messageId],
-              kinds: EventKind.channelMessageEventKinds,
-              tags: {
-                '#h': [target.channelId],
-              },
-              limit: 1,
-            ),
-          );
+          .watch(_parentBatchProvider)
+          .read(target.messageId);
       return events
           .where(
             (event) =>
@@ -227,10 +199,19 @@ final _unreadHistoryReadyProvider = FutureProvider<bool>((ref) async {
   return true;
 });
 
+final catchUpIncompleteProvider = Provider<bool>((ref) {
+  final activity = ref.watch(activityProvider);
+  return ref.watch(unreadHistoryIncompleteProvider) ||
+      ref.watch(channelsProvider).hasError ||
+      activity.hasError ||
+      (!activity.isLoading && activity.value?.complete == false);
+});
+
 final catchUpCountReadyProvider = Provider<bool>((ref) {
   final history = ref.watch(_unreadHistoryReadyProvider);
   final activity = ref.watch(activityProvider);
-  return !history.isLoading &&
+  return !ref.watch(catchUpIncompleteProvider) &&
+      !history.isLoading &&
       history.asData?.value == true &&
       !activity.isLoading &&
       activity.asData?.value.complete == true &&
@@ -261,6 +242,17 @@ final _homeInboxProvider = Provider(
       ? ref.watch(observedInboxItemsProvider)
       : ref.watch(inboxItemsProvider),
 );
+
+// A live message changes one channel's revision. Keep the sorted unread
+// window and its read markers for the other channels in this account.
+typedef _UnreadWindow = ({List<NostrEvent> events, Map<String, int> marks});
+final _unreadWindowsProvider = Provider((ref) {
+  ref.watch(channelsProvider.notifier);
+  ref.watch(relayConfigProvider);
+  ref.watch(myPubkeyProvider);
+  ref.watch(readStateProvider);
+  return <String, ({int revision, _UnreadWindow window})>{};
+});
 
 /// Joined-channel recaps and addressed activity for the active identity.
 final catchUpFeedProvider = Provider<List<CatchUpEntry>>((ref) {
@@ -311,7 +303,14 @@ final catchUpFeedProvider = Provider<List<CatchUpEntry>>((ref) {
       );
     }
   }
-  for (final c in joined.values) {
+  final windows = ref.watch(_unreadWindowsProvider);
+  windows.removeWhere((id, _) => !joined.containsKey(id));
+  _UnreadWindow windowFor(Channel c) {
+    final revision = observed is ObservedUnreadSnapshot
+        ? observed.revisionOf(c.id)
+        : null;
+    final cached = windows[c.id];
+    if (revision != null && cached?.revision == revision) return cached!.window;
     final events = <NostrEvent>[];
     for (final record
         in observed[c.id]?.values ?? const <ObservedUnreadEvent>[]) {
@@ -328,6 +327,18 @@ final catchUpFeedProvider = Provider<List<CatchUpEntry>>((ref) {
         events.add(event);
       }
     }
+    events.sort((a, b) => b.createdAt.compareTo(a.createdAt));
+    final window = (
+      events: events,
+      marks: {for (final e in events) e.id: e.createdAt},
+    );
+    if (revision != null) windows[c.id] = (revision: revision, window: window);
+    return window;
+  }
+
+  for (final c in joined.values) {
+    final window = windowFor(c);
+    final events = window.events;
     if (c.isDm) {
       final messages = {...?dmInbox[c.id], for (final e in events) e.id: e};
       final groups = <String?, List<NostrEvent>>{};
@@ -357,7 +368,9 @@ final catchUpFeedProvider = Provider<List<CatchUpEntry>>((ref) {
           section: 'DMs',
           source: source,
           title: source,
-          channelMessages: group.key == null ? sorted : const <NostrEvent>[],
+          channelMessages: group.key == null
+              ? sorted.skip(sorted.length > 3 ? sorted.length - 3 : 0).toList()
+              : const <NostrEvent>[],
           message: latest.content,
           tags: latest.tags,
           author: latest.pubkey,
@@ -368,7 +381,6 @@ final catchUpFeedProvider = Provider<List<CatchUpEntry>>((ref) {
       }
       continue;
     }
-    events.sort((a, b) => b.createdAt.compareTo(a.createdAt));
     if (events.isEmpty) continue;
     final latest = events.first;
     final solo = c.isSoloChat(legacy);
@@ -386,13 +398,13 @@ final catchUpFeedProvider = Provider<List<CatchUpEntry>>((ref) {
       title: solo
           ? c.name
           : '${events.length} unread ${events.length == 1 ? 'message' : 'messages'}',
-      channelMessages: events.reversed.toList(),
+      channelMessages: events.take(3).toList().reversed.toList(),
       message: latest.content,
       tags: latest.tags,
       author: latest.pubkey,
       kind: 'Source',
       at: latest.createdAt,
-      marks: {for (final e in events) e.id: e.createdAt},
+      marks: window.marks,
     ));
   }
   result.addAll(
