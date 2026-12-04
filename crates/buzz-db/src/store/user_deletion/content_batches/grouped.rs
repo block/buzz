@@ -125,6 +125,7 @@ pub(super) async fn execute(tx: &mut CommunityTx, batch: &Value) -> Result<()> {
                 WHERE t.community_id=$1 AND w.table_name=$2 AND w.batch=$3 AND {pred}
                   AND w.action='would_delete'"
             );
+            // scope-lint: manual: deletes from {table} WHERE t.community_id=$1; content_batch_work is not a tenant table
             let affected = sqlx::query(sqlx::AssertSqlSafe(query))
                 .bind(community)
                 .bind(table)

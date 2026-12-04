@@ -225,6 +225,7 @@ pub(crate) async fn remove_coordinate_versions_in_tx(
         .await?
         .rows_affected() as i64,
         CoordinateRemoval::Supersede => {
+            // scope-lint: manual: the UPDATE and the mention DELETE both bind community_id = $1; the macro tests the row only
             sqlx::query_scalar(concat!(
                 "WITH superseded AS ( \
                      UPDATE events SET deleted_at = NOW() \

@@ -103,6 +103,7 @@ impl EntityDeletionStore {
         if request.status != "inventoried" {
             return Err(DbError::DeletionSafety("request is not inventoried".into()));
         }
+        // scope-lint: manual: updates entity_deletion_requests by id, which is not a tenant table; {} is columns
         let request = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "UPDATE entity_deletion_requests
              SET status = 'approved', updated_at = now()

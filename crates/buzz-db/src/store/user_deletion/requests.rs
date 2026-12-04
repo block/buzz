@@ -68,6 +68,7 @@ impl UserDeletionStore {
         if request.status == "submitted" {
             let inventory = super::discovery::generate_inventory_on(&mut tx, &subject).await?;
             let digest = inventory_digest(&inventory)?;
+            // scope-lint: manual: updates entity_deletion_requests by id, which is not a tenant table; {} is columns
             request = sqlx::query_as(sqlx::AssertSqlSafe(format!(
                 "UPDATE entity_deletion_requests
                  SET status = 'inventoried', inventory_manifest = $2, inventory_digest = $3,

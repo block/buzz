@@ -534,8 +534,8 @@ statement in `crates/buzz-db` and runs in CI. See
 [crates/buzz-scope-lint](../crates/buzz-scope-lint/src/lib.rs) for the rules.
 
 The lint fails closed: it passes a statement only when it can prove the
-filter. A store call that starts with `scope.fleet_key()?;` takes
-`Scope::Fleet` and may work across communities after that line. Any other
+filter. A store call whose first statement is `scope.fleet_key()?;` takes
+`Scope::Fleet` and may work across communities. Any other
 statement the lint cannot pass needs a comment with a reason:
 
 - `// scope-lint: fleet: <reason>` for cross-community work in a function that
@@ -543,8 +543,8 @@ statement the lint cannot pass needs a comment with a reason:
 - `// scope-lint: manual: <reason>` for SQL built at run time, text the lint
   cannot parse, or a filter it cannot prove, after checking by hand that it
   filters on `community_id`. Inside a function body, a `manual` comment covers
-  only SQL the lint cannot check, so a checkable statement added later is
-  still checked.
+  only SQL the lint cannot check, and only the first dynamic site after it, so
+  a checkable statement or a second builder added later is still checked.
 
 ## Review checklist
 

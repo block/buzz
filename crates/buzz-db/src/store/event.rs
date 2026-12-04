@@ -758,6 +758,7 @@ fn build_query_events_sql(
         push_mention_join(&mut b, q, p_hex, range);
         b
     } else {
+        // scope-lint: manual: binds community_id on events; the per-channel lateral reads only unnest
         let mut b = QueryBuilder::new(if reference_tag_fence {
             "WITH m AS MATERIALIZED ("
         } else {
@@ -1641,6 +1642,7 @@ fn count_events_sql(q: &EventQuery) -> QueryBuilder<sqlx::Postgres> {
         push_mention_join(&mut b, q, p_hex, Range::All);
         b
     } else {
+        // scope-lint: manual: counts events WHERE community_id = the bound community
         let mut b = QueryBuilder::new("SELECT COUNT(*) as cnt FROM events WHERE community_id = ");
         b.push_bind(q.community_id.as_uuid());
         b.push(" AND deleted_at IS NULL");

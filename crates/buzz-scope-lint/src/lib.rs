@@ -23,7 +23,8 @@
 //! A comment covers the rest of the block it sits in, or the next item when
 //! it sits outside any block. Inside a block, a `manual` comment covers only
 //! SQL the lint cannot check, so a checkable statement added there later is
-//! still checked. A comment that covers nothing it is needed for fails, so
+//! still checked, and only the first dynamic site after it, so a second
+//! builder needs its own comment. A comment that covers nothing it is needed for fails, so
 //! stale ones do not pile up.
 
 pub mod source;
@@ -118,6 +119,8 @@ pub fn check(scan: Scan, tenant: &HashSet<String>) -> Report {
         ..Report::default()
     };
     let mut used = vec![false; scan.annotations.len()];
+    // In-block `manual` comments that already cover a dynamic site.
+    let mut claimed = vec![false; scan.annotations.len()];
     for site in &scan.sites {
         // The innermost comment wins.
         let cover = scan
@@ -158,6 +161,11 @@ pub fn check(scan: Scan, tenant: &HashSet<String>) -> Report {
             }
             SiteKind::Dynamic(kind) => {
                 report.dynamic_sites += 1;
+                // An in-block `manual` comment covers one dynamic site.
+                let cover = cover.filter(|(index, annotation)| {
+                    let once = annotation.mark == Mark::Manual && annotation.in_block;
+                    !(once && std::mem::replace(&mut claimed[*index], true))
+                });
                 match cover {
                     Some((index, _)) => used[index] = true,
                     None => report.errors.push(format!(
@@ -307,6 +315,25 @@ mod tests {
         assert!(run(sites(), vec![fleet]).is_empty());
         manual.in_block = false;
         assert!(run(sites(), vec![manual]).is_empty());
+    }
+
+    #[test]
+    fn a_manual_comment_in_a_block_covers_one_dynamic_site() {
+        let sites = vec![
+            site(2, SiteKind::Dynamic("QueryBuilder")),
+            site(5, SiteKind::Dynamic("QueryBuilder")),
+        ];
+        let mut manual = mark(1, Mark::Manual, 9);
+        manual.in_block = true;
+        let errors = run(sites.clone(), vec![manual.clone()]);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(
+            errors[0].starts_with("lib.rs:5: QueryBuilder builds SQL"),
+            "{errors:?}"
+        );
+        let mut second = mark(4, Mark::Manual, 9);
+        second.in_block = true;
+        assert!(run(sites, vec![manual, second]).is_empty());
     }
 
     #[test]

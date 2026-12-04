@@ -98,6 +98,7 @@ impl Db {
             .ok_or_else(|| DbError::InvalidData("unreadable original message row".into()))?
             .event;
         let sql = latest_message_edit_sql();
+        // scope-lint: manual: latest_message_edit_sql reads events WHERE e.community_id=$1
         let edit = sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(community.as_uuid())
             .bind(channel)

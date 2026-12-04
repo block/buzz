@@ -342,6 +342,7 @@ async fn plan(
             FROM excluded GROUP BY kind ORDER BY kind",
         include_str!("authored.sql")
     );
+    // scope-lint: manual: authored.sql and the events branch both filter community_id = $1
     let excluded: Vec<Value> = sqlx::query_scalar(sqlx::AssertSqlSafe(query))
         .bind(options.community)
         .bind(&targets)

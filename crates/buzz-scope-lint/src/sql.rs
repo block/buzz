@@ -8,6 +8,12 @@
 //! - compares its `community_id` with a *value*: a parameter (`$1`), a
 //!   literal, or a cast of one (`=`, `IS NOT DISTINCT FROM`, `IN (…)` of
 //!   values, `= ANY(<value>)`, or a tuple that contains the column);
+//!
+//! The key must be the column itself, or a cast of it to `uuid`. A quoted
+//! name matches only when it is exactly `community_id`. A table reference
+//! whose alias renames its columns (`channels AS c(a, b)`) cannot be
+//! anchored, because the name `community_id` may then name another column.
+//!
 //! - compares its `community_id` with a subquery whose output key is proven;
 //! - compares its `community_id` with the `community_id` of an anchored
 //!   relation: one in the same block, or one of an enclosing block (a
@@ -22,8 +28,12 @@
 //!
 //! An `INSERT` into a tenant table must list `community_id` and prove the
 //! value it writes. `ON CONFLICT … DO UPDATE` must name `community_id` in its
-//! conflict target. Any other statement kind (`TRUNCATE`, `MERGE`, …) fails
-//! when it touches a tenant table.
+//! conflict target. `EXPLAIN` is checked through the statement it explains.
+//! Any other statement kind (`TRUNCATE`, `MERGE`, `COPY`, …) fails for each
+//! tenant table its text names.
+//!
+//! Proofs through nested subqueries stop at [`MAX_PROOF_DEPTH`]; a deeper
+//! proof fails. A statement nested deeper than [`MAX_QUERY_DEPTH`] fails.
 //!
 //! When the text does not parse as written, [`normalize`] rewrites a few
 //! Postgres forms the parser does not accept and the check parses again.
@@ -33,16 +43,25 @@ use std::ops::{ControlFlow, Range};
 
 use regex::Regex;
 use sqlparser::ast::{
-    visit_relations, BinaryOperator, ConflictTarget, Delete, Expr, FromTable, Ident, Insert,
-    JoinConstraint, JoinOperator, OnConflictAction, OnInsert, Query, Select, SelectItem,
-    SelectItemQualifiedWildcardKind, SetExpr, Statement, TableFactor, TableObject, TableWithJoins,
-    UpdateTableFromKind, Value, Visit, Visitor,
+    BinaryOperator, ConflictTarget, DataType, Delete, Expr, FromTable, Ident, Insert,
+    JoinConstraint, JoinOperator, ObjectName, OnConflictAction, OnInsert, Query, Select,
+    SelectItem, SelectItemQualifiedWildcardKind, SetExpr, Statement, TableFactor, TableObject,
+    TableWithJoins, UpdateTableFromKind, Value, Visit, Visitor,
 };
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
+use sqlparser::tokenizer::{Token, Tokenizer, Whitespace};
 
 /// The column every tenant statement filters on.
 pub const KEY: &str = "community_id";
+
+/// How many subqueries deep a key proof may reach. A deeper proof fails, so
+/// the work for one statement stays bounded.
+pub const MAX_PROOF_DEPTH: usize = 4;
+
+/// How many query blocks deep the check reads. A statement nested deeper
+/// fails, so the check's recursion stays bounded.
+pub const MAX_QUERY_DEPTH: usize = 10;
 
 /// The result of checking one SQL text.
 #[derive(Debug, PartialEq, Eq)]
@@ -61,10 +80,7 @@ pub fn check(sql: &str, tenant: &HashSet<String>) -> Verdict {
         Ok(statements) => statements,
         Err(error) => return Verdict::Unparsed(error),
     };
-    let mut checker = Checker {
-        tenant,
-        missing: Vec::new(),
-    };
+    let mut checker = Checker::new(tenant);
     for statement in &statements {
         checker.statement(statement, &Env::default());
     }
@@ -91,8 +107,85 @@ pub fn parse(sql: &str) -> Result<Vec<Statement>, String> {
 /// - an `ON CONFLICT (…)` target keeps only its plain column names and
 ///   drops expressions and its index `WHERE` predicate.
 ///
-/// None of the rewrites can add `community_id` to a statement.
+/// None of the rewrites can add `community_id` to a statement. They apply
+/// only to SQL tokens: string literals and quoted names are set aside first
+/// and put back after, and comments are dropped.
 pub fn normalize(sql: &str) -> String {
+    let (protected, names) = protect(sql);
+    let mut sql = rewrite(&protected);
+    // Later placeholders first, so `q1` does not match inside `q12`.
+    for (index, name) in names.iter().enumerate().rev() {
+        sql = sql.replace(&placeholder(index), name);
+    }
+    sql
+}
+
+fn placeholder(index: usize) -> String {
+    format!("__scope_lint_q{index}__")
+}
+
+/// Replaces each string literal and quoted name with a [`placeholder`] and
+/// each comment with a space. Returns the text and the replaced originals,
+/// by placeholder index. Text the tokenizer cannot split exactly is
+/// returned unchanged.
+fn protect(sql: &str) -> (String, Vec<String>) {
+    let unchanged = || (sql.to_owned(), Vec::new());
+    let Ok(tokens) = Tokenizer::new(&PostgreSqlDialect {}, sql).tokenize_with_location() else {
+        return unchanged();
+    };
+    let lines: Vec<usize> = std::iter::once(0)
+        .chain(sql.match_indices('\n').map(|(index, _)| index + 1))
+        .collect();
+    let offset = |location: sqlparser::tokenizer::Location| -> Option<usize> {
+        let line = *lines.get(usize::try_from(location.line).ok()?.checked_sub(1)?)?;
+        let column = usize::try_from(location.column).ok()?.checked_sub(1)?;
+        Some(
+            sql[line..]
+                .char_indices()
+                .nth(column)
+                .map_or(sql.len(), |(index, _)| line + index),
+        )
+    };
+    let mut out = String::with_capacity(sql.len());
+    let mut originals = Vec::new();
+    let mut at = 0;
+    for token in tokens {
+        let (Some(start), Some(end)) = (offset(token.span.start), offset(token.span.end)) else {
+            return unchanged();
+        };
+        if start != at || end < start {
+            return unchanged();
+        }
+        at = end;
+        let text = &sql[start..end];
+        match token.token {
+            Token::Whitespace(Whitespace::SingleLineComment { .. })
+            | Token::Whitespace(Whitespace::MultiLineComment(_)) => out.push(' '),
+            Token::SingleQuotedString(_)
+            | Token::DollarQuotedString(_)
+            | Token::EscapedStringLiteral(_)
+            | Token::NationalStringLiteral(_)
+            | Token::UnicodeStringLiteral(_)
+            | Token::HexStringLiteral(_)
+            | Token::SingleQuotedByteStringLiteral(_)
+            | Token::DoubleQuotedByteStringLiteral(_) => {
+                out.push_str(&placeholder(originals.len()));
+                originals.push(text.to_owned());
+            }
+            Token::Word(word) if word.quote_style.is_some() => {
+                out.push_str(&placeholder(originals.len()));
+                originals.push(text.to_owned());
+            }
+            _ => out.push_str(text),
+        }
+    }
+    if at != sql.len() {
+        return unchanged();
+    }
+    (out, originals)
+}
+
+fn rewrite(sql: &str) -> String {
     static RULES: std::sync::OnceLock<[(Regex, &str); 3]> = std::sync::OnceLock::new();
     let rules = RULES.get_or_init(|| {
         let rule = |pattern: &str, replacement| (Regex::new(pattern).expect("valid rule"), replacement);
@@ -246,7 +339,7 @@ impl Env {
 enum Column<'q> {
     /// A column with this name (if it has one) that is or is not a proven
     /// key.
-    Named(Option<&'q str>, bool),
+    Named(Option<&'q Ident>, bool),
     /// A wildcard: unknown columns, whose `community_id` is or is not
     /// proven.
     Rest(bool),
@@ -266,7 +359,7 @@ impl<'q> Output<'q> {
         let mut found = false;
         for column in &self.0 {
             match *column {
-                Column::Named(Some(name), proven) if name.eq_ignore_ascii_case(KEY) => {
+                Column::Named(Some(name), proven) if is_key(name) => {
                     found = true;
                     if !proven {
                         return false;
@@ -302,7 +395,7 @@ impl<'q> Output<'q> {
         }
         aliases
             .iter()
-            .position(|alias| alias.value.eq_ignore_ascii_case(KEY))
+            .position(|alias| is_key(alias))
             .is_some_and(|index| self.key_at(index))
     }
 
@@ -336,12 +429,32 @@ impl<'q> Output<'q> {
 struct Checker<'a> {
     tenant: &'a HashSet<String>,
     missing: Vec<String>,
+    /// How many [`output_of`](Self::output_of) proofs are in progress.
+    depth: usize,
+    /// How many query blocks the check visited.
+    visits: usize,
+    /// How many query blocks enclose the one being checked.
+    nesting: usize,
 }
 
-impl Checker<'_> {
+impl<'a> Checker<'a> {
+    fn new(tenant: &'a HashSet<String>) -> Self {
+        Self {
+            tenant,
+            missing: Vec::new(),
+            depth: 0,
+            visits: 0,
+            nesting: 0,
+        }
+    }
+
     fn statement<'q>(&mut self, statement: &'q Statement, env: &Env) -> Output<'q> {
         match statement {
             Statement::Query(query) => self.query(query, env),
+            Statement::Explain { statement, .. } => {
+                self.statement(statement, env);
+                Output::unknown()
+            }
             Statement::Insert(insert) => self.insert(insert, env),
             Statement::Update {
                 table,
@@ -367,8 +480,10 @@ impl Checker<'_> {
         }
     }
 
-    /// Reports every tenant table a statement kind the lint does not model
-    /// touches.
+    /// Reports every tenant table that the text of a statement kind the
+    /// lint does not model names. The text is read token by token, so a
+    /// table counts wherever it appears, even where the parser's visitor
+    /// does not look (such as the table of a `COPY`).
     fn unchecked(&mut self, statement: &Statement) {
         let text = statement.to_string();
         let kind = text
@@ -376,22 +491,49 @@ impl Checker<'_> {
             .next()
             .unwrap_or("statement")
             .to_uppercase();
-        let _ = visit_relations(statement, |name| {
-            let table = last_name(name);
-            if self.tenant.contains(&table) {
-                self.missing
-                    .push(format!("{table} ({kind} is not checked)"));
+        let tokens = Tokenizer::new(&PostgreSqlDialect {}, &text)
+            .tokenize()
+            .unwrap_or_default();
+        let mut named = Vec::new();
+        for token in tokens {
+            if let Token::Word(word) = token {
+                let name = ident_name(&Ident {
+                    value: word.value,
+                    quote_style: word.quote_style,
+                    span: sqlparser::tokenizer::Span::empty(),
+                });
+                if self.tenant.contains(&name) && !named.contains(&name) {
+                    named.push(name);
+                }
             }
-            ControlFlow::<()>::Continue(())
-        });
+        }
+        for table in named {
+            self.missing
+                .push(format!("{table} ({kind} is not checked)"));
+        }
     }
 
     fn query<'q>(&mut self, query: &'q Query, env: &Env) -> Output<'q> {
+        self.visits += 1;
+        if self.nesting >= MAX_QUERY_DEPTH {
+            let message = format!("query nested deeper than {MAX_QUERY_DEPTH} levels");
+            if !self.missing.contains(&message) {
+                self.missing.push(message);
+            }
+            return Output::unknown();
+        }
+        self.nesting += 1;
+        let output = self.query_block(query, env);
+        self.nesting -= 1;
+        output
+    }
+
+    fn query_block<'q>(&mut self, query: &'q Query, env: &Env) -> Output<'q> {
         let mut env = env.clone();
         if let Some(with) = &query.with {
             if with.recursive {
                 for cte in &with.cte_tables {
-                    env.ctes.insert(cte.alias.name.value.to_lowercase(), false);
+                    env.ctes.insert(ident_name(&cte.alias.name), false);
                 }
             }
             // A CTE sees the CTEs before it, not itself or later ones.
@@ -399,7 +541,7 @@ impl Checker<'_> {
                 let output = self.query(&cte.query, &env);
                 let aliases: Vec<&Ident> = cte.alias.columns.iter().map(|c| &c.name).collect();
                 let proven = !with.recursive && output.key_as(&aliases);
-                env.ctes.insert(cte.alias.name.value.to_lowercase(), proven);
+                env.ctes.insert(ident_name(&cte.alias.name), proven);
             }
         }
         let output = self.set_expr(&query.body, &env);
@@ -413,11 +555,17 @@ impl Checker<'_> {
     }
 
     /// Checks `query` for its output only: what it reports is dropped,
-    /// because the query is checked again where it sits.
+    /// because the query is checked again where it sits. Past
+    /// [`MAX_PROOF_DEPTH`] nested proofs, nothing is proven.
     fn output_of(&mut self, query: &Query, env: &Env) -> (bool, Vec<bool>) {
+        if self.depth >= MAX_PROOF_DEPTH {
+            return (false, Vec::new());
+        }
+        self.depth += 1;
         let reported = self.missing.len();
         let output = self.query(query, env);
         self.missing.truncate(reported);
+        self.depth -= 1;
         let positions = (0..output.0.len())
             .map(|index| output.key_at(index))
             .collect();
@@ -527,10 +675,7 @@ impl Checker<'_> {
             return Output::unknown();
         };
         let table = last_name(name);
-        let position = insert
-            .columns
-            .iter()
-            .position(|column| column.value.eq_ignore_ascii_case(KEY));
+        let position = insert.columns.iter().position(is_key);
         let proven = position
             .zip(source.as_ref())
             .is_some_and(|(index, source)| source.get(index).copied().unwrap_or(false));
@@ -547,7 +692,7 @@ impl Checker<'_> {
                 let keyed_target = matches!(
                     &conflict.conflict_target,
                     Some(ConflictTarget::Columns(columns))
-                        if columns.iter().any(|column| column.value.eq_ignore_ascii_case(KEY))
+                        if columns.iter().any(is_key)
                 );
                 if matches!(conflict.action, OnConflictAction::DoUpdate(_)) && !keyed_target {
                     self.missing.push(format!(
@@ -561,8 +706,9 @@ impl Checker<'_> {
             binding: insert
                 .table_alias
                 .as_ref()
-                .map_or_else(|| table.clone(), |alias| alias.value.to_lowercase()),
+                .map_or_else(|| table.clone(), ident_name),
             tenant_table: None,
+            keyed: true,
             proven,
         });
         let anchored = vec![proven];
@@ -625,9 +771,7 @@ impl Checker<'_> {
             };
             match constraint {
                 JoinConstraint::On(condition) => frame.add_condition(Some(condition), outer),
-                JoinConstraint::Using(columns)
-                    if columns.iter().any(|column| last_name(column) == KEY) =>
-                {
+                JoinConstraint::Using(columns) if columns.iter().any(names_key) => {
                     for earlier in start..before {
                         for joined in before..after {
                             frame.link(earlier, joined, outer.as_ref());
@@ -647,20 +791,27 @@ impl Checker<'_> {
                 let table = last_name(name);
                 let binding = alias
                     .as_ref()
-                    .map_or_else(|| table.clone(), |alias| alias.name.value.to_lowercase());
-                let cte = (name.0.len() == 1)
-                    .then(|| env.ctes.get(&table).copied())
-                    .flatten();
+                    .map_or_else(|| table.clone(), |alias| ident_name(&alias.name));
+                // A column list can give another column the key's name.
+                let keyed = alias.as_ref().is_none_or(|alias| alias.columns.is_empty());
+                let cte = match name.0.as_slice() {
+                    [part] => part
+                        .as_ident()
+                        .and_then(|ident| env.ctes.get(&ident_name(ident)).copied()),
+                    _ => None,
+                };
                 match cte {
                     Some(proven) => Relation {
                         binding,
                         tenant_table: None,
-                        proven,
+                        keyed,
+                        proven: proven && keyed,
                     },
                     None => Relation {
                         binding,
                         tenant_table: (args.is_none() && self.tenant.contains(&table))
                             .then_some(table),
+                        keyed,
                         proven: false,
                     },
                 }
@@ -690,9 +841,10 @@ impl Checker<'_> {
                 Relation {
                     binding: alias
                         .as_ref()
-                        .map(|alias| alias.name.value.to_lowercase())
+                        .map(|alias| ident_name(&alias.name))
                         .unwrap_or_default(),
                     tenant_table: None,
+                    keyed: true,
                     proven,
                 }
             }
@@ -703,6 +855,7 @@ impl Checker<'_> {
             other => Relation {
                 binding: factor_alias(other).unwrap_or_default(),
                 tenant_table: None,
+                keyed: true,
                 proven: false,
             },
         };
@@ -740,7 +893,7 @@ impl Checker<'_> {
         while changed {
             changed = false;
             for &(from, to) in &links {
-                if anchored[from] && !anchored[to] {
+                if anchored[from] && !anchored[to] && frame.relations[to].keyed {
                     anchored[to] = true;
                     changed = true;
                 }
@@ -849,6 +1002,9 @@ struct Relation {
     binding: String,
     /// The tenant table name, or `None` for any other relation.
     tenant_table: Option<String>,
+    /// Its `community_id` column is the one the name says: no alias column
+    /// list renames its columns. Only a keyed relation can be anchored.
+    keyed: bool,
     /// Anchored before any term: a CTE or derived table whose key is
     /// proven.
     proven: bool,
@@ -955,7 +1111,7 @@ impl Frame {
                         Column::Named(column_name(expr), self.proven(expr, anchored, env))
                     }
                     SelectItem::ExprWithAlias { expr, alias } => {
-                        Column::Named(Some(&alias.value), self.proven(expr, anchored, env))
+                        Column::Named(Some(alias), self.proven(expr, anchored, env))
                     }
                     SelectItem::QualifiedWildcard(
                         SelectItemQualifiedWildcardKind::ObjectName(name),
@@ -1003,7 +1159,9 @@ impl Found<'_> {
     /// side's rows are filtered.
     fn anchor(&mut self, targets: &[usize]) {
         for &target in targets {
-            if self.join.is_none_or(|join| join.nullable.contains(&target)) {
+            if self.frame.relations[target].keyed
+                && self.join.is_none_or(|join| join.nullable.contains(&target))
+            {
                 self.anchored[target] = true;
             }
         }
@@ -1056,37 +1214,56 @@ fn is_value(expr: &Expr) -> bool {
     }
 }
 
-/// If `expr` is a column reference, returns its qualifier (lowercase).
-fn column(expr: &Expr) -> Option<Option<String>> {
-    match strip(expr) {
-        Expr::Identifier(_) => Some(None),
-        Expr::CompoundIdentifier(parts) if parts.len() >= 2 => {
-            Some(Some(parts[parts.len() - 2].value.to_lowercase()))
-        }
-        _ => None,
+/// Removes parentheses and casts to `uuid`, which keep the key's value.
+fn strip_key(expr: &Expr) -> &Expr {
+    match expr {
+        Expr::Nested(inner) => strip_key(inner),
+        Expr::Cast {
+            expr,
+            data_type: DataType::Uuid,
+            ..
+        } => strip_key(expr),
+        other => other,
     }
+}
+
+/// How Postgres folds a name: an unquoted name is lower case, a quoted one
+/// is kept as written.
+fn ident_name(ident: &Ident) -> String {
+    match ident.quote_style {
+        Some(_) => ident.value.clone(),
+        None => ident.value.to_lowercase(),
+    }
+}
+
+/// True when `ident` names the key column.
+fn is_key(ident: &Ident) -> bool {
+    ident_name(ident) == KEY
+}
+
+/// True when a one-part name names the key column.
+fn names_key(name: &ObjectName) -> bool {
+    matches!(name.0.as_slice(), [part] if part.as_ident().is_some_and(is_key))
 }
 
 /// The name a column reference gives its output column.
-fn column_name(expr: &Expr) -> Option<&str> {
+fn column_name(expr: &Expr) -> Option<&Ident> {
     match expr {
-        Expr::Identifier(ident) => Some(&ident.value),
-        Expr::CompoundIdentifier(parts) => parts.last().map(|part| part.value.as_str()),
+        Expr::Identifier(ident) => Some(ident),
+        Expr::CompoundIdentifier(parts) => parts.last(),
         _ => None,
     }
 }
 
-/// If `expr` is a `community_id` column reference, returns its qualifier.
+/// If `expr` is a `community_id` column reference, or a cast of one to
+/// `uuid`, returns its qualifier.
 fn key_column(expr: &Expr) -> Option<Option<String>> {
-    let name = match strip(expr) {
-        Expr::Identifier(ident) => &ident.value,
-        Expr::CompoundIdentifier(parts) => &parts.last()?.value,
-        _ => return None,
-    };
-    if name.eq_ignore_ascii_case(KEY) {
-        column(expr)
-    } else {
-        None
+    match strip_key(expr) {
+        Expr::Identifier(ident) if is_key(ident) => Some(None),
+        Expr::CompoundIdentifier(parts) if parts.len() >= 2 && is_key(&parts[parts.len() - 1]) => {
+            Some(Some(ident_name(&parts[parts.len() - 2])))
+        }
+        _ => None,
     }
 }
 
@@ -1122,7 +1299,7 @@ fn factor_alias(factor: &TableFactor) -> Option<String> {
         | TableFactor::UNNEST { alias, .. } => alias.as_ref(),
         _ => None,
     }?;
-    Some(alias.name.value.to_lowercase())
+    Some(ident_name(&alias.name))
 }
 
 /// The outermost subqueries in `node`, leaving out derived tables (their
@@ -1240,6 +1417,16 @@ mod tests {
             assert!(statements[0].to_string().contains(literal), "{sql}");
             assert_eq!(verdict(sql), Verdict::Filtered, "{sql}");
         }
+        // When the text needs normalizing, strings, quoted names and
+        // comments are left alone.
+        assert_eq!(
+            normalize(
+                "SELECT 'FOR NO KEY UPDATE', \"ON CONFLICT (a\" FROM events -- FOR KEY SHARE\n\
+                 WHERE community_id = $1 FOR NO KEY UPDATE"
+            ),
+            "SELECT 'FOR NO KEY UPDATE', \"ON CONFLICT (a\" FROM events  \
+             WHERE community_id = $1 FOR UPDATE"
+        );
     }
 
     #[test]
@@ -1617,6 +1804,81 @@ mod tests {
             ["events (MERGE is not checked)"]
         );
         filtered(&["TRUNCATE other", "SET LOCAL statement_timeout = 1000"]);
+    }
+
+    #[test]
+    fn copy_and_explain_are_checked() {
+        assert_eq!(
+            unfiltered("COPY events TO STDOUT"),
+            ["events (COPY is not checked)"]
+        );
+        assert_eq!(unfiltered("EXPLAIN SELECT id FROM events"), ["events"]);
+        filtered(&[
+            "COPY other TO STDOUT",
+            "EXPLAIN SELECT id FROM events WHERE community_id = $1",
+        ]);
+    }
+
+    #[test]
+    fn the_key_must_be_the_real_column() {
+        filtered(&[
+            "SELECT id FROM events e WHERE e.community_id::uuid = $1",
+            "SELECT id FROM events WHERE \"community_id\" = $1",
+            "SELECT c.id FROM channels AS c WHERE c.community_id = $1",
+        ]);
+        // channels' first column is its id: the column list names it
+        // community_id.
+        assert_eq!(
+            unfiltered("SELECT c.x FROM channels AS c(community_id, x) WHERE c.community_id = $1"),
+            ["channels AS c"]
+        );
+        for sql in [
+            "SELECT id FROM events e WHERE e.community_id::varchar(4) = $1",
+            "SELECT id FROM events e WHERE CAST(e.community_id AS text) = $1",
+            "SELECT id FROM events e WHERE e.\"Community_ID\" = $1",
+        ] {
+            assert_eq!(unfiltered(sql), ["events AS e"], "{sql}");
+        }
+        // A CTE reference with a column list cannot carry the key either.
+        assert_eq!(
+            unfiltered(
+                "WITH p AS (SELECT community_id, id FROM events WHERE community_id = $1) \
+                 SELECT 1 FROM p AS q(community_id) JOIN reactions r \
+                 ON r.community_id = q.community_id"
+            ),
+            ["reactions AS r"]
+        );
+    }
+
+    #[test]
+    fn nested_proofs_are_bounded() {
+        let visits = |levels: usize| {
+            let mut sql = "$1".to_owned();
+            for _ in 0..levels {
+                sql = format!("(SELECT community_id FROM events WHERE community_id = {sql})");
+            }
+            let sql = format!("SELECT id FROM events WHERE community_id = {sql}");
+            let statements = parse(&sql).expect("parses");
+            let tenant = tenant();
+            let mut checker = Checker::new(&tenant);
+            checker.statement(&statements[0], &Env::default());
+            // Proofs deeper than the bound fail closed.
+            assert!(!checker.missing.is_empty());
+            checker.visits
+        };
+        // Without the bound, each level checks the next one twice, so one
+        // more level almost doubles the work.
+        let (shallow, deep) = (visits(7), visits(8));
+        assert!(deep * 2 < shallow * 3, "{shallow} then {deep} visits");
+        // A statement nested past the depth limit fails.
+        let mut sql = "SELECT 1".to_owned();
+        for _ in 0..MAX_QUERY_DEPTH + 2 {
+            sql = format!("SELECT ({sql})");
+        }
+        assert_eq!(
+            unfiltered(&sql),
+            [format!("query nested deeper than {MAX_QUERY_DEPTH} levels")]
+        );
     }
 
     #[test]

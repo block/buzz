@@ -637,6 +637,7 @@ async fn attempt_change(
             return Ok(LockedAttempt::Refused(reason));
         }
     }
+    // scope-lint: fleet: partition maintenance locks a partitioned table and its counterparts for every community
     // Parent first, in the order writers lock: an insert takes the parent and
     // then the foreign-key counterparts its constraint check reads. Waiting on
     // a counterpart while holding the parent could deadlock with such a writer.
