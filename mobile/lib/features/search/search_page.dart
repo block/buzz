@@ -41,6 +41,7 @@ import '../forum/forum_thread_page.dart';
 import '../profile/profile_provider.dart';
 import '../../shared/profile/user_cache_provider.dart';
 import '../../shared/profile/user_profile.dart';
+import '../../shared/relay/thread_reference.dart';
 import 'recent_searches_provider.dart';
 import 'search_provider.dart';
 
@@ -789,13 +790,32 @@ extension on _SearchFilter {
 }
 
 /// Let the destination resolve placement once, including on a fresh launch.
-Future<void> _openSearchChannel(BuildContext context, Channel channel) async {
+Future<void> _openSearchChannel(
+  BuildContext context,
+  Channel channel, {
+  String? messageId,
+  String? threadRootId,
+}) async {
   try {
     if (!context.mounted) return;
+    // The pane keeps this builder after the tapped tile unmounts. A
+    // non-member keeps the channel beneath the thread, since it has Join.
+    final threadRouteBehavior =
+        ConversationPaneScope.maybeOf(context) == null && channel.isMember
+        ? InitialThreadRouteBehavior.replaceCurrentRoute
+        : InitialThreadRouteBehavior.push;
     await openConversationPane(
       context,
-      channel.id,
-      (_) => ChannelDetailPage(channel: channel),
+      messageId ?? channel.id,
+      (_) => ChannelDetailPage(
+        channel: channel,
+        initialMessageId: messageId,
+        initialThreadRootId: threadRootId,
+        // A channel result's unread anchor reads at once, as on main.
+        targetsAwaitWindow: messageId != null,
+        initialThreadRouteBehavior: threadRouteBehavior,
+      ),
+      reopen: messageId != null,
     );
   } catch (_) {
     if (!context.mounted) return;

@@ -68,6 +68,9 @@ pre-commit:
       glob: ["mobile/**"]
       run: just mobile-fmt
       stage_fixed: true
+    migration-lint:
+      glob: ["migrations/**", "schema/**", "crates/buzz-push-gateway/migrations/**", "crates/buzz-push-gateway/schema/**", "crates/buzz-migration-lint/**"]
+      run: just migration-lint
 
 # Appends the DCO Signed-off-by trailer the required "DCO Check" enforces.
 # `--if-exists doNothing` makes it idempotent and preserves an existing

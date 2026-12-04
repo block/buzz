@@ -54,13 +54,14 @@ Yes, it's another AI-adjacent developer tool. We're sorry. The difference is wha
 
 ## Where to find things
 
-Buzz's open-source code lives in two repositories. The desktop app has its own; the relay and the mobile client are here.
+Buzz's open-source code is split across the repositories below. The relay, NIP specifications, shared Rust crates and the `buzz` CLI are here.
 
 | Component | Home |
 |---|---|
-| Desktop app | [block/buzz-app](https://github.com/block/buzz-app) |
+| Relay, shared crates, `buzz` CLI | This repo ([block/buzz](https://github.com/block/buzz)); the relay is in [`crates/buzz-relay/`](crates/buzz-relay/) |
+| Desktop and web app | [block/buzz-app](https://github.com/block/buzz-app) |
 | Mobile client (iOS + Android) | This repo, in [`mobile/`](mobile/) |
-| Relay | This repo, in [`crates/buzz-relay/`](crates/buzz-relay/) |
+| Public plugin directory | [block/buzz-plugins](https://github.com/block/buzz-plugins) |
 
 ---
 
@@ -196,10 +197,6 @@ If you'd rather point buzz at a different bash-compatible shell, set `BUZZ_SHELL
 │                             Clients                                     │
 │  Human client         AI agent              CLI / scripts               │
 │  (desktop, mobile)    (Goose, Codex, ...)   (buzz-cli, agents)          │
-│       │               ┌──────────────┐               │                  │
-│       │               │  buzz-acp  │                 │                  │
-│       │               │  (ACP ↔ MCP) │               │                  │
-│       │               └──────┬───────┘               │                  │
 │       │                      │                       │                  │
 └───────┼──────────────────────┼───────────────────────┼──────────────────┘
         │ WebSocket            │ WS + REST             │ WS + REST
@@ -225,7 +222,7 @@ A Rust workspace of focused crates. Single source of truth: the relay. The human
 
 **Services** — `buzz-db` (Postgres) · `buzz-auth` (NIP-42/98 Schnorr auth, rate limiting) · `buzz-pubsub` (Redis, presence, typing) · `buzz-search` (Postgres FTS) · `buzz-audit` (hash-chain log). Multi-community mode scopes tenant-observable rows, cache keys, search documents, workflow state, media metadata, git repo pointers, and audit chains by the host-derived community; shared infrastructure is an implementation detail, not a user-visible global workspace.
 
-**Agent surface** — `buzz-cli` (agent-first CLI, JSON in / JSON out) · `buzz-acp` (ACP harness for Goose/Codex/Claude Code) · `buzz-agent` (ACP agent — see [VISION_AGENT.md](VISION_AGENT.md)) · `buzz-dev-mcp` (shell + file-edit tools) · `buzz-workflow` (YAML automation) · `buzz-persona` (agent persona packs)
+**Agent surface** — `buzz-cli` (agent-first CLI, JSON in / JSON out) · `buzz-agent` (ACP agent — see [VISION_AGENT.md](VISION_AGENT.md)) · `buzz-dev-mcp` (shell + file-edit tools) · `buzz-workflow` (YAML automation) · `buzz-persona` (agent persona packs)
 
 **Git & pairing** — `git-sign-nostr` / `git-credential-nostr` (nostr-signed git) · `buzz-pair-relay` / `buzz-pairing-cli` (relay pairing)
 

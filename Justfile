@@ -98,7 +98,7 @@ build-release:
     cargo build --workspace --release
 
 # Run repo lint, formatting, and repository policy checks
-check: fmt-check clippy sqlx-boundary-check desktop-check desktop-tauri-fmt-check desktop-tauri-clippy web-check mobile-check security-review-check file-size-check
+check: fmt-check clippy sqlx-boundary-check migration-lint desktop-check desktop-tauri-fmt-check desktop-tauri-clippy web-check mobile-check security-review-check file-size-check
 
 # Fail when a crate other than buzz-db (and the separate push gateway) depends
 # on SQLx, or turns on buzz-db's test-support feature, outside its
@@ -106,6 +106,12 @@ check: fmt-check clippy sqlx-boundary-check desktop-check desktop-tauri-fmt-chec
 sqlx-boundary-check:
     python3 scripts/check-sqlx-boundary.py
     python3 scripts/test-sqlx-boundary.py
+
+# Fail when a migration or a desired-state schema file breaks a rule in
+# docs/database.md: new triggers, functions or foreign keys, data writes,
+# a missing lock_timeout, community_id keys, or the schema layout.
+migration-lint:
+    cargo run -q -p buzz-migration-lint
 
 # Validate the trusted security-review workflow support and renderer contract.
 security-review-check:
