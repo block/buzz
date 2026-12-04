@@ -158,6 +158,7 @@ impl F {
             pubkey: event.pubkey,
             scopes: vec![Scope::ReposWrite],
             auth_method: HttpAuthMethod::Nip98,
+            issuer: None,
         };
         ingest_event(&self.state, &self.tenant, event.clone(), auth)
             .await

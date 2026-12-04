@@ -86,6 +86,7 @@ fn row(seq: i64, actor: &str, git_ref: &str, head: &str, body: EvidenceBody) -> 
             base: OLD.into(),
             body,
         },
+        issuer: None,
     }
 }
 
@@ -127,6 +128,7 @@ struct Case {
     scan: gate::Scan,
     rows: Vec<EvidenceRow>,
     approvers: HashMap<String, git_land::KeyFacts>,
+    attested: bool,
 }
 
 impl Case {
@@ -142,6 +144,7 @@ impl Case {
                 .into_iter()
                 .map(|k| (k.to_string(), person("member")))
                 .collect(),
+            attested: false,
         }
     }
     fn decide(&self) -> Decision {
@@ -160,6 +163,7 @@ impl Case {
             &self.rows,
             &self.approvers,
             false,
+            self.attested,
         )
         .unwrap()
     }
@@ -202,6 +206,53 @@ fn agents_use_membership_or_capped_grants() {
     c.pusher.owner.as_mut().unwrap().1.channel_role = Some("admin".into());
     c.grant = None;
     assert!(!c.lands(), "neither route");
+}
+
+/// Under NIP-FI a human slot needs a signer a verified assertion called a
+/// person when the approval was admitted. An agent token, an approval with
+/// no class (admitted in Off or Shadow, or before the switch) and an
+/// unknown class never count, even with no recorded owner; outside NIP-FI
+/// the class is ignored, as before.
+#[test]
+fn attested_review_counts_only_verified_people() {
+    use buzz_db::git_evidence::Issuer;
+    let classed = |issuer| EvidenceRow {
+        issuer,
+        ..approve(1, ALICE)
+    };
+    let mut c = Case::new(policy(vec![], vec![rule(&[MAIN], vec![review(1)])]));
+    for issuer in [
+        None,
+        Some(Issuer::Agent),
+        Some(Issuer::Client),
+        Some(Issuer::Person),
+    ] {
+        c.rows = vec![classed(issuer)];
+        assert!(c.lands(), "outside NIP-FI, {issuer:?} counts as before");
+    }
+    c.attested = true;
+    for issuer in [None, Some(Issuer::Agent), Some(Issuer::Client)] {
+        c.rows = vec![classed(issuer)];
+        assert!(!c.lands(), "{issuer:?} never fills a human slot");
+    }
+    c.rows = vec![classed(Some(Issuer::Person))];
+    assert!(c.lands(), "a verified person counts");
+    assert_eq!(
+        c.decide().counted[MAIN].evidence,
+        BTreeSet::from(["1".to_string()])
+    );
+    // Withdrawals fold first: an unattested withdrawal still withdraws.
+    c.rows = vec![
+        classed(Some(Issuer::Person)),
+        row(
+            2,
+            ALICE,
+            MAIN,
+            NEW,
+            EvidenceBody::Approval { approved: false },
+        ),
+    ];
+    assert!(!c.lands(), "a later withdrawal leaves no approval");
 }
 
 /// Seeds stale-approval, self-approval, duplicate-reviewer-counts,

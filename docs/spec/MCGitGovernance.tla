@@ -30,6 +30,8 @@
 (* "governance" adds g, owned by a, under a manage grant for r1, trying  *)
 (* to rebind r1 to ch2, where a is admin and g is not.  "attest" has g    *)
 (* unowned, approving with b's attestation, under a review floor.         *)
+(* "unattested" enforces NIP-FI with g unowned and approving with no       *)
+(* attestation, beside d's approval, under a review floor.                 *)
 (* "named" has c's approvals name their base, as the relay's do, under a  *)
 (* fresh-target floor: one for c1 on c0, and two for c2, on c1 and on c0. *)
 (*                                                                         *)
@@ -75,10 +77,12 @@ MCContent ==
 
 S == Scenario
 
+MCAttested == S = "unattested"
+
 StartFloor ==
     CASE S \in {"review", "fresh", "check", "owners", "rules", "secrets"} -> S
       [] S = "named" -> "fresh"
-      [] S \in {"staleok", "repush", "attest"} -> "review"
+      [] S \in {"staleok", "repush", "attest", "unattested"} -> "review"
       [] OTHER -> "none"
 
 MCInit ==
@@ -93,7 +97,7 @@ MCInit ==
                                                    [] OTHER -> "member"
                        [] ch = ch2 /\ k = a -> "admin"
                        [] OTHER -> "none"]],
-     owner    |-> [x \in Agents |-> CASE S \in {"authority", "attest"} -> None
+     owner    |-> [x \in Agents |-> CASE S \in {"authority", "attest", "unattested"} -> None
                                      [] S = "governance" -> a
                                      [] OTHER -> b],
      grants   |-> CASE S \in {"review", "fence"} -> {<<g, r1, "member">>}
@@ -108,7 +112,7 @@ MCInit ==
                        [] x[1] = "head"    -> "main"],
      refs     |-> [r \in Repos |-> [f \in Refs |->
                      IF r = r2 /\ f = main THEN c1 ELSE c0]],
-     visible  |-> [r \in Repos |-> IF r = r2 \/ S \in {"repush", "attest"} THEN {c0, c1} ELSE {c0}],
+     visible  |-> [r \in Repos |-> IF r = r2 \/ S \in {"repush", "attest", "unattested"} THEN {c0, c1} ELSE {c0}],
      pushed   |-> IF S = "repush" THEN {<<a, r1, c1>>} ELSE {}]
 
 Push(k, cmds) == <<k, r1, cmds>>
@@ -128,7 +132,7 @@ MCProposals ==
                              Push(b, {<<feat, c1>>, <<main, c1>>})}
       [] S = "reads"     -> {Push(b, One(feat, c1))}
       [] S = "repush"    -> {Push(b, One(feat, c1)), Push(c, One(main, c1))}
-      [] S = "attest"    -> {Push(c, One(main, c1))}
+      [] S \in {"attest", "unattested"} -> {Push(c, One(main, c1))}
       [] S = "fence"     -> {Push(b, One(main, c1)), Push(g, One(main, x1))}
       [] OTHER -> {}
 
@@ -141,6 +145,7 @@ MCReviews ==
       [] S = "owners" -> Approves({c, d}, main, c1)
       [] S = "repush" -> Approves({b}, main, c1)
       [] S = "attest" -> Approves({g}, main, c1)
+      [] S = "unattested" -> {<<g, r1, main, c1, None>>, <<d, r1, main, c1, None>>}
       [] S = "named"  -> {<<c, r1, main, c1, None, c0>>, <<c, r1, main, c2, None, c1>>,
                           <<c, r1, main, c2, None, c0>>}
       [] OTHER -> {}
@@ -192,7 +197,9 @@ MCArchives == IF S = "reads" THEN {r1} ELSE {}
 \* in "governance" an outsider announced it.
 MCRepoKey == [r \in Repos |-> IF S = "governance" THEN m ELSE g]
 
-ASSUME \A e \in MCReviews : e[1] \in Agents => e[5] # None
+\* Outside NIP-FI the relay knows an agent only by its attestation (see
+\* HumanSlot), so every agent's approval carries one; under it, none need.
+ASSUME \A e \in MCReviews : e[1] \in Agents /\ ~MCAttested => e[5] # None
 
 \* Only wildcard authority can land here. After its land, revocation
 \* removes that route from another pending push which otherwise could land.

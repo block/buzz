@@ -190,10 +190,13 @@ pub(super) async fn grant_command(
 }
 
 /// Evidence is private audit data, never an ordinary stored/fanned-out event.
+/// `issuer` is the signer's class from the assertion that admitted it; a
+/// replay keeps the class first recorded.
 pub(super) async fn evidence(
     tenant: &TenantContext,
     state: &AppState,
     event: &Event,
+    issuer: Option<buzz_db::git_evidence::Issuer>,
 ) -> Result<(), IngestError> {
     let evidence = buzz_core::governance::Evidence::parse(event).map_err(IngestError::Rejected)?;
     if evidence.community != *tenant.community().as_uuid() {
@@ -215,6 +218,10 @@ pub(super) async fn evidence(
         tx.rollback().await.map_err(db_error)?;
         return Ok(());
     }
+    let mut detail = serde_json::json!({"evidence": evidence, "event_id": event.id.to_hex()});
+    if let Some(issuer) = issuer {
+        detail["issuer"] = issuer.as_str().into();
+    }
     AuditService::log_in_transaction(
         &mut tx,
         NewAuditEntry {
@@ -222,7 +229,7 @@ pub(super) async fn evidence(
             action: AuditAction::GitEvidence,
             actor_pubkey: Some(event.pubkey.to_bytes().to_vec()),
             object_id: Some(event.id.to_hex()),
-            detail: serde_json::json!({"evidence": evidence, "event_id": event.id.to_hex()}),
+            detail,
         },
     )
     .await

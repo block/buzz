@@ -959,11 +959,18 @@ pub async fn handle_event(event: Event, conn: Arc<ConnectionState>, state: Arc<A
         return;
     }
 
+    // The permit below is refused once the session's deadline, which the
+    // assertion's own deadline bounds, has passed, and is held through
+    // ingest: a class is recorded only while its assertion is live.
     let ingest_auth = IngestAuth::Nip42 {
         pubkey: auth_pubkey,
         scopes,
         channel_ids,
         conn_id,
+        issuer: conn
+            .nip_fi_assertion
+            .as_ref()
+            .map(crate::nip_fi_core::issuer_class),
     };
 
     // B2: acquire effect permit immediately before the persistent ingest call.

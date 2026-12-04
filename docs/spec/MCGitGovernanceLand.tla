@@ -128,7 +128,7 @@ Gov == INSTANCE GitGovernance WITH
     GovChoices <- {}, RoleChanges <- {}, Bans <- {<<a, b>>}, Registrations <- {},
     GrantChoices <- {}, Proposals <- {<<Agent[p], r, {<<main, C[p]>>}>> : p \in Procs},
     Reviews <- {}, Posts <- {}, ReadChoices <- {}, TagChoices <- {}, Archives <- {},
-    Faults <- {},
+    Attested <- FALSE, Faults <- {},
     commRole <- IF revoked THEN [Owned EXCEPT ![b] = "none"] ELSE Owned,
     chanRole <- ChanRoleHere,
     archived <- [x \in {ch} |-> FALSE],

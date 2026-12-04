@@ -169,6 +169,7 @@ async fn post(
             scopes: buzz_auth::Scope::all_known(),
             channel_ids: None,
             conn_id: Uuid::new_v4(),
+            issuer: None,
         },
     )
     .await

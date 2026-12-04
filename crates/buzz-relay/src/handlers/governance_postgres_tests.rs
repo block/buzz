@@ -10,6 +10,7 @@ fn auth(keys: &Keys) -> IngestAuth {
         pubkey: keys.public_key(),
         scopes: vec![Scope::ReposWrite],
         auth_method: HttpAuthMethod::Nip98,
+        issuer: None,
     }
 }
 

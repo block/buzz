@@ -6,6 +6,38 @@ use sqlx::Row;
 /// Maximum evidence history evaluated in one land; exceeding it is an error.
 pub const MAX_EVIDENCE_ROWS: i64 = 10_000;
 
+/// The producer's class as a verified NIP-FI assertion stated it when the
+/// statement was admitted, recorded as `detail.issuer`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Issuer {
+    /// A person acting for themselves.
+    Person,
+    /// An agent key acting for a verified owner (`nip-fi-agent+jwt`).
+    Agent,
+    /// An OAuth client acting as itself (an `at+jwt` client subject).
+    Client,
+}
+
+impl Issuer {
+    /// The stored value.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Person => "person",
+            Self::Agent => "agent",
+            Self::Client => "client",
+        }
+    }
+
+    fn parse(stored: &str) -> Option<Self> {
+        match stored {
+            "person" => Some(Self::Person),
+            "agent" => Some(Self::Agent),
+            "client" => Some(Self::Client),
+            _ => None,
+        }
+    }
+}
+
 /// Producer statement with the authoritative audit ordering.
 #[derive(Clone, Debug)]
 pub struct EvidenceRow {
@@ -15,6 +47,9 @@ pub struct EvidenceRow {
     pub actor: String,
     /// Exact signed subject and statement, without reusable credentials.
     pub evidence: Evidence,
+    /// The producer's class at admission; `None` when none was verified
+    /// or the stored value is unknown.
+    pub issuer: Option<Issuer>,
 }
 
 /// Read after holding the repository's land fence. Do not fold withdrawals or
@@ -27,7 +62,7 @@ pub async fn read_in_transaction(
 ) -> Result<Vec<EvidenceRow>> {
     let community = tx.community();
     let rows = sqlx::query(
-        "SELECT seq, encode(actor_pubkey,'hex') AS actor, detail->'evidence' AS evidence \
+        "SELECT seq, encode(actor_pubkey,'hex') AS actor, detail->'evidence' AS evidence, detail->>'issuer' AS issuer \
          FROM audit_log WHERE community_id=$1 AND action='git_evidence' \
          AND detail->'evidence'->>'repo'=$2 AND detail->'evidence'->>'head'=ANY($3) ORDER BY seq LIMIT $4",
     )
@@ -53,6 +88,10 @@ pub async fn read_in_transaction(
                 seq: row.try_get("seq")?,
                 actor: row.try_get("actor")?,
                 evidence,
+                issuer: row
+                    .try_get::<Option<String>, _>("issuer")?
+                    .as_deref()
+                    .and_then(Issuer::parse),
             })
         })
         .collect()

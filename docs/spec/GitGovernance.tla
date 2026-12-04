@@ -112,6 +112,8 @@ CONSTANTS
     ReadChoices,   \* <<key, repo, door>>
     TagChoices,    \* <<key, repo, labels body>>: channel topic edits
     Archives,      \* repos whose channel may be archived
+    Attested,      \* the community enforces NIP-FI: every approval arrives
+                   \* under an assertion stating its signer's class
     Faults         \* seeded evaluator defects; {} is the design
 
 Keys == People \cup Agents
@@ -163,7 +165,7 @@ VARIABLES
     brought,    \* the same, as it happened (history, for the properties)
     pending,    \* received pushes not yet judged
     reserved,   \* accepted pushes waiting to publish: [p, rec], one per repo
-    approvals,  \* [by, repo, ref, head, base]
+    approvals,  \* [by, repo, ref, head, base, issuer]
     posts,      \* check results: [seq, by, name, repo, head, result]
     receipts,   \* the record of decisions
     audit,      \* the record of reads
@@ -328,9 +330,13 @@ Bound(a, p, c) ==
 \* knows an agent only by its recorded owner, so this is the property's
 \* People only if every agent's first approval carries its attestation,
 \* which records the owner (Approve).  An agent that never presents one is
-\* a person to the relay; MCGitGovernance assumes none does.
+\* a person to the relay, unless the community enforces NIP-FI: then the
+\* assertion that admitted the approval states its signer's class, and only
+\* a person's fills the slot.  Elsewhere MCGitGovernance assumes no agent
+\* goes unattested.
 HumanSlot(a, p, c) ==
     /\ ~Owned(a.by) \/ "agent-approves" \in Faults
+    /\ ~Attested \/ a.issuer = "person" \/ "unattested-approves" \in Faults
     /\ ~IsCheckKey(a.by) \/ "ci-as-human" \in Faults
     /\ IF "eligibility-at-approve" \in Faults THEN a.held ELSE Holds(a.by, p.repo, "member")
     /\ Principal(a.by) \notin Authors(p, c) \/ "self-approval" \in Faults
@@ -537,7 +543,8 @@ Propose(e) ==
 \* could catch "target-tip-ignored", and approving unshown commits
 \* multiplies the review scenario's states.  An attestation on it records
 \* the agent's owner if none is recorded, as Register does and under the
-\* same fence.
+\* same fence.  Under NIP-FI the approval keeps the class its assertion
+\* stated, and a replay of it keeps the class first recorded.
 Approve(e) ==
     LET named == 6 \in DOMAIN e
         mint == /\ e[1] \in Agents /\ e[5] # None /\ owner[e[1]] = None
@@ -548,7 +555,8 @@ Approve(e) ==
     /\ approvals' = approvals \cup
          {[by |-> e[1], repo |-> e[2], ref |-> e[3], head |-> e[4],
            base |-> IF named THEN e[6] ELSE refs[e[2]][e[3]],
-           held |-> "eligibility-at-approve" \in Faults /\ Holds(e[1], e[2], "member")]}
+           held |-> "eligibility-at-approve" \in Faults /\ Holds(e[1], e[2], "member"),
+           issuer |-> IF ~Attested THEN None ELSE IF e[1] \in People THEN "person" ELSE "agent"]}
     /\ act' = [kind |-> "approve"]
     /\ UNCHANGED <<archived, commRole, chanRole, grants, gov, ver, sent, govlog,
                    refs, visible, pushed, brought, pending, reserved, posts, receipts, audit>>

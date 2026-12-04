@@ -205,6 +205,10 @@ make_hook!(audio_membership_check_hook, before_membership_check);
 // immediately before the relay membership lookup. Closing the pool here makes
 // that lookup fail with the tenant already bound.
 make_hook!(git_membership_hook, before_git_membership);
+// `before_git_swap`: fires in the governed land after the decision, under the
+// land's locks, immediately before the row swap. An assertion that lapses
+// here was live at the door and must still refuse the swap.
+make_hook!(git_swap_hook, before_git_swap);
 // `after_git_read_picked`: fires when a read door has picked what it shows:
 // a Git door before its decision, a state door under its decision's locks,
 // before it commits.

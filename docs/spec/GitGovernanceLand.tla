@@ -18,7 +18,7 @@
 (*           that every authority write updates, and notes the pointer it  *)
 (*           read.  One statement then swaps the pointer row only if it    *)
 (*           still holds that value and the clock has not reached the      *)
-(*           grant's expiry; it holds the row until the transaction        *)
+(*           expiry; it holds the row until the transaction                *)
 (*           writes the receipt and commits.  Authority writes wait for    *)
 (*           the shared lock.                                              *)
 (*                                                                         *)
@@ -57,7 +57,9 @@ CONSTANTS
                 \* numbers; p installs the value p, and the pointer starts at 0
     Protocol,   \* "lock" or "row"
     MayCrash,   \* processes may die
-    Expiry,     \* the clock reading at which the pusher's grant lapses
+    Expiry,     \* the clock reading at which the pusher's authority lapses:
+                \* the earlier of its grant's expiry and, under NIP-FI, its
+                \* assertion's, both checked by the one swap statement
     MaxClock,
     Faults      \* seeded errors; {} is the design
 

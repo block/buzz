@@ -283,6 +283,7 @@ gcheck gov-roles         pass roles
 gcheck gov-repush        pass repush
 gcheck gov-fence         pass fence
 gcheck gov-attest        pass attest
+gcheck gov-unattested    pass unattested
 
 echo
 echo "Seeded governance errors (each must violate the property named)"
@@ -304,6 +305,7 @@ gcheck agent-is-own-principal    LandsUnderCurrentAuthority    review     agent-
 gcheck self-approval             LandsUnderCurrentAuthority    review     self-approval
 gcheck agent-approves            LandsUnderCurrentAuthority    review     agent-approves
 gcheck evidence-drops-owner      LandsUnderCurrentAuthority    attest     evidence-drops-owner
+gcheck unattested-approves       LandsUnderCurrentAuthority    unattested unattested-approves
 gcheck ci-as-human               LandsUnderCurrentAuthority    review     ci-as-human
 gcheck stale-approval            LandsUnderCurrentAuthority    review     stale-approval
 gcheck evidence-any-repo         LandsUnderCurrentAuthority    review     evidence-any-repo

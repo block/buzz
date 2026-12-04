@@ -1432,6 +1432,7 @@ mod postgres_tests {
                 new: "review-manifest",
                 updates: &[],
                 brought: Some(&[]),
+                issuer_until: None,
             },
             async |_tx, authority| {
                 assert_eq!(
@@ -1494,6 +1495,7 @@ mod postgres_tests {
                 new: "owner-left-manifest",
                 updates: &[],
                 brought: Some(&[]),
+                issuer_until: None,
             },
             async |_tx, authority| {
                 decided.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -1713,6 +1715,7 @@ mod external_infra {
                     &self.state,
                     &serving_write,
                     &self.owner.public_key().to_bytes(),
+                    None,
                     request,
                 )
                 .await;
@@ -1813,6 +1816,18 @@ mod external_infra {
             push: &super::super::super::hydrate::HydratedRepo,
             parent: &super::super::super::cas_publish::ParentState,
         ) -> super::super::super::land::Verdict {
+            self.land_push_by(pusher, push, parent, None).await
+        }
+
+        /// As `land_push_as`, admitted by an assertion lapsing at
+        /// `issuer_until` (enforce mode) when it is set.
+        async fn land_push_by(
+            &self,
+            pusher: &Keys,
+            push: &super::super::super::hydrate::HydratedRepo,
+            parent: &super::super::super::cas_publish::ParentState,
+            issuer_until: Option<chrono::DateTime<chrono::Utc>>,
+        ) -> super::super::super::land::Verdict {
             let workspace = super::super::super::cas_publish::snapshot_workspace(push.path())
                 .await
                 .unwrap();
@@ -1860,6 +1875,7 @@ mod external_infra {
                     new: prepared.digest(),
                     updates: &updates,
                     brought: brought.as_deref(),
+                    issuer_until,
                 },
                 async |tx, authority| {
                     super::super::super::gate::push(
@@ -1871,6 +1887,7 @@ mod external_infra {
                         brought.as_deref(),
                         scan,
                         !self.state.config.require_relay_membership,
+                        issuer_until.is_some(),
                     )
                     .await
                 },
@@ -1913,6 +1930,7 @@ mod external_infra {
                 pubkey: signer.public_key(),
                 scopes: vec![buzz_auth::Scope::ReposWrite],
                 auth_method: crate::handlers::ingest::HttpAuthMethod::Nip98,
+                issuer: None,
             };
             crate::handlers::ingest::ingest_event(&self.state, &self.tenant, event, auth)
                 .await
@@ -2116,6 +2134,93 @@ mod external_infra {
             "Nostr {}",
             base64::engine::general_purpose::STANDARD.encode(serde_json::to_vec(&event).unwrap())
         )
+    }
+
+    const NIP_FI_ISSUER: &str = "https://nip-fi-settings-test.invalid";
+    const NIP_FI_AUDIENCE: &str = "https://relay.settings-test.invalid";
+    const NIP_FI_KID: &str = "settings-test-key-1";
+    // EC P-256 test key (PKCS#8 PEM) + matching public JWK.
+    const NIP_FI_EC_PEM: &str = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgcnxDM4EiirH9dHUE\nWZc759TX4s5PAn8kO5ovXSnGxCWhRANCAARFb6ZnsfkqOOXyEhj3KBQphGKF4vTa\nzhebbavbZ1ZoklqkF1cGg+jTO7rONAVEzXvXUWtV6CdDV+rybiVmFP2w\n-----END PRIVATE KEY-----\n"; // sadscan:disable np.pem.1 kingfisher.privkey.2 -- unchanged public ES256 test fixture
+    const NIP_FI_JWK_X: &str = "RW-mZ7H5Kjjl8hIY9ygUKYRiheL02s4Xm22r22dWaJI";
+    const NIP_FI_JWK_Y: &str = "WqQXVwaD6NM7us40BUTNe9dRa1XoJ0NX6vJuJWYU_bA";
+
+    /// `state` in NIP-FI `mode`, verifying assertions from [`mint`].
+    fn nip_fi_state(state: &Arc<AppState>, mode: buzz_auth::NipFiMode) -> Arc<AppState> {
+        use buzz_auth::{
+            AssertionKeySet, FederatedAssertionVerifier, FreshnessClass, IssuerPolicy,
+            IssuerRegistry, StaticIssuerKeySource, TokenClass,
+        };
+        let jwks: jsonwebtoken::jwk::JwkSet = serde_json::from_value(json!({
+            "keys": [{
+                "kty": "EC", "crv": "P-256", "use": "sig", "alg": "ES256",
+                "kid": NIP_FI_KID, "x": NIP_FI_JWK_X, "y": NIP_FI_JWK_Y
+            }]
+        }))
+        .unwrap();
+        let hard_deadline = chrono::Utc::now() + chrono::Duration::seconds(3600);
+        let key_set =
+            AssertionKeySet::new_for_test(NIP_FI_ISSUER.to_owned(), 1, jwks, hard_deadline)
+                .unwrap();
+        let jwks_contract = buzz_auth::JwksSourceContract::new(
+            format!("{NIP_FI_ISSUER}/.well-known/jwks.json"),
+            300,
+            3600,
+        )
+        .unwrap();
+        let policy = IssuerPolicy::new(
+            NIP_FI_ISSUER.to_owned(),
+            vec![NIP_FI_AUDIENCE.to_owned()],
+            TokenClass::DedicatedNipFi,
+            FreshnessClass::OfflineJwt,
+            vec![jsonwebtoken::Algorithm::ES256],
+            60,
+            3600,
+            None,
+            jwks_contract,
+        )
+        .unwrap();
+        let mut registry = IssuerRegistry::new();
+        registry.insert(policy);
+        let mut state = (**state).clone();
+        let config = Arc::make_mut(&mut state.config);
+        config.nip_fi.mode = mode;
+        config.nip_fi.communities = crate::nip_fi_core::test_support::any_host(NIP_FI_AUDIENCE);
+        state.nip_fi_verifier = Some(Arc::new(FederatedAssertionVerifier::new(
+            registry,
+            StaticIssuerKeySource::new([key_set]),
+        )));
+        Arc::new(state)
+    }
+
+    /// An assertion for `pubkey_hex` lapsing at `exp`: a person's, or with
+    /// `owner`, an agent's.
+    fn mint(pubkey_hex: &str, owner: Option<&str>, exp: i64) -> String {
+        use jsonwebtoken::{Algorithm, EncodingKey, Header};
+        let mut claims = json!({
+            "iss": NIP_FI_ISSUER,
+            "aud": NIP_FI_AUDIENCE,
+            "iat": chrono::Utc::now().timestamp(),
+            "exp": exp,
+            "sub": format!("subject-{pubkey_hex}"),
+            "nostr_pubkey": pubkey_hex,
+        });
+        let mut header = Header::new(Algorithm::ES256);
+        header.kid = Some(NIP_FI_KID.to_owned());
+        header.typ = Some("nip-fi+jwt".to_owned());
+        if let Some(owner) = owner {
+            claims["nostr_owner_pubkey"] = owner.into();
+            header.typ = Some("nip-fi-agent+jwt".to_owned());
+        }
+        let key = EncodingKey::from_ec_pem(NIP_FI_EC_PEM.as_bytes()).unwrap();
+        jsonwebtoken::encode(&header, &claims, &key).unwrap()
+    }
+
+    /// Wait until the wall clock is past `exp`, a JWT `exp` in seconds.
+    async fn outlive(exp: i64) {
+        let left = exp * 1000 - chrono::Utc::now().timestamp_millis() + 200;
+        if left > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(left as u64)).await;
+        }
     }
 
     async fn response(response: Response) -> (StatusCode, Value) {
@@ -2870,6 +2975,7 @@ mod external_infra {
                 pubkey: key.public_key(),
                 scopes: vec![buzz_auth::Scope::ReposWrite],
                 auth_method: crate::handlers::ingest::HttpAuthMethod::Nip98,
+                issuer: None,
             };
             let taken =
                 crate::handlers::ingest::ingest_event(&f.state, &f.tenant, approval, auth).await;
@@ -3717,6 +3823,7 @@ mod external_infra {
                     new: before.as_deref().unwrap(),
                     updates: &[],
                     brought: Some(&[]),
+                    issuer_until: None,
                 },
                 async |_tx, authority| {
                     let permitted = authority.role.is_some_and(|r| r.has_at_least(needs));
@@ -3810,6 +3917,7 @@ mod external_infra {
                 new: before.as_deref().unwrap(),
                 updates: &[],
                 brought: Some(&[]),
+                issuer_until: None,
             },
             async |_tx, authority| {
                 assert_eq!(authority.role, Some(MemberRole::Member));
@@ -4086,6 +4194,7 @@ mod external_infra {
                     new: before.as_deref().unwrap(),
                     updates: &[],
                     brought: Some(&[]),
+                    issuer_until: None,
                 },
                 async |_tx, authority| {
                     assert_eq!(authority.valid_until, None, "no deadline to fence");
@@ -4698,6 +4807,7 @@ mod external_infra {
             pubkey: keys.public_key(),
             scopes: vec![buzz_auth::Scope::ReposWrite],
             auth_method: crate::handlers::ingest::HttpAuthMethod::Nip98,
+            issuer: None,
         };
         let rules = r#"{"version":1,"body":{"type":"rules","rules":[{"id":"review","refs":["refs/heads/main"],"labels":{},"require":[{"type":"review","count":1,"group":null}]}]}}"#;
         f.govern(
@@ -4905,6 +5015,7 @@ mod external_infra {
             pubkey: keys.public_key(),
             scopes: vec![buzz_auth::Scope::ReposWrite],
             auth_method: crate::handlers::ingest::HttpAuthMethod::Nip98,
+            issuer: None,
         };
         let rules = r#"{"version":1,"body":{"type":"rules","rules":[{"id":"review","refs":["refs/heads/main"],"labels":{},"require":[{"type":"review","count":1,"group":null}]}]}}"#;
         let command = buzz_core::governance::command_builder(
@@ -5160,92 +5271,14 @@ mod external_infra {
     #[tokio::test]
     #[ignore = "requires isolated Postgres, Redis and MinIO"]
     async fn nip_fi_denied_assertion_does_not_advance_snapshot_digest() {
-        use buzz_auth::{
-            AssertionKeySet, FederatedAssertionVerifier, FreshnessClass, IssuerPolicy,
-            IssuerRegistry, StaticIssuerKeySource, TokenClass, VerifyAssertion,
-        };
-        use jsonwebtoken::{jwk::JwkSet, Algorithm, EncodingKey, Header};
-
         let f = Fixture::new().await;
         let snapshot_before = f.snapshot().await;
         let digest_before = snapshot_before.digest.clone();
 
         // ── Inject NIP-FI Enforce + static verifier into the fixture state ──
-        //
-        // EC P-256 test key (PKCS#8 PEM) + matching public JWK.
-        const NIP_FI_ISSUER: &str = "https://nip-fi-settings-test.invalid";
-        const NIP_FI_AUDIENCE: &str = "https://relay.settings-test.invalid";
-        const NIP_FI_KID: &str = "settings-test-key-1";
-        const NIP_FI_EC_PEM: &str = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgcnxDM4EiirH9dHUE\nWZc759TX4s5PAn8kO5ovXSnGxCWhRANCAARFb6ZnsfkqOOXyEhj3KBQphGKF4vTa\nzhebbavbZ1ZoklqkF1cGg+jTO7rONAVEzXvXUWtV6CdDV+rybiVmFP2w\n-----END PRIVATE KEY-----\n"; // sadscan:disable np.pem.1 kingfisher.privkey.2 -- unchanged public ES256 test fixture
-
-        // Public key coordinates for the JWK (matches the private key above).
-        const NIP_FI_JWK_X: &str = "RW-mZ7H5Kjjl8hIY9ygUKYRiheL02s4Xm22r22dWaJI";
-        const NIP_FI_JWK_Y: &str = "WqQXVwaD6NM7us40BUTNe9dRa1XoJ0NX6vJuJWYU_bA";
-
-        let jwks: JwkSet = serde_json::from_value(serde_json::json!({
-            "keys": [{
-                "kty": "EC", "crv": "P-256", "use": "sig", "alg": "ES256",
-                "kid": NIP_FI_KID,
-                "x": NIP_FI_JWK_X,
-                "y": NIP_FI_JWK_Y
-            }]
-        }))
-        .expect("valid test JWKS");
-        let hard_deadline = chrono::Utc::now() + chrono::Duration::seconds(3600);
-        let key_set =
-            AssertionKeySet::new_for_test(NIP_FI_ISSUER.to_owned(), 1, jwks, hard_deadline)
-                .expect("valid test key set");
-        let jwks_contract = buzz_auth::JwksSourceContract::new(
-            format!("{NIP_FI_ISSUER}/.well-known/jwks.json"),
-            300,
-            3600,
-        )
-        .expect("valid jwks contract");
-        let policy = IssuerPolicy::new(
-            NIP_FI_ISSUER.to_owned(),
-            vec![NIP_FI_AUDIENCE.to_owned()],
-            TokenClass::DedicatedNipFi,
-            FreshnessClass::OfflineJwt,
-            vec![Algorithm::ES256],
-            60,
-            3600,
-            None,
-            jwks_contract,
-        )
-        .expect("valid issuer policy");
-        let mut registry = IssuerRegistry::new();
-        registry.insert(policy);
-        let verifier: Arc<dyn VerifyAssertion> = Arc::new(FederatedAssertionVerifier::new(
-            registry,
-            StaticIssuerKeySource::new([key_set]),
-        ));
-
-        let mut enforced_state = (*f.state).clone();
-        let config = Arc::make_mut(&mut enforced_state.config);
-        config.nip_fi.mode = buzz_auth::NipFiMode::Enforce;
-        config.nip_fi.communities =
-            crate::nip_fi_core::test_support::any_host("https://relay.settings-test.invalid");
-        enforced_state.nip_fi_verifier = Some(verifier);
-        let enforced_state = Arc::new(enforced_state);
-
-        // Helper: mint a NIP-FI assertion whose `nostr_pubkey` = `pubkey_hex`.
-        let mint_assertion = |pubkey_hex: &str| -> String {
-            let now = chrono::Utc::now().timestamp();
-            let claims = serde_json::json!({
-                "iss": NIP_FI_ISSUER,
-                "aud": NIP_FI_AUDIENCE,
-                "iat": now,
-                "exp": now + 600,
-                "sub": "test-subject",
-                "nostr_pubkey": pubkey_hex,
-            });
-            let mut header = Header::new(Algorithm::ES256);
-            header.kid = Some(NIP_FI_KID.to_owned());
-            header.typ = Some("nip-fi+jwt".to_owned());
-            let key =
-                EncodingKey::from_ec_pem(NIP_FI_EC_PEM.as_bytes()).expect("valid test EC PEM");
-            jsonwebtoken::encode(&header, &claims, &key).expect("sign assertion")
-        };
+        let enforced_state = nip_fi_state(&f.state, buzz_auth::NipFiMode::Enforce);
+        let mint_assertion =
+            |pubkey_hex: &str| mint(pubkey_hex, None, chrono::Utc::now().timestamp() + 600);
 
         // Helper: build a NIP-98 POST token for the settings endpoint.
         let settings_path = f.path();
@@ -5453,6 +5486,7 @@ mod external_infra {
             pubkey: f.owner.public_key(),
             scopes: vec![buzz_auth::Scope::ReposWrite],
             auth_method: crate::handlers::ingest::HttpAuthMethod::Nip98,
+            issuer: None,
         };
         let labels_id: buzz_core::governance::DocumentId =
             format!("labels:{repo}").parse().unwrap();
@@ -5535,6 +5569,7 @@ mod external_infra {
                 buzz_auth::Scope::AdminChannels,
             ],
             auth_method: crate::handlers::ingest::HttpAuthMethod::Nip98,
+            issuer: None,
         };
         crate::handlers::ingest::ingest_event(&f.state, &f.tenant, edit, edit_auth)
             .await
@@ -5762,5 +5797,394 @@ mod external_infra {
             );
             assert_eq!(row().await.as_deref(), Some(d2.as_str()));
         }
+    }
+
+    /// The land's last refusal in the fixture repo: its reasons.
+    async fn last_refusal(f: &Fixture) -> Value {
+        sqlx::query_scalar(
+            "SELECT detail->'reasons' FROM audit_log WHERE community_id=$1 AND object_id=$2 \
+             AND action='git_refused' ORDER BY seq DESC LIMIT 1",
+        )
+        .bind(f.tenant.community().as_uuid())
+        .bind(
+            super::super::super::land::coordinate(&f.owner.public_key().to_hex(), &f.repo)
+                .to_string(),
+        )
+        .fetch_one(&f.pool)
+        .await
+        .unwrap()
+    }
+
+    /// Hold the next land in `f`'s community at its swap until `exp` has
+    /// passed, while `work` runs.
+    async fn lapse_at_swap<T>(f: &Fixture, exp: i64, work: tokio::task::JoinHandle<T>) -> T {
+        let (arrived, release) = crate::nip_fi_test_hooks::git_swap_hook::arm(f.tenant.community());
+        tokio::time::timeout(std::time::Duration::from_secs(60), arrived)
+            .await
+            .expect("the land reached its swap in time")
+            .unwrap();
+        outlive(exp).await;
+        release.notify_one();
+        work.await.unwrap()
+    }
+
+    /// A push whose assertion lapses after admission, while the land holds
+    /// its locks, is refused at the swap under enforce: the client gets the
+    /// door's expired-evidence answer, nothing moves, and the receipt says
+    /// why. Off and shadow never fold the assertion in, so the same push
+    /// lands as before.
+    #[tokio::test]
+    #[ignore = "requires isolated Postgres, Redis and MinIO"]
+    async fn a_push_whose_assertion_lapses_before_the_swap_is_refused() {
+        use buzz_auth::NipFiMode;
+        let f = Fixture::new().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        sqlx::query("UPDATE communities SET host = $1 WHERE id = $2")
+            .bind(addr.to_string())
+            .bind(f.tenant.community().as_uuid())
+            .execute(&f.pool)
+            .await
+            .unwrap();
+        let mut bound = (*f.state).clone();
+        Arc::make_mut(&mut bound.config).bind_addr = addr;
+        let bound = Arc::new(bound);
+        let mode = Arc::new(std::sync::Mutex::new(nip_fi_state(&bound, NipFiMode::Off)));
+        let serving = mode.clone();
+        // One listener; each request is served by the state of the mode under test.
+        let router = axum::Router::new()
+            .fallback(move |request: Request<Body>| {
+                let state = serving.lock().unwrap().clone();
+                async move {
+                    super::super::super::transport::git_router(state.clone())
+                        .merge(super::super::super::git_policy_router(state))
+                        .oneshot(request)
+                        .await
+                        .unwrap()
+                }
+            })
+            .into_make_service_with_connect_info::<std::net::SocketAddr>();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let owner = f.owner.public_key().to_hex();
+        let repo_url = format!("http://{addr}/git/{owner}/{}", f.repo);
+        let headers = |exp: i64| {
+            [
+                format!(
+                    "http.extraHeader=Authorization: {}",
+                    token(&f.owner, "GET", &repo_url, None)
+                ),
+                format!(
+                    "http.extraHeader={}: Bearer {}",
+                    buzz_auth::CLIENT_ATTACHED_HEADER,
+                    mint(&owner, None, exp)
+                ),
+            ]
+        };
+        let [auth, assertion] = headers(chrono::Utc::now().timestamp() + 600);
+        *mode.lock().unwrap() = nip_fi_state(&bound, NipFiMode::Enforce);
+        git(
+            f.scratch.path(),
+            &["-c", &auth, "-c", &assertion, "clone", &repo_url, "clone"],
+        )
+        .await;
+        let clone = f.scratch.path().join("clone");
+        for (n, mode_under_test) in [NipFiMode::Enforce, NipFiMode::Off, NipFiMode::Shadow]
+            .into_iter()
+            .enumerate()
+        {
+            *mode.lock().unwrap() = nip_fi_state(&bound, mode_under_test);
+            let branch = format!("lapse-{n}");
+            git(&clone, &["checkout", "-q", "-B", &branch, "origin/main"]).await;
+            git(
+                &clone,
+                &[
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@example.invalid",
+                    "commit",
+                    "-q",
+                    "--allow-empty",
+                    "-m",
+                    &branch,
+                ],
+            )
+            .await;
+            let before = f.snapshot().await.digest;
+            let exp = chrono::Utc::now().timestamp() + 4;
+            let [auth, assertion] = headers(exp);
+            let mut push = tokio::process::Command::new("git");
+            push.current_dir(&clone).args([
+                "-c",
+                &auth,
+                "-c",
+                &assertion,
+                "push",
+                "--porcelain",
+                "origin",
+                &branch,
+            ]);
+            super::super::super::transport::harden_git_env(&mut push);
+            let pushed = lapse_at_swap(&f, exp, tokio::spawn(push.output()))
+                .await
+                .unwrap();
+            let said = format!(
+                "{}{}",
+                String::from_utf8_lossy(&pushed.stdout),
+                String::from_utf8_lossy(&pushed.stderr)
+            );
+            if mode_under_test == NipFiMode::Enforce {
+                assert!(!pushed.status.success(), "{mode_under_test:?}: {said}");
+                assert!(said.contains("403"), "the door's expired answer: {said}");
+                assert_eq!(f.snapshot().await.digest, before, "nothing moves");
+                assert_eq!(
+                    last_refusal(&f).await,
+                    json!([{"reason": "nip_fi_expired"}])
+                );
+            } else {
+                assert!(pushed.status.success(), "{mode_under_test:?}: {said}");
+                assert_ne!(
+                    f.snapshot().await.digest,
+                    before,
+                    "{mode_under_test:?} lands"
+                );
+            }
+        }
+        server.abort();
+    }
+
+    /// The default-branch door folds the assertion's deadline in the same
+    /// way: one that lapses at the swap is the door's 403, and nothing moves.
+    #[tokio::test]
+    #[ignore = "requires isolated Postgres, Redis and MinIO"]
+    async fn a_default_branch_change_whose_assertion_lapses_is_refused() {
+        let f = Fixture::new().await;
+        let before = f.snapshot().await.digest;
+        let path = f.path();
+        let body = json!({"branch": "main", "expected_manifest": before}).to_string();
+        let exp = chrono::Utc::now().timestamp() + 3;
+        let request = Request::builder()
+            .method("POST")
+            .uri(&path)
+            .header("host", f.tenant.host())
+            .header(
+                "authorization",
+                token(
+                    &f.owner,
+                    "POST",
+                    &format!("http://{}{path}", f.tenant.host()),
+                    Some(&body),
+                ),
+            )
+            .header(
+                buzz_auth::CLIENT_ATTACHED_HEADER,
+                format!("Bearer {}", mint(&f.owner.public_key().to_hex(), None, exp)),
+            )
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .unwrap();
+        let router =
+            crate::router::build_router(nip_fi_state(&f.state, buzz_auth::NipFiMode::Enforce));
+        let answered = lapse_at_swap(&f, exp, tokio::spawn(router.oneshot(request)))
+            .await
+            .unwrap();
+        assert!(answered.headers().get("www-authenticate").is_none());
+        let (status, body) = response(answered).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(body["error"], "evidence rejected\n");
+        assert_eq!(f.snapshot().await.digest, before, "nothing moves");
+        assert_eq!(
+            last_refusal(&f).await,
+            json!([{"reason": "nip_fi_expired"}])
+        );
+    }
+
+    /// Under enforce, an approval fills a human slot only when the assertion
+    /// that admitted it called its signer a person: not an agent token whose
+    /// owner was never recorded, not an approval admitted outside enforce,
+    /// and not the same event replayed under a person's assertion. A
+    /// person's approval still counts once that assertion lapses. Outside
+    /// enforce every approval counts as before.
+    #[tokio::test]
+    #[ignore = "requires isolated Postgres, Redis and MinIO"]
+    async fn under_enforce_only_a_verified_person_fills_a_review() {
+        use super::super::super::land::{coordinate, Verdict};
+        use buzz_auth::NipFiMode;
+        use buzz_core::governance::{Evidence, EvidenceBody};
+        let f = Fixture::new().await;
+        let owner = f.owner.public_key().to_hex();
+        let repo = coordinate(&owner, &f.repo);
+        let community = f.tenant.community();
+        let rules = r#"{"version":1,"body":{"type":"rules","rules":[{"id":"review","refs":["refs/heads/main"],"labels":{},"require":[{"type":"review","count":1,"group":null}]}]}}"#;
+        f.govern(
+            &f.owner,
+            &format!("rules:{repo}"),
+            &buzz_core::governance::ExpectedHead::Absent,
+            rules,
+        )
+        .await;
+        let _ = f.snapshot().await;
+        let (push, parent) = super::super::super::hydrate::hydrate_for_write(
+            &f.state.git_store,
+            &f.tenant,
+            &owner,
+            &f.repo,
+            super::super::super::hydrate::HydrationOptions {
+                pack_cache: &f.state.git_pack_cache,
+                scratch_dir: f.scratch.path(),
+                max_pack_bytes: 4 * 1024 * 1024,
+                max_repo_bytes: 8 * 1024 * 1024,
+            },
+        )
+        .await
+        .unwrap();
+        let base = git(push.path(), &["rev-parse", "refs/heads/main"])
+            .await
+            .trim()
+            .to_string();
+        let x = git(
+            push.path(),
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.invalid",
+                "commit-tree",
+                &format!("{base}^{{tree}}"),
+                "-p",
+                &base,
+                "-m",
+                "x",
+            ],
+        )
+        .await
+        .trim()
+        .to_string();
+        git(push.path(), &["update-ref", "refs/heads/main", &x]).await;
+        let enforced = Some(chrono::Utc::now() + chrono::Duration::hours(1));
+        let land = |issuer_until| f.land_push_by(&f.owner, &push, &parent, issuer_until);
+        let reviewer = || async {
+            let key = Keys::generate();
+            f.state
+                .db
+                .ensure_user(community, key.public_key().as_bytes())
+                .await
+                .unwrap();
+            f.state
+                .db
+                .add_member(
+                    buzz_db::Scope::Channel(community, f.channel),
+                    key.public_key().as_bytes(),
+                    MemberRole::Admin,
+                    Some(f.owner.public_key().as_bytes()),
+                )
+                .await
+                .unwrap();
+            key
+        };
+        let approval = |keys: &Keys| {
+            Evidence {
+                community: *community.as_uuid(),
+                repo: repo.to_string(),
+                git_ref: "refs/heads/main".into(),
+                head: x.clone(),
+                base: base.clone(),
+                body: EvidenceBody::Approval { approved: true },
+            }
+            .builder()
+            .unwrap()
+            .sign_with_keys(keys)
+            .unwrap()
+        };
+        // Submit `event` as `keys` through `POST /events` in `mode`, with
+        // `assertion` attached.
+        let submit = |mode, keys: &Keys, event: &nostr::Event, assertion: Option<String>| {
+            let body = serde_json::to_string(event).unwrap();
+            let url = crate::api::bridge::nip98_expected_url(
+                &f.state.config.relay_url,
+                &f.tenant,
+                "/events",
+            );
+            let mut request = Request::builder()
+                .method("POST")
+                .uri("/events")
+                .header("host", f.tenant.host())
+                .header("authorization", token(keys, "POST", &url, Some(&body)))
+                .header("content-type", "application/json");
+            if let Some(assertion) = assertion {
+                request = request.header(
+                    buzz_auth::CLIENT_ATTACHED_HEADER,
+                    format!("Bearer {assertion}"),
+                );
+            }
+            let router = crate::router::build_router(nip_fi_state(&f.state, mode));
+            let request = request.body(Body::from(body)).unwrap();
+            async move {
+                let (status, body) = response(router.oneshot(request).await.unwrap()).await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+                assert_eq!(body["accepted"], true, "{body}");
+            }
+        };
+        let later = chrono::Utc::now().timestamp() + 600;
+        let refused = |label: &'static str| async move {
+            assert!(
+                matches!(land(enforced).await, Verdict::Refused(_)),
+                "{label}"
+            );
+        };
+        refused("no approval").await;
+
+        // An agent token's approval, its owner record since cleared: the
+        // gate now takes its key for a person.
+        let agent = reviewer().await;
+        let agent_hex = agent.public_key().to_hex();
+        let owner_of_agent = Keys::generate().public_key().to_hex();
+        let event = approval(&agent);
+        submit(
+            NipFiMode::Enforce,
+            &agent,
+            &event,
+            Some(mint(&agent_hex, Some(&owner_of_agent), later)),
+        )
+        .await;
+        sqlx::query("UPDATE users SET agent_owner_pubkey=NULL WHERE community_id=$1 AND pubkey=$2")
+            .bind(community.as_uuid())
+            .bind(agent.public_key().to_bytes().to_vec())
+            .execute(&f.pool)
+            .await
+            .unwrap();
+        refused("an agent never fills a human slot").await;
+
+        // Admitted outside enforce, then replayed under a person's assertion.
+        let unattested = reviewer().await;
+        let event = approval(&unattested);
+        submit(NipFiMode::Off, &unattested, &event, None).await;
+        refused("an approval admitted in off").await;
+        let unattested_hex = unattested.public_key().to_hex();
+        submit(
+            NipFiMode::Enforce,
+            &unattested,
+            &event,
+            Some(mint(&unattested_hex, None, later)),
+        )
+        .await;
+        refused("a replay keeps the class first recorded").await;
+
+        // A verified person, whose assertion has lapsed by the land.
+        let person = reviewer().await;
+        let exp = chrono::Utc::now().timestamp() + 2;
+        submit(
+            NipFiMode::Enforce,
+            &person,
+            &approval(&person),
+            Some(mint(&person.public_key().to_hex(), None, exp)),
+        )
+        .await;
+        outlive(exp).await;
+        assert_eq!(
+            land(enforced).await,
+            Verdict::Landed,
+            "a person's approval outlives its assertion"
+        );
     }
 }

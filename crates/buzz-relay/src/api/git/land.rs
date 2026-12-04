@@ -98,6 +98,8 @@ pub(super) struct Change<'a> {
     /// The ref changes it makes.
     pub updates: &'a [RefUpdate],
     pub brought: Option<&'a [Vec<String>]>,
+    /// When the actor's NIP-FI assertion lapses, in enforce mode only.
+    pub issuer_until: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 /// How a land ended.
@@ -109,6 +111,8 @@ pub(super) enum Verdict {
     Refused(Vec<Denial>),
     /// Another change committed first.
     Superseded,
+    /// It would have landed, but the actor's NIP-FI assertion had expired.
+    Expired,
 }
 
 /// Land `change` if `decide` allows it under the authority read in the land.
@@ -172,23 +176,36 @@ pub(super) async fn land(
                 None => hex::encode(change.actor),
             });
             let denials = decision.verdict.err().unwrap_or_default();
-            trace.decide(&denials, version, authority.valid_until, &counted);
+            // The trace bounds the land by the earliest deadline present.
+            let until = [authority.valid_until, change.issuer_until]
+                .into_iter()
+                .flatten()
+                .min();
+            trace.decide(&denials, version, until, &counted);
             if !denials.is_empty() {
                 (Verdict::Refused(denials), authority.role, Some(version))
             } else {
+                #[cfg(test)]
+                crate::nip_fi_test_hooks::before_git_swap(tx.community()).await;
                 let swapped = git_land::swap(
                     &mut tx,
                     change.repo,
                     change.seen,
                     change.new,
                     authority.valid_until,
+                    change.issuer_until,
                 )
                 .await
                 .map_err(unavailable)?;
-                trace.land(swapped.as_ref());
+                trace.land(swapped.as_ref().ok());
                 match swapped {
-                    Some(swapped) => (Verdict::Landed, authority.role, Some(swapped.version)),
-                    None => (Verdict::Superseded, authority.role, Some(version)),
+                    Ok(swapped) => (Verdict::Landed, authority.role, Some(swapped.version)),
+                    Err(git_land::Miss::Superseded) => {
+                        (Verdict::Superseded, authority.role, Some(version))
+                    }
+                    Err(git_land::Miss::IssuerExpired) => {
+                        (Verdict::Expired, authority.role, Some(version))
+                    }
                 }
             }
         }
@@ -199,6 +216,7 @@ pub(super) async fn land(
             .map(|d| json!({"ref": d.ref_name, "reason": d.reason}))
             .collect(),
         Verdict::Superseded => vec![json!({"reason": "superseded"})],
+        Verdict::Expired => vec![json!({"reason": "nip_fi_expired"})],
         Verdict::Landed => vec![],
     };
     let mut entry = buzz_audit::NewAuditEntry {
@@ -626,6 +644,11 @@ pub(super) fn superseded() -> Response {
         "push superseded by a concurrent writer; pull and retry",
     )
         .into_response()
+}
+
+/// The response the request door gives a presented, expired assertion.
+pub(super) fn expired() -> Response {
+    crate::nip_fi_core::http_denial(buzz_auth::DenialClass::EvidenceRejected)
 }
 
 fn unavailable(e: buzz_db::DbError) -> Response {

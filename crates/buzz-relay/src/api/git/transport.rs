@@ -82,6 +82,8 @@ pub struct GitAuth {
     pub pubkey: nostr::PublicKey,
     /// Server-resolved tenant bound from the request Host before auth checks.
     pub tenant: TenantContext,
+    /// When the verified NIP-FI assertion lapses; `Some` only in Enforce.
+    pub issuer_until: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 impl axum::extract::FromRequestParts<Arc<AppState>> for GitAuth {
@@ -207,6 +209,9 @@ impl GitAuth {
         // step: the membership and ban gates below make the final decision.
         slot.in_community(tenant.community());
         let token_owner = admission.token_owner();
+        let issuer_until = admission
+            .assertion()
+            .map(buzz_auth::VerifiedAssertion::upstream_authority_deadline);
         let (event, signed_auth_created_at) = admission.into_extra();
 
         // Relay membership gate (NIP-43). Git cannot carry a standalone
@@ -346,7 +351,11 @@ impl GitAuth {
         }
 
         slot.finish(AuthResult::Success);
-        Ok(GitAuth { pubkey, tenant })
+        Ok(GitAuth {
+            pubkey,
+            tenant,
+            issuer_until,
+        })
     }
 }
 
@@ -1576,6 +1585,7 @@ pub async fn receive_pack(
         repo_id: repo_name.to_string(),
         pusher: auth.pubkey,
         tenant: auth.tenant,
+        issuer_until: auth.issuer_until,
         repo_handle: repo,
     };
     Ok(finalize_push(&state, ctx).await)
@@ -2136,6 +2146,8 @@ pub(crate) struct PushContext {
     /// Server-resolved tenant that selected the pointer namespace and owns
     /// any derived kind:30618 event from this push.
     pub tenant: TenantContext,
+    /// When the pusher's NIP-FI assertion lapses; `Some` only in Enforce.
+    pub issuer_until: Option<chrono::DateTime<chrono::Utc>>,
     /// The hydrated workspace handle. Held until response construction
     /// (which happens *after* `cas_publish` returns) so the tempdir
     /// outlives the receive-pack subprocess and the CAS publish.
@@ -2391,6 +2403,7 @@ async fn finalize_push_inner(
             new: prepared.digest(),
             updates: &updates,
             brought: brought.as_deref(),
+            issuer_until: ctx.issuer_until,
         },
         async |tx, authority| {
             super::gate::push(
@@ -2402,6 +2415,8 @@ async fn finalize_push_inner(
                 brought.as_deref(),
                 scan,
                 !state.config.require_relay_membership,
+                // A verified assertion admitted the push only in Enforce.
+                ctx.issuer_until.is_some(),
             )
             .await
         },
@@ -2417,6 +2432,11 @@ async fn finalize_push_inner(
             prepared.record("cas_conflict");
             warn!(owner = %ctx.owner, repo = %ctx.repo, "push lost the land to a concurrent writer; returning 409");
             return super::land::superseded();
+        }
+        Ok(super::land::Verdict::Expired) => {
+            prepared.record("refused");
+            warn!(owner = %ctx.owner, repo = %ctx.repo, "push refused at the land: NIP-FI assertion expired");
+            return super::land::expired();
         }
         Ok(super::land::Verdict::Refused(denials)) => {
             prepared.record("refused");
@@ -3173,6 +3193,7 @@ mod track_c_tests {
                 repo_id: "snapshot-limit".into(),
                 pusher: Keys::generate().public_key(),
                 tenant,
+                issuer_until: None,
                 repo_handle: hydrated,
             },
         )
@@ -3450,6 +3471,7 @@ mod track_c_tests {
             repo_id: repo,
             pusher,
             tenant,
+            issuer_until: None,
             repo_handle: hydrated,
         }
     }

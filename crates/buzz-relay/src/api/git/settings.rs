@@ -184,6 +184,7 @@ impl DefaultBranchSnapshot {
         state: &AppState,
         serving_write: &buzz_deletion::ServingWriteGuard,
         caller: &[u8],
+        issuer_until: Option<chrono::DateTime<chrono::Utc>>,
         request: SetDefaultBranch,
     ) -> Result<(Self, bool), Response> {
         let (digest, manifest) = serving_write
@@ -204,6 +205,7 @@ impl DefaultBranchSnapshot {
                 new: &digest,
                 updates: &[],
                 brought: Some(&[]),
+                issuer_until,
             },
             async |tx, authority| {
                 // The floor's grant cap can decide whether a grant counts.
@@ -234,6 +236,7 @@ impl DefaultBranchSnapshot {
         match verdict {
             super::land::Verdict::Landed => {}
             super::land::Verdict::Superseded => return Err(conflict()),
+            super::land::Verdict::Expired => return Err(super::land::expired()),
             super::land::Verdict::Refused(denials)
                 if denials.first().is_some_and(|d| d.reason == STALE) =>
             {
@@ -269,6 +272,8 @@ impl DefaultBranchSnapshot {
 struct SettingsAuth {
     tenant: TenantContext,
     caller: nostr::PublicKey,
+    /// When the verified NIP-FI assertion lapses; `Some` only in Enforce.
+    issuer_until: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 async fn authenticate(
@@ -308,6 +313,9 @@ async fn authenticate(
         ),
     )
     .await?;
+    let issuer_until = admission
+        .assertion()
+        .map(buzz_auth::VerifiedAssertion::upstream_authority_deadline);
     let mut caller = bridge::ProvenCaller::new(admission, slot, &tenant);
     let (pubkey, signed_created_at, token_owner) =
         (caller.pubkey, caller.signed_at, caller.token_owner);
@@ -355,6 +363,7 @@ async fn authenticate(
     Ok(SettingsAuth {
         tenant,
         caller: pubkey,
+        issuer_until,
     })
 }
 
@@ -432,7 +441,13 @@ async fn set_default_branch(
         )
     })?;
     let (snapshot, changed) = snapshot
-        .set(&state, &serving_write, &auth.caller.to_bytes(), request)
+        .set(
+            &state,
+            &serving_write,
+            &auth.caller.to_bytes(),
+            auth.issuer_until,
+            request,
+        )
         .await?;
     let publication = async {
         if changed {

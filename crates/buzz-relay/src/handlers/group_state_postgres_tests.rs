@@ -45,6 +45,7 @@ pub(crate) fn http_auth(keys: &Keys) -> IngestAuth {
             Scope::ChannelsRead,
         ],
         auth_method: HttpAuthMethod::Nip98,
+        issuer: None,
     }
 }
 

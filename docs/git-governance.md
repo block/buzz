@@ -59,6 +59,24 @@ and whom it acts for, the credited role, the policy heads in force, the
 evidence and checks counted, and the reasons for a refusal. A land whose
 receipt cannot be written does not commit.
 
+A land refused because its NIP-FI assertion expired gives the reason
+`nip_fi_expired`. In enforce mode the assertion's expiry joins the grant's
+as a deadline checked when the change is written, so a change admitted
+just before its assertion lapsed is refused, nothing moves, and the client
+gets the same `403 evidence rejected` the door gives an expired assertion.
+A change that also lost to a concurrent writer or outlived its grant is
+`superseded`, as outside NIP-FI.
+
+In enforce mode an approval counts toward a review only if the assertion
+that admitted it identified its signer as a person: a `nip-fi+jwt` token,
+or an `at+jwt` for a resource owner. An agent assertion, an OAuth client
+subject, and an approval admitted in off or shadow mode, or before the
+switch to enforce, never fill a human slot.
+Evidence keeps the class first recorded, so a replay cannot change it. An
+approval still counts after its assertion lapses. Off and shadow judge
+approvals as before. Open changes need fresh human approvals after a
+community switches to enforce.
+
 ### Which reads produce `git_read`
 
 A `git_read` entry proves an authorized read attempt, not delivery. The read

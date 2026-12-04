@@ -166,6 +166,7 @@ pub(super) async fn push(
     brought: Option<&[Vec<String>]>,
     scan: gate::Scan,
     open: bool,
+    attested: bool,
 ) -> Result<Decision, axum::response::Response> {
     let legacy = match authority.role {
         Some(role) => buzz_core::git_perms::evaluate_push(updates, role, &authority.rules),
@@ -177,15 +178,17 @@ pub(super) async fn push(
             })
             .collect()),
     };
-    let governed = decide(tx, authority, repo, actor, updates, brought, scan, open)
-        .await
-        .map_err(|e| {
-            tracing::error!(error = %e, "git land: governance unavailable");
-            axum::response::IntoResponse::into_response((
-                axum::http::StatusCode::SERVICE_UNAVAILABLE,
-                "authorization unavailable",
-            ))
-        })?;
+    let governed = decide(
+        tx, authority, repo, actor, updates, brought, scan, open, attested,
+    )
+    .await
+    .map_err(|e| {
+        tracing::error!(error = %e, "git land: governance unavailable");
+        axum::response::IntoResponse::into_response((
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            "authorization unavailable",
+        ))
+    })?;
     let verdict = match (legacy, governed.verdict) {
         (Ok(()), Ok(())) => Ok(()),
         (Err(a), Ok(())) | (Ok(()), Err(a)) => Err(a),
@@ -203,7 +206,8 @@ pub(super) async fn push(
 
 /// Decide `updates` by `actor` under the governance read in `tx`.
 /// `scan` is the secret scan of what the push brings (`super::scan`);
-/// `open` is whether the community admits non-members.
+/// `open` is whether the community admits non-members; `attested` is whether
+/// the community enforces NIP-FI, so a human slot needs a verified person.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn decide(
     tx: &mut CommunityTx,
@@ -214,6 +218,7 @@ pub(super) async fn decide(
     brought: Option<&[Vec<String>]>,
     scan: gate::Scan,
     open: bool,
+    attested: bool,
 ) -> Result<Decision, DbError> {
     let policy = read_policy(tx, repo).await?;
     let heads: Vec<String> = updates
@@ -261,7 +266,7 @@ pub(super) async fn decide(
         vec![prior; updates.len()]
     };
     assemble(
-        &policy, repo, &pusher, updates, &authors, scan, &rows, &approvers, open,
+        &policy, repo, &pusher, updates, &authors, scan, &rows, &approvers, open, attested,
     )
 }
 
@@ -303,6 +308,7 @@ fn assemble(
     rows: &[EvidenceRow],
     approvers: &HashMap<String, git_land::KeyFacts>,
     open: bool,
+    attested: bool,
 ) -> Result<Decision, DbError> {
     let mut ids = Interner::default();
     let mut trusted = Vec::new();
@@ -385,6 +391,13 @@ fn assemble(
     }
     let (mut approvals, mut approval_seqs) = (Vec::new(), Vec::new());
     for row in latest_approvals(rows) {
+        // Under NIP-FI every approval is a human slot (`reviews`, and the
+        // code owners who must be among them), so one whose signer no
+        // verified assertion called a person, at admission, is left out.
+        // Withdrawals were folded first, so this only removes credit.
+        if attested && row.issuer != Some(buzz_db::git_evidence::Issuer::Person) {
+            continue;
+        }
         let read = approvers
             .get(&row.actor)
             .ok_or_else(|| DbError::InvalidData("approver facts not read".into()))?;

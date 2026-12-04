@@ -315,6 +315,8 @@ pub enum IngestAuth {
         channel_ids: Option<Vec<Uuid>>,
         /// WebSocket connection identifier.
         conn_id: Uuid,
+        /// The class a live NIP-FI assertion states for `pubkey`, if any.
+        issuer: Option<buzz_db::git_evidence::Issuer>,
     },
     /// HTTP bridge authenticated request (NIP-98 or dev X-Pubkey).
     Http {
@@ -324,6 +326,8 @@ pub enum IngestAuth {
         scopes: Vec<Scope>,
         /// How the HTTP request was authenticated.
         auth_method: HttpAuthMethod,
+        /// The class a verified NIP-FI assertion states for `pubkey`, if any.
+        issuer: Option<buzz_db::git_evidence::Issuer>,
     },
 }
 
@@ -365,6 +369,13 @@ impl IngestAuth {
                 ..
             } => Some(ids),
             _ => None,
+        }
+    }
+
+    /// The class a verified NIP-FI assertion paired to `pubkey` states.
+    pub fn issuer(&self) -> Option<buzz_db::git_evidence::Issuer> {
+        match self {
+            Self::Nip42 { issuer, .. } | Self::Http { issuer, .. } => *issuer,
         }
     }
 
@@ -2848,7 +2859,7 @@ async fn ingest_event_inner(
             ));
         }
         if kind_u32 == buzz_core::kind::KIND_GIT_EVIDENCE {
-            super::governance::evidence(tenant, state, &event).await?;
+            super::governance::evidence(tenant, state, &event, auth.issuer()).await?;
         } else if kind_u32 == buzz_core::kind::KIND_GIT_GRANT {
             super::governance::grant_command(tenant, state, &event).await?;
         } else {
@@ -4130,6 +4141,7 @@ mod postgres_tests {
             scopes: vec![],
             channel_ids: None,
             conn_id: Uuid::new_v4(),
+            issuer: None,
         };
 
         let result = check_channel_write(&tenant, &state, &auth, channel_id).await;
@@ -4415,6 +4427,7 @@ mod postgres_tests {
             pubkey: keys.public_key(),
             scopes: vec![Scope::UsersWrite],
             auth_method: HttpAuthMethod::Nip98,
+            issuer: None,
         };
         ingest_event(state, tenant, event, auth).await
     }
@@ -4436,6 +4449,7 @@ mod postgres_tests {
             pubkey: keys.public_key(),
             scopes: vec![Scope::UsersWrite],
             auth_method: HttpAuthMethod::Nip98,
+            issuer: None,
         };
         ingest_event(state, tenant, event, auth).await
     }
@@ -4839,6 +4853,7 @@ mod postgres_tests {
             pubkey: keys.public_key(),
             scopes: vec![Scope::MessagesWrite],
             auth_method: HttpAuthMethod::Nip98,
+            issuer: None,
         };
         let tracer = Arc::new(VecTracer::default());
         let abstract_state = state_for_request(&tenant, auth.pubkey());
@@ -5255,6 +5270,7 @@ mod postgres_tests {
             scopes: vec![],
             channel_ids: None,
             conn_id: Uuid::new_v4(),
+            issuer: None,
         };
 
         assert_ne!(principal.public_key(), envelope_signer.public_key());
@@ -5272,6 +5288,7 @@ mod postgres_tests {
             pubkey: keys.public_key(),
             scopes: vec![],
             auth_method: HttpAuthMethod::Nip98,
+            issuer: None,
         };
         assert!(
             http_auth.is_http(),
@@ -5288,6 +5305,7 @@ mod postgres_tests {
             scopes: vec![],
             channel_ids: None,
             conn_id: uuid::Uuid::new_v4(),
+            issuer: None,
         };
         assert!(
             !ws_auth.is_http(),
@@ -6951,6 +6969,7 @@ mod postgres_tests {
             pubkey: keys.public_key(),
             scopes: vec![Scope::ChannelsWrite],
             auth_method: HttpAuthMethod::Nip98,
+            issuer: None,
         };
         let tracer: Arc<dyn buzz_conformance::Tracer> = Arc::new(VecTracer::default());
 
@@ -7328,6 +7347,7 @@ mod postgres_tests {
                 pubkey: author.public_key(),
                 scopes: vec![Scope::MessagesWrite],
                 auth_method: HttpAuthMethod::Nip98,
+                issuer: None,
             };
             let member_key = (
                 community,
@@ -7464,6 +7484,7 @@ mod postgres_tests {
                 pubkey: author.public_key(),
                 scopes: vec![Scope::MessagesWrite],
                 auth_method: HttpAuthMethod::Nip98,
+                issuer: None,
             };
             failing.membership_cache.seed_member(
                 (community, source, author.public_key().to_bytes().to_vec()),
@@ -7539,6 +7560,7 @@ mod postgres_tests {
             pubkey: keys.public_key(),
             scopes: vec![Scope::ChannelsWrite],
             auth_method: HttpAuthMethod::Nip98,
+            issuer: None,
         };
 
         // ── Step 1: first write with expected-revision=none → Inserted ────────
@@ -7672,6 +7694,7 @@ mod postgres_tests {
             pubkey: author.public_key(),
             scopes: vec![Scope::MessagesWrite],
             auth_method: HttpAuthMethod::Nip98,
+            issuer: None,
         };
         let publish = |kind: u16, tags: Vec<Tag>, keys: &Keys| {
             nostr::EventBuilder::new(Kind::Custom(kind), Uuid::new_v4().to_string())
@@ -7716,6 +7739,7 @@ mod postgres_tests {
             scopes: vec![Scope::MessagesWrite],
             channel_ids: Some(vec![channel]),
             conn_id: Uuid::new_v4(),
+            issuer: None,
         };
         // Neither a non-owner nor the author holding a token scoped to the
         // sender's channel may delete; both get the missing-target rejection.
@@ -7831,6 +7855,7 @@ mod postgres_tests {
             pubkey: f.author.public_key(),
             scopes: vec![Scope::MessagesWrite],
             auth_method: HttpAuthMethod::Nip98,
+            issuer: None,
         };
         let deletion = |tag: Tag| {
             EventBuilder::new(Kind::Custom(KIND_DELETION as u16), "")
@@ -7965,6 +7990,7 @@ mod postgres_tests {
                     pubkey: author.public_key(),
                     scopes: vec![Scope::MessagesWrite],
                     auth_method: HttpAuthMethod::Nip98,
+                    issuer: None,
                 };
                 ingest_event_inner(&state, &tracer, &tenant, event, auth)
                     .await
@@ -7990,6 +8016,7 @@ mod postgres_tests {
                 scopes: vec![Scope::MessagesWrite],
                 channel_ids: Some(vec![channel]),
                 conn_id: Uuid::new_v4(),
+                issuer: None,
             }
         }
 
@@ -8102,6 +8129,7 @@ mod postgres_tests {
                 scopes: vec![Scope::MessagesWrite],
                 channel_ids: None,
                 conn_id: Uuid::new_v4(),
+                issuer: None,
             };
             (event.id.to_hex(), f.submit(event, auth))
         };
@@ -8202,6 +8230,7 @@ mod postgres_tests {
             pubkey: a.public_key(),
             scopes: vec![Scope::MessagesWrite],
             auth_method: HttpAuthMethod::Nip98,
+            issuer: None,
         };
         ingest_event_inner(&f.state, &f.tracer, &f.tenant, hidden.clone(), auth)
             .await
@@ -8304,6 +8333,7 @@ mod postgres_tests {
             pubkey: agent.public_key(),
             scopes: vec![Scope::MessagesWrite],
             auth_method: HttpAuthMethod::Nip98,
+            issuer: None,
         };
         match ingest_event(&state, &tenant, dm_open, auth).await {
             Err(IngestError::AuthFailed(msg)) => assert!(

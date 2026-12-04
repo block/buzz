@@ -914,3 +914,18 @@ pub(crate) mod tests {
         assert!(!asserted_key_matches(&at(None), proven));
     }
 }
+
+/// The class a verified assertion states for its key. An agent token names
+/// its owner; of the rest, only an OAuth client subject carries no profile
+/// evidence (the verifier attaches it to every other class). Only a person
+/// fills a human slot.
+pub(crate) fn issuer_class(
+    assertion: &buzz_auth::VerifiedAssertion,
+) -> buzz_db::git_evidence::Issuer {
+    use buzz_db::git_evidence::Issuer;
+    match (assertion.owner(), assertion.profile_assertion()) {
+        (Some(_), _) => Issuer::Agent,
+        (None, Some(_)) => Issuer::Person,
+        (None, None) => Issuer::Client,
+    }
+}

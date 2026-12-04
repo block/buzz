@@ -341,21 +341,24 @@ async fn lands_share_the_hold_and_the_second_swap_misses() {
         .await
         .expect("lock_timeout");
 
-    let won = swap(&mut first, &f.repo, Some("m0"), "m1", None)
+    let won = swap(&mut first, &f.repo, Some("m0"), "m1", None, None)
         .await
         .expect("first swap")
         .expect("first wins");
     assert_eq!(won.version, 0);
     let repo = f.repo.clone();
     let racer = tokio::spawn(async move {
-        let lost = swap(&mut second, &repo, Some("m0"), "m2", None).await;
+        let lost = swap(&mut second, &repo, Some("m0"), "m2", None, None).await;
         second.rollback().await.expect("rollback");
         lost
     });
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     assert!(!racer.is_finished(), "the second swap waits on the row");
     first.commit().await.expect("commit");
-    assert_eq!(racer.await.expect("join").expect("second swap"), None);
+    assert_eq!(
+        racer.await.expect("join").expect("second swap"),
+        Err(Miss::Superseded)
+    );
     assert_eq!(
         f.pool_manifest().await.as_deref(),
         Some("m1"),
@@ -372,19 +375,112 @@ async fn an_expired_authority_does_not_swap() {
     hold(&mut land, &f.repo).await.expect("hold");
     let past = Utc::now() - chrono::Duration::seconds(1);
     assert_eq!(
-        swap(&mut land, &f.repo, Some("m0"), "m1", Some(past))
+        swap(&mut land, &f.repo, Some("m0"), "m1", Some(past), None)
             .await
             .expect("swap"),
-        None
+        Err(Miss::Superseded)
     );
     let future = Utc::now() + chrono::Duration::seconds(60);
-    let won = swap(&mut land, &f.repo, Some("m0"), "m1", Some(future))
+    let won = swap(&mut land, &f.repo, Some("m0"), "m1", Some(future), None)
         .await
         .expect("swap")
         .expect("unexpired wins");
     assert!(won.swapped_at < future);
     land.commit().await.expect("commit");
     assert_eq!(f.pool_manifest().await.as_deref(), Some("m1"));
+}
+
+/// An issuer deadline that has passed refuses a swap that would otherwise
+/// win, and says so; the row stays put. It is reported only when the CAS and
+/// the grant both held under the same clock read, so a CAS miss or an expired
+/// grant is still `Superseded`, even when the issuer deadline also passed.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn an_expired_issuer_is_reported_only_when_the_swap_would_win() {
+    let f = fixture().await;
+    let past = Utc::now() - chrono::Duration::seconds(1);
+    let future = Utc::now() + chrono::Duration::seconds(60);
+    let mut land = f.tx().await;
+    hold(&mut land, &f.repo).await.expect("hold");
+    for (seen, grant, issuer, want) in [
+        // Unbounded route, issuer deadline alone.
+        (Some("m0"), None, Some(past), Miss::IssuerExpired),
+        // Bounded route with a live grant.
+        (Some("m0"), Some(future), Some(past), Miss::IssuerExpired),
+        // The grant expired first: df81's miss, whatever the issuer says.
+        (Some("m0"), Some(past), Some(past), Miss::Superseded),
+        (Some("m0"), Some(past), Some(future), Miss::Superseded),
+        // The CAS missed: df81's miss, whatever the issuer says.
+        (Some("other"), None, Some(past), Miss::Superseded),
+        (Some("other"), None, Some(future), Miss::Superseded),
+    ] {
+        assert_eq!(
+            swap(&mut land, &f.repo, seen, "m1", grant, issuer)
+                .await
+                .expect("swap"),
+            Err(want),
+            "seen {seen:?} grant {grant:?} issuer {issuer:?}"
+        );
+    }
+    let won = swap(
+        &mut land,
+        &f.repo,
+        Some("m0"),
+        "m1",
+        Some(future),
+        Some(future),
+    )
+    .await
+    .expect("swap")
+    .expect("both live wins");
+    assert!(won.swapped_at < future);
+    land.rollback().await.expect("rollback");
+    assert_eq!(
+        f.pool_manifest().await.as_deref(),
+        Some("m0"),
+        "no refused swap moved the row"
+    );
+}
+
+/// The issuer deadline is checked after the row lock, like the grant's: a
+/// swap that waits on a holder past it is refused as expired.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_swap_that_outwaits_its_issuer_does_not_swap() {
+    let f = fixture().await;
+    let mut reader = f.pool.begin().await.expect("begin reader");
+    sqlx::query(
+        "SELECT 1 FROM git_repo_names \
+         WHERE community_id = $1 AND repo_id = $2 AND owner_pubkey = $3 FOR SHARE",
+    )
+    .bind(f.community.as_uuid())
+    .bind(&f.repo.name)
+    .bind(&f.repo.owner)
+    .execute(&mut *reader)
+    .await
+    .expect("reader holds the row");
+    let mut land = f.tx().await;
+    hold(&mut land, &f.repo).await.expect("hold");
+    let deadline = Utc::now() + chrono::Duration::seconds(3);
+    let repo = f.repo.clone();
+    let racer = tokio::spawn(async move {
+        let swapped = swap(&mut land, &repo, Some("m0"), "m1", None, Some(deadline)).await;
+        land.commit().await.expect("commit");
+        swapped
+    });
+    wait_until_blocked_by(&mut reader).await;
+    assert!(
+        Utc::now() < deadline,
+        "the swap was waiting before its deadline"
+    );
+    tokio::time::sleep((deadline - Utc::now()).to_std().unwrap_or_default()).await;
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    reader.rollback().await.expect("reader lets go");
+    assert_eq!(
+        racer.await.expect("join").expect("swap"),
+        Err(Miss::IssuerExpired)
+    );
+    assert_eq!(f.pool_manifest().await.as_deref(), Some("m0"));
 }
 
 /// A swap that waits on a lock-only holder of the row past the authority's
@@ -410,7 +506,7 @@ async fn a_swap_that_outwaits_its_deadline_does_not_swap() {
     let deadline = Utc::now() + chrono::Duration::seconds(5);
     let repo = f.repo.clone();
     let racer = tokio::spawn(async move {
-        let swapped = swap(&mut land, &repo, Some("m0"), "m1", Some(deadline)).await;
+        let swapped = swap(&mut land, &repo, Some("m0"), "m1", Some(deadline), None).await;
         land.commit().await.expect("commit");
         swapped
     });
@@ -423,7 +519,10 @@ async fn a_swap_that_outwaits_its_deadline_does_not_swap() {
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     assert!(!racer.is_finished(), "the swap still waits on the reader");
     reader.rollback().await.expect("reader lets go");
-    assert_eq!(racer.await.expect("join").expect("swap"), None);
+    assert_eq!(
+        racer.await.expect("join").expect("swap"),
+        Err(Miss::Superseded)
+    );
     assert_eq!(f.pool_manifest().await.as_deref(), Some("m0"));
 }
 
@@ -508,7 +607,7 @@ async fn a_held_manifest_holds_the_swap() {
     let mut land = f.impatient_tx().await;
     hold(&mut land, &f.repo).await.expect("land hold");
     assert!(is_lock_timeout(
-        swap(&mut land, &f.repo, Some("m0"), "m1", None).await
+        swap(&mut land, &f.repo, Some("m0"), "m1", None, None).await
     ));
     land.rollback().await.expect("rollback");
     read.commit().await.expect("commit");
@@ -578,10 +677,10 @@ async fn an_unknown_repository_holds_nothing() {
     };
     assert_eq!(hold(&mut tx, &unknown).await.expect("hold"), None);
     assert_eq!(
-        swap(&mut tx, &unknown, None, "m1", None)
+        swap(&mut tx, &unknown, None, "m1", None, None)
             .await
             .expect("swap"),
-        None
+        Err(Miss::Superseded)
     );
     assert_eq!(
         announcement_tags(&mut tx, &unknown).await.expect("tags"),
@@ -613,10 +712,10 @@ async fn a_delayed_seed_rollback_preserves_a_committed_land() {
     let f = fixture().await;
     let mut tx = f.tx().await;
     hold(&mut tx, &f.repo).await.unwrap();
-    assert!(swap(&mut tx, &f.repo, Some("m0"), "m1", None)
+    assert!(swap(&mut tx, &f.repo, Some("m0"), "m1", None, None)
         .await
         .unwrap()
-        .is_some());
+        .is_ok());
     tx.commit().await.unwrap();
     let removed =
         crate::git_repo::release_repo_name(&f.pool, f.community, &f.repo.name, &f.repo.owner)
@@ -662,10 +761,10 @@ async fn an_archive_racing_a_land_changes_nothing() {
         .await
         .expect("facts");
     assert_eq!(after, before, "archival changes no land fact");
-    assert!(swap(&mut land, &f.repo, Some("m0"), "m1", None)
+    assert!(swap(&mut land, &f.repo, Some("m0"), "m1", None, None)
         .await
         .expect("swap")
-        .is_some());
+        .is_ok());
     land.commit().await.expect("commit");
     assert_eq!(f.pool_manifest().await.as_deref(), Some("m1"));
 }

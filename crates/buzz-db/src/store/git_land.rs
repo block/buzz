@@ -407,22 +407,35 @@ pub async fn announcement_tags(
     Ok(tags.map(serde_json::from_value).transpose()?)
 }
 
+/// Why a swap did not move the row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Miss {
+    /// A concurrent land won, the row is gone, or the authority expired.
+    Superseded,
+    /// The swap would have won, but the caller's issuer assertion expired.
+    IssuerExpired,
+}
+
 /// Move the repository from `seen` to `new` if it is still at `seen` and the
-/// database clock is before `valid_until`. `None` when the condition fails:
-/// a concurrent land won, or the authority expired.
+/// database clock is before both `grant_until` and `issuer_until`.
 ///
 /// The row is locked before the clock is read. A single conditional UPDATE
 /// would read the clock, then wait on any holder of the row, and re-check
-/// only if the holder changed it, so it could write past `valid_until`.
+/// only if the holder changed it, so it could write past a deadline.
 /// A second swap of the same row waits here for the first to commit, then
 /// sees the committed value and misses.
+///
+/// One clock read decides the write and the reason. The issuer's deadline
+/// is reported apart from the grant's, and only when nothing else missed:
+/// `IssuerExpired` means the swap would otherwise have won.
 pub async fn swap(
     tx: &mut CommunityTx,
     repo: &RepoCoordinate,
     seen: Option<&str>,
     new: &str,
-    valid_until: Option<DateTime<Utc>>,
-) -> Result<Option<Swapped>> {
+    grant_until: Option<DateTime<Utc>>,
+    issuer_until: Option<DateTime<Utc>>,
+) -> Result<std::result::Result<Swapped, Miss>> {
     let community = tx.community();
     sqlx::query(
         "SELECT 1 FROM git_repo_names \
@@ -434,30 +447,53 @@ pub async fn swap(
     .bind(&repo.owner)
     .execute(tx.conn())
     .await?;
+    // `cur` reads the locked row against one clock sample; `up` writes only
+    // when all three hold. The outer SELECT returns the decision even when
+    // `up` is empty, which RETURNING alone would not.
     let row = sqlx::query(
-        "UPDATE git_repo_names SET manifest = $5 \
-         WHERE community_id = $1 AND repo_id = $2 AND owner_pubkey = $3 \
-           AND manifest IS NOT DISTINCT FROM $4 \
-           AND ($6::timestamptz IS NULL OR clock_timestamp() < $6) \
-         RETURNING clock_timestamp() AS swapped_at, authority_version",
+        "WITH now AS MATERIALIZED (SELECT clock_timestamp() AS t), \
+         cur AS MATERIALIZED ( \
+           SELECT r.manifest IS NOT DISTINCT FROM $4 AS cas_ok, \
+                  ($6::timestamptz IS NULL OR now.t < $6) AS grant_live, \
+                  ($7::timestamptz IS NULL OR now.t < $7) AS issuer_live, \
+                  now.t, r.authority_version \
+           FROM git_repo_names r, now \
+           WHERE r.community_id = $1 AND r.repo_id = $2 AND r.owner_pubkey = $3), \
+         up AS ( \
+           UPDATE git_repo_names r SET manifest = $5 FROM cur \
+           WHERE r.community_id = $1 AND r.repo_id = $2 AND r.owner_pubkey = $3 \
+             AND cur.cas_ok AND cur.grant_live AND cur.issuer_live \
+           RETURNING 1) \
+         SELECT cur.cas_ok, cur.grant_live, cur.issuer_live, cur.t, cur.authority_version, \
+                EXISTS (SELECT 1 FROM up) AS swapped \
+         FROM cur",
     )
     .bind(community.as_uuid())
     .bind(&repo.name)
     .bind(&repo.owner)
     .bind(seen)
     .bind(new)
-    .bind(valid_until)
+    .bind(grant_until)
+    .bind(issuer_until)
     .fetch_optional(tx.conn())
     .await?;
-    row.map(|row| {
+    let Some(row) = row else {
+        return Ok(Err(Miss::Superseded));
+    };
+    if row.try_get("swapped")? {
         let version: i64 = row.try_get("authority_version")?;
-        Ok(Swapped {
-            swapped_at: row.try_get("swapped_at")?,
+        return Ok(Ok(Swapped {
+            swapped_at: row.try_get("t")?,
             version: u64::try_from(version)
                 .map_err(|_| crate::DbError::InvalidData("invalid authority version".into()))?,
-        })
-    })
-    .transpose()
+        }));
+    }
+    let (cas_ok, grant_live): (bool, bool) = (row.try_get("cas_ok")?, row.try_get("grant_live")?);
+    Ok(Err(if cas_ok && grant_live {
+        Miss::IssuerExpired
+    } else {
+        Miss::Superseded
+    }))
 }
 
 /// One repository's push receipts, through `idx_audit_git_landed`.
@@ -549,7 +585,9 @@ impl Db {
         )
         .await?;
         crate::governance::fence_community_shared(&mut tx, community).await?;
-        if swap(&mut tx, repo, Some(row), cache, None).await?.is_none()
+        if swap(&mut tx, repo, Some(row), cache, None, None)
+            .await?
+            .is_err()
             || crate::governance::governed(&mut tx, repo).await?
         {
             tx.rollback().await?;

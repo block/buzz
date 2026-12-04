@@ -114,6 +114,8 @@ pub(crate) struct ProvenCaller {
     pub(crate) signed_at: Option<u64>,
     /// The owner named by a verified agent token (Enforce only).
     pub(crate) token_owner: Option<nostr::PublicKey>,
+    /// The class the verified assertion states (Enforce only).
+    pub(crate) issuer: Option<buzz_db::git_evidence::Issuer>,
     slot: AccessSlot,
 }
 
@@ -127,12 +129,14 @@ impl ProvenCaller {
     ) -> Self {
         slot.in_community(tenant.community());
         let (pubkey, token_owner) = (*admission.proven_pubkey(), admission.token_owner());
+        let issuer = admission.assertion().map(crate::nip_fi_core::issuer_class);
         let (event_id_bytes, signed_at) = admission.into_extra();
         Self {
             pubkey,
             event_id_bytes,
             signed_at,
             token_owner,
+            issuer,
             slot: slot.clone(),
         }
     }
@@ -1535,6 +1539,7 @@ async fn submit_event_authed(
         pubkey,
         scopes: buzz_auth::Scope::all_known(), // Pure Nostr: full scopes, channel access via membership
         auth_method: crate::handlers::ingest::HttpAuthMethod::Nip98,
+        issuer: caller.issuer,
     };
 
     // Typing indicators are ephemeral: broadcast to the channel, never stored.
@@ -3639,6 +3644,7 @@ pub(crate) mod postgres_tests {
                 event_id_bytes: fresh_nip98_event_id_bytes(),
                 signed_at: None,
                 token_owner: None,
+                issuer: None,
                 slot: AccessSlot::default(),
             };
             caller.read_artifact(&raw);
@@ -11725,6 +11731,7 @@ pub(crate) mod postgres_tests {
                         event_id_bytes: fresh_nip98_event_id_bytes(),
                         signed_at: Some(nostr::Timestamp::now().as_secs()),
                         token_owner: None,
+                        issuer: None,
                         slot: AccessSlot::default(),
                     },
                     None,
@@ -11904,6 +11911,7 @@ pub(crate) mod postgres_tests {
                     event_id_bytes: fresh_nip98_event_id_bytes(),
                     signed_at: Some(nostr::Timestamp::now().as_secs()),
                     token_owner: None,
+                    issuer: None,
                     slot: AccessSlot::default(),
                 },
                 None,
@@ -12056,6 +12064,7 @@ pub(crate) mod postgres_tests {
                         event_id_bytes: fresh_nip98_event_id_bytes(),
                         signed_at: None,
                         token_owner: None,
+                        issuer: None,
                         slot: AccessSlot::default(),
                     };
                     query_member_events(&state, &tenant, &body, &caller)
