@@ -80,45 +80,74 @@ class PushWakeAvatarTest {
         assertNull(AvatarThumbnail.create(ByteArray(AvatarThumbnail.MAX_SOURCE_BYTES + 1)))
     }
 
-    @Test fun senderIconShowsInTheNotification() {
-        val avatar = AvatarThumbnail.create(image(300, 300, Bitmap.CompressFormat.PNG))
-        fun message(id: String, title: String, avatarKey: String?) = WakeNotification(
-            eventId = id,
-            // The platform ignores a notification with an old time.
-            createdAtMillis = System.currentTimeMillis(),
-            title = title,
-            body = "hello",
-            conversationId = "community:$title",
-            conversationTitle = null,
-            category = WakeCategory.DIRECT_MESSAGE,
-            target = mapOf("communityId" to "community", "channelId" to title, "eventId" to id),
-            avatarKey = avatarKey,
-        )
+    private fun message(id: String, title: String, avatarKey: String?, conversation: String = title) = WakeNotification(
+        eventId = id.repeat(64),
+        // The platform ignores a notification with an old time.
+        createdAtMillis = System.currentTimeMillis(),
+        title = title,
+        body = "hello $id",
+        conversationId = "community:$conversation",
+        conversationTitle = null,
+        category = WakeCategory.DIRECT_MESSAGE,
+        target = mapOf("communityId" to "community", "channelId" to conversation, "eventId" to id.repeat(64)),
+        avatarKey = avatarKey,
+    )
 
+    /** Whether each message the conversation shows has a sender icon, once it shows [count]. */
+    private fun senderIcons(conversation: String, count: Int): List<Boolean> {
+        val deadline = SystemClock.elapsedRealtime() + 5_000
+        var seen: List<Boolean>? = null
+        while (SystemClock.elapsedRealtime() < deadline) {
+            val posted = manager.activeNotifications.firstOrNull { it.tag == "conversation:community:$conversation" }
+            if (posted != null) {
+                val style = NotificationCompat.MessagingStyle.extractMessagingStyleFromNotification(posted.notification)
+                seen = assertNotNull(style).messages.map { it.person!!.icon != null }
+                if (seen.size == count) return seen
+            }
+            Thread.sleep(50)
+        }
+        fail("Conversation $conversation shows $seen, not $count messages")
+    }
+
+    private val avatar by lazy { assertNotNull(AvatarThumbnail.create(image(300, 300, Bitmap.CompressFormat.PNG))) }
+
+    @Test fun senderIconShowsOnceForEachRunOfMessages() {
         notifier.postConversations(
             listOf(
-                message("a".repeat(64), "WithAvatar", "community:alice"),
-                message("c".repeat(64), "WithAvatar", "community:alice"),
-                message("b".repeat(64), "Letter", null),
+                message("a", "WithAvatar", "community:alice"),
+                message("c", "WithAvatar", "community:alice"),
+                message("b", "Letter", null),
             ),
-            mapOf("community:alice" to avatar!!),
+            mapOf("community:alice" to avatar),
             silent = false,
         )
 
-        fun senderIcons(title: String): List<Boolean> {
-            val deadline = SystemClock.elapsedRealtime() + 5_000
-            while (SystemClock.elapsedRealtime() < deadline) {
-                val posted = manager.activeNotifications.firstOrNull { it.tag == "conversation:community:$title" }
-                if (posted != null) {
-                    val style = NotificationCompat.MessagingStyle.extractMessagingStyleFromNotification(posted.notification)
-                    return assertNotNull(style).messages.map { it.person!!.icon != null }
-                }
-                Thread.sleep(50)
-            }
-            fail("No notification for $title")
-        }
-        // Both of one sender's messages show the avatar sent once for them.
-        assertEquals(listOf(true, true), senderIcons("WithAvatar"))
-        assertEquals(listOf(false), senderIcons("Letter"))
+        // Android draws a run of one sender's messages with the first one's
+        // icon, so only that one carries it.
+        assertEquals(listOf(true, false), senderIcons("WithAvatar", 2))
+        assertEquals(listOf(false), senderIcons("Letter", 1))
+
+        // A later post keeps one icon per run, the retained ones included.
+        notifier.postConversations(
+            listOf(message("d", "WithAvatar", "community:alice")),
+            emptyMap(),
+            silent = true,
+        )
+        assertEquals(listOf(true, false, false), senderIcons("WithAvatar", 3))
+    }
+
+    // SystemUI on Android 17 keeps drawing the letter it drew first for a
+    // posted conversation, so this checks what the notification carries.
+    @Test fun conversationThatBeganWithTheLetterCarriesTheAvatar() {
+        // The sender's avatar wasn't cached for their first message.
+        notifier.postConversations(listOf(message("e", "Bob", null)), emptyMap(), silent = false)
+        assertEquals(listOf(false), senderIcons("Bob", 1))
+
+        notifier.postConversations(
+            listOf(message("f", "Bob", "community:bob")),
+            mapOf("community:bob" to avatar),
+            silent = false,
+        )
+        assertEquals(listOf(true, false), senderIcons("Bob", 2))
     }
 }

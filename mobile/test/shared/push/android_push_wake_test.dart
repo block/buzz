@@ -179,14 +179,16 @@ void main() {
       final relay = fixture.addCommunity();
       final dm = relay.dmChannel();
       final hash = 'ab' * 32;
-      relay.mediaHold = Completer<void>();
+      final stalled = relay.mediaHold = Completer<void>();
       final friend = relay.person(
         'Friend',
         picture: 'https://${relay.host}/media/$hash.png',
       );
       relay.message(dm, friend, 'one');
       final cancels = <Future<void>>[];
-      final cached = Completer<int>();
+      final cached = <int, Completer<void>>{};
+      Future<void> finished(Object? id) =>
+          (cached[id! as int] ??= Completer<void>()).future;
       final handler = PushWakeChannelHandler(
         PushWakeRunner((_) => fixture.wake()),
         cacheAvatars: (fetches, {required budget, required cancel}) {
@@ -197,9 +199,10 @@ void main() {
             client: fixture.client,
             budget: budget,
             cancel: cancel,
+            loadCommunities: () async => [relay.community],
           );
         },
-        avatarsCached: (id) async => cached.complete(id),
+        avatarsCached: (id) async => (cached[id] ??= Completer()).complete(),
       );
       final first = await handler.wake();
       expect(first['avatarsPending'], isA<int>());
@@ -228,7 +231,11 @@ void main() {
       ], unorderedEquals(['two', 'three']));
       expect(payloads[1], joinedWake);
       // The stopped fetch still reports it is done, so native can finish.
-      expect(await cached.future, first['avatarsPending']);
+      await finished(first['avatarsPending']);
+      // The second run fetches the picture too; let it finish before the
+      // test ends.
+      stalled.complete();
+      await finished(payloads[0]['avatarsPending']);
     });
 
     test('after a run ends, the next wake gets its own result', () async {

@@ -45,6 +45,10 @@ class PushWakeFixture {
   /// Withholds thumbnails until completed, as a slow phone would.
   Completer<void>? thumbnailHold;
 
+  /// Withholds the avatar cache directory until completed, as slow storage
+  /// would.
+  Completer<void>? cacheHold;
+
   /// Every thumbnail asked for, finished or not, so a test can wait for late
   /// work to drain.
   final thumbnails = <Future<void>>[];
@@ -61,7 +65,10 @@ class PushWakeFixture {
   /// image, and any other image becomes `thumb:` followed by itself, so a
   /// notification shows which picture it was made from.
   late final avatars = PushWakeAvatars(
-    cacheDirectory: (community) async => avatarDirectory(community),
+    cacheDirectory: (community) async {
+      await cacheHold?.future;
+      return avatarDirectory(community);
+    },
     thumbnail: (image) {
       thumbnailed.add(image);
       Future<Uint8List?> make() async {

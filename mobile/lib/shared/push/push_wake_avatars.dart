@@ -145,14 +145,20 @@ class PushAvatarFetch {
   String get id => '${community.id}\n$cacheKey';
 }
 
+/// The thumbnails [cachedPushAvatars] found, by sender, and the fetches for
+/// the senders it found none for.
+typedef CachedPushAvatars = ({
+  Map<String, Uint8List> found,
+  List<PushAvatarFetch> misses,
+});
+
 /// The cached thumbnails for [pictures] (sender pubkey to profile `picture`),
 /// by sender, and a fetch for each sender with none. It reads only the
 /// community's cache on disk, never the network: a notification shows only an
 /// avatar that is ready. [eventIds] says which notifications each sender's
 /// avatar is for. A community with no cache directory gets neither, since
 /// nothing fetched for it could be kept.
-Future<({Map<String, Uint8List> found, List<PushAvatarFetch> misses})>
-cachedPushAvatars({
+Future<CachedPushAvatars> cachedPushAvatars({
   required Map<String, String> pictures,
   required Map<String, Set<String>> eventIds,
   required PushWakeAvatars avatars,
@@ -173,13 +179,21 @@ cachedPushAvatars({
   for (final MapEntry(key: sender, value: picture) in pictures.entries.take(
     pushWakeMaxAvatars,
   )) {
-    final source = parsePushAvatarSource(picture);
-    if (source == null) continue;
-    final key = _cacheKey(source, picture);
+    // A `data:` picture is its own key, so a cached one is found without
+    // decoding it: only a picture that was valid was ever saved.
+    final trimmed = picture.trim();
+    final inline = trimmed.startsWith('data:');
+    final url = inline ? null : parsePushAvatarSource(trimmed);
+    if (!inline && url == null) continue;
+    final key = url == null ? trimmed : _cacheKey(url, trimmed);
     final saved = await cache.read(key);
     if (saved != null && saved.length <= pushAvatarMaxThumbnailBytes) {
       found[sender] = saved;
-    } else if (!await cache.recentlyMissed(key)) {
+      continue;
+    }
+    final source = url ?? parsePushAvatarSource(trimmed);
+    if (source == null) continue;
+    if (!await cache.recentlyMissed(key)) {
       misses.add(
         PushAvatarFetch(
           community: community,

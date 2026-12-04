@@ -730,11 +730,28 @@ Future<void> _resolveCommunity(
         // Keep the fallback labels.
       }
     }
-    // Avatars are only read from the cache, newest sender first, so a picture
-    // never holds a notification up. One that isn't cached is fetched after
-    // the notifications are posted, for the sender's later notifications.
+    PushWakeNotification named(PushWakeNotification n, Uint8List? avatar) =>
+        n.named(
+          title: names[senders[n.eventId]],
+          conversationTitle: n.category == PushWakeCategory.directMessage
+              ? null
+              : channels[n.target.channelId],
+          sender: senders[n.eventId],
+          avatar: avatar,
+        );
+    // The names are recorded first, so a slow cache read can't cost them:
+    // a wake that ends during the read returns them with letters.
+    run.claimed[community.id] = [for (final n in kept) named(n, null)];
+    // Avatars are only read from the cache, newest sender first, and only in
+    // the time left, so a picture never holds a notification up. One that
+    // isn't cached is fetched after the notifications are posted, for the
+    // sender's later notifications.
     var thumbnails = const <String, Uint8List>{};
-    if (avatars != null && pictures.isNotEmpty && !run.expired(timeouts)) {
+    final left = run.remaining(timeouts);
+    if (avatars != null &&
+        pictures.isNotEmpty &&
+        !run.expired(timeouts) &&
+        left > Duration.zero) {
       final eventIds = <String, Set<String>>{};
       for (final n in kept) {
         (eventIds[senders[n.eventId]!] ??= {}).add(n.eventId);
@@ -748,20 +765,16 @@ Future<void> _resolveCommunity(
         avatars: avatars,
         community: community,
         relayHeaders: extraHeaders,
-      );
-      thumbnails = cached.found;
-      run.avatarFetches.addAll(cached.misses);
+      ).then<CachedPushAvatars?>((c) => c).timeout(left, onTimeout: () => null);
+      if (cached != null && !run.closed) {
+        thumbnails = cached.found;
+        run.avatarFetches.addAll(cached.misses);
+      }
     }
+    // A wake that already ended has returned the names recorded above.
+    if (run.closed) return;
     run.notifications.addAll([
-      for (final n in kept)
-        n.named(
-          title: names[senders[n.eventId]],
-          conversationTitle: n.category == PushWakeCategory.directMessage
-              ? null
-              : channels[n.target.channelId],
-          sender: senders[n.eventId],
-          avatar: thumbnails[senders[n.eventId]],
-        ),
+      for (final n in kept) named(n, thumbnails[senders[n.eventId]]),
     ]);
     run.claimed.remove(community.id);
     // A wake cut short leaves the community unfinished, so it is reported as

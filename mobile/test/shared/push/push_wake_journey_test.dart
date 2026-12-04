@@ -5,6 +5,7 @@ import 'dart:typed_data';
 
 import 'package:buzz/shared/community/community.dart';
 import 'package:buzz/shared/push/foreground_shown_recorder.dart';
+import 'package:buzz/shared/push/push_avatar_cache.dart';
 import 'package:buzz/shared/push/push_wake_avatars.dart';
 import 'package:buzz/shared/push/push_wake_resolver.dart';
 import 'package:buzz/shared/push/shown_message_store.dart';
@@ -707,43 +708,57 @@ void main() {
       },
     );
 
-    test('a stalled picture host never moves when the wake answers', () async {
+    test('a stalled picture host never holds the wake up', () async {
       final relay = fixture.addCommunity();
-      final dm = relay.dmChannel();
-      // Every picture host stalls for the whole test.
+      // Every picture host stalls until the end of the test.
       final stalled = relay.mediaHold = Completer<void>();
-      Future<Duration> timedWake({required bool withAvatars}) async {
-        relay.message(
-          dm,
-          relay.person(
-            'Friend',
-            picture: 'https://${relay.host}/media/${'ef' * 32}.png',
-          ),
-          withAvatars ? 'with' : 'without',
-        );
-        final watch = Stopwatch()..start();
-        final result = await fixture.wake(
-          relayHeaders: assertion,
-          withAvatars: withAvatars,
-        );
-        expect(result.notifications, hasLength(1));
-        return watch.elapsed;
-      }
+      relay.message(
+        relay.dmChannel(),
+        relay.person(
+          'Friend',
+          picture: 'https://${relay.host}/media/${'ef' * 32}.png',
+        ),
+        'hi',
+      );
 
-      final without = await timedWake(withAvatars: false);
-      final withStalled = await timedWake(withAvatars: true);
-
-      // The wake asks no picture host for anything, so a stalled one can't
-      // hold the answer past the native generic notification at 2 s, or take
-      // a joined wake's pass: both wakes take only their relay lookups.
+      // The wake answers while the host is still stalled, having asked it for
+      // nothing, so the host can't push the answer past the native generic
+      // notification or take a joined wake's pass.
+      final result = await fixture.wake(relayHeaders: assertion);
+      expect(stalled.isCompleted, isFalse);
+      expect(result.notifications.single.title, 'Friend');
       expect(relay.mediaRequests, isEmpty);
       expect(fixture.web.requests, isEmpty);
-      expect(
-        withStalled,
-        lessThan(without + const Duration(milliseconds: 500)),
-      );
-      expect(withStalled, lessThan(const Duration(seconds: 2)));
       stalled.complete();
+    });
+
+    test('slow storage costs the avatars, never the names', () async {
+      final relay = fixture.addCommunity();
+      final dm = relay.dmChannel();
+      final picture = 'data:image/png;base64,${base64.encode(bytes('png'))}';
+      final friend = relay.person('Friend', picture: picture);
+      await PushAvatarCache(
+        fixture.avatarDirectory(relay.community),
+      ).write(picture, bytes('thumb:png'));
+      relay.message(dm, friend, 'one');
+
+      // The cache can't be read before the wake's budget ends, so the
+      // notification goes out named, with the letter, and the community
+      // counts as read.
+      final held = fixture.cacheHold = Completer<void>();
+      final result = await fixture.wake(
+        timeouts: const PushWakeTimeouts(total: Duration(seconds: 1)),
+      );
+      expect(result.notifications.single.title, 'Friend');
+      expect(avatarOf(result, 'Friend'), isNull);
+      expect(result.failedCommunityIds, isEmpty);
+      expect(result.avatarFetches, isEmpty);
+      held.complete();
+      fixture.cacheHold = null;
+
+      // Read in time, the same cache gives the next notification its avatar.
+      relay.message(dm, friend, 'two');
+      expect(avatarOf(await fixture.wake(), 'Friend'), 'thumb:png');
     });
 
     test('a slow picture is dropped when it arrives too late, and is not asked '

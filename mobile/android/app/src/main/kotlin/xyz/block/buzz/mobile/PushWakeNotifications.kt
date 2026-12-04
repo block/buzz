@@ -113,6 +113,7 @@ internal class WakeNotifier(private val context: Context) {
         private const val GENERIC_ID = 2
         private const val GENERIC_TAG = "generic"
         private const val EVENT_ID_EXTRA = "eventId"
+        private const val AVATAR_KEY_EXTRA = "avatarKey"
         private const val LOST_EXTRA = "xyz.block.buzz.mobile.lost"
 
         private fun conversationTag(conversationId: String) = "conversation:$conversationId"
@@ -167,24 +168,25 @@ internal class WakeNotifier(private val context: Context) {
             val oldestFirst = messages.sortedWith(compareBy({ it.createdAtMillis }, { it.eventId }))
             val newest = oldestFirst.last()
             val tag = conversationTag(conversationId)
-            val style = existingStyle(tag)
-                ?: NotificationCompat.MessagingStyle(Person.Builder().setName(context.getString(R.string.notification_you)).build())
+            val existing = existingStyle(tag)
+            val style = NotificationCompat.MessagingStyle(
+                existing?.user ?: Person.Builder().setName(context.getString(R.string.notification_you)).build(),
+            )
             // A wake that could not read the channel's name sends none, so
             // keep the one an earlier wake showed. Mentions are in channels and
             // DMs are one to one, whether or not a name arrived.
-            style.conversationTitle = newest.conversationTitle ?: style.conversationTitle
+            style.conversationTitle = newest.conversationTitle ?: existing?.conversationTitle
             style.isGroupConversation = newest.category == WakeCategory.MENTION
-            val shown = style.messages.mapNotNull { it.extras.getString(EVENT_ID_EXTRA) }.toSet()
-            for (message in oldestFirst) {
-                if (message.eventId in shown) continue
-                style.addMessage(
-                    NotificationCompat.MessagingStyle.Message(
-                        message.body,
-                        message.createdAtMillis,
-                        sender(message, message.avatarKey?.let(::icon)),
-                    ).also { it.extras.putString(EVENT_ID_EXTRA, message.eventId) },
-                )
+            val retained = existing?.messages.orEmpty()
+            val shown = retained.mapNotNull { it.extras.getString(EVENT_ID_EXTRA) }.toSet()
+            val added = oldestFirst.filter { it.eventId !in shown }.map { message ->
+                NotificationCompat.MessagingStyle.Message(message.body, message.createdAtMillis, sender(message))
+                    .also {
+                        it.extras.putString(EVENT_ID_EXTRA, message.eventId)
+                        message.avatarKey?.let { key -> it.extras.putString(AVATAR_KEY_EXTRA, key) }
+                    }
             }
+            for (message in withRunIcons(retained + added, ::icon)) style.addMessage(message)
             val tap = PendingIntent.getActivity(
                 context,
                 0,
@@ -213,10 +215,42 @@ internal class WakeNotifier(private val context: Context) {
      * The message's sender, with their avatar as its icon. An avatar that
      * didn't decode leaves the letter, since the notification must post.
      */
-    private fun sender(message: WakeNotification, icon: IconCompat?): Person {
-        val builder = Person.Builder().setName(message.title).setKey(message.title)
-        icon?.let(builder::setIcon)
-        return builder.build()
+    private fun sender(message: WakeNotification): Person =
+        Person.Builder().setName(message.title).setKey(message.title).build()
+
+    /**
+     * [messages] with one icon on the first message of each run of messages
+     * from one sender, the one Android draws for the run, and none on the
+     * rest, so an update doesn't parcel an icon per retained message. The
+     * icon is the sender's newest: from this post's avatars ([icon], by avatar
+     * key), else the one an earlier post gave them. A conversation that began
+     * with the sender's letter carries their avatar once one arrives, though
+     * SystemUI on Android 17 keeps drawing the letter it drew first.
+     */
+    private fun withRunIcons(
+        messages: List<NotificationCompat.MessagingStyle.Message>,
+        icon: (String) -> IconCompat?,
+    ): List<NotificationCompat.MessagingStyle.Message> {
+        // Only the newest are kept, as the style itself would.
+        val kept = messages.takeLast(NotificationCompat.MessagingStyle.MAXIMUM_RETAINED_MESSAGES)
+        // Runs and icons go by the sender's person key; the newest icon wins.
+        val icons = mutableMapOf<String, IconCompat>()
+        for (message in kept) {
+            val sender = message.person?.key ?: continue
+            message.person?.icon?.let { icons[sender] = it }
+            message.extras.getString(AVATAR_KEY_EXTRA)?.let(icon)?.let { icons[sender] = it }
+        }
+        return kept.mapIndexed { index, message ->
+            val person = message.person ?: return@mapIndexed message
+            val first = index == 0 || kept[index - 1].person?.key != person.key
+            val runIcon = if (first) person.key?.let(icons::get) else null
+            if (runIcon == null && person.icon == null) return@mapIndexed message
+            NotificationCompat.MessagingStyle.Message(
+                message.text,
+                message.timestamp,
+                person.toBuilder().setIcon(runIcon).build(),
+            ).also { it.extras.putAll(message.extras) }
+        }
     }
 
     /**
