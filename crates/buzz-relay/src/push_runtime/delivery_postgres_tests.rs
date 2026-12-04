@@ -427,7 +427,7 @@ async fn nonmember_mention_wakes_reach_the_gateway_only_for_admitted_readers() {
 
 #[tokio::test]
 #[ignore = "requires Postgres and Redis"]
-async fn closing_a_community_stops_wakes_to_non_roster_channel_members() {
+async fn channel_member_wakes_follow_the_connection_gate() {
     use crate::handlers::group_state_postgres_tests::{create_channel, http_auth};
     use crate::handlers::ingest::ingest_event;
     use axum::{extract::State, routing::post, Json, Router};
@@ -476,7 +476,7 @@ async fn closing_a_community_stops_wakes_to_non_roster_channel_members() {
     };
     let community = created.id;
     let tenant = buzz_core::TenantContext::resolved(community, &host);
-    let (member, stranger) = (nostr::Keys::generate(), nostr::Keys::generate());
+    let [member, stranger, banned] = std::array::from_fn(|_| nostr::Keys::generate());
     assert!(
         state
             .db
@@ -492,7 +492,7 @@ async fn closing_a_community_stops_wakes_to_non_roster_channel_members() {
             .outcome
     );
     let channel = create_channel(&state, &tenant, &owner, &[]).await;
-    for (source, keys) in [(1u8, &member), (2, &stranger)] {
+    for (source, keys) in [(1u8, &member), (2, &stranger), (3, &banned)] {
         buzz_db::channel_members::add_member(
             state.db.pool(),
             community,
@@ -528,7 +528,74 @@ async fn closing_a_community_stops_wakes_to_non_roster_channel_members() {
         );
     }
 
-    // The stranger keeps its channel membership and lease across the close.
+    state
+        .db
+        .ban_community_member(
+            Scope::Home(community),
+            &banned.public_key().to_bytes(),
+            &owner.public_key().to_bytes(),
+            None,
+            None,
+        )
+        .await
+        .expect("ban");
+
+    // Queue a wake for each lease, as the matcher would, deliver them, and
+    // return who reached the gateway.
+    let http = reqwest::Client::new();
+    let mut deliver = async |content: &str| {
+        let event = EventBuilder::new(Kind::Custom(9), content)
+            .tag(Tag::parse(["h", &channel.to_string()]).unwrap())
+            .sign_with_keys(&owner)
+            .unwrap();
+        let ingested = ingest_event(&state, &tenant, event.clone(), http_auth(&owner))
+            .await
+            .expect("ingest");
+        assert!(ingested.accepted, "{}", ingested.message);
+        let mut queued = std::collections::HashMap::new();
+        for keys in [&member, &stranger, &banned] {
+            let id: uuid::Uuid = sqlx::query_scalar(
+                "INSERT INTO push_wake_outbox (community_id, author, installation_id, \
+                     lease_generation, endpoint_hash, event_id, class, expires_at) \
+                 VALUES ($1, $2, 'phone', 1, $2, $3, 'default', $4) RETURNING id",
+            )
+            .bind(community.as_uuid())
+            .bind(keys.public_key().to_bytes().as_slice())
+            .bind(event.id.as_bytes().as_slice())
+            .bind(i64::MAX / 2)
+            .fetch_one(state.db.pool())
+            .await
+            .expect("queue wake");
+            queued.insert(id, keys.public_key());
+        }
+        let claimed = state
+            .db
+            .claim_due_push_wakes(
+                Scope::Community(community),
+                10,
+                Utc::now() + TimeDelta::seconds(60),
+            )
+            .await
+            .expect("claim wakes");
+        assert_eq!(claimed.len(), 3);
+        for wake in claimed {
+            deliver_one(&state, &http, wake).await;
+        }
+        let mut sent = Vec::new();
+        while let Ok(id) = received.try_recv() {
+            sent.push(queued[&id]);
+        }
+        sent.sort();
+        sent
+    };
+
+    // Open: a banned channel member gets no wake.
+    let mut open = vec![member.public_key(), stranger.public_key()];
+    open.sort();
+    assert_eq!(deliver("while open").await, open);
+
+    // The stranger keeps its channel membership and lease across the close,
+    // and only the rostered member is still woken.
     assert!(matches!(
         state
             .db
@@ -537,53 +604,7 @@ async fn closing_a_community_stops_wakes_to_non_roster_channel_members() {
             .expect("close"),
         buzz_db::community_auth::MembershipPolicyOutcome::Applied { .. }
     ));
-    let event = EventBuilder::new(Kind::Custom(9), "after close")
-        .tag(Tag::parse(["h", &channel.to_string()]).unwrap())
-        .sign_with_keys(&owner)
-        .unwrap();
-    let ingested = ingest_event(&state, &tenant, event.clone(), http_auth(&owner))
-        .await
-        .expect("ingest");
-    assert!(ingested.accepted, "{}", ingested.message);
-    let mut queued = std::collections::HashMap::new();
-    for keys in [&member, &stranger] {
-        let id: uuid::Uuid = sqlx::query_scalar(
-            "INSERT INTO push_wake_outbox (community_id, author, installation_id, \
-                 lease_generation, endpoint_hash, event_id, class, expires_at) \
-             VALUES ($1, $2, 'phone', 1, $2, $3, 'default', $4) RETURNING id",
-        )
-        .bind(community.as_uuid())
-        .bind(keys.public_key().to_bytes().as_slice())
-        .bind(event.id.as_bytes().as_slice())
-        .bind(i64::MAX / 2)
-        .fetch_one(state.db.pool())
-        .await
-        .expect("queue wake");
-        queued.insert(id, keys.public_key());
-    }
-    let claimed = state
-        .db
-        .claim_due_push_wakes(
-            Scope::Community(community),
-            10,
-            Utc::now() + TimeDelta::seconds(60),
-        )
-        .await
-        .expect("claim wakes");
-    assert_eq!(claimed.len(), 2);
-    let http = reqwest::Client::new();
-    for wake in claimed {
-        deliver_one(&state, &http, wake).await;
-    }
-    let mut sent = Vec::new();
-    while let Ok(id) = received.try_recv() {
-        sent.push(queued[&id]);
-    }
-    assert_eq!(
-        sent,
-        vec![member.public_key()],
-        "only the rostered member is woken"
-    );
+    assert_eq!(deliver("after close").await, vec![member.public_key()]);
 
     state.begin_shutdown();
     server.abort();
