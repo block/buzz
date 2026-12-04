@@ -96,7 +96,7 @@ pub async fn authorize_moderation_action(
     // admin can moderate any channel in their community.
     let actor_role = state
         .db
-        .get_relay_member(community, &hex::encode(actor_pubkey))
+        .get_relay_member(Scope::Home(community), &hex::encode(actor_pubkey))
         .await?
         .map(|m| m.role);
 
@@ -108,7 +108,7 @@ pub async fn authorize_moderation_action(
             match target {
                 ModerationTarget::Pubkey(pk) => state
                     .db
-                    .get_relay_member(community, &hex::encode(pk))
+                    .get_relay_member(Scope::Home(community), &hex::encode(pk))
                     .await?
                     .map(|m| m.role),
                 _ => None,

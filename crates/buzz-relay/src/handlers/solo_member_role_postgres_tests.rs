@@ -35,13 +35,13 @@ async fn record_agent_owner(state: &AppState, tenant: &TenantContext, agent: &Ke
     for pubkey in [&agent, &owner] {
         state
             .db
-            .ensure_user(tenant.community(), pubkey)
+            .ensure_user(Scope::Home(tenant.community()), pubkey)
             .await
             .expect("user");
     }
     assert!(state
         .db
-        .set_agent_owner(tenant.community(), &agent, &owner)
+        .set_agent_owner(Scope::Home(tenant.community()), &agent, &owner)
         .await
         .expect("owner link"));
 }
@@ -101,7 +101,7 @@ async fn solo_owner_edits_active_members_and_publishes_the_new_roster() {
     state
         .db
         .set_channel_add_policy(
-            tenant.community(),
+            Scope::Home(tenant.community()),
             &other_agent.public_key().to_bytes(),
             "nobody",
         )

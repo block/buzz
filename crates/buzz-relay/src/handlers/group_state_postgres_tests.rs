@@ -28,7 +28,7 @@ pub(crate) async fn community(state: &AppState, label: &str) -> TenantContext {
     let host = format!("{label}-{}.test", Uuid::new_v4().simple());
     let community = state
         .db
-        .ensure_configured_community(&host)
+        .ensure_configured_community(buzz_db::Scope::Fleet, &host)
         .await
         .expect("ensure community")
         .id;
@@ -1137,7 +1137,7 @@ async fn join_publisher_held_against_an_auto_join_edit(hold: HoldPublisher) {
     state
         .db
         .add_relay_member(
-            tenant.community(),
+            buzz_db::Scope::Home(tenant.community()),
             &admin.public_key().to_hex(),
             "admin",
             None,
@@ -1382,6 +1382,7 @@ async fn a_relay_operator_may_only_rename_a_channel() {
         state
             .db
             .upsert_relay_operator(
+                buzz_db::Scope::Fleet,
                 &keys.public_key().to_bytes(),
                 role,
                 &owner.public_key().to_bytes(),
@@ -1552,6 +1553,7 @@ async fn an_operator_rename_is_refused_when_the_channel_stops_being_listed() {
     state
         .db
         .upsert_relay_operator(
+            buzz_db::Scope::Fleet,
             &operator.public_key().to_bytes(),
             "operator",
             &owner.public_key().to_bytes(),
@@ -1625,6 +1627,7 @@ async fn a_relay_operator_may_not_rename_an_unlisted_channel() {
     state
         .db
         .upsert_relay_operator(
+            buzz_db::Scope::Fleet,
             &operator.public_key().to_bytes(),
             "operator",
             &owner.public_key().to_bytes(),

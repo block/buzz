@@ -245,7 +245,7 @@ impl ActionSink for RelayActionSink {
                 .ok_or_else(|| ActionSinkError::Database("relay is shutting down".into()))?;
             let host = state
                 .db
-                .lookup_community_host(community_id)
+                .lookup_community_host(Scope::Fleet, community_id)
                 .await
                 .map_err(|e| ActionSinkError::Database(e.to_string()))?
                 .ok_or_else(|| {
@@ -254,13 +254,13 @@ impl ActionSink for RelayActionSink {
             let tenant = buzz_core::tenant::TenantContext::resolved(community_id, host);
             if state
                 .db
-                .get_user(community_id, &recipient)
+                .get_user(Scope::Home(community_id), &recipient)
                 .await
                 .map_err(|e| ActionSinkError::Database(e.to_string()))?
                 .is_none()
                 || state
                     .db
-                    .moderation_restriction_state(community_id, &recipient)
+                    .moderation_restriction_state(Scope::Home(community_id), &recipient)
                     .await
                     .map_err(|e| ActionSinkError::Database(e.to_string()))?
                     .banned
@@ -365,7 +365,7 @@ impl ActionSink for RelayActionSink {
             // closed if the community no longer maps to a host.
             let host = state
                 .db
-                .lookup_community_host(community_id)
+                .lookup_community_host(Scope::Fleet, community_id)
                 .await
                 .map_err(|e| ActionSinkError::Database(e.to_string()))?
                 .ok_or_else(|| {
@@ -1226,7 +1226,12 @@ mod postgres_tests {
         let host = format!("wf-dm-{}.example.org", Uuid::new_v4().simple());
         let community = match state
             .db
-            .create_community_with_owner(&host, &owner.to_hex(), &nostr::Keys::generate())
+            .create_community_with_owner(
+                Scope::Fleet,
+                &host,
+                &owner.to_hex(),
+                &nostr::Keys::generate(),
+            )
             .await
             .expect("create community")
             .outcome
@@ -1237,14 +1242,14 @@ mod postgres_tests {
         for key in [owner, recipient] {
             state
                 .db
-                .ensure_user(community, &key.to_bytes())
+                .ensure_user(Scope::Home(community), &key.to_bytes())
                 .await
                 .expect("ensure user");
         }
         state
             .db
             .update_user_profile(
-                community,
+                Scope::Home(community),
                 &recipient.to_bytes(),
                 Some("Receiver"),
                 None,
@@ -1270,7 +1275,7 @@ mod postgres_tests {
         state
             .db
             .ban_community_member(
-                community,
+                Scope::Home(community),
                 &recipient.to_bytes(),
                 &owner.to_bytes(),
                 None,
@@ -1292,7 +1297,11 @@ mod postgres_tests {
         ));
         state
             .db
-            .unban_community_member(community, &recipient.to_bytes(), &owner.to_bytes())
+            .unban_community_member(
+                Scope::Home(community),
+                &recipient.to_bytes(),
+                &owner.to_bytes(),
+            )
             .await
             .expect("unban recipient");
         // The publication cap rejects before touching media storage, so this
@@ -1502,7 +1511,7 @@ mod postgres_tests {
         let host = format!("wf-ptag-{}.example", uuid::Uuid::new_v4().simple());
         let community = match state
             .db
-            .create_community_with_owner(&host, &author_hex, &nostr::Keys::generate())
+            .create_community_with_owner(Scope::Fleet, &host, &author_hex, &nostr::Keys::generate())
             .await
             .map(|write| write.outcome)
             .expect("create community")
@@ -1515,7 +1524,7 @@ mod postgres_tests {
         let author_bytes = author.public_key().to_bytes().to_vec();
         state
             .db
-            .ensure_user(community, &author_bytes)
+            .ensure_user(Scope::Home(community), &author_bytes)
             .await
             .expect("ensure workflow owner user row");
         let channel = state
@@ -1535,12 +1544,19 @@ mod postgres_tests {
         // The mentioned agent is a real member with a resolvable display name.
         state
             .db
-            .ensure_user(community, &agent_bytes)
+            .ensure_user(Scope::Home(community), &agent_bytes)
             .await
             .expect("ensure agent user row");
         state
             .db
-            .update_user_profile(community, &agent_bytes, Some("Robby"), None, None, None)
+            .update_user_profile(
+                Scope::Home(community),
+                &agent_bytes,
+                Some("Robby"),
+                None,
+                None,
+                None,
+            )
             .await
             .expect("set agent display name");
         state
@@ -1666,7 +1682,7 @@ mod postgres_tests {
         let host = format!("wf-thread-{}.example", uuid::Uuid::new_v4().simple());
         let community = match state
             .db
-            .create_community_with_owner(&host, &author_hex, &nostr::Keys::generate())
+            .create_community_with_owner(Scope::Fleet, &host, &author_hex, &nostr::Keys::generate())
             .await
             .map(|write| write.outcome)
             .expect("create community")
@@ -1788,7 +1804,7 @@ mod postgres_tests {
         let host = format!("wf-legacy-{}.example", uuid::Uuid::new_v4().simple());
         let community = match state
             .db
-            .create_community_with_owner(&host, &author_hex, &nostr::Keys::generate())
+            .create_community_with_owner(Scope::Fleet, &host, &author_hex, &nostr::Keys::generate())
             .await
             .map(|write| write.outcome)
             .expect("create community")
@@ -1988,7 +2004,7 @@ mod postgres_tests {
         let host = format!("wf-legacy-cross-{}.example", uuid::Uuid::new_v4().simple());
         let community = match state
             .db
-            .create_community_with_owner(&host, &author_hex, &nostr::Keys::generate())
+            .create_community_with_owner(Scope::Fleet, &host, &author_hex, &nostr::Keys::generate())
             .await
             .map(|write| write.outcome)
             .expect("create community")
@@ -2093,7 +2109,7 @@ mod postgres_tests {
         let host = format!("wf-missing-{}.example", uuid::Uuid::new_v4().simple());
         let community = match state
             .db
-            .create_community_with_owner(&host, &author_hex, &nostr::Keys::generate())
+            .create_community_with_owner(Scope::Fleet, &host, &author_hex, &nostr::Keys::generate())
             .await
             .map(|write| write.outcome)
             .expect("create community")
@@ -2146,7 +2162,7 @@ mod postgres_tests {
         let host = format!("wf-unusable-{}.example", uuid::Uuid::new_v4().simple());
         let community = match state
             .db
-            .create_community_with_owner(&host, &owner_hex, &nostr::Keys::generate())
+            .create_community_with_owner(Scope::Fleet, &host, &owner_hex, &nostr::Keys::generate())
             .await
             .map(|write| write.outcome)
             .expect("create community")
@@ -2278,7 +2294,7 @@ mod postgres_tests {
         let host = format!("wf-secure-{}.example", uuid::Uuid::new_v4().simple());
         let community = match setup_state
             .db
-            .create_community_with_owner(&host, &owner_hex, &nostr::Keys::generate())
+            .create_community_with_owner(Scope::Fleet, &host, &owner_hex, &nostr::Keys::generate())
             .await
             .map(|write| write.outcome)
             .expect("create community")
@@ -2289,7 +2305,7 @@ mod postgres_tests {
         for pubkey in [&owner_bytes, &agent_bytes] {
             setup_state
                 .db
-                .ensure_user(community, pubkey)
+                .ensure_user(Scope::Home(community), pubkey)
                 .await
                 .expect("ensure user row");
         }
@@ -2308,7 +2324,14 @@ mod postgres_tests {
             .expect("create channel");
         setup_state
             .db
-            .update_user_profile(community, &agent_bytes, Some("Robby"), None, None, None)
+            .update_user_profile(
+                Scope::Home(community),
+                &agent_bytes,
+                Some("Robby"),
+                None,
+                None,
+                None,
+            )
             .await
             .expect("set agent display name");
         setup_state
@@ -2326,12 +2349,19 @@ mod postgres_tests {
             let twin = nostr::Keys::generate().public_key().to_bytes().to_vec();
             setup_state
                 .db
-                .ensure_user(community, &twin)
+                .ensure_user(Scope::Home(community), &twin)
                 .await
                 .expect("ensure twin user row");
             setup_state
                 .db
-                .update_user_profile(community, &twin, Some("Twin"), None, None, None)
+                .update_user_profile(
+                    Scope::Home(community),
+                    &twin,
+                    Some("Twin"),
+                    None,
+                    None,
+                    None,
+                )
                 .await
                 .expect("set twin display name");
             setup_state

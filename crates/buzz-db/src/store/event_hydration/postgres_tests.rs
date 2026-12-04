@@ -16,10 +16,13 @@ async fn fixture() -> (Db, CommunityId, CommunityId, Keys) {
     let mut communities = Vec::new();
     for _ in 0..2 {
         communities.push(
-            db.ensure_configured_community(&format!("hydrate-{}.local", Uuid::new_v4()))
-                .await
-                .unwrap()
-                .id,
+            db.ensure_configured_community(
+                Scope::Fleet,
+                &format!("hydrate-{}.local", Uuid::new_v4()),
+            )
+            .await
+            .unwrap()
+            .id,
         );
     }
     (db, communities[0], communities[1], Keys::generate())

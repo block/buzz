@@ -28,7 +28,7 @@ async fn fixture() -> Fixture {
     let host = format!("system-channels-{}.local", Uuid::new_v4().simple());
     let community = state
         .db
-        .ensure_configured_community(&host)
+        .ensure_configured_community(Scope::Fleet, &host)
         .await
         .expect("ensure community")
         .id;
@@ -479,7 +479,7 @@ impl LaterTypeFixture {
         let host = format!("later-type-{}.local", Uuid::new_v4().simple());
         let community = state
             .db
-            .ensure_configured_community(&host)
+            .ensure_configured_community(Scope::Fleet, &host)
             .await
             .expect("ensure community")
             .id;
@@ -1442,7 +1442,7 @@ async fn workflows_in_system_channels_follow_channel_access() {
     let owner_bytes = owner.public_key().to_bytes();
     f.state
         .db
-        .ensure_user(f.tenant.community(), &owner_bytes)
+        .ensure_user(Scope::Home(f.tenant.community()), &owner_bytes)
         .await
         .expect("workflow owner user");
     let workflow = |channel: Uuid| {

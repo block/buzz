@@ -520,7 +520,7 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     let mut startup_membership_list = None;
     if let Some(tenant) = &deployment_community {
         match db
-            .backfill_from_allowlist(tenant.community(), &relay_keypair)
+            .backfill_from_allowlist(Scope::Home(tenant.community()), &relay_keypair)
             .await
             .map(|write| {
                 if write.snapshot.is_some() {
@@ -552,7 +552,11 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         (&deployment_community, config.relay_owner_pubkey.as_ref())
     {
         match db
-            .bootstrap_owner(tenant.community(), owner_pubkey, &relay_keypair)
+            .bootstrap_owner(
+                Scope::Home(tenant.community()),
+                owner_pubkey,
+                &relay_keypair,
+            )
             .await
             .map(|write| {
                 if write.snapshot.is_some() {
@@ -699,6 +703,7 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
 
     let workflow_config = buzz_workflow::WorkflowConfig {
         agent_mentions: config.workflow_agent_mentions,
+        allow_http_webhooks: config.workflow_allow_http_webhooks,
         ..Default::default()
     };
     let workflow_engine = Arc::new(WorkflowEngine::new(db.clone(), workflow_config));
@@ -2522,7 +2527,7 @@ async fn run_usage_metrics_tick(
         let invite_retention_cutoff = chrono::Utc::now() - chrono::Duration::days(30);
         match state
             .db
-            .reap_expired_relay_invites(invite_retention_cutoff)
+            .reap_expired_relay_invites(Scope::Fleet, invite_retention_cutoff)
             .await
         {
             Ok(deleted) if deleted > 0 => {

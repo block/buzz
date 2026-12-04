@@ -42,6 +42,7 @@ use crate::access::{auth_error_code, AccessSlot, AuthMethod, AuthReason, AuthRes
 use axum::http::{header, HeaderMap, Method, Uri};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
+use buzz_db::Scope;
 
 use super::error::ApiError;
 use crate::config::{AdminAuth, AdminConfig};
@@ -437,10 +438,14 @@ pub async fn lookup_admin_principal(
 
     // 3. DB lookup — config-backed Operators are already returned above, so
     //    any row we find here is a genuine DB-only grant.
-    let row = state.db.get_relay_operator(&pubkey).await.map_err(|e| {
-        tracing::error!(error = %e, "relay_operators DB lookup failed");
-        ApiError::internal()
-    })?;
+    let row = state
+        .db
+        .get_relay_operator(Scope::Fleet, &pubkey)
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %e, "relay_operators DB lookup failed");
+            ApiError::internal()
+        })?;
 
     if let Some(row) = row {
         let role = match row.role.as_str() {

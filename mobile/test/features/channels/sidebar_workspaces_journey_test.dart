@@ -46,6 +46,7 @@ void main() {
     addTearDown(() => SharedPreferencesStorePlatform.instance = previousStore);
     final prefs = await SharedPreferences.getInstance();
     final relay = SidebarRelay();
+    final soloUnread = _SoloUnread();
     // The relay this Home's config names; its store holds the heads below.
     relay.session.debugRelayUrl = 'https://relay.example';
     _viewer = relay.pubkey;
@@ -97,7 +98,7 @@ void main() {
           meAssistantsProvider.overrideWith((ref) async => []),
           channelStarsProvider.overrideWith(_Stars.new),
           channelPinsProvider.overrideWith(() => _Stars(id: 'pinned')),
-          meUnreadChannelIdsProvider.overrideWith(_SoloUnread.new),
+          meUnreadChannelIdsProvider.overrideWith(() => soloUnread),
         ],
         child: MaterialApp(
           theme: AppTheme.light(),
@@ -339,6 +340,11 @@ void main() {
     expect(emoji.size, channelIcon.size);
     expect(tester.getTopLeft(inList('Launch')).dx - emoji.right, 8);
     expect(tester.getTopLeft(inList('general')).dx - channelIcon.right, 8);
+    expect(inList('solo-plan'), findsOneWidget);
+    expect(top('solo-plan'), greaterThan(top('Unread')));
+    expect(top('solo-plan'), lessThan(top('Launch')));
+    soloUnread.setUnread(false);
+    await tester.pumpAndSettle();
     // A workspace holds team and Solo rows alike, in desktop's sort.
     for (final filed in ['design-crit', 'solo-plan']) {
       expect(top(filed), greaterThan(top('Launch')));
@@ -355,6 +361,8 @@ void main() {
     expect(inList('design-crit'), findsOneWidget);
 
     // Apply the Home filter across desktop-owned sections and Solo.
+    soloUnread.setUnread(true);
+    await tester.pumpAndSettle();
     await openDisplay();
     await choose(view, 'Unreads');
     await tester.tap(find.byTooltip('Apply changes'));
@@ -709,4 +717,6 @@ class _Config extends RelayConfigNotifier {
 class _SoloUnread extends MeUnreadChannelIds {
   @override
   Set<String> build() => const {'solo-plan'};
+
+  void setUnread(bool unread) => state = {if (unread) 'solo-plan'};
 }

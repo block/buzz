@@ -49,7 +49,7 @@ impl Fixture {
     async fn person(&self) -> Vec<u8> {
         let pubkey = nostr::Keys::generate().public_key().to_bytes().to_vec();
         self.db
-            .ensure_user(self.community, &pubkey)
+            .ensure_user(Scope::Home(self.community), &pubkey)
             .await
             .expect("ensure user");
         pubkey

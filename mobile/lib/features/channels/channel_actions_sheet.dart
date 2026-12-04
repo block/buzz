@@ -47,6 +47,7 @@ import 'channel_mutes/channel_mutes_provider.dart';
 import 'channel_sections/channel_sections_provider.dart';
 import 'channel_stars/channel_stars_provider.dart';
 import 'channels_provider.dart';
+import 'channels_page/messages_activity.dart';
 import 'manage_channel_sheet.dart';
 import 'members_sheet.dart';
 import 'unread_badge/observed_unread_event.dart';
@@ -73,11 +74,13 @@ Future<bool?> showChannelActionsSheet({
   required Channel channel,
   required bool isUnread,
   String? sectionId,
+  bool showDmReadAction = false,
 }) {
   Widget content(BuildContext context, {bool nativePresentation = false}) =>
       ChannelActionsSheet(
         channel: channel,
         isUnread: isUnread,
+        showDmReadAction: showDmReadAction,
         sectionId: sectionId,
         nativePresentation: nativePresentation,
       );
@@ -204,10 +207,33 @@ void _markChannelReadNow(WidgetRef ref, String channelId) {
       timestamp = event.createdAt;
     }
   }
+  if (ref.exists(messagesActivityItemsProvider)) {
+    final ids = <String>{};
+    for (final row in ref.read(messagesActivityItemsProvider)) {
+      for (final event in row.groupItems) {
+        if (event.channelId != channelId ||
+            (event.kind != EventKind.streamMessage &&
+                event.kind != EventKind.streamMessageV2)) {
+          continue;
+        }
+        ids.add(event.id);
+        if (timestamp == null || event.createdAt > timestamp) {
+          timestamp = event.createdAt;
+        }
+      }
+    }
+    ref.read(inboxLocalStateProvider.notifier).clearUnread(ids);
+    ref.read(readStateProvider.notifier).clearCovered(displayed: ids);
+  }
   // Time 0 never advances a read marker, so it only releases the flags.
   ref
       .read(readStateProvider.notifier)
-      .markContextRead(channelId, timestamp ?? 0, clearForcedMessages: true);
+      .markContextRead(
+        channelId,
+        timestamp ?? 0,
+        clearForcedMessages: true,
+        explicit: true,
+      );
   if (timestamp != null) {
     ref.read(inboxLocalStateProvider.notifier).clearScope(channelId);
     channels.clearObservedUnreadCoveredByRead(channelId, timestamp);
@@ -222,11 +248,13 @@ class ChannelActionsSheet extends HookConsumerWidget {
     required this.channel,
     required this.isUnread,
     this.sectionId,
+    this.showDmReadAction = false,
     this.nativePresentation = false,
   });
 
   final Channel channel;
   final bool isUnread;
+  final bool showDmReadAction;
   final bool nativePresentation;
   final String? sectionId;
 
@@ -291,7 +319,7 @@ class ChannelActionsSheet extends HookConsumerWidget {
     void close() => Navigator.of(context).pop();
 
     final groups = <Widget>[
-      if (!channel.isDm) ...[
+      if (!channel.isDm || showDmReadAction) ...[
         _ChannelQuickActionsRow(
           isUnread: isUnread,
           onToggleRead: () {

@@ -18,6 +18,7 @@ async fn cluster_global_concurrent_dm_creation_reports_only_the_inserter() {
         let recipient = nostr::Keys::generate().public_key().to_bytes();
         let community = match db
             .create_community_with_owner(
+                Scope::Fleet,
                 &format!("dm-race-{}.example.org", Uuid::new_v4().simple()),
                 &hex::encode(author),
                 &nostr::Keys::generate(),
@@ -30,7 +31,9 @@ async fn cluster_global_concurrent_dm_creation_reports_only_the_inserter() {
             other => panic!("unexpected community: {other:?}"),
         };
         for key in [&author, &recipient] {
-            db.ensure_user(community, key).await.expect("user");
+            db.ensure_user(Scope::Home(community), key)
+                .await
+                .expect("user");
         }
         // Dedicated one-connection pools let the barrier identify both writers
         // exactly, without relying on scheduling or sleeping before the race.

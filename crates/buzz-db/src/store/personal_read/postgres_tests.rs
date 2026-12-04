@@ -14,7 +14,10 @@ pub(super) async fn fixture() -> (Db, PgPool, CommunityId, Uuid, Keys, nostr::Ev
         .unwrap();
     let db = Db::from_pool(pool.clone());
     let community = db
-        .ensure_configured_community(&format!("personal-read-{}.local", Uuid::new_v4()))
+        .ensure_configured_community(
+            Scope::Fleet,
+            &format!("personal-read-{}.local", Uuid::new_v4()),
+        )
         .await
         .unwrap()
         .id;

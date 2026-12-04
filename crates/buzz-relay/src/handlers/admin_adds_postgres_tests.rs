@@ -157,7 +157,7 @@ async fn only_owners_and_admins_admit_in_an_admin_adds_channel() {
     state
         .db
         .add_relay_member(
-            tenant.community(),
+            buzz_db::Scope::Home(tenant.community()),
             &relay_admin.public_key().to_hex(),
             "admin",
             None,

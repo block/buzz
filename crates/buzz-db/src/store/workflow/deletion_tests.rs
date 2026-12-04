@@ -11,7 +11,10 @@ async fn setup() -> (Db, CommunityId) {
         .expect("connect test database");
     let db = Db::from_pool(pool);
     let community = db
-        .ensure_configured_community(&format!("workflow-delete-{}.example", Uuid::new_v4()))
+        .ensure_configured_community(
+            Scope::Fleet,
+            &format!("workflow-delete-{}.example", Uuid::new_v4()),
+        )
         .await
         .expect("create community")
         .id;
@@ -89,7 +92,7 @@ async fn assert_absent(db: &Db, query: &EventQuery, id: Uuid) {
 async fn workflow_deletion_removes_both_projections_and_is_scoped_and_retryable() {
     let (db, community) = setup().await;
     let other = db
-        .ensure_configured_community(&format!("other-{}.example", Uuid::new_v4()))
+        .ensure_configured_community(Scope::Fleet, &format!("other-{}.example", Uuid::new_v4()))
         .await
         .expect("other community")
         .id;

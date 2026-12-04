@@ -1370,7 +1370,7 @@ mod postgres_tests {
         let host = format!("push-workflow-{}.local", uuid::Uuid::new_v4().simple());
         let community = state
             .db
-            .ensure_configured_community(&host)
+            .ensure_configured_community(Scope::Fleet, &host)
             .await
             .expect("ensure community")
             .id;
@@ -1383,12 +1383,12 @@ mod postgres_tests {
         for (bytes, name) in [(&owner_bytes, "Kal"), (&agent_bytes, "Robby")] {
             state
                 .db
-                .ensure_user(community, bytes)
+                .ensure_user(Scope::Home(community), bytes)
                 .await
                 .expect("ensure user");
             state
                 .db
-                .update_user_profile(community, bytes, Some(name), None, None, None)
+                .update_user_profile(Scope::Home(community), bytes, Some(name), None, None, None)
                 .await
                 .expect("name user");
         }
@@ -1551,7 +1551,7 @@ mod postgres_tests {
         let host = format!("push-system-{}.local", uuid::Uuid::new_v4().simple());
         let community = state
             .db
-            .ensure_configured_community(&host)
+            .ensure_configured_community(Scope::Fleet, &host)
             .await
             .expect("ensure community")
             .id;
@@ -1671,7 +1671,7 @@ mod postgres_tests {
         let host = format!("push-nonmember-{}.local", uuid::Uuid::new_v4().simple());
         let community = state
             .db
-            .ensure_configured_community(&host)
+            .ensure_configured_community(Scope::Fleet, &host)
             .await
             .expect("ensure community")
             .id;

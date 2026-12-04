@@ -8259,6 +8259,7 @@ mod tests {
 
     mod postgres_tests {
         use super::*;
+        use buzz_db::Scope;
 
         /// iat > C straddling a cutoff at the deny check: the scan skips it, the
         /// handler completes a real audio join, and redelivery never closes it.
@@ -8847,7 +8848,7 @@ mod tests {
                             state
                                 .db
                                 .ban_community_member(
-                                    community,
+                                    Scope::Home(community),
                                     &owner_bytes,
                                     &owner_bytes,
                                     None,
@@ -8861,14 +8862,14 @@ mod tests {
                             for key in [agent.public_key(), prior] {
                                 state
                                     .db
-                                    .ensure_user(community, key.as_bytes())
+                                    .ensure_user(Scope::Home(community), key.as_bytes())
                                     .await
                                     .expect("ensure user");
                             }
                             assert!(state
                                 .db
                                 .set_agent_owner(
-                                    community,
+                                    Scope::Home(community),
                                     agent.public_key().as_bytes(),
                                     prior.as_bytes()
                                 )
@@ -16320,7 +16321,7 @@ mod tests {
                 state
                     .db
                     .is_agent_owner(
-                        tenant.community(),
+                        Scope::Home(tenant.community()),
                         agent.public_key().as_bytes(),
                         owner.public_key().as_bytes(),
                     )
@@ -16395,7 +16396,7 @@ mod tests {
                     state
                         .db
                         .add_relay_member(
-                            community,
+                            Scope::Home(community),
                             &owner.public_key().to_hex(),
                             "member",
                             None,
@@ -16410,7 +16411,7 @@ mod tests {
                         state
                             .db
                             .add_relay_member(
-                                community,
+                                Scope::Home(community),
                                 &agent.public_key().to_hex(),
                                 "member",
                                 None,
@@ -16422,7 +16423,13 @@ mod tests {
                         let owner_bytes = owner.public_key().to_bytes();
                         state
                             .db
-                            .ban_community_member(community, &owner_bytes, &owner_bytes, None, None)
+                            .ban_community_member(
+                                Scope::Home(community),
+                                &owner_bytes,
+                                &owner_bytes,
+                                None,
+                                None,
+                            )
                             .await
                             .expect("ban owner");
                     }
@@ -16432,7 +16439,7 @@ mod tests {
                             state
                                 .db
                                 .ensure_user_for_authorization(
-                                    community,
+                                    Scope::Home(community),
                                     key.public_key().as_bytes(),
                                 )
                                 .await
@@ -16441,7 +16448,7 @@ mod tests {
                         assert!(state
                             .db
                             .set_agent_owner_for_authorization(
-                                community,
+                                Scope::Home(community),
                                 agent.public_key().as_bytes(),
                                 prior.public_key().as_bytes(),
                             )
@@ -16466,7 +16473,7 @@ mod tests {
                     assert!(state
                         .db
                         .is_agent_owner(
-                            community,
+                            Scope::Home(community),
                             agent.public_key().as_bytes(),
                             owner.public_key().as_bytes(),
                         )
@@ -16491,7 +16498,7 @@ mod tests {
                         !state
                             .db
                             .is_agent_owner(
-                                community,
+                                Scope::Home(community),
                                 agent.public_key().as_bytes(),
                                 owner.public_key().as_bytes(),
                             )
@@ -16524,14 +16531,17 @@ mod tests {
             for key in [&agent, &prior_owner] {
                 state
                     .db
-                    .ensure_user_for_authorization(tenant.community(), key.public_key().as_bytes())
+                    .ensure_user_for_authorization(
+                        Scope::Home(tenant.community()),
+                        key.public_key().as_bytes(),
+                    )
                     .await
                     .expect("seed user");
             }
             assert!(state
                 .db
                 .set_agent_owner_for_authorization(
-                    tenant.community(),
+                    Scope::Home(tenant.community()),
                     agent.public_key().as_bytes(),
                     prior_owner.public_key().as_bytes(),
                 )
@@ -16574,7 +16584,7 @@ mod tests {
             state
                 .db
                 .ban_community_member(
-                    tenant.community(),
+                    Scope::Home(tenant.community()),
                     &member_key.public_key().to_bytes(),
                     &nostr::Keys::generate().public_key().to_bytes(),
                     None,
@@ -16699,7 +16709,7 @@ mod tests {
             state
                 .db
                 .ban_community_member(
-                    community,
+                    Scope::Home(community),
                     &member_bytes,
                     &nostr::Keys::generate().public_key().to_bytes(),
                     None,
@@ -16764,7 +16774,7 @@ mod tests {
             state
                 .db
                 .ban_community_member(
-                    tenant.community(),
+                    Scope::Home(tenant.community()),
                     &agent.public_key().to_bytes(),
                     &nostr::Keys::generate().public_key().to_bytes(),
                     None,
@@ -16846,7 +16856,7 @@ mod tests {
                 !state
                     .db
                     .is_agent_owner(
-                        community,
+                        Scope::Home(community),
                         agent.public_key().as_bytes(),
                         owner.public_key().as_bytes(),
                     )
