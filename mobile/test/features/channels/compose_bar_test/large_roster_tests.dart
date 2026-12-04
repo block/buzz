@@ -102,8 +102,8 @@ void largeRosterTests() {
       await tester.pumpAndSettle();
     }
 
-    final plain = find.text('@Alex Smith 0');
-    final suffixed = find.textContaining('@Alex Smith 0 · ');
+    final plain = find.text('Alex Smith 0');
+    final suffixed = find.textContaining('Alex Smith 0 · ');
     var named = mentionQualifierNamingPasses;
     var walked = mentionQualifierRosterPasses;
     var read = members.reads;
