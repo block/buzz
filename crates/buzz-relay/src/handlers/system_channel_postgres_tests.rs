@@ -2039,7 +2039,7 @@ async fn a_strong_query_drops_a_stale_cached_membership() {
     stale();
     assert_eq!(
         bridge_ids(bridge(&f, &outsider, "/query", json!([lookup.clone()])).await),
-        [meta.clone()],
+        [meta],
         "default read answers from the stale cache"
     );
 
