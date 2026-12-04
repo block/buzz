@@ -79,6 +79,7 @@ class _MessageList extends HookConsumerWidget {
     final navigatingOldest = useRef(false);
     final olderFetchPaused = useRef(false);
     final viewportFillPages = useRef(0);
+    final checkOlderPages = useRef<VoidCallback?>(null);
     final boundaryFetchInFlight = useRef(false);
     final showLoadEarlier = useState(false);
     final oldestNavigationGeneration = useRef(0);
@@ -103,7 +104,7 @@ class _MessageList extends HookConsumerWidget {
     final previousLatestEntryId = useRef<String?>(null);
     final observedLocalSendIds = useRef(localSendAnimations.keys.toSet());
     final didJumpToInitialMessage = useRef(false);
-    // The target's index when last placed, until a scroll, jump or send.
+    // The target's last placed index. Releasing also ends a pending jump.
     final initialMessageAnchor = useRef<int?>(null);
     final initialMessagePlacement = useRef(0);
     final isUnreadNavigationDismissed = useState(false);
@@ -413,7 +414,6 @@ class _MessageList extends HookConsumerWidget {
       }
     }
 
-    // Ends a pending first jump too, so a late target can't pull away.
     void releaseInitialMessage() {
       didJumpToInitialMessage.value = true;
       initialMessageAnchor.value = null;
@@ -466,10 +466,8 @@ class _MessageList extends HookConsumerWidget {
     }
 
     bool latestIsAtBoundary() {
-      // In this reversed list, item 0's leading edge is the visible bottom
-      // boundary above the composer. Being merely visible is not enough: a
-      // user who has pulled a tall newest row away from that boundary must not
-      // snap back on live updates.
+      // Item 0's leading edge is the bottom boundary above the composer. A tall
+      // newest row pulled away from it must not snap back on live updates.
       final boundary = latestAlignment();
       return itemPositionsListener.itemPositions.value.any(
         (position) =>
@@ -598,6 +596,7 @@ class _MessageList extends HookConsumerWidget {
           );
         }
 
+        checkOlderPages.value = onPositionsChanged;
         itemPositionsListener.itemPositions.addListener(onPositionsChanged);
         WidgetsBinding.instance.addPostFrameCallback((_) {
           if (!disposed && context.mounted) onPositionsChanged();
@@ -941,6 +940,7 @@ class _MessageList extends HookConsumerWidget {
               viewportFillPages.value = 0;
               hasUserScrolled.value = true;
               followsLatest.value = false;
+              checkOlderPages.value?.call(); // A clamped-edge drag moves none.
               if (showUnreadNavigation) {
                 detachedWhileUnreadShown.value = true;
               }

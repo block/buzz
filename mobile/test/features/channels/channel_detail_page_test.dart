@@ -9818,6 +9818,78 @@ void main() {
       },
     );
 
+    for (final failed in [false, true]) {
+      testWidgets(
+        'a drag at the clamped edge above an older deep-linked message pages '
+        '${failed ? 'again after a failed fetch' : 'on through hidden-only history'}',
+        (tester) async {
+          tester.view.physicalSize = const Size(400, 800);
+          tester.view.devicePixelRatio = 1;
+          addTearDown(tester.view.reset);
+
+          NostrEvent message(int i) => _textMsg(
+            id: 'msg$i',
+            pubkey: 'alice',
+            content: i == 10 ? 'Target message' : 'Message $i',
+            createdAt: 1000 + i * 1000,
+          );
+          // Pages land below the target, so it stays the top row: membership
+          // notices that render nothing, or one page after a failed fetch.
+          final messagesNotifier = _FakeMessagesNotifier(
+            [message(10), for (var i = 160; i < 190; i++) message(i)],
+            failOlderFetch: failed,
+            olderPages: [
+              for (var page = 0; page < (failed ? 1 : 12); page++)
+                failed
+                    ? [for (var i = 150; i < 155; i++) message(i)]
+                    : [
+                        for (var i = 0; i < 3; i++)
+                          _systemMsg(
+                            id: 'join$page-$i',
+                            payload: {
+                              'type': 'member_joined',
+                              'actor': 'user$page-$i',
+                              'target': 'user$page-$i',
+                            },
+                            createdAt: 150000 - page * 10 - i,
+                          ),
+                      ],
+            ],
+          )..detachedTargets = {'msg10'};
+
+          await tester.pumpWidget(
+            _buildTestable(
+              messages: const [],
+              messagesNotifier: messagesNotifier,
+              initialMessageId: 'msg10',
+              users: const {
+                'alice': UserProfile(pubkey: 'alice', displayName: 'Alice'),
+              },
+            ),
+          );
+          await tester.pumpAndSettle();
+          Future<void> dragUp() async {
+            await tester.drag(
+              find.byKey(const ValueKey('channel-message-list')),
+              const Offset(0, 2000),
+            );
+            await tester.pumpAndSettle();
+          }
+
+          await dragUp();
+          final reached = messagesNotifier.fetchOlderCalls;
+          expect(reached, failed ? 1 : 5);
+          messagesNotifier.failOlderFetch = false;
+
+          // The top row is already on screen, so a drag moves nothing.
+          await dragUp();
+          expect(messagesNotifier.fetchOlderCalls, greaterThan(reached));
+          if (!failed) await dragUp();
+          expect(messagesNotifier.reachedOldest, isTrue);
+        },
+      );
+    }
+
     testWidgets(
       'short history waits for a reconnect re-read before paging older',
       (tester) async {
