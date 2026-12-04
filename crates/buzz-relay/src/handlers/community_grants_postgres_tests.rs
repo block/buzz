@@ -7,6 +7,7 @@ use buzz_db::event::EventQuery;
 use nostr::{Event, EventBuilder, Keys, Kind, Tag};
 
 use crate::handlers::group_state_postgres_tests::{community, state};
+use crate::handlers::ingest::{ingest_event, HttpAuthMethod, IngestAuth, IngestError};
 use crate::handlers::relay_admin::handle_relay_admin_event;
 use crate::state::AppState;
 
@@ -77,6 +78,59 @@ pub(crate) async fn grants(state: &AppState, tenant: &TenantContext, keys: &Keys
         .expect("read member")
         .map(|m| m.grants)
         .unwrap_or_default()
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn grant_write_failure_is_reported_as_a_server_error() {
+    let state = state().await;
+    let tenant = community(&state, "grant-write-failure").await;
+    let (admin, member) = (Keys::generate(), Keys::generate());
+    seed(&state, &tenant, &admin, "admin").await;
+    seed(&state, &tenant, &member, "member").await;
+
+    let suffix = uuid::Uuid::new_v4().simple();
+    let community_id = tenant.community();
+    let community_uuid = community_id.as_uuid();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "CREATE FUNCTION fail_grant_{suffix}() RETURNS trigger AS $$ BEGIN \
+           IF NEW.community_id = '{community_uuid}' THEN RAISE EXCEPTION 'grant write unavailable'; END IF; \
+           RETURN NEW; END $$ LANGUAGE plpgsql; \
+         CREATE TRIGGER fail_grant_{suffix} BEFORE UPDATE OF grants ON relay_members \
+           FOR EACH ROW EXECUTE FUNCTION fail_grant_{suffix}();"
+    )))
+    .execute(state.db.pool())
+    .await
+    .expect("install grant-write failure");
+
+    let event = sign(
+        &admin,
+        buzz_core::kind::RELAY_ADMIN_SET_GRANT,
+        vec![
+            strs(&["p", &member.public_key().to_hex()]),
+            strs(&["grant", "maintainer", "true"]),
+        ],
+    );
+    let auth = IngestAuth::Http {
+        pubkey: admin.public_key(),
+        scopes: vec![buzz_auth::Scope::AdminUsers],
+        auth_method: HttpAuthMethod::Nip98,
+    };
+    let result = ingest_event(&state, &tenant, event, auth).await;
+
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "DROP TRIGGER fail_grant_{suffix} ON relay_members; DROP FUNCTION fail_grant_{suffix}();"
+    )))
+    .execute(state.db.pool())
+    .await
+    .expect("remove grant-write failure");
+
+    match result {
+        Err(IngestError::Internal(message)) => assert_eq!(message, "error: failed to set grant"),
+        Err(other) => panic!("grant write must map to a server error, got {other:?}"),
+        Ok(_) => panic!("grant write unexpectedly succeeded"),
+    }
+    assert!(grants(&state, &tenant, &member).await.is_empty());
 }
 
 /// Owners and admins appoint maintainers; an admin cannot touch another
