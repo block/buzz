@@ -83,7 +83,10 @@ These reads produce no `git_read` entry:
 - Raw NIP-34 events (repository announcements, kind:30618 ref state,
   patches, pull requests, issues and statuses) read through REQ, COUNT,
   search or live delivery. They are ordinary relay events, not a governed
-  read door.
+  read door. For a private repository binding, the relay checks current
+  channel membership and any channel restriction on the reader's
+  credential. These reads produce no `git_read` receipt. The caveats are in
+  [VISION_GOVERNANCE.md](../VISION_GOVERNANCE.md#honest-edges).
 
 Other logging may also see these reads. The audit log is the record this
 document describes.
