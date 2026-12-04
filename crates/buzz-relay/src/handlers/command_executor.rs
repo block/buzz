@@ -88,7 +88,7 @@ enum PersistResult {
     /// Event was already processed — return idempotent success.
     Duplicate,
     /// Event inserted — transaction is open, handler must commit after mutations.
-    Inserted(buzz_db::CommunityTx),
+    Inserted(Box<buzz_db::CommunityTx>),
 }
 
 /// Persist a command event inside a transaction. Returns the OPEN transaction
@@ -222,7 +222,7 @@ async fn persist_command_event_traced(
             .map_err(|e| PersistError::internal("replace parameterized event", e))?;
 
         let outcome = match result.status {
-            ParameterizedReplaceStatus::Inserted => Ok(PersistResult::Inserted(tx)),
+            ParameterizedReplaceStatus::Inserted => Ok(PersistResult::Inserted(Box::new(tx))),
             ParameterizedReplaceStatus::Duplicate => Ok(PersistResult::Duplicate),
             ParameterizedReplaceStatus::Superseded
                 if kind == KIND_WORKFLOW_DEF as i32 && expected_revision.is_some() =>
@@ -252,7 +252,7 @@ async fn persist_command_event_traced(
         .await
         .map_err(|e| PersistError::internal("insert event", e))?;
     if was_inserted {
-        Ok(PersistResult::Inserted(tx))
+        Ok(PersistResult::Inserted(Box::new(tx)))
     } else {
         Ok(PersistResult::Duplicate)
     }
@@ -611,7 +611,7 @@ async fn handle_dm_open(
                 message: "duplicate: already processed".into(),
             });
         }
-        PersistResult::Inserted(tx) => tx,
+        PersistResult::Inserted(tx) => *tx,
     };
 
     // 3. Execute. With history, open the DM of these people, bring it up to
@@ -821,7 +821,7 @@ async fn handle_dm_add_member(
                 message: "duplicate: already processed".into(),
             });
         }
-        PersistResult::Inserted(tx) => tx,
+        PersistResult::Inserted(tx) => *tx,
     };
 
     // 5. Execute. Each write reads the DM's members under its lock and checks
@@ -984,7 +984,7 @@ async fn handle_dm_hide(
                 message: "duplicate: already processed".into(),
             });
         }
-        PersistResult::Inserted(tx) => tx,
+        PersistResult::Inserted(tx) => *tx,
     };
 
     // 4. Execute: hide_dm
@@ -1140,7 +1140,7 @@ async fn handle_workflow_def(
                 message: "duplicate: already processed".into(),
             });
         }
-        PersistResult::Inserted(tx) => tx,
+        PersistResult::Inserted(tx) => *tx,
     };
 
     // 4. Execute: upsert by the NIP-33 d-tag UUID. A retry updates the same
@@ -1281,7 +1281,7 @@ async fn handle_workflow_trigger(
                 message: "duplicate: already processed".into(),
             });
         }
-        PersistResult::Inserted(tx) => tx,
+        PersistResult::Inserted(tx) => *tx,
     };
 
     // 4. Execute: create workflow run
@@ -1464,7 +1464,7 @@ async fn handle_approval_grant(
                 message: "duplicate: already processed".into(),
             });
         }
-        PersistResult::Inserted(tx) => tx,
+        PersistResult::Inserted(tx) => *tx,
     };
 
     // 5. Execute: update approval status to granted
@@ -1575,7 +1575,7 @@ async fn handle_approval_deny(
                 message: "duplicate: already processed".into(),
             });
         }
-        PersistResult::Inserted(tx) => tx,
+        PersistResult::Inserted(tx) => *tx,
     };
 
     // 5. Execute: update approval status to denied

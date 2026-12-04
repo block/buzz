@@ -392,3 +392,6 @@ mod schedule_postgres_tests;
 
 #[cfg(test)]
 mod search_postgres_tests;
+
+#[cfg(test)]
+mod activity_postgres_tests;
