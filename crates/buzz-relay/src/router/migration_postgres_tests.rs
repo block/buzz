@@ -7,6 +7,7 @@ use axum::{
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use buzz_core::kind::{KIND_NIP29_CREATE_GROUP, KIND_NIP29_PUT_USER, KIND_TYPING_INDICATOR};
+use buzz_db::Scope;
 use futures_util::{SinkExt, StreamExt};
 use nostr::{Event, EventBuilder, JsonUtil, Keys, Kind, PublicKey, Tag};
 use serde_json::{json, Value};
@@ -241,6 +242,7 @@ async fn migration_write_limit_controls_http_and_ws_across_relay_instances() {
     state_a
         .db
         .upsert_relay_operator(
+            Scope::Fleet,
             moderator.public_key().as_bytes(),
             "moderator",
             operator.public_key().as_bytes(),
@@ -387,7 +389,10 @@ async fn migration_write_limit_controls_http_and_ws_across_relay_instances() {
     for recipient in recipients {
         assert!(state_a
             .db
-            .get_member_role(tenant_a.community(), channel_a, recipient.as_bytes())
+            .get_member_role(
+                Scope::Channel(tenant_a.community(), channel_a),
+                recipient.as_bytes()
+            )
             .await
             .unwrap()
             .is_some());
@@ -473,7 +478,10 @@ async fn migration_write_limit_controls_http_and_ws_across_relay_instances() {
     assert!(!marked);
     assert!(state_b
         .db
-        .get_member_role(tenant_b.community(), channel_b, recipients[0].as_bytes())
+        .get_member_role(
+            Scope::Channel(tenant_b.community(), channel_b),
+            recipients[0].as_bytes()
+        )
         .await
         .unwrap()
         .is_none());
@@ -494,7 +502,10 @@ async fn migration_write_limit_controls_http_and_ws_across_relay_instances() {
     assert_eq!(send_event(&mut socket, "EVENT", &ws_event).await[2], true);
     assert!(state_b
         .db
-        .get_member_role(tenant_b.community(), channel_b, recipients[0].as_bytes())
+        .get_member_role(
+            Scope::Channel(tenant_b.community(), channel_b),
+            recipients[0].as_bytes()
+        )
         .await
         .unwrap()
         .is_some());
