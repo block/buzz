@@ -1085,7 +1085,14 @@ pub enum ChannelsCmd {
         /// Role for everyone added (owner, admin, member, guest, bot, writer);
         /// also changes the role of people who are already members. `writer`
         /// can post, reply and react in the channel but cannot read it; only
-        /// owners and admins grant it
+        /// owners and admins grant it. A writer's key reads nothing, so in a
+        /// private channel every command that reads first fails for it:
+        /// `messages send` with an `@` in the text, `--mention` or
+        /// `--reply-to` (each reads the member list or the parent event),
+        /// `messages edit`, `messages delete` and `reactions remove`
+        /// (each looks up an event), and `reactions add` sends no `p` tag for
+        /// the target's author. A plain `messages send` works. See the
+        /// Writer role section of NOSTR.md.
         #[arg(long)]
         role: Option<String>,
     },

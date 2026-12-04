@@ -144,9 +144,14 @@ to it, and no live channel event is delivered to it. Membership notices about it
 membership (kind:44100 and 44101) are still delivered; they reveal only the
 channel id, type and actor. In a private channel its REQs for the channel
 are refused like a non-member's. Every write that is not in the list above
-needs a role that can write the channel, so a writer's attempt is refused with
-`restricted: only members can post in this channel`; this includes forum posts,
-pins, canvas, artifacts, huddles and kind:9000/9001/9002.
+needs a role that can write the channel, so a writer cannot do it: forum posts,
+pins, canvas, artifacts, huddles, typing and the rest. In a private channel the
+relay refuses such an event with `restricted: not a channel member`, the same
+text a non-member gets; in an open channel it refuses with
+`restricted: only members can post in this channel`. Kinds 9000, 9001 and 9002
+are checked by their own validators and refuse a writer with their own authority
+error, for example `only members can add people in this channel` for an add.
+The add refusal is the same whether or not the person named has a row.
 
 Only an owner or admin grants it, with kind:9000 `["role", "writer"]`, and only
 an owner or admin changes a writer's role or removes it. Nobody gets it by
@@ -159,9 +164,29 @@ In an open channel a writer still reads whatever any non-member reads; the role
 changes nothing there except that its writes follow the writer rules. The role
 matters in private channels.
 
-Roster events (kinds 39002 and 39001) list the writer with role `writer`, for
-the members who can read them. Clients that do not know the role show it as an
-unknown string.
+The member list (kind:39002) lists the writer with role `writer`, for the
+members who can read it. The admins list (kind:39001) names only owners and
+admins, so a writer never appears there. Clients that do not know the role show
+it as an unknown string.
+
+Limits for a writer's client. A writer reads nothing, so a `buzz-cli` command
+that reads before it writes fails for a writer in a private channel, although
+the write it prepares would be allowed. A plain `messages send` works. These
+do not:
+
+- `messages send` with an `@` in the text (the mention check reads the member
+  list, kind:39002), or with `--mention` or a `nostr:` reference in the text
+  (the same read);
+- `messages send --reply-to` (it reads the parent event to build the thread
+  tags);
+- `messages edit`, `messages delete` and `reactions remove` (each looks up an
+  existing event first).
+
+`reactions add` still works, but its lookup of the target's author finds
+nothing, so the reaction carries no `p` tag for that author. A client that
+knows the ids can sign the events itself: replies with their thread tags,
+reactions, and edits and deletions of its own events are checked by the relay
+as the author's own and need no read.
 
 Rollout: deploy a relay with this change before anyone grants `writer`. A relay
 without it reads an unknown role as a member's, so a writer row would be read
