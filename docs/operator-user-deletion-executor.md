@@ -354,7 +354,19 @@ own uploads are global targets; an agent's uploads are targets only in communiti
 where that human currently owns it. A missing profile or a different owner in
 another community does not authorize cleanup there. Ownership rows must remain
 until media and other dependent handlers finish.
-Candidate hashes come from `media_uploaders`, `media_uploaded` audit entries,
+
+Set `BUZZ_MEDIA_SCAN_DATABASE_URL` on the deletion worker to discover candidate
+files from the relay tables and an external PostgreSQL upload index. Grant the
+index reader SELECT on `public.scans`, a table or view with text columns
+`bucket`, `community_id`, `uploader_id` (hex public key), and `content_hash`
+(lowercase SHA-256). Index uploader ID and content hash for fast lookups.
+Both preview and deletion filter by `BUZZ_S3_BUCKET`. They check historical
+storage claims for each selected hash, including in removed communities.
+A zero-match result means the configured sources have no known uploads for
+the target. Uploads missing from all three database sources require separate
+reconciliation. Leaving the URL unset uses historical S3 discovery.
+
+With historical S3 discovery, candidate hashes come from `media_uploaders`, `media_uploaded` audit entries,
 and storage upload claims. A bounded database query combines candidate discovery
 with outside-uploader classification. Storage-only candidates receive the same
 hash-restricted database check in batches. Current membership is not a safe
@@ -366,7 +378,7 @@ file, including the same agent's uploads in an unowned community. No per-file
 owner-list query is made. The report retains its deduplicated `target_pubkeys`;
 community ownership is used internally for every media decision.
 
-Storage discovery scans `_uploads/` for target claims, then reads candidate
+Historical S3 discovery scans `_uploads/` for target claims, then reads candidate
 claims in a second `_uploads/` listing to protect outside claims encountered
 before a target claim. Blob and thumbnail versions are listed by `{hash}.`
 prefix, never by an empty bucket prefix. A separate `_meta/` listing covers
