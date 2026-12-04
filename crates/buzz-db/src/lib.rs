@@ -51,6 +51,26 @@ macro_rules! superseded_with_mentions_sql {
     };
 }
 
+/// The predicate a read-access query puts on a `channel_members` row aliased
+/// `$alias`: the row is active and its role may read. A `writer` may post but
+/// not read, so it is an active row that read access must skip. Spell the
+/// predicate only here (docs/database.md section 9); a statement that means
+/// every member, writers included, is a roster and carries
+/// `// scope-lint: roster:` instead. The text stays `role::text <> 'writer'`
+/// so a database without the `writer` enum value still runs it. Static SQL
+/// joins it in `concat!`, which `buzz-scope-lint` expands to check the
+/// membership rule; dynamic SQL joins it the same way.
+macro_rules! readable_member {
+    ($alias:literal) => {
+        concat!(
+            $alias,
+            ".removed_at IS NULL AND ",
+            $alias,
+            ".role::text <> 'writer'"
+        )
+    };
+}
+
 // `#[datastore_span]` names `::buzz_db::datastore_span`, including inside this crate.
 extern crate self as buzz_db;
 

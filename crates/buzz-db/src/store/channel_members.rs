@@ -391,10 +391,12 @@ pub async fn is_member_in_transaction(
 ) -> Result<bool> {
     let community_id = tx.community();
     let row = sqlx::query(
-        "SELECT COUNT(*) as cnt FROM channel_members cm \
-         JOIN channels c ON cm.community_id = c.community_id AND cm.channel_id = c.id AND c.deleted_at IS NULL \
-         WHERE cm.community_id = $1 AND cm.channel_id = $2 AND cm.pubkey = $3 AND cm.removed_at IS NULL \
-           AND cm.role::text <> 'writer'",
+        concat!(
+            "SELECT COUNT(*) as cnt FROM channel_members cm \
+             JOIN channels c ON cm.community_id = c.community_id AND cm.channel_id = c.id AND c.deleted_at IS NULL \
+             WHERE cm.community_id = $1 AND cm.channel_id = $2 AND cm.pubkey = $3 AND ",
+            readable_member!("cm")
+        ),
     )
     .bind(community_id.as_uuid())
     .bind(channel_id)
@@ -1322,10 +1324,12 @@ pub async fn is_member(
     )
     .await?;
     let row = sqlx::query(
-        "SELECT COUNT(*) as cnt FROM channel_members cm \
-         JOIN channels c ON cm.community_id = c.community_id AND cm.channel_id = c.id AND c.deleted_at IS NULL \
-         WHERE cm.community_id = $1 AND cm.channel_id = $2 AND cm.pubkey = $3 AND cm.removed_at IS NULL \
-           AND cm.role::text <> 'writer'",
+        concat!(
+            "SELECT COUNT(*) as cnt FROM channel_members cm \
+             JOIN channels c ON cm.community_id = c.community_id AND cm.channel_id = c.id AND c.deleted_at IS NULL \
+             WHERE cm.community_id = $1 AND cm.channel_id = $2 AND cm.pubkey = $3 AND ",
+            readable_member!("cm")
+        ),
     )
     .bind(community_id.as_uuid())
     .bind(channel_id)
@@ -1354,10 +1358,13 @@ pub async fn get_active_membership_ids_read_at(
     .await?;
     let read_at = std::time::Instant::now();
     let value = sqlx::query_scalar(
-        "SELECT cm.channel_id FROM channel_members cm \
-         JOIN channels c ON cm.community_id = c.community_id AND cm.channel_id = c.id AND c.deleted_at IS NULL \
-         WHERE cm.community_id = $1 AND cm.pubkey = $2 AND cm.removed_at IS NULL \
-           AND cm.role::text <> 'writer' LIMIT $3",
+        concat!(
+            "SELECT cm.channel_id FROM channel_members cm \
+             JOIN channels c ON cm.community_id = c.community_id AND cm.channel_id = c.id AND c.deleted_at IS NULL \
+             WHERE cm.community_id = $1 AND cm.pubkey = $2 AND ",
+            readable_member!("cm"),
+            " LIMIT $3"
+        ),
     )
     .bind(community_id.as_uuid())
     .bind(pubkey)
@@ -1391,14 +1398,16 @@ pub async fn get_active_membership_ids_bulk_read_at(
     // One bounded read per pubkey, as in the single-user query: each user's
     // scan stops at `limit` rows.
     let rows = sqlx::query(
-        "SELECT u.pubkey, m.channel_id FROM unnest($2::bytea[]) AS u(pubkey) \
-         CROSS JOIN LATERAL ( \
-           SELECT cm.channel_id FROM channel_members cm \
-           JOIN channels c ON cm.community_id = c.community_id AND cm.channel_id = c.id AND c.deleted_at IS NULL \
-           WHERE cm.community_id = $1 AND cm.pubkey = u.pubkey AND cm.removed_at IS NULL \
-             AND cm.role::text <> 'writer' \
-           LIMIT $3 \
-         ) m",
+        concat!(
+            "SELECT u.pubkey, m.channel_id FROM unnest($2::bytea[]) AS u(pubkey) \
+             CROSS JOIN LATERAL ( \
+               SELECT cm.channel_id FROM channel_members cm \
+               JOIN channels c ON cm.community_id = c.community_id AND cm.channel_id = c.id AND c.deleted_at IS NULL \
+               WHERE cm.community_id = $1 AND cm.pubkey = u.pubkey AND ",
+            readable_member!("cm"),
+            " LIMIT $3 \
+             ) m"
+        ),
     )
     .bind(community_id.as_uuid())
     .bind(pubkeys)
@@ -1605,10 +1614,12 @@ pub async fn membership_pairs(
     )
     .await?;
     let rows = sqlx::query(
-        "SELECT cm.channel_id, cm.pubkey FROM channel_members cm \
-         JOIN channels c ON cm.community_id = c.community_id AND cm.channel_id = c.id AND c.deleted_at IS NULL \
-         WHERE cm.community_id = $1 AND cm.channel_id = ANY($2) AND cm.pubkey = ANY($3) AND cm.removed_at IS NULL \
-           AND cm.role::text <> 'writer'",
+        concat!(
+            "SELECT cm.channel_id, cm.pubkey FROM channel_members cm \
+             JOIN channels c ON cm.community_id = c.community_id AND cm.channel_id = c.id AND c.deleted_at IS NULL \
+             WHERE cm.community_id = $1 AND cm.channel_id = ANY($2) AND cm.pubkey = ANY($3) AND ",
+            readable_member!("cm")
+        ),
     )
     .bind(community_id.as_uuid())
     .bind(channel_ids)
@@ -1815,18 +1826,19 @@ pub async fn get_member_channels_read_at(
     )
     .await?;
     let read_at = std::time::Instant::now();
-    let rows: Vec<(Uuid, String)> = sqlx::query_as(
+    let rows: Vec<(Uuid, String)> = sqlx::query_as(concat!(
         r#"
         SELECT c.id, c.channel_type::text
         FROM channels c
         WHERE c.community_id = $1 AND c.deleted_at IS NULL
           AND c.id = ANY(ARRAY(
             SELECT cm.channel_id FROM channel_members cm
-            WHERE cm.community_id = $1 AND cm.pubkey = $2 AND cm.removed_at IS NULL
-              AND cm.role::text <> 'writer'
+            WHERE cm.community_id = $1 AND cm.pubkey = $2 AND "#,
+        readable_member!("cm"),
+        r#"
           ))
-        "#,
-    )
+        "#
+    ))
     .bind(community_id.as_uuid())
     .bind(pubkey)
     .fetch_all(&mut *connection)
@@ -1973,23 +1985,27 @@ fn named_only_channels_sql(with_named: bool) -> String {
     let legacy_types = crate::store::channel::legacy_channel_type_sql("c.channel_type");
     // Built only from constants.
     let named_arm = if with_named {
-        "
+        concat!(
+            "
           UNION ALL
           SELECT c.id, c.channel_type::text AS channel_type,
                  EXISTS (
                    SELECT 1 FROM channel_members cm
                    WHERE cm.community_id = c.community_id AND cm.channel_id = c.id
-                     AND cm.pubkey = $2 AND cm.removed_at IS NULL
-                     AND cm.role::text <> 'writer'
+                     AND cm.pubkey = $2 AND ",
+            readable_member!("cm"),
+            "
                  ) AS opt_in
           FROM channels c
           WHERE c.community_id = $1 AND c.id = ANY($3)
             AND c.visibility = 'open' AND c.unlisted AND c.deleted_at IS NULL"
+        )
     } else {
         ""
     };
     format!(
-        r#"
+        concat!(
+            r#"
         SELECT arms.id AS channel_id, arms.channel_type, bool_or(arms.opt_in) AS opt_in
         FROM (
           SELECT c.id, c.channel_type::text AS channel_type, TRUE AS opt_in
@@ -1997,8 +2013,9 @@ fn named_only_channels_sql(with_named: bool) -> String {
           WHERE c.community_id = $1
             AND c.id = ANY(ARRAY(
               SELECT cm.channel_id FROM channel_members cm
-              WHERE cm.community_id = $1 AND cm.pubkey = $2 AND cm.removed_at IS NULL
-                AND cm.role::text <> 'writer'
+              WHERE cm.community_id = $1 AND cm.pubkey = $2 AND "#,
+            readable_member!("cm"),
+            r#"
             ))
             AND c.deleted_at IS NULL AND NOT {legacy_types}
           UNION ALL
@@ -2008,7 +2025,10 @@ fn named_only_channels_sql(with_named: bool) -> String {
             AND c.deleted_at IS NULL AND NOT {legacy_types}{named_arm}
         ) arms
         GROUP BY arms.id, arms.channel_type
-        "#,
+        "#
+        ),
+        legacy_types = legacy_types,
+        named_arm = named_arm,
     )
 }
 
@@ -2307,7 +2327,8 @@ pub async fn get_accessible_channels(
 
     // scope-lint: manual: channels WHERE c.community_id = $1; cm joined on community_id
     let base = format!(
-        r#"
+        concat!(
+            r#"
         SELECT c.id, c.name, c.channel_type::text AS channel_type,
                c.visibility::text AS visibility, c.description, c.canvas,
                c.created_by, c.created_at, c.updated_at, c.archived_at, c.deleted_at,
@@ -2318,13 +2339,16 @@ pub async fn get_accessible_channels(
                (cm.channel_id IS NOT NULL) AS is_member
         FROM channels c
         LEFT JOIN channel_members cm
-            ON c.community_id = cm.community_id AND c.id = cm.channel_id AND cm.pubkey = $2 AND cm.removed_at IS NULL
-               AND cm.role::text <> 'writer'
+            ON c.community_id = cm.community_id AND c.id = cm.channel_id AND cm.pubkey = $2 AND "#,
+            readable_member!("cm"),
+            r#"
         WHERE c.community_id = $1 AND c.deleted_at IS NULL
           {membership_clause}
           AND (c.channel_type != 'dm' OR cm.hidden_at IS NULL)
           AND {legacy_types}
-    "#,
+    "#
+        ),
+        membership_clause = membership_clause,
         legacy_types = crate::store::channel::legacy_channel_type_sql("c.channel_type"),
     );
 
@@ -4303,7 +4327,8 @@ mod postgres_tests {
     /// channel, while an open channel stays readable to it as to anyone. Only
     /// an owner or admin grants it, and it may leave but not remove others.
     ///
-    /// Mutation: drop `AND cm.role::text <> 'writer'` from any read helper
+    /// Mutation: drop the role comparison from `readable_member!` (or stop a
+    /// read helper using it) in any read helper
     /// (`is_member`, `membership_pairs`, `get_accessible_channel_ids`,
     /// `get_member_channels_read_at`, `get_accessible_channels`) and the
     /// matching assertion fails.

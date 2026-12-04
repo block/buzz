@@ -28,8 +28,9 @@
 //! which roles it means, for example `role <> 'writer'`. A statement that
 //! wants every member, writers included (rosters, write authority, DMs,
 //! counts), carries `// scope-lint: roster: <reason>` instead. The rule
-//! sees static SQL only; dynamic SQL is checked by hand under its `manual`
-//! comment.
+//! sees static SQL only, with a call to a crate macro (such as `buzz-db`'s
+//! `readable_member!`) expanded in a `concat!`; dynamic SQL is checked by
+//! hand under its `manual` comment.
 //!
 //! A comment covers the rest of the block it sits in, or the next item when
 //! it sits outside any block. Inside a block or above a function, a

@@ -566,11 +566,16 @@ A `writer` member may post in a channel but not read it, and its row is an
 active `channel_members` row like any other. So a statement that reads active
 membership (`removed_at IS NULL`) MUST also compare `role` in the same
 subquery or `UNION` arm, for example `role <> 'writer'` for read access;
-`role` in a SELECT list does not count. A statement that means every member,
+`role` in a SELECT list does not count. Read-access queries in `buzz-db` do not
+spell that predicate: they join `readable_member!("<alias>")` (defined in
+`crates/buzz-db/src/lib.rs`) into their SQL with `concat!`, so the definition of
+a readable member lives in one place, and a new read-access query MUST use it.
+The lint expands a call to a crate `macro_rules!` macro whose arms take no
+argument or one literal, so it checks the expanded text of static SQL. A statement that means every member,
 writers included (rosters, removals, write authority, DMs, which refuse
 writers), carries `// scope-lint: roster: <reason>` instead. The same
 `just scope-lint-check` checks this for static SQL; check dynamic SQL by hand
-under its `manual` comment.
+under its `manual` comment, joining the same macro into it.
 
 ## Review checklist
 

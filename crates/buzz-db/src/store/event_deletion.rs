@@ -82,7 +82,6 @@ pub(crate) async fn is_nip_rs_event(
     d_tag: &str,
     tags: &serde_json::Value,
 ) -> Result<bool> {
-    // scope-lint: manual: reads no table; evaluates the predicate on one bound row of values
     if kind != 30078 {
         return Ok(false);
     }
@@ -185,7 +184,6 @@ pub(crate) async fn remove_coordinate_versions_in_tx(
     created_at_or_before: DateTime<Utc>,
     removal: CoordinateRemoval,
 ) -> Result<bool> {
-    // scope-lint: manual: both statements bind community_id = $1; mention rows too
     let community_id = tx.community();
     let purged = if may_be_retention_free(kind) {
         purge_retention_free_events(
@@ -225,7 +223,6 @@ pub(crate) async fn remove_coordinate_versions_in_tx(
         .await?
         .rows_affected() as i64,
         CoordinateRemoval::Supersede => {
-            // scope-lint: manual: the UPDATE and the mention DELETE both bind community_id = $1; the macro tests the row only
             sqlx::query_scalar(concat!(
                 "WITH superseded AS ( \
                      UPDATE events SET deleted_at = NOW() \
@@ -283,7 +280,6 @@ macro_rules! purge_retention_free_sql {
 // partition selected by `created_at` is locked.
 const SELECT_KNOWN_EVENT_SQL: &str = "SELECT kind, channel_id, created_at FROM events \
      WHERE community_id = $1 AND id = $2 AND created_at = $3";
-// scope-lint: manual: UPDATE events WHERE community_id = $1; predicate reads only that row
 const SOFT_DELETE_KNOWN_EVENT_SQL: &str = concat!(
     "UPDATE events SET deleted_at = NOW() \
      WHERE community_id = $1 AND id = $2 AND created_at = $3 \

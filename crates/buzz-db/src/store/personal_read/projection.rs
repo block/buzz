@@ -99,12 +99,14 @@ impl Db {
         // holds no top-level message. Thread replies are never the timeline's
         // latest: a timeline mark cannot use one as its anchor.
         // `replace`, not `format!`: the SQL has regex braces.
-        let sql = r#"WITH roster AS MATERIALIZED (
+        let sql = concat!(
+            r#"WITH roster AS MATERIALIZED (
                 SELECT c.id,c.channel_type::text AS channel_type
                 FROM channel_members cm JOIN channels c
                     ON c.community_id=cm.community_id AND c.id=cm.channel_id
-                WHERE cm.community_id=$1 AND cm.pubkey=$2 AND cm.removed_at IS NULL
-                    AND cm.role::text <> 'writer'
+                WHERE cm.community_id=$1 AND cm.pubkey=$2 AND "#,
+            readable_member!("cm"),
+            r#"
                     AND c.deleted_at IS NULL AND ($3::uuid IS NULL OR c.id>$3)
                     AND ($9::uuid[] IS NULL OR c.id=ANY($9))
                     -- Other channel types only when the request names them.
@@ -198,7 +200,8 @@ impl Db {
                     (SELECT jsonb_agg(to_jsonb(grouped)) FROM grouped) AS evidence
                 FROM threaded
              ) e ON true ORDER BY r.id"#
-            .replace(
+        )
+        .replace(
                 "{legacy_types}",
                 &crate::store::channel::legacy_channel_type_sql("c.channel_type"),
             );

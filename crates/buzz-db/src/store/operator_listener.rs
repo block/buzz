@@ -287,7 +287,7 @@ pub async fn load_deliverable_event(
     admission: DeliveryAdmission,
 ) -> Result<Option<StoredEvent>> {
     let mut connection = acquire_maintenance_writer(pool).await?;
-    let row = sqlx::query(
+    let row = sqlx::query(concat!(
         "WITH principals AS ( \
              SELECT $2::bytea AS pubkey \
              UNION ALL \
@@ -321,9 +321,10 @@ pub async fn load_deliverable_event(
                  AND (c.visibility = 'open' OR EXISTS ( \
                      SELECT 1 FROM channel_members m \
                      WHERE m.community_id = c.community_id AND m.channel_id = c.id \
-                       AND m.pubkey = r.target_pubkey AND m.removed_at IS NULL \
-                       AND m.role::text <> 'writer'))))",
-    )
+                       AND m.pubkey = r.target_pubkey AND ",
+        readable_member!("m"),
+        "))))"
+    ))
     .bind(&delivery.listener_pubkey)
     .bind(&delivery.target_pubkey)
     .bind(delivery.community.as_uuid())

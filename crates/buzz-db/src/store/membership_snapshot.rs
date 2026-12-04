@@ -47,7 +47,8 @@ pub struct MembershipSnapshot {
 // Probe two rows so an accidental loss of the tenant/key predicate cannot hide
 // a duplicate behind LIMIT 1: strict ID validation below then fails closed.
 // The outer probe counts AFTER type/deletion filters.
-const SNAPSHOT_SQL: &str = "SELECT cm.channel_id AS id, cm.role::text AS role,
+const SNAPSHOT_SQL: &str = concat!(
+    "SELECT cm.channel_id AS id, cm.role::text AS role,
     c.channel_type, c.visibility, c.archived
     FROM channel_members cm
     CROSS JOIN LATERAL (
@@ -59,9 +60,11 @@ const SNAPSHOT_SQL: &str = "SELECT cm.channel_id AS id, cm.role::text AS role,
           AND c.deleted_at IS NULL AND c.channel_type = ANY($3::text[]::channel_type[])
         LIMIT 2
     ) c
-    WHERE cm.community_id = $1 AND cm.pubkey = $2 AND cm.removed_at IS NULL
-      AND cm.role::text <> 'writer'
-    ORDER BY cm.channel_id LIMIT $4";
+    WHERE cm.community_id = $1 AND cm.pubkey = $2 AND ",
+    readable_member!("cm"),
+    "
+    ORDER BY cm.channel_id LIMIT $4"
+);
 
 /// Validate the explicit type scope without silently dropping unknown types.
 pub fn valid_types(types: &[String]) -> bool {

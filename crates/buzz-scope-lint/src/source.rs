@@ -26,9 +26,15 @@
 //! is found too. Any other argument
 //! (a function call, a field, a parameter) is a dynamic site.
 //!
-//! A `concat!` of string literals is one text, checked as a whole. A
-//! `concat!` with any other part is a dynamic site when it is the text of a
-//! `sqlx` query call or its first part looks like SQL.
+//! A `concat!` of string literals is one text, checked as a whole. A part
+//! may also call a `macro_rules!` macro of the crate that expands to string
+//! text: its arms take no argument or one literal (`$x:literal`), and each
+//! body is a literal or a `concat!` of literals and that parameter. The walk
+//! expands such a call itself, so `buzz-db` can share one SQL predicate
+//! across its static queries. A macro defined twice, or with any other arm
+//! shape, is not expanded. A `concat!` with any other part is a dynamic site
+//! when it is the text of a `sqlx` query call or its first part looks like
+//! SQL.
 //!
 //! A function whose first statement is `scope.fleet_key()?;`, on a parameter
 //! of type `Scope` and with no attributes, has declared `Scope::Fleet` work,
@@ -136,9 +142,17 @@ pub struct Scan {
     pub errors: Vec<String>,
 }
 
-/// Walks the crate whose `src/lib.rs` is at `lib`.
+/// Walks the crate whose `src/lib.rs` is at `lib`. A first walk collects its
+/// `macro_rules!` definitions, wherever they sit; the second expands the calls
+/// to them in `concat!` parts.
 pub fn scan(lib: &Path) -> Scan {
+    let (_, macros) = walk(lib, &Macros::new());
+    walk(lib, &macros).0
+}
+
+fn walk(lib: &Path, known: &Macros) -> (Scan, Macros) {
     let mut scan = Scan::default();
+    let mut macros = Macros::new();
     let mut queue = vec![(lib.to_path_buf(), module_dir(lib))];
     let mut seen = BTreeSet::new();
     let mut executed = BTreeSet::new();
@@ -181,6 +195,8 @@ pub fn scan(lib: &Path) -> Scan {
             resolved: BTreeSet::new(),
             opaque: BTreeSet::new(),
             unresolved: Vec::new(),
+            known: known.clone(),
+            macros: Macros::new(),
         };
         walker.visit_file(&parsed);
         scan.annotations
@@ -193,6 +209,9 @@ pub fn scan(lib: &Path) -> Scan {
         resolved.extend(walker.resolved);
         opaque.extend(walker.opaque);
         unresolved.extend(walker.unresolved);
+        for (name, arms) in walker.macros {
+            define_macro(&mut macros, name, arms);
+        }
     }
     // A const that a sqlx call sends is SQL, even when its text does not
     // look like it.
@@ -210,7 +229,7 @@ pub fn scan(lib: &Path) -> Scan {
     }
     scan.sites
         .sort_by(|a, b| (&a.file, a.line).cmp(&(&b.file, b.line)));
-    scan
+    (scan, macros)
 }
 
 /// Where `mod x;` declared in `file` looks for `x.rs` and `x/mod.rs`.
@@ -268,6 +287,10 @@ struct Walker {
     /// Names a `sqlx` query call sends that are not bound in the function,
     /// with the dynamic site each is unless it names a resolved const.
     unresolved: Vec<(String, Site)>,
+    /// The macros an earlier walk of the crate found, for `concat!` parts.
+    known: Macros,
+    /// The macros this file defines.
+    macros: Macros,
 }
 
 /// What the lint knows about the function it is in.
@@ -398,7 +421,7 @@ impl Walker {
                 ..
             }) => Some(vec![(text.span(), text.value())]),
             Expr::Macro(mac) if mac.mac.path.is_ident("concat") => {
-                match concat_text(mac.mac.tokens.clone()) {
+                match concat_text(mac.mac.tokens.clone(), &self.known) {
                     Concat::Text(text) => Some(vec![(syn::spanned::Spanned::span(&mac.mac), text)]),
                     Concat::Mixed(_) => None,
                 }
@@ -484,7 +507,7 @@ impl Walker {
         if self.fragment > 0 && !executed {
             return;
         }
-        match concat_text(tokens) {
+        match concat_text(tokens, &self.known) {
             Concat::Text(text) if executed => self.site(span, SiteKind::Sql(text)),
             Concat::Text(text) => self.literal(span, text),
             Concat::Mixed(first) => {
@@ -516,7 +539,7 @@ impl Walker {
             None => match expr {
                 // The walk reports a mixed `concat!` that looks like SQL.
                 Expr::Macro(mac) if mac.mac.path.is_ident("concat") => {
-                    match concat_text(mac.mac.tokens.clone()) {
+                    match concat_text(mac.mac.tokens.clone(), &self.known) {
                         Concat::Mixed(first) if !first.as_deref().is_some_and(is_sql) => {
                             let span = syn::spanned::Spanned::span(&mac.mac);
                             vec![self.make_site(
@@ -805,6 +828,14 @@ impl<'ast> Visit<'ast> for Walker {
         self.literal(literal.span(), literal.value());
     }
 
+    fn visit_item_macro(&mut self, item: &'ast syn::ItemMacro) {
+        if let (true, Some(name)) = (item.mac.path.is_ident("macro_rules"), &item.ident) {
+            let arms = macro_arms(item.mac.tokens.clone()).unwrap_or_default();
+            define_macro(&mut self.macros, name.to_string(), arms);
+        }
+        visit::visit_item_macro(self, item);
+    }
+
     fn visit_macro(&mut self, mac: &'ast Macro) {
         if mac.path.is_ident("concat") {
             let span = syn::spanned::Spanned::span(mac);
@@ -1067,10 +1098,123 @@ enum Concat {
     Mixed(Option<String>),
 }
 
+/// The arms of a `macro_rules!` item the lint can expand: its parameter name,
+/// if the arm takes one literal, and its body.
+#[derive(Clone)]
+pub struct MacroArm {
+    param: Option<String>,
+    body: TokenStream,
+}
+
+/// The expandable `macro_rules!` items of a crate, by name. A name defined
+/// twice has no arms, so a call to it is not expanded.
+pub type Macros = HashMap<String, Vec<MacroArm>>;
+
+fn define_macro(macros: &mut Macros, name: String, arms: Vec<MacroArm>) {
+    match macros.entry(name) {
+        std::collections::hash_map::Entry::Vacant(slot) => {
+            slot.insert(arms);
+        }
+        std::collections::hash_map::Entry::Occupied(mut slot) => slot.get_mut().clear(),
+    }
+}
+
+/// Reads `macro_rules!` arms of the form `() => { body }` and
+/// `($x:literal) => { body }`; any other shape makes the whole macro
+/// unexpandable.
+fn macro_arms(tokens: TokenStream) -> Option<Vec<MacroArm>> {
+    let tokens: Vec<TokenTree> = tokens.into_iter().collect();
+    let mut arms = Vec::new();
+    for arm in tokens
+        .split(|token| matches!(token, TokenTree::Punct(punct) if punct.as_char() == ';'))
+        .filter(|arm| !arm.is_empty())
+    {
+        let [TokenTree::Group(pattern), TokenTree::Punct(eq), TokenTree::Punct(gt), TokenTree::Group(body)] =
+            arm
+        else {
+            return None;
+        };
+        if eq.as_char() != '=' || gt.as_char() != '>' {
+            return None;
+        }
+        let pattern: Vec<TokenTree> = pattern.stream().into_iter().collect();
+        let param = match pattern.as_slice() {
+            [] => None,
+            [TokenTree::Punct(dollar), TokenTree::Ident(name), TokenTree::Punct(colon), TokenTree::Ident(kind)]
+                if dollar.as_char() == '$' && colon.as_char() == ':' && kind == "literal" =>
+            {
+                Some(name.to_string())
+            }
+            _ => return None,
+        };
+        arms.push(MacroArm {
+            param,
+            body: body.stream(),
+        });
+    }
+    Some(arms)
+}
+
+/// `body` with each `$param` replaced by `with`.
+fn substitute(body: TokenStream, param: &str, with: &TokenTree) -> TokenStream {
+    let tokens: Vec<TokenTree> = body.into_iter().collect();
+    let mut out = Vec::new();
+    let mut index = 0;
+    while index < tokens.len() {
+        match (&tokens[index], tokens.get(index + 1)) {
+            (TokenTree::Punct(dollar), Some(TokenTree::Ident(name)))
+                if dollar.as_char() == '$' && name == param =>
+            {
+                out.push(with.clone());
+                index += 1;
+            }
+            (TokenTree::Group(group), _) => {
+                let inner = substitute(group.stream(), param, with);
+                let mut replaced = proc_macro2::Group::new(group.delimiter(), inner);
+                replaced.set_span(group.span());
+                out.push(TokenTree::Group(replaced));
+            }
+            (token, _) => out.push(token.clone()),
+        }
+        index += 1;
+    }
+    out.into_iter().collect()
+}
+
+/// The text of the call `name!(call)` when the crate defines `name` with an
+/// arm that takes this argument and expands to a literal or a `concat!` of
+/// static text.
+fn expand_macro(macros: &Macros, name: &str, call: TokenStream) -> Option<String> {
+    let call: Vec<TokenTree> = call.into_iter().collect();
+    let arm = macros.get(name)?.iter().find(|arm| {
+        matches!(
+            (&arm.param, call.as_slice()),
+            (None, []) | (Some(_), [TokenTree::Literal(_)])
+        )
+    })?;
+    let body = match (&arm.param, call.first()) {
+        (Some(param), Some(argument)) => substitute(arm.body.clone(), param, argument),
+        _ => arm.body.clone(),
+    };
+    match syn::parse2::<Expr>(body).ok()? {
+        Expr::Lit(syn::ExprLit {
+            lit: syn::Lit::Str(text),
+            ..
+        }) => Some(text.value()),
+        Expr::Macro(mac) if mac.mac.path.is_ident("concat") => {
+            match concat_text(mac.mac.tokens, macros) {
+                Concat::Text(text) => Some(text),
+                Concat::Mixed(_) => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 /// Reads the arguments of a `concat!`. Arguments that do not parse as
 /// expressions (a `macro_rules!` body with `$` parameters) are mixed, led by
 /// their first string literal.
-fn concat_text(tokens: TokenStream) -> Concat {
+fn concat_text(tokens: TokenStream, macros: &Macros) -> Concat {
     use syn::parse::Parser as _;
     let parsed = syn::punctuated::Punctuated::<Expr, syn::Token![,]>::parse_terminated
         .parse2(tokens.clone())
@@ -1091,6 +1235,10 @@ fn concat_text(tokens: TokenStream) -> Concat {
             lit: syn::Lit::Str(text),
             ..
         }) => Some(text.value()),
+        Expr::Macro(call) => {
+            let name = call.mac.path.segments.last()?.ident.to_string();
+            expand_macro(macros, &name, call.mac.tokens.clone())
+        }
         _ => None,
     };
     let texts: Vec<Option<String>> = parts.iter().map(text).collect();
@@ -1553,6 +1701,53 @@ mod tests {
                 (5, "SELECT id FROM events".to_owned()),
                 (6, "concat! with a part that is not a literal".to_owned()),
                 (11, "concat! with a part that is not a literal".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn calls_to_crate_macros_expand_inside_concat() {
+        let source = [
+            "fn f() {",
+            "    let _ = sqlx::query(concat!(\"SELECT 1 FROM channel_members cm WHERE \", readable!(\"cm\"), \" LIMIT 1\"));",
+            "    let _ = sqlx::query(concat!(\"SELECT 1 FROM t WHERE \", fixed!(), \";\"));",
+            "    let _ = sqlx::query(concat!(\"SELECT 1 FROM t WHERE \", twice!()));",
+            "    let _ = sqlx::query(concat!(\"SELECT 1 FROM t WHERE \", other!(1 + 2)));",
+            "    let _ = sqlx::query(concat!(\"SELECT 1 FROM t WHERE \", unknown!()));",
+            "}",
+            "macro_rules! readable {",
+            "    ($a:literal) => { concat!($a, \".removed_at IS NULL AND \", $a, \".role::text <> 'writer'\") };",
+            "}",
+            "macro_rules! fixed { () => { \"x = 1\" }; }",
+            "macro_rules! twice { () => { \"a\" }; }",
+            "macro_rules! twice { () => { \"b\" }; }",
+            "macro_rules! other { ($t:tt) => { \"c\" }; }",
+        ]
+        .join("\n");
+        let tree = Tree::new("macros", &[("src/lib.rs", &source)]);
+        let scan = tree.scan();
+        assert!(scan.errors.is_empty(), "{:?}", scan.errors);
+        let sites: Vec<(usize, SiteKind)> = scan
+            .sites
+            .iter()
+            .map(|site| (site.line, site.kind.clone()))
+            .collect();
+        let mixed = SiteKind::Dynamic("concat! with a part that is not a literal");
+        assert_eq!(
+            sites,
+            [
+                (
+                    2,
+                    SiteKind::Sql(
+                        "SELECT 1 FROM channel_members cm WHERE cm.removed_at IS NULL AND \
+                         cm.role::text <> 'writer' LIMIT 1"
+                            .to_owned()
+                    )
+                ),
+                (3, SiteKind::Sql("SELECT 1 FROM t WHERE x = 1;".to_owned())),
+                (4, mixed.clone()),
+                (5, mixed.clone()),
+                (6, mixed),
             ]
         );
     }
