@@ -369,7 +369,9 @@ class _SliverChannelsList extends HookConsumerWidget {
             attentionChannelIds.contains(id);
         final section =
             targets[id]?.section ??
-            (isUnread ? MessagesActivitySection.unread : null);
+            (isUnread && !mutedChannelIds.contains(id)
+                ? MessagesActivitySection.unread
+                : null);
         if (section == null) continue;
         (activityGroups[section] ??= []).add(channel);
         promotedIds.add(id);
@@ -384,10 +386,6 @@ class _SliverChannelsList extends HookConsumerWidget {
           return time == 0 ? a.id.compareTo(b.id) : time;
         });
       }
-      for (final rows in buckets.values) {
-        rows.removeWhere((channel) => promotedIds.contains(channel.id));
-      }
-      dmChannels.removeWhere((channel) => promotedIds.contains(channel.id));
     }
 
     final liveSectionIds = [for (final s in layout.sections) s.id];
@@ -418,6 +416,11 @@ class _SliverChannelsList extends HookConsumerWidget {
     }
 
     bool visible(String group, Channel channel) {
+      if (display.messages &&
+          (promotedIds.contains(channel.id) ||
+              mutedChannelIds.contains(channel.id))) {
+        return false;
+      }
       final evidence = activity[channel.id];
       return channelMatchesFilter(
         mode: display.modeFor(filters?.store, group),
@@ -652,7 +655,10 @@ class _SliverChannelsList extends HookConsumerWidget {
         : ref.watch(channelPinsProvider).store.channels;
     final pins = [...soloChannels, ...visibleChannels]
         .where(
-          (c) => pinned?[c.id]?.enabled == true && !promotedIds.contains(c.id),
+          (c) =>
+              pinned?[c.id]?.enabled == true &&
+              !promotedIds.contains(c.id) &&
+              (!display.messages || !mutedChannelIds.contains(c.id)),
         )
         .toList();
     final pinsCard = soloSliver != null && pins.isNotEmpty
@@ -712,7 +718,6 @@ class _SliverChannelsList extends HookConsumerWidget {
     for (final key in resolveMobileSectionOrder(keys, saved)) {
       final section = sectionFor(key);
       if (section == null && key != 'starred') continue;
-      // A bucket can become empty when all its rows move to activity.
       if (section != null && buckets[key]?.isEmpty != true) {
         sections.add(section);
       }

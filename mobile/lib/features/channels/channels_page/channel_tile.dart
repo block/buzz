@@ -274,6 +274,7 @@ class _ChannelTile extends ConsumerWidget {
     showChannelActionsSheet(
       context: context,
       channel: channel,
+      showDmReadAction: MessagesSectionOptions.active(context),
       // Mark read also clears the dot: the channel mark reads every reply.
       isUnread: isUnread || hasAttention || hasActivityTarget,
       sectionId: sectionId,

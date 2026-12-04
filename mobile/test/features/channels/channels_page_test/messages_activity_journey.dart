@@ -21,6 +21,7 @@ void _messagesActivityJourney(
     tester.view.physicalSize = const Size(800, 900);
     addTearDown(tester.view.reset);
     final stepper = ConversationStepperSlot();
+    final mutes = _FakeChannelMutesNotifier();
     final general = testChannels.first;
     final threadOnly = Channel(
       id: 'threads-channel',
@@ -120,6 +121,7 @@ void _messagesActivityJourney(
         conversationStepper: stepper,
         overrides: [
           mobileSectionOrderKeyProvider.overrideWithValue('test'),
+          channelMutesProvider.overrideWith(() => mutes),
           channelsProvider.overrideWith(
             () => _FakeNotifier(
               [general, threadOnly, dm, solo],
@@ -148,9 +150,9 @@ void _messagesActivityJourney(
     double headingY(String label) => tester.getTopLeft(find.text(label)).dy;
     expect(headingY('Mentions'), lessThan(headingY('Threads')));
     expect(headingY('Threads'), lessThan(headingY('Unread')));
-    expect(find.text('Team'), findsNothing);
-    expect(find.text('Direct messages'), findsNothing);
-    expect(find.text('Solo'), findsNothing);
+    expect(find.text('Team'), findsOneWidget);
+    expect(find.text('Direct messages'), findsOneWidget);
+    expect(find.text('Solo'), findsOneWidget);
     expect(find.text('general'), findsOneWidget);
     expect(find.text(solo.name), findsOneWidget);
     expect(find.byKey(ValueKey(dm.id)), findsOneWidget);
@@ -198,6 +200,9 @@ void _messagesActivityJourney(
     expect(stepper.step!(forward: true, unreadOnly: true), isTrue);
     expectDestination(threadOnly, otherReply.id, null);
 
+    mutes.setMute(muted: true, relayMuted: true);
+    await tester.pumpAndSettle();
+    expect(find.text('Mentions'), findsOneWidget);
     read.markContextRead(msgContextKey(latestMention.id), now);
     await tester.pumpAndSettle();
     await tester.tap(find.text('general'));
@@ -209,7 +214,21 @@ void _messagesActivityJourney(
     await tester.tap(find.text('general'));
     expectDestination(general, generalReply.id, threadIdParent);
 
-    read.markContextRead(threadActivityContextKey(threadIdRoot), now);
+    await tester.longPress(find.text('general'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Mark read'));
+    await tester.pumpAndSettle();
+    expect(read.markedContexts[general.id], generalReply.createdAt);
+    expect(find.text('general'), findsNothing);
+    final seeAllTeam = find.bySemanticsLabel('See all Team');
+    await tester.ensureVisible(seeAllTeam);
+    await tester.tap(seeAllTeam);
+    await tester.pumpAndSettle();
+    expect(find.text('general'), findsOneWidget);
+    expect(find.text('team-updates'), findsOneWidget);
+    Navigator.of(tester.element(find.text('general'))).pop();
+    await tester.pumpAndSettle();
+    mutes.setMute(muted: false, relayMuted: false);
     await tester.pumpAndSettle();
     expect(find.text('Team'), findsOneWidget);
     expect(find.text('general'), findsOneWidget);

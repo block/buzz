@@ -1,4 +1,5 @@
 import '../channel_sections/section_show_more.dart';
+import '../channel_mutes/channel_mutes_provider.dart';
 import '../channel_stars/channel_stars_provider.dart';
 import '../../../shared/widgets/native_conversation_menu.dart';
 
@@ -489,11 +490,16 @@ class _SoloFilterSection extends HookConsumerWidget {
     final targets = display.messages
         ? ref.watch(messagesActivityTargetsProvider)
         : const <String, MessagesActivityTarget>{};
+    final mutes = display.messages
+        ? ref.watch(channelMutesProvider).store.channels
+        : null;
     final sectionChats = chats
         .where(
           (c) =>
               !display.messages ||
-              !(unread.contains(c.id) || targets.containsKey(c.id)),
+              !(unread.contains(c.id) ||
+                  targets.containsKey(c.id) ||
+                  mutes?[c.id]?.muted == true),
         )
         .toList();
     final orderedChats =
@@ -546,21 +552,15 @@ class _SoloFilterSection extends HookConsumerWidget {
       );
     }
 
-    if (rows.length < orderedChats.length) {
+    if (rows.length < chats.length) {
       rows.add(
         SectionShowMore(
           leadingInset: MessagesSectionOptions.leadingInset(context),
           buildRow: row,
           title: label,
-          channels: orderedChats,
+          channels: sortChannelsForList(chats.toList(), sortMode),
           buildDetail: buildDetail,
           liveContent: (routeRef) {
-            final targets = display.messages
-                ? routeRef.watch(messagesActivityTargetsProvider)
-                : const <String, MessagesActivityTarget>{};
-            final unread = display.messages
-                ? routeRef.watch(meUnreadChannelIdsProvider)
-                : const <String>{};
             final organization = routeRef.watch(meGroupsProvider).value;
             final layout = routeRef.watch(sidebarLayoutProvider);
             final list =
@@ -581,11 +581,7 @@ class _SoloFilterSection extends HookConsumerWidget {
               title: label,
               channels: sortChannelsForList(
                 list.where((c) {
-                  if (!c.isMember ||
-                      c.isArchived ||
-                      !c.isSoloChat(legacy) ||
-                      targets.containsKey(c.id) ||
-                      unread.contains(c.id)) {
+                  if (!c.isMember || c.isArchived || !c.isSoloChat(legacy)) {
                     return false;
                   }
                   if (group == 'solo') {
@@ -611,9 +607,6 @@ class _SoloFilterSection extends HookConsumerWidget {
           },
         ),
       );
-    }
-    if (sectionChats.isEmpty && chats.isNotEmpty) {
-      return const SliverToBoxAdapter();
     }
     return MeSection(
       compactHeaderGap: MessagesSectionOptions.active(context),

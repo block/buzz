@@ -413,7 +413,8 @@ void main() {
           FontWeight.w600,
         );
         expect(find.bySemanticsLabel('solo, unread'), findsOneWidget);
-        expect(find.text('Project'), findsNothing);
+        expect(find.text('Project'), findsOneWidget);
+        expect(find.bySemanticsLabel('See all Project'), findsOneWidget);
         await tester.tap(find.text('Unread'));
         await tester.pumpAndSettle();
         expect(find.text('solo').hitTestable(), findsNothing);

@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 
 import '../../../shared/read_state/read_state_format.dart';
@@ -30,71 +31,84 @@ typedef MessagesActivityTarget = ({
   int at,
 });
 
-/// Picks one unread target per channel. Mentions win over thread replies,
-/// and the newest event wins within the same section.
-final messagesActivityTargetsProvider =
-    Provider.autoDispose<Map<String, MessagesActivityTarget>>((ref) {
-      final read = ref.watch(readStateProvider);
-      if (!read.isReady) return const {};
+final messagesActivityItemsProvider = Provider.autoDispose((ref) {
+  return ref.watch(activityProvider.select((feed) => feed.asData == null))
+      ? ref.watch(observedInboxItemsProvider)
+      : ref.watch(inboxItemsProvider);
+});
 
-      final local = ref.watch(inboxLocalStateProvider);
-      // A loading feed can retain the previous community's rows. The observed
-      // events already belong to the current community and work offline.
-      final items =
-          ref.watch(activityProvider.select((feed) => feed.asData == null))
-          ? ref.watch(observedInboxItemsProvider)
-          : ref.watch(inboxItemsProvider);
-      final targets = <String, MessagesActivityTarget>{};
-      for (final row in items) {
-        late final rawReadAt = inboxItemReadAt(
-          row,
-          markerOf: (id) => read.contexts[id],
-        );
-        // The inbox includes its representative event in groupItems.
-        for (final event in row.groupItems) {
-          final channelId = event.channelId;
-          if (channelId == null ||
-              (event.kind != EventKind.streamMessage &&
-                  event.kind != EventKind.streamMessageV2)) {
-            continue;
-          }
-          final section = switch (event.category) {
-            'mention' => MessagesActivitySection.mentions,
-            'activity'
-                when isThreadReply(event.tags) ||
-                    isChannelSentReply(event.tags) =>
-              MessagesActivitySection.threads,
-            _ => null,
-          };
-          if (section == null) continue;
-          final baseline = local.unreadBaselines[event.id];
-          if (!read.isForcedUnread(msgContextKey(event.id)) &&
-              isInboxEventRead(event, markerOf: read.effectiveTimestamp) &&
-              (baseline == null || rawReadAt > baseline)) {
-            continue;
-          }
-          final previous = targets[channelId];
-          if (previous != null) {
-            final priority = section.index.compareTo(previous.section.index);
-            if (priority > 0) continue;
-            if (priority == 0) {
-              if (event.createdAt < previous.at) continue;
-              if (event.createdAt == previous.at &&
-                  event.id.compareTo(previous.messageId) >= 0) {
-                continue;
-              }
+final messagesActivityTargetsProvider =
+    NotifierProvider.autoDispose<
+      _MessagesActivityTargets,
+      Map<String, MessagesActivityTarget>
+    >(_MessagesActivityTargets.new);
+
+class _MessagesActivityTargets
+    extends Notifier<Map<String, MessagesActivityTarget>> {
+  @override
+  bool updateShouldNotify(
+    Map<String, MessagesActivityTarget> previous,
+    Map<String, MessagesActivityTarget> next,
+  ) => !mapEquals(previous, next);
+
+  @override
+  Map<String, MessagesActivityTarget> build() {
+    final read = ref.watch(readStateProvider);
+    if (!read.isReady) return const {};
+    final local = ref.watch(inboxLocalStateProvider);
+    final items = ref.watch(messagesActivityItemsProvider);
+    final targets = <String, MessagesActivityTarget>{};
+    for (final row in items) {
+      late final rawReadAt = inboxItemReadAt(
+        row,
+        markerOf: (id) => read.contexts[id],
+      );
+      // The inbox includes its representative event in groupItems.
+      for (final event in row.groupItems) {
+        final channelId = event.channelId;
+        if (channelId == null ||
+            (event.kind != EventKind.streamMessage &&
+                event.kind != EventKind.streamMessageV2)) {
+          continue;
+        }
+        final section = switch (event.category) {
+          'mention' => MessagesActivitySection.mentions,
+          'activity'
+              when isThreadReply(event.tags) ||
+                  isChannelSentReply(event.tags) =>
+            MessagesActivitySection.threads,
+          _ => null,
+        };
+        if (section == null) continue;
+        final baseline = local.unreadBaselines[event.id];
+        if (!read.isForcedUnread(msgContextKey(event.id)) &&
+            isInboxEventRead(event, markerOf: read.effectiveTimestamp) &&
+            (baseline == null || rawReadAt > baseline)) {
+          continue;
+        }
+        final previous = targets[channelId];
+        if (previous != null) {
+          final priority = section.index.compareTo(previous.section.index);
+          if (priority > 0) continue;
+          if (priority == 0) {
+            if (event.createdAt < previous.at) continue;
+            if (event.createdAt == previous.at &&
+                event.id.compareTo(previous.messageId) >= 0) {
+              continue;
             }
           }
-          targets[channelId] = (
-            section: section,
-            messageId: event.id,
-            // Broadcast replies are visible in the channel's own timeline.
-            threadHeadId: isThreadReply(event.tags)
-                ? threadReferenceOf(event.tags).parentId
-                : null,
-            at: event.createdAt,
-          );
         }
+        targets[channelId] = (
+          section: section,
+          messageId: event.id,
+          // Broadcast replies are visible in the channel's own timeline.
+          threadHeadId: isThreadReply(event.tags)
+              ? threadReferenceOf(event.tags).parentId
+              : null,
+          at: event.createdAt,
+        );
       }
-      return targets;
-    });
+    }
+    return targets;
+  }
+}
