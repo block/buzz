@@ -709,6 +709,18 @@ pub async fn validate_admin_event(
     if kind != 9002 && channel.archived_at.is_some() && !is_self_departure(event) {
         return Err(anyhow::anyhow!("channel is archived"));
     }
+    // Leaving your note to self would leave its history with no reader.
+    // Refused here, before the event is stored, as well as under the
+    // membership lock in `remove_member_on`.
+    if channel.channel_type == "dm"
+        && is_self_departure(event)
+        && state
+            .db
+            .is_note_to_self(Scope::Channel(tenant.community(), channel_id), &actor_bytes)
+            .await?
+    {
+        return Err(anyhow::anyhow!(buzz_db::dm::NOTE_TO_SELF_DEPARTURE_REFUSAL));
+    }
     // A DM is identified by its people, so people join it only through
     // kind:41011, which keeps that identity in step. Anyone may leave, an
     // owner may remove their own agent, and any person may remove an agent:

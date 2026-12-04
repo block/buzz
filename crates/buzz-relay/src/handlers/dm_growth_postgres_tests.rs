@@ -30,8 +30,11 @@ async fn submit(
         // A unique tag so identical commands are distinct events.
         .chain([Tag::parse(["client", &Uuid::new_v4().to_string()]).expect("tag")])
         .collect();
+    // Keep a `p` tag naming the actor, as the SDK's DM builders do: a note to
+    // self names only its creator.
     let event = EventBuilder::new(Kind::Custom(kind), "")
         .tags(tags)
+        .allow_self_tagging()
         .sign_with_keys(actor)
         .expect("sign");
     ingest_event(state, tenant, event, http_auth(actor)).await
@@ -1810,6 +1813,224 @@ async fn only_people_ask_and_only_when_adding() {
         submit(&state, &tenant, &a, 41010, tags).await.map(|_| ()),
         "history",
     );
+}
+
+/// Naming only yourself opens your note-to-self DM: one member, found again by
+/// the same open, never anyone else's. No `p` tag at all is still refused.
+/// Mutation: keep the "at least 1 other participant" refusal → the open fails →
+/// RED; drop the creator check in `find_or_create_dm` → a DM of one stranger
+/// opens (see the buzz-db test) → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_person_can_open_a_dm_with_only_themselves() {
+    let state = state().await;
+    let tenant = community(&state, "dm-note-to-self").await;
+    let (a, b) = (Keys::generate(), Keys::generate());
+
+    let me = open(&state, &tenant, &a, &[&a])
+        .await
+        .expect("note to self");
+    assert_eq!(members(&state, &tenant, me).await, set_of(&[&a]));
+    assert_eq!(open(&state, &tenant, &a, &[&a]).await.expect("reopen"), me);
+    // The history tag finds the same DM.
+    assert_eq!(
+        open_with_history(&state, &tenant, &a, &[&a])
+            .await
+            .expect("reopen with history"),
+        me
+    );
+
+    // Nobody else's DM is it, and it is not a DM with anyone.
+    let theirs = open(&state, &tenant, &b, &[&b]).await.expect("b's own");
+    let pair = open(&state, &tenant, &a, &[&b]).await.expect("pair");
+    assert_ne!(theirs, me);
+    assert_ne!(pair, me);
+    assert_eq!(members(&state, &tenant, pair).await, set_of(&[&a, &b]));
+
+    // No `p` tag is not a note to self.
+    match open(&state, &tenant, &a, &[]).await {
+        Err(IngestError::Rejected(m)) => assert!(m.contains("at least 1 participant"), "{m}"),
+        other => panic!("an open naming no one must be refused, got {other:?}"),
+    }
+}
+
+/// A note to self never gains people in place: adding someone starts a DM of
+/// both and leaves the note alone, as it does for any DM of one person.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_note_to_self_never_gains_people() {
+    let state = state().await;
+    let tenant = community(&state, "dm-note-to-self-add").await;
+    let (a, b) = (Keys::generate(), Keys::generate());
+    let me = open(&state, &tenant, &a, &[&a])
+        .await
+        .expect("note to self");
+
+    for history in [true, false] {
+        let (target, _) = add(&state, &tenant, &a, me, &[&b], history)
+            .await
+            .expect("add a person");
+        assert_ne!(target, me, "history={history}");
+        assert_eq!(members(&state, &tenant, me).await, set_of(&[&a]));
+        assert_eq!(members(&state, &tenant, target).await, set_of(&[&a, &b]));
+    }
+}
+
+/// A note to self never gains an agent in place either: adding one opens the
+/// owner's DM with that agent, and the note keeps its one member.
+/// Mutation: let agents join a one-person DM that is a note to self → the note
+/// gains the agent → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_note_to_self_never_gains_agents() {
+    let state = state().await;
+    let tenant = community(&state, "dm-note-to-self-agent").await;
+    let (a, x) = (Keys::generate(), Keys::generate());
+    make_agent(&state, &tenant, &x, &a, "anyone").await;
+    let me = open(&state, &tenant, &a, &[&a])
+        .await
+        .expect("note to self");
+    let with_x = open(&state, &tenant, &a, &[&x])
+        .await
+        .expect("dm with agent");
+
+    let (target, _) = add(&state, &tenant, &a, me, &[&x], true)
+        .await
+        .expect("add agent");
+    assert_eq!(target, with_x);
+    assert_eq!(members(&state, &tenant, me).await, set_of(&[&a]));
+    assert_eq!(open(&state, &tenant, &a, &[&a]).await.expect("reopen"), me);
+}
+
+/// Adding only yourself to a DM of you and your agent does not make a note to
+/// self: the DM it would start is you alone, which only opening one makes.
+/// Mutation: drop the `fork_dm` refusal → the add lands in a new note → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn adding_yourself_never_starts_a_note_to_self() {
+    let state = state().await;
+    let tenant = community(&state, "dm-fork-not-a-note").await;
+    let (a, x) = (Keys::generate(), Keys::generate());
+    make_agent(&state, &tenant, &x, &a, "anyone").await;
+    let with_x = open(&state, &tenant, &a, &[&x])
+        .await
+        .expect("dm with agent");
+
+    rejected(
+        add(&state, &tenant, &a, with_x, &[&a], false).await,
+        "at least 2 participants",
+    );
+    assert_eq!(members(&state, &tenant, with_x).await, set_of(&[&a, &x]));
+}
+
+/// Post a message into `channel` as `actor`.
+async fn post(state: &Arc<AppState>, tenant: &TenantContext, actor: &Keys, channel: Uuid) {
+    let message = EventBuilder::new(Kind::Custom(9), "a saved note")
+        .tags([Tag::parse(["h", &channel.to_string()]).expect("tag")])
+        .sign_with_keys(actor)
+        .expect("sign");
+    let result = ingest_event(state, tenant, message, http_auth(actor))
+        .await
+        .expect("post");
+    assert!(result.accepted, "{}", result.message);
+}
+
+/// Leaving your note to self is refused: it would leave the note's history
+/// with no reader, and the next open would start an empty note. The refusal
+/// also holds under the membership lock, for a leave that got past validation.
+/// Mutations: drop the validation refusal → the leave is accepted → RED; drop
+/// the `remove_member_on` refusal → the direct removal succeeds → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_note_to_self_cannot_be_left() {
+    let state = state().await;
+    let tenant = community(&state, "dm-note-to-self-leave").await;
+    let a = Keys::generate();
+    let me = open(&state, &tenant, &a, &[&a])
+        .await
+        .expect("note to self");
+    post(&state, &tenant, &a, me).await;
+
+    rejected(
+        submit(
+            &state,
+            &tenant,
+            &a,
+            9022,
+            vec![vec!["h".into(), me.to_string()]],
+        )
+        .await
+        .map(|r| (r.accepted, r.message)),
+        "note to self",
+    );
+    let a_bytes = a.public_key().to_bytes();
+    match state
+        .db
+        .remove_member(Scope::Channel(tenant.community(), me), &a_bytes, &a_bytes)
+        .await
+    {
+        Err(buzz_db::DbError::AccessDenied(m)) => assert!(m.contains("note to self"), "{m}"),
+        other => panic!("leaving a note to self must be refused, got {other:?}"),
+    }
+
+    assert_eq!(members(&state, &tenant, me).await, set_of(&[&a]));
+    assert_eq!(open(&state, &tenant, &a, &[&a]).await.expect("reopen"), me);
+}
+
+/// Removing yourself from your note to self is refused the same way.
+/// Mutation: drop the refusals → the self-removal is accepted → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_note_to_self_cannot_be_self_removed() {
+    let state = state().await;
+    let tenant = community(&state, "dm-note-to-self-remove").await;
+    let a = Keys::generate();
+    let me = open(&state, &tenant, &a, &[&a])
+        .await
+        .expect("note to self");
+    post(&state, &tenant, &a, me).await;
+
+    rejected(
+        submit(
+            &state,
+            &tenant,
+            &a,
+            9001,
+            vec![vec!["h".into(), me.to_string()], vec!["p".into(), hex(&a)]],
+        )
+        .await
+        .map(|r| (r.accepted, r.message)),
+        "note to self",
+    );
+
+    assert_eq!(members(&state, &tenant, me).await, set_of(&[&a]));
+    assert_eq!(open(&state, &tenant, &a, &[&a]).await.expect("reopen"), me);
+}
+
+/// A DM everyone else left also has one member but no identity, so its last
+/// member can still leave, as on main.
+/// Mutation: key the refusal on size instead of identity → A's leave is
+/// refused → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn the_last_member_of_a_dm_others_left_can_leave() {
+    let state = state().await;
+    let tenant = community(&state, "dm-last-member-leave").await;
+    let (a, b) = (Keys::generate(), Keys::generate());
+    let dm = open(&state, &tenant, &a, &[&b]).await.expect("open");
+    let leave = vec![vec!["h".to_string(), dm.to_string()]];
+
+    let left = submit(&state, &tenant, &b, 9022, leave.clone())
+        .await
+        .expect("b leaves");
+    assert!(left.accepted, "{}", left.message);
+    assert_eq!(members(&state, &tenant, dm).await, set_of(&[&a]));
+
+    let left = submit(&state, &tenant, &a, 9022, leave)
+        .await
+        .expect("a leaves");
+    assert!(left.accepted, "{}", left.message);
+    assert!(members(&state, &tenant, dm).await.is_empty());
 }
 
 /// Adds `others` to `dm` tagged `["history", "agents"]`.
