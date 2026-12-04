@@ -3681,14 +3681,18 @@ async fn commit_participant_join(
             return Err(JoinCommitError::HuddleLinkGone);
         }
 
-        // Re-read child membership — a concurrent legitimate add may have
-        // already provided access; do not overwrite role/provenance.
-        let still_absent = !buzz_db::channel_members::is_member_in_transaction(
+        // Re-read the child's row — a concurrent legitimate add may have
+        // already provided access; do not overwrite role/provenance. Absence
+        // is "no active row", not "not a reader": a `writer` row is active but
+        // `is_member_in_transaction` hides it, and the upsert below would
+        // overwrite its role as `member`. A writer falls through to 4e.
+        let still_absent = buzz_db::channel_members::active_role_in_transaction(
             membership.tx(),
             channel_id,
             pubkey_bytes,
         )
-        .await?;
+        .await?
+        .is_none();
 
         if still_absent {
             membership
@@ -8699,6 +8703,43 @@ mod tests {
                     }
                 );
             }
+            // A member of the private parent who holds a `writer` row in the
+            // private huddle is not a reader of it, so the pre-join check
+            // sends them down the auto-add path. The commit must see the
+            // active row, refuse the join, and leave the role as granted: an
+            // auto-add would overwrite it as `member`.
+            //
+            // Mutation: decide `still_absent` in `commit_participant_join`
+            // with `is_member_in_transaction` and the role below becomes
+            // `member` and the join commits.
+            set_parent_settings("private", "member").await;
+            set_role(parent_id, Some("member")).await;
+            set_role(child_id, Some("writer")).await;
+            let Ok(admission @ MembershipAdmission::AutoAddRequired { .. }) = admit().await else {
+                panic!("a writer of the huddle takes the auto-add path");
+            };
+            let result = commit(child_id, parent_id, admission).await;
+            assert!(
+                matches!(result, Err(JoinCommitError::WriteRoleLost)),
+                "a huddle writer's join is refused: {result:?}"
+            );
+            let role: Option<String> = sqlx::query_scalar(
+                "SELECT role::text FROM channel_members \
+                 WHERE community_id = $1 AND channel_id = $2 AND pubkey = $3 \
+                   AND removed_at IS NULL",
+            )
+            .bind(community_uuid)
+            .bind(child_id)
+            .bind(&joiner)
+            .fetch_optional(&pool)
+            .await
+            .expect("read the huddle role");
+            assert_eq!(
+                role.as_deref(),
+                Some("writer"),
+                "the refused join leaves the writer row alone"
+            );
+
             let rows: i64 = sqlx::query_scalar(
                 "SELECT COUNT(*) FROM events \
                  WHERE community_id = $1 AND channel_id = $2 AND kind = 48101",
