@@ -332,19 +332,6 @@ async fn execute_relay_admin_command(
         return Ok(());
     }
 
-    execute_legacy_relay_admin_command(tenant, state, event, &sender_hex, sender_role)
-        .await
-        .map_err(RelayAdminError::Rejected)
-}
-
-async fn execute_legacy_relay_admin_command(
-    tenant: &TenantContext,
-    state: &Arc<AppState>,
-    event: &Event,
-    sender_hex: &str,
-    sender_role: &str,
-) -> Result<(), String> {
-    let kind = event.kind.as_u16() as u32;
     // kind:9033 — Set workspace profile (icon). Handled before p-tag
     // extraction: it targets the relay itself, not a member pubkey.
     if kind == RELAY_ADMIN_SET_WORKSPACE_PROFILE {
@@ -436,7 +423,7 @@ async fn execute_legacy_relay_admin_command(
                     Scope::Home(tenant.community()),
                     &target_hex,
                     &role,
-                    sender_hex,
+                    &sender_hex,
                     &state.relay_keypair,
                 )
                 .await
@@ -622,7 +609,7 @@ async fn execute_legacy_relay_admin_command(
                 .db
                 .set_relay_member_grant(
                     tenant.community(),
-                    sender_hex,
+                    &sender_hex,
                     &target_hex,
                     grant,
                     enabled,
