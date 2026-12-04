@@ -380,6 +380,8 @@ so a client still reads the type from the first `t` tag.
 Relays that support groups advertise `buzz-groups` in NIP-11
 `supported_extensions`. An older relay refuses `channel_type=group`.
 
+The CLI manages groups with `buzz groups create|list|get|update|add|remove`.
+
 ### Group Discovery
 
 The relay emits NIP-29 group state events when channels are created, updated, or membership changes.
