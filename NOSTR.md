@@ -51,9 +51,9 @@ PGPASSWORD=buzz_dev psql -h localhost -U buzz -d buzz -c \
 | **Deletions (kind:5)** | ✅ | Standard NIP-09; self-authored only. `#h` optional, `#e` required |
 | **User profiles (kind:0)** | ✅ | NIP-01 metadata; synced to users table (display_name, avatar, about, NIP-05). NIP-05 handles must canonicalize to this relay's domain — off-domain or invalid handles are silently cleared. If a NIP-05 handle collides with another user's (UNIQUE constraint), the handle is skipped but other profile fields (display_name, avatar, about) are still synced. |
 | **Group creation (kind:9007)** | ✅ | NIP-29; include an `h` tag with the new channel id and a `name` tag, optional `visibility`, `channel_type`, label `t` and `unlisted` tags. The relay refuses a 9007 without `h`. It refuses a listed channel (open, not unlisted, stream or forum) whose name another listed channel already has, ignoring case and including archived ones: `invalid: an open channel named "<name>" already exists`. |
-| **Add user (kind:9000)** | ✅ | Open: any user, subject to target's `channel_add_policy` (`owner_only`/`nobody` can block). Private: owner/admin only. Self-add bypasses agent policy but not private-channel auth. A guest cannot add anyone. A new member with no role tag gets the channel's `join_role`; a non-member adding themselves may ask for `join_role` or a lower role. One event may name up to 100 people: one `p` tag each, with an optional role as the `p` tag's third element (NIP-29), falling back to the event's `role` tag. Each person is checked and added on their own. When the event names several people, the OK message is `members: ` followed by JSON listing the non-empty `added`, `updated` (role changed), `already_member` and `rejected` (`[{"reason", "pubkeys"}]`) results. The event is refused only when it is malformed or nobody it names may be added; then one person keeps the single-add error, and several get `invalid: members: {…}`. The event and its membership changes are stored together, so an `error:` rejection stores nothing and the same event can be resent; a resent stored event returns `duplicate:` without results. Re-adding someone at their current role posts no second `member_joined` notice. |
+| **Add user (kind:9000)** | ✅ | Open: any user, subject to target's `channel_add_policy` (`owner_only`/`nobody` can block). Private: owner/admin only. Self-add bypasses agent policy but not private-channel auth. A guest or writer cannot add anyone, and only an owner or admin grants or changes `writer` (see [Writer role](#writer-role)). A new member with no role tag gets the channel's `join_role`; a non-member adding themselves may ask for `join_role` or a lower role. One event may name up to 100 people: one `p` tag each, with an optional role as the `p` tag's third element (NIP-29), falling back to the event's `role` tag. Each person is checked and added on their own. When the event names several people, the OK message is `members: ` followed by JSON listing the non-empty `added`, `updated` (role changed), `already_member` and `rejected` (`[{"reason", "pubkeys"}]`) results. The event is refused only when it is malformed or nobody it names may be added; then one person keeps the single-add error, and several get `invalid: members: {…}`. The event and its membership changes are stored together, so an `error:` rejection stores nothing and the same event can be resent; a resent stored event returns `duplicate:` without results. Re-adding someone at their current role posts no second `member_joined` notice. |
 | **Remove user (kind:9001)** | ✅ | Self-remove allowed (with last-owner guard). Removing others: owner/admin, or an active member removing their own agent. In a DM, any person in it may remove any agent; nobody may remove a person. Only a channel owner may remove another channel owner. |
-| **Edit group metadata (kind:9002)** | ✅ | `name`/`about`/label `t`/`visibility`/`ttl`/`archived`/`join_role`/`unlisted` tags: owner/admin. `topic`/`purpose` tags: any member except a guest. `auto_join` tag: relay owner/admin (see [Default channels](#default-channels)). A relay operator may also send a 9002 that changes only `name` on a listed channel, archived ones included, whatever its channel role, so that duplicate names can be repaired; the channel stays archived. The relay refuses a `name`, `visibility` or `unlisted` change that leaves a listed channel with a name another listed channel already has: `invalid: an open channel named "<name>" already exists`. The relay refuses a private-to-open `visibility` change while the channel has, or once had, a member who is neither the sender nor an agent the sender owns (NIP-OA); removed members count, because their posts stay in its history: `invalid: a private channel with other members cannot be made open; create a new open channel instead`. Buzz applies 9002 as a partial update: an absent tag leaves that setting unchanged. |
+| **Edit group metadata (kind:9002)** | ✅ | `name`/`about`/label `t`/`visibility`/`ttl`/`archived`/`join_role`/`unlisted` tags: owner/admin. `topic`/`purpose` tags: any member except a guest or writer. `auto_join` tag: relay owner/admin (see [Default channels](#default-channels)). A relay operator may also send a 9002 that changes only `name` on a listed channel, archived ones included, whatever its channel role, so that duplicate names can be repaired; the channel stays archived. The relay refuses a `name`, `visibility` or `unlisted` change that leaves a listed channel with a name another listed channel already has: `invalid: an open channel named "<name>" already exists`. The relay refuses a private-to-open `visibility` change while the channel has, or once had, a member who is neither the sender nor an agent the sender owns (NIP-OA); removed members count, because their posts stay in its history: `invalid: a private channel with other members cannot be made open; create a new open channel instead`. Buzz applies 9002 as a partial update: an absent tag leaves that setting unchanged. |
 | **Admin delete event (kind:9005)** | ✅ | Event author can always delete own. Otherwise owner/admin required. Target must be in same channel. |
 | **Group deletion (kind:9008)** | ✅ | Owner only. |
 | **Leave group (kind:9022)** | ✅ | Any member. Last-owner guard prevents orphaned groups. |
@@ -107,7 +107,7 @@ Roles have the same permissions in every channel. A channel's settings
 decide only who can join and which role a new person gets:
 
 - `visibility` (`open` | `private`) decides who can find, join and read.
-- `join_role` (`member` | `guest`) is the role a person gets when nobody
+- `join_role` (`member` | `guest`; never `writer`) is the role a person gets when nobody
   picks one: a self-join (kind:9021, or a kind:9000 self-add), or a kind:9000
   add with no `role` tag. The default, `member`, keeps today's behavior.
 
@@ -116,18 +116,56 @@ can find, read and join it, but people who join are guests and cannot write.
 
 What each role can do:
 
-| Action | Guest | Member or bot | Admin / owner |
-|--------|-------|---------------|---------------|
-| Read, leave | Yes | Yes | Yes |
-| Post, reply, edit, delete own, react, artifacts, canvas, forum, pins, typing, workflow messages, huddles | No | Yes | Yes |
-| Topic, purpose (kind:9002) | No | Yes | Yes |
-| Add people (kind:9000) | No | Yes, as member, guest or bot | Yes; only owners can grant owner |
-| Push to the channel's git repositories | No | Yes | Yes |
-| Name, about, visibility, TTL, `join_role`, `unlisted` | No | No | Yes |
+| Action | Guest | Writer | Member or bot | Admin / owner |
+|--------|-------|--------|---------------|---------------|
+| Read events, member list, channel metadata, search, canvas, git, huddles; receive push of channel content | Yes | No | Yes | Yes |
+| Leave | Yes | Yes | Yes | Yes |
+| Post chat messages, reply in threads, edit and delete own, react | No | Yes | Yes | Yes |
+| Artifacts, canvas, forum, pins, typing, workflow messages, huddles | No | No | Yes | Yes |
+| Topic, purpose (kind:9002) | No | No | Yes | Yes |
+| Add people (kind:9000) | No | No | Yes, as member, guest or bot | Yes; only owners can grant owner |
+| Push to the channel's git repositories | No | No | Yes | Yes |
+| Name, about, visibility, TTL, `join_role`, `unlisted` | No | No | No | Yes |
 
 A non-member may write only where joining would give a role that can write:
 an open channel with `join_role = member`. A refused write gets
 `restricted: only members can post in this channel`.
+
+### Writer role
+
+`writer` is a write-only role for an integration that posts into a private
+channel: a leaked key can add messages, but cannot read the channel. A writer
+is a channel member who can post chat messages (kinds 9 and 40002), reply in
+threads, react (kind:7), edit its own messages (kind:40003) and delete its own
+events (kind:5 or 9005), and who can leave. It cannot read: nothing in a
+private channel is returned to it by REQ, `/query`, `/count`, search, thread
+windows, git, huddles or the membership snapshot, no channel content is pushed
+to it, and no live channel event is delivered to it. Membership notices about its own
+membership (kind:44100 and 44101) are still delivered; they reveal only the
+channel id, type and actor. In a private channel its REQs for the channel
+are refused like a non-member's. Every write that is not in the list above
+needs a role that can write the channel, so a writer's attempt is refused with
+`restricted: only members can post in this channel`; this includes forum posts,
+pins, canvas, artifacts, huddles and kind:9000/9001/9002.
+
+Only an owner or admin grants it, with kind:9000 `["role", "writer"]`, and only
+an owner or admin changes a writer's role or removes it. Nobody gets it by
+joining: `join_role` cannot be `writer` (kind:9002 refuses it), and a
+self-add that asks for `writer` is refused. A member who becomes a writer loses
+read access at once: the relay drops the member's cached access and closes its
+open subscriptions for the channel. A writer cannot be in a DM.
+
+In an open channel a writer still reads whatever any non-member reads; the role
+changes nothing there except that its writes follow the writer rules. The role
+matters in private channels.
+
+Roster events (kinds 39002 and 39001) list the writer with role `writer`, for
+the members who can read them. Clients that do not know the role show it as an
+unknown string.
+
+Rollout: deploy a relay with this change before anyone grants `writer`. A relay
+without it reads an unknown role as a member's, so a writer row would be read
+authority there. Do not roll back while a `writer` row exists.
 
 Other rules:
 

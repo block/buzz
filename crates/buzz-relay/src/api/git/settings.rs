@@ -331,7 +331,9 @@ async fn authorize_management(
             .get_member_role(Scope::Channel(community, channel), principal.as_bytes())
             .await
             .map_err(backend)?;
-        if role.is_some_and(|r| r.parse::<buzz_core::channel::MemberRole>().is_ok())
+        if role
+            .and_then(|r| r.parse::<buzz_core::channel::MemberRole>().ok())
+            .is_some_and(|r| r.can_write_channel())
             && (named_manager(principal)
                 || state
                     .db

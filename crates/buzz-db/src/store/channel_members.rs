@@ -140,7 +140,7 @@ pub(crate) async fn validate_channel_roster_snapshot(
                    OR COALESCE(roster_tag.tag_json->>1, '') !~ '^[0-9a-fA-F]{64}$'
                    OR roster_tag.tag_json->>2 <> ''
                    OR COALESCE(roster_tag.tag_json->>3, '')
-                      NOT IN ('owner', 'admin', 'bot', 'member', 'guest'))
+                      NOT IN ('owner', 'admin', 'bot', 'member', 'guest', 'writer'))
         ) THEN 1
         WHEN
             (SELECT COALESCE(array_agg(encode(cm.pubkey, 'hex') || ':' || cm.role::text
@@ -258,7 +258,10 @@ impl ChannelMembershipLocks<'_> {
             INSERT INTO channel_members (community_id, channel_id, pubkey, role, invited_by)
             VALUES ($1, $2, $3, 'member'::member_role, $4)
             ON CONFLICT (community_id, channel_id, pubkey) DO UPDATE SET
-                sync_modified_at = CASE WHEN channel_members.removed_at IS NOT NULL THEN clock_timestamp() ELSE channel_members.sync_modified_at END,
+                sync_modified_at = CASE WHEN channel_members.removed_at IS NOT NULL
+                    OR (channel_members.role::text IS DISTINCT FROM EXCLUDED.role::text
+                        AND 'writer' IN (channel_members.role::text, EXCLUDED.role::text))
+                    THEN clock_timestamp() ELSE channel_members.sync_modified_at END,
                 removed_at = NULL,
                 removed_by = NULL,
                 role = EXCLUDED.role
@@ -375,7 +378,8 @@ pub async fn channel_write_settings_in_transaction(
     Ok(settings)
 }
 
-/// Check whether a pubkey is an active channel member on a caller-owned transaction.
+/// Check whether a pubkey is an active channel member with read authority on a
+/// caller-owned transaction. A writer is not: see [`is_member`].
 ///
 /// Runs the same query as `is_member` but within the caller's transaction so
 /// the read is serialized with any concurrent membership writes on the same lock.
@@ -388,7 +392,8 @@ pub async fn is_member_in_transaction(
     let row = sqlx::query(
         "SELECT COUNT(*) as cnt FROM channel_members cm \
          JOIN channels c ON cm.community_id = c.community_id AND cm.channel_id = c.id AND c.deleted_at IS NULL \
-         WHERE cm.community_id = $1 AND cm.channel_id = $2 AND cm.pubkey = $3 AND cm.removed_at IS NULL",
+         WHERE cm.community_id = $1 AND cm.channel_id = $2 AND cm.pubkey = $3 AND cm.removed_at IS NULL \
+           AND cm.role::text <> 'writer'",
     )
     .bind(community_id.as_uuid())
     .bind(channel_id)
@@ -1075,7 +1080,10 @@ async fn put_members_on(
             SELECT $1, $2, t.pubkey, t.role::member_role, $5
             FROM UNNEST($3::bytea[], $4::text[]) AS t(pubkey, role)
             ON CONFLICT (community_id, channel_id, pubkey) DO UPDATE SET
-                sync_modified_at = CASE WHEN channel_members.removed_at IS NOT NULL THEN clock_timestamp() ELSE channel_members.sync_modified_at END,
+                sync_modified_at = CASE WHEN channel_members.removed_at IS NOT NULL
+                    OR (channel_members.role::text IS DISTINCT FROM EXCLUDED.role::text
+                        AND 'writer' IN (channel_members.role::text, EXCLUDED.role::text))
+                    THEN clock_timestamp() ELSE channel_members.sync_modified_at END,
                 removed_at = NULL,
                 removed_by = NULL,
                 role = EXCLUDED.role
@@ -1114,6 +1122,7 @@ fn member_put_denial_message(denial: buzz_core::channel::MemberPutDenial) -> &'s
     match denial {
         D::NotAMember => "private channel requires an invite from an active member",
         D::ElevatedRoleGrant => "only owners/admins may grant elevated roles",
+        D::WriterGrant => "only owners/admins may grant the writer role",
         D::OwnershipChange => "only owners may grant ownership or change an owner's role",
         D::GuestCannotAdd => "only members can add people in this channel",
         D::SelfJoinAboveJoinRole => {
@@ -1227,6 +1236,13 @@ async fn remove_member_on(
         let actor_role: MemberRole = actor_role_str.parse().map_err(|_| {
             DbError::InvalidData(format!("invalid role in database: {actor_role_str}"))
         })?;
+        if actor_role == MemberRole::Writer {
+            // Removing someone else is not a poster's write, even for an
+            // agent's owner. A writer may only leave.
+            return Err(DbError::AccessDenied(
+                "a writer may not remove other members".to_string(),
+            ));
+        }
         if target_role.as_deref() == Some("owner") && actor_role != MemberRole::Owner {
             return Err(DbError::AccessDenied(
                 "only owners may remove another owner".to_string(),
@@ -1281,7 +1297,16 @@ async fn remove_member_on(
     Ok(())
 }
 
-/// Returns `true` if the given pubkey is an active member of the channel.
+/// Returns `true` if the given pubkey is an active member of the channel with
+/// read authority.
+///
+/// This is the one definition of "is a member" for every read, fan-out and
+/// notification decision, and so are the other membership readers below
+/// ([`get_active_membership_ids_read_at`], [`membership_pairs`],
+/// [`get_member_channels_read_at`], [`get_readable_named_only_channels`],
+/// [`get_accessible_channels`]): a `writer` row is active and counts for write
+/// authority (see [`get_member_role`]) but never for read authority. A writer
+/// reads only what a non-member reads in an open channel.
 pub async fn is_member(
     pool: &PgPool,
     community_id: CommunityId,
@@ -1296,7 +1321,8 @@ pub async fn is_member(
     let row = sqlx::query(
         "SELECT COUNT(*) as cnt FROM channel_members cm \
          JOIN channels c ON cm.community_id = c.community_id AND cm.channel_id = c.id AND c.deleted_at IS NULL \
-         WHERE cm.community_id = $1 AND cm.channel_id = $2 AND cm.pubkey = $3 AND cm.removed_at IS NULL",
+         WHERE cm.community_id = $1 AND cm.channel_id = $2 AND cm.pubkey = $3 AND cm.removed_at IS NULL \
+           AND cm.role::text <> 'writer'",
     )
     .bind(community_id.as_uuid())
     .bind(channel_id)
@@ -1307,7 +1333,8 @@ pub async fn is_member(
     Ok(cnt > 0)
 }
 
-/// Up to `limit` channel IDs for which [`is_member`] is true, with the read's connection
+/// Up to `limit` channel IDs for which [`is_member`] is true (never a channel the
+/// pubkey is only a writer in), with the read's connection
 /// checkout time. Unlike discovery's [`get_member_channel_ids`], this includes
 /// every channel type and does not grant open-channel access to non-members.
 /// A result of `limit` rows may be incomplete; callers must not cache it as a full set.
@@ -1326,7 +1353,8 @@ pub async fn get_active_membership_ids_read_at(
     let value = sqlx::query_scalar(
         "SELECT cm.channel_id FROM channel_members cm \
          JOIN channels c ON cm.community_id = c.community_id AND cm.channel_id = c.id AND c.deleted_at IS NULL \
-         WHERE cm.community_id = $1 AND cm.pubkey = $2 AND cm.removed_at IS NULL LIMIT $3",
+         WHERE cm.community_id = $1 AND cm.pubkey = $2 AND cm.removed_at IS NULL \
+           AND cm.role::text <> 'writer' LIMIT $3",
     )
     .bind(community_id.as_uuid())
     .bind(pubkey)
@@ -1365,6 +1393,7 @@ pub async fn get_active_membership_ids_bulk_read_at(
            SELECT cm.channel_id FROM channel_members cm \
            JOIN channels c ON cm.community_id = c.community_id AND cm.channel_id = c.id AND c.deleted_at IS NULL \
            WHERE cm.community_id = $1 AND cm.pubkey = u.pubkey AND cm.removed_at IS NULL \
+             AND cm.role::text <> 'writer' \
            LIMIT $3 \
          ) m",
     )
@@ -1575,7 +1604,8 @@ pub async fn membership_pairs(
     let rows = sqlx::query(
         "SELECT cm.channel_id, cm.pubkey FROM channel_members cm \
          JOIN channels c ON cm.community_id = c.community_id AND cm.channel_id = c.id AND c.deleted_at IS NULL \
-         WHERE cm.community_id = $1 AND cm.channel_id = ANY($2) AND cm.pubkey = ANY($3) AND cm.removed_at IS NULL",
+         WHERE cm.community_id = $1 AND cm.channel_id = ANY($2) AND cm.pubkey = ANY($3) AND cm.removed_at IS NULL \
+           AND cm.role::text <> 'writer'",
     )
     .bind(community_id.as_uuid())
     .bind(channel_ids)
@@ -1761,7 +1791,8 @@ pub async fn get_member_channel_ids(
         .implicit)
 }
 
-/// Every channel where the pubkey is an active member, split by type, with
+/// Every channel where the pubkey is an active member with read authority (not
+/// a writer), split by type, with
 /// when its connection was checked out. Its implicit half is
 /// [`get_member_channel_ids`]; its named-only half is the member part of
 /// [`get_readable_named_only_channels`].
@@ -1788,6 +1819,7 @@ pub async fn get_member_channels_read_at(
           AND c.id = ANY(ARRAY(
             SELECT cm.channel_id FROM channel_members cm
             WHERE cm.community_id = $1 AND cm.pubkey = $2 AND cm.removed_at IS NULL
+              AND cm.role::text <> 'writer'
           ))
         "#,
     )
@@ -1944,6 +1976,7 @@ fn named_only_channels_sql(with_named: bool) -> String {
                    SELECT 1 FROM channel_members cm
                    WHERE cm.community_id = c.community_id AND cm.channel_id = c.id
                      AND cm.pubkey = $2 AND cm.removed_at IS NULL
+                     AND cm.role::text <> 'writer'
                  ) AS opt_in
           FROM channels c
           WHERE c.community_id = $1 AND c.id = ANY($3)
@@ -1961,6 +1994,7 @@ fn named_only_channels_sql(with_named: bool) -> String {
             AND c.id = ANY(ARRAY(
               SELECT cm.channel_id FROM channel_members cm
               WHERE cm.community_id = $1 AND cm.pubkey = $2 AND cm.removed_at IS NULL
+                AND cm.role::text <> 'writer'
             ))
             AND c.deleted_at IS NULL AND NOT {legacy_types}
           UNION ALL
@@ -2279,6 +2313,7 @@ pub async fn get_accessible_channels(
         FROM channels c
         LEFT JOIN channel_members cm
             ON c.community_id = cm.community_id AND c.id = cm.channel_id AND cm.pubkey = $2 AND cm.removed_at IS NULL
+               AND cm.role::text <> 'writer'
         WHERE c.community_id = $1 AND c.deleted_at IS NULL
           {membership_clause}
           AND (c.channel_type != 'dm' OR cm.hidden_at IS NULL)
@@ -2497,9 +2532,11 @@ pub async fn get_member_counts_bulk(
     Ok(map)
 }
 
-/// Get the active role of a pubkey in a channel.
+/// Get the active role of a pubkey in a channel, **including `writer`**.
 ///
-/// Returns `None` if the pubkey is not an active member.
+/// Returns `None` if the pubkey is not an active member. This is write
+/// authority's source: a writer row is active here and nowhere in the read
+/// membership queries above. Do not use `role.is_some()` as "may read".
 pub async fn get_member_role(
     pool: &PgPool,
     community_id: CommunityId,
@@ -4251,6 +4288,168 @@ mod postgres_tests {
             "owner role must survive"
         );
         assert_eq!(owners, 1, "channel must still have its owner");
+    }
+
+    /// A `writer` holds a membership row with write authority only: every
+    /// shared read of "who may read this channel" excludes it, in a private
+    /// channel, while an open channel stays readable to it as to anyone. Only
+    /// an owner or admin grants it, and it may leave but not remove others.
+    ///
+    /// Mutation: drop `AND cm.role::text <> 'writer'` from any read helper
+    /// (`is_member`, `membership_pairs`, `get_accessible_channel_ids`,
+    /// `get_member_channels_read_at`, `get_accessible_channels`) and the
+    /// matching assertion fails.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn writer_has_write_authority_and_no_read_authority() {
+        let pool = setup_pool().await;
+        let community_id = make_test_community(&pool).await;
+        let community = CommunityId::from_uuid(community_id);
+        let owner = random_pubkey();
+        let member = random_pubkey();
+        let writer = random_pubkey();
+        let outsider = random_pubkey();
+        for pk in [&owner, &member, &writer, &outsider] {
+            ensure_user(&pool, community, pk)
+                .await
+                .expect("ensure user");
+        }
+        let mut channels = Vec::new();
+        for (name, visibility) in [
+            ("writer-private", ChannelVisibility::Private),
+            ("writer-open", ChannelVisibility::Open),
+        ] {
+            let channel = create_test_channel(
+                &pool,
+                community_id,
+                name,
+                ChannelType::Stream,
+                visibility,
+                None,
+                &owner,
+                None,
+            )
+            .await
+            .expect("create channel");
+            add_member(
+                &pool,
+                community,
+                channel.id,
+                &member,
+                MemberRole::Member,
+                Some(&owner),
+            )
+            .await
+            .expect("add member");
+            channels.push(channel.id);
+        }
+        let (private, open) = (channels[0], channels[1]);
+
+        // Granting: a member cannot, an owner can.
+        let err = add_member(
+            &pool,
+            community,
+            private,
+            &writer,
+            MemberRole::Writer,
+            Some(&member),
+        )
+        .await
+        .expect_err("a member must not grant writer");
+        assert!(matches!(err, DbError::AccessDenied(_)), "{err:?}");
+        for channel in [private, open] {
+            let added = add_member(
+                &pool,
+                community,
+                channel,
+                &writer,
+                MemberRole::Writer,
+                Some(&owner),
+            )
+            .await
+            .expect("an owner grants writer");
+            assert_eq!(added.role, "writer");
+        }
+
+        // Write authority is the role row.
+        for channel in [private, open] {
+            assert_eq!(
+                get_member_role(&pool, community, channel, &writer)
+                    .await
+                    .expect("role")
+                    .as_deref(),
+                Some("writer")
+            );
+        }
+
+        // Read authority: none from the membership, in every shared read.
+        for channel in [private, open] {
+            assert!(
+                !is_member(&pool, community, channel, &writer)
+                    .await
+                    .expect("is_member"),
+                "a writer is not a reader of {channel}"
+            );
+        }
+        let pairs = membership_pairs(
+            &pool,
+            community,
+            &[private, open],
+            &[writer.clone(), member.clone()],
+        )
+        .await
+        .expect("pairs");
+        assert!(pairs.iter().all(|(_, pk)| pk != &writer), "{pairs:?}");
+        assert_eq!(pairs.len(), 2, "the member keeps both: {pairs:?}");
+
+        let accessible = get_accessible_channel_ids(&pool, community, &writer)
+            .await
+            .expect("accessible ids");
+        assert!(!accessible.contains(&private), "private stays unreadable");
+        assert!(accessible.contains(&open), "an open channel stays readable");
+        let member_channels = get_member_channels_read_at(&pool, community, &writer)
+            .await
+            .expect("member channels");
+        assert!(
+            member_channels.value.implicit.is_empty(),
+            "a writer is a reader of nothing through membership: {:?}",
+            member_channels.value
+        );
+        let listed = get_accessible_channels(&pool, community, &writer, None, None)
+            .await
+            .expect("accessible channels");
+        let listed: Vec<Uuid> = listed.iter().map(|c| c.channel.id).collect();
+        assert!(!listed.contains(&private), "{listed:?}");
+        assert!(listed.contains(&open), "{listed:?}");
+        let listed = get_accessible_channels(&pool, community, &writer, None, Some(true))
+            .await
+            .expect("member-only channels");
+        assert!(listed.is_empty(), "member-only is a read: {listed:?}");
+        let snapshot = get_active_membership_ids_read_at(&pool, community, &writer, 100)
+            .await
+            .expect("snapshot");
+        assert!(snapshot.value.is_empty(), "{:?}", snapshot.value);
+
+        // The member and the outsider are unchanged by the writer's presence.
+        assert!(is_member(&pool, community, private, &member).await.unwrap());
+        assert!(!is_member(&pool, community, private, &outsider)
+            .await
+            .unwrap());
+
+        // A writer cannot remove another member, but can leave.
+        let err = remove_member(&pool, community, private, &member, &writer)
+            .await
+            .expect_err("a writer must not remove others");
+        assert!(matches!(err, DbError::AccessDenied(_)), "{err:?}");
+        remove_member(&pool, community, private, &writer, &writer)
+            .await
+            .expect("a writer may leave");
+        assert_eq!(
+            get_member_role(&pool, community, private, &writer)
+                .await
+                .expect("role"),
+            None
+        );
     }
 
     /// A member may promote a guest to member, as they may add a new member.
