@@ -536,6 +536,7 @@ impl buzz_db::error::DatastoreSpanError for IngestError {
             Self::CanvasConflict(_) => "ingest_canvas_conflict",
             Self::AuthFailed(_) => "ingest_auth_failed",
             Self::Internal(_) => "ingest_internal",
+            Self::Migration(_) => "ingest_migration",
             Self::Ban { .. } => "ingest_ban",
             Self::NipFiDenied(_) => "ingest_nip_fi_denied",
         }
