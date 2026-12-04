@@ -158,7 +158,7 @@ fn members_propose_and_only_the_owner_moves_approved_branches() {
     }
 }
 
-mod postgres {
+mod postgres_tests {
     use super::*;
     use crate::handlers::group_state_postgres_tests::{community, state};
     use crate::handlers::ingest::{ingest_event, HttpAuthMethod, IngestAuth, IngestError};
@@ -197,7 +197,7 @@ mod postgres {
         event
     }
 
-    async fn live_store(state: &AppState, tenant: &TenantContext) -> Option<Event> {
+    pub(super) async fn live_store(state: &AppState, tenant: &TenantContext) -> Option<Event> {
         let query = EventQuery {
             kinds: Some(vec![30617]),
             pubkey: Some(state.relay_keypair.public_key().to_bytes().to_vec()),
@@ -215,7 +215,7 @@ mod postgres {
             .map(|stored| stored.event)
     }
 
-    async fn set_owner(state: &AppState, tenant: &TenantContext, owner: &nostr::Keys) {
+    pub(super) async fn set_owner(state: &AppState, tenant: &TenantContext, owner: &nostr::Keys) {
         state
             .db
             .bootstrap_owner(
@@ -593,11 +593,40 @@ mod postgres {
         );
     }
 
+    /// A name a member already holds is never shadowed by a relay
+    /// announcement.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn ensure_skips_a_name_a_member_holds() {
+        let state = state().await;
+        let tenant = community(&state, "plugin-store-taken").await;
+        state
+            .db
+            .reserve_repo_name(
+                Scope::Home(tenant.community()),
+                PLUGIN_STORE_REPO_ID,
+                &nostr::Keys::generate().public_key().to_hex(),
+            )
+            .await
+            .expect("member reservation");
+        assert_eq!(
+            ensure_plugin_store(&state, &tenant).await.expect("ensure"),
+            EnsureOutcome::NameTaken
+        );
+        assert!(live_store(&state, &tenant).await.is_none());
+    }
+}
+
+mod external_infra {
+    use super::postgres_tests::{live_store, set_owner};
+    use super::*;
+    use crate::handlers::group_state_postgres_tests::{community, state};
+
     /// Bootstrap, then transfer: the store is created once, reserved for the
     /// relay, re-signed so `maintainers` names the new owner, and a second
     /// ensure is a no-op. Needs the object store for the manifest pointer.
     #[tokio::test]
-    #[ignore = "requires Postgres and MinIO"]
+    #[ignore = "requires isolated Postgres, Redis and MinIO"]
     async fn ensure_creates_once_and_resigns_on_transfer() {
         let state = state().await;
         let tenant = community(&state, "plugin-store-ensure").await;
@@ -648,28 +677,5 @@ mod postgres {
             announcement_tags(&[second.public_key().to_hex()])
         );
         assert!(resigned.created_at > created.created_at);
-    }
-
-    /// A name a member already holds is never shadowed by a relay
-    /// announcement.
-    #[tokio::test]
-    #[ignore = "requires Postgres"]
-    async fn ensure_skips_a_name_a_member_holds() {
-        let state = state().await;
-        let tenant = community(&state, "plugin-store-taken").await;
-        state
-            .db
-            .reserve_repo_name(
-                Scope::Home(tenant.community()),
-                PLUGIN_STORE_REPO_ID,
-                &nostr::Keys::generate().public_key().to_hex(),
-            )
-            .await
-            .expect("member reservation");
-        assert_eq!(
-            ensure_plugin_store(&state, &tenant).await.expect("ensure"),
-            EnsureOutcome::NameTaken
-        );
-        assert!(live_store(&state, &tenant).await.is_none());
     }
 }
