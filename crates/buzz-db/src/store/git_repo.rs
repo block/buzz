@@ -326,7 +326,14 @@ impl Db {
             }
             let (stored, new) =
                 crate::event::insert_event_in_serving_transaction(&mut tx, &notice, None).await?;
-            stored_state = new.then_some(stored);
+            if !new {
+                // Dropping `tx` rolls the reservation back with it.
+                return Err(DbError::InvalidData(format!(
+                    "kind:30618 {} for the reservation of {repo_id} conflicted with a stored event",
+                    notice.id
+                )));
+            }
+            stored_state = Some(stored);
         }
         tx.commit().await?;
         Ok(Announced {

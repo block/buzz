@@ -497,13 +497,16 @@ pub async fn swap(
 }
 
 /// The `created_at` for this relay's next kind:30618 on `repo_id`: `at`, or
-/// one second after the coordinate's latest live event when that sorts later.
+/// one second after the coordinate's latest stored event when that sorts
+/// later.
 ///
 /// Readers take the latest event at a coordinate, so a notice stamped at or
 /// below an older one would be shadowed by it: by an event a relay with a
 /// faster clock wrote before an upgrade, or by the empty notice of an earlier
-/// reservation of the name. Read under the repository row's lock, so the
-/// lands that write this coordinate take their stamps one at a time.
+/// reservation of the name. Soft-deleted events count too: one retained at
+/// the chosen stamp could carry the new notice's id, and the insert would
+/// then store nothing. Read under the repository row's lock, so the lands
+/// that write this coordinate take their stamps one at a time.
 pub async fn next_ref_state_at(
     tx: &mut CommunityTx,
     relay: &[u8],
@@ -513,7 +516,6 @@ pub async fn next_ref_state_at(
     let latest: Option<i64> = sqlx::query_scalar(
         "SELECT extract(epoch FROM created_at)::bigint FROM events \
          WHERE community_id = $1 AND kind = $2 AND pubkey = $3 AND d_tag = $4 \
-           AND deleted_at IS NULL \
          ORDER BY created_at DESC LIMIT 1",
     )
     .bind(tx.community().as_uuid())

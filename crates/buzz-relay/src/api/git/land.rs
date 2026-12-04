@@ -219,7 +219,7 @@ pub(super) async fn land(
                 match swapped {
                     Ok(swapped) => {
                         if let Some(notice) = &change.notice {
-                            stored = commit_notice(state, &mut tx, &change, notice).await?;
+                            stored = Some(commit_notice(state, &mut tx, &change, notice).await?);
                         }
                         (Verdict::Landed, authority.role, Some(swapped.version))
                     }
@@ -296,13 +296,14 @@ pub(super) async fn land(
 
 /// Sign and insert `notice` in the land's transaction, after the swap, so the
 /// repository row's lock orders it after every earlier notice for the repo.
-/// The stored event, if it is new.
+/// An insert that stores no row fails the land: the notice must be new to be
+/// the effective one.
 async fn commit_notice(
     state: &AppState,
     tx: &mut buzz_db::CommunityTx,
     change: &Change<'_>,
     notice: &Notice<'_>,
-) -> Result<Option<buzz_core::StoredEvent>, Response> {
+) -> Result<buzz_core::StoredEvent, Response> {
     let relay = state.relay_keypair.public_key().to_bytes();
     let at = notice
         .manifest
@@ -334,7 +335,13 @@ async fn commit_notice(
     let (stored, inserted) = buzz_db::event::insert_event_in_serving_transaction(tx, &event, None)
         .await
         .map_err(unavailable)?;
-    Ok(inserted.then_some(stored))
+    if !inserted {
+        error!(repo = %change.repo, event = %event.id, "git land: kind:30618 conflicted with a stored event; nothing landed");
+        return Err(unavailable(buzz_db::DbError::InvalidData(
+            "unexpected kind:30618 conflict".into(),
+        )));
+    }
+    Ok(stored)
 }
 
 enum Judged {

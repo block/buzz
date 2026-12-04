@@ -4130,6 +4130,120 @@ mod track_c_tests {
         pool.close().await;
     }
 
+    /// A soft-deleted kind:30618 still holds its id. Stamping past only the
+    /// live events would sign the next notice into a retained row's id, the
+    /// insert would store nothing, and the change would commit without an
+    /// effective notice. Both a land and a reservation stamp past it.
+    async fn a_retained_notice_cannot_absorb_the_next() {
+        use crate::api::git::manifest_event::{
+            build_ref_state_event, notice_hooks, RefStateInputs,
+        };
+        let (state, pool) = finalize_test_state().await;
+        let host = format!("git-retained-{}.example", uuid::Uuid::new_v4().simple());
+        let community = state
+            .db
+            .ensure_configured_community(&host)
+            .await
+            .expect("create test community")
+            .id;
+        let tenant = TenantContext::resolved(community, host.clone());
+        // A live notice at `at - 1` and, at `at`, a soft-deleted one with
+        // exactly the bytes the next change would sign there.
+        let plant = |repo: String, actor: String, refs: BTreeMap<String, String>, at: u64| {
+            let (state, pool) = (Arc::clone(&state), pool.clone());
+            async move {
+                stale_notice(&state, community, &repo, &actor, at - 1).await;
+                let retained = build_ref_state_event(
+                    &RefStateInputs {
+                        repo_id: &repo,
+                        head: "refs/heads/main",
+                        refs: &refs,
+                        actor_pubkey_hex: &actor,
+                        published_at: Some(at),
+                    },
+                    &state.relay_keypair,
+                )
+                .expect("build retained kind:30618");
+                state
+                    .db
+                    .insert_event(buzz_db::Scope::Home(community), &retained)
+                    .await
+                    .expect("store retained kind:30618");
+                sqlx::query(
+                    "UPDATE events SET deleted_at = now() WHERE community_id = $1 AND id = $2",
+                )
+                .bind(community.as_uuid())
+                .bind(retained.id.as_bytes().as_slice())
+                .execute(&pool)
+                .await
+                .expect("soft-delete retained kind:30618");
+                retained
+            }
+        };
+        let at = Timestamp::now().as_secs() + 1000;
+
+        // A land.
+        let pusher = Keys::generate();
+        let (owner, repo) = governed_repo(&state, community, &pusher).await;
+        let scratch = TempDir::new().expect("scratch");
+        let ctx = pushed_context(
+            &state,
+            community,
+            &host,
+            owner,
+            repo.clone(),
+            pusher.public_key(),
+            scratch.path(),
+        )
+        .await;
+        let head = run_finalize_git(&scratch.path().join("source"), &["rev-parse", "HEAD"]).await;
+        let oid = String::from_utf8(head.stdout)
+            .expect("oid utf8")
+            .trim()
+            .to_string();
+        let refs = BTreeMap::from([("refs/heads/main".to_string(), oid)]);
+        let retained = plant(repo.clone(), pusher.public_key().to_hex(), refs, at).await;
+        let response = finalize_push_inner(&state, ctx, &FinalizePushHooks::default()).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let notices = notice_hooks::ref_states(&state, community, &repo).await;
+        assert!(
+            notice_hooks::tag(&notices[0], "refs/heads/main").is_some(),
+            "the land's notice is the effective one: {notices:?}"
+        );
+        assert!(notices[0].created_at > retained.created_at);
+        // The retained row carried exactly the land's bytes but its stamp.
+        let skip_stamp = |e: &nostr::Event| (e.tags.clone(), e.content.clone());
+        assert_eq!(skip_stamp(&notices[0]), skip_stamp(&retained));
+
+        // A reservation.
+        let owner = Keys::generate();
+        let repo = format!("repo-{}", uuid::Uuid::new_v4().simple());
+        let retained = plant(
+            repo.clone(),
+            owner.public_key().to_hex(),
+            BTreeMap::new(),
+            at,
+        )
+        .await;
+        let unbound = EventBuilder::new(Kind::Custom(30_617), "")
+            .tags([Tag::parse(["d", &repo]).expect("d tag")])
+            .sign_with_keys(&owner)
+            .expect("sign announcement");
+        announce(&state, &tenant, &unbound, &repo, None)
+            .await
+            .expect("the name is announced");
+        let notices = notice_hooks::ref_states(&state, community, &repo).await;
+        assert_eq!(
+            notice_hooks::tag(&notices[0], "p"),
+            Some(owner.public_key().to_hex()),
+            "the reservation's notice is the effective one: {notices:?}"
+        );
+        assert!(notices[0].created_at > retained.created_at);
+        assert_eq!(skip_stamp(&notices[0]), skip_stamp(&retained));
+        drop(state);
+        pool.close().await;
+    }
+
     /// An announcement whose kind:30618 cannot commit is refused whole: no
     /// name, no kind:30617, no notice, no pointer. Sent again, it lands.
     async fn a_failed_initial_notice_refuses_the_announcement() {
@@ -4432,6 +4546,12 @@ mod track_c_tests {
         #[ignore = "requires Postgres and MinIO"]
         async fn a_land_supersedes_a_shadowing_notice() {
             super::a_land_supersedes_a_shadowing_notice().await;
+        }
+
+        #[tokio::test]
+        #[ignore = "requires Postgres and MinIO"]
+        async fn a_retained_notice_cannot_absorb_the_next() {
+            super::a_retained_notice_cannot_absorb_the_next().await;
         }
 
         #[tokio::test]
