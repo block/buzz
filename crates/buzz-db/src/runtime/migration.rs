@@ -1695,14 +1695,16 @@ mod postgres_tests {
              from the migrations; update schema/tables/public/channels.sql to match"
         );
         // The channel-id lookup index (0027) serves tenant-independent channel
-        // lookups. Its shapes differ only by that `INCLUDE`, so check that each
-        // path builds it as a partial index on live rows.
+        // lookups. pgschema turns its `INCLUDE (community_id)` into a second key
+        // column, so check only that each path builds it on `id` first, as a
+        // partial index on live rows.
         for (name, pool) in [("desired state", &desired), ("migrations", &migrated)] {
             let definition = index_definition(pool, "idx_channels_id_live")
                 .await
                 .unwrap_or_else(|| panic!("the {name} must create idx_channels_id_live"));
             assert!(
-                definition.contains("(id)") && definition.contains("WHERE (deleted_at IS NULL)"),
+                definition.contains("USING btree (id")
+                    && definition.ends_with("WHERE (deleted_at IS NULL)"),
                 "the {name} must build idx_channels_id_live on live channel ids: {definition}"
             );
         }
