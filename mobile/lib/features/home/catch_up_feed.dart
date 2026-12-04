@@ -88,52 +88,135 @@ final catchUpReactionHistoryProvider = FutureProvider.autoDispose
     .family<List<NostrEvent>, CatchUpReactionTarget>((ref, target) async {
       ref.watch(relayConfigProvider);
       ref.watch(myPubkeyProvider);
-      final connected = ref.watch(
-        relaySessionProvider.select((s) => s.status == SessionStatus.connected),
-      );
-      if (!connected) return const [];
-      return ref
-          .watch(_auxBatchProvider(target.channelId))
-          .read(target.messageId);
+      if (ref.read(relaySessionProvider).status != SessionStatus.connected) {
+        ref.watch(
+          relaySessionProvider.select(
+            (s) => s.status == SessionStatus.connected,
+          ),
+        );
+        return const [];
+      }
+      final index = ref.watch(_homeAuxIndexProvider);
+      final keep = ref.keepAlive();
+      index.reading++;
+      try {
+        final batch = await ref
+            .watch(_auxBatchProvider(target.channelId))
+            .read(target.messageId);
+        final reactions = {
+          for (final event in batch)
+            if (event.kind == EventKind.reaction &&
+                event.tags.any(
+                  (t) =>
+                      t.length >= 2 &&
+                      t.first == 'e' &&
+                      t[1] == target.messageId,
+                ))
+              event.id: event,
+        };
+        for (final id in reactions.keys) {
+          index.reactionTargets[id] = target;
+        }
+        return [
+          ...reactions.values,
+          for (final event in [...batch, ...index.pendingDeletes.values])
+            if ((event.kind == EventKind.deletion ||
+                    event.kind == EventKind.nip29DeleteEvent) &&
+                (event.channelId == null ||
+                    event.channelId == target.channelId) &&
+                event.tags.any(
+                  (t) =>
+                      t.length >= 2 &&
+                      t.first == 'e' &&
+                      reactions.containsKey(t[1]),
+                ))
+              event,
+        ];
+      } catch (_) {
+        keep.close();
+        rethrow;
+      } finally {
+        if (--index.reading == 0) index.pendingDeletes.clear();
+      }
     });
 
-final catchUpLiveAuxProvider = StreamProvider.autoDispose<List<NostrEvent>>((
-  ref,
-) {
+typedef HomeAuxObserver = void Function() Function(void Function(NostrEvent));
+final homeAuxObserverProvider = Provider<HomeAuxObserver>(
+  (ref) => ref.watch(relaySessionProvider.notifier).addLiveEventObserver,
+);
+
+/// One observer routes live changes only to messages requested in this session.
+class _HomeAuxIndex {
+  final messages = <String, CatchUpReactionTarget>{};
+  final reactionTargets = <String, CatchUpReactionTarget>{};
+  final updates = <CatchUpReactionTarget, void Function(NostrEvent)>{};
+
+  // A delete can arrive after a history request starts but before its
+  // reaction IDs are indexed. Keep these only until the reads complete.
+  final pendingDeletes = <String, NostrEvent>{};
+  int reading = 0;
+
+  void observe(NostrEvent event) {
+    final deletion =
+        event.kind == EventKind.deletion ||
+        event.kind == EventKind.nip29DeleteEvent;
+    if (!deletion && event.kind != EventKind.reaction) return;
+    if (deletion && reading > 0) pendingDeletes[event.id] = event;
+    final targets = <CatchUpReactionTarget>{};
+    for (final tag in event.tags) {
+      if (tag.length < 2 || tag.first != 'e') continue;
+      final target = messages[tag[1]] ?? reactionTargets[tag[1]];
+      if (target == null ||
+          (event.channelId != null && target.channelId != event.channelId)) {
+        continue;
+      }
+      targets.add(target);
+      if (event.kind == EventKind.reaction) reactionTargets[event.id] = target;
+    }
+    for (final target in targets) {
+      updates[target]?.call(event);
+    }
+  }
+}
+
+final _homeAuxIndexProvider = Provider((ref) {
   ref.watch(relayConfigProvider);
   ref.watch(myPubkeyProvider);
-  final session = ref.watch(relaySessionProvider.notifier);
-  final stream = StreamController<List<NostrEvent>>();
-  final events = <String, NostrEvent>{};
-  final remove = session.addLiveEventObserver((event) {
-    if (!NostrFilters.channelAuxKinds.contains(event.kind) ||
-        events.containsKey(event.id)) {
-      return;
-    }
-    events[event.id] = event;
-    if (events.length > 256) events.remove(events.keys.first);
-    stream.add(events.values.toList());
-  });
-  ref.onDispose(() {
-    remove();
-    unawaited(stream.close());
-  });
-  return stream.stream;
+  final index = _HomeAuxIndex();
+  ref.onDispose(ref.watch(homeAuxObserverProvider)(index.observe));
+  return index;
 });
+
+class _MessageLiveAux extends Notifier<Map<String, NostrEvent>> {
+  _MessageLiveAux(this.target);
+  final CatchUpReactionTarget target;
+
+  @override
+  Map<String, NostrEvent> build() {
+    final index = ref.watch(_homeAuxIndexProvider);
+    index.messages[target.messageId] = target;
+    index.updates[target] = (event) {
+      if (!state.containsKey(event.id)) state = {...state, event.id: event};
+    };
+    ref.onDispose(() => index.updates.remove(target));
+    return const {};
+  }
+}
+
+final _messageLiveAuxProvider =
+    NotifierProvider.family<
+      _MessageLiveAux,
+      Map<String, NostrEvent>,
+      CatchUpReactionTarget
+    >(_MessageLiveAux.new);
 
 final catchUpReactionsProvider = Provider.autoDispose
     .family<List<TimelineReaction>, CatchUpReactionTarget>((ref, target) {
       final history =
           ref.watch(catchUpReactionHistoryProvider(target)).value ??
           const <NostrEvent>[];
-      final live =
-          ref.watch(catchUpLiveAuxProvider).value ?? const <NostrEvent>[];
-      final events = mergeThreadEvents(
-        history,
-        live.where(
-          (e) => e.channelId == null || e.channelId == target.channelId,
-        ),
-      );
+      final live = ref.watch(_messageLiveAuxProvider(target)).values;
+      final events = mergeThreadEvents(history, live);
       final deleted = {
         for (final e in events)
           if (e.kind == EventKind.deletion ||
@@ -169,6 +252,11 @@ final catchUpParentProvider = FutureProvider.autoDispose
     ) async {
       ref.watch(relayConfigProvider);
       ref.watch(myPubkeyProvider);
+      if (!ref.watch(
+        relaySessionProvider.select((s) => s.status == SessionStatus.connected),
+      )) {
+        return null;
+      }
       final events = await ref
           .watch(_parentBatchProvider)
           .read(target.messageId);

@@ -93,7 +93,10 @@ class _CardMessage extends ConsumerWidget {
     requestLinkedProfiles(ref, keys);
     final profiles = keys.isEmpty
         ? const <String, UserProfile>{}
-        : ref.watch(userCacheProvider);
+        : {
+            for (final key in keys)
+              key: ?ref.watch(userCacheProvider.select((p) => p[key])),
+          };
     final agents = keys.isEmpty
         ? const <String>{}
         : agentPubkeysWithProfileOwners(
@@ -543,7 +546,7 @@ class _CardByline extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final own = author == ref.watch(myPubkeyProvider);
-    final profile = ref.watch(userCacheProvider)[author];
+    final profile = ref.watch(userCacheProvider.select((p) => p[author]));
     return Padding(
       padding: EdgeInsets.only(
         left: own ? 0 : messageBubbleHorizontalInset,
@@ -568,17 +571,22 @@ class _CardByline extends ConsumerWidget {
 
 class _ThreadExchange extends ConsumerWidget {
   const _ThreadExchange({
+    required this.visible,
     required this.item,
     required this.avatar,
     required this.reactionBubble,
   });
   final CatchUpEntry item;
+  final bool visible;
   final Widget Function(String author) avatar;
   final _BubbleBuilder reactionBubble;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final parent = item.channelMessages.isNotEmpty
+    final parent =
+        !visible ||
+            ModalRoute.isCurrentOf(context) == false ||
+            item.channelMessages.isNotEmpty
         ? null
         : ref
               .watch(

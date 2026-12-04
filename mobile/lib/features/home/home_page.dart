@@ -373,7 +373,10 @@ class HomePage extends HookConsumerWidget {
           enabled: homeSelected,
           child: strip != null && !wide
               ? const SizedBox.shrink()
-              : catchUp(context, visible: homeSelected),
+              : catchUp(
+                  context,
+                  visible: homeSelected && showWorkspaceNavigation,
+                ),
         ),
       ],
     );

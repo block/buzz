@@ -51,6 +51,7 @@ import '../../shared/read_state/read_state_provider.dart';
 import '../activity/inbox_local_state_provider.dart';
 
 part 'catch_up_page/cards.dart';
+part 'catch_up_page/feed_card.dart';
 part 'catch_up_page/motion.dart';
 
 final _recapSpacing = TextStyle(
@@ -80,144 +81,20 @@ class CatchUpPage extends HookConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final community = ref.watch(relayConfigProvider);
     final viewer = ref.watch(myPubkeyProvider);
-    final entrance = useState<_ReactionEntrance?>(null);
-    final selected = useState<String?>(null);
-    useEffect(() {
-      selected.value = null;
-      entrance.value = null;
-      return null;
-    }, [community.baseUrl, viewer]);
-    VoidCallback reactTo(String channelId, TimelineMessage message) => () {
-      entrance.value = null;
-      selected.value = message.id;
-      addReactionPickerFor(
-        context: context,
-        message: message,
-        onPicked: (emoji) {
-          if (!context.mounted || MediaQuery.disableAnimationsOf(context)) {
-            return;
-          }
-          final existing = ref.read(
-            catchUpReactionsProvider((
-              channelId: channelId,
-              messageId: message.id,
-            )),
-          );
-          if (!existing.any(
-            (r) => r.emoji == emoji && r.reactedByCurrentUser,
-          )) {
-            entrance.value = (
-              id: message.id,
-              emoji: emoji,
-              previous: existing,
-              token: Object(),
-            );
-          }
-        },
-        onDismiss: () {
-          if (context.mounted && selected.value == message.id) {
-            selected.value = null;
-          }
-        },
-        onAdded: (emoji) {
-          if (!context.mounted) return;
-          ref.invalidate(
-            catchUpReactionHistoryProvider((
-              channelId: channelId,
-              messageId: message.id,
-            )),
-          );
-        },
-        onFailed: () {
-          if (context.mounted && entrance.value?.id == message.id) {
-            entrance.value = null;
-          }
-        },
-      )();
-    };
-    Widget reactionBubble(
-      String channelId,
-      TimelineMessage message,
-      Widget Function(double) child, {
-      Widget Function(Widget)? wrapMessage,
-      double avatarGutter = 0,
-    }) => _ReactionBubble(
-      loadReactions: visible,
-      wrapMessage: wrapMessage,
-      avatarGutter: avatarGutter,
-      strokeColor: context.colors.surface,
-      channelId: channelId,
-      message: message,
-      onReact: reactTo(channelId, message),
-      onActions: () {
-        final channel = ref.read(channelByIdProvider(channelId));
-        final timeline = formatTimeline(
-          ref.read(channelMessagesProvider(channelId)).value ?? [],
-          currentPubkey: viewer,
-        );
-        final thread = parseThreadReference(message.tags);
-        final reactions = ref.read(
-          catchUpReactionsProvider((
-            channelId: channelId,
-            messageId: message.id,
-          )),
-        );
-        final selectedMessage =
-            timeline.where((m) => m.id == message.id).firstOrNull ??
-            TimelineMessage(
-              id: message.id,
-              pubkey: message.pubkey,
-              createdAt: message.createdAt,
-              content: message.content,
-              tags: message.tags,
-              rootId: thread.rootId,
-              parentId: thread.parentId,
-              reactions: reactions,
-              mentionPubkeys: mentionedPubkeysFromTags(message.tags).toList(),
-            );
-        showMessageActions(
-          context: context,
-          ref: ref,
-          message: selectedMessage,
-          channelId: channelId,
-          canManageMessage: readCanManageMessage(
-            ref,
-            selectedMessage.pubkey,
-            viewer,
-          ),
-          currentPubkey: viewer,
-          isMember: channel?.isMember ?? false,
-          isArchived: channel?.isArchived ?? false,
-          reactions: reactions,
-          allMessages: timeline.contains(selectedMessage)
-              ? timeline
-              : [...timeline, selectedMessage],
-        );
-      },
-      selected: selected.value == message.id,
-      onLanded: (completed) {
-        if (context.mounted && entrance.value == completed) {
-          entrance.value = null;
-        }
-      },
-      entrance: entrance.value?.id == message.id ? entrance.value : null,
-      child: child,
+    final viewerName = ref.watch(
+      userCacheProvider.select((profiles) => profiles[viewer]?.displayName),
     );
-    final profiles = ref.watch(userCacheProvider);
     final profile = ref.watch(profileProvider);
     final liveProfile = profile.asData;
     final name =
-        (liveProfile == null
-                ? profiles[viewer]?.displayName
-                : liveProfile.value?.displayName)
+        (liveProfile == null ? viewerName : liveProfile.value?.displayName)
             ?.trim() ??
         '';
     final greeting = name.isEmpty
         ? 'Hey'
         : 'Hey, ${name.split(RegExp(r'\s+')).first}';
-    final digest = ref.watch(catchUpFeedProvider);
+    final digest = ref.watch(_feedLayoutProvider).rows;
     final total = ref.watch(catchUpCountProvider);
     final ready = ref.watch(catchUpCountReadyProvider);
     final incomplete = !ready && ref.watch(catchUpIncompleteProvider);
@@ -257,58 +134,14 @@ class CatchUpPage extends HookConsumerWidget {
     final headline = caughtUp
         ? 'You’re all caught up.'
         : 'You have $total ${total == 1 ? 'update' : 'updates'}.';
-    Widget senderAvatar(String author, {double size = 64}) {
-      final profile = profiles[author];
-      final isAgent = profile?.ownerPubkey != null;
-      final descriptor = parseAnimatedAvatarUrl(profile?.avatarUrl);
-      final fallback = Center(
-        child: Text(
-          (profile?.label ?? shortPubkey(author)).characters.first,
-          style: _recapSpacing.copyWith(fontSize: size * .4),
-        ),
-      );
-      final poster = descriptor?.posterUrl ?? profile?.avatarUrl;
-      if (usesInsetAgentArtwork(poster) || descriptor != null) {
-        const inset = 2.0;
-        final Widget artwork;
-        if (usesInsetAgentArtwork(poster)) {
-          artwork = PresetAgentAvatar(
-            imageUrl: poster!,
-            size: size - 2 * inset,
-            artworkScale: 1,
-            fallback: fallback,
-          );
-        } else if (MediaQuery.disableAnimationsOf(context)) {
-          artwork = AvatarImageContent(imageUrl: poster, fallback: fallback);
-        } else {
-          artwork = ProgressiveAnimatedAvatar(
-            descriptor: descriptor!,
-            fallback: fallback,
-            preferPosterThumbnail: false,
-          );
-        }
-        return SizedBox.square(
-          dimension: size,
-          child: Padding(padding: const EdgeInsets.all(inset), child: artwork),
-        );
-      }
-      return AvatarImage(
-        imageUrl: profile?.avatarUrl,
-        radius: size / 2,
-        isAgent: isAgent,
-        backgroundColor: context.controlSurface,
-        fallback: fallback,
-      );
-    }
-
     final rowTitleStyle = messageBodyTextStyle.copyWith(
       fontSize: 16,
       height: 1.5,
       fontWeight: FontWeight.w400,
       color: context.colors.onSurface,
     );
-    final displayed = feedPending ? const <CatchUpEntry>[] : digest;
-    final sections = <String, List<CatchUpEntry>>{};
+    final displayed = feedPending ? const <_FeedRow>[] : digest;
+    final sections = <String, List<_FeedRow>>{};
     for (final item in displayed.where((item) => item.section != 'Channels')) {
       (sections[item.section] ??= []).add(item);
     }
@@ -336,7 +169,7 @@ class CatchUpPage extends HookConsumerWidget {
       );
     }
 
-    void jumpToSection(List<CatchUpEntry> items) {
+    void jumpToSection(List<_FeedRow> items) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (context.mounted) reveal(items.first.id);
       });
@@ -359,181 +192,27 @@ class CatchUpPage extends HookConsumerWidget {
       color: context.colors.onSurface,
     );
     final summaryLabel = rowTitleStyle.copyWith(fontWeight: FontWeight.w500);
-    void markRead(CatchUpEntry item) {
-      if (!context.mounted ||
-          ref.read(myPubkeyProvider) != viewer ||
-          ref.read(relayConfigProvider).baseUrl != community.baseUrl) {
-        return;
-      }
-      ref.read(inboxLocalStateProvider.notifier).clearUnread([
-        item.id,
-        ...item.marks.keys,
-      ]);
-      final source = item.id == 'source:${item.channel.id}';
-      final groupedThread =
-          item.kind == 'Threads' || item.id.startsWith('dm-thread:');
-      final ordinaryRecap = source && !item.channel.isDm;
-      String? frontier;
-      if (ordinaryRecap) {
-        final observed = ref
-            .read(channelsProvider.notifier)
-            .observedUnreadEventsByChannel[item.channel.id];
-        // This marker covers ordinary posts only. Broadcast replies require
-        // individual message marks even when shown in a channel recap.
-        if (item.marks.keys.every(
-          (id) => observed?[id]?.channelCatchUp == true,
-        )) {
-          frontier = activityContextKey(item.channel.id);
-        }
-      } else if (source) {
-        frontier = item.channel.id;
-      } else if (groupedThread) {
-        frontier = threadContextKey(item.replyRootId);
-      }
-      final current = ref.read(catchUpFeedProvider);
-      final overlapping = current
-          .where(
-            (entry) =>
-                entry.channel.id == item.channel.id &&
-                (ordinaryRecap
-                    ? entry.id == item.id
-                    : source ||
-                          entry.replyRootId == item.replyRootId ||
-                          entry.id == 'source:${entry.channel.id}'),
-          )
-          .expand((entry) => entry.marks.entries)
-          .any(
-            (mark) =>
-                mark.value <= item.at && !item.marks.containsKey(mark.key),
-          );
-      if (frontier != null &&
-          !overlapping &&
-          ref.read(catchUpCountReadyProvider)) {
-        ref
-            .read(readStateProvider.notifier)
-            .markContextRead(frontier, item.at, explicit: true);
-        return;
-      }
-      for (final entry in item.marks.entries) {
-        ref
-            .read(readStateProvider.notifier)
-            .markContextRead(
-              msgContextKey(entry.key),
-              entry.value,
-              explicit: true,
-            );
-      }
-    }
-
-    void openMessage(CatchUpEntry item, {bool focusComposer = false}) {
-      final pane = ConversationPaneScope.maybeOf(context);
-      final compactThread =
-          item.threadId != null &&
-          !usesConversationPanes(
-            context,
-            windowSize: MediaQuery.sizeOf(context),
-          );
-      Widget destination(BuildContext _) => ChannelDetailPage(
-        channel: item.channel,
-        initialMessageId: item.messageId,
-        focusComposer: focusComposer,
-        initialThreadRootId: item.threadId,
-        initialThreadRouteBehavior: compactThread || pane == null
-            ? InitialThreadRouteBehavior.replaceCurrentRoute
-            : InitialThreadRouteBehavior.push,
-      );
-      if (compactThread) {
-        Navigator.of(
-          context,
-        ).push(MaterialPageRoute<void>(builder: destination));
-      } else {
-        openConversationPane(
-          context,
-          item.messageId,
-          destination,
-          reopen: true,
-        );
-      }
-    }
-
     final cardShape = RoundedRectangleBorder(
       borderRadius: BorderRadius.circular(40),
     );
-    Widget buildCard(CatchUpEntry item) {
-      ref.read(userCacheProvider.notifier).requestLinked({
-        item.author,
-        ...item.channelMessages.map((event) => event.pubkey),
-      });
-      return KeyedSubtree(
-        key: ValueKey(('card', item.id)),
-        child: Semantics(
-          key: cardKeys[item.id],
-          customSemanticsActions: {
-            const CustomSemanticsAction(label: 'Mark as read'): () =>
-                markRead(item),
-          },
-          child: Padding(
-            padding: const EdgeInsets.only(bottom: Grid.half),
-            child: _MarkReadSwipe(
-              id: item.id,
-              onRead: () => markRead(item),
-              child: Card(
-                margin: EdgeInsets.zero,
-                elevation: 0,
-                color: cardColor,
-                shape: cardShape,
-                clipBehavior: Clip.antiAlias,
-                child: GestureDetector(
-                  behavior: HitTestBehavior.opaque,
-                  onTap: () => openMessage(item),
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: Grid.sm,
-                      vertical: Grid.md,
-                    ),
-                    child: _ChannelRecap(
-                      exchange:
-                          (item.section == 'Thread replies' ||
-                              item.section == 'Channels' ||
-                              (item.section == 'DMs' && item.threadId != null))
-                          ? _ThreadExchange(
-                              item: item,
-                              avatar: (author) => senderAvatar(
-                                author,
-                                size: item.channelMessages.isNotEmpty
-                                    ? messageAvatarSize
-                                    : 64,
-                              ),
-                              reactionBubble: reactionBubble,
-                            )
-                          : null,
-                      sender:
-                          (item.section == 'Thread replies' ||
-                              item.section == 'Channels' ||
-                              (item.section == 'DMs' && item.threadId != null))
-                          ? null
-                          : senderAvatar(item.author),
-                      senderTitle: item.section == 'Mentions'
-                          ? profiles[item.author]?.label ??
-                                shortPubkey(item.author)
-                          : null,
-                      source: item.source,
-                      item: item,
-                      reactionBubble: reactionBubble,
-                      footer: _ReplyFooter(
-                        onReact: reactTo(item.channel.id, _recapMessage(item)),
-                        onReply: () => openMessage(item, focusComposer: true),
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-            ),
-          ),
-        ),
-      );
-    }
-
+    final cards = useMemoized(() => <String, Widget>{}, [
+      visible,
+      viewer,
+      theme,
+      ref.watch(relayConfigProvider).baseUrl,
+    ]);
+    cards.removeWhere((id, _) => !ids.contains(id));
+    Widget buildCard(_FeedRow row) => cards.putIfAbsent(
+      row.id,
+      () => _FeedCard(
+        key: ValueKey(('card', row.id)),
+        id: row.id,
+        anchor: cardKeys[row.id]!,
+        visible: visible,
+        strokeColor: context.colors.surface,
+        cardColor: cardColor,
+      ),
+    );
     final content = Padding(
       padding: const EdgeInsets.fromLTRB(Grid.half, 0, Grid.half, 190),
       child: _LoadingTransition(

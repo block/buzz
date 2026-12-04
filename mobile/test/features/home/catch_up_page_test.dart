@@ -1,4 +1,3 @@
-import 'dart:async';
 import 'package:buzz/features/channels/channel_management_provider.dart';
 import 'package:buzz/features/channels/reaction_row.dart';
 import 'package:buzz/features/channels/message_footer_layout.dart';
@@ -136,7 +135,7 @@ Future<void> _openHome(
           channelActionsProvider.overrideWithValue(reactions),
         if (relay != null) relaySessionProvider.overrideWith(() => relay),
         if (relay != null)
-          catchUpLiveAuxProvider.overrideWith((ref) => relay.updates.stream),
+          homeAuxObserverProvider.overrideWithValue(relay.observe),
         catchUpReactionHistoryProvider.overrideWith(
           (ref, channelId) async => [
             if (reactions != null)
@@ -1028,6 +1027,22 @@ void main() {
         sig: '',
       ),
     );
+    for (var i = 0; i < 300; i++) {
+      relay.deliver(
+        'unrelated',
+        NostrEvent(
+          id: 'other-$i',
+          pubkey: author,
+          createdAt: 111,
+          kind: EventKind.reaction,
+          tags: const [
+            ['e', 'elsewhere'],
+          ],
+          content: '👍',
+          sig: '',
+        ),
+      );
+    }
     await tester.pumpAndSettle();
     expect(tester.widget<ReactionRow>(rows).reactions.single.emoji, '👍');
 
