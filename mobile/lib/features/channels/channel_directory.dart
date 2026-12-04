@@ -723,7 +723,13 @@ extension _ObservedUnreadRecording on ChannelsNotifier {
 
     // Refresh and reconnect replay history the registry already holds. Only
     // an insertion changes the channel's events, so only it stamps them.
-    if (inserted) _observedUnreadRevisions.touch(channel.id);
+    if (inserted) {
+      _observedUnreadRevisions.touch(channel.id);
+      if (_observedUnreadEventsByChannel[channel.id]!.length >=
+          _unreadCatchUpLimit) {
+        _completeWindows.remove(channel.id);
+      }
+    }
 
     final current = _latestObservedByChannel[channel.id] ?? 0;
     if (event.createdAt > current) {

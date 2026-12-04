@@ -12,6 +12,7 @@
 //! Multiple pod replicas can run this worker concurrently — the DB-level action
 //! lease (`action_lease_token` / `action_lease_expires_at`) prevents double-mutation.
 
+use buzz_db::Scope;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -40,7 +41,7 @@ pub async fn run(state: Arc<AppState>) {
         let lease_until = Utc::now() + chrono::Duration::seconds(LEASE_SECS);
         let batch = match state
             .db
-            .claim_stranded_admin_action_batch(&worker_id, lease_until, BATCH_SIZE)
+            .claim_stranded_admin_action_batch(Scope::Fleet, &worker_id, lease_until, BATCH_SIZE)
             .await
         {
             Ok(rows) => rows,
@@ -75,7 +76,11 @@ pub(crate) async fn recover_one(state: &Arc<AppState>, claim: StrandedActionClai
 
     // Resolve the community tenant for this action.
     let community_id = buzz_core::CommunityId::from_uuid(rec.report_community_id);
-    let tenant = match state.db.lookup_community_host(community_id).await {
+    let tenant = match state
+        .db
+        .lookup_community_host(Scope::Fleet, community_id)
+        .await
+    {
         Ok(Some(host)) => buzz_core::tenant::TenantContext::resolved(community_id, host),
         Ok(None) => {
             warn!(
@@ -148,7 +153,11 @@ pub(crate) async fn recover_one(state: &Arc<AppState>, claim: StrandedActionClai
         // Non-kick actions: always re-derive from the report.
         // Pre-migration kick rows: re-derive so the convergence gate can use the
         // result as a legacy-context fallback (see report_resolution.rs).
-        let report = match state.db.admin_get_report_for_enforcement(report_id).await {
+        let report = match state
+            .db
+            .admin_get_report_for_enforcement(Scope::Fleet, report_id)
+            .await
+        {
             Ok(Some(r)) => r,
             Ok(None) => {
                 warn!(action_id = %action_id, "Action recovery: report not found");

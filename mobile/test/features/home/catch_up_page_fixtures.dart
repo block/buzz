@@ -1,9 +1,15 @@
 part of 'catch_up_page_test.dart';
 
 class _ReactionRelay extends RelaySessionNotifier {
+  void setStatus(SessionStatus status) => state = SessionState(status: status);
+  final parents = <NostrFilter>[];
   final queries = <List<NostrFilter>>[];
-  final updates = StreamController<List<NostrEvent>>.broadcast();
-  final events = <NostrEvent>[];
+  final observers = <void Function(NostrEvent)>[];
+  void Function() observe(void Function(NostrEvent) listener) {
+    observers.add(listener);
+    return () => observers.remove(listener);
+  }
+
   @override
   SessionState build() => const SessionState(status: SessionStatus.connected);
 
@@ -20,11 +26,15 @@ class _ReactionRelay extends RelaySessionNotifier {
   Future<List<NostrEvent>> fetchHistory(
     NostrFilter filter, {
     Duration timeout = const Duration(seconds: 8),
-  }) async => const [];
+  }) async {
+    parents.add(filter);
+    return const [];
+  }
 
   void deliver(String channel, NostrEvent event) {
-    events.add(event);
-    updates.add(List.of(events));
+    for (final observer in observers) {
+      observer(event);
+    }
   }
 }
 
@@ -41,8 +51,15 @@ class _Reactions extends Fake implements ChannelActions {
 }
 
 class _Channels extends ChannelsNotifier {
-  _Channels({this.extraChannel = false, this.includeDm = false});
-  final bool includeDm;
+  @override
+  bool hasCompleteUnreadWindow(String id) => completeWindow;
+  _Channels({
+    this.extraChannel = false,
+    this.includeDm = false,
+    this.groupDm = false,
+    this.completeWindow = true,
+  });
+  final bool includeDm, groupDm, completeWindow;
   final bool extraChannel;
   ObservedUnreadEvent? incoming;
   void deliver(ObservedUnreadEvent event) {
@@ -64,7 +81,9 @@ class _Channels extends ChannelsNotifier {
         id: name,
         name: name,
         channelType: name == 'DM' ? 'dm' : 'stream',
-        participantPubkeys: name == 'DM' ? [root, author] : [],
+        participantPubkeys: name == 'DM'
+            ? [root, author, if (groupDm) 'other']
+            : [],
         visibility: 'private',
         description: '',
         createdBy: author,
@@ -118,7 +137,7 @@ class _Channels extends ChannelsNotifier {
             channelCatchUp: name != 'DM',
             recapEvent: NostrEvent(
               id: 'earlier',
-              pubkey: name == 'DM' ? author : 'other',
+              pubkey: name == 'DM' && !groupDm ? author : 'other',
               createdAt: 90,
               kind: 9,
               tags: [

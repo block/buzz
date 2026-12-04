@@ -13,9 +13,10 @@ void _reviewRegressionTests() {
     final targets = [
       for (var i = 0; i < 3; i++) (channelId: 'room', messageId: 'message-$i'),
     ];
-    for (final t in targets.take(2)) {
-      container.listen(catchUpReactionHistoryProvider(t), (_, _) {});
-    }
+    final mounted = [
+      for (final t in targets.take(2))
+        container.listen(catchUpReactionHistoryProvider(t), (_, _) {}),
+    ];
     await Future.wait(
       targets
           .take(2)
@@ -28,9 +29,85 @@ void _reviewRegressionTests() {
     expect(relay.queries.first.single.tags['#e'], ['message-0', 'message-1']);
     container.listen(catchUpReactionHistoryProvider(targets.last), (_, _) {});
     await container.read(catchUpReactionHistoryProvider(targets.last).future);
+    for (final subscription in mounted) {
+      subscription.close();
+    }
+    await container.pump();
+    await container.read(catchUpReactionHistoryProvider(targets.first).future);
+    relay.setStatus(SessionStatus.reconnecting);
+    await container.pump();
+    relay.setStatus(SessionStatus.connected);
+    await container.pump();
+    await container.read(catchUpReactionHistoryProvider(targets.last).future);
     expect(relay.queries.length, 4);
     expect(relay.queries.last.single.tags['#e'], ['message-2']);
   });
+  test('offline parent waits for connection', () async {
+    final relay = _ReactionRelay();
+    final container = ProviderContainer(
+      overrides: [
+        myPubkeyProvider.overrideWithValue('me'),
+        relaySessionProvider.overrideWith(() => relay),
+      ],
+    );
+    addTearDown(container.dispose);
+    container.read(relaySessionProvider);
+    relay.setStatus(SessionStatus.disconnected);
+    final provider = catchUpParentProvider((
+      channelId: 'room',
+      messageId: 'root',
+    ));
+    container.listen(provider, (_, _) {});
+    expect(await container.read(provider.future), isNull);
+    expect(relay.parents, isEmpty);
+    relay.setStatus(SessionStatus.connected);
+    await container.read(provider.future);
+    expect(relay.parents.single.ids, ['root']);
+  });
+
+  test(
+    'a paused Home listener resumes with the current reactions after unrelated traffic',
+    () async {
+      final relay = _ReactionRelay();
+      final container = ProviderContainer(
+        overrides: [
+          myPubkeyProvider.overrideWithValue('me'),
+          relaySessionProvider.overrideWith(() => relay),
+          homeAuxObserverProvider.overrideWithValue(relay.observe),
+        ],
+      );
+      addTearDown(container.dispose);
+      const target = (channelId: 'room', messageId: 'message');
+      final provider = catchUpReactionsProvider(target);
+      final subscription = container.listen(provider, (_, _) {});
+      await container.read(catchUpReactionHistoryProvider(target).future);
+      NostrEvent event(String id, String target, int kind) => NostrEvent(
+        id: id,
+        pubkey: 'alice',
+        createdAt: 1,
+        kind: kind,
+        tags: [
+          ['e', target],
+        ],
+        sig: '',
+        content: '👍',
+      );
+      relay.deliver('room', event('old', 'message', EventKind.reaction));
+      expect(subscription.read().single.emoji, '👍');
+      subscription.pause();
+      relay.deliver('room', event('delete', 'old', EventKind.deletion));
+      for (var i = 0; i < 300; i++) {
+        relay.deliver(
+          'elsewhere',
+          event('other-$i', 'other', EventKind.reaction),
+        );
+      }
+      subscription.resume();
+      await container.pump();
+      expect(subscription.read(), isEmpty);
+    },
+  );
+
   testWidgets('20 unread channels of 50 messages build bounded previews', (
     tester,
   ) async {
@@ -75,13 +152,66 @@ void _reviewRegressionTests() {
     expect(auxCalls, inInclusiveRange(1, 12));
   });
 
-  for (final ready in [true, false]) {
+  testWidgets('an update in one channel rebuilds only its card', (
+    tester,
+  ) async {
+    await tester.binding.setSurfaceSize(const Size(500, 4000));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    await _openHome(tester);
+    final container = ProviderScope.containerOf(
+      tester.element(find.byType(CatchUpPage)),
+      listen: false,
+    );
+    final page = tester.element(find.byType(CatchUpPage));
+    final changed = tester.element(
+      find.byKey(const ValueKey(('card', 'source:Walkthrough prep'))),
+    );
+    final unchanged = tester.element(
+      find.byKey(const ValueKey(('card', 'source:mobile'))),
+    );
+    final built = <Element>{};
+    final previous = debugOnRebuildDirtyWidget;
+    debugOnRebuildDirtyWidget = (element, _) => built.add(element);
+    try {
+      (container.read(channelsProvider.notifier) as _Channels).deliver(
+        ObservedUnreadEvent(
+          id: 'next',
+          createdAt: 102,
+          rootId: null,
+          highPriority: false,
+          countsTowardBadge: false,
+          recapEvent: const NostrEvent(
+            id: 'next',
+            createdAt: 102,
+            pubkey: 'another',
+            kind: 9,
+            tags: [
+              ['h', 'Walkthrough prep'],
+            ],
+            content: 'Next message',
+            sig: '',
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+    } finally {
+      debugOnRebuildDirtyWidget = previous;
+    }
+    expect(built, contains(changed));
+    expect(built, isNot(contains(unchanged)));
+    expect(built, isNot(contains(page)));
+  });
+  for (final (ready, complete) in [
+    (true, true),
+    (true, false),
+    (false, false),
+  ]) {
     testWidgets(
-      'swiping a channel recap preserves its mention and thread reply (history ready: $ready)',
+      'swiping a channel recap preserves its mention and thread reply (history ready: $ready, complete channel: $complete)',
       (tester) async {
         await tester.binding.setSurfaceSize(const Size(500, 1200));
         addTearDown(() => tester.binding.setSurfaceSize(null));
-        await _openHome(tester, historyReady: ready);
+        await _openHome(tester, historyReady: ready, completeWindow: complete);
         final container = ProviderScope.containerOf(
           tester.element(find.byType(CatchUpPage)),
           listen: false,
@@ -103,7 +233,7 @@ void _reviewRegressionTests() {
           unorderedEquals(['Mentions', 'Thread replies']),
         );
         expect(container.read(readStateProvider).contexts, {
-          (ready ? 'activity:mobile' : 'msg:mobile'): 100,
+          (ready && complete ? 'activity:mobile' : 'msg:mobile'): 100,
         });
       },
     );

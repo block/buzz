@@ -24,7 +24,6 @@ import '../../shared/community/community_membership_provider.dart';
 import '../../shared/community/community_provider.dart';
 import '../../shared/shortcuts/keyboard_shortcuts.dart';
 import '../../shared/community/community_icon_provider.dart';
-import '../../shared/community/community_avatar.dart';
 import '../../shared/widgets/ios_message_create_button.dart';
 import '../../shared/widgets/ios_glass_navigation_button.dart';
 import '../../shared/widgets/bottom_up_page_route.dart';
@@ -190,39 +189,12 @@ class HomePage extends HookConsumerWidget {
       communityActions: communityActions(() => communitySwitcher.value?.call()),
     );
     final messages = ChannelsPage(
+      onSearch: openSearch,
       settingsPageBuilder: settingsPageBuilder,
       communitySwitcherAction: communitySwitcher,
       communityAvatarDestination: homeSelected ? homeCommunityAvatar : null,
-      messagesActionsBuilder: (openSwitcher, avatarKey) {
-        final moreActions = communityActions(openSwitcher);
+      messagesActionsBuilder: (_, _) {
         return [
-          if (strip == null || wide) ...[
-            IconButton(
-              tooltip: 'Search',
-              onPressed: openSearch,
-              icon: const Icon(BuzzIcons.search300),
-            ),
-            if (defaultTargetPlatform == TargetPlatform.iOS)
-              IosMessageCreateButton(
-                key: const ValueKey('messages-header-new'),
-                actions: creationActions,
-                dividerBefore: const {3},
-                accessibilityLabel: 'New',
-                width: buzzNavigationActionSize,
-                height: buzzNavigationActionSize,
-                plain: false,
-              )
-            else
-              AndroidExpandingMenuButton(
-                actions: creationActions,
-                dividerBefore: const {3},
-                width: 48,
-                height: 48,
-                trigger: const Icon(BuzzIcons.plus),
-                blurBackground: true,
-              ),
-            const SizedBox(width: Grid.xs),
-          ],
           _NativeControlsGate(
             builder: (_, nativeControlsVisible) =>
                 defaultTargetPlatform == TargetPlatform.iOS &&
@@ -304,43 +276,27 @@ class HomePage extends HookConsumerWidget {
                     ],
                   ),
           ),
-          if (defaultTargetPlatform != TargetPlatform.android ||
-              !phoneNavigation) ...[
+          if (strip == null || wide) ...[
             const SizedBox(width: Grid.xs),
-            SizedBox(
-              key: avatarKey,
-              child: defaultTargetPlatform == TargetPlatform.iOS
-                  ? IosMessageCreateButton(
-                      actions: moreActions,
-                      dividerBefore: OrganizationEnvironment.enabled
-                          ? const {}
-                          : const {1},
-                      icon: 'more',
-                      avatarUrl: communityIcon,
-                      avatarInitial: communityName.isEmpty
-                          ? '?'
-                          : communityName.characters.first.toUpperCase(),
-                      accessibilityLabel: 'Community menu',
-                      width: buzzNavigationActionSize,
-                      height: buzzNavigationActionSize,
-                      plain: false,
-                    )
-                  : AndroidExpandingMenuButton(
-                      label: 'Community menu',
-                      backgroundColor: context.colors.surfaceContainerHighest,
-                      actions: moreActions,
-                      dividerBefore: OrganizationEnvironment.enabled
-                          ? const {}
-                          : const {1},
-                      width: 48,
-                      height: 48,
-                      trigger: CommunityAvatar(
-                        name: communityName,
-                        relayUrl: community?.relayUrl,
-                        size: 36,
-                      ),
-                    ),
-            ),
+            if (defaultTargetPlatform == TargetPlatform.iOS)
+              IosMessageCreateButton(
+                key: const ValueKey('messages-header-new'),
+                actions: creationActions,
+                dividerBefore: const {3},
+                accessibilityLabel: 'New',
+                width: buzzNavigationActionSize,
+                height: buzzNavigationActionSize,
+                plain: false,
+              )
+            else
+              AndroidExpandingMenuButton(
+                actions: creationActions,
+                dividerBefore: const {3},
+                width: 48,
+                height: 48,
+                trigger: const Icon(BuzzIcons.plus),
+                backgroundColor: context.colors.surfaceContainerHighest,
+              ),
           ],
         ];
       },
@@ -376,7 +332,10 @@ class HomePage extends HookConsumerWidget {
           enabled: homeSelected,
           child: strip != null && !wide
               ? const SizedBox.shrink()
-              : catchUp(context, visible: homeSelected),
+              : catchUp(
+                  context,
+                  visible: homeSelected && showWorkspaceNavigation,
+                ),
         ),
       ],
     );

@@ -1,4 +1,4 @@
-import 'dart:async';
+import 'package:flutter/semantics.dart';
 import 'package:buzz/features/channels/channel_management_provider.dart';
 import 'package:buzz/features/channels/reaction_row.dart';
 import 'package:buzz/features/channels/message_footer_layout.dart';
@@ -32,6 +32,7 @@ import 'package:flutter_test/flutter_test.dart';
 
 part 'catch_up_page_review_cases.dart';
 part 'catch_up_page_fixtures.dart';
+part 'catch_up_wes_cases.dart';
 
 const author =
     'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
@@ -99,16 +100,21 @@ Future<void> _openHome(
   bool dark = false,
   bool settle = true,
   bool historyReady = true,
+  bool completeWindow = true,
   ValueNotifier<int>? liveCount,
   ValueNotifier<List<CatchUpEntry>>? liveFeed,
   CatchUpPage page = const CatchUpPage(),
   bool extraChannel = false,
   bool includeDm = false,
+  bool groupDm = false,
+  List<InboxItem>? inbox,
+  List<NostrEvent> history = const [],
   String viewer = 'reader',
   String mentionBody = 'Which frame?',
 }) async {
   final rows = [
-    ...inboxRows(mentionBody),
+    ...?inbox,
+    if (inbox == null) ...inboxRows(mentionBody),
     if (includeDm)
       ...buildInboxItems([
         for (final threaded in [false, true])
@@ -136,9 +142,10 @@ Future<void> _openHome(
           channelActionsProvider.overrideWithValue(reactions),
         if (relay != null) relaySessionProvider.overrideWith(() => relay),
         if (relay != null)
-          catchUpLiveAuxProvider.overrideWith((ref) => relay.updates.stream),
+          homeAuxObserverProvider.overrideWithValue(relay.observe),
         catchUpReactionHistoryProvider.overrideWith(
           (ref, channelId) async => [
+            ...history,
             if (reactions != null)
               for (final target in ['Walkthrough prep', 'earlier'])
                 for (final (emoji, sender) in [
@@ -188,7 +195,12 @@ Future<void> _openHome(
         ),
 
         channelsProvider.overrideWith(
-          () => _Channels(extraChannel: extraChannel, includeDm: includeDm),
+          () => _Channels(
+            extraChannel: extraChannel,
+            includeDm: includeDm,
+            groupDm: groupDm,
+            completeWindow: completeWindow,
+          ),
         ),
         readStateProvider.overrideWith(_Reads.new),
         userCacheProvider.overrideWith(_Profiles.new),
@@ -211,6 +223,7 @@ Future<void> _openHome(
 
 void main() {
   _reviewRegressionTests();
+  _wesRegressionTests();
   testWidgets(
     'Home counts top-level and threaded DMs once and shows their conversation layouts',
     (tester) async {
@@ -772,7 +785,7 @@ void main() {
       );
       expect(
         find.descendant(of: card, matching: find.byType(MessageAuthorMeta)),
-        findsNothing,
+        findsNWidgets(2),
       );
       expect(avatar, findsOneWidget);
       expect(
@@ -1044,6 +1057,22 @@ void main() {
         sig: '',
       ),
     );
+    for (var i = 0; i < 300; i++) {
+      relay.deliver(
+        'unrelated',
+        NostrEvent(
+          id: 'other-$i',
+          pubkey: author,
+          createdAt: 111,
+          kind: EventKind.reaction,
+          tags: const [
+            ['e', 'elsewhere'],
+          ],
+          content: '👍',
+          sig: '',
+        ),
+      );
+    }
     await tester.pumpAndSettle();
     expect(tester.widget<ReactionRow>(rows).reactions.single.emoji, '👍');
 

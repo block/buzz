@@ -93,7 +93,7 @@ async fn accessory_router_signed_url_body_replay_and_actor_boundary() {
     let host = format!("bff-{}.local", uuid::Uuid::new_v4());
     let community = state
         .db
-        .ensure_configured_community(&host)
+        .ensure_configured_community(Scope::Fleet, &host)
         .await
         .unwrap()
         .id;
@@ -111,7 +111,7 @@ async fn accessory_router_signed_url_body_replay_and_actor_boundary() {
         state
             .db
             .add_relay_member(
-                community,
+                Scope::Home(community),
                 &key.public_key().to_hex(),
                 "member",
                 None,
@@ -272,7 +272,7 @@ async fn accessory_batch_outcomes_are_independent_and_return_applied_rows() {
     let host = format!("bff-batch-{}.local", uuid::Uuid::new_v4());
     let community = state
         .db
-        .ensure_configured_community(&host)
+        .ensure_configured_community(Scope::Fleet, &host)
         .await
         .unwrap()
         .id;
@@ -382,7 +382,7 @@ async fn accessory_write_revocation_is_terminal_before_persistence() {
     let host = format!("bff-revocation-{}.local", uuid::Uuid::new_v4());
     let community = state
         .db
-        .ensure_configured_community(&host)
+        .ensure_configured_community(Scope::Fleet, &host)
         .await
         .unwrap()
         .id;
@@ -390,7 +390,7 @@ async fn accessory_write_revocation_is_terminal_before_persistence() {
     state
         .db
         .add_relay_member(
-            community,
+            Scope::Home(community),
             &actor.public_key().to_hex(),
             "member",
             None,
@@ -452,7 +452,7 @@ async fn accessory_write_revocation_is_terminal_before_persistence() {
     state
         .db
         .remove_relay_member(
-            community,
+            Scope::Home(community),
             &actor.public_key().to_hex(),
             &nostr::Keys::generate(),
         )
@@ -478,7 +478,11 @@ async fn accessory_discovery_is_host_bound_and_opt_in() {
         .await
         .unwrap();
     let host = format!("bff-discovery-{}.local", uuid::Uuid::new_v4());
-    fixture.db.ensure_configured_community(&host).await.unwrap();
+    fixture
+        .db
+        .ensure_configured_community(Scope::Fleet, &host)
+        .await
+        .unwrap();
     for enabled in [false, true] {
         let mut state = (*fixture).clone();
         let config = Arc::make_mut(&mut state.config);
@@ -563,7 +567,11 @@ async fn accessory_shadow_matches_off() {
     ] {
         let host = format!("bff-shadow-{}.local", uuid::Uuid::new_v4());
         if seeded {
-            fixture.db.ensure_configured_community(&host).await.unwrap();
+            fixture
+                .db
+                .ensure_configured_community(Scope::Fleet, &host)
+                .await
+                .unwrap();
         }
         for (mode, records) in [
             (buzz_auth::NipFiMode::Off, 0),
@@ -630,7 +638,7 @@ async fn signed_sidebar_deletion(deletion_kind: u16) {
     let host = format!("bff-deletion-{}.local", uuid::Uuid::new_v4());
     let community = state
         .db
-        .ensure_configured_community(&host)
+        .ensure_configured_community(Scope::Fleet, &host)
         .await
         .unwrap()
         .id;
@@ -641,7 +649,7 @@ async fn signed_sidebar_deletion(deletion_kind: u16) {
         state
             .db
             .add_relay_member(
-                community,
+                Scope::Home(community),
                 &key.public_key().to_hex(),
                 "member",
                 None,

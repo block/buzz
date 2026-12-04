@@ -71,7 +71,8 @@ class ChannelsNotifier extends AsyncNotifier<List<Channel>> {
   final Map<String, _LiveChunkSubscription> _liveSubscriptionsByChunk = {};
   Future<void> _liveSubscriptionQueue = Future.value();
   Future<void> _unreadCatchUp = Future.value();
-  bool _unreadHistoryIncomplete = false;
+  final _homeRoots = _HomeThreadRoots();
+  final _completeWindows = <String, int>{};
   int? _settledUnreadGeneration;
   Completer<void> _unreadReadinessChanged = Completer<void>();
   Set<String> _desiredLiveChannelIds = const {};
@@ -219,11 +220,10 @@ class ChannelsNotifier extends AsyncNotifier<List<Channel>> {
     }
   }
 
-  void _notifyUnreadReadinessChanged() {
-    final previous = _unreadReadinessChanged;
-    _unreadReadinessChanged = Completer<void>();
-    previous.complete();
-  }
+  /// Whether a Home swipe can advance a timestamp for this channel.
+  bool hasCompleteUnreadWindow(String id) =>
+      _settledUnreadGeneration == _subscriptionVersion &&
+      _completeWindows[id] == _subscriptionVersion;
 
   Map<String, Map<String, ObservedUnreadEvent>>
   get observedUnreadEventsByChannel => ObservedUnreadSnapshot({
@@ -344,6 +344,8 @@ class ChannelsNotifier extends AsyncNotifier<List<Channel>> {
       _observedUnreadEventsByChannel.clear();
       _observedUnreadRevisions.touchAll();
       _unreadCaughtUpByChannel.clear();
+      _completeWindows.clear();
+      _homeRoots.clear();
       _unreadDeletedIdsByChannel.clear();
       _unscopedUnreadDeletedIds.clear();
       _cancelListRead();

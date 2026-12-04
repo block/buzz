@@ -485,7 +485,13 @@ async fn cmd_add_member(pubkey_arg: String, role: String) -> Result<i32> {
 
     let tenant = resolve_admin_tenant(&db).await?;
     let write = match db
-        .add_relay_member(tenant.community(), &pubkey_hex, &role, None, &relay_keypair)
+        .add_relay_member(
+            Scope::Home(tenant.community()),
+            &pubkey_hex,
+            &role,
+            None,
+            &relay_keypair,
+        )
         .await
     {
         Ok(write) => write,
@@ -525,10 +531,15 @@ async fn cmd_remove_member(pubkey_arg: String, role_filter: Option<String>) -> R
     let tenant = resolve_admin_tenant(&db).await?;
     use buzz_db::relay_members::RemoveResult;
     let result = if let Some(ref role) = role_filter {
-        db.remove_relay_member_if_role(tenant.community(), &pubkey_hex, role, &relay_keypair)
-            .await
+        db.remove_relay_member_if_role(
+            Scope::Home(tenant.community()),
+            &pubkey_hex,
+            role,
+            &relay_keypair,
+        )
+        .await
     } else {
-        db.remove_relay_member(tenant.community(), &pubkey_hex, &relay_keypair)
+        db.remove_relay_member(Scope::Home(tenant.community()), &pubkey_hex, &relay_keypair)
             .await
     };
 
@@ -588,7 +599,10 @@ async fn publish_member_disconnects(
     let Ok(pubkey) = hex::decode(pubkey_hex) else {
         return false;
     };
-    let agents = match db.list_agents_for_owner(tenant.community(), &pubkey).await {
+    let agents = match db
+        .list_agents_for_owner(Scope::Home(tenant.community()), &pubkey)
+        .await
+    {
         Ok(agents) => agents,
         Err(e) => {
             eprintln!(
@@ -619,7 +633,7 @@ async fn cmd_republish_members() -> Result<i32> {
     let (db, pubsub, relay_keypair) = connect_member_services().await?;
     let tenant = resolve_admin_tenant(&db).await?;
     let write = match db
-        .rewrite_nip43_membership_list(tenant.community(), &relay_keypair)
+        .rewrite_nip43_membership_list(Scope::Home(tenant.community()), &relay_keypair)
         .await
     {
         Ok(write) => write,
@@ -637,7 +651,9 @@ async fn cmd_republish_members() -> Result<i32> {
 
 async fn cmd_list_product_feedback(limit: u16) -> Result<i32> {
     let db = connect_db().await?;
-    let feedback = db.list_product_feedback(i64::from(limit)).await?;
+    let feedback = db
+        .list_product_feedback(Scope::Fleet, i64::from(limit))
+        .await?;
     println!("{}", serde_json::to_string_pretty(&feedback)?);
     Ok(0)
 }
@@ -645,7 +661,9 @@ async fn cmd_list_product_feedback(limit: u16) -> Result<i32> {
 async fn cmd_list_members() -> Result<i32> {
     let db = connect_db().await?;
     let tenant = resolve_admin_tenant(&db).await?;
-    let members = db.list_relay_members(tenant.community()).await?;
+    let members = db
+        .list_relay_members(Scope::Home(tenant.community()))
+        .await?;
 
     if members.is_empty() {
         println!("(no relay members)");
@@ -775,14 +793,17 @@ async fn resolve_admin_tenant(db: &Db) -> Result<TenantContext> {
     // — and `wss://relay.example:8443` would resolve `relay.example`. Sharing
     // the helper keeps buzz-admin byte-identical to the community startup seeds.
     let host = relay_url_authority(&relay_url);
-    let record = db.lookup_community_by_host(&host).await?.ok_or_else(|| {
-        anyhow::anyhow!(
-            "RELAY_URL host '{host}' is not mapped to a community.\n\
+    let record = db
+        .lookup_community_by_host(Scope::Fleet, &host)
+        .await?
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "RELAY_URL host '{host}' is not mapped to a community.\n\
              buzz-admin operates on the configured relay's community; ensure the \
              relay has started and seeded its community (or set RELAY_URL to a \
              mapped host)."
-        )
-    })?;
+            )
+        })?;
     Ok(TenantContext::resolved(record.id, record.host))
 }
 

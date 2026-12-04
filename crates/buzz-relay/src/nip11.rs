@@ -1,5 +1,6 @@
 //! NIP-11 relay information document.
 
+use buzz_db::Scope;
 use serde::{Deserialize, Serialize};
 
 #[cfg(test)]
@@ -574,7 +575,7 @@ async fn workspace_icon_for_tenant(
 ) -> Option<String> {
     state
         .db
-        .get_community_icon(tenant.community())
+        .get_community_icon(Scope::Home(tenant.community()))
         .await
         .ok()
         .flatten()

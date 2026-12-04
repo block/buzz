@@ -59,7 +59,20 @@ class _ExpandableHomeCard extends HookWidget {
                         ),
                 ),
                 child: TextButton(
-                  onPressed: () => expanded.value = !expanded.value,
+                  onPressed: () {
+                    expanded.value = !expanded.value;
+                    if (!expanded.value) {
+                      WidgetsBinding.instance.addPostFrameCallback((_) {
+                        if (context.mounted) {
+                          Scrollable.ensureVisible(
+                            context,
+                            alignmentPolicy: ScrollPositionAlignmentPolicy
+                                .keepVisibleAtStart,
+                          );
+                        }
+                      });
+                    }
+                  },
                   style: TextButton.styleFrom(
                     alignment: Alignment.bottomCenter,
                     padding: const EdgeInsets.only(bottom: 16),
@@ -93,7 +106,10 @@ class _CardMessage extends ConsumerWidget {
     requestLinkedProfiles(ref, keys);
     final profiles = keys.isEmpty
         ? const <String, UserProfile>{}
-        : ref.watch(userCacheProvider);
+        : {
+            for (final key in keys)
+              key: ?ref.watch(userCacheProvider.select((p) => p[key])),
+          };
     final agents = keys.isEmpty
         ? const <String>{}
         : agentPubkeysWithProfileOwners(
@@ -104,32 +120,41 @@ class _CardMessage extends ConsumerWidget {
               (key) => profiles[key]?.ownerPubkey != null,
             ),
           );
-    return IdentityLinkChannel(
-      neutralMentionChips: true,
-      channelId: channelId,
-      child: MessageContent(
-        content: text,
-        tags: tags,
-        baseStyle: style,
-        ownMessage: own,
-        mentionNames: keys.isEmpty
-            ? const {}
-            : mentionNamesWithDirectoryLabels(
-                mentionPubkeys: keys,
-                profileMentionNames: {
-                  for (final key in keys) key: ?profiles[key]?.displayName,
-                },
-                directoryDisplayNames: ref.watch(
-                  agentDirectoryDisplayNamesProvider,
+    final actions = context
+        .findAncestorWidgetOfExactType<_ReactionBubble>()
+        ?.onActions;
+    return Semantics(
+      container: true,
+      customSemanticsActions: actions == null
+          ? null
+          : {const CustomSemanticsAction(label: 'Message actions'): actions},
+      child: IdentityLinkChannel(
+        neutralMentionChips: true,
+        channelId: channelId,
+        child: MessageContent(
+          content: text,
+          tags: tags,
+          baseStyle: style,
+          ownMessage: own,
+          mentionNames: keys.isEmpty
+              ? const {}
+              : mentionNamesWithDirectoryLabels(
+                  mentionPubkeys: keys,
+                  profileMentionNames: {
+                    for (final key in keys) key: ?profiles[key]?.displayName,
+                  },
+                  directoryDisplayNames: ref.watch(
+                    agentDirectoryDisplayNamesProvider,
+                  ),
+                  agentMentionPubkeys: agents,
                 ),
-                agentMentionPubkeys: agents,
-              ),
-        mentionLabels: watchChannelIdentityLabels(ref, channelId, keys),
-        agentMentionPubkeys: agents,
-        onMentionTap: (key) => showUserProfileSheet(
-          context,
-          key,
-          names: channelIdentityNamesProvider(channelId),
+          mentionLabels: watchChannelIdentityLabels(ref, channelId, keys),
+          agentMentionPubkeys: agents,
+          onMentionTap: (key) => showUserProfileSheet(
+            context,
+            key,
+            names: channelIdentityNamesProvider(channelId),
+          ),
         ),
       ),
     );
@@ -282,12 +307,21 @@ String _sectionCount(String section, int count) {
       : '$count ${label}s';
 }
 
-TimelineMessage _recapMessage(CatchUpEntry item) => TimelineMessage(
+NostrEvent _recapEvent(CatchUpEntry item) => NostrEvent(
+  kind: item.messageKind,
   id: item.messageId,
   pubkey: item.author,
   createdAt: item.at,
   content: item.message,
   tags: item.tags,
+  sig: '',
+);
+TimelineMessage _originalMessage(NostrEvent e) => TimelineMessage(
+  id: e.id,
+  pubkey: e.pubkey,
+  createdAt: e.createdAt,
+  content: e.content,
+  tags: e.tags,
 );
 typedef _ReactionEntrance = ({
   String id,
@@ -300,8 +334,8 @@ const _messageBubbleCorners = BorderRadius.all(Radius.circular(Grid.sm));
 typedef _BubbleBuilder =
     Widget Function(
       String channelId,
-      TimelineMessage message,
-      Widget Function(double) child, {
+      NostrEvent event,
+      Widget Function(double, TimelineMessage) child, {
       Widget Function(Widget)? wrapMessage,
       double avatarGutter,
     });
@@ -382,6 +416,7 @@ class _ReactionBubble extends HookConsumerWidget {
     final bubble = Align(
       alignment: own ? Alignment.centerRight : Alignment.centerLeft,
       child: GestureDetector(
+        excludeFromSemantics: true,
         onLongPress: onActions,
         child: DecoratedBox(
           position: DecorationPosition.foreground,
@@ -466,32 +501,33 @@ class _ChannelRecap extends StatelessWidget {
       letterSpacing: messageBodyTextStyle.letterSpacing,
       color: ink,
     );
-    Widget bubble(TimelineMessage message, List<List<String>> tags) =>
-        reactionBubble(
-          item.channel.id,
-          message,
-          (bottomInset) => Container(
-            padding: EdgeInsets.fromLTRB(
-              Grid.xs,
-              Grid.twelve,
-              Grid.xs,
-              Grid.twelve + bottomInset,
-            ),
-            decoration: BoxDecoration(
-              color: context.colors.surface,
-              borderRadius: _messageBubbleCorners,
-            ),
-            child: _ExpandableHomeCard(
-              color: context.colors.surface,
-              child: _CardMessage(
-                message.content,
-                channelId: item.channel.id,
-                tags: tags,
-                style: messageBodyTextStyle.copyWith(color: ink),
-              ),
-            ),
+    final multipleAuthors =
+        item.channelMessages.map((e) => e.pubkey).toSet().length > 1;
+    Widget bubble(NostrEvent event) => reactionBubble(
+      item.channel.id,
+      event,
+      (bottomInset, message) => Container(
+        padding: EdgeInsets.fromLTRB(
+          Grid.xs,
+          Grid.twelve,
+          Grid.xs,
+          Grid.twelve + bottomInset,
+        ),
+        decoration: BoxDecoration(
+          color: context.colors.surface,
+          borderRadius: _messageBubbleCorners,
+        ),
+        child: _ExpandableHomeCard(
+          color: context.colors.surface,
+          child: _CardMessage(
+            message.content,
+            channelId: item.channel.id,
+            tags: message.tags,
+            style: messageBodyTextStyle.copyWith(color: ink),
           ),
-        );
+        ),
+      ),
+    );
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -508,6 +544,7 @@ class _ChannelRecap extends StatelessWidget {
         if (senderTitle case final title?) ...[
           Semantics(
             header: true,
+            container: true,
             child: Text(
               title,
               style: typography.copyWith(
@@ -531,19 +568,12 @@ class _ChannelRecap extends StatelessWidget {
         else if (item.channelMessages.isNotEmpty)
           for (final (index, event) in item.channelMessages.indexed) ...[
             if (index > 0) const SizedBox(height: Grid.twelve),
-            bubble(
-              TimelineMessage(
-                id: event.id,
-                pubkey: event.pubkey,
-                content: event.content,
-                createdAt: event.createdAt,
-                tags: event.tags,
-              ),
-              event.tags,
-            ),
+            if (multipleAuthors)
+              _CardByline(author: event.pubkey, at: event.createdAt),
+            bubble(event),
           ]
         else
-          bubble(_recapMessage(item), item.tags),
+          bubble(_recapEvent(item)),
         const SizedBox(height: Grid.sm),
         footer,
       ],
@@ -559,7 +589,7 @@ class _CardByline extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final own = author == ref.watch(myPubkeyProvider);
-    final profile = ref.watch(userCacheProvider)[author];
+    final profile = ref.watch(userCacheProvider.select((p) => p[author]));
     return Padding(
       padding: EdgeInsets.only(
         left: own ? 0 : messageBubbleHorizontalInset,
@@ -584,17 +614,22 @@ class _CardByline extends ConsumerWidget {
 
 class _ThreadExchange extends ConsumerWidget {
   const _ThreadExchange({
+    required this.visible,
     required this.item,
     required this.avatar,
     required this.reactionBubble,
   });
   final CatchUpEntry item;
+  final bool visible;
   final Widget Function(String author) avatar;
   final _BubbleBuilder reactionBubble;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final parent = item.channelMessages.isNotEmpty
+    final parent =
+        !visible ||
+            ModalRoute.isCurrentOf(context) == false ||
+            item.channelMessages.isNotEmpty
         ? null
         : ref
               .watch(
@@ -608,25 +643,15 @@ class _ThreadExchange extends ConsumerWidget {
       ref.read(userCacheProvider.notifier).requestLinked([parent.pubkey]);
     }
     final me = ref.watch(myPubkeyProvider);
-    Widget message(
-      String id,
-      String author,
-      String text,
-      int at,
-      List<List<String>> tags,
-    ) {
+    Widget message(NostrEvent event) {
+      final author = event.pubkey;
+      final at = event.createdAt;
       final own = author == me;
       final palette = ChatColors.of(context);
       return reactionBubble(
         item.channel.id,
-        TimelineMessage(
-          id: id,
-          pubkey: author,
-          content: text,
-          createdAt: at,
-          tags: tags,
-        ),
-        (bottomInset) => Container(
+        event,
+        (bottomInset, effective) => Container(
           padding: EdgeInsets.fromLTRB(
             Grid.xs,
             Grid.twelve,
@@ -640,9 +665,9 @@ class _ThreadExchange extends ConsumerWidget {
           child: _ExpandableHomeCard(
             color: own ? palette.outgoing : context.colors.surface,
             child: _CardMessage(
-              text,
+              effective.content,
               channelId: item.channel.id,
-              tags: tags,
+              tags: effective.tags,
               own: own,
               style: messageBodyTextStyle.copyWith(
                 color: own ? palette.foreground : context.colors.onSurface,
@@ -678,27 +703,15 @@ class _ThreadExchange extends ConsumerWidget {
     return Column(
       children: [
         if (parent != null) ...[
-          message(
-            parent.id,
-            parent.pubkey,
-            parent.content,
-            parent.createdAt,
-            parent.tags,
-          ),
+          message(parent),
           const SizedBox(height: Grid.twelve),
         ],
         if (item.channelMessages.isEmpty)
-          message(item.messageId, item.author, item.message, item.at, item.tags)
+          message(_recapEvent(item))
         else
           for (final (index, event) in item.channelMessages.indexed) ...[
             if (index > 0) const SizedBox(height: Grid.twelve),
-            message(
-              event.id,
-              event.pubkey,
-              event.content,
-              event.createdAt,
-              event.tags,
-            ),
+            message(event),
           ],
       ],
     );

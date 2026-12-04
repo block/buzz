@@ -694,6 +694,35 @@ class RunnerTests: XCTestCase {
   }
 
   @MainActor
+  func testCompactLargeTitleSizesAfterZeroWidthFirstLayout() async throws {
+    let parent = UIViewController()
+    let window = try await keyWindow(showing: parent)
+    defer { window.isHidden = true }
+    let clearance = 124.0
+    // Wider than the space between the controls at any text size.
+    let text = "Messages from every community and conversation"
+    let bar = IosNavigationBarFactory(messenger: NavigationTestMessenger(), parent: parent).create(
+      withFrame: .zero, viewIdentifier: 999993,
+      arguments: ["title": text, "largeTitle": true, "leadingTitleRowTop": NSNumber(value: 62.0),
+                  "compactTitleClearance": NSNumber(value: clearance)])
+    parent.view.addSubview(bar.view())
+    // Platform views can lay out once before Flutter gives them a width.
+    bar.view().layoutIfNeeded()
+    bar.view().frame = CGRect(x: 0, y: 0, width: 402, height: 180)
+    bar.view().setNeedsLayout()
+    bar.view().layoutIfNeeded()
+    func labels(in view: UIView) -> [UILabel] {
+      ((view as? UILabel).map { [$0] } ?? []) + view.subviews.flatMap { labels(in: $0) }
+    }
+    let title = try XCTUnwrap(labels(in: bar.view()).first { $0.text == text && $0.superview is UIStackView })
+    let frame = title.convert(title.bounds, to: bar.view())
+    XCTAssertGreaterThan(frame.width, 0)
+    // Flutter draws the controls in this row, so the title truncates between them.
+    XCTAssertGreaterThanOrEqual(frame.minX, clearance)
+    XCTAssertLessThanOrEqual(frame.maxX, 402 - clearance)
+  }
+
+  @MainActor
   func testLongGroupTitleFitsAvailableWidthAndTruncates() {
     let title = NavigationTitleView(title: String(repeating: "Long participant name, ", count: 12), subtitle: "12 members", color: .label)
     XCTAssertGreaterThan(title.intrinsicContentSize.width, 240)

@@ -1,4 +1,5 @@
 import '../channel_sections/section_show_more.dart';
+import '../channel_mutes/channel_mutes_provider.dart';
 import '../channel_stars/channel_stars_provider.dart';
 import '../../../shared/widgets/native_conversation_menu.dart';
 
@@ -11,6 +12,8 @@ import '../channel_sort/channel_sort_storage.dart';
 import '../channel_filter/channel_filter_provider.dart';
 import '../channel_filter/channel_filter_store.dart';
 import '../channels_page/filters.dart';
+import '../channels_page/messages_activity.dart';
+import '../conversation_row_icon.dart';
 
 import 'package:buzz/shared/widgets/feedback_snackbar.dart';
 import 'package:buzz/shared/widgets/adaptive_conversation_pane.dart';
@@ -484,10 +487,25 @@ class _SoloFilterSection extends HookConsumerWidget {
     );
     final sortMode = display.sort ?? sectionSortMode;
     final limit = display.limitFor(manager?.store, group);
+    final targets = display.messages
+        ? ref.watch(messagesActivityTargetsProvider)
+        : const <String, MessagesActivityTarget>{};
+    final mutes = display.messages
+        ? ref.watch(channelMutesProvider).store.channels
+        : null;
+    final sectionChats = chats
+        .where(
+          (c) =>
+              !display.messages ||
+              !(unread.contains(c.id) ||
+                  targets.containsKey(c.id) ||
+                  mutes?[c.id]?.muted == true),
+        )
+        .toList();
     final orderedChats =
         display.sort != null || sortMode == ChannelSortMode.alpha
-        ? sortChannelsForList(chats.toList(), sortMode)
-        : chats.toList();
+        ? sortChannelsForList(sectionChats, sortMode)
+        : sectionChats;
     for (final chat in orderedChats) {
       final activity = mode == ChannelFilterMode.active
           ? ref
@@ -534,13 +552,13 @@ class _SoloFilterSection extends HookConsumerWidget {
       );
     }
 
-    if (rows.length < orderedChats.length) {
+    if (rows.length < chats.length) {
       rows.add(
         SectionShowMore(
           leadingInset: MessagesSectionOptions.leadingInset(context),
           buildRow: row,
           title: label,
-          channels: orderedChats,
+          channels: sortChannelsForList(chats.toList(), sortMode),
           buildDetail: buildDetail,
           liveContent: (routeRef) {
             final organization = routeRef.watch(meGroupsProvider).value;

@@ -14,7 +14,7 @@ async fn preview_delete_and_retry_preserve_other_users_contributions() {
         .unwrap();
     let db = Db::from_pool(pool.clone());
     let community = db
-        .ensure_configured_community("content-ownership.example")
+        .ensure_configured_community(Scope::Fleet, "content-ownership.example")
         .await
         .unwrap()
         .id;
@@ -22,7 +22,7 @@ async fn preview_delete_and_retry_preserve_other_users_contributions() {
     let bob = Keys::generate();
     let agent = Keys::generate();
     for author in [&alice, &agent, &bob] {
-        db.ensure_user(community, author.public_key().as_bytes())
+        db.ensure_user(Scope::Home(community), author.public_key().as_bytes())
             .await
             .unwrap();
     }
