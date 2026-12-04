@@ -822,11 +822,16 @@ class _NonMemberMentionScan {
   /// mention, so everyone outside is sent as a reference without a prompt.
   final bool isDraft;
 
+  /// Whether nobody outside is asked about, as for an offline DM text that
+  /// queues: its outside agents are sent as references, as on main.
+  final bool asksNobody;
+
   const _NonMemberMentionScan({
     required this.channelId,
     required this.outside,
     required this.canAddMembers,
     required this.isDm,
+    this.asksNobody = false,
   }) : isDraft = false;
 
   /// A Solo draft's scan: [selectedMentions] outside [members].
@@ -841,12 +846,13 @@ class _NonMemberMentionScan {
       ],
       canAddMembers = false,
       isDm = true,
-      isDraft = true;
+      isDraft = true,
+      asksNobody = false;
 
   /// Who the mention prompt asks about: everyone outside a channel, the
   /// agents outside a DM, or nobody outside a draft.
   List<MentionCandidate> get asked =>
-      isDraft ? const [] : _asked(outside, isDm: isDm);
+      isDraft || asksNobody ? const [] : _asked(outside, isDm: isDm);
 }
 
 List<MentionCandidate> _asked(
@@ -940,17 +946,26 @@ Future<_NonMemberMentionScan> _scanNonMemberMentions(
     outside.add(candidate);
   }
 
+  // An offline DM text queues without asking about agents: the relay
+  // information that decides whether they can join can't be read offline.
+  final dmQueuesOffline =
+      channel.isDm &&
+      queuesOffline &&
+      ref.read(relaySessionProvider).status != SessionStatus.connected;
+
   return _NonMemberMentionScan(
     channelId: channelId,
     outside: outside,
     // Checked only when someone would be asked, so other sends never wait.
     canAddMembers: !channel.isDm
         ? channel.canAddMembers(selfRole)
-        : _asked(outside, isDm: true).isNotEmpty &&
+        : !dmQueuesOffline &&
+              _asked(outside, isDm: true).isNotEmpty &&
               selfRole != null &&
               !channel.isArchived &&
               await _dmAddsAgentsInPlace(ref, memberPubkeys),
     isDm: channel.isDm,
+    asksNobody: dmQueuesOffline,
   );
 }
 

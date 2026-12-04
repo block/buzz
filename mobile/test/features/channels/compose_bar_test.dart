@@ -8071,6 +8071,54 @@ void main() {
         expect(find.widgetWithText(TextButton, 'Invite'), findsOneWidget);
       });
 
+      testWidgets(
+        'an offline DM text with an outside agent queues it as a reference',
+        (tester) async {
+          final queued = <List<String>>[];
+          await tester.pumpWidget(
+            _buildComposeBar(
+              relayConfig: () => _SwitchableRelayConfigNotifier(
+                RelayConfig(baseUrl: relayUrl, nsec: signer.nsec),
+              ),
+              uploadService: _testUploadService(signer.nsec),
+              currentPubkey: signer.public,
+              members: [me()],
+              relayAgents: [_testAgent(agentPubkey)],
+              channels: [
+                _makeCurrentChannel(channelType: 'dm'),
+                _makeSharedMemberChannel(),
+              ],
+              overrides: [
+                channelActionsProvider.overrideWithValue(_DmAgentAdds()),
+                relaySessionProvider.overrideWith(
+                  () => _ConnectedRelay(status: SessionStatus.disconnected),
+                ),
+                relayInformationProvider(relayUrl).overrideWith((ref) {
+                  return Future.error(const SocketException('offline'));
+                }),
+              ],
+              onSend: (_, _, {mediaTags = const <List<String>>[]}) async {
+                fail('Offline text should use the queue.');
+              },
+              onQueueText: (_, _, _, recipients, _, {possiblySent}) async {
+                queued.add(recipients);
+              },
+            ),
+          );
+          await tester.pumpAndSettle();
+          await _selectAndSendAgentMention(tester);
+          await tester.pump();
+          await tester.pumpAndSettle();
+          expect(queued, hasLength(1));
+          expect(queued.single, isEmpty);
+          expect(
+            find.text('Not sent. Couldn’t check if agents can join.'),
+            findsNothing,
+          );
+          expect(find.byType(AlertDialog), findsNothing);
+        },
+      );
+
       testWidgets('an edit while the relay lookup is pending sends nothing and '
           'asks nothing', (tester) async {
         var sends = 0;
