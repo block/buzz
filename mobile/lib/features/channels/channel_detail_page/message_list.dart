@@ -251,6 +251,9 @@ class _MessageList extends HookConsumerWidget {
     final showUnreadNavigation =
         !isUnreadNavigationDismissed.value &&
         oldestUnreadMessageId.value != null;
+    final unreadDividerId = unreadBoundaryLoadFailed.value
+        ? null
+        : oldestUnreadMessageId.value;
 
     int? reversedIndexOf(String? messageId) {
       if (messageId == null) return null;
@@ -980,6 +983,7 @@ class _MessageList extends HookConsumerWidget {
                 final entryGroup = displayEntries[chronIdx];
                 final entry = entryGroup.first;
                 final message = entry.message;
+                final showUnreadDivider = message.id == unreadDividerId;
 
                 // Day boundary check — applies to all messages including system.
                 // Compare with the change that dates the previous group (see
@@ -999,6 +1003,7 @@ class _MessageList extends HookConsumerWidget {
                         prevMessage == null ||
                         prevMessage.isSystem ||
                         showDayDivider ||
+                        showUnreadDivider ||
                         prevMessage.pubkey.toLowerCase() !=
                             message.pubkey.toLowerCase() ||
                         (message.createdAt - prevMessage.createdAt) > 300);
@@ -1006,9 +1011,12 @@ class _MessageList extends HookConsumerWidget {
                 final nextMessage = chronIdx + 1 < displayEntries.length
                     ? displayEntries[chronIdx + 1].first.message
                     : null;
+                final endsBeforeUnread =
+                    nextMessage != null && nextMessage.id == unreadDividerId;
                 final showAvatar =
                     message.hasAttachments ||
                     nextMessage == null ||
+                    endsBeforeUnread ||
                     nextMessage.isSystem ||
                     nextMessage.hasAttachments ||
                     !isSameDay(message.createdAt, nextMessage.createdAt) ||
@@ -1029,6 +1037,8 @@ class _MessageList extends HookConsumerWidget {
                 final inputs = _rowInputs(entryGroup, [
                   prevMessage,
                   nextMessage,
+                  showUnreadDivider,
+                  endsBeforeUnread,
                   animate,
                   isHandoff,
                   threadWorking[message.id.toLowerCase()],
@@ -1066,6 +1076,7 @@ class _MessageList extends HookConsumerWidget {
                             stickyDayTimestamp: stickyDayTimestamp,
                             scrollVisible: dateScrollActivity,
                           ),
+                        if (showUnreadDivider) const UnreadMessagesDivider(),
                         if (message.isSystem)
                           _SystemMessageRow(
                             message: message,

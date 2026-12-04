@@ -74,6 +74,8 @@ import 'date_header_scroll_activity.dart';
 import 'reading_marks.dart';
 import 'saved_channel_page.dart';
 import 'timeline_message.dart';
+import 'thread_unread_divider.dart';
+import 'unread_messages_divider.dart';
 
 part 'thread_detail_page/nested_thread_summary_row.dart';
 part 'thread_detail_page/message_list.dart';
@@ -85,10 +87,6 @@ part 'thread_detail_page/thread_message.dart';
 part 'thread_detail_page/avatar.dart';
 part 'thread_detail_page/app_bar.dart';
 part 'thread_detail_page/composer.dart';
-
-const _landingHighlightDuration = Duration(seconds: 3);
-const _landingHighlightDelay = Duration(milliseconds: 50);
-const _landingHighlightTransitionDuration = Duration(milliseconds: 300);
 
 /// Full-screen thread detail page.
 ///
@@ -758,9 +756,10 @@ class ThreadDetailPage extends HookConsumerWidget {
       ],
     );
     final appInUse = isAppInUse(useAppLifecycleState());
-    final readStateReady = ref.watch(
-      readStateProvider.select((state) => state.isReady),
-    );
+    final (readStateReady, unreadDividerId) = useThreadUnreadDivider(ref, (
+      scope: repliesArgs,
+      headId: threadHead.id,
+    ), relayRepliesAvailable ? replies : null);
     final route = ModalRoute.of(context);
     final pageReadable =
         threadViewportVisible && !accessDenied && readStateReady && appInUse;
@@ -1100,6 +1099,7 @@ class ThreadDetailPage extends HookConsumerWidget {
                     itemPositionsListener: itemPositionsListener,
                     bottomInset: timelineBottomInset,
                     replies: replies,
+                    unreadDividerId: unreadDividerId,
                     knownAgents: threadTyping.isEmpty
                         ? const {}
                         : ref.watch(meAgentInventoryProvider).value ?? const {},
