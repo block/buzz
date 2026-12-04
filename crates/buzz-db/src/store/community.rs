@@ -517,16 +517,14 @@ impl Db {
     /// Scope: [`Scope::Home`].
     #[datastore_span(name = "get_community_icon", system = "postgresql")]
     pub async fn get_community_icon(&self, scope: Scope) -> Result<Option<String>> {
-        Ok(self.get_community_metadata(scope.home_key()?).await?.icon)
+        Ok(self.get_community_metadata(scope).await?.icon)
     }
 
     /// Returns the community's NIP-11 decoration. A missing community reads
     /// as the default.
     #[datastore_span(name = "get_community_metadata", system = "postgresql")]
-    pub async fn get_community_metadata(
-        &self,
-        community_id: CommunityId,
-    ) -> Result<CommunityMetadata> {
+    pub async fn get_community_metadata(&self, scope: Scope) -> Result<CommunityMetadata> {
+        let community_id = scope.home_key()?;
         let row = sqlx::query("SELECT icon, channel_creation FROM communities WHERE id = $1")
             .bind(community_id.as_uuid())
             .fetch_optional(&self.pool)
@@ -580,12 +578,9 @@ impl Db {
     #[datastore_span(name = "get_channel_creation_policy", system = "postgresql")]
     pub async fn get_channel_creation_policy(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
     ) -> Result<buzz_core::community::ChannelCreationPolicy> {
-        Ok(self
-            .get_community_metadata(community_id)
-            .await?
-            .channel_creation)
+        Ok(self.get_community_metadata(scope).await?.channel_creation)
     }
 
     /// Sets who may create shared channels in the community.
@@ -598,10 +593,11 @@ impl Db {
     #[datastore_span(name = "set_channel_creation_policy", system = "postgresql")]
     pub async fn set_channel_creation_policy(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         policy: buzz_core::community::ChannelCreationPolicy,
         actor: &[u8],
     ) -> Result<()> {
+        let community_id = scope.home_key()?;
         let mut connection = crate::observability::acquire_writer(
             &self.pool,
             crate::observability::WriterOperation::EventWrite,

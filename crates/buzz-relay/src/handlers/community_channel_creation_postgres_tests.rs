@@ -58,13 +58,16 @@ async fn put_user(
 async fn link_agent(state: &AppState, tenant: &TenantContext, agent: &Keys, owner: &Keys) {
     state
         .db
-        .ensure_user(tenant.community(), agent.public_key().as_bytes())
+        .ensure_user(
+            buzz_db::Scope::Home(tenant.community()),
+            agent.public_key().as_bytes(),
+        )
         .await
         .expect("ensure agent");
     assert!(state
         .db
         .set_agent_owner(
-            tenant.community(),
+            buzz_db::Scope::Home(tenant.community()),
             agent.public_key().as_bytes(),
             owner.public_key().as_bytes(),
         )
@@ -772,7 +775,7 @@ async fn a_demoted_admin_cannot_change_the_policy() {
     assert_eq!(
         state
             .db
-            .get_channel_creation_policy(tenant.community())
+            .get_channel_creation_policy(buzz_db::Scope::Home(tenant.community()))
             .await
             .expect("policy"),
         buzz_core::community::ChannelCreationPolicy::Members

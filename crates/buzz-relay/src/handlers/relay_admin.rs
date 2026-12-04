@@ -316,7 +316,11 @@ async fn execute_relay_admin_command(
             .map_err(RelayAdminError::Rejected)?;
         state
             .db
-            .set_channel_creation_policy(tenant.community(), policy, &event.pubkey.to_bytes())
+            .set_channel_creation_policy(
+                Scope::Home(tenant.community()),
+                policy,
+                &event.pubkey.to_bytes(),
+            )
             .await
             .map_err(|error| match error {
                 buzz_db::DbError::AccessDenied(reason) => RelayAdminError::Rejected(reason),
