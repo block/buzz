@@ -1474,7 +1474,7 @@ impl Db {
 
     /// Load active endpoint-enabled leases eligible for push matching.
     ///
-    /// Scope: [`Scope::Home`]. A cross-scope read: it reads every user's
+    /// Scope: [`Scope::Community`]. A cross-scope read: it reads every user's
     /// active lease rows in the community. Lease writes address those rows
     /// by [`Scope::User`], the lease author.
     #[datastore_span(name = "active_push_match_leases", system = "postgresql")]
@@ -1482,7 +1482,7 @@ impl Db {
         &self,
         scope: Scope,
     ) -> Result<Vec<crate::push::MatchLease>> {
-        let community = scope.home_key()?;
+        let community = scope.whole_community_key()?;
         crate::push::active_match_leases(&self.pool, community).await
     }
 
@@ -1549,7 +1549,7 @@ impl Db {
 
     /// Set-wise [`Self::enqueue_push_wake`]: one transaction per batch.
     ///
-    /// Scope: [`Scope::Home`]. A cross-scope write: a batch can carry wakes
+    /// Scope: [`Scope::Community`]. A cross-scope write: a batch can carry wakes
     /// for many authors, and it locks each author's lease row
     /// ([`Scope::User`]) to fence its wakes by lease generation.
     #[datastore_span(name = "enqueue_push_wakes", system = "postgresql")]
@@ -1558,7 +1558,7 @@ impl Db {
         scope: Scope,
         requests: &[crate::push::WakeRequest],
     ) -> Result<Vec<crate::push::EnqueueWakeOutcome>> {
-        let community = scope.home_key()?;
+        let community = scope.whole_community_key()?;
         crate::push::enqueue_wakes(&self.pool, community, requests).await
     }
 
@@ -1628,18 +1628,18 @@ impl Db {
 
     /// Mark a fenced wake claim delivered.
     ///
-    /// Scope: [`Scope::Home`]. A cross-scope point write: the wake is found by
+    /// Scope: [`Scope::Community`]. A cross-scope point write: the wake is found by
     /// id and claim token, and its row belongs to the lease author's outbox
     /// ([`Scope::User`]).
     #[datastore_span(name = "complete_push_wake", system = "postgresql")]
     pub async fn complete_push_wake(&self, scope: Scope, id: Uuid, claim_id: Uuid) -> Result<bool> {
-        let community = scope.home_key()?;
+        let community = scope.whole_community_key()?;
         crate::push::complete_wake(&self.pool, community, id, claim_id).await
     }
 
     /// Release a fenced wake claim for retry at the supplied time.
     ///
-    /// Scope: [`Scope::Home`]. A cross-scope point write: the wake is found by
+    /// Scope: [`Scope::Community`]. A cross-scope point write: the wake is found by
     /// id and claim token, and its row belongs to the lease author's outbox
     /// ([`Scope::User`]).
     #[datastore_span(name = "retry_push_wake", system = "postgresql")]
@@ -1650,18 +1650,18 @@ impl Db {
         claim_id: Uuid,
         next: DateTime<Utc>,
     ) -> Result<bool> {
-        let community = scope.home_key()?;
+        let community = scope.whole_community_key()?;
         crate::push::retry_wake(&self.pool, community, id, claim_id, next).await
     }
 
     /// Mark a fenced wake claim terminally failed.
     ///
-    /// Scope: [`Scope::Home`]. A cross-scope point write: the wake is found by
+    /// Scope: [`Scope::Community`]. A cross-scope point write: the wake is found by
     /// id and claim token, and its row belongs to the lease author's outbox
     /// ([`Scope::User`]).
     #[datastore_span(name = "fail_push_wake", system = "postgresql")]
     pub async fn fail_push_wake(&self, scope: Scope, id: Uuid, claim_id: Uuid) -> Result<bool> {
-        let community = scope.home_key()?;
+        let community = scope.whole_community_key()?;
         crate::push::fail_wake(&self.pool, community, id, claim_id).await
     }
 
@@ -1750,7 +1750,21 @@ mod scope_tests {
         let err = db
             .complete_push_wake(Scope::Fleet, Uuid::new_v4(), Uuid::new_v4())
             .await
-            .expect_err("fleet scope is not a home");
+            .expect_err("fleet scope is not the whole community");
+        assert!(matches!(err, DbError::InvalidData(_)), "{err:?}");
+
+        // Cross-user wake and lease calls take the whole community, not the
+        // home channel.
+        let err = db
+            .complete_push_wake(Scope::Home(community), Uuid::new_v4(), Uuid::new_v4())
+            .await
+            .expect_err("home scope is not the whole community");
+        assert!(matches!(err, DbError::InvalidData(_)), "{err:?}");
+
+        let err = db
+            .active_push_match_leases(Scope::Home(community))
+            .await
+            .expect_err("home scope is not the whole community");
         assert!(matches!(err, DbError::InvalidData(_)), "{err:?}");
 
         let err = db

@@ -1088,6 +1088,14 @@ test("repeat invocations mirror the lanes they stand in for", () => {
       "\ndesktop-tauri-test-mesh: _ensure-sidecar-stubs\n    cargo test --manifest-path {{desktop_tauri_manifest}} --features mesh-llm --lib\n",
     ),
   );
+  // The workspace unit run also enables reqwest through the relay dependency.
+  if (runsWorkspaceUnit) {
+    assert.match(
+      read("../crates/buzz-relay/Cargo.toml"),
+      /^buzz-workflow = \{ workspace = true, features = \["reqwest"\] \}$/m,
+    );
+    graphs["buzz-workflow"] = [{ features: ["reqwest"] }];
+  }
   graphs["buzz-desktop"] = [
     { features: [] },
     { features: ["mesh-llm"], lib: true },
