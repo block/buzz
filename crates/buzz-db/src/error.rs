@@ -86,6 +86,10 @@ pub enum DbError {
     #[error("access denied: {0}")]
     AccessDenied(String),
 
+    /// The community's creation policy disallows this shared channel.
+    #[error("only community owners, admins and maintainers may create shared channels")]
+    SharedChannelCreationRestricted,
+
     /// Required initial policy cannot be created without issuer bindings.
     #[error("required community creation needs NIP-FI issuer bindings")]
     NipFiBindingRequired,
@@ -431,6 +435,7 @@ impl DatastoreSpanError for DbError {
             E::MemberNotFound(_) => "member_not_found",
             E::NotFound(_) => "not_found",
             E::AccessDenied(_) => "access_denied",
+            E::SharedChannelCreationRestricted => "shared_channel_creation_restricted",
             E::NipFiBindingRequired => "nip_fi_binding_required",
             E::InviteRestricted => "invite_restricted",
             E::InviteIssuerNotAdmin => "invite_issuer_not_admin",
@@ -469,6 +474,7 @@ impl DbError {
             E::InvalidData(_) => "invalid_data",
             E::NotFound(_) | E::ChannelNotFound(_) | E::MemberNotFound(_) => "not_found",
             E::AccessDenied(_) => "access_denied",
+            E::SharedChannelCreationRestricted => "shared_channel_creation_restricted",
             E::NipFiBindingRequired => "nip_fi_binding_required",
             _ => "other",
         };

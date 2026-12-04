@@ -3,6 +3,8 @@
 //! Membership mutations share one advisory-lock namespace. Relay-authored
 //! roster snapshots hold that same lock through replacement publication.
 
+use std::collections::HashMap;
+
 use chrono::{DateTime, Utc};
 use sqlx::{PgConnection, PgPool, Row};
 use uuid::Uuid;
@@ -227,6 +229,20 @@ impl ChannelMembershipLocks<'_> {
                 "channel membership write is not covered by its lock".into(),
             ))
         }
+    }
+
+    /// Whether the channel still allows an ephemeral membership admission.
+    pub async fn is_ephemeral(&mut self, channel_id: Uuid) -> Result<bool> {
+        self.check_covers(channel_id)?;
+        let community_id = self.tx.community();
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM channels WHERE community_id = $1 AND id = $2 \
+             AND deleted_at IS NULL AND ttl_seconds IS NOT NULL)",
+        )
+        .bind(community_id.as_uuid())
+        .bind(channel_id)
+        .fetch_one(self.tx.conn())
+        .await?)
     }
 
     /// Auto-add a member (for ephemeral-channel admission).
@@ -739,7 +755,7 @@ pub async fn put_members(
     // sequence against concurrent membership writes and archives of this
     // channel.
     lock_channel_for_member_put(&mut tx, channel_id).await?;
-    let results = put_members_on(&mut tx, channel_id, targets, invited_by).await?;
+    let results = put_members_on(&mut tx, channel_id, targets, invited_by, None, None).await?;
     tx.commit().await?;
     Ok(results)
 }
@@ -819,7 +835,7 @@ async fn put_first_member_with_pending(
         pubkey,
         requested: None,
     };
-    let put = put_members_on(&mut tx, channel_id, &[target], None)
+    let put = put_members_on(&mut tx, channel_id, &[target], None, None, None)
         .await?
         .pop()
         .ok_or_else(|| DbError::InvalidData("membership put returned no result".to_string()))?;
@@ -837,6 +853,32 @@ async fn put_first_member_with_pending(
             }
         }
     }
+}
+
+/// Preflight refusals for a signed membership event.
+#[derive(Default)]
+pub struct MemberPutRefusals {
+    /// Refusals against the tentative preflight roster.
+    pub preflight: HashMap<Vec<u8>, String>,
+    /// Target agent policies, which do not depend on that roster.
+    pub agent_policy: HashMap<Vec<u8>, String>,
+}
+
+/// A signed kind:9000 command for [`Db::put_members_with_event`].
+pub struct MemberPutCommand<'a> {
+    /// The signed event; its author is the actor.
+    pub event: &'a nostr::Event,
+    /// The people to write, each at most once.
+    pub targets: &'a [MemberPut<'a>],
+    /// Refusals evaluated during relay validation.
+    pub refusals: Option<&'a MemberPutRefusals>,
+    /// Thread metadata stored with the event.
+    pub thread_meta: Option<crate::event::ThreadMetadataParams<'a>>,
+    /// The relay's pubkey, set when an add that turns a personal channel into
+    /// a shared one is decided by the community's channel creation policy,
+    /// with the actor's authority read at commit under this relay's
+    /// membership-list lock.
+    pub creation_policy_relay: Option<nostr::PublicKey>,
 }
 
 /// The result of [`Db::put_members_with_event`].
@@ -867,10 +909,15 @@ pub(crate) async fn put_members_with_event(
     push_enqueue: Option<crate::runtime::push_enqueue::PushEnqueue>,
     community_id: CommunityId,
     channel_id: Uuid,
-    event: &nostr::Event,
-    targets: &[MemberPut<'_>],
-    thread_meta: Option<crate::event::ThreadMetadataParams<'_>>,
+    command: MemberPutCommand<'_>,
 ) -> Result<MemberPutEventWrite> {
+    let MemberPutCommand {
+        event,
+        targets,
+        refusals,
+        thread_meta,
+        creation_policy_relay,
+    } = command;
     check_distinct_targets(targets)?;
     let mut tx = crate::begin_community_event_write_transaction(
         pool,
@@ -880,6 +927,11 @@ pub(crate) async fn put_members_with_event(
     .await?;
     tx.set_push_enqueue(push_enqueue);
     lock_channel_for_member_put(&mut tx, channel_id).await?;
+    let personal_creator = if creation_policy_relay.is_some() {
+        personal_channel_creator(&mut tx, channel_id).await?
+    } else {
+        None
+    };
 
     // The same writes as `Db::insert_event_with_thread_metadata`.
     let (stored, inserted) = crate::event::insert_event_with_thread_metadata_tx(
@@ -896,7 +948,25 @@ pub(crate) async fn put_members_with_event(
     crate::insert_mentions_in_transaction(&mut tx, event, Some(channel_id)).await?;
 
     let actor = event.pubkey.to_bytes();
-    let results = put_members_on(&mut tx, channel_id, targets, Some(&actor)).await?;
+    let results = match (creation_policy_relay, personal_creator) {
+        (Some(relay), Some(creator)) => {
+            put_personal_channel_members(
+                &mut tx, channel_id, targets, &actor, relay, &creator, refusals,
+            )
+            .await?
+        }
+        _ => {
+            put_members_on(
+                &mut tx,
+                channel_id,
+                targets,
+                Some(&actor),
+                None,
+                refusals.map(|refusals| &refusals.preflight),
+            )
+            .await?
+        }
+    };
     if results.iter().all(Result::is_err) {
         tx.rollback().await?;
         return Ok(MemberPutEventWrite::Refused(
@@ -905,6 +975,81 @@ pub(crate) async fn put_members_with_event(
     }
     tx.commit().await?;
     Ok(MemberPutEventWrite::Applied { stored, results })
+}
+
+async fn put_personal_channel_members(
+    tx: &mut CommunityTx,
+    channel_id: Uuid,
+    targets: &[MemberPut<'_>],
+    actor: &[u8],
+    relay: nostr::PublicKey,
+    creator: &[u8],
+    refusals: Option<&MemberPutRefusals>,
+) -> Result<Vec<Result<PutMemberResult>>> {
+    sqlx::query("SAVEPOINT personal_member_put")
+        .execute(tx.conn())
+        .await?;
+    let results = put_members_on(
+        tx,
+        channel_id,
+        targets,
+        Some(actor),
+        None,
+        refusals.map(|refusals| &refusals.preflight),
+    )
+    .await?;
+    if !crate::channel::has_member_besides_person_and_agents(tx, channel_id, creator).await? {
+        return Ok(results);
+    }
+    let policy = crate::relay_members::channel_creation_policy_on(tx).await?;
+    match crate::relay_members::require_shared_creation_at_commit(
+        tx,
+        policy,
+        relay.as_bytes(),
+        actor,
+    )
+    .await
+    {
+        Ok(()) => Ok(results),
+        Err(DbError::SharedChannelCreationRestricted) => {
+            // The rollback releases the membership-list lock and tentative row
+            // writes. The channel locks still serialize the personal-only retry.
+            sqlx::query("ROLLBACK TO SAVEPOINT personal_member_put")
+                .execute(tx.conn())
+                .await?;
+            // A refused grant can change the roles seen by later targets.
+            // Recheck those roles, keeping the independent agent-policy refusals.
+            let keys: Vec<_> = targets.iter().map(|target| target.pubkey).collect();
+            let agents = crate::channel::agents_owned_by(tx, &keys, creator).await?;
+            put_members_on(
+                tx,
+                channel_id,
+                targets,
+                Some(actor),
+                Some((creator, &agents)),
+                refusals.map(|refusals| &refusals.agent_policy),
+            )
+            .await
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// The creator of a private non-DM that has only held the creator and their agents.
+async fn personal_channel_creator(
+    tx: &mut CommunityTx,
+    channel_id: Uuid,
+) -> Result<Option<Vec<u8>>> {
+    let community_id = tx.community();
+    let channel = get_channel_tx(tx.conn(), community_id, channel_id).await?;
+    if channel.visibility != "private"
+        || channel.channel_type == "dm"
+        || crate::channel::has_member_besides_person_and_agents(tx, channel_id, &channel.created_by)
+            .await?
+    {
+        return Ok(None);
+    }
+    Ok(Some(channel.created_by))
 }
 
 /// Take the locks of a [`put_members`] write on `tx`, in the channel lock
@@ -946,6 +1091,8 @@ async fn put_members_on(
     channel_id: Uuid,
     targets: &[MemberPut<'_>],
     invited_by: Option<&[u8]>,
+    personal_only: Option<(&[u8], &std::collections::HashSet<Vec<u8>>)>,
+    refusals: Option<&HashMap<Vec<u8>, String>>,
 ) -> Result<Vec<Result<PutMemberResult>>> {
     let community_id = tx.community();
     let channel = get_channel_tx(tx.conn(), community_id, channel_id).await?;
@@ -978,6 +1125,10 @@ async fn put_members_on(
 
     let mut decided: Vec<Result<(Option<String>, MemberRole)>> = Vec::with_capacity(targets.len());
     for target in targets {
+        if let Some(reason) = refusals.and_then(|refusals| refusals.get(target.pubkey)) {
+            decided.push(Err(DbError::AccessDenied(reason.clone())));
+            continue;
+        }
         if target.pubkey.len() != 32 {
             decided.push(Err(DbError::InvalidData(format!(
                 "pubkey must be 32 bytes, got {}",
@@ -1018,6 +1169,13 @@ async fn put_members_on(
                     continue;
                 }
             };
+
+        if personal_only.is_some_and(|(creator, agents)| {
+            target.pubkey != creator && !agents.contains(target.pubkey)
+        }) {
+            decided.push(Err(DbError::SharedChannelCreationRestricted));
+            continue;
+        }
 
         let was_owner = current_role.as_deref() == Some("owner");
         let is_owner = effective_role == MemberRole::Owner;
@@ -2606,9 +2764,7 @@ impl Db {
     pub async fn put_members_with_event(
         &self,
         scope: Scope,
-        event: &nostr::Event,
-        targets: &[MemberPut<'_>],
-        thread_meta: Option<crate::event::ThreadMetadataParams<'_>>,
+        command: MemberPutCommand<'_>,
     ) -> Result<MemberPutEventWrite> {
         let (community_id, channel_id) = scope.channel_key()?;
         put_members_with_event(
@@ -2616,9 +2772,7 @@ impl Db {
             self.push_enqueue.clone(),
             community_id,
             channel_id,
-            event,
-            targets,
-            thread_meta,
+            command,
         )
         .await
     }
@@ -3188,6 +3342,16 @@ mod postgres_tests {
         PgPool::connect(&crate::test_support::database_url())
             .await
             .expect("connect to test DB")
+    }
+
+    fn command<'a>(event: &'a nostr::Event, targets: &'a [MemberPut<'a>]) -> MemberPutCommand<'a> {
+        MemberPutCommand {
+            event,
+            targets,
+            refusals: None,
+            thread_meta: None,
+            creation_policy_relay: None,
+        }
     }
 
     #[tokio::test]
@@ -4525,10 +4689,15 @@ mod postgres_tests {
 
         // A non-member may not add anyone to a private channel.
         let refused = event(&outsider);
-        let write =
-            put_members_with_event(&pool, None, community, channel.id, &refused, &targets, None)
-                .await
-                .expect("refused write");
+        let write = put_members_with_event(
+            &pool,
+            None,
+            community,
+            channel.id,
+            command(&refused, &targets),
+        )
+        .await
+        .expect("refused write");
         assert!(
             matches!(&write, MemberPutEventWrite::Refused(errors)
                 if matches!(errors.as_slice(), [DbError::AccessDenied(_)])),
@@ -4543,10 +4712,15 @@ mod postgres_tests {
         );
 
         let added = event(&owner);
-        let write =
-            put_members_with_event(&pool, None, community, channel.id, &added, &targets, None)
-                .await
-                .expect("applied write");
+        let write = put_members_with_event(
+            &pool,
+            None,
+            community,
+            channel.id,
+            command(&added, &targets),
+        )
+        .await
+        .expect("applied write");
         let MemberPutEventWrite::Applied { results, .. } = write else {
             panic!("expected the event to apply");
         };
@@ -4558,10 +4732,15 @@ mod postgres_tests {
         remove_member(&pool, community, channel.id, &person, &owner_pk)
             .await
             .expect("remove person");
-        let write =
-            put_members_with_event(&pool, None, community, channel.id, &added, &targets, None)
-                .await
-                .expect("duplicate write");
+        let write = put_members_with_event(
+            &pool,
+            None,
+            community,
+            channel.id,
+            command(&added, &targets),
+        )
+        .await
+        .expect("duplicate write");
         assert!(matches!(write, MemberPutEventWrite::Duplicate(_)));
         assert_eq!(
             get_member_role(&pool, community, channel.id, &person)
@@ -4907,8 +5086,14 @@ mod postgres_tests {
                     pubkey: &invitee,
                     requested: None,
                 }];
-                put_members_with_event(&add_pool, None, community, channel_id, &add, &targets, None)
-                    .await
+                put_members_with_event(
+                    &add_pool,
+                    None,
+                    community,
+                    channel_id,
+                    command(&add, &targets),
+                )
+                .await
             }
         });
         crate::test_support::wait_for_lock_wait(&pool, "put-members-event-archive-race").await;
@@ -4964,7 +5149,7 @@ mod postgres_tests {
             pubkey: &joiner,
             requested: None,
         }];
-        let admitted = put_members_on(&mut admission, channel.id, &targets, None)
+        let admitted = put_members_on(&mut admission, channel.id, &targets, None, None, None)
             .await
             .expect("admission");
         assert!(admitted[0].is_ok(), "{admitted:?}");

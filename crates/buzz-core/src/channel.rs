@@ -420,12 +420,11 @@ impl ChannelType {
     }
 
     /// Visibility of a new channel of this type when its create event has no
-    /// `visibility` tag. A system channel holds access-control data, so it is
-    /// private unless its creator asks for open.
+    /// `visibility` tag. System channels and DMs default to private.
     pub fn default_visibility(&self) -> ChannelVisibility {
         match self {
-            Self::System => ChannelVisibility::Private,
-            Self::Stream | Self::Forum | Self::Dm | Self::Workflow => ChannelVisibility::Open,
+            Self::System | Self::Dm => ChannelVisibility::Private,
+            Self::Stream | Self::Forum | Self::Workflow => ChannelVisibility::Open,
         }
     }
 }

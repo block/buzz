@@ -106,7 +106,7 @@ fn count_people(members: &[&[u8]], agents: &HashSet<Vec<u8>>) -> usize {
 }
 
 /// The pubkeys among `candidates` that belong to agents: users with an owner.
-async fn agents_among<'e>(
+pub(crate) async fn agents_among<'e>(
     executor: impl sqlx::PgExecutor<'e>,
     community_id: CommunityId,
     candidates: &[&[u8]],
@@ -121,6 +121,15 @@ async fn agents_among<'e>(
     .fetch_all(executor)
     .await?;
     Ok(agents.into_iter().collect())
+}
+
+pub(crate) fn validate_people_limit(members: &[&[u8]], agents: &HashSet<Vec<u8>>) -> Result<()> {
+    if count_people(members, agents) > MAX_DM_PEOPLE {
+        return Err(DbError::InvalidData(format!(
+            "DM supports at most {MAX_DM_PEOPLE} people"
+        )));
+    }
+    Ok(())
 }
 
 /// Decides whether the caller may put an agent, given its
@@ -348,11 +357,7 @@ async fn find_or_create_dm(
         }
     }
     let agents = agents_among(&mut *conn, community_id, participants).await?;
-    if count_people(participants, &agents) > MAX_DM_PEOPLE {
-        return Err(DbError::InvalidData(format!(
-            "DM supports at most {MAX_DM_PEOPLE} people"
-        )));
-    }
+    validate_people_limit(participants, &agents)?;
 
     if let Some(existing) =
         find_opened_dm(&mut *conn, community_id, participants, &agents, by_people).await?
