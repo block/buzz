@@ -931,7 +931,7 @@ pub enum ChannelsCmd {
     },
     /// Create a new channel
     #[command(
-        after_help = "Examples:\n  buzz channels create --name general --type stream --visibility open\n  buzz channels create --name design --type forum --visibility open --description \"Design discussions\"\n  buzz channels create --name standup --type stream --visibility open --ttl 3600  # ephemeral, archived after 1h idle\n  buzz channels create --name project-x --template \"Buzz Team\"  # type/visibility/canvas/roster from the template; explicit flags override\n  buzz channels create --name notes --type stream --visibility private --unlisted  # never listed, even after it is made open"
+        after_help = "Examples:\n  buzz channels create --name general --type stream --visibility open\n  buzz channels create --name design --type forum --visibility open --description \"Design discussions\"\n  buzz channels create --name standup --type stream --visibility open --ttl 3600  # ephemeral, archived after 1h idle\n  buzz channels create --name project-x --template \"Buzz Team\"  # type/visibility/canvas/roster from the template; explicit flags override\n  buzz channels create --name notes --type stream --visibility private --unlisted  # never listed, even after it is made open\n  buzz channels create --name leads --type stream --visibility open --admin-adds  # only owners and admins add people"
     )]
     Create {
         /// Channel name
@@ -958,6 +958,12 @@ pub enum ChannelsCmd {
         /// `buzz-unlisted-channels`.
         #[arg(long)]
         unlisted: bool,
+        /// Let only owners and admins add people: nobody else can add
+        /// anyone, and nobody can join on their own. Change it later with
+        /// `channels update --admin-adds`. Refused if the relay does not
+        /// advertise `buzz-admin-adds`.
+        #[arg(long)]
+        admin_adds: bool,
         /// Apply a desktop-local channel template by name (case-insensitive):
         /// supplies default type/visibility/description/canvas, and resolves
         /// its agent roster against the relay to add as members.
@@ -968,9 +974,9 @@ pub enum ChannelsCmd {
         #[arg(long, value_name = "PATH")]
         templates_file: Option<String>,
     },
-    /// Update channel name, description, visibility, join role, unlisted, auto-join, or ephemeral TTL
+    /// Update channel name, description, visibility, join role, unlisted, admin-only adds, auto-join, or ephemeral TTL
     #[command(
-        after_help = "Examples:\n  buzz channels update --channel <uuid> --name general\n  buzz channels update --channel <uuid> --visibility open\n  buzz channels update --channel <uuid> --visibility private\n  buzz channels update --channel <uuid> --join-role guest\n  buzz channels update --channel <uuid> --visibility open --unlisted true\n  buzz channels update --channel <uuid> --auto-join true"
+        after_help = "Examples:\n  buzz channels update --channel <uuid> --name general\n  buzz channels update --channel <uuid> --visibility open\n  buzz channels update --channel <uuid> --visibility private\n  buzz channels update --channel <uuid> --join-role guest\n  buzz channels update --channel <uuid> --visibility open --unlisted true\n  buzz channels update --channel <uuid> --admin-adds true\n  buzz channels update --channel <uuid> --auto-join true"
     )]
     Update {
         /// Channel UUID
@@ -1004,6 +1010,12 @@ pub enum ChannelsCmd {
         /// does not advertise `buzz-unlisted-channels`.
         #[arg(long, value_name = "BOOL", action = clap::ArgAction::Set)]
         unlisted: Option<bool>,
+        /// Let only owners and admins add people (`true`): nobody else can
+        /// add anyone or change a role, and nobody can join on their own.
+        /// `false` restores the usual rules. Owner/admin only. `true` is
+        /// refused if the relay does not advertise `buzz-admin-adds`.
+        #[arg(long, value_name = "BOOL", action = clap::ArgAction::Set)]
+        admin_adds: Option<bool>,
         /// Whether the relay joins every new community member into this
         /// channel (a default channel). Relay owner/admin only; accepted only
         /// on an open, unarchived stream channel.

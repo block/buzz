@@ -3358,7 +3358,9 @@ async fn check_membership_for_admission(
     }
 
     // Auto-add path: private ephemeral channel + caller is member of parent.
-    if channel.ttl_seconds.is_some() {
+    // With `admin_adds` on, only the huddle's owners and admins add anyone,
+    // so nobody is auto-added on the parent's authority.
+    if channel.ttl_seconds.is_some() && !channel.admin_adds {
         let parent_member = state
             .is_member_cached(tenant.community(), lifecycle_parent_id, pubkey_bytes)
             .await
@@ -3689,6 +3691,18 @@ async fn commit_participant_join(
         .await?;
 
         if still_absent {
+            // `admin_adds` turned on since the pre-join check: no auto-add.
+            let admin_adds = buzz_db::channel_members::channel_write_settings_in_transaction(
+                membership.tx(),
+                channel_id,
+            )
+            .await?
+            .is_none_or(|settings| settings.admin_adds);
+            if admin_adds {
+                retire_shadow();
+                let _ = tx.rollback().await;
+                return Err(JoinCommitError::MembershipLost);
+            }
             membership
                 .insert_auto_membership(channel_id, pubkey_bytes, channel_created_by.as_slice())
                 .await?;
@@ -3699,7 +3713,7 @@ async fn commit_participant_join(
     // 4e. Joining is a write. Apply the pre-join write rule again, to the
     //     state these locks hold: in the huddle and in its lifecycle parent,
     //     an active member needs a role that may post, and a non-member needs
-    //     an open channel whose `join_role` is `member`. A non-member of a
+    //     an open channel whose `join_role` is `member`, without `admin_adds`. A non-member of a
     //     private scope has lost the membership the pre-join check saw (the
     //     auto-add above already made a private huddle's joiner a member).
     for scope in locked_channels.iter().copied() {
@@ -3719,13 +3733,14 @@ async fn commit_participant_join(
                 )
                 .await?;
                 match settings {
-                    Some((visibility, _)) if visibility != "open" => {
+                    Some(settings) if settings.visibility != "open" => {
                         Some(JoinCommitError::MembershipLost)
                     }
-                    Some((visibility, join_role))
+                    Some(settings)
                         if crate::handlers::ingest::non_member_may_post(
-                            &visibility,
-                            &join_role,
+                            &settings.visibility,
+                            &settings.join_role,
+                            settings.admin_adds,
                         ) =>
                     {
                         None
@@ -8419,7 +8434,9 @@ mod tests {
 
         /// Joining a huddle is a write. For an ephemeral huddle the joiner
         /// needs a writing role in the huddle itself and in its lifecycle
-        /// parent, at the pre-join check and again at commit.
+        /// parent, at the pre-join check and again at commit. A private
+        /// huddle with `admin_adds` on auto-adds nobody.
+        /// Mutation: drop either `admin_adds` auto-add guard → RED.
         #[tokio::test]
         #[ignore = "requires Postgres — runs in postgres-ci nextest lane"]
         async fn huddle_join_needs_a_write_role_in_the_huddle_and_its_parent() {
@@ -8694,6 +8711,53 @@ mod tests {
                     }
                 );
             }
+            // With `admin_adds` on in the private huddle, a parent member is
+            // not auto-added: refused at the pre-join check, and at commit
+            // when it was turned on after that check.
+            let set_child_admin_adds = |admin_adds: bool| {
+                let pool = pool.clone();
+                async move {
+                    sqlx::query(
+                        "UPDATE channels SET admin_adds = $3 \
+                         WHERE community_id = $1 AND id = $2",
+                    )
+                    .bind(community_uuid)
+                    .bind(child_id)
+                    .bind(admin_adds)
+                    .execute(&pool)
+                    .await
+                    .expect("set huddle admin_adds");
+                }
+            };
+            set_role(parent_id, Some("member")).await;
+            set_role(child_id, None).await;
+            set_child_admin_adds(true).await;
+            assert!(matches!(
+                admit().await,
+                Err(AdmissionRefusal::Denied("not a member"))
+            ));
+            set_child_admin_adds(false).await;
+            let Ok(admission @ MembershipAdmission::AutoAddRequired { .. }) = admit().await else {
+                panic!("a parent member is auto-added while admin_adds is off");
+            };
+            set_child_admin_adds(true).await;
+            let result = commit(child_id, parent_id, admission).await;
+            assert!(
+                matches!(result, Err(JoinCommitError::MembershipLost)),
+                "admin_adds turned on before the commit: {result:?}"
+            );
+            assert_eq!(
+                state
+                    .db
+                    .get_member_role(
+                        buzz_db::Scope::Channel(tenant.community(), child_id),
+                        &joiner
+                    )
+                    .await
+                    .expect("read huddle role"),
+                None,
+                "no auto-added huddle membership"
+            );
             let rows: i64 = sqlx::query_scalar(
                 "SELECT COUNT(*) FROM events \
                  WHERE community_id = $1 AND channel_id = $2 AND kind = 48101",
