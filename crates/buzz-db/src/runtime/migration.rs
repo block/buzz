@@ -1201,7 +1201,17 @@ mod postgres_tests {
         let mut migrations: Vec<_> = MIGRATOR.iter().collect();
         migrations.sort_by_key(|migration| migration.version);
 
-        assert_eq!(migrations.len(), 113);
+        assert_eq!(migrations.len(), 115);
+        assert_eq!(migrations[114].version, 115);
+        assert!(migrations[114]
+            .sql
+            .as_str()
+            .contains("VALIDATE CONSTRAINT archived_identities_consent_path_check"));
+        assert_eq!(migrations[113].version, 114);
+        let consent = strip_sql_comments(migrations[113].sql.as_str());
+        assert!(consent
+            .contains("CHECK (consent_path IN ('self', 'owner', 'admin', 'relay')) NOT VALID"));
+        assert!(!consent.contains("CREATE TABLE"));
         assert_eq!(migrations[112].version, 113);
         assert!(strip_sql_comments(migrations[112].sql.as_str())
             .contains("CREATE TABLE search_index_generations"));
@@ -3965,6 +3975,7 @@ mod postgres_tests {
         for table in [
             "community_serving_write_leases",
             "media_uploaders",
+            "archived_identities",
             "audit_log",
             "media_publications",
             "relay_members",
@@ -4056,6 +4067,7 @@ mod postgres_tests {
         );
 
         for table in [
+            "archived_identities",
             "communities",
             "community_auth_upgrades",
             "community_serving_write_leases",
