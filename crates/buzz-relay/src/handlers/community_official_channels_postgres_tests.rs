@@ -142,6 +142,30 @@ async fn maintainers_designate_official_channels_members_can_find() {
         .await
         .is_empty());
 
+    edit_channel(&state, &a, &creator, channel_id, &[&["archived", "true"]])
+        .await
+        .expect("channel owner archives");
+    set_grant(&state, &a, &owner, &creator, "maintainer", true)
+        .await
+        .expect("channel owner also becomes a community maintainer");
+    assert!(edit_channel(
+        &state,
+        &a,
+        &creator,
+        channel_id,
+        &[&["official", "false"], &["about", "archived edit"]],
+    )
+    .await
+    .is_err());
+    assert!(edit_channel(
+        &state,
+        &a,
+        &maintainer,
+        channel_id,
+        &[&["official", "true"]]
+    )
+    .await
+    .is_err());
     edit_channel(
         &state,
         &a,
@@ -150,7 +174,17 @@ async fn maintainers_designate_official_channels_members_can_find() {
         &[&["official", "false"]],
     )
     .await
-    .expect("maintainer clears official");
+    .expect("maintainer clears Official while archived");
+    let archived_channel = state
+        .db
+        .get_channel(Scope::Channel(a.community(), channel_id))
+        .await
+        .expect("read archived channel");
+    assert!(archived_channel.archived_at.is_some());
+    assert!(!archived_channel.official);
+    edit_channel(&state, &a, &creator, channel_id, &[&["archived", "false"]])
+        .await
+        .expect("channel owner restores");
     assert!(req_event_ids(&state, &a, &newcomer, official_read)
         .await
         .is_empty());
