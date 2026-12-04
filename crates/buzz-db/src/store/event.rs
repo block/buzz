@@ -5079,6 +5079,20 @@ mod postgres_tests {
                 );
             }
         }
+        // A `k` value out of position names no author-only kind, so it stays visible.
+        let decoy = EventBuilder::new(Kind::Custom(KIND_DELETION as u16), "")
+            .tags([Tag::parse(["meta", "k", reminder_k.as_str()]).unwrap()])
+            .custom_created_at(nostr::Timestamp::from(now + 1))
+            .sign_with_keys(&victim)
+            .unwrap();
+        insert_event(&pool, community, &decoy, None).await.unwrap();
+        let mut q = EventQuery::for_community(community);
+        q.kinds = Some(vec![0, KIND_DELETION as i32]);
+        q.pubkey = Some(victim.public_key().to_bytes().to_vec());
+        q.author_only_reader = Some(reader.public_key().to_bytes().to_vec());
+        q.limit = Some(1);
+        let rows = query_events(&pool, &q).await.unwrap();
+        assert_eq!(rows[0].event.id, decoy.id);
     }
 
     #[tokio::test]
