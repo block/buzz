@@ -1,7 +1,7 @@
 CREATE SCHEMA media_access_plan;
 SET LOCAL search_path TO media_access_plan,public;
 CREATE TABLE media_access_plan.channels(community_id uuid,id uuid,deleted_at timestamptz,visibility text);
-CREATE TABLE media_access_plan.channel_members(community_id uuid,channel_id uuid,pubkey bytea,removed_at timestamptz);
+CREATE TABLE media_access_plan.channel_members(community_id uuid,channel_id uuid,pubkey bytea,removed_at timestamptz,role text NOT NULL DEFAULT 'member');
 CREATE INDEX plan_members ON media_access_plan.channel_members(community_id,channel_id,pubkey);
 CREATE INDEX plan_channels ON media_access_plan.channels(community_id,id);
 INSERT INTO media_access_plan.channels SELECT '00000000-0000-0000-0000-000000000001',md5(g::text)::uuid,NULL,CASE WHEN g%2=0 THEN 'open' ELSE 'private' END FROM generate_series(0,255) g;

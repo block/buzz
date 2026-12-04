@@ -1200,8 +1200,10 @@ pub enum ChannelsCmd {
         /// File with one member pubkey per line (`-` reads stdin)
         #[arg(long)]
         pubkeys_file: Option<String>,
-        /// Role for everyone added (owner, admin, member, guest, bot); also
-        /// changes the role of people who are already members
+        /// Role for everyone added (owner, admin, member, guest, bot, writer);
+        /// also changes the role of people who are already members. `writer`
+        /// can post, reply and react in the channel but cannot read it; only
+        /// owners and admins grant it
         #[arg(long)]
         role: Option<String>,
     },

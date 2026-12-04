@@ -208,6 +208,8 @@ pub enum ChannelJoinRole {
     Member,
     /// New people become guests: they can read and leave, not write.
     Guest,
+    // There is deliberately no `Writer`: a write-only member is granted by an
+    // owner or admin, never by joining. `FromStr` rejects "writer".
 }
 
 impl ChannelJoinRole {
@@ -240,7 +242,8 @@ impl ChannelJoinRole {
         match requested {
             MemberRole::Guest => true,
             MemberRole::Member | MemberRole::Bot => *self == Self::Member,
-            MemberRole::Owner | MemberRole::Admin => false,
+            // Only an owner or admin grants `writer`; no self-join gives it.
+            MemberRole::Owner | MemberRole::Admin | MemberRole::Writer => false,
         }
     }
 }
@@ -295,10 +298,13 @@ pub enum MemberPutDenial {
     NotAMember,
     /// A non-elevated actor asked for owner or admin.
     ElevatedRoleGrant,
+    /// A non-elevated actor tried to grant the write-only `writer` role.
+    WriterGrant,
     /// Only an owner may grant ownership or change an owner's role.
     OwnershipChange,
-    /// A guest, or a non-member where joining does not give `member`, tried
-    /// to add someone else. Adding people is a write.
+    /// A guest or writer, or a non-member where joining does not give
+    /// `member`, tried to add someone else. Adding people is a full-channel
+    /// write ([`MemberRole::can_write_channel`]).
     GuestCannotAdd,
     /// A non-member adding themselves asked for a role above `join_role`.
     SelfJoinAboveJoinRole,
@@ -312,8 +318,9 @@ pub enum MemberPutDenial {
 
 /// Decide a kind:9000 add or role change, and the role to store.
 ///
-/// This is the one definition of the admission rules: a guest never adds
-/// anyone; a non-member adds others only where joining gives `member`; a
+/// This is the one definition of the admission rules: a guest or writer never
+/// adds anyone; only an owner or admin grants `writer` (and no joiner gets it);
+/// a non-member adds others only where joining gives `member`; a
 /// joiner gets `join_role` or a lower role it asks for; only owners and admins
 /// grant admin, only owners grant ownership or change an owner's role;
 /// and an active role changes only as
@@ -343,6 +350,11 @@ pub fn decide_member_put(put: MemberPut<'_>) -> Result<MemberRole, MemberPutDeni
             return Err(MemberPutDenial::AdminOnlyAdds);
         }
     }
+    if put.requested == Some(MemberRole::Writer) && !actor_elevated {
+        // Granting the write-only role, to someone new or as a role change, is
+        // for owners and admins. A self-join never gets it either.
+        return Err(MemberPutDenial::WriterGrant);
+    }
     if put.target_is_actor && put.actor_role.is_none() {
         // A joiner (open channels only; private ones are refused above).
         if put
@@ -361,7 +373,7 @@ pub fn decide_member_put(put: MemberPut<'_>) -> Result<MemberRole, MemberPutDeni
     }
     if !put.target_is_actor {
         let may_add = match put.actor_role {
-            Some(role) => role.can_post(),
+            Some(role) => role.can_write_channel(),
             None => !put.admin_adds && put.join_role == ChannelJoinRole::Member,
         };
         if !may_add {
@@ -488,7 +500,10 @@ impl FromStr for ChannelType {
 /// A member's role within a channel.
 ///
 /// The hierarchy for permission checks is: Owner > Admin > Member > Guest.
-/// Bot is a **separate designation** — it is not part of the linear hierarchy.
+/// Bot and Writer are **separate designations** — they are not part of the
+/// linear hierarchy. Do not ask "at least guest" to decide whether a role can
+/// read: use [`MemberRole::can_read`], [`MemberRole::can_post`] and
+/// [`MemberRole::can_write_channel`], which state each authority explicitly.
 /// Use [`MemberRole::permission_level`] for numeric comparisons in authorization.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MemberRole {
@@ -502,6 +517,14 @@ pub enum MemberRole {
     Guest,
     /// Automated agent or integration (not in the role hierarchy).
     Bot,
+    /// Write-only participant, for integrations that post into a private
+    /// channel. It can post chat messages, reply, react, and edit or delete its
+    /// own events, and it can leave. It cannot read the channel: no events,
+    /// member list, metadata, search, canvas, git or huddles, and no channel
+    /// content is pushed to it. Membership notices about its own membership
+    /// (kinds 44100 and 44101) are still delivered. Only an owner or admin
+    /// grants it. Not in the role hierarchy.
+    Writer,
 }
 
 impl MemberRole {
@@ -513,6 +536,7 @@ impl MemberRole {
             Self::Member => "member",
             Self::Guest => "guest",
             Self::Bot => "bot",
+            Self::Writer => "writer",
         }
     }
 
@@ -521,11 +545,30 @@ impl MemberRole {
         matches!(self, Self::Owner | Self::Admin)
     }
 
-    /// Whether this role may write in a channel: post, react, edit, change
-    /// topic, add people, push to git. The same in every channel: every role
-    /// except [`MemberRole::Guest`] may, and a bot counts as a member.
+    /// Whether a membership with this role carries read authority: events,
+    /// member list, metadata, search, canvas, git, huddles, push and
+    /// notifications. Every role except [`MemberRole::Writer`] does. A writer
+    /// still reads whatever a non-member reads in an open channel; that comes
+    /// from the channel being open, not from the membership.
+    pub fn can_read(&self) -> bool {
+        !matches!(self, Self::Writer)
+    }
+
+    /// Whether this role may post chat messages and replies, react, and edit
+    /// or delete its own events. Every role except [`MemberRole::Guest`] may,
+    /// and a bot counts as a member. This is the narrow write authority a
+    /// [`MemberRole::Writer`] has; topic, adding people, git push, canvas and
+    /// the rest of a channel's writes need [`MemberRole::can_write_channel`].
     pub fn can_post(&self) -> bool {
         !matches!(self, Self::Guest)
+    }
+
+    /// Whether this role may do every channel write: what [`Self::can_post`]
+    /// allows plus change topic, add people, push to git, edit canvas, save
+    /// workflows and join huddles. The same in every channel: a guest or
+    /// writer may not, and a bot counts as a member.
+    pub fn can_write_channel(&self) -> bool {
+        !matches!(self, Self::Guest | Self::Writer)
     }
 
     /// Whether an actor whose active role is `actor` may change another
@@ -533,11 +576,14 @@ impl MemberRole {
     ///
     /// Owners may make any change (the last-owner rule is checked separately).
     /// Admins may change roles other than owner, but cannot grant ownership.
-    /// Any other active member who may post may make a guest a
-    /// member: the same authority they have to add a new member. This holds
-    /// for agents too; a later restricted-agent level may limit it. Nobody
-    /// else may change a role; a guest cannot promote anyone, including
-    /// themselves.
+    /// Any other active member who may write in the channel
+    /// ([`Self::can_write_channel`]) may make a guest a member: the same
+    /// authority they have to add a new member. This holds for agents too; a
+    /// later restricted-agent level may limit it. Nobody else may change a
+    /// role; a guest or writer cannot promote anyone, including themselves.
+    ///
+    /// Granting `writer`, and changing a writer's role, is for an owner or
+    /// admin only (never a member, who may still promote a guest).
     pub fn may_change_role(
         actor: Option<MemberRole>,
         current: MemberRole,
@@ -548,14 +594,15 @@ impl MemberRole {
         };
         actor == Self::Owner
             || (actor == Self::Admin && current != Self::Owner && requested != Self::Owner)
-            || (actor.can_post()
+            || (actor.can_write_channel()
                 && current == Self::Guest
                 && matches!(requested, Self::Member | Self::Bot))
     }
 
     /// Numeric permission level for authorization comparisons.
     ///
-    /// Higher = more privileged. Bot returns 0 (must use explicit grants).
+    /// Higher = more privileged. Bot and Writer return 0 (must use explicit
+    /// grants). Never use it to decide read access: use [`Self::can_read`].
     /// Use `role.permission_level() >= required.permission_level()` for checks.
     pub fn permission_level(self) -> u8 {
         match self {
@@ -563,14 +610,19 @@ impl MemberRole {
             Self::Admin => 3,
             Self::Member => 2,
             Self::Guest => 1,
-            Self::Bot => 0,
+            Self::Bot | Self::Writer => 0,
         }
     }
 
     /// Returns true if this role meets or exceeds the required role's permission level.
     ///
     /// Bot never meets any requirement (returns false for all non-Bot requirements).
+    /// Writer meets only a requirement of Writer: it never passes `Guest`, so a
+    /// "guest or better" check cannot grant it read access.
     pub fn has_at_least(self, required: MemberRole) -> bool {
+        if self == Self::Writer || required == Self::Writer {
+            return self == required;
+        }
         self.permission_level() >= required.permission_level()
     }
 }
@@ -591,6 +643,7 @@ impl FromStr for MemberRole {
             "member" => Ok(Self::Member),
             "guest" => Ok(Self::Guest),
             "bot" => Ok(Self::Bot),
+            "writer" => Ok(Self::Writer),
             other => Err(format!("unknown member role: {other:?}")),
         }
     }
@@ -780,7 +833,10 @@ mod tests {
             ChannelJoinRole::parse_fail_closed("member"),
             ChannelJoinRole::Member
         );
-        for unknown in ["", "Member", "everyone", "bot", "member "] {
+        // A write-only member is granted by an owner or admin, never by
+        // joining, so `writer` is not a join role.
+        assert!("writer".parse::<ChannelJoinRole>().is_err());
+        for unknown in ["", "Member", "everyone", "bot", "writer", "member "] {
             assert_eq!(
                 ChannelJoinRole::parse_fail_closed(unknown),
                 ChannelJoinRole::Guest,
@@ -800,6 +856,8 @@ mod tests {
             (ChannelJoinRole::Member, Bot, true),
             (ChannelJoinRole::Member, Admin, false),
             (ChannelJoinRole::Member, Owner, false),
+            (ChannelJoinRole::Member, Writer, false),
+            (ChannelJoinRole::Guest, Writer, false),
             (ChannelJoinRole::Guest, Guest, true),
             (ChannelJoinRole::Guest, Member, false),
             (ChannelJoinRole::Guest, Bot, false),
@@ -815,22 +873,37 @@ mod tests {
     }
 
     #[test]
-    fn only_guests_cannot_post() {
-        for role in [
-            MemberRole::Owner,
-            MemberRole::Admin,
-            MemberRole::Member,
-            MemberRole::Bot,
+    fn role_authorities_are_explicit() {
+        use MemberRole::*;
+        // (role, can_read, can_post, can_write_channel)
+        for (role, read, post, write) in [
+            (Owner, true, true, true),
+            (Admin, true, true, true),
+            (Member, true, true, true),
+            (Bot, true, true, true),
+            (Guest, true, false, false),
+            (Writer, false, true, false),
         ] {
-            assert!(role.can_post(), "{role}");
+            assert_eq!(role.can_read(), read, "{role} can_read");
+            assert_eq!(role.can_post(), post, "{role} can_post");
+            assert_eq!(role.can_write_channel(), write, "{role} can_write_channel");
+            assert_eq!(role.as_str().parse(), Ok(role), "{role} round trip");
         }
-        assert!(!MemberRole::Guest.can_post());
+        assert_eq!("writer".parse(), Ok(Writer));
+        // A writer never passes a hierarchy check that could be read as read
+        // access, and does not meet Bot's level by accident either.
+        for required in [Owner, Admin, Member, Guest, Bot] {
+            assert!(!Writer.has_at_least(required), "{required}");
+        }
+        assert!(Writer.has_at_least(Writer));
+        assert!(!Guest.has_at_least(Writer));
+        assert!(!Writer.is_elevated());
     }
 
     #[test]
     fn role_changes_respect_owner_precedence_and_guest_promotion() {
         use MemberRole::*;
-        const ALL: [MemberRole; 5] = [Owner, Admin, Member, Guest, Bot];
+        const ALL: [MemberRole; 6] = [Owner, Admin, Member, Guest, Bot, Writer];
         for actor in [Owner, Admin] {
             for current in ALL {
                 for requested in ALL {
@@ -854,7 +927,10 @@ mod tests {
                 }
             }
         }
-        for actor in [None, Some(Guest)] {
+        // A guest or a writer cannot change anyone's role, nor their own, and
+        // a member or bot cannot grant or remove writer (checked above: only
+        // guest promotion is allowed for them).
+        for actor in [None, Some(Guest), Some(Writer)] {
             for current in ALL {
                 for requested in ALL {
                     assert!(!MemberRole::may_change_role(actor, current, requested));
@@ -1025,6 +1101,120 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn only_owners_and_admins_grant_or_change_writer() {
+        use MemberRole::*;
+        let put = |actor_role, target_role, requested, target_is_actor, join_role| MemberPut {
+            private: true,
+            join_role,
+            actor_role,
+            target_is_actor,
+            target_role,
+            requested,
+        };
+        for actor in [Owner, Admin] {
+            // Add a new writer, make a member a writer, and make a writer a
+            // member again.
+            for (target_role, requested) in [
+                (None, Writer),
+                (Some("member"), Writer),
+                (Some("guest"), Writer),
+                (Some("writer"), Member),
+            ] {
+                assert_eq!(
+                    decide_member_put(put(
+                        Some(actor),
+                        target_role,
+                        Some(requested),
+                        false,
+                        ChannelJoinRole::Member
+                    )),
+                    Ok(requested),
+                    "{actor}: {target_role:?} -> {requested}"
+                );
+            }
+        }
+        for actor in [Member, Bot, Guest, Writer] {
+            for (target_role, requested) in [
+                (None, Writer),
+                (Some("member"), Writer),
+                (Some("guest"), Writer),
+                (Some("writer"), Member),
+                (Some("writer"), Guest),
+                (Some("writer"), Writer),
+            ] {
+                let result = decide_member_put(put(
+                    Some(actor),
+                    target_role,
+                    Some(requested),
+                    false,
+                    ChannelJoinRole::Member,
+                ));
+                // Even re-asserting an existing writer is a grant request.
+                if requested == Writer {
+                    assert_eq!(result, Err(MemberPutDenial::WriterGrant));
+                } else {
+                    assert!(result.is_err(), "{actor}: {target_role:?} -> {requested}");
+                }
+            }
+        }
+        // Nobody asks for writer by joining, on any join_role, or by adding
+        // themselves while a member, guest or writer.
+        for join_role in [ChannelJoinRole::Member, ChannelJoinRole::Guest] {
+            let joiner = MemberPut {
+                private: false,
+                ..put(None, None, Some(Writer), true, join_role)
+            };
+            assert_eq!(
+                decide_member_put(joiner),
+                Err(MemberPutDenial::WriterGrant),
+                "{join_role}"
+            );
+        }
+        for actor in [Member, Bot, Guest, Writer] {
+            assert!(decide_member_put(put(
+                Some(actor),
+                Some(actor.as_str()),
+                Some(Writer),
+                true,
+                ChannelJoinRole::Member
+            ))
+            .is_err());
+        }
+        // A writer does not read like a joiner: with no role tag it keeps its
+        // role, but it cannot add other people or change roles.
+        assert_eq!(
+            decide_member_put(put(
+                Some(Admin),
+                Some("writer"),
+                None,
+                false,
+                ChannelJoinRole::Member
+            )),
+            Ok(Writer)
+        );
+        assert_eq!(
+            decide_member_put(put(
+                Some(Writer),
+                None,
+                Some(Member),
+                false,
+                ChannelJoinRole::Member
+            )),
+            Err(MemberPutDenial::GuestCannotAdd)
+        );
+        assert_eq!(
+            decide_member_put(put(
+                Some(Writer),
+                Some("guest"),
+                Some(Member),
+                false,
+                ChannelJoinRole::Member
+            )),
+            Err(MemberPutDenial::GuestCannotAdd)
+        );
     }
 
     #[test]

@@ -3318,6 +3318,7 @@ async fn check_membership_for_admission(
             pubkey_bytes,
             write_scope,
             scope_member,
+            crate::handlers::ingest::ChannelWrite::Post,
         )
         .await
         .map_err(AdmissionRefusal::Dependency)?
@@ -3346,6 +3347,7 @@ async fn check_membership_for_admission(
             pubkey_bytes,
             &channel,
             is_member,
+            crate::handlers::ingest::ChannelWrite::Post,
         )
         .await
         .map_err(AdmissionRefusal::Dependency)?
@@ -3734,8 +3736,11 @@ async fn commit_participant_join(
         )
         .await?;
         let refusal = match role.as_deref() {
-            Some(role) => (!crate::handlers::ingest::role_may_post(Some(role)))
-                .then_some(JoinCommitError::WriteRoleLost),
+            Some(role) => (!crate::handlers::ingest::role_may_post(
+                Some(role),
+                crate::handlers::ingest::ChannelWrite::Post,
+            ))
+            .then_some(JoinCommitError::WriteRoleLost),
             None => {
                 let settings = buzz_db::channel_members::channel_write_settings_in_transaction(
                     membership.tx(),

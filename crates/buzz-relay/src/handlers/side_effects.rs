@@ -505,7 +505,7 @@ async fn may_delete_channel_event(
             channel_id,
             actor,
             None,
-            super::ingest::ChannelWrite::Post,
+            super::ingest::ChannelWrite::Chat,
         )
         .await
         .is_ok()
@@ -1016,6 +1016,7 @@ pub async fn validate_admin_event(
                     &actor_bytes,
                     &channel,
                     true,
+                    super::ingest::ChannelWrite::Post,
                 )
                 .await?
                 {
@@ -2308,6 +2309,24 @@ pub(crate) async fn persist_put_user(
             }
         };
         state.invalidate_membership(tenant, channel_id, &target.pubkey);
+        // A member demoted to writer loses read authority: close this pod's
+        // open subscriptions for the channel. Other pods deny delivery through
+        // the membership invalidation above, as for a removal.
+        if put.member.role == "writer" {
+            evict_live_channel_subscriptions(tenant, state, channel_id, &target.pubkey).await;
+        }
+        // A workflow runs with its owner's standing authority. A member whose
+        // new role cannot write the channel (a writer or a guest) must not
+        // keep firing, or resume an in-flight run waiting on approval, as it
+        // would not after a removal or a leave. An unknown role fails closed.
+        if !put
+            .member
+            .role
+            .parse::<buzz_db::channel::MemberRole>()
+            .is_ok_and(|role| role.can_write_channel())
+        {
+            disable_departed_member_workflows(tenant, state, channel_id, &target.pubkey).await;
+        }
         let target_hex = hex::encode(&target.pubkey);
         match put.prior_role {
             // A no-op re-add posts no second "joined" notice, but still sends
@@ -3178,6 +3197,18 @@ pub(crate) async fn join_channel_as_self(
     if state
         .is_member_cached(tenant.community(), channel_id, pubkey)
         .await?
+    {
+        return Ok(SelfJoinOutcome::AlreadyMember);
+    }
+    // A writer is not a reader, so the check above is false for it, but it
+    // already holds an active row: joining would only repeat the join notice,
+    // group state and membership notification, and `put_member` keeps its role.
+    if state
+        .db
+        .get_member_role(Scope::Channel(tenant.community(), channel_id), pubkey)
+        .await?
+        .as_deref()
+        == Some(buzz_db::channel::MemberRole::Writer.as_str())
     {
         return Ok(SelfJoinOutcome::AlreadyMember);
     }

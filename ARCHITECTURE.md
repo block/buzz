@@ -476,7 +476,7 @@ All database access. Uses `sqlx::query()` (runtime, not compile-time macros) —
 | `error.rs` | Database error types |
 
 **Channel types:** `Stream`, `Forum`, `Dm`, `Workflow`, `System`  
-**Member roles:** `Owner`, `Admin`, `Member`, `Guest`, `Bot`  
+**Member roles:** `Owner`, `Admin`, `Member`, `Guest`, `Bot`, `Writer` (write-only: posts chat, replies and reacts but cannot read; `channel_members` read queries exclude it, writes look the role up)  
 **Workflow statuses:** `Active`, `Disabled`, `Archived`  
 **Run statuses:** `Pending`, `Running`, `WaitingApproval`, `Completed`, `Failed`, `Cancelled`
 
