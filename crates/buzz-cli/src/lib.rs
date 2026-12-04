@@ -938,8 +938,9 @@ pub enum GroupsCmd {
         pubkeys_file: Option<String>,
         /// Role to give them: `member`, `admin` (can also add and remove
         /// people) or `owner`. Also changes the role of people already in
-        /// the group. Without it, new people join as members and people
-        /// already in the group keep their role.
+        /// the group. Without it, new people join with the group's join
+        /// role (member unless changed) and people already in the group keep
+        /// their role.
         #[arg(long, value_enum)]
         role: Option<GroupRoleArg>,
     },
