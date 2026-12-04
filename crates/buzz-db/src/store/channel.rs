@@ -1354,6 +1354,7 @@ pub(crate) struct ChannelSettingsWriter<'tx> {
     previous_visibility: String,
     creator: Vec<u8>,
     ephemeral: bool,
+    is_dm: bool,
     archived: bool,
     listed: bool,
 }
@@ -1465,9 +1466,10 @@ async fn lock_channel_row(
     // every other settings write and a huddle join, but not against a
     // `KEY SHARE` lock on the channel (`insert_auto_membership`'s channel
     // check).
-    let (previous_visibility, creator, ephemeral, archived, listed): (String, Vec<u8>, bool, bool, bool) =
+    let (previous_visibility, creator, ephemeral, is_dm, archived, listed):
+        (String, Vec<u8>, bool, bool, bool, bool) =
         sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "SELECT visibility::text, created_by, ttl_seconds IS NOT NULL, archived_at IS NOT NULL, {LISTED_CHANNEL_SQL} FROM channels \
+            "SELECT visibility::text, created_by, ttl_seconds IS NOT NULL, channel_type = 'dm', archived_at IS NOT NULL, {LISTED_CHANNEL_SQL} FROM channels \
              WHERE community_id = $1 AND id = $2 AND deleted_at IS NULL FOR NO KEY UPDATE"
         )))
         .bind(community_id.as_uuid())
@@ -1483,6 +1485,7 @@ async fn lock_channel_row(
         previous_visibility,
         creator,
         ephemeral,
+        is_dm,
         archived,
         listed,
     })
@@ -1973,12 +1976,13 @@ pub(crate) async fn apply_channel_metadata_event(
     {
         let opens_channel =
             edit.columns.visibility.as_deref() == Some(ChannelVisibility::Open.as_str());
-        let keeps_shared_channel = if locked.ephemeral && edit.columns.ttl_seconds == Some(None) {
-            let creator = locked.creator.clone();
-            has_member_besides_person_and_agents(locked.tx(), channel_id, &creator).await?
-        } else {
-            false
-        };
+        let keeps_shared_channel =
+            if locked.ephemeral && !locked.is_dm && edit.columns.ttl_seconds == Some(None) {
+                let creator = locked.creator.clone();
+                has_member_besides_person_and_agents(locked.tx(), channel_id, &creator).await?
+            } else {
+                false
+            };
         if opens_channel || keeps_shared_channel {
             creation_policy = crate::relay_members::channel_creation_policy_on(locked.tx()).await?;
         }
