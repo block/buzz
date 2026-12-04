@@ -23,11 +23,13 @@ import '../../shared/emoji/native_emoji_glyph.dart';
 import '../../shared/emoji/emoji_data_provider.dart';
 import '../../shared/widgets/sheet_action_section.dart';
 import '../../shared/widgets/modal_presentation.dart';
+import '../../shared/widgets/modal_scroll_handoff.dart';
 import '../../shared/reminders/remind_me_later_sheet.dart';
 import '../../shared/reminders/reminder_service.dart';
 import 'channel_management_provider.dart';
 import 'me/me_page.dart';
 import 'channels_provider.dart';
+import 'compose_bar.dart';
 import '../../shared/emoji/emoji_picker.dart';
 import 'reaction_row.dart';
 import '../../shared/emoji/recent_emoji_provider.dart';
@@ -49,6 +51,15 @@ const _reminderPreviewLength = 100;
 // A weak, route-owned latch shared by every action, including pointers that
 // were already down when another selection started dismissing the sheet.
 final _selectedMessageActionRoutes = Expando<bool>();
+
+// Message actions sheets open over each page's route. The page keeps its
+// rows counted as already shown while one is up, so a mark unread made from
+// the sheet holds after it closes.
+final _openMessageActionSheets = Expando<int>();
+
+/// Whether a message actions sheet launched from [route] is still open.
+bool isMessageActionsSheetOpen(ModalRoute<dynamic>? route) =>
+    route != null && (_openMessageActionSheets[route] ?? 0) > 0;
 
 bool _selectMessageAction(BuildContext context) {
   final route = ModalRoute.of(context);
@@ -72,6 +83,7 @@ Future<void> showMessageActions({
   required String channelId,
   required bool canManageMessage,
   List<TimelineMessage>? allMessages,
+  VoidCallback? onReply,
   List<TimelineReaction>? reactions,
   ValueChanged<String>? onToggleReaction,
   String? currentPubkey,
@@ -86,12 +98,25 @@ Future<void> showMessageActions({
   EdgeInsets popoverSpotlightPadding = const EdgeInsets.all(Grid.xxs),
 }) async {
   if (!context.mounted) return;
+  // A new message can rebuild the long-pressed row away while the sheet is
+  // up, so reactions go through the page rather than the row.
+  final pageContainer = ProviderScope.containerOf(context, listen: false);
+  final pickerContext = Navigator.of(context).context;
+  final stillCurrent = captureReactionCommunity(pageContainer);
   unawaited(HapticFeedback.mediumImpact());
   final restoreFocusOnCancel = composerFocusNode?.hasFocus ?? false;
   composerFocusNode?.unfocus();
 
-  final selectedAction = await showBuzzModalBottomSheet<bool>(
+  // Counted before the push, so the rebuild that sees the page's route stop
+  // being current also sees the sheet open.
+  final launchingRoute = ModalRoute.of(context);
+  if (launchingRoute != null) {
+    _openMessageActionSheets[launchingRoute] =
+        (_openMessageActionSheets[launchingRoute] ?? 0) + 1;
+  }
+  final sheet = showBuzzModalBottomSheet<bool>(
     context: context,
+    nativeIosBarrier: true,
     isScrollControlled: true,
     showDragHandle: true,
     showCloseButton: false,
@@ -107,7 +132,7 @@ Future<void> showMessageActions({
           constraints: BoxConstraints(
             maxHeight: MediaQuery.sizeOf(sheetContext).height * 0.7,
           ),
-          child: SingleChildScrollView(
+          child: ModalScrollHandoff(
             child: Padding(
               padding: const EdgeInsets.fromLTRB(
                 Grid.gutter,
@@ -123,8 +148,9 @@ Future<void> showMessageActions({
                     reactions: reactions ?? message.reactions,
                     onToggleReaction: onToggleReaction,
                     sheetContext: sheetContext,
-                    pageContext: context,
-                    pageRef: ref,
+                    pickerContext: pickerContext,
+                    pageContainer: pageContainer,
+                    stillCurrent: stillCurrent,
                   ),
                   SizedBox(height: message.isSystem ? Grid.xxs : Grid.xs),
                   if (!message.isSystem) ...[
@@ -133,6 +159,7 @@ Future<void> showMessageActions({
                       message: message,
                       channelId: channelId,
                       allMessages: allMessages,
+                      onReply: onReply,
                       currentPubkey: currentPubkey,
                       isMember: isMember,
                       isArchived: isArchived,
@@ -143,11 +170,6 @@ Future<void> showMessageActions({
                     // Triage: come back to this message later.
                     SheetActionSection(
                       children: [
-                        _MarkReadUnreadTile(
-                          message: message,
-                          channelId: channelId,
-                          currentPubkey: currentPubkey,
-                        ),
                         _FollowThreadTile(
                           message: message,
                           channelId: channelId,
@@ -158,7 +180,7 @@ Future<void> showMessageActions({
                       children: [
                         // Export: take the content out of the conversation.
                         ListTile(
-                          leading: const Icon(BuzzIcons.copy),
+                          leading: const AppListRowIcon(BuzzIcons.copy),
                           title: const Text('Copy text'),
                           onTap: () {
                             if (!_selectMessageAction(sheetContext)) return;
@@ -168,7 +190,9 @@ Future<void> showMessageActions({
                           },
                         ),
                         ListTile(
-                          leading: const Icon(BuzzIcons.messageCircle),
+                          leading: const AppListRowIcon(
+                            BuzzIcons.messageCircle,
+                          ),
                           title: const Text('Start Solo chat'),
                           onTap: () {
                             if (!_selectMessageAction(sheetContext)) return;
@@ -194,20 +218,19 @@ Future<void> showMessageActions({
                     SheetActionSection(
                       children: [
                         ListTile(
-                          leading: const Icon(BuzzIcons.pencil),
+                          leading: const AppListRowIcon(BuzzIcons.pencil),
                           title: const Text('Edit message'),
                           onTap: () {
                             if (!_selectMessageAction(sheetContext)) return;
-                            _showEditSheet(
+                            showMessageEditSheet(
                               context: context,
-                              ref: ref,
                               message: message,
                               channelId: channelId,
                             );
                           },
                         ),
                         ListTile(
-                          leading: Icon(
+                          leading: AppListRowIcon(
                             BuzzIcons.trash2,
                             color: sheetContext.colors.error,
                           ),
@@ -235,6 +258,12 @@ Future<void> showMessageActions({
       ),
     ),
   );
+  final selectedAction = await sheet.whenComplete(() {
+    if (launchingRoute != null) {
+      _openMessageActionSheets[launchingRoute] =
+          _openMessageActionSheets[launchingRoute]! - 1;
+    }
+  });
   if (selectedAction != true && restoreFocusOnCancel && context.mounted) {
     restoreComposerFocus?.call();
   }
@@ -252,6 +281,7 @@ void showImageActions({
 }) {
   showBuzzModalBottomSheet<void>(
     context: context,
+    nativeIosBarrier: true,
     isScrollControlled: true,
     showDragHandle: true,
     title: 'Image',
@@ -272,7 +302,7 @@ void showImageActions({
                 SheetActionSection(
                   children: [
                     ListTile(
-                      leading: const Icon(BuzzIcons.download),
+                      leading: const AppListRowIcon(BuzzIcons.download),
                       title: const Text('Save image'),
                       onTap: () {
                         Navigator.of(sheetContext).pop();
@@ -280,7 +310,7 @@ void showImageActions({
                       },
                     ),
                     ListTile(
-                      leading: const Icon(BuzzIcons.share2),
+                      leading: const AppListRowIcon(BuzzIcons.share2),
                       title: const Text('Share image'),
                       onTap: () {
                         final renderBox =
@@ -301,7 +331,7 @@ void showImageActions({
                       },
                     ),
                     ListTile(
-                      leading: const Icon(BuzzIcons.link2),
+                      leading: const AppListRowIcon(BuzzIcons.link2),
                       title: const Text('Copy image link'),
                       onTap: () {
                         Navigator.of(sheetContext).pop();
@@ -318,7 +348,7 @@ void showImageActions({
                   SheetActionSection(
                     children: [
                       ListTile(
-                        leading: Icon(
+                        leading: AppListRowIcon(
                           BuzzIcons.trash2,
                           color: sheetContext.colors.error,
                         ),
@@ -496,12 +526,13 @@ Future<void> _shareImage(
 }
 
 /// Reuses the gallery's downloads, permissions and message authority for UIKit.
+/// [canManageMessage] is read when the gallery opens and before a delete.
 NativePhotoActions nativeImageActions({
   required BuildContext context,
   required WidgetRef ref,
   required TimelineMessage message,
   required String channelId,
-  required bool canManageMessage,
+  required bool Function() canManageMessage,
 }) => NativePhotoActions(
   canDelete: canManageMessage,
   perform: (action, url) async {
@@ -528,7 +559,7 @@ NativePhotoActions nativeImageActions({
           await Clipboard.setData(ClipboardData(text: url));
           return 'Image link copied';
         case 'delete':
-          if (!canManageMessage) return 'You cannot delete this message';
+          if (!canManageMessage()) return 'You cannot delete this message';
           await ref
               .read(channelActionsProvider)
               .deleteMessage(channelId: channelId, eventId: message.id);
@@ -562,7 +593,14 @@ bool messageActionShowsUnread(
       channel != null &&
       readByChannelCatchUp(
         isDm: channel.isDm,
-        isReply: message.parentId != null,
+        // A message also sent to the channel is read only by its own mark,
+        // with or without a parent.
+        isReply:
+            message.parentId != null ||
+            message.tags.any(
+              (tag) =>
+                  tag.length >= 2 && tag[0] == 'broadcast' && tag[1] == '1',
+            ),
         highPriority: isHighPriorityEvent(message.tags, readerPubkey),
       );
   return isMessageUnread(
@@ -591,18 +629,12 @@ String messageLinkFor({
 class _MarkReadUnreadTile extends ConsumerWidget {
   final TimelineMessage message;
   final String channelId;
-  final String? currentPubkey;
 
-  const _MarkReadUnreadTile({
-    required this.message,
-    required this.channelId,
-    required this.currentPubkey,
-  });
+  const _MarkReadUnreadTile({required this.message, required this.channelId});
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final readState = ref.watch(readStateProvider);
-    if (!readState.isReady) return const SizedBox.shrink();
 
     final unread = messageActionShowsUnread(
       ref,
@@ -611,9 +643,9 @@ class _MarkReadUnreadTile extends ConsumerWidget {
       message: message,
     );
 
-    return ListTile(
-      leading: Icon(unread ? BuzzIcons.mailCheck : BuzzIcons.mailOpen),
-      title: Text(unread ? 'Mark read' : 'Mark unread'),
+    return _MessageQuickActionTile(
+      icon: unread ? BuzzIcons.mailCheck : BuzzIcons.mailOpen,
+      label: unread ? 'Mark read' : 'Mark unread',
       onTap: () {
         if (!_selectMessageAction(context)) return;
         final notifier = ref.read(readStateProvider.notifier);
@@ -671,7 +703,9 @@ class _FollowThreadTile extends ConsumerWidget {
     final following = follows.isFollowing(rootId);
 
     return ListTile(
-      leading: Icon(following ? BuzzIcons.bellOff : BuzzIcons.bellRing),
+      leading: AppListRowIcon(
+        following ? BuzzIcons.bellOff : BuzzIcons.bellRing,
+      ),
       title: Text(following ? 'Unfollow thread' : 'Follow thread'),
       onTap: () async {
         if (!_selectMessageAction(context)) return;
@@ -695,6 +729,9 @@ class _MessageQuickActionsRow extends ConsumerWidget {
   final TimelineMessage message;
   final String channelId;
   final List<TimelineMessage>? allMessages;
+
+  /// Replies without opening [message]'s thread, for a page that already is it.
+  final VoidCallback? onReply;
   final String? currentPubkey;
   final bool isMember;
   final bool isArchived;
@@ -707,6 +744,7 @@ class _MessageQuickActionsRow extends ConsumerWidget {
     required this.message,
     required this.channelId,
     required this.allMessages,
+    required this.onReply,
     required this.currentPubkey,
     required this.isMember,
     required this.isArchived,
@@ -716,16 +754,25 @@ class _MessageQuickActionsRow extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final messages = allMessages;
+    final ownMessage =
+        message.pubkey == (currentPubkey ?? ref.watch(myPubkeyProvider));
     final canRemind = ref.watch(reminderServiceProvider) != null;
     final startsThreads = ref.watch(channelStartsThreadsProvider(channelId));
 
     final tiles = <Widget>[
+      if (!ownMessage &&
+          ref.watch(readStateProvider.select((state) => state.isReady)))
+        _MarkReadUnreadTile(message: message, channelId: channelId),
       if (messages != null && startsThreads)
         _MessageQuickActionTile(
           icon: BuzzIcons.messageSquareReply,
           label: 'Reply',
           onTap: () {
             if (!_selectMessageAction(context)) return;
+            if (onReply != null) {
+              onReply!();
+              return;
+            }
             Navigator.of(pageContext).push(
               MaterialPageRoute<void>(
                 builder: (_) => ThreadDetailPage(
@@ -823,12 +870,12 @@ class _MessageQuickActionTile extends StatelessWidget {
               mainAxisAlignment: MainAxisAlignment.center,
               mainAxisSize: MainAxisSize.min,
               children: [
-                Icon(icon, size: 22, color: context.colors.onSurface),
+                Icon(icon, size: 22, color: context.colors.onSurfaceVariant),
                 const SizedBox(height: Grid.xxs),
                 Text(
                   label,
                   textAlign: TextAlign.center,
-                  style: context.textTheme.labelMedium?.copyWith(
+                  style: compactSheetActionTextStyle.copyWith(
                     color: context.colors.onSurface,
                   ),
                 ),
@@ -920,73 +967,6 @@ class _QuickReactionCircle extends StatelessWidget {
       ),
     );
   }
-}
-
-void _showEditSheet({
-  required BuildContext context,
-  required WidgetRef ref,
-  required TimelineMessage message,
-  required String channelId,
-}) {
-  final controller = TextEditingController(text: message.content);
-  showBuzzModalBottomSheet<void>(
-    context: context,
-    isScrollControlled: true,
-    showDragHandle: true,
-    builder: (sheetContext) => Padding(
-      padding: EdgeInsets.fromLTRB(
-        Grid.gutter,
-        0,
-        Grid.gutter,
-        MediaQuery.viewInsetsOf(sheetContext).bottom,
-      ),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          TextField(
-            controller: controller,
-            autofocus: true,
-            minLines: 1,
-            maxLines: 5,
-            decoration: const InputDecoration(hintText: 'Edit message'),
-          ),
-          const SizedBox(height: Grid.xxs),
-          Row(
-            mainAxisAlignment: MainAxisAlignment.end,
-            children: [
-              TextButton(
-                onPressed: () => Navigator.of(sheetContext).pop(),
-                child: const Text('Cancel'),
-              ),
-              const SizedBox(width: Grid.half),
-              FilledButton(
-                onPressed: () {
-                  final text = controller.text.trim();
-                  if (text.isEmpty || text == message.content) {
-                    Navigator.of(sheetContext).pop();
-                    return;
-                  }
-                  ref
-                      .read(channelActionsProvider)
-                      .editMessage(
-                        channelId: channelId,
-                        eventId: message.id,
-                        content: text,
-                        mediaTags: buildCustomEmojiTags(
-                          text,
-                          ref.read(customEmojiListProvider),
-                        ),
-                      );
-                  Navigator.of(sheetContext).pop();
-                },
-                child: const Text('Save'),
-              ),
-            ],
-          ),
-        ],
-      ),
-    ),
-  );
 }
 
 void _confirmDelete({

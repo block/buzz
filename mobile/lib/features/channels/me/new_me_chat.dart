@@ -62,7 +62,7 @@ Future<void> _openMeChatDraft(
       builder: (context) => AlertDialog(
         title: const Text('Unfinished chat'),
         content: Text(
-          'Resume “${unfinished.name}”, or discard its setup to start another chat. Any channel and messages already created are kept in Home or Solo.',
+          'Resume “${unfinished.name}”, or discard its setup to start another chat. Any conversation and messages already created are kept in Home or Solo.',
         ),
         actions: [
           TextButton(
@@ -106,6 +106,8 @@ Future<Channel> _createMeChat(
   List<List<String>> initialMediaTags = const [],
 }) async {
   sync = _currentMeSync(ref, sync);
+  final container = ProviderScope.containerOf(ref.context, listen: false);
+  final messenger = ScaffoldMessenger.maybeOf(ref.context);
   final pending = MeChatCreation.pending(sync);
   final initialMessage = initialContent == null
       ? null
@@ -122,6 +124,9 @@ Future<Channel> _createMeChat(
                 secretKey: sync.privateHex,
               ).toMap(),
             );
+  // Desktop's unified record can arrive mid-creation and owns filings then.
+  String? filing() =>
+      ref.read(channelSectionsProvider).editable ? project : null;
   final intent = MeChatCreation(
     channelId,
     name,
@@ -143,10 +148,39 @@ Future<Channel> _createMeChat(
   }
   final head = preflight[1] as NostrEvent?;
   (head == null ? const MeGroups() : sync.decode(head))
-      .place(channelId, group: project)
+      .place(channelId, group: filing())
       .encode(sync.community);
+  var filedInLegacy = false;
+  MeGroups placeChat(MeGroups current) {
+    final group = filing();
+    filedInLegacy = group != null;
+    return current.place(channelId, group: group);
+  }
+
   return intent.complete<Channel>(
     sync,
+    rememberWorkspace: () async {
+      if (project != null &&
+          !filedInLegacy &&
+          !container.read(channelSectionsProvider).editable) {
+        sync.check();
+        await container
+            .read(channelSectionsProvider.notifier)
+            .rememberFiling(channelId, project);
+      }
+    },
+    onWorkspacePending: (_) {
+      if (messenger?.mounted == true && !sync.disposed) {
+        messenger!.showFeedbackSnackBar(
+          const SnackBar(
+            content: Text(
+              'Message sent. Resume chat setup to finish saving its workspace.',
+            ),
+          ),
+          kind: ToastKind.error,
+        );
+      }
+    },
     findChannel: () async => preflight[2] as Channel?,
     createChannel: () => actions.createChannel(
       channelId: channelId,
@@ -167,10 +201,21 @@ Future<Channel> _createMeChat(
       final latest = await sync.head();
       if (latest == null) return false;
       final groups = sync.decode(latest);
+      final group = filing();
+      filedInLegacy =
+          project != null && groups.assignments[channelId] == project;
       return groups.channels.contains(channelId) &&
-          (project == null || groups.assignments[channelId] == project);
+          (group == null || groups.assignments[channelId] == group);
     },
-    place: () =>
-        sync.update((current) => current.place(channelId, group: project)),
+    // The chat is still created; only a filing desktop now owns is dropped.
+    place: () async {
+      bool mayFile() => ref.read(channelSectionsProvider).editable;
+      try {
+        await sync.update(placeChat, mayFile: mayFile);
+      } on MeFilingClosed {
+        // The lock landed mid-send. Place the chat without the filing.
+        await sync.update(placeChat, mayFile: mayFile);
+      }
+    },
   );
 }

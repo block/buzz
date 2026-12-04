@@ -4,6 +4,7 @@ import 'package:flutter_hooks/flutter_hooks.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:duo_kit/duo_kit.dart';
 
+import '../diagnostics/diagnostic_navigation_observer.dart';
 import 'duo_toolbar.dart';
 import 'app_route_observer.dart';
 import 'covered_route_keyboard_insets.dart';
@@ -52,6 +53,23 @@ Rect? bookDivisionOf(BuildContext context) {
 }
 
 final _compactPaneNavigators = Expando<GlobalKey<NavigatorState>>();
+final _paneNavigators = Expando<GlobalKey<NavigatorState>>();
+
+/// The sheet, dialog or page pushed onto the detail pane's own navigator over
+/// the selected conversation, in any layout, or null when none is. Shortcuts
+/// leave a sheet or dialog every key, and a page the keys that would replace
+/// the conversation, so they can't discard an unsaved edit.
+Route<dynamic>? conversationPaneDetailCover(Route<dynamic> route) {
+  final navigator = _paneNavigators[route]?.currentState;
+  if (navigator == null) return null;
+  Route<dynamic>? top;
+  // A predicate that accepts the first route it sees pops nothing.
+  navigator.popUntil((nested) {
+    top = nested;
+    return true;
+  });
+  return top?.settings is Page ? null : top;
+}
 
 /// Unwinds a compact destination for a shortcut, without bypassing page vetoes.
 /// Returns false for other layouts or when a nested page refuses to close.
@@ -182,11 +200,13 @@ class AdaptiveConversationPane extends HookConsumerWidget {
     this.listWidthFraction,
     this.preferredListWidth,
     this.persistentSelection = false,
+    this.requireFoldForSplit = false,
     this.listToolbarSlots = 0,
     super.key,
   });
 
   final bool persistentSelection;
+  final bool requireFoldForSplit;
 
   /// Rail slots reserved for workspace controls that stay active in wide mode.
   final int listToolbarSlots;
@@ -206,6 +226,10 @@ class AdaptiveConversationPane extends HookConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final routeObserver = useMemoized(appRouteObserver.createNestedObserver);
+    final screenObserver = useMemoized(
+      ref.read(diagnosticScreenTrailProvider).observer,
+    );
+    useEffect(() => screenObserver.dispose, [screenObserver]);
     final navigator = useMemoized(() => GlobalKey<NavigatorState>());
     final ownerRoute = ModalRoute.of(context);
     useEffect(() {
@@ -213,6 +237,9 @@ class AdaptiveConversationPane extends HookConsumerWidget {
         if (ownerRoute != null &&
             _compactPaneNavigators[ownerRoute] == navigator) {
           _compactPaneNavigators[ownerRoute] = null;
+        }
+        if (ownerRoute != null && _paneNavigators[ownerRoute] == navigator) {
+          _paneNavigators[ownerRoute] = null;
         }
       };
     }, [ownerRoute, navigator]);
@@ -239,12 +266,15 @@ class AdaptiveConversationPane extends HookConsumerWidget {
                 ? stripWidth
                 : 0.0;
             final contentWidth = constraints.maxWidth - stripWidth;
-            final wide = usesConversationPanes(context, strip: strip);
+            final wide =
+                (!requireFoldForSplit || strip != null) &&
+                usesConversationPanes(context, strip: strip);
             final book = wide ? bookDivisionOf(context) : null;
             final selected = controller.selectedId;
             if (ownerRoute != null) {
               _compactPaneNavigators[ownerRoute] =
                   active && !wide && selected != null ? navigator : null;
+              _paneNavigators[ownerRoute] = active ? navigator : null;
             }
             // Pane surfaces meet at the fold so their header backdrops remain
             // continuous. Content insets below keep controls out of its bounds.
@@ -369,7 +399,10 @@ class AdaptiveConversationPane extends HookConsumerWidget {
                                     child: Navigator(
                                       requestFocus: selected != null,
                                       key: navigator,
-                                      observers: [routeObserver],
+                                      observers: [
+                                        routeObserver,
+                                        screenObserver,
+                                      ],
                                       pages: [
                                         if (!(wide &&
                                             persistentSelection &&
@@ -632,6 +665,7 @@ class AdaptiveConversationDestination extends HookConsumerWidget {
     this.listWidthFraction,
     this.controller,
     this.persistentSelection = false,
+    this.requireFoldForSplit = false,
     this.listToolbarSlots = 0,
     this.preferredListWidth,
     super.key,
@@ -640,6 +674,7 @@ class AdaptiveConversationDestination extends HookConsumerWidget {
   /// Optional list share of the usable width; defaults to the compact sidebar.
   final ConversationPaneController? controller;
   final bool persistentSelection;
+  final bool requireFoldForSplit;
 
   /// Rail slots reserved for workspace controls that stay active in wide mode.
   final int listToolbarSlots;
@@ -669,6 +704,7 @@ class AdaptiveConversationDestination extends HookConsumerWidget {
             active: DuoToolbarScope.maybeOf(context)?.active ?? true,
             controller: controller,
             persistentSelection: persistentSelection,
+            requireFoldForSplit: requireFoldForSplit,
             listToolbarSlots: listToolbarSlots,
             emptyLabel: emptyLabel,
             listWidthFraction: listWidthFraction,

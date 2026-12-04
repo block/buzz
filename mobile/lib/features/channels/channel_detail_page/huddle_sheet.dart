@@ -37,6 +37,7 @@ final _huddleLogicalParticipantPubkeysProvider = Provider.autoDispose
       final isDm =
           parent?.isDm == true &&
           parent!.participantPubkeys.toSet().length == 2;
+      final agentPubkeys = ref.watch(huddleAgentPubkeysProvider(channelId));
       return _huddleParticipantPubkeys(
         sessionParticipantPubkeys: session.ephemeralChannelId == channelId
             ? session.participantPubkeys
@@ -45,7 +46,11 @@ final _huddleLogicalParticipantPubkeysProvider = Provider.autoDispose
         members: session.wasAdmitted
             ? (isDm
                   ? const <ChannelMember>[]
-                  : backingMembers.where((member) => member.isBot))
+                  : backingMembers.where(
+                      (member) => agentPubkeys.contains(
+                        member.pubkey.trim().toLowerCase(),
+                      ),
+                    ))
             : backingMembers,
       );
     });
@@ -60,10 +65,7 @@ final _huddleIdentityNamesProvider = Provider.autoDispose
           const <ChannelMember>[];
       final names = sources.scope(
         ref.watch(_huddleLogicalParticipantPubkeysProvider(channelId)),
-        agentPubkeys: {
-          for (final member in members)
-            if (member.isBot) member.pubkey,
-        },
+        agentPubkeys: ref.watch(huddleAgentPubkeysProvider(channelId)),
         fallbackNames: {
           for (final member in members) member.pubkey: ?member.displayName,
         },
@@ -181,6 +183,76 @@ class _HuddleInvite {
   });
 }
 
+class ChannelHuddleRow extends ConsumerWidget {
+  const ChannelHuddleRow({super.key, required this.channel});
+
+  final Channel channel;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) =>
+      channelHuddleActionRow(context, ref, channel);
+}
+
+AppListRow channelHuddleActionRow(
+  BuildContext context,
+  WidgetRef ref,
+  Channel channel,
+) {
+  final provider = huddleLifecycleProvider(channel.id);
+  final container = ProviderScope.containerOf(context, listen: false);
+  final events = container.exists(provider) ? ref.watch(provider).value : null;
+  final action = _huddleNavigationAction(
+    context,
+    ref,
+    channel,
+    events ?? const [],
+  );
+  return AppListRow(
+    icon: BuzzIcons.headphones,
+    title: action.label == 'Start Huddle' ? 'Start a huddle' : action.label,
+    onTap: action.onPressed == null
+        ? null
+        : () async {
+            final session = ref.read(huddleSessionProvider);
+            final config = ref.read(relayConfigProvider);
+            try {
+              final history =
+                  container.exists(provider) ||
+                      (session.isInSession &&
+                          session.parentChannelId == channel.id)
+                  ? const <NostrEvent>[]
+                  : await ref
+                        .read(relaySessionProvider.notifier)
+                        .fetchHistory(NostrFilters.huddleLifecycle(channel.id));
+              if (!context.mounted || ref.read(relayConfigProvider) != config) {
+                return;
+              }
+              final current = [
+                ...history,
+                if (container.exists(provider)) ...?ref.read(provider).value,
+              ];
+              final latest = _huddleNavigationAction(
+                context,
+                ref,
+                channel,
+                current,
+                sessionSnapshot: ref.read(huddleSessionProvider),
+              );
+              if (latest.onPressed != null) {
+                await Future<void>.sync(latest.onPressed!);
+              }
+            } catch (error) {
+              if (context.mounted) {
+                ScaffoldMessenger.of(context).showFeedbackSnackBar(
+                  SnackBar(content: Text(_huddleActionError(error))),
+                  kind: ToastKind.error,
+                );
+              }
+            }
+          },
+  );
+}
+
 class _HuddleButton extends ConsumerWidget {
   const _HuddleButton({
     required this.channel,
@@ -217,8 +289,10 @@ IosNavigationAction _huddleNavigationAction(
   Channel channel,
   List<NostrEvent> events, {
   String? voiceAgent,
+  HuddleSessionState? sessionSnapshot,
 }) {
-  final session = ref.watch(huddleSessionProvider);
+  final session =
+      sessionSnapshot ?? ref.watch<HuddleSessionState>(huddleSessionProvider);
   final latestStart = _activeHuddleStart(events);
   final unavailableFailure =
       session.phase == HuddleSessionPhase.failed &&
@@ -257,7 +331,7 @@ IosNavigationAction _huddleNavigationAction(
               return;
             }
             if (activeStart != null) {
-              _openMobileHuddle(
+              await _openMobileHuddle(
                 context: context,
                 ref: ref,
                 invite: activeStart,
@@ -673,17 +747,13 @@ class _MobileHuddleCallPage extends ConsumerWidget {
     final parentAgentPubkeys = ref.watch(
       agentMentionPubkeysProvider(invite.parentChannelId),
     );
-    // Ephemeral Huddle bot membership is authoritative for native enrollment;
-    // parent classification is only best-effort and may miss a valid Huddle
-    // bot. Union both so a Huddle-only agent still enters the preparing state.
-    final huddleBotPubkeys = <String>{
-      for (final member
-          in ref
-                  .watch(channelMembersProvider(invite.ephemeralChannelId))
-                  .value ??
-              const <ChannelMember>[])
-        if (member.isBot) member.pubkey.trim().toLowerCase(),
-    };
+    // Ephemeral Huddle agent membership is authoritative for native
+    // enrollment; parent classification is only best-effort and may miss a
+    // valid Huddle agent. Union both so a Huddle-only agent still enters the
+    // preparing state.
+    final huddleBotPubkeys = ref.watch(
+      huddleAgentPubkeysProvider(invite.ephemeralChannelId),
+    );
     final workingAgentPubkeys = <String>{
       for (final entry in huddleTypingEntries)
         if (parentAgentPubkeys.contains(entry.pubkey.toLowerCase()) ||
@@ -779,6 +849,7 @@ class _MobileHuddleCallPage extends ConsumerWidget {
                   activeSpeakerPubkeys: session.activeSpeakerPubkeys,
                   speakerLevels: session.speakerLevels,
                   workingAgentPubkeys: workingAgentPubkeys,
+                  agentPubkeys: huddleBotPubkeys,
                   retryTooltip: retryTooltip,
                   retryIcon: retryIcon,
                   onRetry: onRetry,

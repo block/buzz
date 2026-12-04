@@ -1,5 +1,6 @@
 mod postgres_tests {
     use super::super::*;
+    use buzz_db::Scope;
 
     const PATH: &str = "/operator/communities/invites";
 
@@ -64,7 +65,7 @@ mod postgres_tests {
         );
         let community = state
             .db
-            .lookup_community_by_host(&host)
+            .lookup_community_by_host(Scope::Fleet, &host)
             .await
             .expect("lookup community")
             .expect("community exists")
@@ -73,7 +74,7 @@ mod postgres_tests {
             state
                 .db
                 .add_relay_member(
-                    community,
+                    Scope::Home(community),
                     &keys.public_key().to_hex(),
                     role,
                     None,
@@ -102,14 +103,14 @@ mod postgres_tests {
         assert_eq!(json["url"], format!("https://{host}/invite/{code}"));
         assert_eq!(json["max_uses"], Value::Null);
         let expires_at = json["expires_at"].as_i64().expect("expires_at");
-        let default_expiry = chrono::Utc::now().timestamp() + 72 * 60 * 60;
+        let default_expiry = chrono::Utc::now().timestamp() + 30 * 24 * 60 * 60;
         assert!((default_expiry - 60..=default_expiry).contains(&expires_at));
         // The code is an ordinary relay invite: the join flow claims it.
         assert_eq!(claim(&state, &host, &joiner, &code).await, StatusCode::OK);
         assert_eq!(
             state
                 .db
-                .get_relay_member(community, &joiner.public_key().to_hex())
+                .get_relay_member(Scope::Home(community), &joiner.public_key().to_hex())
                 .await
                 .expect("joiner lookup")
                 .expect("joiner joined")
@@ -131,12 +132,78 @@ mod postgres_tests {
         let json = read_json(response).await;
         assert_eq!(json["max_uses"], 5);
         assert_eq!(json["uses_remaining"], 5);
+        let admin_code = json["code"].as_str().expect("code").to_owned();
+
+        // Membership is required here, so a permanent link needs confirming.
+        assert_eq!(
+            error(
+                mint(
+                    &state,
+                    &operator,
+                    request(&owner, serde_json::json!({ "never_expires": true })),
+                )
+                .await,
+                StatusCode::FORBIDDEN,
+                "never_expires_not_allowed"
+            )
+            .await,
+            crate::api::invites::NEVER_EXPIRES_REFUSAL
+        );
+        let mut open = (*state).clone();
+        let mut config = (*open.config).clone();
+        config.require_relay_membership = false;
+        open.config = Arc::new(config);
+        let response = mint(
+            &Arc::new(open),
+            &operator,
+            request(&owner, serde_json::json!({ "never_expires": true })),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(read_json(response).await["expires_at"], Value::Null);
+
+        // A confirmed permanent link has no expiry and still claims.
+        let response = mint(
+            &state,
+            &operator,
+            request(
+                &owner,
+                serde_json::json!({ "never_expires": true, "confirm_never_expires": true }),
+            ),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let json = read_json(response).await;
+        assert_eq!(json.get("expires_at"), Some(&Value::Null), "{json}");
+        let code = json["code"].as_str().expect("code").to_owned();
+        assert_eq!(
+            claim(&state, &host, &Keys::generate(), &code).await,
+            StatusCode::OK
+        );
+        // The admin's link stops working once they are demoted, and stays revoked.
+        for role in ["member", "admin"] {
+            state
+                .db
+                .update_relay_member_role(
+                    Scope::Home(community),
+                    &admin.public_key().to_hex(),
+                    role,
+                    &state.relay_keypair,
+                )
+                .await
+                .map(|write| write.outcome)
+                .expect("change admin role");
+        }
+        assert_eq!(
+            claim(&state, &host, &Keys::generate(), &admin_code).await,
+            StatusCode::FORBIDDEN
+        );
 
         // A restricted admin keeps the role but can no longer mint.
         state
             .db
             .ban_community_member(
-                community,
+                Scope::Home(community),
                 admin.public_key().as_bytes(),
                 owner.public_key().as_bytes(),
                 None,
@@ -155,10 +222,17 @@ mod postgres_tests {
         );
 
         // The relay's roster decides authority, whatever the operator asserts.
-        for actor in [&member, &outsider] {
+        for (actor, limits) in [
+            (&member, serde_json::json!({})),
+            (
+                &member,
+                serde_json::json!({ "never_expires": true, "confirm_never_expires": true }),
+            ),
+            (&outsider, serde_json::json!({})),
+        ] {
             assert_eq!(
                 error(
-                    mint(&state, &operator, request(actor, serde_json::json!({}))).await,
+                    mint(&state, &operator, request(actor, limits)).await,
                     StatusCode::FORBIDDEN,
                     "not_owner"
                 )
@@ -171,6 +245,14 @@ mod postgres_tests {
             (
                 serde_json::json!({ "ttl_secs": 30 * 24 * 60 * 60 + 1 }),
                 "ttl_secs must be between",
+            ),
+            (
+                serde_json::json!({ "never_expires": true, "ttl_secs": 3600 }),
+                "never_expires cannot be combined with ttl_secs",
+            ),
+            (
+                serde_json::json!({ "ttl_secs": 3600, "confirm_never_expires": true }),
+                "confirm_never_expires requires never_expires",
             ),
             (
                 serde_json::json!({ "max_uses": 0 }),
@@ -299,7 +381,7 @@ mod postgres_tests {
         );
         let community = state
             .db
-            .lookup_community_by_host(&host)
+            .lookup_community_by_host(Scope::Fleet, &host)
             .await
             .expect("lookup community")
             .expect("community exists")
@@ -307,7 +389,13 @@ mod postgres_tests {
         let admin_hex = admin.public_key().to_hex();
         state
             .db
-            .add_relay_member(community, &admin_hex, "admin", None, &state.relay_keypair)
+            .add_relay_member(
+                Scope::Home(community),
+                &admin_hex,
+                "admin",
+                None,
+                &state.relay_keypair,
+            )
             .await
             .map(|write| write.outcome)
             .expect("seed admin");

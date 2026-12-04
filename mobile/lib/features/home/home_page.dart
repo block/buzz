@@ -1,9 +1,11 @@
+import 'dart:async';
 import '../../shared/widgets/native_route_controls.dart';
 import 'dart:ui' as ui;
 
 import 'package:duo_kit/duo_kit.dart';
 
 import '../../shared/widgets/adaptive_conversation_pane.dart';
+import '../../shared/widgets/buzz_navigation_metrics.dart';
 import '../../shared/widgets/duo_workspace_scaffold.dart';
 import '../../shared/widgets/duo_toolbar.dart';
 import '../../shared/widgets/ios_navigation_metrics.dart';
@@ -19,6 +21,7 @@ import '../../shared/theme/theme.dart';
 import '../../shared/theme/buzz_icons.dart';
 import '../../shared/community/community_membership_provider.dart';
 import '../../shared/community/community_provider.dart';
+import '../../shared/shortcuts/keyboard_shortcuts.dart';
 import '../../shared/community/community_icon_provider.dart';
 import '../../shared/community/community_avatar.dart';
 import '../../shared/widgets/ios_message_create_button.dart';
@@ -30,7 +33,6 @@ import '../activity/inbox_unread_provider.dart';
 import '../channels/channels_page.dart';
 import '../search/search_page.dart';
 import 'home_screen_shortcut_host.dart';
-import 'messages_filters.dart';
 import 'messages_navigation_bar.dart';
 import '../../shared/widgets/covered_route_keyboard_insets.dart';
 
@@ -85,17 +87,21 @@ class HomePage extends HookConsumerWidget {
         ? 375.0
         : null;
     final showWorkspaceNavigation = wide || conversations.selectedId == null;
+    // A phone's tab bar spans the window. Side by side, it belongs to the
+    // sidebar, so it never covers the conversation's composer.
+    final phoneNavigation = strip == null && !wide && showWorkspaceNavigation;
 
     final communitySurfaceProgress = useState(0.0);
     final recordingFocus = useState(false);
-    final filter = useState('All');
     final hasUnreadInbox = ref.watch(inboxHasUnreadProvider);
     final inboxLabel = hasUnreadInbox ? 'Activity, unread items' : 'Activity';
-    final reselect = useValueNotifier(0);
     final newChat = useValueNotifier<VoidCallback?>(null);
     final newWorkspace = useValueNotifier<VoidCallback?>(null);
     final newChannel = useValueNotifier<VoidCallback?>(null);
     final newDm = useValueNotifier<VoidCallback?>(null);
+    final conversationStepper = useMemoized(ConversationStepperSlot.new, [
+      communityId,
+    ]);
     useListenable(newChat);
     useListenable(newWorkspace);
     useListenable(newChannel);
@@ -138,8 +144,7 @@ class HomePage extends HookConsumerWidget {
     );
     final messages = ChannelsPage(
       settingsPageBuilder: settingsPageBuilder,
-      messagesActionsWidth:
-          2 * (defaultTargetPlatform == TargetPlatform.iOS ? 44 : 48) + Grid.xs,
+      onSearch: openSearch,
       messagesActionsBuilder: (openSwitcher, avatarKey) {
         final moreActions = [
           // An internal build reaches only its organization's community.
@@ -173,7 +178,7 @@ class HomePage extends HookConsumerWidget {
             builder: (_, nativeControlsVisible) =>
                 defaultTargetPlatform == TargetPlatform.iOS &&
                     !nativeControlsVisible
-                ? const SizedBox(width: 44, height: 44)
+                ? const SizedBox.square(dimension: buzzNavigationActionSize)
                 : Stack(
                     alignment: Alignment.center,
                     children: [
@@ -182,15 +187,16 @@ class HomePage extends HookConsumerWidget {
                           ? IosGlassNavigationButton(
                               icon: IosGlassNavigationIcon.bell,
                               semanticLabel: inboxLabel,
-                              width: 44,
-                              height: 44,
-                              controlSize: 44,
+                              width: buzzNavigationActionSize,
+                              height: buzzNavigationActionSize,
+                              controlSize: buzzNavigationActionSize,
                               foregroundColor: context.colors.onSurface,
                               onPressed: openInbox,
                             )
                           : IconButton.filledTonal(
                               tooltip: inboxLabel,
                               style: IconButton.styleFrom(
+                                side: context.navigationControlStroke,
                                 shape: const CircleBorder(),
                                 backgroundColor:
                                     context.colors.surfaceContainerHighest,
@@ -267,14 +273,14 @@ class HomePage extends HookConsumerWidget {
                         ? '?'
                         : communityName.characters.first.toUpperCase(),
                     accessibilityLabel: 'Community menu',
-                    width: 44,
-                    height: 44,
+                    width: buzzNavigationActionSize,
+                    height: buzzNavigationActionSize,
                     plain: false,
                   )
                 : recordingFocus.value &&
                       defaultTargetPlatform == TargetPlatform.iOS
                 ? SizedBox.square(
-                    dimension: 44,
+                    dimension: buzzNavigationActionSize,
                     child: DecoratedBox(
                       decoration: BoxDecoration(
                         shape: BoxShape.circle,
@@ -309,29 +315,12 @@ class HomePage extends HookConsumerWidget {
           ),
         ];
       },
-      messagesFilters: (isCollapsed) => MessagesFilters(
-        useNativeGlass: !recordingFocus.value,
-        isCollapsed: isCollapsed,
-        selected: filter.value,
-        onSelected: (value) {
-          filter.value = value;
-          reselect.value++;
-        },
-      ),
-      soloSliver: solo == null
-          ? null
-          : SliverOffstage(
-              key: const ValueKey('messages-solo-inventory'),
-              offstage: filter.value == 'Team',
-              sliver: solo,
-            ),
-      showTeam: filter.value != 'Solo',
-      showTeamHeading: filter.value == 'All',
+      soloSliver: solo,
       newChannelAction: newChannel,
       newDmAction: newDm,
+      conversationStepper: conversationStepper,
       communityInvitePageBuilder: communityInvitePageBuilder,
       communityAppearancePageBuilder: communityAppearancePageBuilder,
-      tabReselection: reselect,
       onSettingsTransitionProgress: (progress) {
         communitySurfaceProgress.value = progress;
       },
@@ -369,21 +358,17 @@ class HomePage extends HookConsumerWidget {
         child: Builder(builder: defaultAgentBuilder),
       ),
       creationActions: [
-        (
-          label: 'New chat',
-          symbol: 'square.and.pencil',
-          onPressed: newChat.value,
-        ),
+        (label: 'New chat', symbol: 'message.circle', onPressed: newChat.value),
+        (label: 'New channel', symbol: 'number', onPressed: newChannel.value),
+        (label: 'New DM', symbol: 'person.circle', onPressed: newDm.value),
         (
           label: 'New workspace',
-          symbol: 'workspace',
+          symbol: 'folder',
           onPressed: newWorkspace.value,
         ),
-        (label: 'New DM', symbol: 'bubble.left', onPressed: newDm.value),
-        (label: 'New channel', symbol: 'number', onPressed: newChannel.value),
       ],
     );
-    return DuoWorkspaceScaffold(
+    final workspace = DuoWorkspaceScaffold(
       navigationOverflow: 100,
       navigationBuilder: (context, placement) => _NativeControlsGate(
         builder: (_, nativeControlsVisible) =>
@@ -399,7 +384,11 @@ class HomePage extends HookConsumerWidget {
                         strip!.rect.center.dx,
                       ) -
                       strip.rect.center.dx -
-                      100,
+                      (256 -
+                              (isCompactDuoWindow(context)
+                                  ? duoCoverRailActionSize
+                                  : 56)) /
+                          2,
                   0,
                 ),
                 child: SafeArea(
@@ -426,7 +415,7 @@ class HomePage extends HookConsumerWidget {
       body: Scaffold(
         resizeToAvoidBottomInset: false,
         extendBody: true,
-        bottomNavigationBar: strip == null && showWorkspaceNavigation
+        bottomNavigationBar: phoneNavigation
             ? Padding(
                 padding: EdgeInsets.only(bottom: bottom),
                 child: SizedBox(
@@ -459,14 +448,14 @@ class HomePage extends HookConsumerWidget {
                 padding: media.padding.copyWith(
                   bottom:
                       media.padding.bottom +
-                      (strip == null && showWorkspaceNavigation
+                      (phoneNavigation
                           ? mobileTabBarHeight + mobileTabBarBottomGap
                           : 0),
                 ),
                 viewPadding: media.viewPadding.copyWith(
                   bottom:
                       media.viewPadding.bottom +
-                      (strip == null && showWorkspaceNavigation
+                      (phoneNavigation
                           ? mobileTabBarHeight + mobileTabBarBottomGap
                           : 0),
                 ),
@@ -489,73 +478,74 @@ class HomePage extends HookConsumerWidget {
                           colorBlendMode: BlendMode.srcIn,
                           semanticLabel: 'Buzz',
                         ),
-                  list: wide && strip != null
-                      ? Builder(
-                          builder: (paneContext) {
-                            final paneMedia = MediaQuery.of(paneContext);
-                            final insets =
-                                DuoToolbarScope.maybeOf(
-                                  paneContext,
-                                )?.contentInsets ??
-                                EdgeInsets.zero;
-                            return Stack(
-                              fit: StackFit.expand,
-                              children: [
-                                MediaQuery(
-                                  data: paneMedia.copyWith(
-                                    padding: paneMedia.padding.copyWith(
-                                      bottom:
-                                          paneMedia.padding.bottom +
-                                          mobileTabBarHeight +
-                                          mobileTabBarBottomGap,
-                                    ),
-                                    viewPadding: paneMedia.viewPadding.copyWith(
-                                      bottom:
-                                          paneMedia.viewPadding.bottom +
-                                          mobileTabBarHeight +
-                                          mobileTabBarBottomGap,
-                                    ),
+                  // One wrapper at every width keeps the list mounted, and
+                  // its scroll position, when a resize crosses the breakpoint.
+                  list: Builder(
+                    builder: (paneContext) {
+                      final insets =
+                          DuoToolbarScope.maybeOf(paneContext)?.contentInsets ??
+                          EdgeInsets.zero;
+                      final footer = wide
+                          ? mobileTabBarHeight + mobileTabBarBottomGap
+                          : 0.0;
+                      return Stack(
+                        fit: StackFit.expand,
+                        children: [
+                          // A leaf reads the pane's MediaQuery, so the bar
+                          // below doesn't rebuild on each keyboard frame.
+                          MediaQueryOverride(
+                            transform: (paneMedia) => paneMedia.copyWith(
+                              padding: paneMedia.padding.copyWith(
+                                bottom: paneMedia.padding.bottom + footer,
+                              ),
+                              viewPadding: paneMedia.viewPadding.copyWith(
+                                bottom: paneMedia.viewPadding.bottom + footer,
+                              ),
+                            ),
+                            child: focusedMessages,
+                          ),
+                          if (wide) ...[
+                            Positioned(
+                              left: 0,
+                              right: 0,
+                              bottom: 0,
+                              child: IgnorePointer(
+                                child: MobileTabFooterBackdrop(
+                                  height: mobileTabFooterBackdropHeight(
+                                    paneContext,
                                   ),
-                                  child: focusedMessages,
+                                  tint: paneContext.controlSurface,
                                 ),
-                                Positioned(
-                                  left: 0,
-                                  right: 0,
-                                  bottom: 0,
-                                  child: IgnorePointer(
-                                    child: MobileTabFooterBackdrop(
-                                      height: mobileTabFooterBackdropHeight(
-                                        paneContext,
-                                      ),
-                                      tint: paneContext.controlSurface,
-                                    ),
-                                  ),
-                                ),
-                                Positioned(
-                                  left: insets.left,
-                                  right: insets.right,
-                                  bottom: mobileTabBarBottom(paneContext),
-                                  height: mobileTabBarHeight,
-                                  child: _NativeControlsGate(
-                                    builder: (_, nativeControlsVisible) =>
+                              ),
+                            ),
+                            Positioned(
+                              left: insets.left,
+                              right: insets.right,
+                              bottom: mobileTabBarBottom(paneContext),
+                              height: mobileTabBarHeight,
+                              child: _NativeControlsGate(
+                                // Only iOS hides its native controls under a
+                                // covering route; Android's New menu opens
+                                // from this button.
+                                builder: (_, nativeControlsVisible) =>
+                                    defaultTargetPlatform !=
+                                            TargetPlatform.iOS ||
                                         nativeControlsVisible
-                                        ? Center(
-                                            child: navigationBar(
-                                              Axis.horizontal,
-                                            ),
-                                          )
-                                        : const SizedBox.shrink(),
-                                  ),
-                                ),
-                              ],
-                            );
-                          },
-                        )
-                      : focusedMessages,
+                                    ? Center(
+                                        child: navigationBar(Axis.horizontal),
+                                      )
+                                    : const SizedBox.shrink(),
+                              ),
+                            ),
+                          ],
+                        ],
+                      );
+                    },
+                  ),
                 ),
               ),
             ),
-            if (strip == null && showWorkspaceNavigation)
+            if (phoneNavigation)
               Positioned(
                 left: 0,
                 right: 0,
@@ -571,6 +561,68 @@ class HomePage extends HookConsumerWidget {
         ),
       ),
     );
+    bool Function()? step({required bool forward, bool unreadOnly = false}) =>
+        switch (conversationStepper.step) {
+          null => null,
+          final step => () => step(forward: forward, unreadOnly: unreadOnly),
+        };
+    VoidCallback? stepCommunity(int by) {
+      if (OrganizationEnvironment.enabled) return null;
+      final communities = ref.read(communityListProvider).value ?? const [];
+      final active = communities.indexWhere((c) => c.id == communityId);
+      if (communities.length < 2 || active < 0) return null;
+      final target = communities[(active + by) % communities.length];
+      return () => unawaited(
+        ref.read(communityListProvider.notifier).switchCommunity(target.id),
+      );
+    }
+
+    final shortcuts = AppKeyboardShortcuts(
+      // A phone keeps its keyboard's own keys, such as Option+Arrow for the
+      // caret; the workspace shortcuts are for the side-by-side layout.
+      enabled: wide,
+      coverWithin: conversationPaneDetailCover,
+      actionFor: (shortcut) => switch (shortcut) {
+        AppShortcut.search => handles(openSearch),
+        AppShortcut.newChat => handles(newChat.value),
+        AppShortcut.activity => handles(openInbox),
+        AppShortcut.settings => handles(openSettings),
+        AppShortcut.focusComposer => handles(shortcutComposerFocus()),
+        AppShortcut.previousConversation => step(forward: false),
+        AppShortcut.nextConversation => step(forward: true),
+        AppShortcut.previousUnreadConversation => step(
+          forward: false,
+          unreadOnly: true,
+        ),
+        AppShortcut.nextUnreadConversation => step(
+          forward: true,
+          unreadOnly: true,
+        ),
+        AppShortcut.previousCommunity => handles(stepCommunity(-1)),
+        AppShortcut.nextCommunity => handles(stepCommunity(1)),
+        AppShortcut.help || AppShortcut.back => null,
+      },
+      onCommunity: (index) {
+        if (OrganizationEnvironment.enabled) return false;
+        final communities = ref.read(communityListProvider).value ?? const [];
+        if (index >= communities.length) return false;
+        unawaited(
+          ref
+              .read(communityListProvider.notifier)
+              .switchCommunity(communities[index].id),
+        );
+        return true;
+      },
+      // Mod+[ leaves a screen opened over Home, unless it refuses to close.
+      onBackWhenCovered: () {
+        unawaited(Navigator.of(context).maybePop());
+        return true;
+      },
+      child: workspace,
+    );
+    return defaultTargetPlatform == TargetPlatform.android
+        ? MenuSnapshotBoundary(child: shortcuts)
+        : shortcuts;
   }
 }
 

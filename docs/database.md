@@ -18,7 +18,7 @@ PostgreSQL stores data. The application owns behavior.
 | Schema source of truth | Two parallel sources: ordered sqlx migrations in `migrations/` and the desired-state manifest in `schema/` | The declarative desired state in `schema/tables/public/` is the source of truth. Deployments that apply schema out of band plan each change from it, with the tool of their choice. `migrations/` stays, because auto-migration stays supported (next row). Each app owns its own migrations and declarative schema: the relay's copies of the push gateway's tables are debt to remove (Rule 4). |
 | Who applies DDL | Startup migrations when `BUZZ_AUTO_MIGRATE` is on (binary default off, Helm chart default on), `buzz-admin migrate`, the push gateway's pre-upgrade Helm Job, and partition creation at relay startup and on a schedule | Both modes stay supported. Deployments at scale, including Block's hosted deployment, apply schema changes out of band through a reviewed workflow before deploying, and their serving relay runs no DDL. Smaller and self-hosted deployments MAY keep auto-migration on. Still open: how the two modes share one schema source, how auto-migration orders a release whose expand, backfill, and contract steps arrive in one upgrade, and how an operator recovers after a contract migration fails at boot (Rule 5). Monthly partition creation is planned to move out of the relay. Changes to partitioned tables (`events`, `delivery_log`) are outside the out-of-band envelope (Rule 6): attaching a partition to a live parent and building an index on a partitioned parent need their own reviewed procedure. |
 | Integrity between tables | None in the database (migrations `0102`-`0104` dropped the last foreign keys) | None in the database. The owning application transaction checks references and performs deletes explicitly. |
-| Guards and follow-up writes | Triggers and PL/pgSQL functions (`schema/functions/`, `schema/triggers/`) | None in the database. Guards run in the owning writer's transaction; follow-up work is recorded in the same transaction and processed as durable, retryable application work. |
+| Guards and follow-up writes | None in the database. Earlier migrations dropped the last triggers and functions | None in the database. Guards run in the owning writer's transaction; follow-up work is recorded in the same transaction and processed as durable, retryable application work. |
 | Data repair | Some historical repair embedded in migrations | Backfill definitions in application code, run by the durable framework in [data-backfills.md](data-backfills.md). |
 | Rollout | Effectively schema and code together | Expand, then deploy, then backfill, then contract. Each step is applied and verified on its own. |
 
@@ -47,10 +47,9 @@ adds to them moves away from the target.
   unbounded, in one transaction, while holding locks, with no checkpoint, pause,
   or recovery. The backfill framework exists to provide those properties.
 
-The move to declarative, out-of-band schema changes is in progress. Until it
-finishes, any remaining trigger or function stays in place as a backstop. Each
-is removed on its own, after its application replacement has shipped and been
-verified. None is removed early, and no new one is added.
+The move to declarative, out-of-band schema changes is in progress. The last
+triggers, functions, and foreign keys are already dropped. Rules 1 and 2 keep
+new ones out, and CI enforces both.
 
 ## Rules for changes now
 
@@ -75,6 +74,17 @@ transaction that owns the write:
 Dropping or narrowing an existing trigger or function is welcome. Follow the
 retirement sequence below.
 
+**Enforcement.** `migrations_after_retirement_add_no_triggers_functions_or_foreign_keys`
+in `crates/buzz-db/src/runtime/migration.rs` fails CI when a migration numbered
+after `0104` contains `CREATE FUNCTION`, `CREATE PROCEDURE`, `CREATE TRIGGER`,
+`CREATE RULE` (each with or without `OR REPLACE`), `CREATE CONSTRAINT TRIGGER`,
+`CREATE EVENT TRIGGER`, `REFERENCES`, or `FOREIGN KEY`. It names the file and
+line. Comments, quoted identifiers, and string values are skipped; a string
+passed to `EXECUTE` or `format(` is checked as SQL. The desired-state layout
+test applies the same check to every file under `schema/`.
+`admin_schema_parity_between_desired_state_and_migrations` asserts that both
+bootstrap paths leave no trigger, function, rule, or foreign key.
+
 **No exception for the community write fence.** Migration 0090 dropped the
 universal fence triggers and their helper functions; a new table MUST NOT bring
 a fence trigger back. Writers of a new tenant-owned table MUST be
@@ -83,15 +93,23 @@ including fleet sweeps (one community at a time), is admitted by
 `DeletionStore::guard_transaction`, which takes the shared community deletion
 lock and refuses a community that is not `active`. Most writers open their
 transaction with `begin_community_write_transaction` or one of its variants
-(`crates/buzz-db/src/runtime/mod.rs`), which returns an `AdmittedTx`
-(`crates/buzz-db/src/runtime/admitted_tx.rs`). One exception is deliberate:
+(`crates/buzz-db/src/runtime/mod.rs`), which returns a `CommunityTx`
+(`crates/buzz-db/src/runtime/community_tx.rs`). One exception is deliberate:
 a write that finishes under an already-admitted serving lease
 (`insert_event_with_serving_write_guard`, through
-`AdmittedTx::admit_with_serving_lease`) is checked by
+`CommunityTx::admit_with_serving_lease`) is checked by
 `guard_transaction_with_serving_lease`, which lets that exact unexpired lease
 complete while the community is `quiescing`. Keep it.
 
-Helpers that take `&mut AdmittedTx` reject a raw transaction at compile time,
+A `CommunityTx` records the `WriteScope` it was admitted for: one channel, one
+user, the community's home, or the whole community. `WriteScope` has no fleet
+or channel-list variant, so a write transaction always names one community.
+Event writes open with the scope of the event they write: its channel, or
+the home for an event with no channel. Writers that have not moved to a
+narrower scope yet record `WriteScope::Community`: the transaction may write
+any channel. Admission is still enforced by community.
+
+Helpers that take `&mut CommunityTx` reject a raw transaction at compile time,
 but crate code can still bypass the type, and no table has a database fence
 backstop (ARCHITECTURE.md § *Supported Writer Contract*). Every serving writer
 of a tenant table goes through admission.
@@ -99,12 +117,13 @@ of a tenant table goes through admission.
 **New tenant-owned tables use application admission.** Startup and deletion validation
 no longer require a fence on any table; they pass with every universal fence
 object dropped (`migration_schema_fence_objects_are_optional_for_serving_and_deletion`
-in `crates/buzz-db/src/store/deletion.rs`). Deletion's catalog check is an
-exact set: a `community_id` table missing from `EXPECTED_SCOPED_TABLES` fails it
-(`community deletion catalog drift (missing=…, unknown=…)`), and deletion fails
-closed for every community, not only the new table's. Listing the table passes
-once its release is deployed; a relay deployed before the migration needs the
-table in `PENDING_SCOPED_TABLES` (see the checklist).
+in `crates/buzz-db/src/store/deletion.rs`). Deletion deletes the tables it
+lists and skips a `community_id` table that no list names, so a migration can
+add a table before the release that writes it. A CI test,
+`deletion_catalog_lists_every_tenant_table` (and its `migration_schema_`
+twin) in the same file, fails a PR whose schema has a `community_id` table
+that the deletion lists do not name. Deletion fails only when a listed table
+is missing (`community deletion catalog drift (missing=…, unknown=…)`).
 
 A feature may add a tenant-owned `community_id` table when it follows the
 checklist below. Do not add a trigger, or an entry in `EXCLUDED_SCOPED_TABLES`
@@ -112,23 +131,17 @@ checklist below. Do not add a trigger, or an entry in `EXCLUDED_SCOPED_TABLES`
 
 #### Checklist: adding a tenant-owned `community_id` table
 
-First, ship a release that lists the table in `PENDING_SCOPED_TABLES` and
-`APPROVAL_FORWARD_TABLES`, and deploy it to every relay, deletion executor and
-operator CLI before the migration runs. Deletion then keeps working across the
-migration, a mixed fleet and a rollback (see *What breaks the old relay*).
+All in the PR that adds the table:
 
-Then, all in the same PR:
-
-- [ ] The table moved from `PENDING_SCOPED_TABLES` to the required catalog
-      below, and kept in `APPROVAL_FORWARD_TABLES`.
 - [ ] Every writer of the table goes through community admission
       (`begin_community_write_transaction` or another constructor that returns
-      `AdmittedTx`). Nothing writes the table outside it.
-- [ ] No fence trigger in the migration or under `schema/triggers/`.
+      `CommunityTx`). Nothing writes the table outside it.
+- [ ] No fence trigger in the migration.
 - [ ] The table in `EXPECTED_SCOPED_TABLES` (`crates/buzz-db/src/store/deletion.rs`).
 - [ ] The table in `PURGE_SCOPED_TABLES` in the same file, ordered child
       before parent. A table missing here keeps its rows after the purge, and
-      deletion verification fails closed.
+      deletion verification fails closed. `purge_list_matches_expected_tables`
+      checks the two lists match.
 - [ ] The migration count in `embedded_migrator_contains_consolidated_initial_schema`.
 - [ ] A Postgres-gated test showing that a write to the table is refused once
       deletion of its community has started, and that the purge removes its
@@ -137,16 +150,45 @@ Then, all in the same PR:
       [crates/buzz-db/TESTING.md](../crates/buzz-db/TESTING.md)). Most tests
       use desired state, which builds the catalog differently.
 
+Roll out in this order. A deletion executor that runs an older release skips
+the table and leaves its rows, and a release before skip support blocks every
+request until it is upgraded.
+
+1. Apply the migration before or with the release that lists the table.
+2. Before any writer of the table ships, run a release that lists the table on
+   every deletion executor that can run, including a drain job pinned to its
+   own image. Or suspend the executors and wait until no run is in flight.
+3. Then ship the writers.
+4. Check it: write one row with the new writer, complete a deletion of that
+   community with the upgraded executor, and confirm the row is gone.
+
+The same rule applies on rollback while the table has rows: every executor
+that can run must list the table. To keep a rollback target able to delete
+the rows, first ship a release that lists the table in
+`PENDING_SCOPED_TABLES`; that release purges the table when it exists.
+
 An approved deletion binds the structural catalog frozen in its inventory. The
 executor refuses, before fencing, an approval whose frozen tables are no longer
-all live, or whose live catalog gained a table the approval did not freeze.
-`APPROVAL_FORWARD_TABLES` is the one bounded exception: a live table outside
-the frozen set is accepted only if it is on that list, which names only tables
-the binary purges and verifies. The frozen manifest and digest are never
-rewritten. An approval made before the expand migration therefore still
-executes after it, and still purges the new table's rows. A table that is not
-on the list is not covered by an older approval, even when it is in
-`EXPECTED_SCOPED_TABLES`.
+all live (except `RETIRING_SCOPED_TABLES`, below). A table that joins the
+catalog after approval is accepted when the executor's binary purges and
+verifies it (`EXPECTED_SCOPED_TABLES` or `PENDING_SCOPED_TABLES`), so an
+approval made before a migration, or by a release that did not list the
+table, still executes and purges the new table's rows. A table no list names
+is not in the live catalog, so it is skipped, not drift. The frozen manifest
+and digest are never rewritten.
+
+#### Retiring a tenant-owned table
+
+Before a contract migration drops a table with a `community_id` column, ship a
+release that removes every reader and writer of it and moves it from
+`EXPECTED_SCOPED_TABLES` and `PURGE_SCOPED_TABLES` to
+`RETIRING_SCOPED_TABLES` (`crates/buzz-db/src/store/deletion.rs`), and deploy it
+to every relay, deletion executor and operator CLI. The catalog then accepts
+the table present or absent, the purge deletes its rows only while it exists,
+and an approval that froze it still executes after the drop
+(`validate_approved_schema` tolerates a frozen `RETIRING_SCOPED_TABLES` entry
+that is gone, and nothing else). Run the drop migration after that release
+is everywhere, and remove the entry once no pre-drop approval remains.
 
 #### Checklist: adding a provenance-only table
 
@@ -171,9 +213,11 @@ PR follows this checklist. All in the same PR:
       `community_id NOT NULL` and key-leads-with-`community_id` lints fail.
 - [ ] Choose and implement its community-deletion disposition in
       `crates/buzz-db/src/store/deletion.rs`:
-  - **sever:** set the provenance column to `NULL` in the `purge_postgres`
-    transaction, as `product_feedback` and `rate_limit_violations` are;
-  - **delete and verify:** add it to `RELAY_ADMIN_TABLES` with a row source,
+  - **sever:** add the table, its provenance column and the `SET` clause
+    that clears it to `PROVENANCE_TABLES`, so `purge_postgres` sets that
+    column to `NULL` and checks that no row still names the community, as it
+    does for `product_feedback` and `rate_limit_violations`;
+  - **delete and verify:** add it to `RELAY_ADMIN_TABLES` with a predicate,
     as the `relay_admin_*` tables are; or
   - **retain on purpose:** add no deletion code, and state the reason in a
     comment beside the table's migration and in the PR, as
@@ -256,6 +300,18 @@ holding a write-blocking lock. Scans that do not block writes, such as
   asserted in `scripts/reconcile-schema-after-pgschema.sql`. Rows read only by
   the static lint, such as `_operator_global_tables`, do not go there.
 
+**Enforcement.** `migrations_after_last_data_write_write_no_rows` in
+`crates/buzz-db/src/runtime/migration.rs` fails CI when a migration numbered
+after `0055` contains `UPDATE … SET` (including `ON CONFLICT DO UPDATE`),
+`DELETE FROM`, `MERGE INTO`, `TRUNCATE`, an `INSERT` whose rows are not a
+`VALUES` list of constants or `DEFAULT VALUES`, `CREATE TABLE … AS`, a
+top-level `SELECT … INTO`, or `CREATE MATERIALIZED VIEW`. It names the file
+and line, and reads SQL the way the Rule 1 check does. Constant seed rows
+(`INSERT … VALUES`) and PL/pgSQL `SELECT … INTO` a variable in a `DO` block
+pass. Community
+deletion relies on this rule: it skips a tenant table its release does not
+list, because only application code can fill a new table.
+
 ### 4. Change every schema location
 
 Until the declarative schema is the only source, one logical change spans
@@ -267,7 +323,7 @@ apply:
 | `migrations/NNNN_<name>.sql` | The forward migration for existing databases. Use the next free number; rebase and renumber on a collision. Never edit a merged migration: its checksum changes, and relays that run the migrator fail with sqlx `VersionMismatch`. Fix forward in a new migration. |
 | `schema/tables/public/<table>.sql` | The table's final `CREATE TABLE` and its `CREATE INDEX` statements, one table per file. This is the declarative schema source. |
 | `schema/schema.sql` | An `\i` line for each new file, after the tables it depends on. |
-| `schema/types/`, `schema/partitions/`, `schema/seeds/` | The matching non-table objects. The layout test permits nothing else here. Rule 1 forbids any addition to `functions/` and `triggers/`. |
+| `schema/types/`, `schema/sequences/`, `schema/partitions/`, `schema/seeds/` | The matching non-table objects. The layout test permits nothing else here. `schema/` has no `functions/` or `triggers/` directory, and Rule 1 forbids adding one. |
 | `scripts/reconcile-schema-after-pgschema.sql` | Idempotent convergence, plus a live assertion, for anything `pgschema` does not preserve: seed rows, some storage parameters, partition attachment, and the shapes listed in AGENTS.md *Common Gotchas* #7. |
 | `crates/buzz-push-gateway/migrations/`, `crates/buzz-push-gateway/schema/`, **and** the relay copies | The six `push_gateway_*` tables have two homes. The gateway applies its own migration history to its own database, through a pre-install/pre-upgrade Helm Job ([push-gateway-deployment.md](push-gateway-deployment.md)). `crates/buzz-push-gateway/schema/tables/public/` holds the gateway's declarative end state, one table per file; its parity test fails when it drifts from the gateway migrations. The relay schema also defines them: `migrations/` (`0015`, `0043`, `0045`, `0060`), `schema/tables/public/push_gateway_*.sql`, and `schema/seeds/push_gateway_*.sql`. Until the duplication is removed, a gateway schema change goes in both, as relay `0060` mirrors gateway `0006`. Every rule here applies to both. The target is for the gateway to own its tables alone, in its own migrations and declarative schema; do not add new gateway tables to the relay schema. |
 
@@ -371,7 +427,7 @@ before the contract have already committed, so an old pod that restarts hits
 | Add `CHECK`, `UNIQUE`, or a narrower index | Old writes violate it, or an old `ON CONFLICT` target no longer matches an index | Deploy writers that satisfy it, backfill, then add it. Add a `CHECK` as `NOT VALID`, then `VALIDATE CONSTRAINT` in a later step. Keep every index an old `ON CONFLICT` names until no deployed code uses it |
 | Add an enum value that new code writes | Old code fails to decode the unknown variant | Deploy readers that accept the value, then deploy writers that produce it |
 | Drop a column, table, index, trigger, function, or FK | Old code reads it or relies on its side effect | Contract step only, after the release that stops relying on it is fully deployed |
-| Add a table with a `community_id` column | The old relay's exact-set deletion catalog check (`EXPECTED_SCOPED_TABLES`) sees an unknown table, so community deletion fails closed for every community until the new release deploys, and again after any rollback to it. Serving is unaffected, apart from the auto-migration restart case in Rule 5 | First ship a release that lists the table in `PENDING_SCOPED_TABLES` and deploy it everywhere; that release deletes communities with the table absent or present. Then migrate, then deploy the release that moves the table to `EXPECTED_SCOPED_TABLES`. The pending release becomes the rollback floor once the migration runs. For a tenant-owned table, only after the desired-state change in Rule 1 |
+| Add a table with a `community_id` column | With a release that skips unlisted tables, nothing breaks: the old relay and deletion executor skip the table and do not delete its rows, so follow the rollout order above before any writer ships. An older release that checks the catalog exactly blocks every deletion request until it is upgraded | Add the table to `EXPECTED_SCOPED_TABLES` and `PURGE_SCOPED_TABLES` in the PR that adds the migration (CI fails otherwise). To keep a rollback target able to delete its rows, first ship a release that lists it in `PENDING_SCOPED_TABLES`. For a tenant-owned table, only after the desired-state change in Rule 1 |
 | `SELECT *` or `RETURNING *` decoded by position | Column order differs between desired-state and migrated databases and changes when columns are added | Select named columns |
 
 #### Adding `NOT NULL` to a populated table
@@ -423,8 +479,9 @@ foreign keys on `events` and `delivery_log`, apply `0104`.
 
 ### 6. Bound every lock and statement
 
-- Every migration MUST start with `SET LOCAL lock_timeout`, and SHOULD set
-  `SET LOCAL statement_timeout` when a statement can scan. A migration that
+- Every migration MUST start with `SET LOCAL lock_timeout` (enforced by a
+  `buzz-db` test after `0066`, and after `0006` for push gateway), and SHOULD
+  set `SET LOCAL statement_timeout` when a statement can scan. A migration that
   cannot get its lock fails and is retried. It MUST NOT queue behind
   traffic on a hot table.
 - With `BUZZ_AUTO_MIGRATE` on, migrations are the whole upgrade procedure, so

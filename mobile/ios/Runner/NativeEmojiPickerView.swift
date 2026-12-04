@@ -1,3 +1,4 @@
+import Flutter
 import ImageIO
 import SwiftUI
 import UIKit
@@ -5,6 +6,9 @@ import UIKit
 struct NativeEmojiPickerView: View {
   let data: NativeEmojiPickerData
   let appearance: NativeEmojiPickerAppearance
+  let showGifs: Bool
+  @State private var stagingGif = false
+  @State private var gifsSelected = false
   let largeEmoji: Bool
   let onSelect: (String) -> Void
   let onSkinToneChanged: (Int) -> Void
@@ -26,12 +30,14 @@ struct NativeEmojiPickerView: View {
   init(
     data: NativeEmojiPickerData,
     appearance: NativeEmojiPickerAppearance,
+    showGifs: Bool = false,
     largeEmoji: Bool = false,
     initialSkinTone: Int,
     onSelect: @escaping (String) -> Void,
     onSkinToneChanged: @escaping (Int) -> Void,
     onClose: @escaping () -> Void
   ) {
+    self.showGifs = showGifs
     self.data = data
     self.appearance = appearance
     self.largeEmoji = largeEmoji
@@ -51,16 +57,54 @@ struct NativeEmojiPickerView: View {
   var body: some View {
     ScrollViewReader { proxy in
       VStack(spacing: 0) {
+        if showGifs {
+          ContentSegments(selection: $gifsSelected)
+          .disabled(stagingGif)
+          .frame(height: 32)
+          .padding(.horizontal, 16)
+          .padding(.top, 20)
+        }
         header
-        if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        if !showGifs && query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
           categoryRail(proxy)
         }
         Divider().overlay(Color(uiColor: appearance.divider))
-        pickerContent
+        if gifsSelected {
+          LiveGIFGrid(query: query.trimmingCharacters(in: .whitespacesAndNewlines), fallbackColor: appearance.secondaryText) { slug in
+            guard gifsSelected, !stagingGif else { return }
+            stagingGif = true
+            Task { @MainActor in
+              guard stagingGif, gifsSelected else { return }
+              let staged = await NativeEmojiPickerCoordinator.stageGif(slug)
+              if staged && stagingGif && gifsSelected { onClose() }
+              stagingGif = false
+            }
+          }
+          .disabled(stagingGif)
+        } else {
+          pickerContent.overlay(alignment: .bottom) {
+            if showGifs && query.isEmpty {
+              if #available(iOS 26, *) {
+                categoryRail(proxy).glassEffect(.regular, in: Capsule())
+                  .padding(.horizontal, 24)
+                  .padding(.bottom, 16)
+              } else {
+                categoryRail(proxy).background(.regularMaterial, in: Capsule())
+                  .padding(.horizontal, 24)
+                  .padding(.bottom, 16)
+              }
+            }
+          }
+        }
       }
+      .ignoresSafeArea(.container, edges: showGifs ? .bottom : [])
       .background(Color(uiColor: appearance.surface))
     }
+    .interactiveDismissDisabled(stagingGif)
+    .onDisappear { stagingGif = false }
   }
+
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
   private var header: some View {
     HStack(spacing: 8) {
@@ -68,12 +112,12 @@ struct NativeEmojiPickerView: View {
         TablerNativeIcon(symbol: "magnifyingglass")
           .font(.system(size: 17, weight: .medium))
           .foregroundStyle(Color(uiColor: appearance.secondaryText))
-        TextField("Search emoji", text: $query)
+        TextField(gifsSelected ? "Search GIFs" : "Search emoji", text: $query)
           .textInputAutocapitalization(.never)
           .autocorrectionDisabled(true)
           .submitLabel(.search)
           .foregroundStyle(Color(uiColor: appearance.text))
-        if !query.isEmpty {
+        if !showGifs && !query.isEmpty {
           Button {
             query = ""
           } label: {
@@ -92,16 +136,21 @@ struct NativeEmojiPickerView: View {
           .stroke(Color(uiColor: appearance.divider), lineWidth: 1)
       }
 
-      Button(action: onClose) {
+      if !showGifs || !query.isEmpty {
+      Button(action: { if showGifs { query = "" } else { onClose() } }) {
         TablerNativeIcon(symbol: "xmark")
           .font(.system(size: 17, weight: .semibold))
           .foregroundStyle(Color(uiColor: appearance.text))
           .frame(width: 44, height: 44)
           .background(Color(uiColor: appearance.control), in: Circle())
+          .overlay { Circle().strokeBorder(Color(uiColor: appearance.divider), lineWidth: 1) }
       }
       .buttonStyle(.plain)
-      .accessibilityLabel("Close sheet")
+      .accessibilityLabel(showGifs ? "Clear search" : "Close sheet")
+      .transition(.scale(scale: 0.75).combined(with: .opacity))
+      }
     }
+    .animation(showGifs && !reduceMotion ? .easeOut(duration: 0.16) : nil, value: query.isEmpty)
     .padding(.horizontal, 16)
     .padding(.top, 16)
     .padding(.bottom, 8)
@@ -113,6 +162,9 @@ struct NativeEmojiPickerView: View {
         NativeEmojiCategoryButton(
           section: section,
           appearance: appearance,
+          highlightColor: showGifs ? appearance.surface : appearance.control,
+          outlineColor: showGifs ? appearance.neutral4 : nil,
+          selectedIconColor: showGifs ? appearance.text : appearance.accent,
           selection: categorySelection
         ) {
           categorySelection.select(section.id)
@@ -128,8 +180,9 @@ struct NativeEmojiPickerView: View {
       skinToneSelector
         .frame(maxWidth: .infinity)
     }
-    .padding(.horizontal, 16)
-    .frame(height: 44)
+    .frame(height: 36)
+    .padding(.vertical, 4)
+    .padding(.horizontal, showGifs ? 4 : 16)
   }
 
   private var skinToneSelector: some View {
@@ -284,7 +337,7 @@ struct NativeEmojiPickerView: View {
           }
         }
       }
-      .padding(.bottom, 8)
+      .padding(.bottom, showGifs && query.isEmpty ? 68 : 8)
       .background(contentBoundaryReporter())
     }
     .coordinateSpace(name: sectionListSpace)
@@ -379,6 +432,9 @@ struct NativeEmojiPickerView: View {
 private struct NativeEmojiCategoryButton: View {
   let section: NativeEmojiSection
   let appearance: NativeEmojiPickerAppearance
+  let highlightColor: UIColor
+  let outlineColor: UIColor?
+  let selectedIconColor: UIColor
   @ObservedObject var selection: NativeEmojiCategorySelection
   let onSelect: () -> Void
 
@@ -390,15 +446,20 @@ private struct NativeEmojiCategoryButton: View {
         .foregroundStyle(
           Color(
             uiColor: isSelected
-              ? appearance.accent : appearance.secondaryText
+              ? selectedIconColor : appearance.secondaryText
           )
         )
         .frame(maxWidth: .infinity)
         .frame(height: 36)
         .background(
-          isSelected ? Color(uiColor: appearance.control) : Color.clear,
+          isSelected ? Color(uiColor: highlightColor) : Color.clear,
           in: Circle()
         )
+        .overlay {
+          if isSelected, let outlineColor {
+            Circle().strokeBorder(Color(uiColor: outlineColor), lineWidth: 1)
+          }
+        }
     }
     .buttonStyle(.plain)
     .accessibilityLabel(section.title)
@@ -409,6 +470,7 @@ private struct NativeEmojiCategoryButton: View {
 struct NativeEmojiRemoteImage: View {
   let url: URL
   let fallbackColor: UIColor
+  var maximumPixelSize = 84
 
   @State private var phase: Phase = .loading
 
@@ -432,7 +494,7 @@ struct NativeEmojiRemoteImage: View {
     }
     .task(id: url) {
       do {
-        phase = .success(try await NativeEmojiRemoteImageLoader.image(for: url))
+        phase = .success(try await NativeEmojiRemoteImageLoader.image(for: url, maximumPixelSize: maximumPixelSize))
       } catch {
         if !Task.isCancelled { phase = .failure }
       }
@@ -475,7 +537,7 @@ enum NativeEmojiRemoteImageLoader {
   private static let maximumPixelSize = 84
 
   @MainActor
-  static func image(for url: URL) async throws -> UIImage {
+  static func image(for url: URL, maximumPixelSize: Int = 84) async throws -> UIImage {
     let bytes = try await NativeEmojiPickerCoordinator.mediaBytes(for: url)
     // Bytes can arrive after the cell left; don't decode for a dead view
     // while visible cells wait for the decode threads.
@@ -545,6 +607,87 @@ private struct TablerNativeIcon: View {
   var body: some View {
     if let image = NativeTabler.image(symbol) {
       Image(uiImage: image).renderingMode(.template)
+    }
+  }
+}
+
+private struct ContentSegments: UIViewRepresentable {
+  @Binding var selection: Bool
+
+  func makeUIView(context: Context) -> UISegmentedControl {
+    let control = UISegmentedControl(items: ["Emoji", "GIFs"])
+    control.addAction(UIAction { [weak control] _ in
+      selection = control?.selectedSegmentIndex == 1
+    }, for: .valueChanged)
+    return control
+  }
+
+  func updateUIView(_ control: UISegmentedControl, context: Context) {
+    let index = selection ? 1 : 0
+    if control.selectedSegmentIndex != index { control.selectedSegmentIndex = index }
+  }
+}
+
+private struct LiveGIFGrid: View {
+  let query: String
+  let fallbackColor: UIColor
+  let onSelect: (String) -> Void
+  @State private var rows: [[String: String]] = []
+  @State private var loading = true
+  @State private var failed = false
+
+
+  var body: some View {
+    VStack {
+      ScrollView {
+        if loading {
+          ProgressView().padding()
+        } else if failed {
+          Text("GIF search unavailable").padding()
+        } else if rows.isEmpty {
+          Text("No GIFs found").padding()
+        } else {
+          LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())]) {
+            ForEach(rows.indices, id: \.self) { index in
+              if let raw = rows[index]["url"], let url = URL(string: raw) {
+                Button {
+                  if let slug = rows[index]["slug"] { onSelect(slug) }
+                } label: {
+                  NativeEmojiRemoteImage(url: url, fallbackColor: fallbackColor, maximumPixelSize: 300)
+                    .id(url)
+                    .allowsHitTesting(false)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 136)
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(rows[index]["title"] ?? "GIF")
+                .accessibilityIdentifier("gif-result")
+              }
+            }
+          }
+          .padding(16)
+        }
+      }
+      Text("Powered by KLIPY")
+        .font(.footnote)
+        .foregroundStyle(.secondary)
+        .padding(.bottom, 16)
+    }
+    .task(id: query) {
+      loading = true
+      do {
+        if !query.isEmpty { try await Task.sleep(nanoseconds: 400_000_000) }
+        let result = try await NativeEmojiPickerCoordinator.searchGifs(query)
+        try Task.checkCancellation()
+        rows = result
+        failed = false
+      } catch {
+        guard !Task.isCancelled else { return }
+        failed = true
+      }
+      loading = false
     }
   }
 }

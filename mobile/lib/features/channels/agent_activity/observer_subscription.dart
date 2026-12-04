@@ -57,6 +57,9 @@ class ObserverRelayState {
 class ObserverRelayNotifier extends Notifier<ObserverRelayState> {
   final Map<String, List<ObserverFrame>> _framesByAgent = {};
   final Map<String, Set<String>> _dedupeKeysByAgent = {};
+  // Parsed timestamps, parallel to [_framesByAgent], so ordering a new frame
+  // never re-parses the stored ones.
+  final Map<String, List<int>> _frameTimesByAgent = {};
   final Map<String, Uint8List> _conversationKeysByAgent = {};
 
   void Function()? _unsubscribe;
@@ -221,8 +224,14 @@ class ObserverRelayNotifier extends Notifier<ObserverRelayState> {
       normalizedAgent,
       () => <ObserverFrame>[],
     );
-    frames.add(frame);
-    frames.sort(_compareObserverFrames);
+    final times = _frameTimesByAgent.putIfAbsent(normalizedAgent, () => []);
+    final time = _frameTime(frame);
+    // Frames almost always arrive in order, so this is usually an append.
+    // Re-sorting the whole buffer per frame cost milliseconds per frame on a
+    // full buffer, for every working agent.
+    final index = _insertionIndex(frames, times, time, frame.seq);
+    frames.insert(index, frame);
+    times.insert(index, time);
 
     if (frames.length > _maxObserverEvents) {
       final removeCount = frames.length - _maxObserverEvents;
@@ -230,6 +239,7 @@ class ObserverRelayNotifier extends Notifier<ObserverRelayState> {
         dedupeKeys.remove('${removed.seq}:${removed.timestamp}');
       }
       frames.removeRange(0, removeCount);
+      times.removeRange(0, removeCount);
     }
 
     return true;
@@ -297,6 +307,7 @@ class ObserverRelayNotifier extends Notifier<ObserverRelayState> {
     _errorMessage = null;
     _framesByAgent.clear();
     _dedupeKeysByAgent.clear();
+    _frameTimesByAgent.clear();
     _conversationKeysByAgent.clear();
   }
 
@@ -342,11 +353,31 @@ class ObserverRelayNotifier extends Notifier<ObserverRelayState> {
     return 'Observer subscription failed: $error';
   }
 
-  static int _compareObserverFrames(ObserverFrame a, ObserverFrame b) {
-    final tsA = DateTime.tryParse(a.timestamp)?.millisecondsSinceEpoch ?? 0;
-    final tsB = DateTime.tryParse(b.timestamp)?.millisecondsSinceEpoch ?? 0;
-    if (tsA != tsB) return tsA.compareTo(tsB);
-    return a.seq.compareTo(b.seq);
+  static int _frameTime(ObserverFrame frame) =>
+      DateTime.tryParse(frame.timestamp)?.millisecondsSinceEpoch ?? 0;
+
+  /// Where a frame at [time] and [seq] goes in [frames], ordered by timestamp
+  /// then seq, after any equal frames.
+  static int _insertionIndex(
+    List<ObserverFrame> frames,
+    List<int> times,
+    int time,
+    int seq,
+  ) {
+    bool after(int i) =>
+        times[i] < time || (times[i] == time && frames[i].seq <= seq);
+    if (frames.isEmpty || after(frames.length - 1)) return frames.length;
+    var low = 0;
+    var high = frames.length - 1;
+    while (low < high) {
+      final mid = (low + high) >> 1;
+      if (after(mid)) {
+        low = mid + 1;
+      } else {
+        high = mid;
+      }
+    }
+    return low;
   }
 }
 

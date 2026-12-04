@@ -1,19 +1,32 @@
 import 'package:duo_kit/duo_kit.dart';
+import 'package:buzz/shared/widgets/buzz_toast_host.dart';
 import 'package:buzz/shared/widgets/duo_toolbar.dart';
+import 'package:buzz/shared/widgets/buzz_action_tile.dart';
 import 'package:buzz/shared/widgets/ios_glass_navigation_button.dart';
 import 'package:buzz/features/activity/activity_page.dart';
+import 'package:buzz/features/activity/activity_provider.dart';
+import 'package:buzz/features/activity/feed_item.dart';
+import 'package:buzz/features/activity/inbox_item.dart';
+import 'package:buzz/features/channels/channels_page.dart';
+import 'package:buzz/features/home/home_page.dart';
 import 'package:buzz/shared/drafts/compose_drafts_provider.dart';
 import 'package:buzz/shared/widgets/ios_navigation_bar.dart';
 import 'package:buzz/shared/widgets/adaptive_conversation_pane.dart';
 import 'package:buzz/features/forum/forum_posts_view.dart';
+import 'package:buzz/features/channels/me/me_assistant_picker_sheet.dart';
 import 'package:buzz/features/channels/me/me_chat_settings.dart';
 import 'package:buzz/shared/widgets/dm_header_portrait.dart';
 import 'package:buzz/features/channels/dm_voice_agent_provider.dart';
+import 'package:buzz/shared/relay/relay_author_provider.dart';
+import 'package:buzz/shared/community/community.dart';
+import 'package:buzz/features/channels/add_members_sheet.dart';
 import 'package:buzz/features/channels/default_agent_launcher.dart';
 import 'package:buzz/features/channels/bestie_welcome.dart';
 import 'package:buzz/features/channels/bestie_welcome_storage.dart';
 import 'package:buzz/shared/me/default_agent.dart';
 import 'package:buzz/features/channels/compose_bar.dart';
+import 'package:buzz/features/channels/solo_follow_ups.dart';
+import 'package:buzz/features/channels/solo_queue_store.dart';
 import 'package:buzz/features/channels/send_message_provider.dart';
 import 'package:buzz/features/channels/agent_reply_handoff.dart';
 import 'package:buzz/features/channels/me/me_messages_provider.dart';
@@ -23,6 +36,7 @@ import 'package:buzz/features/channels/me/me_page.dart';
 import 'package:buzz/shared/me/me_groups.dart';
 import 'package:flutter/semantics.dart';
 import 'package:buzz/features/channels/message_media_avatar.dart';
+import 'package:buzz/features/channels/saved_channel_page.dart';
 
 import 'dart:async';
 
@@ -51,6 +65,7 @@ import 'package:flutter/rendering.dart'
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
+import 'package:hooks_riverpod/misc.dart' show Override;
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart' as http_testing;
 import 'package:buzz/shared/theme/buzz_icons.dart';
@@ -71,6 +86,7 @@ import 'package:buzz/features/channels/composer_dock_size_reporter.dart';
 import 'package:buzz/features/channels/date_formatters.dart';
 import 'package:buzz/features/channels/day_divider.dart';
 import 'package:buzz/shared/emoji/emoji_picker.dart';
+import 'package:buzz/features/channels/huddle_agents_provider.dart';
 import 'package:buzz/features/channels/ime_metrics_settle_observer.dart';
 import 'package:buzz/features/channels/local_message_send_animation_provider.dart';
 import 'package:buzz/features/channels/local_send_bubble_surface.dart';
@@ -83,6 +99,11 @@ import 'package:buzz/features/channels/mobile_huddle_controller.dart';
 import 'package:buzz/features/channels/reaction_row.dart';
 import 'package:buzz/features/channels/mentions/mention_candidates_provider.dart';
 import 'package:buzz/features/channels/message_mention_pill.dart';
+import 'package:buzz/shared/utils/string_utils.dart';
+import 'package:buzz/shared/channels/saved_message_store.dart';
+import 'package:buzz/shared/crypto/event_signing.dart';
+import 'package:buzz/shared/profile/profile_event_parser.dart';
+import 'package:buzz/shared/profile/profile_snapshot.dart';
 import 'package:buzz/features/channels/thread_detail_page.dart';
 import 'package:buzz/features/channels/thread_replies_provider.dart';
 import 'package:buzz/features/channels/timeline_message.dart';
@@ -98,6 +119,7 @@ import 'package:buzz/features/profile/presence_cache_provider.dart';
 import 'package:buzz/shared/agents/owned_agent_directory.dart';
 import 'package:buzz/shared/profile/user_cache_provider.dart';
 import 'package:buzz/shared/profile/user_profile.dart';
+import 'package:buzz/shared/profile/verified_profile_owner.dart';
 import 'package:buzz/features/profile/user_profile_sheet.dart';
 import 'package:buzz/shared/identity_archives/identity_archives.dart';
 import 'package:buzz/shared/identity_names/identity_names.dart';
@@ -106,7 +128,6 @@ import 'package:buzz/shared/emoji/emoji_burst.dart';
 import 'package:buzz/shared/mentions/agent_identity_provider.dart';
 import 'package:buzz/shared/huddle/huddle.dart';
 import 'package:buzz/shared/relay/relay.dart';
-import 'package:buzz/shared/relay/relay_author_provider.dart';
 import 'package:buzz/shared/theme/theme.dart';
 import 'package:buzz/shared/widgets/avatar_shape.dart';
 import 'package:buzz/shared/widgets/app_list_card.dart';
@@ -115,7 +136,7 @@ import 'package:buzz/shared/widgets/frosted_app_bar.dart';
 import 'package:buzz/shared/widgets/frosted_scaffold.dart';
 import 'package:buzz/shared/widgets/flapping_bee.dart';
 import 'package:buzz/shared/widgets/keyboard_dismiss_on_drag.dart';
-import 'package:buzz/shared/widgets/tabler_star_icon.dart';
+import 'package:buzz/shared/widgets/app_list.dart';
 import 'package:buzz/shared/widgets/skeleton.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -124,6 +145,7 @@ import '../../helpers/thread_ids.dart';
 import '../../helpers/widget_helpers.dart';
 
 part 'thread_reply_refresh_cases.dart';
+part 'channel_detail_page_test/edit_authorization_tests.dart';
 part 'thread_title_capsule_cases.dart';
 part 'channel_detail_page_test/loading_review_tests.dart';
 part 'channel_detail_page_test/presence_tests.dart';
@@ -134,6 +156,7 @@ part 'channel_detail_page_test/author_visibility_tests.dart';
 part 'channel_detail_page_test/swipe_reply_tests.dart';
 part 'channel_detail_page_test/review_avatar_tests.dart';
 part 'channel_detail_page_test/archive_navigation_tests.dart';
+part 'channel_detail_page_test/saved_channel_preview_tests.dart';
 
 const _channelId = '11111111-2222-4333-8444-555555555555';
 const _huddleChannelId = '8d764100-fd8f-44cf-9c98-6d8fbd739b8c';
@@ -255,9 +278,10 @@ NostrEvent _edit({
   required String targetId,
   required String content,
   int createdAt = 2000,
+  String pubkey = 'alice',
 }) => NostrEvent(
   id: id,
-  pubkey: 'abc123',
+  pubkey: pubkey,
   createdAt: createdAt,
   kind: EventKind.streamMessageEdit,
   tags: [
@@ -269,9 +293,12 @@ NostrEvent _edit({
 );
 
 Widget _buildTestable({
+  /// Wraps the navigator in [BuzzToastHost], as the app does.
+  bool toastHost = false,
   List<AgentDirectoryEntry> soloAgents = const [],
   String? bestie,
   bool useRealChannelProviders = false,
+  bool useRealEditProviders = false,
   ProfileNotifier? profileNotifier,
   String? signingPubkey,
   bool darkTheme = false,
@@ -296,6 +323,8 @@ Widget _buildTestable({
   Set<String>? archived,
   List<ChannelMember> huddleMembers = const [],
   _MutableHuddleMembersNotifier? huddleMembersNotifier,
+  Set<String>? huddleRecordAgentPubkeys,
+  Set<String> Function()? readHuddleRecordAgentPubkeys,
   Channel? channel,
   ChannelDetails Function()? channelDetails,
   List<Channel>? channels,
@@ -307,6 +336,8 @@ Widget _buildTestable({
   ReadStateNotifier? readStateNotifier,
   InboxLocalStateNotifier? inboxLocalState,
   _FakeMessagesNotifier? messagesNotifier,
+  Future<SavedChannelPreview?>? savedPreview,
+  Future<List<NostrEvent>?>? savedThreadPreview,
 
   /// The channel's own history in a personal chat, which [messagesNotifier]
   /// does not back there.
@@ -314,6 +345,7 @@ Widget _buildTestable({
   _FakeTypingNotifier? typingNotifier,
   _FakeTypingNotifier? huddleTypingNotifier,
   String? canvasContent,
+  List<Override> extraOverrides = const [],
   String? initialMessageId,
   String? initialThreadRootId,
   InitialThreadRouteBehavior initialThreadRouteBehavior =
@@ -337,6 +369,7 @@ Widget _buildTestable({
   bool? huddleHistoryMembership,
   String? huddleCurrentPubkey,
   String? huddleRelayAuthor,
+  Future<String?> Function(String relayUrl)? loadRelayAuthor,
   http.Client? mediaClient,
   Widget? home,
   Stream<MeGroups>? organization,
@@ -387,11 +420,18 @@ Widget _buildTestable({
         meMessagesProvider(_channelId).overrideWith(() => fakeMessagesNotifier),
         meAssistantsProvider.overrideWith((ref) async => soloAgents),
       ],
-      channelMessagesProvider(_channelId).overrideWith(
-        () => personalChat
-            ? channelMessagesNotifier ?? _FakeMessagesNotifier(messages)
-            : fakeMessagesNotifier,
-      ),
+      if (!useRealEditProviders)
+        channelMessagesProvider(_channelId).overrideWith(
+          () => personalChat
+              ? channelMessagesNotifier ?? _FakeMessagesNotifier(messages)
+              : fakeMessagesNotifier,
+        ),
+      if (savedPreview != null)
+        savedChannelPreviewProvider(
+          _channelId,
+        ).overrideWith((ref) => savedPreview),
+      if (savedThreadPreview != null)
+        savedThreadPreviewProvider.overrideWith((ref, _) => savedThreadPreview),
       channelMessagesProvider(_huddleChannelId).overrideWith(
         () => _FakeMessagesNotifier(
           huddleMessages,
@@ -422,6 +462,7 @@ Widget _buildTestable({
       if (!useRealChannelProviders)
         channelsProvider.overrideWith(() => fakeChannelsNotifier),
       channelStarsProvider.overrideWith(_FakeChannelStarsNotifier.new),
+      channelPinsProvider.overrideWith(_FakeChannelStarsNotifier.new),
       channelMutesProvider.overrideWith(_FakeChannelMutesNotifier.new),
       if (!useRealChannelProviders)
         channelDetailsProvider(_channelId).overrideWith(
@@ -447,6 +488,16 @@ Widget _buildTestable({
       ),
       if (huddleMembersNotifier != null)
         _mutableHuddleMembersProvider.overrideWith(() => huddleMembersNotifier),
+      if (huddleRecordAgentPubkeys != null ||
+          readHuddleRecordAgentPubkeys != null)
+        huddleManagedAgentRecordPubkeysProvider(_huddleChannelId).overrideWith(
+          (ref) async => (
+            scope: ref.watch(huddleManagedAgentRecordScopeProvider),
+            agents:
+                readHuddleRecordAgentPubkeys?.call() ??
+                huddleRecordAgentPubkeys!,
+          ),
+        ),
       if (!watchChannelMembershipUpdates)
         channelBotPubkeysProvider(_channelId).overrideWith(
           (ref) async => loadChannelBotPubkeys?.call() ?? const <String>{},
@@ -457,12 +508,14 @@ Widget _buildTestable({
             if (member.isBot) member.pubkey.toLowerCase(),
         },
       ),
-      agentOwnersProvider.overrideWith(
-        (ref) async => loadAgentOwners?.call() ?? const <String, String>{},
-      ),
-      agentDirectoryProvider.overrideWith(
-        (ref) async => loadAgentDirectory?.call() ?? const [],
-      ),
+      if (!useRealEditProviders)
+        agentOwnersProvider.overrideWith(
+          (ref) async => loadAgentOwners?.call() ?? const <String, String>{},
+        ),
+      if (!useRealEditProviders)
+        agentDirectoryProvider.overrideWith(
+          (ref) async => loadAgentDirectory?.call() ?? const [],
+        ),
       if (knownAgentPubkeys != null)
         knownAgentPubkeysProvider.overrideWithValue(knownAgentPubkeys),
       meAgentInventoryReadProvider.overrideWithValue(
@@ -505,6 +558,10 @@ Widget _buildTestable({
             entry.value,
           ),
         ),
+      // Keep profile parsing real, but off the isolate fake async can't run.
+      profileEventBatchParserProvider.overrideWithValue(
+        (events) async => events.map(parseProfileEvent).toList(),
+      ),
       // Stub the relay client provider so preloadMembers doesn't crash.
       relayClientProvider.overrideWithValue(
         RelayClient(baseUrl: 'http://localhost:3000'),
@@ -531,7 +588,10 @@ Widget _buildTestable({
         ),
       if (huddleHumanCountLoader != null)
         huddleHumanCountProvider.overrideWithValue(huddleHumanCountLoader),
-      relayAuthorProvider.overrideWith((ref, url) async => huddleRelayAuthor),
+      relayAuthorProvider.overrideWith(
+        (ref, url) async =>
+            loadRelayAuthor == null ? huddleRelayAuthor : loadRelayAuthor(url),
+      ),
       huddleLifecycleProvider(
         _channelId,
       ).overrideWith((ref) => Stream.value(huddleLifecycle)),
@@ -544,6 +604,7 @@ Widget _buildTestable({
       appLifecycleProvider.overrideWith(_TestAppLifecycleNotifier.new),
       // Compose bar drafts persist through SharedPreferences.
       savedPrefsProvider.overrideWithValue(_testPrefs),
+      ...extraOverrides,
     ],
     child: MaterialApp(
       debugShowCheckedModeBanner: false,
@@ -556,25 +617,28 @@ Widget _buildTestable({
           : darkTheme
           ? AppTheme.dark()
           : AppTheme.light(),
-      builder: (context, child) => MediaQuery(
-        data: MediaQuery.of(context).copyWith(
-          textScaler: textScaler,
-          disableAnimations: disableAnimations,
-        ),
-        child: huddleStrip == null
-            ? MobileHuddleShell(navigatorKey: navigatorKey, child: child!)
-            : ValueListenableBuilder<FoldStrip?>(
-                valueListenable: huddleStrip,
-                builder: (context, strip, _) => DuoToolbarScope(
-                  strip: strip,
-                  active: true,
-                  child: MobileHuddleShell(
-                    navigatorKey: navigatorKey,
-                    child: child!,
+      builder: (context, child) {
+        final page = MediaQuery(
+          data: MediaQuery.of(context).copyWith(
+            textScaler: textScaler,
+            disableAnimations: disableAnimations,
+          ),
+          child: huddleStrip == null
+              ? MobileHuddleShell(navigatorKey: navigatorKey, child: child!)
+              : ValueListenableBuilder<FoldStrip?>(
+                  valueListenable: huddleStrip,
+                  builder: (context, strip, _) => DuoToolbarScope(
+                    strip: strip,
+                    active: true,
+                    child: MobileHuddleShell(
+                      navigatorKey: navigatorKey,
+                      child: child!,
+                    ),
                   ),
                 ),
-              ),
-      ),
+        );
+        return toastHost ? BuzzToastHost(child: page) : page;
+      },
       navigatorObservers: navigatorObservers,
       home:
           home ??
@@ -669,7 +733,21 @@ const _directoryAlice =
     'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
 const _directoryBob =
     'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+Future<void> _scrollDetailsTo(WidgetTester tester, Finder target) async {
+  final list = find.byKey(const ValueKey('channel-details-page-list'));
+  await tester.scrollUntilVisible(
+    target,
+    220,
+    scrollable: find
+        .descendant(of: list, matching: find.byType(Scrollable))
+        .first,
+  );
+  await Scrollable.ensureVisible(tester.element(target), alignment: 0.5);
+  await tester.pumpAndSettle();
+}
+
 void main() {
+  _savedChannelPreviewTests();
   testWidgets('chat Back follows visibility of the conversation list', (
     tester,
   ) async {
@@ -892,21 +970,30 @@ void main() {
     await tester.pumpWidget(const SizedBox());
   });
 
-  testWidgets('Solo ellipsis opens agent and workspace settings directly', (
+  testWidgets('Solo title opens aligned agent, workspace and member rows', (
     tester,
   ) async {
+    await tester.binding.setSurfaceSize(const Size(402, 1120));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
     await _loadPresenceFonts(tester);
-    if (Platform.environment['PRESENCE_SCREENSHOTS'] != null) {
-      await (FontLoader(
-        'BuzzTabler',
-      )..addFont(rootBundle.load('assets/fonts/TablerIcons.ttf'))).load();
-    }
-    final avatarBytes = await rootBundle.load('assets/images/buzz-icon.png');
-    final avatarUrl =
-        'data:image/png;base64,${base64Encode(avatarBytes.buffer.asUint8List())}';
+    await (FontLoader(
+      'BuzzTabler',
+    )..addFont(rootBundle.load('assets/fonts/TablerIcons.ttf'))).load();
     await tester.pumpWidget(
       RepaintBoundary(
         child: _buildTestable(
+          channel: Channel(
+            id: _channelId,
+            name: 'Review Solo settings',
+            description: '',
+            channelType: 'stream',
+            labels: const ['buzz.solo'],
+            visibility: 'private',
+            createdBy: 'self',
+            createdAt: DateTime(2025),
+            memberCount: 2,
+            isMember: true,
+          ),
           personalChat: true,
           messages: const [],
           soloAgents: const [
@@ -924,140 +1011,147 @@ void main() {
               joinedAt: DateTime(2025),
             ),
           ],
-          users: {
-            'agent': UserProfile(
-              pubkey: 'agent',
-              displayName: 'Terp',
-              avatarUrl: avatarUrl,
-            ),
+          users: const {
+            'agent': UserProfile(pubkey: 'agent', displayName: 'Terp'),
           },
-          organization: Stream.value(
-            const MeGroups(
-              channels: [_channelId],
-              groups: [
-                {'id': 'buzz', 'name': 'Buzz', 'defaultTemplateId': ''},
-              ],
-              assignments: {_channelId: 'buzz'},
-            ),
-          ),
         ),
       ),
     );
     await tester.pumpAndSettle();
-    expect(find.byKey(const ValueKey('dm-header-avatar')), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('dm-header-avatar')));
+    await tester.pumpAndSettle();
+    final quick = find.byKey(const ValueKey('channel-details-actions'));
     expect(
-      find.byKey(const ValueKey('channel-header-member-count')),
+      find.descendant(of: quick, matching: find.byType(BuzzActionTile)),
+      findsNWidgets(2),
+    );
+    expect(
+      find.descendant(of: quick, matching: find.text('Mark unread')),
+      findsOneWidget,
+    );
+    expect(find.text('Rename'), findsOneWidget);
+    expect(find.text('No workspace'), findsOneWidget);
+    expect(find.text('Start a huddle'), findsOneWidget);
+    final settings = find.byType(MeChatSettings);
+    final agentCard = find
+        .ancestor(of: find.text('Agent'), matching: find.byType(AppListCard))
+        .first;
+    expect(
+      find.descendant(of: agentCard, matching: find.text('No workspace')),
       findsNothing,
     );
-    await _capturePresence(tester, 'solo-header-after');
-    await tester.tap(find.byKey(const ValueKey('me-chat-settings-button')));
-    await tester.pumpAndSettle();
-    await tester.ensureVisible(find.text('Chat settings'));
-    await tester.pumpAndSettle();
-    expect(find.text('Chat settings'), findsOneWidget);
-    expect(find.text('Workspace'), findsOneWidget);
-    expect(find.text('Buzz'), findsOneWidget);
-    expect(find.byType(ChannelDetailsPage), findsNothing);
-    final settingsAvatar = find.descendant(
-      of: find.byType(MeChatSettings),
-      matching: find.byWidgetPredicate(
-        (widget) =>
-            widget is AvatarImage &&
-            widget.imageUrl == avatarUrl &&
-            widget.isAgent,
-      ),
-    );
-    expect(settingsAvatar, findsOneWidget);
-    final avatarImage = find.descendant(
-      of: settingsAvatar,
-      matching: find.byType(Image),
-    );
-    await tester.runAsync(
-      () => precacheImage(
-        tester.widget<Image>(avatarImage).image,
-        tester.element(avatarImage),
-      ),
-    );
-    await tester.pump();
-    await _capturePresence(tester, 'solo-settings-after');
-    final settingsRoute = ModalRoute.of(
-      tester.element(find.text('Chat settings')),
-    )!;
-    final barrier = tester.element(find.byType(ModalBarrier).last);
-    Future<void> expectStableMask() async {
-      final sheet = find.byType(BottomSheet);
-      final before = tester.getSize(sheet).height;
-      await tester.pump();
-      expect(tester.getSize(sheet).height, closeTo(before, 0.01));
-      await tester.pump(const Duration(milliseconds: 100));
-      final middle = tester.getSize(sheet).height;
-      expect(barrier.mounted, isTrue);
-      expect(settingsRoute.isCurrent, isTrue);
-      expect(settingsRoute.animation!.value, 1);
-      await tester.pump(const Duration(milliseconds: 250));
-      final after = tester.getSize(sheet).height;
-      expect(middle, greaterThan(before < after ? before : after));
-      expect(middle, lessThan(before > after ? before : after));
-      expect(barrier.mounted, isTrue);
-      expect(settingsRoute.isCurrent, isTrue);
-      expect(settingsRoute.animation!.value, 1);
-    }
-
-    await tester.ensureVisible(find.text('Workspace'));
-    await tester.tap(find.text('Workspace'));
-    await expectStableMask();
-    await tester.pumpAndSettle();
-    expect(find.text('No Workspace'), findsOneWidget);
-    expect(find.text('Buzz'), findsOneWidget);
     expect(
-      find.ancestor(
-        of: find.text('No Workspace'),
-        matching: find.byType(AppListCard),
+      tester.getTopLeft(agentCard).dy,
+      greaterThanOrEqualTo(tester.getBottomLeft(quick).dy),
+    );
+    expect(
+      tester.getBottomLeft(agentCard).dy,
+      lessThan(tester.getTopLeft(find.text('Rename')).dy),
+    );
+
+    await _capturePresence(tester, 'solo-details-alignment');
+    await tester.drag(find.byType(ChannelDetailsPage), const Offset(0, -190));
+    await tester.pumpAndSettle();
+    final members = find.byKey(const ValueKey('channel-details-members-card'));
+    expect(tester.widget<AppListCard>(members).label, isNull);
+    expect(
+      tester.getTopLeft(settings).dy,
+      lessThan(tester.getTopLeft(members).dy),
+    );
+    expect(
+      find.descendant(
+        of: find.byKey(const ValueKey('channel-details-avatar')),
+        matching: find.byIcon(BuzzIcons.messageCircle),
       ),
       findsOneWidget,
     );
-    await _capturePresence(tester, 'solo-workspace-section');
-    await tester.tap(find.byTooltip('Close sheet'));
-    await expectStableMask();
+    expect(
+      tester.getTopLeft(find.text('Copy conversation name')).dy,
+      lessThan(tester.getTopLeft(members).dy),
+    );
+    final copy = find.byIcon(BuzzIcons.copy);
+    final center = tester.getCenter(copy).dx;
+    final portraits = find.descendant(
+      of: members,
+      matching: find.byType(AvatarImage),
+    );
+    expect(portraits, findsNWidgets(2));
+    for (final leading in [
+      find.descendant(of: settings, matching: find.byType(AvatarImage)),
+      find.byIcon(BuzzIcons.folder),
+      find.byIcon(BuzzIcons.plus).first,
+      portraits.first,
+      portraits.last,
+      find.descendant(
+        of: find.byKey(const ValueKey('channel-details-channel-card')),
+        matching: find.byIcon(BuzzIcons.hash),
+      ),
+    ]) {
+      expect(tester.getCenter(leading).dx, center);
+    }
+    await tester.scrollUntilVisible(
+      find.text('Delete conversation'),
+      300,
+      scrollable: find
+          .descendant(
+            of: find.byType(ChannelDetailsPage),
+            matching: find.byType(Scrollable),
+          )
+          .first,
+    );
     await tester.pumpAndSettle();
-    expect(find.text('Chat settings'), findsOneWidget);
+    await _capturePresence(tester, 'solo-details-management');
+    expect(find.text('Leave conversation'), findsNothing);
+    expect(find.text('Leave conversation'), findsNothing);
+    await Scrollable.ensureVisible(
+      tester.element(find.text('Agent')),
+      alignment: 0.5,
+    );
+    await tester.pumpAndSettle();
     await tester.tap(find.text('Agent'));
-    await expectStableMask();
     await tester.pumpAndSettle();
-    expect(find.text('Chat settings'), findsNothing);
-    await tester.tap(find.byTooltip('Close sheet'));
-    await expectStableMask();
-    await tester.pumpAndSettle();
-    expect(find.text('Chat settings'), findsOneWidget);
-    expect(find.text('Workspace'), findsOneWidget);
-    await tester.tap(find.byTooltip('Close sheet'));
-    await tester.pumpAndSettle();
-    expect(find.text('Chat settings'), findsNothing);
-    await tester.pumpWidget(const SizedBox.shrink());
+    expect(find.byType(MeAssistantPickerSheet), findsOneWidget);
+  });
+
+  testWidgets('a member can leave a shared Solo', (tester) async {
+    final channel = Channel(
+      id: _channelId,
+      name: 'Shared Solo',
+      channelType: 'stream',
+      labels: const ['buzz.solo'],
+      visibility: 'private',
+      description: '',
+      createdBy: 'other',
+      createdAt: DateTime(2025),
+      memberCount: 2,
+      isMember: true,
+    );
     await tester.pumpWidget(
       _buildTestable(
-        personalChat: true,
-        disableAnimations: true,
         messages: const [],
-        organization: Stream.value(const MeGroups(channels: [_channelId])),
+        channel: channel,
+        members: [
+          ChannelMember(
+            pubkey: 'self',
+            role: 'member',
+            joinedAt: DateTime(2025),
+          ),
+        ],
+        home: ChannelDetailsPage(
+          channel: channel,
+          currentPubkey: 'self',
+          onMemberTap: (_, _) {},
+        ),
       ),
     );
     await tester.pumpAndSettle();
-    await tester.tap(find.byKey(const ValueKey('me-chat-settings-button')));
-    await tester.pumpAndSettle();
-    final settingsHeight = tester.getSize(find.byType(BottomSheet)).height;
-    await tester.tap(find.text('Workspace'));
-    await tester.pump();
-    await tester.pump();
-    final reducedHeight = tester.getSize(find.byType(BottomSheet)).height;
-    expect(reducedHeight, isNot(settingsHeight));
-    await tester.pump(const Duration(milliseconds: 100));
-    expect(tester.getSize(find.byType(BottomSheet)).height, reducedHeight);
-    await tester.tap(find.byTooltip('Close sheet'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.byTooltip('Close sheet'));
-    await tester.pumpAndSettle();
-    expect(tester.takeException(), isNull);
+    await tester.scrollUntilVisible(
+      find.text('Leave conversation'),
+      300,
+      scrollable: find.byType(Scrollable).first,
+    );
+    expect(find.text('Leave conversation'), findsOneWidget);
+    expect(find.text('Delete conversation'), findsNothing);
   });
 
   for (final fromLauncher in [false, true]) {
@@ -1248,6 +1342,15 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.byType(BestieWelcome), findsOneWidget);
+    // The welcome bubble reads in the same type as the chat bubbles below it.
+    final welcome = tester.widget<MessageContent>(
+      find.descendant(
+        of: find.byType(BestieWelcome),
+        matching: find.byType(MessageContent),
+      ),
+    );
+    expect(welcome.baseStyle?.fontSize, chatBodyTextStyle.fontSize);
+    expect(welcome.baseStyle?.height, chatBodyTextStyle.height);
     expect(messagesNotifier.fetchOlderCalls, 5);
     expect(find.text('Load earlier messages'), findsOneWidget);
 
@@ -1423,6 +1526,7 @@ void main() {
 
   _loadingReviewTests();
   threadReplyRefreshTests();
+  _editAuthorizationTests();
   threadTitleCapsuleTests();
   presenceTests();
   actionRowTests();
@@ -1769,6 +1873,147 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.byTooltip('View members'), findsNothing);
       expect(find.byTooltip('Start Huddle'), findsOneWidget);
+    });
+
+    testWidgets('a DM member can add people from its details', (tester) async {
+      final dmChannel = Channel(
+        id: _channelId,
+        name: 'DM',
+        channelType: 'dm',
+        visibility: 'private',
+        description: 'Direct message',
+        createdBy: 'self',
+        createdAt: DateTime(2025),
+        memberCount: 2,
+        participants: const ['Self', 'Alice'],
+        participantPubkeys: const ['self', 'alice'],
+        isMember: true,
+      );
+
+      await tester.pumpWidget(
+        _buildTestable(
+          messages: const [],
+          relaySessionNotifier: PresenceTestRelay()..emptySnapshots = true,
+          channel: dmChannel,
+          members: [
+            for (final key in ['self', 'alice'])
+              ChannelMember(
+                pubkey: key,
+                role: 'member',
+                joinedAt: DateTime(2025),
+              ),
+          ],
+          users: const {
+            'alice': UserProfile(pubkey: 'alice', displayName: 'Alice'),
+          },
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.byKey(const ValueKey('dm-header-settings-trigger')),
+      );
+      await tester.pumpAndSettle();
+
+      expect(
+        find.byKey(const ValueKey('channel-details-edit-action')),
+        findsNothing,
+      );
+      await tester.tap(
+        find.byKey(const ValueKey('channel-details-add-action')),
+      );
+      await tester.pumpAndSettle();
+      expect(find.byType(AddChannelMembersSheet), findsOneWidget);
+
+      // The DM grows in place: its details show it as a group.
+      expect(
+        find.byKey(const ValueKey('channel-details-members-card')),
+        findsNothing,
+      );
+      tester
+          .widget<AddChannelMembersSheet>(find.byType(AddChannelMembersSheet))
+          .onAddedToDm!(
+        Channel(
+          id: _channelId,
+          name: 'DM',
+          channelType: 'dm',
+          visibility: 'private',
+          description: 'Direct message',
+          createdBy: 'self',
+          createdAt: DateTime(2025),
+          memberCount: 3,
+          participants: const ['Self', 'Alice', 'Robin'],
+          participantPubkeys: const ['self', 'alice', 'robin'],
+          isMember: true,
+        ),
+      );
+      Navigator.of(
+        tester.element(find.byType(AddChannelMembersSheet)),
+      ).pop(true);
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('channel-details-members-card')),
+        findsOneWidget,
+      );
+    });
+
+    testWidgets('the moderation DM offers no Add', (tester) async {
+      final relayAuthor = 'b' * 64;
+      final moderationDm = Channel(
+        id: _channelId,
+        name: 'DM',
+        channelType: 'dm',
+        visibility: 'private',
+        description: 'Direct message',
+        createdBy: relayAuthor,
+        createdAt: DateTime(2025),
+        memberCount: 2,
+        participants: const ['Self', 'Moderation'],
+        participantPubkeys: ['self', relayAuthor],
+        isMember: true,
+      );
+
+      await tester.pumpWidget(
+        _buildTestable(
+          messages: const [],
+          relaySessionNotifier: PresenceTestRelay()..emptySnapshots = true,
+          channel: moderationDm,
+          members: [
+            for (final key in ['self', relayAuthor])
+              ChannelMember(
+                pubkey: key,
+                role: 'member',
+                joinedAt: DateTime(2025),
+              ),
+          ],
+          extraOverrides: [
+            activeCommunityProvider.overrideWith(
+              (ref) async => Community(
+                id: 'community',
+                name: 'Community',
+                relayUrl: 'wss://relay.example',
+                addedAt: DateTime(2025),
+              ),
+            ),
+            relayAuthorProvider(
+              'wss://relay.example',
+            ).overrideWith((ref) async => relayAuthor),
+          ],
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.byKey(const ValueKey('dm-header-settings-trigger')),
+      );
+      await tester.pumpAndSettle();
+
+      expect(
+        find.byKey(const ValueKey('channel-details-pin-action')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('channel-details-add-action')),
+        findsNothing,
+      );
     });
 
     testWidgets('labels unnamed DMs with the participant key', (tester) async {
@@ -3527,7 +3772,7 @@ void main() {
       await tester.pump(const Duration(milliseconds: 300));
 
       expect(
-        find.text('This channel is archived and read-only on mobile.'),
+        find.text('This conversation is archived and read-only on mobile.'),
         findsOneWidget,
       );
       // Opening a Solo chat reads it through its newest message, archived or
@@ -3811,6 +4056,194 @@ void main() {
       // Hidden, then back: displayed again, so it is read.
       expect(readState.state.isForcedUnread('msg:shown'), isFalse);
     });
+
+    testWidgets(
+      'Mark unread from the message sheet holds after it closes',
+      (tester) async {
+        final readState = _SynchronousReadStateNotifier(
+          const ReadStateState(
+            isReady: true,
+            pubkey: 'self',
+            contexts: {_channelId: 1200},
+            version: 0,
+          ),
+        );
+        final pane = ConversationPaneController();
+        addTearDown(pane.dispose);
+        await tester.pumpWidget(
+          _buildTestable(
+            messages: [
+              _textMsg(
+                id: threadIdRoot,
+                pubkey: 'alice',
+                content: 'Root',
+                createdAt: 1000,
+              ),
+              _textMsg(
+                id: threadIdR1,
+                pubkey: 'bob',
+                content: 'Answer',
+                createdAt: 1100,
+                extraTags: const [
+                  ['e', threadIdRoot, '', 'reply'],
+                ],
+              ),
+            ],
+            readStateNotifier: readState,
+            // On iOS the sheet opens on the root navigator, over the pane.
+            home: AdaptiveConversationPane(
+              controller: pane,
+              list: const SizedBox(),
+            ),
+          ),
+        );
+        pane.open(_channelId, (_) => ChannelDetailPage(channel: _testChannel));
+        await tester.pumpAndSettle();
+
+        Future<void> markUnread(Finder page, String text) async {
+          await tester.longPress(
+            find.descendant(of: page, matching: findRichText(text)),
+          );
+          await tester.pumpAndSettle();
+          await tester.tap(find.text('Mark unread'));
+          await tester.pumpAndSettle();
+          await tester.pump(const Duration(milliseconds: 300));
+        }
+
+        await markUnread(find.byType(ChannelDetailPage), 'Root');
+        expect(readState.state.isForcedUnread('msg:$threadIdRoot'), isTrue);
+
+        await tester.tap(
+          find.byKey(const ValueKey('thread-summary-$threadIdRoot')),
+        );
+        await tester.pumpAndSettle();
+        await markUnread(find.byType(ThreadDetailPage), 'Answer');
+        expect(readState.state.isForcedUnread('msg:$threadIdR1'), isTrue);
+      },
+      variant: TargetPlatformVariant({
+        TargetPlatform.android,
+        TargetPlatform.iOS,
+      }),
+    );
+
+    testWidgets(
+      'returning from full-screen Activity clears a mark on a displayed message',
+      (tester) async {
+        // Wide Android Home: Activity is a full-screen route that is not
+        // opaque, so the conversation under it stays mounted and ticking.
+        tester.view.devicePixelRatio = 1;
+        tester.view.physicalSize = const Size(1000, 760);
+        addTearDown(tester.view.resetDevicePixelRatio);
+        addTearDown(tester.view.resetPhysicalSize);
+        final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+        final inbox = _SeededInbox(const {});
+        final readState = _SynchronousReadStateNotifier(
+          ReadStateState(
+            isReady: true,
+            pubkey: 'self',
+            contexts: {_channelId: now},
+            version: 0,
+          ),
+        );
+        await tester.pumpWidget(
+          _buildTestable(
+            messages: [
+              for (var index = 0; index < 8; index++)
+                _textMsg(
+                  id: 'older$index',
+                  pubkey: 'carol',
+                  content: List.filled(8, 'Older message $index').join('\n\n'),
+                  createdAt: now - 70 + index,
+                ),
+              _textMsg(
+                id: 'shown',
+                pubkey: 'alice',
+                content: 'Back to this message',
+                createdAt: now - 50,
+                extraTags: const [
+                  ['p', 'self'],
+                ],
+              ),
+              for (var index = 0; index < 8; index++)
+                _textMsg(
+                  id: 'later$index',
+                  pubkey: 'alice',
+                  content: List.filled(8, 'Later message $index').join('\n\n'),
+                  createdAt: now - 40 + index,
+                ),
+            ],
+            readStateNotifier: readState,
+            inboxLocalState: inbox,
+            extraOverrides: [
+              inboxItemsProvider.overrideWithValue(
+                buildInboxItems([
+                  FeedItem(
+                    id: 'shown',
+                    kind: 9,
+                    pubkey: 'alice',
+                    content: 'Back to this message',
+                    createdAt: now - 50,
+                    channelId: _channelId,
+                    channelName: _testChannel.name,
+                    tags: const [
+                      ['p', 'self'],
+                    ],
+                    category: 'mention',
+                  ),
+                ]),
+              ),
+            ],
+            home: HomePage(
+              settingsPageBuilder: (_) => const SizedBox(),
+              onAgents: (_) {},
+              defaultAgentBuilder: (_) => const SizedBox(),
+              openBestieConversation: (_, _, _) async {},
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        ConversationPaneScope.maybeOf(
+          tester.element(find.byType(ChannelsPage)),
+        )!.open(_channelId, (_) => ChannelDetailPage(channel: _testChannel));
+        await tester.pumpAndSettle();
+        // Scrolled up, so catch-up at the live bottom can't clear the mark.
+        tester
+            .widget<ScrollablePositionedList>(
+              find.byKey(const ValueKey('channel-message-list')),
+            )
+            .itemScrollController!
+            .jumpTo(index: 8, alignment: 0.55);
+        await tester.pumpAndSettle();
+        await tester.pump(const Duration(milliseconds: 300));
+        final row = find.descendant(
+          of: find.byType(ChannelDetailPage),
+          matching: findRichText('Back to this message'),
+        );
+        expect(row.hitTestable(), findsOneWidget);
+
+        await tester.tap(find.byTooltip('Activity'));
+        await tester.pumpAndSettle();
+        await tester.longPress(find.byKey(const ValueKey('inbox-row-shown')));
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.descendant(
+            of: find.byType(BottomSheet),
+            matching: find.text('Mark unread'),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(inbox.state.unreadBaselines, contains('shown'));
+
+        Navigator.of(tester.element(find.byType(ActivityPage))).pop();
+        await tester.pumpAndSettle();
+        await tester.pump(const Duration(milliseconds: 300));
+        expect(row.hitTestable(), findsOneWidget);
+        // Displayed again after the trip, so the mark ends.
+        expect(inbox.state.unreadBaselines, isNot(contains('shown')));
+        expect(find.byTooltip('Activity, unread items'), findsNothing);
+      },
+      variant: const TargetPlatformVariant({TargetPlatform.android}),
+    );
 
     testWidgets('displaying a message ends its Inbox mark unread', (
       tester,
@@ -4521,7 +4954,7 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        await tester.tap(find.text('Message #general'));
+        await tester.tap(find.text('Message'));
         await tester.pump();
         tester.view.viewInsets = const FakeViewPadding(bottom: 300);
         await tester.pump();
@@ -4834,14 +5267,21 @@ void main() {
       // The old placeholder text should be gone.
       expect(find.text('Forum threads are not on mobile yet'), findsNothing);
       // The compose bar for stream messages should not appear.
-      expect(find.text('Message…'), findsNothing);
+      expect(find.text('Message'), findsNothing);
       final scaffold = tester.widget<FrostedScaffold>(
         find.byType(FrostedScaffold).first,
       );
       expect(scaffold.resizeToAvoidBottomInset, isTrue);
       final forum = tester.widget<ForumPostsView>(find.byType(ForumPostsView));
-      expect(forum.titleContentHeight, scaffold.appBar.titleContentHeight);
-      expect(forum.titleContentHeight, greaterThanOrEqualTo(104));
+      expect(
+        forum.headerHeight,
+        frostedAppBarHeight(
+          tester.element(find.byType(ForumPostsView)),
+          titleContentHeight: scaffold.appBar.titleContentHeight,
+          alignWithStatusRegion: true,
+        ),
+      );
+      expect(scaffold.appBar.titleContentHeight, greaterThanOrEqualTo(104));
       await tester.pumpWidget(const SizedBox());
       debugDefaultTargetPlatformOverride = null;
     });
@@ -4919,6 +5359,10 @@ void main() {
           find.byKey(const ValueKey('channel-header-settings-trigger')),
         );
         await tester.pumpAndSettle();
+        await _scrollDetailsTo(
+          tester,
+          find.byKey(const ValueKey('channel-details-member-alice')),
+        );
         expect(find.text('3 members'), findsOneWidget);
         expect(find.text('You · Owner', findRichText: true), findsOneWidget);
         expect(find.text('Alice · Member', findRichText: true), findsOneWidget);
@@ -4957,7 +5401,7 @@ void main() {
                 ),
               )
               .radius,
-          20,
+          Grid.md / 2,
         );
         expect(
           find.descendant(
@@ -4966,8 +5410,26 @@ void main() {
           ),
           findsOneWidget,
         );
-        expect(tester.getSize(aliceRow).height, 40 + (Grid.xxs * 2));
+        expect(tester.getSize(aliceRow).height, Grid.md + (Grid.xs * 2));
 
+        final avatarCenter = tester
+            .getCenter(
+              find.descendant(of: aliceRow, matching: find.byType(AvatarImage)),
+            )
+            .dx;
+        await _scrollDetailsTo(tester, find.text('Star'));
+        expect(
+          tester
+              .getCenter(
+                find.descendant(
+                  of: find.byKey(const ValueKey('channel-details-star-action')),
+                  matching: find.byIcon(BuzzIcons.star),
+                ),
+              )
+              .dx,
+          avatarCenter,
+        );
+        await _scrollDetailsTo(tester, aliceRow);
         await tester.tap(aliceRow);
         await tester.pumpAndSettle();
         expect(find.byType(UserProfileSheet), findsOneWidget);
@@ -4997,6 +5459,10 @@ void main() {
         ChannelMember(pubkey: 'self', role: 'owner', joinedAt: DateTime(2025)),
       ]);
       await tester.pumpAndSettle();
+      await _scrollDetailsTo(
+        tester,
+        find.byKey(const ValueKey('channel-details-add-members-row')),
+      );
       expect(
         find.byKey(const ValueKey('channel-details-add-members-row')),
         findsOneWidget,
@@ -5019,6 +5485,10 @@ void main() {
         find.byKey(const ValueKey('channel-header-settings-trigger')),
       );
       await tester.pumpAndSettle();
+      await _scrollDetailsTo(
+        tester,
+        find.byKey(const ValueKey('channel-details-members-card')),
+      );
 
       expect(
         find.byKey(const ValueKey('channel-details-add-members-row')),
@@ -5055,6 +5525,10 @@ void main() {
         find.byKey(const ValueKey('channel-header-settings-trigger')),
       );
       await tester.pumpAndSettle();
+      await _scrollDetailsTo(
+        tester,
+        find.byKey(const ValueKey('channel-details-member-alice')),
+      );
       final addRow = find.byKey(
         const ValueKey('channel-details-add-members-row'),
       );
@@ -5072,13 +5546,15 @@ void main() {
       );
       await tester.pumpAndSettle();
       expect(find.byType(UserProfileSheet), findsOneWidget);
-      expect(find.text('Make channel admin'), findsOneWidget);
-      expect(find.text('Remove from channel'), findsOneWidget);
+      expect(find.text('Make conversation admin'), findsOneWidget);
+      expect(find.text('Remove from conversation'), findsOneWidget);
       Navigator.of(tester.element(find.byType(UserProfileSheet))).pop();
       await tester.pumpAndSettle();
       expect(
         tester.widget<Text>(find.text('Add members')).style,
-        Theme.of(tester.element(addRow)).textTheme.bodyLarge,
+        sheetActionTextStyle.copyWith(
+          color: tester.element(addRow).colors.onSurface,
+        ),
       );
       expect(
         tester.getTopLeft(addRow).dy,
@@ -5097,32 +5573,26 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      final starSemantics = tester.getSemantics(
-        find.byKey(const ValueKey('channel-details-star-action')),
+      final readSemantics = tester.getSemantics(
+        find.byKey(const ValueKey('channel-details-read-action')),
       );
-      expect(starSemantics.label, 'Star');
-      expect(starSemantics.flagsCollection.isButton, isTrue);
+      expect(readSemantics.label, 'Mark unread');
+      expect(readSemantics.flagsCollection.isButton, isTrue);
       expect(
-        starSemantics.flagsCollection.isEnabled.toString(),
+        readSemantics.flagsCollection.isEnabled.toString(),
         'Tristate.isTrue',
       );
       expect(
-        starSemantics.getSemanticsData().hasAction(SemanticsAction.tap),
+        readSemantics.getSemanticsData().hasAction(SemanticsAction.tap),
         isTrue,
       );
 
-      final editSemantics = tester.getSemantics(
-        find.byKey(const ValueKey('channel-details-edit-action')),
-      );
-      expect(editSemantics.label, 'Edit');
-      expect(editSemantics.flagsCollection.isButton, isTrue);
       expect(
-        editSemantics.flagsCollection.isEnabled.toString(),
-        'Tristate.isFalse',
-      );
-      expect(
-        editSemantics.getSemanticsData().hasAction(SemanticsAction.tap),
-        isFalse,
+        tester
+            .getSemantics(find.text('Edit'))
+            .getSemanticsData()
+            .hasAction(SemanticsAction.tap),
+        isTrue,
       );
     });
 
@@ -5137,26 +5607,42 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        final starAction = find.byKey(
-          const ValueKey('channel-details-star-action'),
+        final pinAction = find.byKey(
+          const ValueKey('channel-details-pin-action'),
         );
         final muteAction = find.byKey(
           const ValueKey('channel-details-mute-action'),
         );
-        expect(find.text('Star'), findsOneWidget);
-        var star = tester.widget<TablerStarIcon>(find.byType(TablerStarIcon));
-        expect(star.filled, isFalse);
+        expect(find.text('Pin'), findsOneWidget);
+        expect(find.byIcon(BuzzIcons.pinned), findsOneWidget);
         expect(find.text('Mute'), findsOneWidget);
         expect(find.byIcon(BuzzIcons.bellOff), findsOneWidget);
 
-        await tester.tap(starAction);
+        await Scrollable.ensureVisible(
+          tester.element(pinAction),
+          alignment: 0.5,
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(pinAction);
         await tester.pump();
 
+        expect(find.text('Unpin'), findsOneWidget);
+        await Scrollable.ensureVisible(
+          tester.element(find.text('Star')),
+          alignment: 0.5,
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Star'));
+        await tester.pump();
         expect(find.text('Unstar'), findsOneWidget);
-        star = tester.widget<TablerStarIcon>(find.byType(TablerStarIcon));
-        expect(star.filled, isTrue);
-        expect(star.color, AppTheme.light().colorScheme.primary);
+        expect(find.text('Unpin'), findsOneWidget);
+        expect(find.byIcon(BuzzIcons.pinnedOff), findsOneWidget);
 
+        await Scrollable.ensureVisible(
+          tester.element(muteAction),
+          alignment: 0.5,
+        );
+        await tester.pumpAndSettle();
         await tester.tap(muteAction);
         await tester.pump();
 
@@ -5164,14 +5650,23 @@ void main() {
         final activeBell = tester.widget<Icon>(find.byIcon(BuzzIcons.bell));
         expect(activeBell.color, AppTheme.light().colorScheme.primary);
 
-        await tester.tap(starAction);
+        await Scrollable.ensureVisible(
+          tester.element(pinAction),
+          alignment: 0.5,
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(pinAction);
+        await Scrollable.ensureVisible(
+          tester.element(muteAction),
+          alignment: 0.5,
+        );
+        await tester.pumpAndSettle();
         await tester.tap(muteAction);
         await tester.pump();
 
-        expect(find.text('Star'), findsOneWidget);
+        expect(find.text('Pin'), findsOneWidget);
         expect(find.text('Mute'), findsOneWidget);
-        star = tester.widget<TablerStarIcon>(find.byType(TablerStarIcon));
-        expect(star.filled, isFalse);
+        expect(find.byIcon(BuzzIcons.pinned), findsOneWidget);
         expect(find.byIcon(BuzzIcons.bellOff), findsOneWidget);
       },
     );
@@ -5187,7 +5682,7 @@ void main() {
       await tester.pumpWidget(
         _buildTestable(
           messages: const [],
-          textScaler: const TextScaler.linear(2),
+          textScaler: const TextScaler.linear(3),
         ),
       );
       await tester.pumpAndSettle();
@@ -5197,26 +5692,16 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      final starAction = find.byKey(
-        const ValueKey('channel-details-star-action'),
+      final readAction = find.byKey(
+        const ValueKey('channel-details-read-action'),
       );
       final muteAction = find.byKey(
         const ValueKey('channel-details-mute-action'),
       );
-      final editAction = find.byKey(
-        const ValueKey('channel-details-edit-action'),
-      );
-      expect(find.text('Star'), findsOneWidget);
-      expect(find.text('Mute'), findsOneWidget);
-      expect(find.text('Edit'), findsOneWidget);
-      expect(tester.getSize(starAction).height, greaterThan(84));
+      expect(tester.getSize(readAction).height, greaterThan(84));
       expect(
+        tester.getSize(readAction).height,
         tester.getSize(muteAction).height,
-        tester.getSize(starAction).height,
-      );
-      expect(
-        tester.getSize(editAction).height,
-        tester.getSize(starAction).height,
       );
       expect(tester.takeException(), isNull);
     });
@@ -5249,6 +5734,10 @@ void main() {
         find.byKey(const ValueKey('channel-header-settings-trigger')),
       );
       await tester.pumpAndSettle();
+      await _scrollDetailsTo(
+        tester,
+        find.byKey(const ValueKey('channel-details-members-card')),
+      );
 
       final rows = [
         // People, agents, then archived Alice, as in the members sheet.
@@ -5328,6 +5817,10 @@ void main() {
         find.byKey(const ValueKey('channel-header-settings-trigger')),
       );
       await tester.pumpAndSettle();
+      await _scrollDetailsTo(
+        tester,
+        find.byKey(const ValueKey('channel-details-members-card')),
+      );
 
       final previews = find.byWidgetPredicate((widget) {
         final key = widget.key;
@@ -5342,7 +5835,9 @@ void main() {
       expect(seeAllRow, findsOneWidget);
       expect(
         tester.widget<Text>(find.text('See all')).style,
-        Theme.of(tester.element(seeAllRow)).textTheme.bodyLarge,
+        sheetActionTextStyle.copyWith(
+          color: tester.element(seeAllRow).colors.onSurface,
+        ),
       );
       expect(
         find.descendant(of: seeAllRow, matching: find.text('7 members')),
@@ -5363,7 +5858,7 @@ void main() {
         tester.getTopLeft(find.text('See all')).dx,
         closeTo(tester.getTopLeft(firstMemberTitle).dx, 0.1),
       );
-      expect(tester.getSize(seeAllRow).height, 40 + (Grid.xxs * 2));
+      expect(tester.getSize(seeAllRow).height, Grid.md + (Grid.xs * 2));
 
       // Identity display in the preview rows: unnamed members keep distinct
       // hex-keyed avatar initials (the compact-npub label would render `N`
@@ -5390,7 +5885,7 @@ void main() {
       );
       expect(_previewRowAvatarInitial(tester, 'self'), 'Y');
 
-      await tester.ensureVisible(seeAllRow);
+      await Scrollable.ensureVisible(tester.element(seeAllRow), alignment: 0.5);
       await tester.pumpAndSettle();
       await tester.tap(seeAllRow);
       await tester.pumpAndSettle();
@@ -5439,6 +5934,10 @@ void main() {
         find.byKey(const ValueKey('channel-header-settings-trigger')),
       );
       await tester.pumpAndSettle();
+      await _scrollDetailsTo(
+        tester,
+        find.byKey(const ValueKey('channel-details-add-members-row')),
+      );
       await tester.tap(
         find.byKey(const ValueKey('channel-details-add-members-row')),
       );
@@ -5478,6 +5977,10 @@ void main() {
         find.byKey(const ValueKey('channel-header-settings-trigger')),
       );
       await tester.pumpAndSettle();
+      await _scrollDetailsTo(
+        tester,
+        find.byKey(const ValueKey('channel-details-add-members-row')),
+      );
       await tester.tap(
         find.byKey(const ValueKey('channel-details-add-members-row')),
       );
@@ -5559,6 +6062,10 @@ void main() {
           find.byKey(const ValueKey('channel-header-settings-trigger')),
         );
         await tester.pumpAndSettle();
+        await _scrollDetailsTo(
+          tester,
+          find.byKey(const ValueKey('channel-details-add-members-row')),
+        );
         await tester.tap(
           find.byKey(const ValueKey('channel-details-add-members-row')),
         );
@@ -5642,9 +6149,9 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      expect(find.text('Message…'), findsNothing);
+      expect(find.text('Message'), findsNothing);
       expect(
-        find.text('This channel is archived and read-only on mobile.'),
+        find.text('This conversation is archived and read-only on mobile.'),
         findsOneWidget,
       );
     });
@@ -5786,25 +6293,21 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      expect(find.text('Join channel to send messages'), findsOneWidget);
-      expect(find.text('Message…'), findsNothing);
+      expect(find.text('Join conversation to send messages'), findsOneWidget);
+      expect(find.text('Message'), findsNothing);
 
       await tester.tap(
         find.byKey(const ValueKey('channel-header-settings-trigger')),
       );
       await tester.pumpAndSettle();
-      await tester.drag(
-        find.byKey(const ValueKey('channel-details-page-list')),
-        const Offset(0, -300),
-      );
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('Join channel'));
+      await _scrollDetailsTo(tester, find.text('Join conversation'));
+      await tester.tap(find.text('Join conversation'));
       await tester.pumpAndSettle();
 
-      expect(find.text('Join channel'), findsNothing);
-      expect(find.text('Join channel to send messages'), findsNothing);
+      expect(find.text('Join conversation'), findsNothing);
+      expect(find.text('Join conversation to send messages'), findsNothing);
 
-      expect(find.text('Message #general'), findsOneWidget);
+      expect(find.text('Message'), findsOneWidget);
     });
 
     testWidgets('joins an open channel from the footer Join button', (
@@ -5832,13 +6335,13 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      expect(find.text('Message #general'), findsNothing);
+      expect(find.text('Message'), findsNothing);
       await tester.tap(find.byKey(const ValueKey('channel-join-button')));
       await tester.pumpAndSettle();
 
       expect(joined, [openChannel.id]);
       expect(find.byKey(const ValueKey('channel-join-button')), findsNothing);
-      expect(find.text('Message #general'), findsOneWidget);
+      expect(find.text('Message'), findsOneWidget);
     });
 
     testWidgets(
@@ -5874,7 +6377,10 @@ void main() {
 
         await tester.tap(joinButton);
         await tester.pumpAndSettle();
-        expect(find.text('Couldn’t join channel. Try again.'), findsOneWidget);
+        expect(
+          find.text('Couldn’t join conversation. Try again.'),
+          findsOneWidget,
+        );
         expect(find.widgetWithText(FilledButton, 'Join'), findsOneWidget);
         expect(tester.widget<FilledButton>(joinButton).onPressed, isNotNull);
         // The toast sits over the footer until it goes away.
@@ -5888,14 +6394,14 @@ void main() {
           find.widgetWithText(FilledButton, 'Check again'),
           findsOneWidget,
         );
-        expect(find.text('Message #general'), findsNothing);
+        expect(find.text('Message'), findsNothing);
 
         await tester.tap(joinButton);
         await tester.pumpAndSettle();
         expect(rechecks, [openChannel.id]);
         expect(outcomes, isEmpty);
         expect(joinButton, findsNothing);
-        expect(find.text('Message #general'), findsOneWidget);
+        expect(find.text('Message'), findsOneWidget);
       },
     );
 
@@ -5916,9 +6422,9 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      expect(find.text('This channel is read-only'), findsOneWidget);
+      expect(find.text('This conversation is read-only'), findsOneWidget);
       expect(find.byKey(const ValueKey('channel-join-button')), findsNothing);
-      expect(find.text('Message #general'), findsNothing);
+      expect(find.text('Message'), findsNothing);
     });
 
     testWidgets('offers no Join button for a private channel preview', (
@@ -5945,8 +6451,31 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      expect(find.text('You’re previewing this channel'), findsOneWidget);
+      expect(find.text('You’re previewing this conversation'), findsOneWidget);
       expect(find.byKey(const ValueKey('channel-join-button')), findsNothing);
+    });
+
+    testWidgets('a regular channel co-owner can leave', (tester) async {
+      await tester.pumpWidget(
+        _buildTestable(
+          messages: const [],
+          members: [
+            for (final key in ['self', 'other'])
+              ChannelMember(
+                pubkey: key,
+                role: 'owner',
+                joinedAt: DateTime(2025),
+              ),
+          ],
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.byKey(const ValueKey('channel-header-settings-trigger')),
+      );
+      await tester.pumpAndSettle();
+      await _scrollDetailsTo(tester, find.text('Leave conversation'));
+      expect(find.text('Leave conversation'), findsOneWidget);
     });
 
     testWidgets('Leave lives on the detail page instead of Manage', (
@@ -5955,6 +6484,13 @@ void main() {
       await tester.pumpWidget(
         _buildTestable(
           messages: const [],
+          members: [
+            ChannelMember(
+              pubkey: 'self',
+              role: 'admin',
+              joinedAt: DateTime(2025),
+            ),
+          ],
           createChannelActions: (ref) => _FakeChannelActions(ref),
         ),
       );
@@ -5964,12 +6500,13 @@ void main() {
         find.byKey(const ValueKey('channel-header-settings-trigger')),
       );
       await tester.pumpAndSettle();
-      await tester.drag(
-        find.byKey(const ValueKey('channel-details-page-list')),
-        const Offset(0, -300),
+      await _scrollDetailsTo(tester, find.text('Leave conversation'));
+      final card = tester.widget<AppListCard>(
+        find.byKey(const ValueKey('channel-details-lifecycle-card')),
       );
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('Leave channel').last);
+      expect((card.children.last as AppListRow).title, 'Leave conversation');
+      expect(find.text('Delete conversation'), findsNothing);
+      await tester.tap(find.text('Leave conversation').last);
       await tester.pumpAndSettle();
       await tester.tap(find.text('Leave'));
       await tester.pumpAndSettle();
@@ -6006,6 +6543,13 @@ void main() {
         await tester.pumpWidget(
           _buildTestable(
             messages: const [],
+            members: [
+              ChannelMember(
+                pubkey: 'self',
+                role: 'admin',
+                joinedAt: DateTime(2025),
+              ),
+            ],
             createChannelActions: (ref) => _FakeChannelActions(
               ref,
               onLeaveChannel: (id) async => leftChannel = id,
@@ -6027,12 +6571,8 @@ void main() {
           );
         }
         await tester.pumpAndSettle();
-        await tester.drag(
-          find.byKey(const ValueKey('channel-details-page-list')),
-          const Offset(0, -300),
-        );
-        await tester.pumpAndSettle();
-        await tester.tap(find.text('Leave channel').last);
+        await _scrollDetailsTo(tester, find.text('Leave conversation'));
+        await tester.tap(find.text('Leave conversation').last);
         await tester.pumpAndSettle();
         await tester.tap(find.widgetWithText(FilledButton, 'Leave'));
         await tester.pumpAndSettle();
@@ -6100,7 +6640,7 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      expect(find.text('Edit channel'), findsNothing);
+      expect(find.text('Edit conversation'), findsNothing);
     });
 
     testWidgets('Edit updates name and description without legacy fields', (
@@ -6139,12 +6679,12 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.text('Mute'), findsOneWidget);
-      expect(find.text('Leave channel'), findsNothing);
+      expect(find.text('Leave conversation'), findsNothing);
       expect(find.text('Topic'), findsNothing);
       expect(find.text('Purpose'), findsNothing);
       expect(find.text('Add Canvas'), findsOneWidget);
 
-      expect(find.text('Edit channel'), findsOneWidget);
+      expect(find.text('Edit conversation'), findsOneWidget);
       await tester.enterText(
         find.byKey(const ValueKey('manage-channel-name')),
         '  #renamed  ',
@@ -6162,6 +6702,15 @@ void main() {
       expect(updatedDescription, 'A new description');
       expect(find.text('renamed'), findsOneWidget);
       expect(find.text('A new description'), findsOneWidget);
+      await _scrollDetailsTo(tester, find.text('Delete conversation'));
+      final lifecycle = tester.widget<AppListCard>(
+        find.byKey(const ValueKey('channel-details-lifecycle-card')),
+      );
+      expect(
+        (lifecycle.children.last as AppListRow).title,
+        'Delete conversation',
+      );
+      expect(find.text('Leave conversation'), findsNothing);
     });
 
     testWidgets('shows empty state when no messages', (tester) async {
@@ -6223,19 +6772,19 @@ void main() {
       }
       final aliceName = find.text('Alice');
       final aliceText = tester.widget<Text>(aliceName);
-      expect(aliceText.style?.fontSize, 11);
+      expect(aliceText.style?.fontSize, 12);
       expect(aliceText.style?.fontWeight, FontWeight.w500);
-      expect(aliceText.style?.height, 17 / 11);
+      expect(aliceText.style?.height, 1.25);
       final aliceUsername = tester.widget<Text>(
         find.byKey(const ValueKey('message-username-msg1')),
       );
       final aliceTimestamp = tester.widget<Text>(
         find.byKey(const ValueKey('message-timestamp-msg1')),
       );
-      expect(aliceUsername.style?.fontSize, 11);
+      expect(aliceUsername.style?.fontSize, 12);
       expect(aliceUsername.style?.fontWeight, FontWeight.w400);
-      expect(aliceUsername.style?.height, 17 / 11);
-      expect(aliceTimestamp.style?.fontSize, 11);
+      expect(aliceUsername.style?.height, 1.25);
+      expect(aliceTimestamp.style?.fontSize, 12);
       expect(aliceTimestamp.style?.fontWeight, FontWeight.w400);
       final timeFinder = find.byKey(const ValueKey('message-timestamp-msg1'));
       expect(
@@ -6255,7 +6804,7 @@ void main() {
       final helloText = tester.widget<RichText>(helloContent);
       expect(
         effectiveFontSizeForText(helloText.text, 'Hello world!'),
-        messageBodyTextStyle.fontSize,
+        chatBodyTextStyle.fontSize,
       );
       final messageList = tester.widget<ScrollablePositionedList>(
         find.byKey(const ValueKey('channel-message-list')),
@@ -6280,7 +6829,7 @@ void main() {
         find.byKey(const ValueKey('channel-jump-to-latest')),
         findsNothing,
       );
-      await tester.tap(find.text('Message #general'));
+      await tester.tap(find.text('Message'));
       await tester.pumpAndSettle();
       expect(
         find.byKey(const ValueKey('channel-jump-to-latest')),
@@ -6329,7 +6878,7 @@ void main() {
       final rowsBefore = [row('msg1'), row('msg2')];
       final insetBefore = listInset();
 
-      await tester.tap(find.text('Message #general'));
+      await tester.tap(find.text('Message'));
       await tester.pumpAndSettle();
       await tester.enterText(find.byType(TextField), 'one\ntwo\nthree\nfour');
       await tester.pumpAndSettle();
@@ -6603,7 +7152,7 @@ void main() {
           'Photo 1 of 2',
         );
         expect(
-          carouselRect.left + Grid.xs,
+          carouselRect.left + messageBubbleHorizontalInset,
           tester
               .getRect(find.byKey(const ValueKey('message-author-gallery')))
               .left,
@@ -6889,6 +7438,7 @@ void main() {
         unreadRect.top,
         frostedAppBarHeight(
               tester.element(unreadButton),
+              bottomHeight: Grid.xxs,
               titleContentHeight: tester
                   .widget<FrostedAppBar>(find.byType(FrostedAppBar).first)
                   .titleContentHeight,
@@ -6983,6 +7533,48 @@ void main() {
       }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
     }
 
+    testWidgets('status bar jumps within saved rows before history is ready', (
+      tester,
+    ) async {
+      final saved = [
+        for (var i = 1; i <= 35; i++)
+          _textMsg(
+            id: 'saved-$i',
+            pubkey: 'alice',
+            content: i == 1 ? 'Oldest saved message' : 'Saved message $i',
+            createdAt: 1000 + i,
+          ),
+      ];
+      final notifier = _FakeMessagesNotifier(
+        [],
+        hasLoadedMessages: false,
+        failOlderFetch: true,
+      );
+      await tester.pumpWidget(
+        _buildTestable(
+          messages: const [],
+          messagesNotifier: notifier,
+          disableAnimations: true,
+          savedPreview: Future.value((
+            events: saved,
+            summaries: <String, ChannelWindowThreadSummary>{},
+          )),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(findRichText('Oldest saved message'), findsNothing);
+      await tester.binding.defaultBinaryMessenger.handlePlatformMessage(
+        'flutter/status_bar',
+        const JSONMethodCodec().encodeMethodCall(
+          const MethodCall('handleScrollToTop'),
+        ),
+        (_) {},
+      );
+      await tester.pumpAndSettle();
+      expect(findRichText('Oldest saved message'), findsOneWidget);
+      expect(notifier.fetchOlderCalls, 0);
+    }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+
     for (final personal in [false, true]) {
       testWidgets(
         'loads history through the oldest unread boundary personal=$personal',
@@ -7016,7 +7608,8 @@ void main() {
               ),
           ];
           final messagesNotifier = _FakeMessagesNotifier(
-            newestPage,
+            personal ? newestPage : const [],
+            hasLoadedMessages: personal,
             olderPages: [olderPage],
           );
           final channelsNotifier = _FakeChannelsNotifier(
@@ -7050,12 +7643,27 @@ void main() {
               messagesNotifier: messagesNotifier,
               channelsNotifier: channelsNotifier,
               readStateNotifier: readState,
+              savedPreview: personal
+                  ? null
+                  : Future.value((
+                      events: newestPage,
+                      summaries: <String, ChannelWindowThreadSummary>{},
+                    )),
               users: const {
                 'alice': UserProfile(pubkey: 'alice', displayName: 'Alice'),
               },
             ),
           );
           await tester.pumpAndSettle();
+
+          if (!personal) {
+            expect(messagesNotifier.fetchOlderCalls, 0);
+            messagesNotifier.setMessages(newestPage);
+            await tester.pump();
+            await tester.pump(const Duration(milliseconds: 1));
+            await tester.pumpAndSettle();
+            expect(messagesNotifier.fetchOlderCalls, 1);
+          }
 
           await tester.tap(
             find.byKey(const ValueKey('channel-jump-to-oldest-unread')),
@@ -7592,6 +8200,238 @@ void main() {
       );
     });
 
+    testWidgets('existing Solo with no agent keeps its landscape picker', (
+      tester,
+    ) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(844, 390);
+
+      addTearDown(tester.view.reset);
+      await tester.pumpWidget(
+        _buildTestable(personalChat: true, messages: [], members: []),
+      );
+      await tester.pumpAndSettle();
+      final header = tester.element(find.byType(FrostedAppBar));
+      await tester.tap(find.byKey(const ValueKey('collapsed-composer-input')));
+      await tester.pumpAndSettle();
+      final field = find.byType(TextField).first;
+      for (final keyboard in [224.0, 273.0]) {
+        tester.view.viewInsets = FakeViewPadding(bottom: keyboard);
+        await tester.enterText(field, 'Sounds good');
+        await tester.pumpAndSettle();
+        final editor = find.byType(EditableText).first;
+        await tester.tapAt(
+          tester.getRect(editor).centerLeft + const Offset(1, 0),
+        );
+        expect(
+          tester.widget<EditableText>(editor).controller.selection.extentOffset,
+          0,
+        );
+        expect(find.byType(FrostedAppBar), findsNothing);
+        expect(
+          tester.element(find.byType(FrostedAppBar, skipOffstage: false)),
+          same(header),
+        );
+        expect(find.byTooltip('Send').hitTestable(), findsOneWidget);
+      }
+      void pressSend() => tester
+          .widget<IosGlassNavigationButton>(
+            find.byWidgetPredicate(
+              (w) => w is IosGlassNavigationButton && w.semanticLabel == 'Send',
+            ),
+          )
+          .onPressed!();
+      pressSend();
+      await tester.pumpAndSettle();
+      final picker = find.byType(MeAssistantPickerSheet);
+      expect(picker, findsOneWidget);
+      Navigator.of(tester.element(picker)).pop();
+      await tester.pumpAndSettle();
+      if (find.byType(TextField).evaluate().isEmpty) {
+        await tester.tap(
+          find.byKey(const ValueKey('collapsed-composer-input')),
+        );
+        await tester.pumpAndSettle();
+      }
+      expect(tester.widget<TextField>(field).controller!.text, 'Sounds good');
+      tester.view.viewInsets = FakeViewPadding.zero;
+      await tester.pumpAndSettle();
+      expect(tester.element(find.byType(FrostedAppBar)), same(header));
+
+      final queue = find.byType(SoloFollowUps);
+      final store = ProviderScope.containerOf(
+        tester.element(queue),
+      ).read(soloQueueStore(tester.widget<SoloFollowUps>(queue).scope));
+      store.rows.add({
+        'text': 'Queued follow-up',
+        'agent': 'departed-agent',
+        'mentions': <String>[],
+        'media': <List<String>>[],
+      });
+      store.changed();
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Queued follow-up'));
+      await tester.pumpAndSettle();
+      await tester.enterText(field, 'Revised follow-up');
+      await tester.pumpAndSettle();
+      pressSend();
+      await tester.pumpAndSettle();
+      expect(picker, findsNothing);
+      expect(store.editing, isNull);
+      expect(store.rows.single['text'], 'Revised follow-up');
+      expect(store.rows.single['agent'], 'departed-agent');
+
+      for (final text in ['Second follow-up', 'Third follow-up']) {
+        store.rows.add({...store.rows.first, 'text': text});
+      }
+      store.changed();
+      await tester.pumpAndSettle();
+      final collapsed = find.byKey(const ValueKey('collapsed-composer-input'));
+      if (collapsed.evaluate().isNotEmpty) await tester.tap(collapsed);
+      await tester.pumpAndSettle();
+      await tester.enterText(field, 'Next message');
+      for (final height in [224.0, 273.0]) {
+        tester.view.viewInsets = FakeViewPadding(bottom: height);
+        await tester.pumpAndSettle();
+        final send = find.byTooltip('Send');
+        expect(tester.getRect(send).bottom, lessThanOrEqualTo(390 - height));
+        expect(send.hitTestable(), findsOneWidget);
+      }
+      pressSend();
+      await tester.pumpAndSettle();
+      expect(picker, findsOneWidget);
+    }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+
+    for (final (size, inset) in [
+      (const Size(667, 375), 0.0),
+      (const Size(800, 500), 200.0),
+      (const Size(1024, 596), 336.0),
+    ]) {
+      testWidgets('long landscape draft stays below the header at $size', (
+        tester,
+      ) async {
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.reset);
+        tester.view.physicalSize = size;
+        tester.view.viewInsets = FakeViewPadding(bottom: inset);
+        await tester.pumpWidget(_buildTestable(messages: []));
+        await tester.pumpAndSettle();
+        final collapsed = find.byKey(
+          const ValueKey('collapsed-composer-input'),
+        );
+        if (collapsed.evaluate().isNotEmpty) await tester.tap(collapsed);
+        await tester.pumpAndSettle();
+        await tester.enterText(
+          find.byType(TextField).first,
+          'long draft ' * 85,
+        );
+        await tester.pumpAndSettle();
+        final editor = find.byType(EditableText).first;
+        final header = find.byType(FrostedAppBar).last;
+        expect(
+          tester.getRect(editor).top,
+          greaterThanOrEqualTo(tester.getRect(header).bottom),
+        );
+        expect(find.byTooltip('Send').hitTestable(), findsOneWidget);
+      }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+    }
+
+    for (final host in ['channel', 'thread', 'forum']) {
+      testWidgets(
+        'landscape keyboard leaves the $host draft caret and Send reachable',
+        (tester) async {
+          tester.view.devicePixelRatio = 1;
+          tester.view.physicalSize = const Size(844, 390);
+          addTearDown(tester.view.reset);
+          final messages = [
+            _textMsg(
+              id: 'root',
+              pubkey: 'author',
+              content: 'Opening post',
+              createdAt: 1,
+            ),
+          ];
+          final timeline = formatTimeline(messages, currentPubkey: 'self');
+          await tester.pumpWidget(
+            _buildTestable(
+              messages: messages,
+              channel: host == 'forum'
+                  ? Channel.fromJson({
+                      ..._testChannel.toJson(),
+                      'channel_type': 'forum',
+                    })
+                  : null,
+              home: host == 'thread'
+                  ? ThreadDetailPage(
+                      threadHead: timeline.first,
+                      allMessages: timeline,
+                      channelId: _channelId,
+                      currentPubkey: null,
+                      isMember: true,
+                      isArchived: false,
+                    )
+                  : null,
+            ),
+          );
+          await tester.pumpAndSettle();
+          if (host == 'forum') {
+            await tester.tap(find.byTooltip('New post'));
+            await tester.pumpAndSettle();
+          }
+          await tester.tap(
+            find.byKey(const ValueKey('collapsed-composer-input')),
+          );
+          await tester.pumpAndSettle();
+          final header = tester.element(find.byType(FrostedAppBar).last);
+          final field = find.byType(TextField).first;
+          for (final withPhoto in [false, true]) {
+            if (withPhoto) {
+              tester
+                  .widget<TextField>(field)
+                  .contentInsertionConfiguration!
+                  .onContentInserted(
+                    KeyboardInsertedContent(
+                      mimeType: 'image/png',
+                      uri: 'content://clipboard/photo.png',
+                      data: _transparentPng,
+                    ),
+                  );
+              await tester.pumpAndSettle();
+              expect(find.byTooltip('Remove attachment'), findsOneWidget);
+            }
+            for (final inset in [210.0, 224.0, 273.0]) {
+              await tester.enterText(field, 'Sounds good');
+              tester.view.viewInsets = FakeViewPadding(bottom: inset);
+              await tester.pumpAndSettle();
+              expect(header.mounted, isTrue);
+              expect(
+                find.byType(FrostedAppBar).evaluate(),
+                isNot(contains(header)),
+              );
+              final editor = find.byType(EditableText).first;
+              await tester.tapAt(
+                tester.getRect(editor).centerLeft + const Offset(1, 0),
+              );
+              await tester.pumpAndSettle();
+              expect(
+                tester
+                    .widget<EditableText>(editor)
+                    .controller
+                    .selection
+                    .extentOffset,
+                0,
+              );
+              expect(find.byTooltip('Send').hitTestable(), findsOneWidget);
+            }
+          }
+          tester.view.viewInsets = FakeViewPadding.zero;
+          await tester.pumpAndSettle();
+          expect(find.byType(FrostedAppBar).evaluate(), contains(header));
+        },
+        variant: TargetPlatformVariant.only(TargetPlatform.iOS),
+      );
+    }
+
     testWidgets(
       'keeps the followed tail anchored through composer and keyboard resize',
       (tester) async {
@@ -7636,7 +8476,7 @@ void main() {
           closeTo(tester.getTopLeft(composerDock).dy, 1),
         );
 
-        await tester.tap(find.text('Message #general'));
+        await tester.tap(find.text('Message'));
         for (var frame = 0; frame < 15; frame += 1) {
           await tester.pump(const Duration(milliseconds: 16));
           expect(
@@ -7651,7 +8491,9 @@ void main() {
 
         expect(
           tester.getSize(composerDock).height,
-          greaterThan(compactDockHeight),
+          defaultTargetPlatform == TargetPlatform.iOS
+              ? greaterThan(compactDockHeight)
+              : equals(compactDockHeight),
         );
         expect(
           tester.getBottomLeft(latestMessage).dy,
@@ -7691,7 +8533,33 @@ void main() {
           find.byKey(const ValueKey('channel-jump-to-latest')),
           findsNothing,
         );
+        if (defaultTargetPlatform == TargetPlatform.iOS) {
+          final originalBottom = tester.getBottomLeft(latestMessage).dy;
+          await tester.tap(find.byTooltip('Add attachment'));
+          await tester.pump();
+          for (var frame = 0; frame < 14; frame++) {
+            await tester.pump(const Duration(milliseconds: 16));
+            expect(
+              tester.getBottomLeft(latestMessage).dy,
+              closeTo(originalBottom, 1),
+              reason:
+                  'Opening the native attachment menu must not shift the followed messages.',
+            );
+          }
+          await tester.tap(find.byType(TextField).first);
+          for (var frame = 0; frame < 14; frame++) {
+            await tester.pump(const Duration(milliseconds: 16));
+            expect(
+              tester.getBottomLeft(latestMessage).dy,
+              closeTo(originalBottom, 1),
+            );
+          }
+        }
       },
+      variant: TargetPlatformVariant({
+        TargetPlatform.android,
+        TargetPlatform.iOS,
+      }),
     );
 
     testWidgets(
@@ -7783,7 +8651,7 @@ void main() {
       );
       final composerDock = find.byKey(const ValueKey('channel-composer-dock'));
 
-      await tester.tap(find.text('Message #general'));
+      await tester.tap(find.text('Message'));
       await tester.pumpAndSettle();
 
       expect(
@@ -8295,7 +9163,7 @@ void main() {
           );
           await tester.pumpAndSettle();
 
-          await tester.tap(find.text('Message #general'));
+          await tester.tap(find.text('Message'));
           await tester.pump();
           tester.view.viewInsets = const FakeViewPadding(bottom: 300);
           await tester.pump();
@@ -8424,7 +9292,7 @@ void main() {
           final collapsedGap = latestGap();
           expect(collapsedGap, closeTo(Grid.xs, 0.5));
 
-          await tester.tap(find.text('Message #general'));
+          await tester.tap(find.text('Message'));
           await tester.pump();
           await tester.pump();
           tester.view.viewInsets = const FakeViewPadding(bottom: 300);
@@ -8520,6 +9388,7 @@ void main() {
           closeTo(
             frostedAppBarHeight(
                   tester.element(stickyHeader),
+                  bottomHeight: Grid.xxs,
                   titleContentHeight: tester
                       .widget<FrostedAppBar>(find.byType(FrostedAppBar).first)
                       .titleContentHeight,
@@ -8910,7 +9779,7 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.text('Alice'), findsOneWidget);
-      final createdAction = findRichText('created this channel');
+      final createdAction = findRichText('created this conversation');
       expect(createdAction, findsOneWidget);
       expect(
         find.descendant(
@@ -8932,7 +9801,7 @@ void main() {
       );
       final createdText = tester.widget<RichText>(createdAction);
       expect(
-        effectiveFontSizeForText(createdText.text, 'created this channel'),
+        effectiveFontSizeForText(createdText.text, 'created this conversation'),
         12,
       );
     });
@@ -9058,27 +9927,33 @@ void main() {
       );
     });
 
-    testWidgets('top action discovers a Huddle outside the timeline window', (
-      tester,
-    ) async {
-      final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
-      await tester.pumpWidget(
-        _buildTestable(
-          messages: const [],
-          huddleLifecycle: [
-            _huddleMsg(
-              id: 'off-window-huddle',
-              kind: EventKind.huddleStarted,
-              createdAt: now,
-            ),
-          ],
-        ),
-      );
-      await tester.pumpAndSettle();
+    testWidgets(
+      'settings action discovers a Huddle outside the timeline window',
+      (tester) async {
+        final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+        await tester.pumpWidget(
+          _buildTestable(
+            messages: const [],
+            huddleLifecycle: [
+              _huddleMsg(
+                id: 'off-window-huddle',
+                kind: EventKind.huddleStarted,
+                createdAt: now,
+              ),
+            ],
+          ),
+        );
+        await tester.pumpAndSettle();
 
-      expect(find.byTooltip('Open Huddle'), findsOneWidget);
-      expect(find.text('Huddle in progress'), findsNothing);
-    });
+        expect(find.byTooltip('Open Huddle'), findsNothing);
+        expect(find.text('Huddle in progress'), findsNothing);
+        await tester.tap(
+          find.byKey(const ValueKey('channel-header-settings-trigger')),
+        );
+        await tester.pumpAndSettle();
+        await _scrollDetailsTo(tester, find.text('Open Huddle'));
+      },
+    );
 
     testWidgets(
       'Huddle card shows participants and freezes elapsed time when ended',
@@ -9499,14 +10374,7 @@ void main() {
 
       expect(find.widgetWithText(FilledButton, 'Retry'), findsNothing);
       expect(find.widgetWithText(FilledButton, 'Start new'), findsOneWidget);
-      expect(find.byTooltip('Start Huddle'), findsOneWidget);
-      expect(
-        find.descendant(
-          of: find.byKey(const ValueKey('channel-huddle-button')),
-          matching: find.byIcon(BuzzIcons.headphones),
-        ),
-        findsOneWidget,
-      );
+      expect(find.byKey(const ValueKey('channel-huddle-button')), findsNothing);
       expect(find.byIcon(BuzzIcons.headphoneOff), findsNothing);
     });
 
@@ -9804,6 +10672,233 @@ void main() {
         expect(
           find.byKey(const ValueKey('huddle-avatar-image-agent')),
           findsNothing,
+        );
+        expect(
+          find.bySemanticsLabel('Pollen, preparing a response'),
+          findsOneWidget,
+        );
+      },
+    );
+
+    testWidgets(
+      'keeps a record-only Huddle agent in the roster without audio',
+      (tester) async {
+        // After relay PR #8494 an agent without NIP-OA joins with role
+        // `member`. After admission the roster shows audio peers plus agents,
+        // so a record-only agent that is not on audio must still appear.
+        final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+        final transport = _HuddleTestTransport(
+          peers: const {1: HuddlePeer(pubkey: 'self', peerIndex: 1, epoch: 0)},
+        );
+
+        await tester.pumpWidget(
+          _buildTestable(
+            messages: [
+              _huddleMsg(
+                id: 'record-only-quiet-agent-call',
+                kind: EventKind.huddleStarted,
+                pubkey: 'self',
+                createdAt: now,
+              ),
+            ],
+            users: const {
+              'agent': UserProfile(pubkey: 'agent', displayName: 'Pollen'),
+              'person': UserProfile(pubkey: 'person', displayName: 'Away'),
+              'self': UserProfile(pubkey: 'self', displayName: 'Self'),
+            },
+            huddleMembers: [
+              ChannelMember(
+                pubkey: 'agent',
+                role: 'member',
+                joinedAt: DateTime(2025),
+              ),
+              ChannelMember(
+                pubkey: 'person',
+                role: 'member',
+                joinedAt: DateTime(2025),
+              ),
+            ],
+            huddleRecordAgentPubkeys: const {'agent'},
+            relayConfigNotifier: _HuddleRelayConfigNotifier(),
+            huddleCurrentPubkey: 'self',
+            huddleMediaFactory: _HuddleTestMedia.new,
+            huddleTransportFactory: (_) => transport,
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.widgetWithText(FilledButton, 'Join'));
+        await tester.pumpAndSettle();
+
+        AvatarImage avatarIn(Finder owner) => tester.widget<AvatarImage>(
+          find.descendant(of: owner, matching: find.byType(AvatarImage)),
+        );
+        final agentAvatar = find.byKey(
+          const ValueKey('huddle-participant-avatar-agent'),
+        );
+        expect(agentAvatar, findsOneWidget);
+        // The record makes it an agent, so it renders as one too.
+        expect(avatarIn(agentAvatar).isAgent, isTrue);
+        expect(
+          avatarIn(
+            find.byKey(const ValueKey('huddle-participant-avatar-self')),
+          ).isAgent,
+          isFalse,
+        );
+        // A person who is not on audio is not in the roster after admission.
+        expect(
+          find.byKey(const ValueKey('huddle-participant-avatar-person')),
+          findsNothing,
+        );
+
+        await tester.tap(agentAvatar);
+        await tester.pumpAndSettle();
+        expect(
+          avatarIn(
+            find.byKey(
+              const ValueKey('huddle-participant-spotlight-avatar-agent'),
+            ),
+          ).isAgent,
+          isTrue,
+        );
+      },
+    );
+
+    testWidgets(
+      'keeps a record-only Huddle agent after minimize and a failed record read',
+      (tester) async {
+        // Minimizing pops the call page. The agents read before that must
+        // still apply when the call returns while records cannot be read.
+        final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+        final transport = _HuddleTestTransport(
+          peers: const {1: HuddlePeer(pubkey: 'self', peerIndex: 1, epoch: 0)},
+        );
+        var recordReadFails = false;
+
+        await tester.pumpWidget(
+          _buildTestable(
+            messages: [
+              _huddleMsg(
+                id: 'record-only-minimized-agent-call',
+                kind: EventKind.huddleStarted,
+                pubkey: 'self',
+                createdAt: now,
+              ),
+            ],
+            users: const {
+              'agent': UserProfile(pubkey: 'agent', displayName: 'Pollen'),
+              'self': UserProfile(pubkey: 'self', displayName: 'Self'),
+            },
+            huddleMembers: [
+              ChannelMember(
+                pubkey: 'agent',
+                role: 'member',
+                joinedAt: DateTime(2025),
+              ),
+            ],
+            readHuddleRecordAgentPubkeys: () {
+              if (recordReadFails) throw StateError('records not read');
+              return const {'agent'};
+            },
+            relayConfigNotifier: _HuddleRelayConfigNotifier(),
+            huddleCurrentPubkey: 'self',
+            huddleMediaFactory: _HuddleTestMedia.new,
+            huddleTransportFactory: (_) => transport,
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.widgetWithText(FilledButton, 'Join'));
+        await tester.pumpAndSettle();
+        final agentAvatar = find.byKey(
+          const ValueKey('huddle-participant-avatar-agent'),
+        );
+        expect(agentAvatar, findsOneWidget);
+
+        await tester.tap(find.byKey(const ValueKey('huddle-minimize')));
+        await tester.pumpAndSettle();
+        recordReadFails = true;
+        ProviderScope.containerOf(
+          tester.element(find.byType(MobileHuddleShell)),
+        ).invalidate(huddleManagedAgentRecordPubkeysProvider(_huddleChannelId));
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.byKey(const ValueKey('huddle-drawer-expand')));
+        await tester.pumpAndSettle();
+        expect(agentAvatar, findsOneWidget);
+        expect(
+          tester
+              .widget<AvatarImage>(
+                find.descendant(
+                  of: agentAvatar,
+                  matching: find.byType(AvatarImage),
+                ),
+              )
+              .isAgent,
+          isTrue,
+        );
+      },
+    );
+
+    testWidgets(
+      'shows preparing indicator for a Huddle agent known only by its record',
+      (tester) async {
+        // After relay PR #8494 an agent without NIP-OA joins with role
+        // `member`. A managed-agent record from a trusted author still makes
+        // it an agent in the Huddle.
+        final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+        final typing = _FakeTypingNotifier([
+          TypingEntry(
+            pubkey: 'agent',
+            expiresAtMs: DateTime.now().millisecondsSinceEpoch + 8000,
+          ),
+        ], channelId: _huddleChannelId);
+        final transport = _HuddleTestTransport(
+          peers: const {
+            1: HuddlePeer(pubkey: 'self', peerIndex: 1, epoch: 0),
+            2: HuddlePeer(pubkey: 'agent', peerIndex: 2, epoch: 0),
+          },
+        );
+
+        await tester.pumpWidget(
+          _buildTestable(
+            messages: [
+              _huddleMsg(
+                id: 'record-only-working-agent-call',
+                kind: EventKind.huddleStarted,
+                pubkey: 'self',
+                createdAt: now,
+              ),
+            ],
+            users: const {
+              'agent': UserProfile(pubkey: 'agent', displayName: 'Pollen'),
+              'self': UserProfile(pubkey: 'self', displayName: 'Self'),
+            },
+            huddleMembers: [
+              ChannelMember(
+                pubkey: 'agent',
+                role: 'member',
+                joinedAt: DateTime(2025),
+              ),
+            ],
+            huddleRecordAgentPubkeys: const {'agent'},
+            huddleTypingNotifier: typing,
+            relayConfigNotifier: _HuddleRelayConfigNotifier(),
+            huddleCurrentPubkey: 'self',
+            huddleMediaFactory: _HuddleTestMedia.new,
+            huddleTransportFactory: (_) => transport,
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.widgetWithText(FilledButton, 'Join'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 500));
+        await tester.pump(const Duration(milliseconds: 200));
+
+        expect(
+          find.byKey(const ValueKey('huddle-agent-preparing-response-agent')),
+          findsOneWidget,
         );
         expect(
           find.bySemanticsLabel('Pollen, preparing a response'),
@@ -11076,6 +12171,20 @@ void main() {
           ),
         );
         expect(membershipAgentRow, findsOneWidget);
+        // The `bot` role alone makes it an agent: no profile attestation or
+        // directory label is needed for the agent avatar.
+        AvatarImage rowAvatar(Finder row) => tester.widget<AvatarImage>(
+          find.descendant(of: row, matching: find.byType(AvatarImage)),
+        );
+        expect(rowAvatar(membershipAgentRow).isAgent, isTrue);
+        expect(
+          rowAvatar(
+            find.byKey(
+              const ValueKey('huddle-participant-roster-row-guest-23'),
+            ),
+          ).isAgent,
+          isFalse,
+        );
         await tester.tapAt(const Offset(8, 8));
         await tester.pumpAndSettle();
         expect(
@@ -11933,16 +13042,23 @@ void main() {
         );
         await tester.pumpAndSettle();
 
+        await tester.tap(
+          find.byKey(const ValueKey('channel-header-settings-trigger')),
+        );
+        await tester.pumpAndSettle();
+        await _scrollDetailsTo(tester, find.text('Start a huddle'));
         // A stray tap asks first; Cancel leaves no Huddle behind.
-        await tester.tap(find.byKey(const ValueKey('channel-huddle-button')));
+        final readsBeforeTap = relaySession.lifecycleReads;
+        await tester.tap(find.text('Start a huddle'));
         await tester.pumpAndSettle();
         expect(find.text('Start a Huddle?'), findsOneWidget);
+        expect(relaySession.lifecycleReads, readsBeforeTap);
         await tester.tap(find.widgetWithText(TextButton, 'Cancel'));
         await tester.pumpAndSettle();
         expect(find.text('Start a Huddle?'), findsNothing);
         expect(relaySession.huddleCreatePublishStarted.isCompleted, isFalse);
 
-        await tester.tap(find.byKey(const ValueKey('channel-huddle-button')));
+        await tester.tap(find.text('Start a huddle'));
         await tester.pumpAndSettle();
         await tester.tap(find.widgetWithText(FilledButton, 'Start Huddle'));
         await tester.pump();
@@ -13110,7 +14226,7 @@ void main() {
         find.byKey(const ValueKey('system-message-row-sys1')),
         findsNothing,
       );
-      expect(findRichText('joined the channel'), findsNothing);
+      expect(findRichText('joined the conversation'), findsNothing);
     });
 
     testWidgets('opens a profile sheet from a membership activity name', (
@@ -13647,7 +14763,7 @@ void main() {
       expect(find.text('Bob'), findsOneWidget);
       final addedAction = findRichText('added ');
       expect(addedAction, findsOneWidget);
-      expect(find.text('Alice added Bob to the channel'), findsNothing);
+      expect(find.text('Alice added Bob to the conversation'), findsNothing);
       expect(
         find.descendant(
           of: find.byKey(const ValueKey('channel-message-list')),
@@ -13671,7 +14787,7 @@ void main() {
       final actor = find.byKey(const ValueKey('system-message-author-alice'));
       final target = find.byKey(const ValueKey('system-message-author-bob'));
       expect(tester.getCenter(actor).dx, lessThan(tester.getCenter(target).dx));
-      expect(findRichText(' to the channel'), findsOneWidget);
+      expect(findRichText(' to the conversation'), findsOneWidget);
       await tester.tap(target);
       await tester.pumpAndSettle();
       expect(find.byType(UserProfileSheet), findsOneWidget);
@@ -13859,8 +14975,8 @@ void main() {
       for (final id in ['sys1', 'sys3', 'sys4', 'sys5', 'sys6']) {
         expect(find.byKey(ValueKey('system-message-row-$id')), findsNothing);
       }
-      expect(findRichText('joined the channel'), findsNothing);
-      expect(findRichText('left the channel'), findsNothing);
+      expect(findRichText('joined the conversation'), findsNothing);
+      expect(findRichText('left the conversation'), findsNothing);
       expect(findRichText(' were added · '), findsOneWidget);
       expect(findRichText(' was removed'), findsOneWidget);
       for (final name in ['bob', 'gina', '1 other']) {
@@ -13931,19 +15047,21 @@ void main() {
     testWidgets('pages past a newest page of only hidden notices', (
       tester,
     ) async {
+      final hiddenPage = [
+        for (var i = 0; i < 5; i++)
+          _systemMsg(
+            id: 'join$i',
+            payload: {
+              'type': 'member_joined',
+              'actor': 'user$i',
+              'target': 'user$i',
+            },
+            createdAt: 2000 + i,
+          ),
+      ];
       final messagesNotifier = _FakeMessagesNotifier(
-        [
-          for (var i = 0; i < 5; i++)
-            _systemMsg(
-              id: 'join$i',
-              payload: {
-                'type': 'member_joined',
-                'actor': 'user$i',
-                'target': 'user$i',
-              },
-              createdAt: 2000 + i,
-            ),
-        ],
+        [],
+        hasLoadedMessages: false,
         failOlderFetch: true,
         olderPages: [
           [
@@ -13961,11 +15079,19 @@ void main() {
         _buildTestable(
           messages: const [],
           messagesNotifier: messagesNotifier,
+          savedPreview: Future.value((
+            events: hiddenPage,
+            summaries: <String, ChannelWindowThreadSummary>{},
+          )),
           users: const {
             'alice': UserProfile(pubkey: 'alice', displayName: 'Alice'),
           },
         ),
       );
+      await tester.pumpAndSettle();
+      expect(messagesNotifier.fetchOlderCalls, 0);
+
+      messagesNotifier.setMessages(hiddenPage);
       await tester.pumpAndSettle();
 
       // A thrown fetch pauses paging once, without retrying on its own.
@@ -14218,7 +15344,7 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      expect(findRichText(' were added to the channel'), findsOneWidget);
+      expect(findRichText(' were added to the conversation'), findsOneWidget);
       expect(find.text('bob'), findsOneWidget);
       expect(find.text('dave'), findsOneWidget);
       expect(find.text('alice'), findsNothing);
@@ -14526,6 +15652,189 @@ void main() {
   });
 
   group('Edits', () {
+    testWidgets('an identity link pill names the key it opens', (tester) async {
+      // An edit carries no p tag, so the row resolves the keys its links
+      // name: a label written into the link can't pass Mallory off as Wes,
+      // and two edited namesakes keep their qualifiers.
+      final wes = '1' * 64;
+      final mallory = '2' * 64;
+      final scoutA = '3' * 64;
+      final scoutB = '4' * 64;
+      final unknown = '5' * 64;
+      final taggedUnknown = '6' * 64;
+      String link(String label, String key) =>
+          '[@$label](nostr:${fullNpub(key)})';
+      await tester.pumpWidget(
+        _buildTestable(
+          messages: [
+            _textMsg(
+              id: threadIdA,
+              pubkey: 'alice',
+              content: 'Draft',
+              createdAt: 1000,
+            ),
+            _edit(
+              id: 'linked-edit',
+              targetId: threadIdA,
+              content:
+                  'ok ${link('Wes', mallory)} '
+                  '${link('Scout', scoutA)} ${link('Scout', scoutB)} '
+                  '${link('Previous', unknown)}',
+              createdAt: 1100,
+            ),
+            // buzz-app writes a tagged mention as a link too.
+            _textMsg(
+              id: 'tagged-link',
+              pubkey: 'alice',
+              content: 'cc ${link('Tagged', taggedUnknown)}',
+              createdAt: 1200,
+              extraTags: [
+                ['p', taggedUnknown],
+              ],
+            ),
+          ],
+          users: {
+            'alice': const UserProfile(pubkey: 'alice', displayName: 'Alice'),
+            wes: UserProfile(pubkey: wes, displayName: 'Wes'),
+            mallory: UserProfile(pubkey: mallory, displayName: 'Mallory'),
+            scoutA: UserProfile(pubkey: scoutA, displayName: 'Scout'),
+            scoutB: UserProfile(pubkey: scoutB, displayName: 'Scout'),
+          },
+          members: [
+            for (final key in ['alice', wes, scoutA, scoutB])
+              ChannelMember(
+                pubkey: key,
+                role: 'member',
+                joinedAt: DateTime(2025),
+              ),
+          ],
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      final pills = tester
+          .widgetList<MessageMentionPill>(find.byType(MessageMentionPill))
+          .map((pill) => pill.label)
+          .toList();
+      // The newest row, the tagged link, draws first.
+      expect(pills, hasLength(5));
+      expect(pills[1], 'Mallory');
+      expect(pills.sublist(2, 4).toSet(), hasLength(2));
+      expect(pills.sublist(2, 4), everyElement(startsWith('Scout ')));
+      // A key with no name here, tagged or not, keeps the label written
+      // into its link.
+      expect([pills.first, pills.last], ['Tagged', 'Previous']);
+    });
+
+    testWidgets('an identity link pill catches up after restart and reconnect', (
+      tester,
+    ) async {
+      // Review of #9841: an untagged link must not keep a restored former
+      // name, must recover from an offline first lookup once the relay
+      // reconnects, and must not ask again for a key that has no profile.
+      final renamed = 'a' * 64;
+      final offline = 'b' * 64;
+      final nameless = 'c' * 64;
+      String link(String label, String key) =>
+          '[@$label](nostr:${fullNpub(key)})';
+      final config = _LinkedProfileConfig();
+      final storage = ProfileSnapshotStorage(_testPrefs);
+      final me = pubkeyFromNsec(config.build().nsec)!;
+      await storage.write(storage.capture(me, config.build().baseUrl), [
+        (
+          profile: UserProfile(pubkey: renamed, displayName: 'Old'),
+          createdAt: 1,
+          eventId: 'old',
+        ),
+      ]);
+      addTearDown(() => storage.remove(me, config.build().baseUrl));
+      final session = _LinkedProfileSession({renamed: 'New', offline: 'Back'})
+        ..offline = true;
+      await tester.pumpWidget(
+        _buildTestable(
+          messages: [
+            _textMsg(
+              id: 'links',
+              pubkey: 'alice',
+              content:
+                  'cc ${link('Renamed', renamed)} ${link('Written', offline)} '
+                  '${link('Nobody', nameless)}',
+              createdAt: 1000,
+            ),
+          ],
+          relayConfigNotifier: config,
+          relaySessionNotifier: session,
+          userCacheNotifier: UserCacheNotifier(),
+        ),
+      );
+      await tester.pumpAndSettle();
+      List<String> labels() => tester
+          .widgetList<MessageMentionPill>(find.byType(MessageMentionPill))
+          .map((pill) => pill.label)
+          .toList();
+      // Offline: the restored name and the written labels.
+      expect(labels(), ['Old', 'Written', 'Nobody']);
+      expect(session.requested, containsAll([renamed, offline, nameless]));
+
+      // The relay comes back: one retry resolves every link.
+      session
+        ..offline = false
+        ..requested.clear()
+        ..setConnectionStatus(SessionStatus.reconnecting);
+      await tester.pump();
+      session.setConnectionStatus(SessionStatus.connected);
+      await tester.pumpAndSettle();
+      expect(labels(), ['New', 'Back', 'Nobody']);
+      expect(session.requested, unorderedEquals([renamed, offline, nameless]));
+
+      // A key with no profile is not asked for again when a pill rebuilds
+      // or remounts, while a key that failed would be.
+      session.requested.clear();
+      final cache = ProviderScope.containerOf(
+        tester.element(find.byType(MessageMentionPill).first),
+      ).read(userCacheProvider.notifier);
+      expect(cache.needsLinkedLookup(nameless), isFalse);
+      cache.requestLinked([nameless, renamed]);
+      await tester.pumpAndSettle();
+      expect(session.requested, isEmpty);
+    });
+
+    testWidgets('a row loads only the identity links it draws as pills', (
+      tester,
+    ) async {
+      final drawn = '7' * 64;
+      final quoted = '8' * 64;
+      final commented = '9' * 64;
+      String link(String key) => '[@Name](nostr:${fullNpub(key)})';
+      final preloaded = <String>{};
+      await tester.pumpWidget(
+        _buildTestable(
+          messages: [
+            _textMsg(
+              id: 'links',
+              pubkey: 'alice',
+              content:
+                  'see ${link(drawn)}\n\n> ~~~\n> ${link(quoted)}\n> ~~~\n\n'
+                  '<!-- ${link(commented)} -->',
+              createdAt: 1000,
+            ),
+          ],
+          userCacheNotifier: _FakeUserCacheNotifier(
+            const {},
+            preload: (pubkeys) async {
+              preloaded.addAll(pubkeys);
+              return true;
+            },
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.byType(MessageMentionPill), findsOneWidget);
+      expect(preloaded, contains(drawn));
+      expect(preloaded, isNot(anyOf(contains(quoted), contains(commented))));
+    });
+
     testWidgets('edited messages show updated content and (edited) label', (
       tester,
     ) async {
@@ -14539,7 +15848,7 @@ void main() {
         // A grouped follow-up draws no author header, so the marker must
         // follow the body, not the header.
         _textMsg(
-          id: 'msg2',
+          id: threadIdMid,
           pubkey: 'alice',
           content: 'Draft',
           createdAt: 1010,
@@ -14556,9 +15865,14 @@ void main() {
           content: 'Edited text',
           createdAt: 1100,
         ),
-        _edit(id: 'edit2', targetId: 'msg2', content: 'Final', createdAt: 1110),
+        _edit(
+          id: 'edit2',
+          targetId: threadIdMid,
+          content: 'Final',
+          createdAt: 1110,
+        ),
         _textMsg(
-          id: 'reply1',
+          id: threadIdR1,
           pubkey: 'bob',
           content: 'Typo',
           createdAt: 1030,
@@ -14568,7 +15882,8 @@ void main() {
         ),
         _edit(
           id: 'edit3',
-          targetId: 'reply1',
+          pubkey: 'bob',
+          targetId: threadIdR1,
           content: 'Fixed',
           createdAt: 1120,
         ),
@@ -14628,9 +15943,14 @@ void main() {
 
     testWidgets('latest edit wins when multiple edits exist', (tester) async {
       final messages = [
-        _textMsg(id: 'msg1', pubkey: 'alice', content: 'V1', createdAt: 1000),
-        _edit(id: 'e1', targetId: 'msg1', content: 'V2', createdAt: 1100),
-        _edit(id: 'e2', targetId: 'msg1', content: 'V3', createdAt: 1200),
+        _textMsg(
+          id: threadIdA,
+          pubkey: 'alice',
+          content: 'V1',
+          createdAt: 1000,
+        ),
+        _edit(id: 'e1', targetId: threadIdA, content: 'V2', createdAt: 1100),
+        _edit(id: 'e2', targetId: threadIdA, content: 'V3', createdAt: 1200),
       ];
 
       await tester.pumpWidget(
@@ -14775,10 +16095,7 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
-    expect(
-      find.byKey(const ValueKey('me-chat-settings-button')),
-      findsOneWidget,
-    );
+    expect(find.byKey(const ValueKey('me-chat-settings-button')), findsNothing);
     await expectLater(
       tester
           .widget<ComposeBar>(find.byType(ComposeBar))
@@ -14927,7 +16244,12 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
-      await tester.tap(find.text('Message #general'));
+      await tester.tap(
+        find.descendant(
+          of: find.byType(ComposeBar),
+          matching: find.text('Message'),
+        ),
+      );
       await tester.pumpAndSettle();
       final editor = find.descendant(
         of: find.byType(ComposeBar),
@@ -14940,12 +16262,19 @@ void main() {
       ]) {
         await tester.enterText(editor, draft);
         await tester.pumpAndSettle();
-        await tester.tap(
-          find.descendant(
-            of: find.byType(ComposeBar),
-            matching: find.byIcon(BuzzIcons.arrowUp),
-          ),
-        );
+        if (defaultTargetPlatform == TargetPlatform.iOS) {
+          tester
+              .widget<IosGlassNavigationButton>(
+                find.byWidgetPredicate(
+                  (widget) =>
+                      widget is IosGlassNavigationButton &&
+                      widget.semanticLabel == 'Send',
+                ),
+              )
+              .onPressed!();
+        } else {
+          await tester.tap(find.byTooltip('Send'));
+        }
         await tester.pumpAndSettle();
         expect(tester.widget<TextField>(editor).controller!.text, isEmpty);
         expect(find.text('Not sent. Community changed.'), findsNothing);
@@ -15038,7 +16367,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(
         find.byKey(const ValueKey('me-chat-settings-button')),
-        findsOneWidget,
+        findsNothing,
       );
       expect(findRichText('Agent answer'), findsOneWidget);
       expect(find.byType(ThreadDetailPage), findsNothing);
@@ -15624,20 +16953,20 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.byType(TextField), findsNothing);
-      expect(find.byIcon(BuzzIcons.arrowUp).hitTestable(), findsOneWidget);
+      expect(find.byTooltip('Emoji').hitTestable(), findsOneWidget);
 
-      await tester.tap(find.text('Message #general'));
+      await tester.tap(find.text('Message'));
       await tester.pumpAndSettle();
 
       expect(find.byType(TextField), findsOneWidget);
-      expect(find.byIcon(BuzzIcons.arrowUp).hitTestable(), findsOneWidget);
+      expect(find.byTooltip('Emoji').hitTestable(), findsOneWidget);
     });
 
     testWidgets('shows hint text', (tester) async {
       await tester.pumpWidget(_buildTestable(messages: []));
       await tester.pumpAndSettle();
 
-      expect(find.text('Message #general'), findsOneWidget);
+      expect(find.text('Message'), findsOneWidget);
     });
   });
 
@@ -16133,61 +17462,61 @@ void main() {
       );
     }
 
-    testWidgets('native channel header preserves members settings and Huddle', (
-      tester,
-    ) async {
-      debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
-      addTearDown(() => debugDefaultTargetPlatformOverride = null);
-      await tester.pumpWidget(_buildTestable(messages: const []));
-      await tester.pumpAndSettle();
-      final view = tester.widget<UiKitView>(
-        find.byWidgetPredicate(
-          (widget) =>
-              widget is UiKitView &&
-              widget.viewType == 'buzz/ios_navigation_bar',
-        ),
-      );
-      final payload = view.creationParams! as Map<String, Object?>;
-      expect(payload['title'], 'general');
-      expect(payload['subtitle'], '');
-      expect(
-        payload['titleMaxWidth'],
-        closeTo(
-          tester.getSize(find.byKey(const ValueKey('composer-surface'))).width *
-              2 /
-              3,
-          0.5,
-        ),
-      );
-      expect(payload['titleEnabled'], isTrue);
-      final actions = payload['actions']! as List;
-      expect(actions, hasLength(1));
-      expect(actions.single, containsPair('label', 'Start Huddle'));
-      expect(actions.single, containsPair('enabled', true));
-      const channel = MethodChannel('buzz/ios_navigation_bar/97');
-      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-        channel,
-        (_) async => null,
-      );
-      addTearDown(
-        () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+    testWidgets(
+      'native channel header opens settings and leaves Huddle in the menu',
+      (tester) async {
+        debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+        addTearDown(() => debugDefaultTargetPlatformOverride = null);
+        await tester.pumpWidget(_buildTestable(messages: const []));
+        await tester.pumpAndSettle();
+        final view = tester.widget<UiKitView>(
+          find.byWidgetPredicate(
+            (widget) =>
+                widget is UiKitView &&
+                widget.viewType == 'buzz/ios_navigation_bar',
+          ),
+        );
+        final payload = view.creationParams! as Map<String, Object?>;
+        expect(payload['title'], 'general');
+        expect(payload['subtitle'], '');
+        expect(
+          payload['titleMaxWidth'],
+          closeTo(
+            tester
+                    .getSize(find.byKey(const ValueKey('composer-surface')))
+                    .width *
+                2 /
+                3,
+            0.5,
+          ),
+        );
+        expect(payload['titleEnabled'], isTrue);
+        expect(payload['actions'], isEmpty);
+        const channel = MethodChannel('buzz/ios_navigation_bar/97');
+        tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
           channel,
-          null,
-        ),
-      );
-      view.onPlatformViewCreated!(97);
-      await tester.pump();
-      await tester.binding.defaultBinaryMessenger.handlePlatformMessage(
-        channel.name,
-        channel.codec.encodeMethodCall(const MethodCall('action', 'title')),
-        (_) {},
-      );
-      await tester.pumpAndSettle();
-      expect(find.byType(ChannelDetailsPage), findsOneWidget);
-      expect(tester.takeException(), isNull);
-      await tester.pumpWidget(const SizedBox());
-      debugDefaultTargetPlatformOverride = null;
-    });
+          (_) async => null,
+        );
+        addTearDown(
+          () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+            channel,
+            null,
+          ),
+        );
+        view.onPlatformViewCreated!(97);
+        await tester.pump();
+        await tester.binding.defaultBinaryMessenger.handlePlatformMessage(
+          channel.name,
+          channel.codec.encodeMethodCall(const MethodCall('action', 'title')),
+          (_) {},
+        );
+        await tester.pumpAndSettle();
+        expect(find.byType(ChannelDetailsPage), findsOneWidget);
+        expect(tester.takeException(), isNull);
+        await tester.pumpWidget(const SizedBox());
+        debugDefaultTargetPlatformOverride = null;
+      },
+    );
 
     testWidgets(
       'keeps the native iOS glass header aligned at large text sizes',
@@ -16398,7 +17727,9 @@ void main() {
         expect(
           title.right,
           lessThanOrEqualTo(
-            tester.getRect(find.byTooltip('Start Huddle')).left,
+            isDm
+                ? tester.getRect(find.byTooltip('Start Huddle')).left
+                : tester.view.physicalSize.width / tester.view.devicePixelRatio,
           ),
         );
         expect(tester.takeException(), isNull);
@@ -16452,9 +17783,9 @@ void main() {
           findsOneWidget,
         );
         expect(find.text('General discussion'), findsOneWidget);
-        expect(find.text('5 members'), findsOneWidget);
+
         expect(find.text('Preferences'), findsNothing);
-        expect(find.text('Star'), findsOneWidget);
+        expect(find.text('5 members'), findsOneWidget);
         expect(find.text('Mute'), findsOneWidget);
         expect(find.text('Edit'), findsOneWidget);
         expect(find.text('Actions'), findsNothing);
@@ -16471,23 +17802,21 @@ void main() {
             .getRect(find.byKey(const ValueKey('channel-details-description')))
             .bottom;
         final firstActionTop = tester
-            .getRect(find.byKey(const ValueKey('channel-details-star-action')))
+            .getRect(find.byKey(const ValueKey('channel-details-read-action')))
             .top;
         expect(firstActionTop - descriptionBottom, closeTo(Grid.sm, 0.5));
         expect(
           tester
               .getSize(
-                find.byKey(const ValueKey('channel-details-star-action')),
+                find.byKey(const ValueKey('channel-details-read-action')),
               )
               .height,
           68 + (Grid.xxs * 2),
         );
 
-        final firstActionBottom = tester
-            .getRect(find.byKey(const ValueKey('channel-details-star-action')))
-            .bottom;
+        await _scrollDetailsTo(tester, find.text('5 members'));
         final membersLabelTop = tester.getRect(find.text('5 members')).top;
-        expect(membersLabelTop - firstActionBottom, closeTo(Grid.sm, 0.5));
+        expect(membersLabelTop, greaterThanOrEqualTo(0));
         expect(
           tester
               .widget<AppListCard>(
@@ -16538,27 +17867,34 @@ void main() {
       },
     );
 
-    testWidgets('shows lock icon for private channel', (tester) async {
-      final privateChannel = Channel(
-        id: _channelId,
-        name: 'secret',
-        channelType: 'stream',
-        visibility: 'private',
-        description: 'Private channel',
-        createdBy: 'abc',
-        createdAt: DateTime(2025),
-        memberCount: 3,
-        isMember: true,
-      );
+    testWidgets(
+      'Android private channel title announces privacy without a lock',
+      (tester) async {
+        final privateChannel = Channel(
+          id: _channelId,
+          name: 'secret',
+          channelType: 'stream',
+          visibility: 'private',
+          description: 'Private channel',
+          createdBy: 'abc',
+          createdAt: DateTime(2025),
+          memberCount: 3,
+          isMember: true,
+        );
 
-      await tester.pumpWidget(
-        _buildTestable(messages: [], channel: privateChannel),
-      );
-      await tester.pumpAndSettle();
+        await tester.pumpWidget(
+          _buildTestable(messages: [], channel: privateChannel),
+        );
+        await tester.pumpAndSettle();
 
-      expect(find.text('secret'), findsOneWidget);
-      expect(find.byIcon(BuzzIcons.lock), findsOneWidget);
-    });
+        expect(find.text('secret'), findsOneWidget);
+        expect(find.byIcon(BuzzIcons.lock), findsNothing);
+        expect(
+          find.bySemanticsLabel('secret, Private channel'),
+          findsOneWidget,
+        );
+      },
+    );
   });
 
   group('Error and loading states', () {
@@ -16690,10 +18026,10 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.text('Alice'), findsNWidgets(3));
-      expect(findRichText('created this channel'), findsOneWidget);
+      expect(findRichText('created this conversation'), findsOneWidget);
       expect(findRichText('Welcome everyone!'), findsOneWidget);
       expect(find.text('Bob'), findsNWidgets(2));
-      expect(findRichText(' to the channel'), findsOneWidget);
+      expect(findRichText(' to the conversation'), findsOneWidget);
       expect(findRichText('Thanks for the invite!'), findsOneWidget);
     });
   });
@@ -17956,6 +19292,19 @@ void main() {
       expect(find.byType(ThreadDetailPage), findsOneWidget);
       expect(find.byType(ChannelDetailPage), findsNothing);
       expect(relaySession.visibleChannels, [_testChannel.id]);
+      final navigator = Navigator.of(
+        tester.element(find.byType(ThreadDetailPage)),
+      );
+      unawaited(
+        navigator.push(
+          MaterialPageRoute<void>(builder: (_) => const Text('Covering page')),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(relaySession.visibleChannels, isEmpty);
+      navigator.pop();
+      await tester.pumpAndSettle();
+      expect(relaySession.visibleChannels, [_testChannel.id]);
 
       await tester.pageBack();
       await tester.pumpAndSettle();
@@ -17963,6 +19312,33 @@ void main() {
       expect(find.text('Open activity thread'), findsOneWidget);
       expect(find.byType(ChannelDetailPage), findsNothing);
       expect(relaySession.visibleChannels, isEmpty);
+    });
+
+    testWidgets('a covered page does not count as showing its chat', (
+      tester,
+    ) async {
+      final relaySession = _TrackingRelaySession();
+      await tester.pumpWidget(
+        _buildTestable(messages: const [], relaySessionNotifier: relaySession),
+      );
+      await tester.pumpAndSettle();
+      expect(relaySession.showsChannel(_testChannel.id), isTrue);
+
+      // Channel details or a DM opened from a profile cover the chat.
+      final navigator = Navigator.of(
+        tester.element(find.byType(ChannelDetailPage)),
+      );
+      unawaited(
+        navigator.push(
+          MaterialPageRoute<void>(builder: (_) => const Text('Covering page')),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(relaySession.showsChannel(_testChannel.id), isFalse);
+
+      navigator.pop();
+      await tester.pumpAndSettle();
+      expect(relaySession.showsChannel(_testChannel.id), isTrue);
     });
   });
 
@@ -18002,14 +19378,19 @@ void main() {
     // metadata when the relay shares it, and otherwise says why it can't.
     for (final (name, metaVisibility, fail, toast) in [
       ('unjoined open channel opens', 'public', false, null),
-      ('channel the relay withholds', null, false, 'Channel not found here'),
+      (
+        'channel the relay withholds',
+        null,
+        false,
+        'Conversation not found here',
+      ),
       (
         'private channel stays closed',
         'private',
         false,
-        'Channel not found here',
+        'Conversation not found here',
       ),
-      ('failed lookup', 'public', true, 'Could not open the channel'),
+      ('failed lookup', 'public', true, 'Could not open the conversation'),
     ]) {
       testWidgets('unlisted channel link: $name', (tester) async {
         final relay = _ChannelMetadataRelaySession(
@@ -18374,7 +19755,7 @@ void main() {
           const ValueKey('thread-message-timestamp-$threadIdThreadDashRoot'),
         ),
       );
-      expect(threadTimestamp.style?.fontSize, 11);
+      expect(threadTimestamp.style?.fontSize, 12);
       expect(
         find.descendant(
           of: find.byKey(
@@ -18598,6 +19979,8 @@ void main() {
       await tester.tap(find.text('Reply in thread…').hitTestable());
       await tester.pumpAndSettle();
 
+      await tester.enterText(find.byType(TextField), 'one\ntwo\nthree');
+      await tester.pumpAndSettle();
       expect(tester.getSize(dock).height, greaterThan(compactDockHeight));
       expect(latestReply, findsOneWidget);
       expect(
@@ -18889,7 +20272,7 @@ void main() {
               id: 'reply-$i',
               pubkey: 'bob',
               content: i == 29
-                  ? List.filled(31, 'Tall reply').join('\n')
+                  ? List.filled(27, 'Tall reply').join('\n')
                   : 'Reply $i',
               createdAt: 1100 + i,
               extraTags: const [
@@ -19255,7 +20638,7 @@ void main() {
               id: 'reply-$i',
               pubkey: 'bob',
               content: i == 29
-                  ? List.filled(14, 'Tall reply').join('\n')
+                  ? List.filled(12, 'Tall reply').join('\n')
                   : 'Reply $i',
               createdAt: 1100 + i,
               extraTags: const [
@@ -21883,6 +23266,9 @@ class _FakeThreadLocalRepliesNotifier extends ThreadLocalRepliesNotifier {
 class _FakeMessagesNotifier extends ChannelMessagesNotifier {
   List<NostrEvent> _messages;
   bool _hasLoadedMessages;
+  bool _historyCompleted;
+  @override
+  bool historyRefreshFailed = false;
   final List<List<NostrEvent>> _olderPages;
   bool failOlderFetch;
 
@@ -21906,6 +23292,7 @@ class _FakeMessagesNotifier extends ChannelMessagesNotifier {
     this.failOlderFetch = false,
     this.summaries = const {},
   }) : _hasLoadedMessages = hasLoadedMessages,
+       _historyCompleted = hasLoadedMessages,
        _olderPages = [...olderPages],
        super(channelId);
 
@@ -21913,7 +23300,16 @@ class _FakeMessagesNotifier extends ChannelMessagesNotifier {
   AsyncValue<List<NostrEvent>> build() => AsyncData(_messages);
 
   @override
+  void retryHistoryRefresh() {
+    historyRefreshFailed = false;
+    super.retryHistoryRefresh();
+  }
+
+  @override
   bool get hasLoadedMessages => _hasLoadedMessages;
+
+  @override
+  bool get hasLoadedHistory => _historyCompleted;
 
   @override
   Map<String, ChannelWindowThreadSummary> get threadSummaries => summaries;
@@ -21932,9 +23328,10 @@ class _FakeMessagesNotifier extends ChannelMessagesNotifier {
     return true;
   }
 
-  void setMessages(List<NostrEvent> messages) {
+  void setMessages(List<NostrEvent> messages, {bool historyCompleted = true}) {
     _messages = messages;
     _hasLoadedMessages = true;
+    _historyCompleted = historyCompleted;
     state = AsyncData(messages);
   }
 }
@@ -22053,6 +23450,7 @@ class _ReconnectingRelaySession extends RelaySessionNotifier {
   final huddleCreatePublishStarted = Completer<void>();
   final huddleEndPublishStarted = Completer<void>();
   final List<int> publishedKinds = [];
+  int lifecycleReads = 0;
 
   @override
   SessionState build() => SessionState(status: initialStatus);
@@ -22061,7 +23459,10 @@ class _ReconnectingRelaySession extends RelaySessionNotifier {
   Future<List<NostrEvent>> fetchHistory(
     NostrFilter filter, {
     Duration timeout = const Duration(seconds: 8),
-  }) async => [];
+  }) async {
+    if (filter.kinds.contains(EventKind.huddleStarted)) lifecycleReads++;
+    return [];
+  }
 
   @override
   Future<NostrEvent> publish(
@@ -22092,6 +23493,50 @@ class _ReconnectingRelaySession extends RelaySessionNotifier {
   void connect() {
     state = const SessionState(status: SessionStatus.connected);
   }
+}
+
+/// Serves kind:0 profiles for identity-link lookups, or fails them while
+/// [offline], recording each requested key.
+class _LinkedProfileSession extends _IdentityUpdateRelaySession {
+  _LinkedProfileSession(this.names);
+
+  final Map<String, String> names;
+  bool offline = false;
+  final List<String> requested = [];
+
+  @override
+  Future<List<NostrEvent>> fetchHistory(
+    NostrFilter filter, {
+    Duration timeout = const Duration(seconds: 8),
+  }) async {
+    if (filter.kinds.length != 1 || filter.kinds.single != 0) {
+      return super.fetchHistory(filter, timeout: timeout);
+    }
+    final authors = filter.authors ?? const <String>[];
+    requested.addAll(authors);
+    if (offline) throw StateError('offline');
+    return [
+      for (final key in authors)
+        if (names[key] case final name?)
+          NostrEvent(
+            id: 'profile-$key',
+            pubkey: key,
+            createdAt: 2,
+            kind: 0,
+            tags: const [],
+            content: jsonEncode({'name': name}),
+            sig: 'sig',
+          ),
+    ];
+  }
+}
+
+class _LinkedProfileConfig extends RelayConfigNotifier {
+  @override
+  RelayConfig build() => RelayConfig(
+    baseUrl: 'https://relay.example',
+    nsec: nostr.Nip19.encode(prefix: nostr.Nip19Prefix.nsec, data: '1' * 64),
+  );
 }
 
 class _IdentityUpdateRelaySession extends RelaySessionNotifier {
@@ -22372,6 +23817,17 @@ class _SynchronousReadStateNotifier extends ReadStateNotifier {
   void force(String contextId) =>
       _setForced({...state.forcedUnreadContexts, contextId: _channelId});
 
+  @override
+  bool markContextUnread(
+    String contextId, {
+    required String channelId,
+    String? threadRootId,
+    bool channelCatchUp = false,
+  }) {
+    force(contextId);
+    return true;
+  }
+
   void _setForced(Map<String, String> forced) => state = ReadStateState(
     isReady: state.isReady,
     pubkey: state.pubkey,
@@ -22556,6 +24012,9 @@ class _FakeUserCacheNotifier extends UserCacheNotifier {
 
   @override
   Future<bool> refresh(List<String> pubkeys) => preload(pubkeys);
+
+  @override
+  void requestLinked(Iterable<String> pubkeys) => preload(pubkeys.toList());
 
   void replace(UserProfile profile) {
     state = {...state, profile.pubkey.toLowerCase(): profile};

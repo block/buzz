@@ -16,6 +16,7 @@ import 'avatar_image.dart';
 import 'dm_header_portrait.dart';
 import 'dm_header_cluster.dart';
 import 'app_route_observer.dart';
+import 'bottom_up_page_route.dart';
 import 'ios_navigation_metrics.dart';
 export 'ios_navigation_metrics.dart';
 
@@ -141,6 +142,7 @@ class IosNavigationBar extends HookConsumerWidget {
     this.titleRefreshing = false,
     this.onTitlePressed,
     this.largeTitle = false,
+    this.externalExpandedTitle = false,
     this.alwaysFrosted = false,
     this.backdropOnly = false,
     this.standaloneControl = false,
@@ -149,6 +151,10 @@ class IosNavigationBar extends HookConsumerWidget {
     this.centerTitleInPane = false,
     this.titleInsets = EdgeInsets.zero,
     this.alignCollapsedTitleToLeading = false,
+    this.prefersSoftTopEdge = false,
+    this.leadingTitleRowTop,
+    this.compactTitleClearance,
+    this.leadingTitleTopPadding = 24,
     this.leading,
     this.actions = const [],
     this.onBack,
@@ -172,6 +178,7 @@ class IosNavigationBar extends HookConsumerWidget {
   final bool titleRefreshing;
   final VoidCallback? onTitlePressed;
   final bool largeTitle;
+  final bool externalExpandedTitle;
 
   /// Keeps the navigation backdrop visible before the first scroll update.
   final bool alwaysFrosted;
@@ -192,6 +199,12 @@ class IosNavigationBar extends HookConsumerWidget {
   /// Content-area insets for a title whose backdrop spans the whole window.
   final EdgeInsets titleInsets;
   final bool alignCollapsedTitleToLeading;
+  final bool prefersSoftTopEdge;
+  final double? leadingTitleRowTop;
+
+  /// Space Flutter's controls take at each side of the compact title row.
+  final double? compactTitleClearance;
+  final double leadingTitleTopPadding;
   final IosNavigationAction? leading;
   final List<IosNavigationAction> actions;
   final VoidCallback? onBack;
@@ -205,6 +218,18 @@ class IosNavigationBar extends HookConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final channel = useState<MethodChannel?>(null);
     final viewKey = useMemoized(GlobalKey.new);
+    final reportedSlot = useState<({int layout, Rect rect})?>(null);
+    final layoutCounter = useRef(0);
+    final portraitHeader = IosNavigationMetrics.of(context).portraitHeaderFor(
+      View.of(context).physicalSize / View.of(context).devicePixelRatio,
+    );
+    final inlinePortrait = portraitHeader != null && titleAvatars.isNotEmpty;
+    final portraitLayout = useMemoized(() => ++layoutCounter.value, [
+      inlinePortrait,
+      portraitHeader,
+    ]);
+    final slot = reportedSlot.value;
+    final portraitSlot = slot?.layout == portraitLayout ? slot?.rect : null;
     final latest = useRef(this)..value = this;
     final offset = IosNavigationScrollScope.maybeOf(context);
     final collapseRange = IosNavigationMetrics.of(context).largeTitleHeight;
@@ -355,6 +380,8 @@ class IosNavigationBar extends HookConsumerWidget {
     final portraitTopPadding = centerTitleInPane ? 12.0 : 0.0;
     final payload = <String, Object?>{
       'title': title,
+      'inlinePortrait': inlinePortrait,
+      'portraitLayout': portraitLayout,
       'titleMaxWidth': titleMaxWidth,
       'portraitTopPadding': portraitTopPadding,
       'titleHasAnimatedPortrait':
@@ -377,15 +404,20 @@ class IosNavigationBar extends HookConsumerWidget {
       'titleRefreshColor': ChatColors.of(context).outgoing.toARGB32(),
       'titleEnabled': onTitlePressed != null,
       'largeTitle': largeTitle,
+      'externalExpandedTitle': externalExpandedTitle,
       'alwaysFrosted': alwaysFrosted,
       'backdropOnly': backdropOnly,
       'standaloneControl': standaloneControl,
       'standaloneLargeTitle': standaloneLargeTitle,
-      'horizontalControls': horizontalControls,
+      'horizontalControls': horizontalControls || inlinePortrait,
       'centerTitleInPane': centerTitleInPane,
       'titleInsetLeft': titleInsets.left,
       'titleInsetRight': titleInsets.right,
       'alignCollapsedTitleToLeading': alignCollapsedTitleToLeading,
+      'prefersSoftTopEdge': prefersSoftTopEdge,
+      'leadingTitleRowTop': leadingTitleRowTop,
+      'compactTitleClearance': compactTitleClearance,
+      'leadingTitleTopPadding': leadingTitleTopPadding,
       'back': onBack != null,
       'leading': leading == null ? null : encodeAction(leading!, 'leading'),
       'actions': [
@@ -403,6 +435,33 @@ class IosNavigationBar extends HookConsumerWidget {
       final current = channel.value;
       if (current == null) return null;
       current.setMethodCallHandler((call) async {
+        if (call.method == 'portraitHeaderGeometry') {
+          if (context.mounted) {
+            IosNavigationMetrics.updatePortraitHeader(
+              context,
+              call.arguments as List<Object?>,
+            );
+          }
+          return;
+        }
+        if (call.method == 'portraitSlot') {
+          final v = (call.arguments as List).cast<num>();
+          if (v.length == 5 &&
+              v.every((n) => n.isFinite) &&
+              v[4] == layoutCounter.value &&
+              context.mounted) {
+            reportedSlot.value = (
+              layout: v[4].toInt(),
+              rect: Rect.fromLTWH(
+                v[0].toDouble(),
+                v[1].toDouble(),
+                v[2].toDouble(),
+                v[3].toDouble(),
+              ),
+            );
+          }
+          return;
+        }
         if (call.method == 'railGeometry') {
           if (context.mounted) {
             IosNavigationMetrics.updateRail(
@@ -475,7 +534,9 @@ class IosNavigationBar extends HookConsumerWidget {
           try {
             await current.invokeMethod<void>('configure', payload);
             if (!active) return;
-            if (latest.value.onReadyChanged != null) {
+            if (latest.value.onReadyChanged != null ||
+                latest.value.titleAvatars.isNotEmpty ||
+                latest.value.backdropOnly) {
               await current.invokeMethod<void>('prepareForReveal');
             }
             report(true);
@@ -534,6 +595,9 @@ class IosNavigationBar extends HookConsumerWidget {
       }
 
       void scheduleRestore() {
+        // The section sheet keeps Home visible at the same scroll depth. A
+        // second UIKit layout pass during its scrim fade disturbs the glass.
+        if (BottomUpPageRoute.hasRetainedControls(route)) return;
         // Restore at reveal and again after the covering route exits. Route
         // transforms can change UIKit's safe-area layout during transitions.
         // The initial didPopNext alone runs before that transform has settled.
@@ -560,7 +624,10 @@ class IosNavigationBar extends HookConsumerWidget {
     final nativeBar = UiKitView(
       key: viewKey,
       viewType: viewType,
-      creationParams: payload,
+      creationParams: {
+        ...payload,
+        if (largeTitle) 'initialScrollOffset': offset?.value ?? 0.0,
+      },
       creationParamsCodec: const StandardMessageCodec(),
       onPlatformViewCreated: (id) {
         channel.value = MethodChannel('$viewType/$id');
@@ -570,15 +637,20 @@ class IosNavigationBar extends HookConsumerWidget {
       fit: StackFit.expand,
       children: [
         nativeBar,
-        if (titleAvatars.isNotEmpty)
+        if (titleAvatars.isNotEmpty &&
+            (!inlinePortrait || portraitSlot != null))
           Positioned(
-            top:
-                MediaQuery.viewPaddingOf(context).top +
-                portraitTopPadding -
-                (payload['titleHasAnimatedPortrait'] == true ? 4 : 0),
-            left: 0,
-            right: 0,
-            child: Center(
+            top: inlinePortrait
+                ? portraitSlot!.top
+                : MediaQuery.viewPaddingOf(context).top +
+                      portraitTopPadding -
+                      (payload['titleHasAnimatedPortrait'] == true ? 4 : 0),
+            left: inlinePortrait ? portraitSlot!.left : titleInsets.left,
+            right: inlinePortrait ? null : titleInsets.right,
+            width: inlinePortrait ? portraitSlot!.width : null,
+            height: inlinePortrait ? portraitSlot!.height : 64,
+            child: FittedBox(
+              fit: BoxFit.scaleDown,
               child: ExcludeSemantics(
                 child: GestureDetector(
                   key: const ValueKey('navigation-header-avatar-settings'),
@@ -591,7 +663,7 @@ class IosNavigationBar extends HookConsumerWidget {
                       isAgent: titleAvatars[i].avatarIsAgent,
                       initial: titleAvatars[i].avatarInitial ?? '?',
                       size: size,
-                      standalone: titleAvatars.length == 1,
+                      standalone: titleAvatars.length == 1 && !inlinePortrait,
                     ),
                   ),
                 ),

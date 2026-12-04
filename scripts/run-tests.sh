@@ -98,6 +98,12 @@ run_unit_tests() {
   run_test_step "buzz-pubsub conn_control tests" \
     cargo test -p buzz-pubsub --lib conn_control::tests:: -- --nocapture
 
+  # Pub/sub keepalive against a scripted fake Redis (infra-free). Mirrors
+  # `just test-unit`.
+  run_test_step "buzz-pubsub keepalive tests" \
+    cargo test -p buzz-pubsub --lib -- --nocapture keepalive::tests:: subscriber::tests::keepalive:: \
+      cache_invalidation::tests::subscriber_drops_socket_when_pong_withheld
+
   # Shared Redis connection timeout bounds (loopback fake peers; infra-free).
   # Mirrors `just test-unit`.
   run_test_step "buzz-pubsub connection tests" \
@@ -108,6 +114,11 @@ run_unit_tests() {
   run_test_step "buzz-pubsub full-queue retain test" \
     cargo test -p buzz-pubsub --lib -- --exact --nocapture \
       tests::queue_full_retain_does_not_wait_and_schedules_reconciliation
+
+  # NIP-FI deny-store keys and `until` rounding (infra-free). Mirrors
+  # `just test-unit`.
+  run_test_step "buzz-pubsub NIP-FI deny store tests" \
+    cargo test -p buzz-pubsub --lib nip_fi_command_replay::tests:: -- --nocapture
 
   run_test_step "buzz-voice tests" \
     cargo test -p buzz-voice --lib -- --nocapture
@@ -162,6 +173,11 @@ run_unit_tests() {
   run_test_step "buzz-db source-policy tests" \
     cargo test -p buzz-db --test observability_source -- --nocapture
 
+  # Datastore span macro and its error-text privacy tests (no infra).
+  # Mirrors the nextest path in `just test-unit`.
+  run_test_step "buzz-datastore-tracing tests" \
+    cargo test -p buzz-datastore-tracing -- --nocapture
+
   # buzz-search unit tests (no infra); its Postgres suite runs in the
   # PostgreSQL lane.
   run_test_step "buzz-search unit tests" \
@@ -187,6 +203,9 @@ run_unit_tests() {
 
   run_test_step "buzz-admin user-deletion intake command tests" \
     cargo test -p buzz-admin user_deletions::tests -- --nocapture
+
+  run_test_step "buzz-admin deletion warning log subscriber test" \
+    cargo test -p buzz-admin tests::log_subscriber_writes_deletion_warnings_as_json -- --exact --nocapture
 
   # Multi-tenant conformance gate: independent replay checker + golden
   # fixtures (buzz-conformance). Pure in-process trace replay, no infra.
@@ -251,6 +270,9 @@ run_unit_tests() {
 
   run_test_step "buzz-relay storage snapshot tests" \
     cargo test -p buzz-relay --lib storage_sweep::tests:: -- --nocapture
+
+  run_test_step "buzz-relay command persistence span tests" \
+    cargo test -p buzz-relay --lib handlers::command_executor::span_tests:: -- --nocapture
 
   # Mirror the four audio/FI suites from `just test-unit`'s nextest expression.
   # These are infra-free (no DB, no Redis); the `#[ignore]`-gated DB witnesses
@@ -389,6 +411,9 @@ run_unit_tests() {
   run_test_step "buzz-relay readiness tests" \
     cargo test -p buzz-relay --lib readiness::tests:: -- --nocapture
 
+  run_test_step "buzz-relay thread-window error mapping tests" \
+    cargo test -p buzz-relay --lib api::bridge::thread_window::tests:: -- --nocapture
+
   run_test_step "buzz-relay accessible-channel cache tests" \
     cargo test -p buzz-relay --lib -- --exact --nocapture \
       state::tests::accessible_channel_invalidation_is_scoped_to_community \
@@ -422,7 +447,6 @@ run_unit_tests() {
       community_active::tests::invalidation_fences_an_in_flight_fill_and_its_waiters \
       community_active::tests::errors_are_not_cached \
       state::tests::concurrent_open_channel_misses_share_the_in_flight_read \
-      state::tests::a_member_read_that_straddles_an_invalidation_is_not_cached \
       state::tests::a_member_snapshot_ages_from_its_read_not_its_insert \
       state::tests::overlapping_member_reads_cache_the_first_to_finish \
       state::tests::an_open_read_that_straddles_an_invalidation_is_not_cached \
@@ -430,6 +454,9 @@ run_unit_tests() {
       tenant::tests::app_state_resolver_serves_fresh_cached_hosts_only \
       tenant::tests::an_overlong_host_fails_closed_before_the_resolver \
       state::tests::disconnect_drops_the_cached_restriction_row
+
+  run_test_step "buzz-relay member-channel invalidation route tests" \
+    cargo test -p buzz-relay --lib state::tests::member_channel_invalidation_tests:: -- --nocapture
 
   run_test_step "buzz-relay membership snapshot tests" \
     cargo test -p buzz-relay --lib membership_cache::tests:: -- --nocapture
@@ -572,15 +599,22 @@ run_unit_tests() {
   run_test_step "buzz-relay AUTH concurrency shed" \
     cargo test -p buzz-relay --lib handlers::auth::tests::auth_cap_sheds_a_verified_login_with_a_bare_close -- --exact --nocapture
 
+  run_test_step "buzz-relay store-call scope tests" \
+    cargo test -p buzz-relay --lib -- --exact --nocapture \
+      handlers::req::tests::channel_scoped_query_names_every_key_it_reads \
+      handlers::artifact_sync::tests::requests_use_the_narrowest_scope_for_their_channels \
+      state::tests::user_scope_keeps_the_pubkey_bytes_and_rejects_other_lengths
+
   run_test_step "buzz-relay mesh receive lifetime regression" \
     cargo test -p buzz-relay --lib mesh_boot::tests::demo_echo_retains_pending_receive_across_housekeeping_ticks -- --exact --nocapture
 
   run_test_step "buzz-relay boot lifecycle tests" \
     cargo test -p buzz-relay --test boot_lifecycle -- --nocapture
 
-  # Load generator unit tests are infra-free. Keep in step with `just test-unit`.
-  run_test_step "buzz-test-client loadgen unit tests" \
-    cargo test -p buzz-test-client --lib loadgen:: -- --nocapture
+  # Load generator and acceptance probe unit tests are infra-free. Keep in
+  # step with `just test-unit`.
+  run_test_step "buzz-test-client loadgen and acceptance unit tests" \
+    cargo test -p buzz-test-client --lib -- --nocapture loadgen:: acceptance::
 }
 
 # ---- DB / integration tests (infra required) --------------------------------

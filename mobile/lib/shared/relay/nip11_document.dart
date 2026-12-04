@@ -3,6 +3,8 @@ import 'dart:convert';
 
 import 'package:http/http.dart' as http;
 
+import '../http/app_http_client.dart';
+
 const _maxDocumentBytes = 256 * 1024;
 
 /// How long a NIP-11 read may take, headers and body together.
@@ -16,10 +18,16 @@ const nip11Deadline = Duration(seconds: 10);
 Future<Object?> fetchNip11Document(
   http.Client client,
   Uri uri, {
+  Future<void>? cancel,
   Duration deadline = nip11Deadline,
   bool followRedirects = true,
 }) async {
   final abort = Completer<void>();
+  void stop() {
+    if (!abort.isCompleted) abort.complete();
+  }
+
+  cancel?.then((_) => stop());
   final request = http.AbortableRequest('GET', uri, abortTrigger: abort.future)
     ..followRedirects = followRedirects
     ..headers['Accept'] = 'application/nostr+json';
@@ -43,6 +51,9 @@ Future<Object?> fetchNip11Document(
   try {
     final bytes = await read().timeout(deadline);
     return jsonDecode(utf8.decode(bytes));
+  } on TimeoutException {
+    noteHttpDeadline(request);
+    rethrow;
   } finally {
     if (!abort.isCompleted) abort.complete();
     unawaited(body?.cancel());

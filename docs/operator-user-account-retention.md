@@ -15,6 +15,7 @@ Do not infer permission to delete another person's data from a matching key.
 | Shared device registrations | Keep registrations used by other accounts. Delete only with proven exclusive ownership; preserve and report uncertain ownership. Relay identity keys and client installation strings do not establish gateway ownership. |
 | Shared signed membership lists | Rebuild current member/admin/metadata lists using the existing relay signer, atomically with each channel membership removal. Preserve superseded historical events and creator attribution. Never edit a signed payload in place. |
 | Multi-subject commands and membership notices | Preserve; attribution and historical-message removal remain separate. |
+| Pin and unpin commands | Content cleanup removes them. A command under an hour old keeps its event ID, timestamp, kind and channel, with no author, tags or signature, so that sending it again cannot repeat a pin. A running relay removes that record on its periodic maintenance tick once the command is an hour old. The relay-signed `message_pinned` notice of a pin stays, and names the member and the command ID. |
 | Deletion evidence and replay protection | Keep deletion requests, approvals, inventories, stage history, fences and replay watermarks. Watermark removal is not unfinished cleanup. |
 
 These are explicit retention exceptions, not assertions of anonymous data.
@@ -25,12 +26,12 @@ sessions need separate enforcement and verification.
 
 Profile rows, profile events, managed-agent definitions and archived identities
 belong to profile cleanup. Independent leftover-data verification and final
-coordinator wiring belong to the verifier change. The existing account command
-must keep reporting `account_erasure_complete: false` while those prerequisites
-and the remaining account work are incomplete.
+coordinator wiring belong to the verifier change. The account command reports completion for its supported scope.
 
-For supported selectors and runnable commands, see [offline account cleanup](operator-user-account-cleanup.md).
+For supported selectors and runnable commands, see [account cleanup](operator-user-account-cleanup.md).
 
-All deletion commands run offline with relay and external writers stopped.
+Never stop or restart a relay for user deletion, including rehearsals and production.
 Preview is read-only. A per-community invocation must not silently mutate
 deployment-global privileges or registrations.
+
+Shared canvas revision events (kind `40100`) retain their text and author public keys. The content result lists the count of retained revisions in `excluded_event_kinds` when present.

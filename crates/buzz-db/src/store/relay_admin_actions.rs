@@ -10,6 +10,7 @@
 //!
 //! Lane ownership: relay admin API (Duncan).
 
+use crate::Scope;
 use buzz_datastore_tracing::datastore_span;
 use chrono::{DateTime, Utc};
 use sqlx::{PgPool, Row as _};
@@ -777,6 +778,11 @@ pub async fn execute_kick_with_marker(
 ///
 /// The delete is idempotent: if the event is already deleted the marker is still
 /// committed (soft-delete is already-done = success).
+///
+/// A pinned target leaves its channel's NIP-PM pin list in the same
+/// transaction; the list is re-signed with `relay_signer`. Returns whether
+/// this call committed the marker, and the pin list it rewrote.
+#[allow(clippy::too_many_arguments)]
 pub async fn execute_delete_with_marker(
     pool: &PgPool,
     action_id: Uuid,
@@ -785,10 +791,11 @@ pub async fn execute_delete_with_marker(
     target_event_id: &[u8],
     parent_event_id: Option<&[u8]>,
     root_event_id: Option<&[u8]>,
-) -> Result<bool> {
+    relay_signer: &nostr::Keys,
+) -> Result<(bool, Option<buzz_core::StoredEvent>)> {
     let mut tx = crate::begin_community_event_write_transaction(
         pool,
-        community_id,
+        crate::WriteScope::Community(community_id),
         crate::observability::WriterOperation::EventWrite,
     )
     .await?;
@@ -811,7 +818,7 @@ pub async fn execute_delete_with_marker(
 
     if !owned {
         tx.rollback().await?;
-        return Ok(false);
+        return Ok((false, None));
     }
 
     // Acquire the action-row lock before evaluating the wall-clock expiry check.
@@ -839,8 +846,9 @@ pub async fn execute_delete_with_marker(
     // Canonical delete + thread_metadata counters, fenced by this transaction.
     // Counters move only when the row transitions to deleted, so a second
     // action against an already-deleted target leaves them unchanged.
+    let mut message = None;
     if let Some((_, created_at)) = target {
-        crate::event::soft_delete_event_and_update_thread_in_tx(
+        let (_, channel_id) = crate::event::soft_delete_event_and_update_thread_in_tx(
             &mut tx,
             target_event_id,
             Some(created_at),
@@ -848,7 +856,11 @@ pub async fn execute_delete_with_marker(
             root_event_id,
         )
         .await?;
+        message = channel_id.map(|channel_id| (channel_id, target_event_id));
     }
+    let pin_list = crate::pins::unpin_deleted_messages(&mut tx, message.as_slice(), relay_signer)
+        .await?
+        .pop();
 
     let marker = sqlx::query(
         r#"
@@ -868,11 +880,11 @@ pub async fn execute_delete_with_marker(
 
     if marker.rows_affected() == 0 {
         tx.rollback().await?;
-        return Ok(false);
+        return Ok((false, None));
     }
 
     tx.commit().await?;
-    Ok(true)
+    Ok((true, pin_list))
 }
 
 /// Commit the core mutation step and advance the step_marker to
@@ -1990,13 +2002,25 @@ fn row_to_outbox_claimed(row: sqlx::postgres::PgRow) -> Result<OutboxRecord> {
     })
 }
 
+/// Check that `scope` is the home of the community `input` names.
+fn direct_action_scope(scope: &Scope, input: &DirectActionInput<'_>) -> Result<()> {
+    if scope.home_key()? != input.community_id {
+        return Err(crate::DbError::InvalidData(
+            "direct action community does not match its scope".into(),
+        ));
+    }
+    Ok(())
+}
+
 impl crate::Db {
     /// Atomic decision-only report closure: CAS open→terminal + audit row in one transaction.
+    ///
+    /// Scope: [`Scope::Home`].
     #[allow(clippy::too_many_arguments)]
     #[datastore_span(name = "resolve_report_decision_atomic", system = "postgresql")]
     pub async fn resolve_report_decision_atomic(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         report_id: uuid::Uuid,
         terminal_status: &str,
         audit_action: &str,
@@ -2007,6 +2031,7 @@ impl crate::Db {
         channel_id: Option<uuid::Uuid>,
         reason: Option<&str>,
     ) -> Result<bool> {
+        let community_id = scope.home_key()?;
         resolve_report_decision_atomic(
             &self.pool,
             community_id,
@@ -2024,11 +2049,13 @@ impl crate::Db {
     }
 
     /// Attempt to claim a report for HTTP enforcement (CAS open → processing).
+    ///
+    /// Scope: [`Scope::Home`].
     #[allow(clippy::too_many_arguments)]
     #[datastore_span(name = "claim_report_for_enforcement", system = "postgresql")]
     pub async fn claim_report_for_enforcement(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         report_id: uuid::Uuid,
         request_id: uuid::Uuid,
         actor_pubkey: &[u8],
@@ -2042,6 +2069,7 @@ impl crate::Db {
         target_event_id: Option<&[u8]>,
         channel_id: Option<uuid::Uuid>,
     ) -> Result<ClaimResult> {
+        let community_id = scope.home_key()?;
         claim_report(
             &self.pool,
             community_id,
@@ -2062,51 +2090,81 @@ impl crate::Db {
     }
 
     /// Accept a report-less direct action (see [`claim_direct_action`]).
+    ///
+    /// Scope: [`Scope::Home`], for the same community as `input.community_id`.
     #[datastore_span(name = "claim_direct_action", system = "postgresql")]
-    pub async fn claim_direct_action(&self, input: &DirectActionInput<'_>) -> Result<DirectClaim> {
+    pub async fn claim_direct_action(
+        &self,
+        scope: Scope,
+        input: &DirectActionInput<'_>,
+    ) -> Result<DirectClaim> {
+        direct_action_scope(&scope, input)?;
         claim_direct_action(&self.pool, input).await
     }
 
     /// Look up a report action by its idempotency key (see [`get_action_by_request`]).
+    ///
+    /// Scope: [`Scope::Home`].
     #[datastore_span(name = "get_action_by_request", system = "postgresql")]
     pub async fn get_action_by_request(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         report_id: uuid::Uuid,
         request_id: uuid::Uuid,
     ) -> Result<Option<AdminActionRecord>> {
+        let community_id = scope.home_key()?;
         get_action_by_request(&self.pool, community_id, report_id, request_id).await
     }
 
     /// Look up an accepted direct action (see [`find_direct_action`]).
+    ///
+    /// Scope: [`Scope::Home`], for the same community as `input.community_id`.
     #[datastore_span(name = "find_direct_action", system = "postgresql")]
     pub async fn find_direct_action(
         &self,
+        scope: Scope,
         input: &DirectActionInput<'_>,
     ) -> Result<Option<DirectClaim>> {
+        direct_action_scope(&scope, input)?;
         find_direct_action(&self.pool, input).await
     }
 
     /// Advance an action from 'pending' to 'enforcing'.
+    ///
+    /// Scope: [`Scope::Fleet`].
     #[datastore_span(name = "begin_enforcing_action", system = "postgresql")]
-    pub async fn begin_enforcing_action(&self, action_id: uuid::Uuid) -> Result<bool> {
+    pub async fn begin_enforcing_action(
+        &self,
+        scope: Scope,
+        action_id: uuid::Uuid,
+    ) -> Result<bool> {
+        scope.fleet_key()?;
         begin_enforcing(&self.pool, action_id).await
     }
 
     /// Commit the core mutation step (advance step_marker to 'mutation_committed').
+    ///
+    /// Scope: [`Scope::Fleet`].
     #[datastore_span(name = "commit_action_mutation_step", system = "postgresql")]
-    pub async fn commit_action_mutation_step(&self, action_id: uuid::Uuid) -> Result<bool> {
+    pub async fn commit_action_mutation_step(
+        &self,
+        scope: Scope,
+        action_id: uuid::Uuid,
+    ) -> Result<bool> {
+        scope.fleet_key()?;
         commit_mutation_step(&self.pool, action_id).await
     }
 
     /// Finalize enforcement: action → succeeded, report → terminal status,
     /// and enqueue outbox delivery rows atomically.
+    ///
+    /// Scope: [`Scope::Home`].
     #[allow(clippy::too_many_arguments)]
     #[datastore_span(name = "finalize_action_success", system = "postgresql")]
     pub async fn finalize_action_success(
         &self,
+        scope: Scope,
         action_id: uuid::Uuid,
-        community_id: CommunityId,
         report_id: Option<uuid::Uuid>,
         terminal_status: &str,
         actor_pubkey: &[u8],
@@ -2117,6 +2175,7 @@ impl crate::Db {
         reason: Option<&str>,
         timeout_until: Option<chrono::DateTime<chrono::Utc>>,
     ) -> Result<bool> {
+        let community_id = scope.home_key()?;
         finalize_success(
             &self.pool,
             action_id,
@@ -2136,16 +2195,19 @@ impl crate::Db {
 
     /// Atomically execute a ban mutation and commit the step marker.
     /// Returns `true` if this driver committed the marker, `false` if already marked or lease lost.
+    ///
+    /// Scope: [`Scope::Home`].
     #[datastore_span(name = "execute_ban_with_marker", system = "postgresql")]
     pub async fn execute_ban_with_marker(
         &self,
+        scope: Scope,
         action_id: uuid::Uuid,
         lease_token: uuid::Uuid,
-        community_id: CommunityId,
         target_pubkey: &[u8],
         actor_pubkey: &[u8],
         reason: Option<&str>,
     ) -> Result<bool> {
+        let community_id = scope.home_key()?;
         execute_ban_with_marker(
             &self.pool,
             action_id,
@@ -2160,18 +2222,21 @@ impl crate::Db {
 
     /// Atomically execute a timeout mutation and commit the step marker.
     /// Returns `true` if this driver committed the marker, `false` if already marked or lease lost.
+    ///
+    /// Scope: [`Scope::Home`].
     #[allow(clippy::too_many_arguments)]
     #[datastore_span(name = "execute_timeout_with_marker", system = "postgresql")]
     pub async fn execute_timeout_with_marker(
         &self,
+        scope: Scope,
         action_id: uuid::Uuid,
         lease_token: uuid::Uuid,
-        community_id: CommunityId,
         target_pubkey: &[u8],
         actor_pubkey: &[u8],
         until: chrono::DateTime<chrono::Utc>,
         reason: Option<&str>,
     ) -> Result<bool> {
+        let community_id = scope.home_key()?;
         execute_timeout_with_marker(
             &self.pool,
             action_id,
@@ -2188,16 +2253,19 @@ impl crate::Db {
     /// Atomically execute a kick mutation and commit the step marker.
     /// Returns `Removed` (member was present), `AlreadyGone` (absent before this action),
     /// or `AlreadyMarked` (marker already committed by another driver or lease lost).
+    ///
+    /// Scope: [`Scope::Channel`]. It also advances the action's marker row,
+    /// which is a community row ([`Scope::Home`]).
     #[datastore_span(name = "execute_kick_with_marker", system = "postgresql")]
     pub async fn execute_kick_with_marker(
         &self,
+        scope: Scope,
         action_id: uuid::Uuid,
         lease_token: uuid::Uuid,
-        community_id: CommunityId,
-        channel_id: uuid::Uuid,
         target_pubkey: &[u8],
         actor_pubkey: &[u8],
     ) -> Result<KickWithMarkerResult> {
+        let (community_id, channel_id) = scope.channel_key()?;
         execute_kick_with_marker(
             &self.pool,
             action_id,
@@ -2211,17 +2279,26 @@ impl crate::Db {
     }
 
     /// Atomically execute a soft-delete mutation and commit the step marker.
-    /// Returns `true` if this driver committed the marker, `false` if already marked or lease lost.
+    /// Returns `true` if this driver committed the marker, `false` if already marked or lease lost,
+    /// and the NIP-PM pin list the delete rewrote.
+    ///
+    /// Scope: [`Scope::Community`]. It soft-deletes the target event by id and
+    /// updates its thread counters and pin list, in whatever channel the
+    /// target is. A cross-scope write: it also commits the admin action's step
+    /// marker, a community row ([`Scope::Home`]).
     #[datastore_span(name = "execute_delete_with_marker", system = "postgresql")]
+    #[allow(clippy::too_many_arguments)]
     pub async fn execute_delete_with_marker(
         &self,
+        scope: Scope,
         action_id: uuid::Uuid,
         lease_token: uuid::Uuid,
-        community_id: CommunityId,
         target_event_id: &[u8],
         parent_event_id: Option<&[u8]>,
         root_event_id: Option<&[u8]>,
-    ) -> Result<bool> {
+        relay_signer: &nostr::Keys,
+    ) -> Result<(bool, Option<buzz_core::StoredEvent>)> {
+        let community_id = scope.whole_community_key()?;
         execute_delete_with_marker(
             &self.pool,
             action_id,
@@ -2230,77 +2307,100 @@ impl crate::Db {
             target_event_id,
             parent_event_id,
             root_event_id,
+            relay_signer,
         )
         .await
     }
 
     /// Acquire the action mutation lease (prevents concurrent double-mutation).
+    ///
+    /// Scope: [`Scope::Fleet`].
     #[datastore_span(name = "acquire_admin_action_lease", system = "postgresql")]
     pub async fn acquire_admin_action_lease(
         &self,
+        scope: Scope,
         action_id: uuid::Uuid,
         lease_until: chrono::DateTime<chrono::Utc>,
     ) -> Result<LeaseResult> {
+        scope.fleet_key()?;
         acquire_action_lease(&self.pool, action_id, lease_until).await
     }
 
     /// Release the action mutation lease. No-op if caller no longer holds the token.
+    ///
+    /// Scope: [`Scope::Fleet`].
     #[datastore_span(name = "release_admin_action_lease", system = "postgresql")]
     pub async fn release_admin_action_lease(
         &self,
+        scope: Scope,
         action_id: uuid::Uuid,
         lease_token: uuid::Uuid,
     ) -> Result<()> {
+        scope.fleet_key()?;
         release_action_lease(&self.pool, action_id, lease_token).await
     }
 
     /// Claim a batch of stranded `relay_admin_actions` for the action recovery worker.
+    ///
+    /// Scope: [`Scope::Fleet`].
     #[datastore_span(name = "claim_stranded_admin_action_batch", system = "postgresql")]
     pub async fn claim_stranded_admin_action_batch(
         &self,
+        scope: Scope,
         worker_id: &str,
         lease_until: chrono::DateTime<chrono::Utc>,
         batch_size: i64,
     ) -> Result<Vec<StrandedActionClaim>> {
+        scope.fleet_key()?;
         claim_stranded_action_batch(&self.pool, worker_id, lease_until, batch_size).await
     }
 
     /// Record a pre-mutation enforcement failure (keeps report in 'processing').
+    ///
+    /// Scope: [`Scope::Fleet`].
     #[datastore_span(name = "record_action_failure", system = "postgresql")]
     pub async fn record_action_failure(
         &self,
+        scope: Scope,
         action_id: uuid::Uuid,
         lease_token: uuid::Uuid,
         error: &str,
     ) -> Result<bool> {
+        scope.fleet_key()?;
         record_failure(&self.pool, action_id, lease_token, error).await
     }
 
     /// Cancel a pre-mutation failed action (returns report to 'open'),
     /// attributing the cancel to `cancelled_by`.
+    ///
+    /// Scope: [`Scope::Home`].
     #[datastore_span(name = "cancel_admin_action", system = "postgresql")]
     pub async fn cancel_admin_action(
         &self,
+        scope: Scope,
         action_id: uuid::Uuid,
-        community_id: CommunityId,
         report_id: uuid::Uuid,
         cancelled_by: &[u8],
     ) -> Result<bool> {
+        let community_id = scope.home_key()?;
         cancel_action(&self.pool, action_id, community_id, report_id, cancelled_by).await
     }
 
     /// Reopen a terminal report (resolved|dismissed|escalated → open) with a
     /// durable `reopen` audit row, keyed idempotent on `request_id`.
+    ///
+    /// Scope: [`Scope::Home`].
     #[datastore_span(name = "reopen_report", system = "postgresql")]
     pub async fn reopen_report(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         report_id: uuid::Uuid,
         request_id: uuid::Uuid,
         actor_pubkey: &[u8],
         actor_role: &str,
         reason: Option<&str>,
     ) -> Result<ReopenResult> {
+        let community_id = scope.home_key()?;
         reopen_report(
             &self.pool,
             community_id,
@@ -2314,78 +2414,104 @@ impl crate::Db {
     }
 
     /// Fetch an action record by ID.
+    ///
+    /// Scope: [`Scope::Fleet`].
     #[datastore_span(name = "get_admin_action", system = "postgresql")]
     pub async fn get_admin_action(
         &self,
+        scope: Scope,
         action_id: uuid::Uuid,
     ) -> Result<Option<AdminActionRecord>> {
+        scope.fleet_key()?;
         get_action(&self.pool, action_id).await
     }
 
     /// Enqueue an outbox artifact/notice delivery command.
+    ///
+    /// Scope: [`Scope::Fleet`].
     #[datastore_span(name = "enqueue_admin_outbox", system = "postgresql")]
     pub async fn enqueue_admin_outbox(
         &self,
+        scope: Scope,
         action_id: uuid::Uuid,
         task_type: &str,
         payload: serde_json::Value,
         dedup_key: &str,
     ) -> Result<()> {
+        scope.fleet_key()?;
         enqueue_outbox(&self.pool, action_id, task_type, payload, dedup_key).await
     }
 
     /// Mark an outbox record as delivered, fenced by the claim token.
     /// Returns `true` if updated, `false` if ownership was already lost.
+    ///
+    /// Scope: [`Scope::Fleet`].
     #[datastore_span(name = "mark_admin_outbox_delivered", system = "postgresql")]
     pub async fn mark_admin_outbox_delivered(
         &self,
+        scope: Scope,
         outbox_id: uuid::Uuid,
         claim_token: uuid::Uuid,
     ) -> Result<bool> {
+        scope.fleet_key()?;
         mark_outbox_delivered(&self.pool, outbox_id, claim_token).await
     }
 
     /// Mark an outbox record as failed, fenced by the claim token.
     /// Returns `true` if updated, `false` if ownership was already lost.
+    ///
+    /// Scope: [`Scope::Fleet`].
     #[datastore_span(name = "fail_admin_outbox_row", system = "postgresql")]
     pub async fn fail_admin_outbox_row(
         &self,
+        scope: Scope,
         outbox_id: uuid::Uuid,
         claim_token: uuid::Uuid,
         error: &str,
     ) -> Result<bool> {
+        scope.fleet_key()?;
         fail_outbox_row(&self.pool, outbox_id, claim_token, error).await
     }
 
     /// Claim a batch of pending outbox rows for the given worker pod.
+    ///
+    /// Scope: [`Scope::Fleet`].
     #[datastore_span(name = "claim_pending_admin_outbox_batch", system = "postgresql")]
     pub async fn claim_pending_admin_outbox_batch(
         &self,
+        scope: Scope,
         worker_id: &str,
         lease_until: chrono::DateTime<chrono::Utc>,
         batch_size: i64,
     ) -> Result<Vec<OutboxRecord>> {
+        scope.fleet_key()?;
         claim_pending_outbox_batch(&self.pool, worker_id, lease_until, batch_size).await
     }
 
     /// List pending outbox records for an action.
+    ///
+    /// Scope: [`Scope::Fleet`].
     #[datastore_span(name = "list_pending_admin_outbox", system = "postgresql")]
     pub async fn list_pending_admin_outbox(
         &self,
+        scope: Scope,
         action_id: uuid::Uuid,
     ) -> Result<Vec<OutboxRecord>> {
+        scope.fleet_key()?;
         list_pending_outbox(&self.pool, action_id).await
     }
 
     /// Deployment-authority kick: remove a member without requiring tenant owner/admin actor.
+    ///
+    /// Scope: [`Scope::Channel`].
     #[datastore_span(name = "deploy_kick_member", system = "postgresql")]
     pub async fn deploy_kick_member(
         &self,
-        community_id: CommunityId,
-        channel_id: uuid::Uuid,
+        scope: Scope,
         target_pubkey: &[u8],
         actor_pubkey: &[u8],
     ) -> Result<KickResult> {
+        let (community_id, channel_id) = scope.channel_key()?;
         deploy_kick_member(
             &self.pool,
             community_id,
@@ -2397,8 +2523,16 @@ impl crate::Db {
     }
 
     /// Update product_feedback status (operator-managed lifecycle).
+    ///
+    /// Scope: [`Scope::Fleet`].
     #[datastore_span(name = "update_feedback_status", system = "postgresql")]
-    pub async fn update_feedback_status(&self, id: uuid::Uuid, status: &str) -> Result<bool> {
+    pub async fn update_feedback_status(
+        &self,
+        scope: Scope,
+        id: uuid::Uuid,
+        status: &str,
+    ) -> Result<bool> {
+        scope.fleet_key()?;
         update_feedback_status(&self.pool, id, status).await
     }
 }
@@ -2406,6 +2540,7 @@ impl crate::Db {
 #[cfg(test)]
 mod postgres_tests {
     use super::*;
+    use crate::Scope;
 
     use sqlx::PgPool;
     use uuid::Uuid;
@@ -3385,9 +3520,11 @@ mod postgres_tests {
                 &nested,
                 Some(&reply),
                 Some(&root),
+                &nostr::Keys::generate(),
             )
             .await
-            .expect("delete");
+            .expect("delete")
+            .0;
             assert!(committed, "each action commits its own marker");
             assert_eq!(
                 counts(&pool, cid, &reply).await,
@@ -3420,9 +3557,11 @@ mod postgres_tests {
             &nested,
             Some(&reply),
             Some(&root),
+            &nostr::Keys::generate(),
         )
         .await
-        .expect("delete");
+        .expect("delete")
+        .0;
         assert!(!committed, "expired lease must not commit");
 
         let deleted: bool = sqlx::query_scalar(
@@ -3487,6 +3626,7 @@ mod postgres_tests {
                 &nr,
                 Some(&pr),
                 Some(&rr),
+                &nostr::Keys::generate(),
             )
             .await
         });
@@ -3555,7 +3695,7 @@ mod postgres_tests {
         // Release the event row without writing a new version.
         locker.rollback().await.expect("release event-row lock");
 
-        let committed = worker.await.expect("worker join").expect("worker result");
+        let committed = worker.await.expect("worker join").expect("worker result").0;
 
         let deleted: bool = sqlx::query_scalar(
             "SELECT deleted_at IS NOT NULL FROM events WHERE community_id = $1 AND id = $2",
@@ -3639,6 +3779,7 @@ mod postgres_tests {
                 &nr,
                 Some(&pr),
                 Some(&rr),
+                &nostr::Keys::generate(),
             )
             .await
         });
@@ -3706,7 +3847,7 @@ mod postgres_tests {
         // Release the row lock without writing a new tuple version.
         locker.rollback().await.expect("release row lock");
 
-        let committed = worker.await.expect("worker join").expect("worker result");
+        let committed = worker.await.expect("worker join").expect("worker result").0;
 
         let deleted: bool = sqlx::query_scalar(
             "SELECT deleted_at IS NOT NULL FROM events WHERE community_id = $1 AND id = $2",
@@ -3752,17 +3893,21 @@ mod postgres_tests {
         let lease_until = Utc::now() + chrono::Duration::seconds(60);
         let (action_id, token) = enforcing_action(&pool, community_id, lease_until).await;
 
-        assert!(execute_delete_with_marker(
-            &pool,
-            action_id,
-            token,
-            cid,
-            &reply,
-            Some(&root),
-            Some(&root)
-        )
-        .await
-        .expect("first delete"));
+        assert!(
+            execute_delete_with_marker(
+                &pool,
+                action_id,
+                token,
+                cid,
+                &reply,
+                Some(&root),
+                Some(&root),
+                &nostr::Keys::generate()
+            )
+            .await
+            .expect("first delete")
+            .0
+        );
         let second = execute_delete_with_marker(
             &pool,
             action_id,
@@ -3771,9 +3916,11 @@ mod postgres_tests {
             &nested,
             Some(&reply),
             Some(&root),
+            &nostr::Keys::generate(),
         )
         .await
-        .expect("second delete");
+        .expect("second delete")
+        .0;
         assert!(!second, "marker already set must roll back");
 
         let deleted: bool = sqlx::query_scalar(
@@ -3794,6 +3941,81 @@ mod postgres_tests {
             counts(&pool, cid, &root).await,
             (0, 1),
             "only the first delete counted"
+        );
+    }
+
+    /// A relay admin's delete of a pinned message takes it out of the
+    /// channel's NIP-PM pin list in the same transaction. The list itself is
+    /// not an admin's to delete.
+    /// Mutation: drop the `unpin_deleted_messages` call → RED; drop the pin
+    /// list check from the shared soft delete → RED.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn admin_delete_unpins_the_message() {
+        use nostr::{EventBuilder, Keys, Kind};
+
+        let pool = setup_pool().await;
+        let community_id = make_community(&pool).await;
+        let cid = CommunityId::from_uuid(community_id);
+        let [root, _, _] = make_thread(&pool, cid).await;
+        let channel: Uuid =
+            sqlx::query_scalar("SELECT channel_id FROM events WHERE community_id = $1 AND id = $2")
+                .bind(community_id)
+                .bind(&root)
+                .fetch_one(&pool)
+                .await
+                .expect("channel");
+        let relay = Keys::generate();
+        let sign = |kind: u16, keys: &Keys| {
+            EventBuilder::new(Kind::Custom(kind), "")
+                .sign_with_keys(keys)
+                .expect("sign")
+        };
+        let notice = sign(40099, &relay);
+        let pinned = crate::Db::from_pool(pool.clone())
+            .apply_pin_command(
+                Scope::Channel(cid, channel),
+                &sign(40010, &Keys::generate()),
+                &root,
+                crate::pins::PinChange::Pin { notice: &notice },
+                &relay,
+            )
+            .await
+            .expect("pin");
+        let list = pinned.list.expect("the pin writes the list");
+
+        let lease_until = Utc::now() + chrono::Duration::seconds(60);
+        let (action_id, token) = enforcing_action(&pool, community_id, lease_until).await;
+        let refused = execute_delete_with_marker(
+            &pool,
+            action_id,
+            token,
+            cid,
+            list.event.id.as_bytes(),
+            None,
+            None,
+            &relay,
+        )
+        .await
+        .expect_err("the list is not deleted");
+        assert!(refused.to_string().contains("pin list"), "{refused}");
+        let (committed, list) =
+            execute_delete_with_marker(&pool, action_id, token, cid, &root, None, None, &relay)
+                .await
+                .expect("delete");
+        assert!(committed);
+        let list = list.expect("the delete rewrites the pin list");
+        assert_eq!(list.event.pubkey, relay.public_key());
+        assert_eq!(
+            list.event
+                .tags
+                .iter()
+                .map(|tag| tag.as_slice().to_vec())
+                .collect::<Vec<_>>(),
+            [
+                vec!["d".to_owned(), channel.to_string()],
+                vec!["h".to_owned(), channel.to_string()],
+            ]
         );
     }
 

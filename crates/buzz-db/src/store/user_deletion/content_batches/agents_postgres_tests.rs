@@ -1,5 +1,5 @@
 use super::*;
-use crate::{user_deletion::ExecutionMode, CommunityId, Db};
+use crate::{user_deletion::ExecutionMode, CommunityId, Db, Scope};
 use nostr::{EventBuilder, Keys, Kind, Tag, Timestamp, ToBech32};
 
 fn records(bytes: &[u8]) -> Vec<Value> {
@@ -28,12 +28,12 @@ async fn owned_agents_share_bounded_batches_and_preserve_other_owners_and_commun
         .unwrap();
     let db = Db::from_pool(pool.clone());
     let a = db
-        .ensure_configured_community("agent-content-a.example")
+        .ensure_configured_community(Scope::Fleet, "agent-content-a.example")
         .await
         .unwrap()
         .id;
     let b = db
-        .ensure_configured_community("agent-content-b.example")
+        .ensure_configured_community(Scope::Fleet, "agent-content-b.example")
         .await
         .unwrap()
         .id;
@@ -54,7 +54,7 @@ async fn owned_agents_share_bounded_batches_and_preserve_other_owners_and_commun
     ];
     for community in [a, b] {
         for author in authors {
-            db.ensure_user(community, author.public_key().as_bytes())
+            db.ensure_user(Scope::Home(community), author.public_key().as_bytes())
                 .await
                 .unwrap();
         }
@@ -93,7 +93,9 @@ async fn owned_agents_share_bounded_batches_and_preserve_other_owners_and_commun
                 .sign_with_keys(author)
                 .unwrap();
             for community in [a, b] {
-                db.insert_event(community, &event, None).await.unwrap();
+                db.insert_event(Scope::Home(community), &event)
+                    .await
+                    .unwrap();
             }
             if index < 2 {
                 selected.insert(event.id.to_hex());
@@ -117,7 +119,9 @@ async fn owned_agents_share_bounded_batches_and_preserve_other_owners_and_commun
                     .sign_with_keys(author)
                     .unwrap();
                 for community in [a, b] {
-                    db.insert_event(community, &event, None).await.unwrap();
+                    db.insert_event(Scope::Home(community), &event)
+                        .await
+                        .unwrap();
                     if revision == 0 {
                         sqlx::query(
                             "UPDATE events SET deleted_at=now() WHERE community_id=$1 AND id=$2",
@@ -143,7 +147,9 @@ async fn owned_agents_share_bounded_batches_and_preserve_other_owners_and_commun
                 .sign_with_keys(author)
                 .unwrap();
             for community in [a, b] {
-                db.insert_event(community, &event, None).await.unwrap();
+                db.insert_event(Scope::Home(community), &event)
+                    .await
+                    .unwrap();
             }
         }
         for community in [a, b] {
@@ -174,7 +180,7 @@ async fn owned_agents_share_bounded_batches_and_preserve_other_owners_and_commun
             .custom_created_at(timestamp)
             .sign_with_keys(signer)
             .unwrap();
-        db.insert_event(a, &event, None).await.unwrap();
+        db.insert_event(Scope::Home(a), &event).await.unwrap();
         if !keep {
             selected.insert(event.id.to_hex());
         }
@@ -185,18 +191,6 @@ async fn owned_agents_share_bounded_batches_and_preserve_other_owners_and_commun
         for (index, author) in authors.into_iter().enumerate() {
             let key = author.public_key().to_bytes();
             let id = &first_ids[index];
-            let sub = format!("sub-{index}");
-            sqlx::query(
-                "INSERT INTO subscriptions (community_id,id,owner_pubkey) VALUES ($1,$2,$3)",
-            )
-            .bind(community.as_uuid())
-            .bind(&sub)
-            .bind(key.as_slice())
-            .execute(&pool)
-            .await
-            .unwrap();
-            sqlx::query("INSERT INTO delivery_log (community_id,subscription_id,event_id) VALUES ($1,$2,$3)")
-                .bind(community.as_uuid()).bind(&sub).bind(&first_ids[3]).execute(&pool).await.unwrap();
             sqlx::query("INSERT INTO reactions (community_id,event_created_at,event_id,pubkey,emoji) VALUES ($1,to_timestamp($2),$3,$4,'+')")
                 .bind(community.as_uuid()).bind(timestamp.as_secs() as f64).bind(&first_ids[3])
                 .bind(key.as_slice()).execute(&pool).await.unwrap();
@@ -237,8 +231,6 @@ async fn owned_agents_share_bounded_batches_and_preserve_other_owners_and_commun
         "events",
         "event_mentions",
         "reactions",
-        "subscriptions",
-        "delivery_log",
         "push_leases",
         "push_match_queue",
         "push_wake_outbox",
@@ -368,11 +360,6 @@ async fn owned_agents_share_bounded_batches_and_preserve_other_owners_and_commun
                         !selected.contains(&hex_field("event_id"))
                     }
                     "reactions" => !owned("pubkey"),
-                    "subscriptions" => !owned("owner_pubkey"),
-                    "delivery_log" => {
-                        !["sub-0", "sub-1"].contains(&row["subscription_id"].as_str().unwrap())
-                            && !selected.contains(&hex_field("event_id"))
-                    }
                     "push_leases" | "push_wake_outbox" => !owned("author"),
                     "operator_listener_outbox" => {
                         !owned("target_pubkey") && !owned("listener_pubkey")
@@ -402,12 +389,12 @@ async fn target_discovery_handles_no_agents_and_rejects_overflow_without_output(
         .unwrap();
     let db = Db::from_pool(pool.clone());
     let community = db
-        .ensure_configured_community("agent-content-limit.example")
+        .ensure_configured_community(Scope::Fleet, "agent-content-limit.example")
         .await
         .unwrap()
         .id;
     let alice = Keys::generate();
-    db.ensure_user(community, alice.public_key().as_bytes())
+    db.ensure_user(Scope::Home(community), alice.public_key().as_bytes())
         .await
         .unwrap();
     let options = ContentBatchOptions {

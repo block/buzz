@@ -108,7 +108,7 @@ buzz gifs share --slug <slug>                 # report selection to provider Rec
 # Paste the `cdn_url` from a search result directly into messages send --content
 
 # Custom emoji in messages
-# buzz messages send scans outgoing content for :shortcode: patterns and
+# buzz messages send and buzz messages edit scan outgoing content for :shortcode: patterns and
 # automatically attaches NIP-30 ["emoji", shortcode, url] tags from the
 # workspace palette — identical to the desktop composer behavior.
 
@@ -117,6 +117,10 @@ buzz users get                          # your own profile
 buzz users get --pubkey <hex>           # single user
 buzz users get --pubkey <hex> --pubkey <hex>  # batch (max 200)
 buzz users get --name Honey --owner me  # exact-name lookup in your managed agents
+buzz users get --name Alice --include-archived  # --name leaves out archived identities unless asked
+# Archived identities (the relay's NIP-IA list, see `buzz agents archived`) carry
+# "archived": true; --pubkey lookups always return them. If the list can't be
+# read, results are unfiltered and a warning goes to stderr.
 # Where the community advertises verified profiles, `users get` adds a "verified"
 # object ({username, display_name, full_name?, issuer_label, verified_at}) from a
 # kind:30382 signed by the relay's NIP-11 `self` key. Where it is also `searchable`, --name finds verified usernames.
@@ -143,6 +147,9 @@ buzz messages vote --event <event-id> --direction up
 # Canvas
 buzz canvas get --channel <uuid>
 buzz canvas set --channel <uuid> --content "# Welcome"
+# Replace only if <rev> is still the head (from `canvas history --limit 1`);
+# a moved head exits 5. `--expected none` creates only when no canvas exists.
+buzz canvas set --channel <uuid> --content - --expected <rev>
 
 # Sidebar sections (your own sidebar, synced with Buzz desktop)
 buzz sidebar sections create --name "Engineering" --icon "🛠"

@@ -1,6 +1,6 @@
 //! Session worklist and set-based validation/mutations. No caller-supplied SQL.
 use super::*;
-use crate::AdmittedTx;
+use crate::CommunityTx;
 use execute::{items, selection};
 
 fn tables(batch: &Value) -> Result<Vec<&str>> {
@@ -14,7 +14,7 @@ fn tables(batch: &Value) -> Result<Vec<&str>> {
     // A batch can straddle selection pages, with an event from the previous
     // page preceding the next page's side rows. Always remove dependants first.
     tables.sort_by_key(|table| match *table {
-        "subscriptions" | "push_leases" | "workflows" => 1,
+        "push_leases" | "workflows" => 1,
         "events" => 2,
         _ => 0,
     });
@@ -87,7 +87,7 @@ pub(super) async fn prepare(conn: &mut PgConnection, community: Uuid, plan: &Pla
     Ok(())
 }
 
-pub(super) async fn execute(tx: &mut AdmittedTx, batch: &Value) -> Result<()> {
+pub(super) async fn execute(tx: &mut CommunityTx, batch: &Value) -> Result<()> {
     let community = *tx.community().as_uuid();
     let number = batch["number"]
         .as_i64()
@@ -147,7 +147,6 @@ async fn children(
     table: &str,
 ) -> Result<()> {
     let dependent = match table {
-        "subscriptions" => "EXISTS(SELECT 1 FROM delivery_log WHERE community_id=$1 AND subscription_id=w.row_key->>'id')",
         "push_leases" => "EXISTS(SELECT 1 FROM push_wake_outbox WHERE community_id=$1 AND author=decode(w.row_key->>'author','hex') AND installation_id=w.row_key->>'installation_id')",
         "events" => "EXISTS(SELECT 1 FROM event_mentions WHERE community_id=$1 AND event_id=decode(w.row_key->>'id','hex'))
             OR EXISTS(SELECT 1 FROM push_match_queue WHERE community_id=$1 AND event_id=decode(w.row_key->>'id','hex'))
@@ -167,23 +166,6 @@ async fn children(
         .bind(number)
         .fetch_one(&mut *conn)
         .await?;
-    // Delivery logs have no event-ID index. Probe the whole batch as a set so
-    // unrelated history is not scanned again for every selected event. IS TRUE
-    // keeps membership as a hashed subplan instead of a nested-loop semi join
-    // when tenant or temporary-worklist estimates are too small.
-    let remains = remains
-        || (table == "events"
-            && sqlx::query_scalar::<_, bool>(
-                "SELECT EXISTS(SELECT 1 FROM delivery_log d
-                 WHERE d.community_id=$1 AND (d.event_id IN (
-                     SELECT decode(w.row_key->>'id','hex') FROM content_batch_work w
-                     WHERE w.table_name=$2 AND w.batch=$3)) IS TRUE)",
-            )
-            .bind(community)
-            .bind(table)
-            .bind(number)
-            .fetch_one(&mut *conn)
-            .await?);
     if remains {
         return Err(invalid(
             "new dependent records appeared; current batch rolled back; rerun to plan them",
@@ -192,7 +174,7 @@ async fn children(
     Ok(())
 }
 
-async fn erase_events(tx: &mut AdmittedTx, number: i64) -> Result<()> {
+async fn erase_events(tx: &mut CommunityTx, number: i64) -> Result<()> {
     let community = *tx.community().as_uuid();
     // Only a currently unreferenced row may be physically removed. Also check
     // selected rows in later batches; a concurrent reply must never lose a link.
@@ -212,6 +194,19 @@ async fn erase_events(tx: &mut AdmittedTx, number: i64) -> Result<()> {
     if referenced || !legacy.is_empty() {
         return Err(invalid("new surviving references appeared; current batch rolled back; rerun to classify delete versus scrub"));
     }
+    // Queue the index changes while every row and its edit target still exist.
+    let (changed, changed_at): (Vec<Vec<u8>>, Vec<DateTime<Utc>>) =
+        sqlx::query_as::<_, (Vec<u8>, DateTime<Utc>)>(
+            "SELECT decode(row_key->>'id','hex'),(row_key->>'created_at')::timestamptz
+         FROM content_batch_work WHERE table_name='events' AND batch=$1
+           AND action IN ('would_delete','would_scrub')",
+        )
+        .bind(number)
+        .fetch_all(tx.conn())
+        .await?
+        .into_iter()
+        .unzip();
+    crate::search_outbox::enqueue_events_in_transaction(tx, &changed, &changed_at).await?;
     // Keep counters consistent in every committed prefix, including interruption.
     sqlx::query(include_str!("account.sql"))
         .bind(community)
@@ -221,13 +216,16 @@ async fn erase_events(tx: &mut AdmittedTx, number: i64) -> Result<()> {
     sqlx::query("UPDATE events e SET pubkey=''::bytea,content='',sig=''::bytea,
         tags=COALESCE((SELECT jsonb_agg(jsonb_build_array('e',lower(tag->>1),'',tag->>3))
             FROM jsonb_array_elements(e.tags) tag WHERE tag->>0='e'
-              AND tag->>3 IN ('root','reply') AND tag->>1 ~ '^[0-9a-fA-F]{64}$'),'[]'::jsonb),
+              AND tag->>3 IN ('root','reply') AND tag->>1 ~ '^[0-9a-fA-F]{64}$'
+              AND NOT(e.kind=ANY($3))),'[]'::jsonb),
         d_tag=NULL,not_before=NULL,delivered_at=NULL,
         deleted_at=COALESCE(deleted_at,clock_timestamp())
         FROM content_batch_work w WHERE w.table_name='events' AND w.batch=$2
         AND w.action='would_scrub' AND e.community_id=$1
         AND e.id=decode(w.row_key->>'id','hex') AND e.created_at=(w.row_key->>'created_at')::timestamptz")
-        .bind(community).bind(number).execute(tx.conn()).await?;
+        // A pin command's `e` tag names its target, not an ancestor to keep.
+        .bind(community).bind(number).bind(crate::pins::COMMAND_KINDS.as_slice())
+        .execute(tx.conn()).await?;
     sqlx::query(
         "DELETE FROM thread_metadata tm USING content_batch_work w
         WHERE w.table_name='events' AND w.batch=$2 AND w.action='would_delete'
@@ -268,7 +266,6 @@ pub(super) async fn verify_remaining(
     let relay = start["trusted_relay_pubkey"].as_str();
     let query = format!("WITH authored AS ({}) SELECT EXISTS(SELECT 1 FROM authored WHERE kind=ANY($4))
         OR EXISTS(SELECT 1 FROM reactions WHERE community_id=$1 AND pubkey=ANY($2))
-        OR EXISTS(SELECT 1 FROM subscriptions WHERE community_id=$1 AND owner_pubkey=ANY($2))
         OR EXISTS(SELECT 1 FROM push_leases WHERE community_id=$1 AND author=ANY($2))
         OR EXISTS(SELECT 1 FROM push_wake_outbox WHERE community_id=$1 AND author=ANY($2))
         OR EXISTS(SELECT 1 FROM operator_listener_outbox WHERE community_id=$1 AND (target_pubkey=ANY($2) OR listener_pubkey=ANY($2)))",include_str!("authored.sql"));

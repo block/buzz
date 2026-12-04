@@ -1,7 +1,7 @@
 //! Functional coverage through admitted production deletion entry points.
 
 use super::*;
-use crate::{event::ThreadMetadataParams, Db};
+use crate::{event::ThreadMetadataParams, Db, Scope};
 use nostr::{EventBuilder, Keys, Kind, Tag, Timestamp};
 use sqlx::postgres::PgPoolOptions;
 
@@ -117,13 +117,13 @@ async fn known_targets_across_months_are_exact_and_tenant_scoped() {
         created_at: timestamp(&may),
         ..target(&jan)
     };
-    let (_, inserted, deleted) = db
+    let (_, inserted, deleted, _) = db
         .insert_deletion_event(
-            community,
+            Scope::Home(community),
             &deletion,
             None,
-            None,
             &[wrong, target(&missing), target(&jan), target(&may)],
+            &Keys::generate(),
         )
         .await
         .expect("delete targets");
@@ -135,11 +135,11 @@ async fn known_targets_across_months_are_exact_and_tenant_scoped() {
     }
     assert_eq!(
         db.insert_deletion_event(
-            community,
+            Scope::Home(community),
             &deletion,
             None,
-            None,
-            &[target(&jan), target(&may)]
+            &[target(&jan), target(&may)],
+            &Keys::generate()
         )
         .await
         .expect("replay")
@@ -198,10 +198,16 @@ async fn retention_free_contract() {
                 ..target(&ev)
             };
             assert_eq!(
-                db.insert_deletion_event(community, &deletion, None, None, &[wrong])
-                    .await
-                    .expect("wrong timestamp")
-                    .2,
+                db.insert_deletion_event(
+                    Scope::Home(community),
+                    &deletion,
+                    None,
+                    &[wrong],
+                    &Keys::generate()
+                )
+                .await
+                .expect("wrong timestamp")
+                .2,
                 [false]
             );
             assert_eq!(counts(&db, community, ev.id.as_bytes()).await, (1, 1, 1));
@@ -209,29 +215,41 @@ async fn retention_free_contract() {
             // and its mention cleanup, including the migration NIP-RS guard.
             assert!(db
                 .insert_deletion_event(
-                    community,
+                    Scope::Home(community),
                     &deletion,
                     None,
-                    None,
-                    &[target(&ev), target(&marker)]
+                    &[target(&ev), target(&marker)],
+                    &Keys::generate()
                 )
                 .await
                 .is_err());
             assert_eq!(counts(&db, community, ev.id.as_bytes()).await, (1, 1, 1));
             assert_eq!(
-                db.insert_deletion_event(community, &deletion, None, None, &[target(&ev)])
-                    .await
-                    .expect("hard purge")
-                    .2,
+                db.insert_deletion_event(
+                    Scope::Home(community),
+                    &deletion,
+                    None,
+                    &[target(&ev)],
+                    &Keys::generate()
+                )
+                .await
+                .expect("hard purge")
+                .2,
                 [true]
             );
             assert_eq!(counts(&db, community, ev.id.as_bytes()).await, (0, 0, 0));
             assert_eq!(counts(&db, other, ev.id.as_bytes()).await, (1, 1, 1));
             assert_eq!(
-                db.insert_deletion_event(community, &deletion, None, None, &[target(&ev)])
-                    .await
-                    .expect("replay purge")
-                    .2,
+                db.insert_deletion_event(
+                    Scope::Home(community),
+                    &deletion,
+                    None,
+                    &[target(&ev)],
+                    &Keys::generate()
+                )
+                .await
+                .expect("replay purge")
+                .2,
                 [false]
             );
             assert!(soft_delete_event_and_update_thread(
@@ -329,11 +347,11 @@ async fn known_target_batch_rollback_then_replay_repairs_and_counts_once() {
     let deletion = event(5, MAY + 1, vec![]);
     assert!(db
         .insert_deletion_event(
-            community,
+            Scope::Home(community),
             &deletion,
             None,
-            None,
-            &[reply_target, target(&marker)]
+            &[reply_target, target(&marker)],
+            &Keys::generate()
         )
         .await
         .is_err());
@@ -349,20 +367,39 @@ async fn known_target_batch_rollback_then_replay_repairs_and_counts_once() {
             .expect("independent pool"),
     );
     let targets = [reply_target];
+    let relay = Keys::generate();
     let (a, b) = tokio::join!(
-        db.insert_deletion_event(community, &deletion, Some(channel), None, &targets),
-        concurrent.insert_deletion_event(community, &deletion, Some(channel), None, &targets),
+        db.insert_deletion_event(
+            Scope::Channel(community, channel),
+            &deletion,
+            None,
+            &targets,
+            &relay
+        ),
+        concurrent.insert_deletion_event(
+            Scope::Channel(community, channel),
+            &deletion,
+            None,
+            &targets,
+            &relay
+        ),
     );
-    let (_, inserted_a, a) = a.expect("first replay");
-    let (_, inserted_b, b) = b.expect("second replay");
+    let (_, inserted_a, a, _) = a.expect("first replay");
+    let (_, inserted_b, b, _) = b.expect("second replay");
     assert!(!inserted_a && !inserted_b);
     assert_ne!(a, b);
     assert_eq!(counter().await, (0, 0));
     assert_eq!(
-        db.insert_deletion_event(community, &deletion, Some(channel), None, &targets)
-            .await
-            .expect("repeat replay")
-            .2,
+        db.insert_deletion_event(
+            Scope::Channel(community, channel),
+            &deletion,
+            None,
+            &targets,
+            &Keys::generate()
+        )
+        .await
+        .expect("repeat replay")
+        .2,
         [false]
     );
     assert_eq!(counter().await, (0, 0));
@@ -412,9 +449,15 @@ async fn production_known_target_statements_prune_to_one_month() {
     );
     seed(&db, community, &ev, channel).await;
     let deletion = event(5, MAY, vec![]);
-    db.insert_deletion_event(community, &deletion, None, None, &[target(&ev)])
-        .await
-        .expect("exercise production statements");
+    db.insert_deletion_event(
+        Scope::Home(community),
+        &deletion,
+        None,
+        &[target(&ev)],
+        &Keys::generate(),
+    )
+    .await
+    .expect("exercise production statements");
     // Explain the exact statements production executes, with their real
     // bindings. Production runs them unnamed (`.persistent(false)`), so they
     // are planned with the bound parameters; the lock test below covers the
@@ -431,7 +474,7 @@ async fn production_known_target_statements_prune_to_one_month() {
         );
         let mut tx = crate::begin_community_event_write_transaction(
             &db.pool,
-            community,
+            crate::WriteScope::Community(community),
             crate::observability::WriterOperation::EventWrite,
         )
         .await
@@ -469,20 +512,6 @@ async fn production_known_target_statements_prune_to_one_month() {
     }
 }
 
-/// Monthly `events` partitions (not their indexes) this backend holds a
-/// relation lock on right now.
-async fn locked_event_partitions(tx: &mut AdmittedTx) -> Vec<String> {
-    sqlx::query_scalar(
-        "SELECT DISTINCT c.relname::text FROM pg_locks l \
-         JOIN pg_class c ON c.oid = l.relation \
-         WHERE l.locktype = 'relation' AND l.pid = pg_backend_pid() \
-         AND c.relkind = 'r' AND c.relname LIKE 'events\\_p%' ORDER BY 1",
-    )
-    .fetch_all(tx.conn())
-    .await
-    .expect("observe partition locks")
-}
-
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn production_known_target_deletion_locks_one_partition() {
@@ -513,14 +542,14 @@ async fn production_known_target_deletion_locks_one_partition() {
     for round in 0..10 {
         let mut tx = crate::begin_community_event_write_transaction(
             &db.pool,
-            community,
+            crate::WriteScope::Community(community),
             crate::observability::WriterOperation::EventWrite,
         )
         .await
         .expect("admit deletion");
         // Known-target select, purge and soft delete all run on the production
         // path (read-state events are retention-free).
-        let deleted = soft_delete_event_and_update_thread_in_tx(
+        let (deleted, _) = soft_delete_event_and_update_thread_in_tx(
             &mut tx,
             ev.id.as_bytes(),
             Some(timestamp(&ev)),
@@ -530,7 +559,7 @@ async fn production_known_target_deletion_locks_one_partition() {
         .await
         .expect("production deletion");
         assert!(deleted, "round {round}");
-        let locked = locked_event_partitions(&mut tx).await;
+        let locked = crate::test_support::locked_event_partitions(&mut tx).await;
         // Roll back so the next round deletes the same row again.
         tx.rollback().await.expect("rollback");
         assert_eq!(
@@ -573,7 +602,13 @@ async fn known_canvas_target_uses_canonical_replacement_lock() {
         // No channel: a channel event this old is below the floor.
         let deletion = event(5, MAY, vec![]);
         delete_db
-            .insert_deletion_event(community, &deletion, None, None, &[target(&canvas)])
+            .insert_deletion_event(
+                Scope::Home(community),
+                &deletion,
+                None,
+                &[target(&canvas)],
+                &Keys::generate(),
+            )
             .await
     });
     // Observe an actual advisory-lock wait, not merely a task that hasn't yet

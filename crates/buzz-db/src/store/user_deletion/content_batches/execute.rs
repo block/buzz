@@ -103,12 +103,10 @@ pub(super) fn selection(item: &Value) -> Result<(&'static str, &'static str)> {
         Some("push_match_queue") => ("push_match_queue", "event_id=decode($2->>'event_id','hex')"),
         Some("push_wake_outbox") => ("push_wake_outbox", "id=($2->>'id')::uuid"),
         Some("operator_listener_outbox") => ("operator_listener_outbox", "id=($2->>'id')::uuid"),
-        Some("delivery_log") => ("delivery_log", "id=($2->>'id')::bigint AND delivered_at=($2->>'delivered_at')::timestamptz"),
         Some("workflows") => ("workflows", "id=($2->>'id')::uuid"),
         Some("workflow_runs") => ("workflow_runs", "id=($2->>'id')::uuid"),
         Some("workflow_approvals") => ("workflow_approvals", "token=decode($2->>'token','hex')"),
         Some("scheduled_workflow_fires") => ("scheduled_workflow_fires", "workflow_id=($2->>'workflow_id')::uuid AND scheduled_for=($2->>'scheduled_for')::timestamptz"),
-        Some("subscriptions") => ("subscriptions", "id=$2->>'id'"),
         Some("push_leases") => ("push_leases", "author=decode($2->>'author','hex') AND installation_id=$2->>'installation_id'"),
         _ => return Err(invalid("unknown internal batch table")),
     })
@@ -148,12 +146,17 @@ pub(super) async fn execute_owned_batch(
         .await?;
     crate::deletion::guard_community_write(&mut tx, crate::CommunityId::from_uuid(community))
         .await?;
+    // This runs outside the relay (`buzz-admin user-deletions`), where nothing
+    // else turns the outbox on. An indexer marks the database before it reads
+    // any message, and its reads wait for this lock, so checking here, per
+    // batch, also covers an indexer that starts mid-job.
+    crate::search_outbox::enable_if_indexed(&mut tx).await?;
     ownership::recheck(&mut tx, options, start).await?;
     if let Some((lease, stage_id)) = stage {
         let request = crate::store::entity_deletion::lock_owned(&mut tx, lease).await?;
         crate::store::entity_deletion::validate_approved_inventory(&mut tx, &request).await?;
         let expected = crate::user_deletion::UserDeletionInventory::read(&request)?
-            .inputs(&request.target, Some(community))?;
+            .non_owner_inputs(&request.target, Some(community))?;
         let inputs: Option<Value> = sqlx::query_scalar("SELECT metadata_json->'inputs' FROM entity_deletion_stage_history WHERE id=$1 AND request_id=$2 AND stage='purge_content' AND target_community_id=$3 AND is_current AND status='running' FOR UPDATE")
             .bind(stage_id).bind(lease.request_id).bind(community).fetch_optional(&mut *tx).await?;
         if request.target != normalize_user_deletion_pubkey(&options.pubkey)?
@@ -162,10 +165,10 @@ pub(super) async fn execute_owned_batch(
             return Err(invalid("content stage differs from approved scope"));
         }
     }
-    let mut tx = crate::AdmittedTx::admit(
+    let mut tx = crate::CommunityTx::admit(
         tx,
         &crate::deletion::DeletionStore::new(session.clone()),
-        crate::CommunityId::from_uuid(community),
+        crate::WriteScope::Community(crate::CommunityId::from_uuid(community)),
     )
     .await?;
     grouped::execute(&mut tx, batch).await?;

@@ -21,10 +21,14 @@ Uint8List getConversationKey(String senderPrivHex, String receiverPubHex) {
 /// NIP-44 v2 encrypt.
 ///
 /// Returns base64-encoded payload: version(1) || nonce(32) || ciphertext || mac(32)
-String nip44Encrypt(Uint8List conversationKey, String plaintext) {
+String nip44Encrypt(
+  Uint8List conversationKey,
+  String plaintext, {
+  int maxBytes = 65535,
+}) {
   final plaintextBytes = utf8.encode(plaintext);
-  if (plaintextBytes.isEmpty || plaintextBytes.length > 65535) {
-    throw ArgumentError('Plaintext must be 1-65535 bytes');
+  if (plaintextBytes.isEmpty || plaintextBytes.length > maxBytes) {
+    throw ArgumentError('Plaintext must be 1-$maxBytes bytes');
   }
 
   final padded = _pad(Uint8List.fromList(plaintextBytes));
@@ -109,21 +113,33 @@ int _log2(int x) {
 Uint8List _pad(Uint8List plaintext) {
   final len = plaintext.length;
   final paddedLen = _calcPaddedLen(len);
-  // Result: [2-byte BE length][plaintext][zero padding]
-  final result = Uint8List(2 + paddedLen);
-  result[0] = (len >> 8) & 0xFF;
-  result[1] = len & 0xFF;
-  result.setRange(2, 2 + len, plaintext);
+  final prefix = len <= 65535 ? 2 : 6;
+  final result = Uint8List(prefix + paddedLen);
+  final header = ByteData.sublistView(result);
+  if (prefix == 2) {
+    header.setUint16(0, len);
+  } else {
+    header.setUint32(2, len);
+  }
+  result.setRange(prefix, prefix + len, plaintext);
   return result;
 }
 
 String _unpad(Uint8List padded) {
   if (padded.length < 2) throw FormatException('Padded data too short');
-  final len = (padded[0] << 8) | padded[1];
-  if (len == 0 || 2 + len > padded.length) {
+  var len = (padded[0] << 8) | padded[1];
+  var prefix = 2;
+  // Plaintexts of 64 KiB or more use a zero u16 then a u32 big-endian length,
+  // as nostr-tools writes them.
+  if (len == 0 && padded.length >= 6) {
+    len = ByteData.sublistView(padded, 2, 6).getUint32(0);
+    prefix = 6;
+    if (len < 65536) throw FormatException('Invalid padding length: $len');
+  }
+  if (len == 0 || prefix + len > padded.length) {
     throw FormatException('Invalid padding length: $len');
   }
-  return utf8.decode(padded.sublist(2, 2 + len));
+  return utf8.decode(padded.sublist(prefix, prefix + len));
 }
 
 // ── ChaCha20 (IETF, 12-byte nonce) ─────────────────────────────────────────

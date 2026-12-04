@@ -3,6 +3,9 @@
 
 //! Minimal NIP-01 WebSocket test client for the Buzz relay.
 
+// A test harness, not a server: the production bans in clippy.toml do not apply.
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
+
 use std::collections::HashSet;
 use std::time::Duration;
 
@@ -13,6 +16,9 @@ use tracing::debug;
 
 use buzz_ws_client::NostrWsConnection;
 pub use buzz_ws_client::{parse_relay_message, OkResponse, RelayMessage, WsClientError};
+
+/// Relay acceptance probe behind the `buzz-acceptance` binary.
+pub mod acceptance;
 
 /// Scenario-driven load generator behind the `buzz-loadgen` binary.
 /// The scenario schema is documented in `perf/LOADGEN.md`.

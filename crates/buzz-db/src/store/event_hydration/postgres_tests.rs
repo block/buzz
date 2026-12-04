@@ -1,4 +1,5 @@
 use super::*;
+use crate::Scope;
 use nostr::{EventBuilder, Keys, Kind, Timestamp};
 use sqlx::{PgConnection, PgPool, Row};
 use std::collections::BTreeSet;
@@ -15,10 +16,13 @@ async fn fixture() -> (Db, CommunityId, CommunityId, Keys) {
     let mut communities = Vec::new();
     for _ in 0..2 {
         communities.push(
-            db.ensure_configured_community(&format!("hydrate-{}.local", Uuid::new_v4()))
-                .await
-                .unwrap()
-                .id,
+            db.ensure_configured_community(
+                Scope::Fleet,
+                &format!("hydrate-{}.local", Uuid::new_v4()),
+            )
+            .await
+            .unwrap()
+            .id,
         );
     }
     (db, communities[0], communities[1], Keys::generate())
@@ -52,12 +56,12 @@ async fn hydration_exact_pairs_across_months_and_scopes() {
     let deleted = event(&keys, "deleted", JAN + 1);
     let foreign = event(&keys, "foreign", MAR);
     for event in [&jan, &same_second, &march, &deleted] {
-        db.insert_event(a, event, None).await.unwrap();
+        db.insert_event(Scope::Home(a), event).await.unwrap();
     }
     // Same signed event in two communities is legal. A's tombstone must not
     // fall through to B's live copy.
-    db.insert_event(b, &deleted, None).await.unwrap();
-    db.insert_event(b, &foreign, None).await.unwrap();
+    db.insert_event(Scope::Home(b), &deleted).await.unwrap();
+    db.insert_event(Scope::Home(b), &foreign).await.unwrap();
     sqlx::query("UPDATE events SET deleted_at = now() WHERE community_id = $1 AND id = $2 AND created_at = $3")
         .bind(a.as_uuid()).bind(deleted.id.to_bytes().to_vec())
         .bind(DateTime::from_timestamp(JAN + 1, 0).unwrap())
@@ -73,7 +77,7 @@ async fn hydration_exact_pairs_across_months_and_scopes() {
         ([0xff; 32], JAN),
     ];
     let found = db
-        .get_events_by_ids_at_routed("req_search_hydrate", a, &hits)
+        .get_events_by_ids_at_routed(Scope::Community(a), "req_search_hydrate", &hits)
         .await
         .unwrap();
     assert_eq!(found.len(), 3, "duplicate inputs must not multiply rows");
@@ -89,8 +93,8 @@ async fn hydration_exact_pairs_across_months_and_scopes() {
     assert_eq!(
         ids(&db
             .get_events_by_ids_at_routed(
+                Scope::Community(b),
                 "profile_search_hydrate",
-                b,
                 &[key(&deleted), key(&foreign), key(&jan)]
             )
             .await
@@ -102,19 +106,29 @@ async fn hydration_exact_pairs_across_months_and_scopes() {
     // fails if the production predicate becomes independent id/time IN lists.
     let crossed = [(jan.id.to_bytes(), MAR), (march.id.to_bytes(), JAN)];
     assert!(db
-        .get_events_by_ids_at_routed("bridge_search_hydrate", a, &crossed)
+        .get_events_by_ids_at_routed(Scope::Community(a), "bridge_search_hydrate", &crossed)
         .await
         .unwrap()
         .is_empty());
     assert!(db
-        .get_events_by_ids_at_routed("req_search_hydrate", a, &[(jan.id.to_bytes(), JAN + 1)])
+        .get_events_by_ids_at_routed(
+            Scope::Community(a),
+            "req_search_hydrate",
+            &[(jan.id.to_bytes(), JAN + 1)]
+        )
         .await
         .unwrap()
         .is_empty());
 
     // Existing ID-only callers retain their contract.
     let raw = [jan.id.as_bytes().as_slice(), march.id.as_bytes().as_slice()];
-    assert_eq!(db.get_events_by_ids(a, &raw).await.unwrap().len(), 2);
+    assert_eq!(
+        db.get_events_by_ids(Scope::Community(a), &raw)
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
 }
 
 #[tokio::test]
@@ -126,21 +140,21 @@ async fn hydration_rejects_invalid_or_oversized_batches_before_checkout() {
     db.pool.close().await;
     for seconds in [-1, i64::MIN, i64::MAX] {
         assert!(
-            matches!(db.get_events_by_ids_at_routed("req_search_hydrate", community, &[([0; 32], seconds)]).await,
+            matches!(db.get_events_by_ids_at_routed(Scope::Community(community), "req_search_hydrate", &[([0; 32], seconds)]).await,
             Err(DbError::InvalidTimestamp(value)) if value == seconds)
         );
     }
     assert!(matches!(
         db.get_events_by_ids_at_routed(
+            Scope::Community(community),
             "req_search_hydrate",
-            community,
             &vec![([0; 32], JAN); MAX_BATCH + 1]
         )
         .await,
         Err(DbError::InvalidData(_))
     ));
     assert!(db
-        .get_events_by_ids_at_routed("req_search_hydrate", community, &[])
+        .get_events_by_ids_at_routed(Scope::Community(community), "req_search_hydrate", &[])
         .await
         .unwrap()
         .is_empty());
@@ -151,11 +165,13 @@ async fn hydration_rejects_invalid_or_oversized_batches_before_checkout() {
 async fn hydration_accepts_full_bounded_batch_and_deduplicates() {
     let (db, community, _, keys) = fixture().await;
     let event = event(&keys, "full batch", JAN);
-    db.insert_event(community, &event, None).await.unwrap();
+    db.insert_event(Scope::Home(community), &event)
+        .await
+        .unwrap();
     let found = db
         .get_events_by_ids_at_routed(
+            Scope::Community(community),
             "req_search_hydrate",
-            community,
             &vec![key(&event); MAX_BATCH],
         )
         .await
@@ -172,7 +188,7 @@ async fn hydration_accepts_full_bounded_batch_and_deduplicates() {
     }
     distinct.push(key(&event));
     let found = db
-        .get_events_by_ids_at_routed("req_search_hydrate", community, &distinct)
+        .get_events_by_ids_at_routed(Scope::Community(community), "req_search_hydrate", &distinct)
         .await
         .unwrap();
     assert_eq!(found.len(), 1);
@@ -216,7 +232,9 @@ async fn hydration_lookup_locks_only_the_requested_partitions() {
     let jan = event(&keys, "lock January", JAN);
     let march = event(&keys, "lock March", MAR);
     for event in [&jan, &march] {
-        db.insert_event(community, event, None).await.unwrap();
+        db.insert_event(Scope::Home(community), event)
+            .await
+            .unwrap();
     }
     // Mixed present/absent keys across both months, at the full batch size.
     let mut large = vec![key(&jan), key(&march)];
@@ -271,7 +289,9 @@ async fn hydration_production_sql_executes_only_requested_partitions() {
     let march = event(&keys, "plan March", MAR);
     let wrong_time = event(&keys, "plan January, requested in March", JAN);
     for event in [&jan, &march, &wrong_time] {
-        db.insert_event(community, event, None).await.unwrap();
+        db.insert_event(Scope::Home(community), event)
+            .await
+            .unwrap();
     }
     // Reuse the tiny fixture for the full 1001-bind shape. Missing keys span
     // both months; the third seeded event must NOT match its requested time.
@@ -383,26 +403,26 @@ async fn channel_create_resend_requires_exact_timestamp_and_live_community_row()
         members: &[],
     };
     assert!(matches!(
-        db.create_channel_with_event(a, channel_id, channel(), &event)
+        db.create_channel_with_event(Scope::Channel(a, channel_id), channel(), &event)
             .await
             .unwrap(),
         ChannelCreate::Created(_)
     ));
     assert!(matches!(
-        db.create_channel_with_event(a, channel_id, channel(), &event)
+        db.create_channel_with_event(Scope::Channel(a, channel_id), channel(), &event)
             .await
             .unwrap(),
         ChannelCreate::Exists { resent: true }
     ));
     // Keep a live exact-key copy in B so community scope is independently
     // falsifiable even when A's copy is deleted or has a mismatched key.
-    db.insert_event(b, &event, None).await.unwrap();
+    db.insert_event(Scope::Home(b), &event).await.unwrap();
     sqlx::query("UPDATE events SET deleted_at = now() WHERE community_id = $1 AND id = $2 AND created_at = $3")
         .bind(a.as_uuid()).bind(event.id.to_bytes().to_vec())
         .bind(DateTime::from_timestamp(created_at.as_secs() as i64, 0).unwrap())
         .execute(&db.pool).await.unwrap();
     assert!(matches!(
-        db.create_channel_with_event(a, channel_id, channel(), &event)
+        db.create_channel_with_event(Scope::Channel(a, channel_id), channel(), &event)
             .await
             .unwrap(),
         ChannelCreate::Exists { resent: false }
@@ -419,7 +439,7 @@ async fn channel_create_resend_requires_exact_timestamp_and_live_community_row()
     .await
     .unwrap();
     assert!(matches!(
-        db.create_channel_with_event(a, channel_id, channel(), &event)
+        db.create_channel_with_event(Scope::Channel(a, channel_id), channel(), &event)
             .await
             .unwrap(),
         ChannelCreate::Exists { resent: false }
@@ -427,7 +447,7 @@ async fn channel_create_resend_requires_exact_timestamp_and_live_community_row()
     let mut invalid = event.clone();
     invalid.created_at = Timestamp::from(u64::MAX);
     assert!(matches!(
-        db.create_channel_with_event(a, channel_id, channel(), &invalid)
+        db.create_channel_with_event(Scope::Channel(a, channel_id), channel(), &invalid)
             .await,
         Err(DbError::InvalidTimestamp(_))
     ));

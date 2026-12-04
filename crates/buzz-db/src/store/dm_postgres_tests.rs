@@ -1,5 +1,6 @@
 use super::*;
 use crate::CreateCommunityWithOwnerResult;
+use crate::Scope;
 use sqlx::postgres::PgPoolOptions;
 use std::time::Duration;
 
@@ -17,6 +18,7 @@ async fn cluster_global_concurrent_dm_creation_reports_only_the_inserter() {
         let recipient = nostr::Keys::generate().public_key().to_bytes();
         let community = match db
             .create_community_with_owner(
+                Scope::Fleet,
                 &format!("dm-race-{}.example.org", Uuid::new_v4().simple()),
                 &hex::encode(author),
                 &nostr::Keys::generate(),
@@ -29,7 +31,9 @@ async fn cluster_global_concurrent_dm_creation_reports_only_the_inserter() {
             other => panic!("unexpected community: {other:?}"),
         };
         for key in [&author, &recipient] {
-            db.ensure_user(community, key).await.expect("user");
+            db.ensure_user(Scope::Home(community), key)
+                .await
+                .expect("user");
         }
         // Dedicated one-connection pools let the barrier identify both writers
         // exactly, without relying on scheduling or sleeping before the race.
@@ -110,35 +114,41 @@ async fn cluster_global_concurrent_dm_creation_reports_only_the_inserter() {
             "exactly one caller created the DM"
         );
         assert_eq!(
-            db.get_members(community, first_channel.id)
+            db.get_members(Scope::Channel(community, first_channel.id))
                 .await
                 .expect("members")
                 .len(),
             2
         );
 
-        db.hide_dm(community, first_channel.id, &author)
+        db.hide_dm(Scope::Channel(community, first_channel.id), &author)
             .await
             .expect("hide");
         let (reused, created) = db
-            .create_dm_if_missing(community, &[&author, &recipient], &author)
+            .create_dm_if_missing(Scope::Home(community), &[&author, &recipient], &author)
             .await
             .expect("workflow reuse");
         assert_eq!(reused.id, first_channel.id);
         assert!(!created);
         assert!(db
-            .list_hidden_dms(community, &author)
+            .list_hidden_dms(Scope::User(
+                community,
+                nostr::PublicKey::from_slice(&author).unwrap()
+            ))
             .await
             .expect("hidden DMs")
             .contains(&reused.id));
         let (reopened, created) = db
-            .open_dm(community, &[&recipient], &author, false, ALLOW)
+            .open_dm(Scope::Home(community), &[&recipient], &author, false, ALLOW)
             .await
             .expect("interactive reuse");
         assert_eq!(reopened.id, reused.id);
         assert!(!created);
         assert!(!db
-            .list_hidden_dms(community, &author)
+            .list_hidden_dms(Scope::User(
+                community,
+                nostr::PublicKey::from_slice(&author).unwrap()
+            ))
             .await
             .expect("hidden DMs")
             .contains(&reused.id));
@@ -160,6 +170,7 @@ async fn one_participant_opens_a_dm_only_when_it_is_the_creator() {
     let other = nostr::Keys::generate().public_key().to_bytes();
     let community = match db
         .create_community_with_owner(
+            Scope::Fleet,
             &format!("dm-self-{}.example.org", Uuid::new_v4().simple()),
             &hex::encode(me),
             &nostr::Keys::generate(),
@@ -172,30 +183,32 @@ async fn one_participant_opens_a_dm_only_when_it_is_the_creator() {
         other => panic!("unexpected community: {other:?}"),
     };
     for key in [&me, &other] {
-        db.ensure_user(community, key).await.expect("user");
+        db.ensure_user(Scope::Home(community), key)
+            .await
+            .expect("user");
     }
 
     let (note, created) = db
-        .create_dm(community, &[&me], &me, false, ALLOW)
+        .create_dm(Scope::Home(community), &[&me], &me, false, ALLOW)
         .await
         .expect("note to self");
     assert!(created);
     assert_eq!(note.name, "DM");
     assert_eq!(
-        db.get_members(community, note.id)
+        db.get_members(Scope::Channel(community, note.id))
             .await
             .expect("members")
             .len(),
         1
     );
     let (again, created) = db
-        .open_dm(community, &[&me], &me, false, ALLOW)
+        .open_dm(Scope::Home(community), &[&me], &me, false, ALLOW)
         .await
         .expect("reopen");
     assert_eq!((again.id, created), (note.id, false));
     // Opening with no one else is the same note: `open_dm` adds the caller.
     let (again, _) = db
-        .open_dm(community, &[], &me, true, ALLOW)
+        .open_dm(Scope::Home(community), &[], &me, true, ALLOW)
         .await
         .expect("reopen by people");
     assert_eq!(again.id, note.id);
@@ -207,7 +220,13 @@ async fn one_participant_opens_a_dm_only_when_it_is_the_creator() {
         (vec![], &me[..]),
     ] {
         let err = db
-            .create_dm(community, &participants, created_by, false, ALLOW)
+            .create_dm(
+                Scope::Home(community),
+                &participants,
+                created_by,
+                false,
+                ALLOW,
+            )
             .await
             .expect_err("refused");
         assert!(matches!(err, DbError::InvalidData(_)), "{err:?}");

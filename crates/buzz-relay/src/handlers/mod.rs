@@ -22,6 +22,10 @@ pub mod count;
 mod create_with_members_postgres_tests;
 #[cfg(test)]
 mod deletion_postgres_tests;
+/// Republishing channel discovery events a failed emission left missing.
+pub mod discovery_repair;
+#[cfg(test)]
+mod discovery_repair_postgres_tests;
 #[cfg(test)]
 mod dm_growth_postgres_tests;
 #[cfg(test)]
@@ -48,6 +52,9 @@ pub mod moderation_commands;
 pub mod moderation_notices;
 /// Multi-node fan-out: Redis events to local subscribers, with lossless lag handling.
 pub mod multinode_fanout;
+mod pins;
+#[cfg(test)]
+mod pins_postgres_tests;
 /// Product-feedback validation + deployment sidecar persistence.
 pub mod product_feedback;
 #[allow(dead_code, missing_docs)]
@@ -64,6 +71,8 @@ pub mod report;
 pub mod report_resolution;
 /// REQ handler — subscribe, deliver historical events, then EOSE.
 pub mod req;
+#[cfg(test)]
+mod search_backend_postgres_tests;
 /// NIP-29 and NIP-25 side-effect handlers.
 pub mod side_effects;
 mod solo_member_role;

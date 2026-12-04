@@ -5,6 +5,7 @@
 //! producer at the notice while the test reads. A new DM message resurfaces
 //! the DM for members who hid it, in the message's own commit.
 
+use buzz_db::Scope;
 use std::sync::Arc;
 
 use buzz_core::kind::{
@@ -29,7 +30,7 @@ async fn fixture() -> (Arc<AppState>, TenantContext) {
     let host = format!("membership-notices-{}.local", Uuid::new_v4().simple());
     let community = state
         .db
-        .ensure_configured_community(&host)
+        .ensure_configured_community(Scope::Fleet, &host)
         .await
         .expect("ensure community")
         .id;
@@ -297,8 +298,7 @@ async fn moderation_kick_notifies_the_kicked_member_after_cleanup() {
     state
         .db
         .remove_member(
-            tenant.community(),
-            channel,
+            Scope::Channel(tenant.community(), channel),
             &member_bytes,
             &owner.public_key().to_bytes(),
         )
@@ -465,7 +465,7 @@ async fn dm_message_from_someone_else_unhides_it() {
     let (dm, _) = state
         .db
         .open_dm(
-            tenant.community(),
+            Scope::Home(tenant.community()),
             &[
                 &reader.public_key().to_bytes(),
                 &sender.public_key().to_bytes(),
@@ -608,7 +608,7 @@ async fn dm_hide_racing_a_message_lands_after_it() {
     let (dm, _) = state
         .db
         .open_dm(
-            tenant.community(),
+            Scope::Home(tenant.community()),
             &[
                 &reader.public_key().to_bytes(),
                 &sender.public_key().to_bytes(),

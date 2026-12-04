@@ -1,6 +1,7 @@
 use super::scrub_postgres_tests::{options, setup};
 use super::*;
 use crate::user_deletion::ExecutionMode;
+use crate::Scope;
 use nostr::{EventBuilder, Keys, Kind, Tag};
 
 async fn state(pool: &sqlx::PgPool, community: Uuid, table: &str) -> Vec<Value> {
@@ -40,7 +41,7 @@ async fn private_dm_snapshot_cleanup_checks_subject_signer_and_resumes_without_s
     let (db, community, channel, alice, bob) = setup().await;
     let relay = Keys::generate();
     let agent = Keys::generate();
-    db.ensure_user(community, agent.public_key().as_bytes())
+    db.ensure_user(Scope::Home(community), agent.public_key().as_bytes())
         .await
         .unwrap();
     sqlx::query("UPDATE users SET agent_owner_pubkey=$2 WHERE community_id=$1 AND pubkey=$3")
@@ -51,21 +52,16 @@ async fn private_dm_snapshot_cleanup_checks_subject_signer_and_resumes_without_s
         .await
         .unwrap();
     let other = db
-        .ensure_configured_community(&format!("private-state-{}.example", Uuid::new_v4()))
+        .ensure_configured_community(
+            Scope::Fleet,
+            &format!("private-state-{}.example", Uuid::new_v4()),
+        )
         .await
         .unwrap()
         .id;
     let a = alice.public_key().to_hex();
     let b = bob.public_key().to_hex();
     let g = agent.public_key().to_hex();
-    sqlx::query(
-        "INSERT INTO subscriptions (community_id,id,owner_pubkey) VALUES ($1,'surviving',$2)",
-    )
-    .bind(community.as_uuid())
-    .bind(bob.public_key().as_bytes().as_slice())
-    .execute(db.pool())
-    .await
-    .unwrap();
     let mut selected = HashSet::new();
     let cases = [
         (&relay, vec![("d", &a), ("p", &a)], None, true),
@@ -93,18 +89,12 @@ async fn private_dm_snapshot_cleanup_checks_subject_signer_and_resumes_without_s
             .unwrap();
         // insert_event preserves historical/imported shapes; production snapshot
         // publishing uses the same d-tag extraction through replaceable storage.
-        db.insert_event(community, &event, scoped_channel)
+        db.insert_event(Scope::channel_or_home(community, scoped_channel), &event)
             .await
             .unwrap();
-        db.insert_event(other, &event, None).await.unwrap();
+        db.insert_event(Scope::Home(other), &event).await.unwrap();
         if delete {
             selected.insert(event.id.to_hex());
-        }
-        // Logs in either community and under a surviving subscription must
-        // follow only the selected private snapshot, not its claimed subject.
-        for c in [community, other] {
-            sqlx::query("INSERT INTO delivery_log (community_id,subscription_id,event_id,error_message) VALUES ($1,'surviving',$2,'historical private delivery')")
-                .bind(c.as_uuid()).bind(event.id.as_bytes().as_slice()).execute(db.pool()).await.unwrap();
         }
         if index == 0 {
             sqlx::query("UPDATE events SET deleted_at=now() WHERE community_id=$1 AND id=$2")
@@ -125,7 +115,9 @@ async fn private_dm_snapshot_cleanup_checks_subject_signer_and_resumes_without_s
             ])
             .sign_with_keys(&relay)
             .unwrap();
-        db.insert_event(community, &event, None).await.unwrap();
+        db.insert_event(Scope::Home(community), &event)
+            .await
+            .unwrap();
         sqlx::query("UPDATE events SET tags=$3 WHERE community_id=$1 AND id=$2")
             .bind(community.as_uuid())
             .bind(event.id.as_bytes().as_slice())
@@ -141,16 +133,16 @@ async fn private_dm_snapshot_cleanup_checks_subject_signer_and_resumes_without_s
             .tags([Tag::parse(["d", &a]).unwrap()])
             .sign_with_keys(&alice)
             .unwrap();
-        db.insert_event(community, &event, None).await.unwrap();
+        db.insert_event(Scope::Home(community), &event)
+            .await
+            .unwrap();
     }
     let tables = [
         "events",
         "event_mentions",
-        "delivery_log",
         "channels",
         "channel_members",
         "users",
-        "subscriptions",
     ];
     let mut before = Vec::new();
     let mut foreign = Vec::new();
@@ -178,6 +170,9 @@ async fn private_dm_snapshot_cleanup_checks_subject_signer_and_resumes_without_s
     assert!(preview
         .excluded_event_kinds
         .contains(&json!({"kind":30622,"count":1})));
+    assert!(preview
+        .excluded_event_kinds
+        .contains(&json!({"kind":40100,"count":1})));
     let records: Vec<Value> = std::str::from_utf8(&output)
         .unwrap()
         .lines()

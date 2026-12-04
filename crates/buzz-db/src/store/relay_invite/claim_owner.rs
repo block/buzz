@@ -88,6 +88,7 @@ pub(super) async fn persist_claim_owner(
     if link_created {
         super::revoke_restricted_agent_invites(tx, community, &claimant_bytes, &owner_bytes)
             .await?;
+        crate::search_outbox::enqueue_author_in_transaction(tx, community, &claimant_bytes).await?;
     }
     Ok(OwnerPersistence {
         link_created,

@@ -16,8 +16,6 @@ import 'package:nostr/nostr.dart' as nostr;
 import 'package:buzz/features/profile/profile_setup_page.dart';
 import 'package:buzz/features/profile/profile_setup_avatar_editor.dart';
 import 'package:buzz/features/profile/profile_avatar_draft.dart';
-import 'package:buzz/shared/emoji/emoji_avatar.dart';
-import 'package:buzz/shared/widgets/playing_avatar_image.dart';
 import 'package:buzz/features/pairing/pairing_page.dart';
 import 'package:buzz/hosted_app_gate.dart';
 import 'package:buzz/onboarding_app_entry.dart';
@@ -37,7 +35,6 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 
 import '../../helpers/hosted_journey_fixture.dart';
-import '../../helpers/test_assertion.dart';
 
 void main() {
   // Bottom banners over Home must stay above its floating tab bar, which the
@@ -349,44 +346,53 @@ void main() {
     });
   }
 
-  journey('linked account without backup imports its key without replacing it', (
-    tester,
-    f,
-  ) async {
-    await f.initialize(localIdentity: false);
-    f.offerProfile = false;
-    await f.mount(tester);
-    // Account restoration may resume independently of the Add choices.
-    await f.flow.signInAccount();
-    await f.settle(tester);
-    expect(f.flow.stage, HostedFlowStage.setupIdentity);
-    expect(f.probes, isEmpty);
-    expect(find.text('Create my Buzz identity'), findsNothing);
-    expect(find.text('Import existing identity'), findsOneWidget);
-    await f.tap(tester, 'Import existing identity');
-    await tester.enterText(
-      find.byType(TextField).hitTestable(),
-      f.secondKeys.nsec,
+  for (final hasUnrelatedBackup in [false, true]) {
+    journey(
+      'linked account imports its missing key (unrelated backup: $hasUnrelatedBackup)',
+      (tester, f) async {
+        await f.initialize(localIdentity: false);
+        f.offerProfile = false;
+        if (hasUnrelatedBackup) f.cloudKeys.add(f.secondKeys);
+        await f.mount(tester);
+        // Account restoration may resume independently of the Add choices.
+        await f.flow.signInAccount();
+        await f.settle(tester);
+        expect(f.flow.stage, HostedFlowStage.setupIdentity);
+        expect(f.probes, isEmpty);
+        expect(find.text('Create my Buzz identity'), findsNothing);
+        expect(find.text('Import existing identity'), findsOneWidget);
+        await f.tap(tester, 'Import existing identity');
+        await tester.enterText(
+          find.byType(TextField).hitTestable(),
+          f.secondKeys.nsec,
+        );
+        await f.tap(tester, 'Preview identity');
+        await f.tap(tester, 'Import this identity');
+        expect(
+          find.text(
+            'This key doesn’t match the identity linked to your Builderlab account.',
+          ),
+          findsOneWidget,
+        );
+        expect(await f.store.read(), isNull);
+        expect(f.bound, f.keys.public);
+        await tester.enterText(
+          find.byType(TextField).hitTestable(),
+          f.keys.nsec,
+        );
+        await f.tap(tester, 'Preview identity');
+        await f.tap(tester, 'Import this identity');
+        expect(await f.store.read(), isNull);
+        await f.tap(tester, 'Back up and continue');
+        expect((await f.store.read())!.pubkey, f.keys.public);
+        expect((await f.store.read())!.backup, isNotNull);
+        expect(
+          f.requests.where((r) => r.url.path.endsWith('/recovery')),
+          isEmpty,
+        );
+      },
     );
-    await f.tap(tester, 'Preview identity');
-    await f.tap(tester, 'Import this identity');
-    expect(
-      find.text(
-        'This key doesn’t match the identity linked to your Builderlab account.',
-      ),
-      findsOneWidget,
-    );
-    expect(await f.store.read(), isNull);
-    expect(f.bound, f.keys.public);
-    await tester.enterText(find.byType(TextField).hitTestable(), f.keys.nsec);
-    await f.tap(tester, 'Preview identity');
-    await f.tap(tester, 'Import this identity');
-    expect(await f.store.read(), isNull);
-    await f.tap(tester, 'Back up and continue');
-    expect((await f.store.read())!.pubkey, f.keys.public);
-    expect((await f.store.read())!.backup, isNotNull);
-    expect(f.requests.where((r) => r.url.path.endsWith('/recovery')), isEmpty);
-  });
+  }
 
   journey('system Back leaves community link entry', (tester, f) async {
     await f.initialize();
@@ -467,16 +473,20 @@ void main() {
         expect(f.profileWrites, isEmpty);
         await tester.tap(find.byTooltip('Add profile photo'));
         await f.settle(tester);
-        final url = emojiAvatarDataUrl('🐝', 0xFFFFE75C);
+        final bytes = base64Decode(
+          'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+        );
         Navigator.of(
           tester.element(find.byType(ProfileSetupAvatarEditor)),
-        ).pop(ProfileUrlAvatarDraft(url));
+        ).pop(ProfileImageAvatarDraft(bytes));
         await f.settle(tester);
         expect(
-          tester
-              .widget<PlayingAvatarImage>(find.byType(PlayingAvatarImage))
-              .imageUrl,
-          url,
+          (tester
+                      .widget<CircleAvatar>(find.byType(CircleAvatar))
+                      .backgroundImage!
+                  as MemoryImage)
+              .bytes,
+          bytes,
         );
         await tester.tap(find.byTooltip('Back'));
         await f.settle(tester);
@@ -497,7 +507,12 @@ void main() {
         expect(find.byTooltip('Edit profile photo'), findsOneWidget);
         await f.tap(tester, skipAvatar ? 'Skip' : 'Continue');
         expect(f.profileWrites, ['Draft Person']);
-        expect(f.profileAvatars, skipAvatar ? isEmpty : [url]);
+        expect(
+          f.profileAvatars,
+          skipAvatar ? isEmpty : ['https://media.example/avatar.png'],
+        );
+        // The failed save already uploaded the image; the retry reuses it.
+        expect(f.avatarUploads, 1);
       },
     );
   }
@@ -691,7 +706,7 @@ void main() {
       expect(f.socketHeaders.length, greaterThan(connects));
       expect(
         f.socketHeaders.last['Nostr-Federated-Identity'],
-        'Bearer ${testAssertion('organization-assertion')}',
+        f.bearer('organization-assertion'),
       );
       expect(
         f.container.read(relaySessionProvider).status,
@@ -759,8 +774,12 @@ void main() {
 
       // Unreachable discovery fails transiently, never as a denial.
       f.nipFiRequired = null;
+      final connects = f.socketHeaders.length;
       await session.reconnect();
       await f.settle(tester);
+      // A new connection waits for discovery instead of guessing from the
+      // last answer, so no socket opens during the outage.
+      expect(f.socketHeaders, hasLength(connects));
       expect(f.container.read(hostedRelayAuthProvider).failure, isNull);
       // Requests keep the last answer instead of failing with discovery.
       await session.queryRelay(const []);
@@ -774,15 +793,13 @@ void main() {
       await f.settle(tester);
       expect(f.discoveries, greaterThan(discoveries));
       expect(f.socketHeaders.last, {
-        'Nostr-Federated-Identity':
-            'Bearer ${testAssertion('synthetic-assertion')}',
+        'Nostr-Federated-Identity': f.bearer('synthetic-assertion'),
       });
       expect(f.sent('/identity/assertions'), hasLength(1));
       await session.queryRelay(const []);
       expect(f.sent('/identity/assertions'), hasLength(1));
       expect(auth.cachedHeaders(config), {
-        'Nostr-Federated-Identity':
-            'Bearer ${testAssertion('synthetic-assertion')}',
+        'Nostr-Federated-Identity': f.bearer('synthetic-assertion'),
       });
     },
     requiresAuthDomain: true,
@@ -891,7 +908,7 @@ void main() {
         expect(
           request.headers['Nostr-Federated-Identity'],
           origin.contains('communities.buzz.xyz')
-              ? 'Bearer ${testAssertion('synthetic-assertion')}'
+              ? f.bearer('synthetic-assertion')
               : isNull,
         );
         if (origin.contains('communities.buzz.xyz')) {
@@ -1292,6 +1309,110 @@ void main() {
     },
   );
 
+  journey('the web connect link records a retired key', (tester, f) async {
+    await f.initialize();
+    f
+      ..bound = null
+      ..bindStatus = 409
+      ..rejectedBindings.add(f.keys.public);
+    await f.mount(tester);
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      const MethodChannel('plugins.flutter.io/url_launcher'),
+      (_) async => true,
+    );
+    f.container
+        .read(pendingDeepLinkProvider.notifier)
+        .open(
+          Uri(
+            scheme: 'buzz',
+            host: 'nostr-bind',
+            queryParameters: {
+              'challenge_id': '12345678-1234-1234-1234-123456789012',
+              'nonce': 'a' * 43,
+              'verification_code': '123456',
+              'audience': 'buzz:nostr-identity',
+              'action': 'bind_nostr_identity',
+              'protocol': 'buzz-nostr-identity',
+              'version': '1',
+              'origin': HostedEnvironment.origin.toString(),
+              'expires_at': '2099-01-01T00:00:00Z',
+              'return': 'browser_fragment_v1',
+              'callback_url': HostedEnvironment.origin
+                  .resolve('/buzz')
+                  .toString(),
+            },
+          ),
+        );
+    await f.settle(tester);
+    if (find.text('Back up and continue').evaluate().isNotEmpty) {
+      await f.tap(tester, 'Back up and continue');
+    }
+    expect(f.flow.problem, HostedFlowProblem.identityRefused);
+    expect(find.text('Choose a different identity'), findsOneWidget);
+    expect(await f.store.refusedKeys(), {f.keys.public});
+  });
+
+  journey('a retired saved key is not offered again', (tester, f) async {
+    f.bindStatus = 409;
+    final original = await rejectedSavedChoice(tester, f);
+    expect(f.flow.problem, HostedFlowProblem.identityRefused);
+    // The refused saved key is left out, so a new identity is created.
+    await f.tap(tester, 'Choose a different identity');
+    final saved = (await f.store.read())!;
+    expect(saved.pubkey, isNot(f.keys.public));
+    expect(f.bound, saved.pubkey);
+    expect((await original.read())!.pubkey, f.keys.public);
+  });
+
+  journey('an already-bound key gets its own message and stays saved', (
+    tester,
+    f,
+  ) async {
+    f
+      ..bindStatus = 409
+      ..bindReason = 'pubkey_already_bound';
+    await rejectedSavedChoice(tester, f);
+    expect(f.flow.problem, HostedFlowProblem.identityAlreadyBound);
+    expect(find.text('Choose a different identity'), findsOneWidget);
+    expect(await f.store.refusedKeys(), isEmpty);
+    expect((await f.store.read())!.pubkey, f.keys.public);
+  });
+
+  for (final reason in ['identity_already_bound', 'challenge_consumed', '']) {
+    journey('a 409 not about the key ($reason) records no refusal', (
+      tester,
+      f,
+    ) async {
+      f
+        ..bindStatus = 409
+        ..bindReason = reason;
+      await rejectedSavedChoice(tester, f);
+      expect(f.flow.problem, HostedFlowProblem.requestRejected);
+      expect(await f.store.refusedKeys(), isEmpty);
+      expect((await f.store.read())!.pubkey, f.keys.public);
+    });
+  }
+
+  journey('an unreadable refusal list stops setup and keeps the key', (
+    tester,
+    f,
+  ) async {
+    final refusedKey =
+        '${AccountIdentityStore.refusedStorageKey}_${base64Url.encode(utf8.encode('new-owner'))}';
+    await f.initialize();
+    await const FlutterSecureStorage().write(key: refusedKey, value: 'garbled');
+    await f.mount(tester);
+    await f.container.read(builderlabAccountProvider).clearLocalSession();
+    f
+      ..subject = 'new-owner'
+      ..bound = null;
+    await f.flow.signInAccount();
+    await f.settle(tester);
+    expect(f.flow.problem, HostedFlowProblem.identityUnreadable);
+    expect(await const FlutterSecureStorage().read(key: refusedKey), 'garbled');
+    expect(f.sent('/verify'), isEmpty);
+  });
+
   journey('a release outlived by leaving cannot reopen the flow', (
     tester,
     f,
@@ -1411,27 +1532,151 @@ void main() {
     expect(await f.store.read(), isNull);
   });
 
-  journey('a rejected paired key offers no other identity', (tester, f) async {
-    if (!HostedEnvironment.requiresAuth('paired.communities.buzz.xyz')) return;
+  journey(
+    'a refused cloud identity can be replaced by a new one, across restart',
+    (tester, f) async {
+      // Unpairing on the web retires a key for good, but its cloud backup
+      // stays, so every sign-in restores the same refused key.
+      await f.initialize(localIdentity: false, cloudChoice: true);
+      // An upgraded install also keeps the key in its pre-account slot, with
+      // this account's receipt, which must not migrate back once released.
+      await AccountIdentityStore().create(
+        f.keys.nsec,
+        recoveredBackup: BackupReceipt(
+          backend: BuilderlabAccountClient.origin.origin,
+          subject: 'journey-owner',
+          pubkey: f.keys.public,
+          backupId: 'backup-1',
+        ),
+      );
+      f.cloudKeys.add(f.keys);
+      f.rejectedBindings.add(f.keys.public);
+      f.bindStatus = 409;
+      await f.mount(tester);
+      await f.flow.signInAccount();
+      await f.settle(tester);
+      expect(f.flow.problem, HostedFlowProblem.identityRefused);
+      expect((await f.store.read())!.pubkey, f.keys.public);
+      await f.restart(tester);
+      await f.flow.signInAccount();
+      await f.settle(tester);
+      expect(f.flow.problem, HostedFlowProblem.identityRefused);
+      // With no other identity to offer, a new one is created. Its first
+      // binding fails, and the app restarts before it is bound.
+      f.challengeStatus = 503;
+      await f.tap(tester, 'Choose a different identity');
+      final replacement = (await f.store.read())!.pubkey;
+      expect(replacement, isNot(f.keys.public));
+      expect(f.bound, isNull);
+      f.challengeStatus = null;
+      await f.restart(tester);
+      await f.flow.signInAccount();
+      await f.settle(tester);
+      // The refused key stays set aside, so the replacement is offered again.
+      await f.tap(tester, 'Back up and continue');
+      expect(f.flow.problem, isNull);
+      final saved = (await f.store.read())!;
+      expect(saved.pubkey, replacement);
+      expect(saved.pubkey, isNot(f.keys.public));
+      expect(f.bound, saved.pubkey);
+      expect(saved.backup!.subject, 'journey-owner');
+    },
+  );
+
+  journey(
+    'a refused cloud identity makes way for a second backup, across restart',
+    (tester, f) async {
+      await f.initialize(localIdentity: false, cloudChoice: true);
+      f.cloudKeys.addAll([f.keys, f.secondKeys]);
+      f.rejectedBindings.add(f.keys.public);
+      f.bindStatus = 409;
+      await f.mount(tester);
+      await f.flow.signInAccount();
+      await f.settle(tester);
+      await f.tap(tester, fullNpub(f.keys.public)!);
+      expect(f.flow.problem, HostedFlowProblem.identityRefused);
+      await f.restart(tester);
+      await f.flow.signInAccount();
+      await f.settle(tester);
+      // The saved refused choice is retried, not reported as a mismatch.
+      expect(f.flow.problem, HostedFlowProblem.identityRefused);
+      expect(find.text('Choose a different identity'), findsOneWidget);
+      await f.tap(tester, 'Choose a different identity');
+      // Only the second backup is left to recover.
+      expect(find.text(fullNpub(f.keys.public)!), findsNothing);
+      if (find.text(fullNpub(f.secondKeys.public)!).evaluate().isNotEmpty) {
+        await f.tap(tester, fullNpub(f.secondKeys.public)!);
+      }
+      expect(f.flow.problem, isNull);
+      expect(f.bound, f.secondKeys.public);
+      // The released key stays on this device, outside the account slot.
+      final kept = (await AccountIdentityStore()
+          .forPairing(f.keys.public)
+          .read())!;
+      expect(kept.backup, isNull);
+    },
+  );
+
+  journey('an imported key that is refused stays on the device after release', (
+    tester,
+    f,
+  ) async {
+    // An imported key has no backup and no other copy, so release keeps it
+    // in its pairing slot rather than looping on the refusal.
     await f.initialize(localIdentity: false, cloudChoice: true);
+    f.rejectedBindings.add(f.secondKeys.public);
+    f.bindStatus = 409;
     await f.mount(tester);
-    f.rejectedBindings.add(f.keys.public);
-    await f.flow.stagePairedCommunity(
-      Community.create(
-        name: 'Paired',
-        relayUrl: 'https://paired.communities.buzz.xyz',
-        pubkey: f.keys.public,
-        nsec: f.keys.nsec,
-      ),
-      isCurrent: () => true,
-    );
-    await f.flow.retry();
+    await f.flow.signInAccount(importIdentity: true);
     await f.settle(tester);
+    await f.tap(tester, 'Import existing identity');
+    await tester.enterText(
+      find.byType(TextField).hitTestable(),
+      f.secondKeys.nsec,
+    );
+    await f.tap(tester, 'Preview identity');
+    await f.tap(tester, 'Import this identity');
     await f.tap(tester, 'Back up and continue');
-    expect(f.flow.problem, HostedFlowProblem.requestRejected);
-    expect(f.flow.canChooseDifferentIdentity, isFalse);
-    expect(find.text('Choose a different identity'), findsNothing);
+    expect(f.flow.problem, HostedFlowProblem.identityRefused);
+    await f.tap(tester, 'Choose a different identity');
+    expect(f.flow.problem, isNull);
+    expect(
+      (await f.store.forPairing(f.secondKeys.public).read())!.pubkey,
+      f.secondKeys.public,
+    );
+    expect((await f.store.read())?.pubkey, isNot(f.secondKeys.public));
   });
+
+  for (final status in [422, 409]) {
+    journey('a rejected paired key ($status) offers no other identity', (
+      tester,
+      f,
+    ) async {
+      if (!HostedEnvironment.requiresAuth('paired.communities.buzz.xyz')) {
+        return;
+      }
+      await f.initialize(localIdentity: false, cloudChoice: true);
+      await f.mount(tester);
+      f
+        ..bindStatus = status
+        ..rejectedBindings.add(f.keys.public);
+      await f.flow.stagePairedCommunity(
+        Community.create(
+          name: 'Paired',
+          relayUrl: 'https://paired.communities.buzz.xyz',
+          pubkey: f.keys.public,
+          nsec: f.keys.nsec,
+        ),
+        isCurrent: () => true,
+      );
+      await f.flow.retry();
+      await f.settle(tester);
+      await f.tap(tester, 'Back up and continue');
+      expect(f.flow.problem, HostedFlowProblem.requestRejected);
+      expect(f.flow.canChooseDifferentIdentity, isFalse);
+      expect(find.text('Choose a different identity'), findsNothing);
+    });
+  }
 
   for (final status in [503, 403]) {
     journey('ambiguous binding failure ($status) offers no release', (

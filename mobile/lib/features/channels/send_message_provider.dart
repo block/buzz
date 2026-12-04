@@ -1,4 +1,6 @@
 import 'dart:async';
+import 'package:flutter/foundation.dart' show listEquals;
+import 'queued_event_journal.dart';
 
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 
@@ -8,6 +10,7 @@ import '../channels/channel_management_provider.dart';
 import '../../shared/profile/user_cache_provider.dart';
 import '../../shared/profile/user_profile.dart';
 import 'channel.dart';
+import 'composer_send_origin.dart';
 import 'me/me_messages_provider.dart';
 import 'channel_messages_provider.dart';
 import 'message_mention_pubkeys.dart';
@@ -55,8 +58,9 @@ class SendMessage {
   /// thread head). Tags are built to match the desktop's `buildReplyTags`
   /// convention with `root` / `reply` markers. Pass [mediaTags] to append
   /// relay-validated `imeta` tags and NIP-30 `emoji` tags. [mayPublish] is
-  /// asked after every wait, right before the event is signed and published;
-  /// when it says no, nothing is published and this throws.
+  /// asked after every wait, once the event is signed and shown locally and
+  /// right before it is published; when it says no, nothing is published,
+  /// the local message is removed and this throws.
   Future<void> call({
     required String channelId,
     required String content,
@@ -87,12 +91,129 @@ class SendMessage {
           )
         : explicitMentions;
 
+    final journal = QueuedEventJournal.current;
+    final saved = journal?.event;
+    final List<List<String>> tags;
+    try {
+      tags = await _outgoingTags(
+        channelId: channelId,
+        parentEventId: parentEventId,
+        rootEventId: rootEventId,
+        recipients: resolvedMentions,
+        additionalTags: mediaTags,
+        authorPubkey: authorPubkey,
+        dmRecipientPubkeys: dmRecipientPubkeys,
+      );
+      if (saved != null &&
+          (saved.pubkey != authorPubkey ||
+              saved.kind != EventKind.streamMessage ||
+              saved.content != content ||
+              saved.tags.length != tags.length ||
+              !Iterable<int>.generate(
+                tags.length,
+              ).every((i) => listEquals(saved.tags[i], tags[i])))) {
+        throw QueuedEventChanged();
+      }
+    } on Exception catch (error) {
+      // A saved event may already be on the relay even though the message
+      // would no longer be sent the same way, so check before reporting it.
+      if (saved == null ||
+          (error is! MentionTagException && error is! QueuedEventChanged)) {
+        rethrow;
+      }
+      _ensureDeliveryValid();
+      if (await _signedEventRelay.containsEvent(saved)) return;
+      throw QueuedDeliveryUnconfirmed();
+    }
+
+    _ensureDeliveryValid();
+    NostrEvent? localMessage;
+    try {
+      Future<void> insert(NostrEvent event) async {
+        await beforePublish?.call(event);
+        _ensureDeliveryValid();
+        validateDelivery?.call();
+        localMessage = event;
+        _markLocalMessageForAnimation(channelId, event.id);
+        _addLocalMessage(channelId, event);
+        ComposerSendOrigin.didInsertLocalMessage();
+      }
+
+      Future<void> signAndSend() async {
+        await _signedEventRelay.submit(
+          kind: EventKind.streamMessage,
+          content: content,
+          tags: tags,
+          onSigned: (event) async {
+            await journal?.persist(event);
+            await insert(event);
+          },
+          mayPublish: mayPublish,
+        );
+      }
+
+      if (saved == null) {
+        await signAndSend();
+      } else {
+        await insert(saved);
+        try {
+          await _signedEventRelay.publishExisting(
+            saved,
+            mayPublish: mayPublish,
+          );
+        } catch (failure) {
+          if (!failure.toString().contains(
+            'invalid: event timestamp too far from server time',
+          )) {
+            rethrow;
+          }
+          _ensureDeliveryValid();
+          if (!await _signedEventRelay.containsEvent(saved)) {
+            throw QueuedDeliveryUnconfirmed();
+          }
+        }
+      }
+      final event = localMessage;
+      if (event != null) _completeLocalMessage(channelId, event.id);
+    } catch (error) {
+      final event = localMessage;
+      try {
+        final acknowledgementLost =
+            error is RelayAckLostError || error is RelayAckTimeoutError;
+        // A journaled send already has a durable owner that retries it.
+        if (journal != null ||
+            (error is! RelayNotConnectedError &&
+                !(acknowledgementLost && event != null))) {
+          rethrow;
+        }
+        final fallback = ComposerSendOrigin.queueAfterConnectionLoss(
+          acknowledgementLost ? event : null,
+        );
+        if (fallback == null) rethrow;
+        await fallback;
+        ComposerSendOrigin.finishQueuedSend();
+      } finally {
+        // A saved send shows as its Pending row until the relay accepts it.
+        if (event != null) _removeLocalMessage(channelId, event.id);
+      }
+    }
+  }
+
+  Future<List<List<String>>> _outgoingTags({
+    required String channelId,
+    required String? parentEventId,
+    required String? rootEventId,
+    required List<String> recipients,
+    required List<List<String>> additionalTags,
+    required String? authorPubkey,
+    Set<String>? dmRecipientPubkeys,
+  }) async {
     // Normalize mentions: lowercase, deduplicate, exclude self (matching
     // the desktop's normalizeMentionPubkeys).
     final selfLower = authorPubkey?.toLowerCase();
     final seenMentions = <String>{?selfLower};
     final normalizedMentions = <String>[
-      for (final pk in resolvedMentions)
+      for (final pk in recipients)
         if (seenMentions.add(pk.toLowerCase())) pk,
     ];
 
@@ -101,7 +222,7 @@ class SendMessage {
     bool isReference(List<String> tag) =>
         tag.length == 2 && tag[0] == 'mention';
     final references = [
-      for (final tag in mediaTags)
+      for (final tag in additionalTags)
         if (isReference(tag)) tag[1],
     ];
     final mentionTags = writeMentionTags(
@@ -112,38 +233,13 @@ class SendMessage {
           : await _recipientMembers(channelId, dmRecipientPubkeys, selfLower),
     );
 
-    final tags = <List<String>>[
+    return <List<String>>[
       ['h', channelId],
       if (parentEventId != null) ..._buildReplyTags(parentEventId, rootEventId),
       ...mentionTags,
-      for (final tag in mediaTags)
+      for (final tag in additionalTags)
         if (!isReference(tag)) tag,
     ];
-
-    _ensureDeliveryValid();
-    NostrEvent? localMessage;
-    try {
-      await _signedEventRelay.submit(
-        kind: EventKind.streamMessage,
-        content: content,
-        tags: tags,
-        onSigned: (event) async {
-          await beforePublish?.call(event);
-          _ensureDeliveryValid();
-          validateDelivery?.call();
-          localMessage = event;
-          _markLocalMessageForAnimation(channelId, event.id);
-          _addLocalMessage(channelId, event);
-        },
-        mayPublish: mayPublish,
-      );
-      final event = localMessage;
-      if (event != null) _completeLocalMessage(channelId, event.id);
-    } catch (_) {
-      final event = localMessage;
-      if (event != null) _removeLocalMessage(channelId, event.id);
-      rethrow;
-    }
   }
 
   /// Resolve every identity that is actually a current member of this DM.
@@ -275,7 +371,37 @@ final meSendMessageProvider = Provider<SendMessage>(
   (ref) => _sender(ref, personal: true),
 );
 
-SendMessage _sender(Ref ref, {bool personal = false}) {
+/// Delivers saved sends without touching a timeline. A saved send shows as
+/// its outbox row until the relay accepts it, so delivery never opens a
+/// conversation and a retry never flashes a bubble.
+final outboxSendMessageProvider = Provider<SendMessage>(
+  (ref) => _sender(ref, timeline: false),
+);
+
+/// Shows an accepted saved send in its conversation, if a page shows it.
+/// A chat the user left stays cached, and reading it would rebuild it and
+/// subscribe again, so the live subscription shows it there instead.
+final showOutboxAcceptedProvider = Provider(
+  (ref) =>
+      ({
+        required String channelId,
+        required bool personal,
+        required NostrEvent event,
+      }) {
+        final messages = (personal
+            ? meMessagesProvider
+            : channelMessagesProvider)(channelId);
+        if (!ref.read(relaySessionProvider.notifier).showsChannel(channelId) ||
+            !ref.exists(messages)) {
+          return;
+        }
+        ref.read(messages.notifier)
+          ..addLocalMessage(event)
+          ..completeLocalMessage(event.id);
+      },
+);
+
+SendMessage _sender(Ref ref, {bool personal = false, bool timeline = true}) {
   final messages = personal ? meMessagesProvider : channelMessagesProvider;
   final config = ref.watch(relayConfigProvider);
   return SendMessage(
@@ -286,15 +412,28 @@ SendMessage _sender(Ref ref, {bool personal = false}) {
     fetchMembers: (channelId) =>
         ref.read(channelMembersProvider(channelId).future),
     readUserCache: () => ref.read(userCacheProvider),
-    addLocalMessage: (channelId, event) =>
-        ref.read(messages(channelId).notifier).addLocalMessage(event),
-    markLocalMessageForAnimation: (channelId, eventId) => ref
-        .read(localMessageSendAnimationProvider(channelId).notifier)
-        .mark(eventId),
-    completeLocalMessage: (channelId, eventId) =>
-        ref.read(messages(channelId).notifier).completeLocalMessage(eventId),
-    removeLocalMessage: (channelId, eventId) =>
-        ref.read(messages(channelId).notifier).removeLocalMessage(eventId),
+    addLocalMessage: (channelId, event) {
+      if (timeline) {
+        ref.read(messages(channelId).notifier).addLocalMessage(event);
+      }
+    },
+    markLocalMessageForAnimation: (channelId, eventId) {
+      if (timeline) {
+        ref
+            .read(localMessageSendAnimationProvider(channelId).notifier)
+            .mark(eventId);
+      }
+    },
+    completeLocalMessage: (channelId, eventId) {
+      if (timeline) {
+        ref.read(messages(channelId).notifier).completeLocalMessage(eventId);
+      }
+    },
+    removeLocalMessage: (channelId, eventId) {
+      if (timeline) {
+        ref.read(messages(channelId).notifier).removeLocalMessage(eventId);
+      }
+    },
     isDeliveryValid: () {
       final currentConfig = ref.read(relayConfigProvider);
       return currentConfig.baseUrl == config.baseUrl &&

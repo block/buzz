@@ -9,6 +9,7 @@
 //! For WebSocket auth, the NIP-OA `auth` tag is extracted from the signed AUTH
 //! event itself (the tag is integrity-protected by the event signature).
 
+use buzz_db::Scope;
 use std::sync::Arc;
 
 use axum::extract::ws::Message as WsMessage;
@@ -177,7 +178,7 @@ async fn principal_ban_verdict(
     } else {
         state
             .db
-            .moderation_restriction_state(community, key.as_bytes())
+            .moderation_restriction_state(Scope::Home(community), key.as_bytes())
             .await
     };
     let (outcome, source) = match restriction {
@@ -379,7 +380,7 @@ pub(crate) async fn admitted_owner(
     }
     match state
         .db
-        .get_agent_channel_policy(community, pubkey.as_bytes())
+        .get_agent_channel_policy(Scope::Home(community), pubkey.as_bytes())
         .await
     {
         Ok(row) => {
@@ -702,7 +703,7 @@ pub async fn handle_auth(event: nostr::Event, conn: Arc<ConnectionState>, state:
             {
                 let allowlist = state
                     .db
-                    .is_pubkey_allowed(conn.tenant.community(), pubkey.as_bytes())
+                    .is_pubkey_allowed(Scope::Home(conn.tenant.community()), pubkey.as_bytes())
                     .await;
                 if let Err(e) = &allowlist {
                     warn!(conn_id = %conn_id, pubkey = %pubkey.to_hex(), error = %e,
@@ -962,17 +963,27 @@ pub async fn handle_auth(event: nostr::Event, conn: Arc<ConnectionState>, state:
             // [FI-TRACE-DENY-SET]
             if let Some(assertion) = &conn.nip_fi_assertion {
                 if let Some(deny_map) = state.nip_fi_deny_map.as_deref() {
-                    if crate::nip_fi_core::assertion_denied(deny_map, assertion, chrono::Utc::now())
-                    {
-                        attempt.log(AuthResult::Denied(crate::access::AuthReason::DenySet));
-                        metrics::counter!(
-                            "buzz_nip_fi_admission_denied_total",
-                            "reason" => "deny_set_post_registration"
-                        )
-                        .increment(1);
+                    if let Some(refusal) = crate::nip_fi_core::assertion_denied(
+                        deny_map,
+                        assertion,
+                        chrono::Utc::now(),
+                    ) {
+                        let (auth_reason, reason) = match refusal.class {
+                            buzz_auth::DenialClass::AuthorizationDenied => (
+                                crate::access::AuthReason::DenySet,
+                                "deny_set_post_registration",
+                            ),
+                            _ => (
+                                crate::access::AuthReason::AuthorizationUnavailable,
+                                "deny_set_restoring",
+                            ),
+                        };
+                        attempt.log(AuthResult::Denied(auth_reason));
+                        metrics::counter!("buzz_nip_fi_admission_denied_total", "reason" => reason)
+                            .increment(1);
                         conn.community_control
-                            .deny_nip_fi_enforce(crate::nip_fi_shadow::DENY_SET.by(Some(pubkey)));
-                        deny_nip_fi_auth(&conn, buzz_auth::DenialClass::AuthorizationDenied);
+                            .deny_nip_fi_enforce(refusal.by(Some(pubkey)));
+                        deny_nip_fi_auth(&conn, refusal.class);
                         return;
                     }
                 }
@@ -1288,9 +1299,9 @@ mod tests {
                 .await
                 .expect("pubsub manager"),
         );
-        let audit = buzz_audit::AuditService::new(pool.clone());
+        let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
         let auth = buzz_auth::AuthService::new(config.auth.clone());
-        let search = buzz_search::SearchService::new(pool.clone());
+        let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),
             buzz_workflow::WorkflowConfig::default(),
@@ -1704,9 +1715,9 @@ mod tests {
                 .await
                 .expect("pubsub manager"),
         );
-        let audit = buzz_audit::AuditService::new(pool.clone());
+        let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
         let auth = buzz_auth::AuthService::new(config.auth.clone());
-        let search = buzz_search::SearchService::new(pool.clone());
+        let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let db = buzz_db::Db::from_pool(pool);
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),
@@ -1823,7 +1834,11 @@ mod tests {
             Some(crate::nip_fi_core::NipFiSession::new("test-issuer", None)),
         );
         assert_eq!(
-            state.conn_manager.disconnect_nip_fi("test-issuer", &pubkey),
+            state.conn_manager.disconnect_nip_fi(
+                "test-issuer",
+                &pubkey,
+                buzz_auth::DenyScope::WholeKey
+            ),
             1
         );
         let admin_disconnect = harness.wire_frames().await;
@@ -2075,6 +2090,7 @@ mod tests {
 
     mod postgres_tests {
         use super::*;
+        use buzz_db::Scope;
 
         // Shadow records the deny-set check where enforce runs it, and admits
         // with OK(true) either way, as Off does. Mutation: deleting root's
@@ -2192,7 +2208,13 @@ mod tests {
                     if matches!(case, Case::BannedOwner | Case::BannedOwnerWithCleanNipOa) {
                         state
                             .db
-                            .ban_community_member(community, &owner_bytes, &owner_bytes, None, None)
+                            .ban_community_member(
+                                Scope::Home(community),
+                                &owner_bytes,
+                                &owner_bytes,
+                                None,
+                                None,
+                            )
                             .await
                             .expect("ban owner");
                     }
@@ -2200,14 +2222,14 @@ mod tests {
                         for key in [agent.public_key(), stored] {
                             state
                                 .db
-                                .ensure_user(community, key.as_bytes())
+                                .ensure_user(Scope::Home(community), key.as_bytes())
                                 .await
                                 .expect("ensure user");
                         }
                         assert!(state
                             .db
                             .set_agent_owner(
-                                community,
+                                Scope::Home(community),
                                 agent.public_key().as_bytes(),
                                 stored.as_bytes()
                             )
@@ -2353,14 +2375,14 @@ mod tests {
                                     for key in [agent, stored] {
                                         state
                                             .db
-                                            .ensure_user(community, key.as_bytes())
+                                            .ensure_user(Scope::Home(community), key.as_bytes())
                                             .await
                                             .expect("ensure user");
                                     }
                                     assert!(state
                                         .db
                                         .set_agent_owner(
-                                            community,
+                                            Scope::Home(community),
                                             agent.as_bytes(),
                                             stored.as_bytes()
                                         )
@@ -2374,7 +2396,13 @@ mod tests {
                                     let bytes = key.to_bytes();
                                     state
                                         .db
-                                        .ban_community_member(community, &bytes, &bytes, None, None)
+                                        .ban_community_member(
+                                            Scope::Home(community),
+                                            &bytes,
+                                            &bytes,
+                                            None,
+                                            None,
+                                        )
                                         .await
                                         .expect("ban owner");
                                 }
@@ -2454,7 +2482,7 @@ mod tests {
                         let community = seeded_community(&state).await;
                         state
                             .db
-                            .ensure_user(community, agent.public_key().as_bytes())
+                            .ensure_user(Scope::Home(community), agent.public_key().as_bytes())
                             .await
                             .expect("ensure user");
                         let conn = enforce_root_conn_gated(
@@ -2612,13 +2640,13 @@ mod tests {
                 .expect("hook channel closed");
             state
                 .db
-                .ensure_user(community, owner.public_key().as_bytes())
+                .ensure_user(Scope::Home(community), owner.public_key().as_bytes())
                 .await
                 .expect("ensure owner");
             state
                 .db
                 .ban_community_member(
-                    community,
+                    Scope::Home(community),
                     &owner.public_key().to_bytes(),
                     &Keys::generate().public_key().to_bytes(),
                     None,
@@ -2640,7 +2668,7 @@ mod tests {
                 state
                     .db
                     .is_agent_owner(
-                        community,
+                        Scope::Home(community),
                         agent.public_key().as_bytes(),
                         owner.public_key().as_bytes(),
                     )
@@ -2695,7 +2723,7 @@ mod tests {
             state
                 .db
                 .ban_community_member(
-                    banned_community,
+                    Scope::Home(banned_community),
                     &member.public_key().to_bytes(),
                     &Keys::generate().public_key().to_bytes(),
                     None,
@@ -2838,7 +2866,7 @@ mod tests {
             state
                 .db
                 .remove_relay_member(
-                    removed_community,
+                    Scope::Home(removed_community),
                     &member.public_key().to_hex(),
                     &nostr::Keys::generate(),
                 )
@@ -2848,7 +2876,10 @@ mod tests {
             assert!(
                 state
                     .db
-                    .is_relay_member(removed_community, &member.public_key().to_hex())
+                    .is_relay_member(
+                        Scope::Home(removed_community),
+                        &member.public_key().to_hex()
+                    )
                     .await
                     .expect("routed read"),
                 "precondition: the routed read still sees the stale replica row"
@@ -2911,14 +2942,17 @@ mod tests {
             for key in [&agent, &prior_owner] {
                 state
                     .db
-                    .ensure_user_for_authorization(community, key.public_key().as_bytes())
+                    .ensure_user_for_authorization(
+                        Scope::Home(community),
+                        key.public_key().as_bytes(),
+                    )
                     .await
                     .expect("seed user");
             }
             assert!(state
                 .db
                 .set_agent_owner_for_authorization(
-                    community,
+                    Scope::Home(community),
                     agent.public_key().as_bytes(),
                     prior_owner.public_key().as_bytes(),
                 )
@@ -2978,7 +3012,7 @@ mod tests {
                 state
                     .db
                     .add_relay_member(
-                        community,
+                        Scope::Home(community),
                         &keys.public_key().to_hex(),
                         "member",
                         None,
@@ -3083,14 +3117,17 @@ mod tests {
             for key in [&owner, &stored] {
                 state
                     .db
-                    .ensure_user_for_authorization(community, key.public_key().as_bytes())
+                    .ensure_user_for_authorization(
+                        Scope::Home(community),
+                        key.public_key().as_bytes(),
+                    )
                     .await
                     .expect("seed user");
             }
             assert!(state
                 .db
                 .set_agent_owner_for_authorization(
-                    community,
+                    Scope::Home(community),
                     stored.public_key().as_bytes(),
                     owner.public_key().as_bytes(),
                 )
@@ -3153,7 +3190,10 @@ mod tests {
             use buzz_db::channel::{ChannelType, ChannelUpdate, ChannelVisibility};
             state
                 .db
-                .ensure_user_for_authorization(community, owner.public_key().as_bytes())
+                .ensure_user_for_authorization(
+                    Scope::Home(community),
+                    owner.public_key().as_bytes(),
+                )
                 .await
                 .expect("seed owner");
             let mut channels = Vec::new();
@@ -3161,7 +3201,7 @@ mod tests {
                 let channel = state
                     .db
                     .create_channel(
-                        community,
+                        Scope::Home(community),
                         name,
                         ChannelType::Stream,
                         ChannelVisibility::Open,
@@ -3175,8 +3215,7 @@ mod tests {
                 state
                     .db
                     .update_channel(
-                        community,
-                        channel,
+                        Scope::Channel(community, channel),
                         ChannelUpdate {
                             auto_join: Some(true),
                             ..Default::default()
@@ -3248,7 +3287,7 @@ mod tests {
                 async move {
                     state
                         .db
-                        .get_member_role(community, channel, &pubkey)
+                        .get_member_role(Scope::Channel(community, channel), &pubkey)
                         .await
                         .expect("member role")
                 }
@@ -3266,7 +3305,7 @@ mod tests {
             let person_key = person.public_key().to_bytes();
             state
                 .db
-                .remove_member(community, channel, &person_key, &person_key)
+                .remove_member(Scope::Channel(community, channel), &person_key, &person_key)
                 .await
                 .expect("leave");
             admit_and_settle(&state, community, &person, "auto-join-again", None).await;
@@ -3292,7 +3331,7 @@ mod tests {
                 let _ = state
                     .db
                     .add_relay_member_with_default_channels(
-                        community,
+                        Scope::Home(community),
                         &keys.public_key().to_hex(),
                         "member",
                         "invite",
@@ -3312,7 +3351,10 @@ mod tests {
                 assert_eq!(
                     state
                         .db
-                        .get_member_role(community, channel, &keys.public_key().to_bytes())
+                        .get_member_role(
+                            Scope::Channel(community, channel),
+                            &keys.public_key().to_bytes()
+                        )
                         .await
                         .expect("membership")
                         .as_deref(),
@@ -3320,7 +3362,10 @@ mod tests {
                 );
                 assert!(state
                     .db
-                    .pending_default_channel_join(community, &keys.public_key().to_hex())
+                    .pending_default_channel_join(
+                        Scope::Home(community),
+                        &keys.public_key().to_hex()
+                    )
                     .await
                     .expect("pending")
                     .is_none());
@@ -3331,7 +3376,7 @@ mod tests {
             let _ = state
                 .db
                 .add_relay_member(
-                    community,
+                    Scope::Home(community),
                     &roster_only.public_key().to_hex(),
                     "member",
                     None,
@@ -3341,14 +3386,20 @@ mod tests {
                 .expect("roster-only add");
             assert!(state
                 .db
-                .pending_default_channel_join(community, &roster_only.public_key().to_hex())
+                .pending_default_channel_join(
+                    Scope::Home(community),
+                    &roster_only.public_key().to_hex()
+                )
                 .await
                 .expect("pending")
                 .is_none());
             admit_and_settle(&state, community, &roster_only, "roster-only", None).await;
             assert!(state
                 .db
-                .get_member_role(community, channel, &roster_only.public_key().to_bytes())
+                .get_member_role(
+                    Scope::Channel(community, channel),
+                    &roster_only.public_key().to_bytes()
+                )
                 .await
                 .expect("membership")
                 .is_none());
@@ -3357,7 +3408,10 @@ mod tests {
             assert!(
                 state
                     .db
-                    .get_member_role(community, later, &person.public_key().to_bytes())
+                    .get_member_role(
+                        Scope::Channel(community, later),
+                        &person.public_key().to_bytes()
+                    )
                     .await
                     .expect("membership")
                     .is_none(),
@@ -3400,7 +3454,7 @@ mod tests {
                             roles.push(
                                 state
                                     .db
-                                    .get_member_role(community, channel, &pubkey)
+                                    .get_member_role(Scope::Channel(community, channel), &pubkey)
                                     .await
                                     .expect("member role"),
                             );
@@ -3417,7 +3471,7 @@ mod tests {
                         let _ = state
                             .db
                             .add_relay_member_with_default_channels(
-                                community,
+                                Scope::Home(community),
                                 &person.public_key().to_hex(),
                                 "member",
                                 "invite",
@@ -3607,9 +3661,10 @@ mod tests {
                     .await
                     .expect("pubsub manager"),
             );
-            let audit = buzz_audit::AuditService::new(pool.clone());
+            let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
             let auth = buzz_auth::AuthService::new(config.auth.clone());
-            let search = buzz_search::SearchService::new(pool.clone());
+            let search =
+                buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
             let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
                 db.clone(),
                 buzz_workflow::WorkflowConfig::default(),
@@ -3804,7 +3859,7 @@ mod tests {
             // the deny check. Insert the deny entry into the live map.
             let until = Utc::now() + Duration::seconds(3600);
             let merge =
-                deny_map_for_insert.merge_cross_pod_deny("test-issuer", &target, until, Utc::now());
+                deny_map_for_insert.merge_cross_pod_deny("test-issuer", &target, until, Utc::now);
             assert!(
                 matches!(merge, buzz_auth::CrossPodMergeResult::Merged),
                 "W_deny_straddle: deny entry must be inserted during the hook window"
@@ -3816,9 +3871,11 @@ mod tests {
             // With the deny entry live, the scan finds exactly one session matching this
             // pubkey and closes it.
             let pubkey_bytes = target.to_bytes().to_vec();
-            let closed = state
-                .conn_manager
-                .disconnect_nip_fi("test-issuer", &pubkey_bytes);
+            let closed = state.conn_manager.disconnect_nip_fi(
+                "test-issuer",
+                &pubkey_bytes,
+                buzz_auth::DenyScope::WholeKey,
+            );
             assert_eq!(
                 closed, 1,
                 "W_deny_straddle: close scan must find exactly 1 registered session \
@@ -3998,17 +4055,20 @@ mod tests {
                     ISSUER_A,
                     &key.public_key(),
                     Utc::now() + Duration::seconds(3600),
-                    Utc::now(),
+                    Utc::now,
                 ),
                 buzz_auth::CrossPodMergeResult::Merged
             ));
             let pubkey_bytes = key.public_key().to_bytes().to_vec();
-            let closed = state
-                .conn_manager
-                .disconnect_nip_fi(ISSUER_A, &pubkey_bytes)
-                + state
-                    .community_connections
-                    .disconnect_nip_fi(ISSUER_A, &pubkey_bytes);
+            let closed = state.conn_manager.disconnect_nip_fi(
+                ISSUER_A,
+                &pubkey_bytes,
+                buzz_auth::DenyScope::WholeKey,
+            ) + state.community_connections.disconnect_nip_fi(
+                ISSUER_A,
+                &pubkey_bytes,
+                buzz_auth::DenyScope::WholeKey,
+            );
             assert_eq!(
                 closed, 0,
                 "issuer A's close scan must not match a session admitted under B"
@@ -4040,6 +4100,170 @@ mod tests {
                 ok_true |= is_ok_true(t.as_str());
             }
             assert!(ok_true, "B session must receive OK(true)");
+        }
+
+        // ── W_cutoff_straddle: a cutoff disconnect lands between registration
+        // and the deny check.  The session registers through production
+        // `from_assertion`, with a signed `iat` far from registration time.
+        // `iat == C`: the scan sees and cancels it, and it is never admitted.
+        // `iat == C + 0.5`: the scan skips it, it is admitted, and redelivery
+        // leaves it open.  Mutation: recording registration time, or flooring
+        // the signed `iat`, flips one case.  [FI-TRACE-DENY-SET]
+        #[tokio::test]
+        #[ignore = "requires Postgres"]
+        async fn w_cutoff_straddle_old_token_is_cancelled_and_never_admitted() {
+            w_cutoff_straddle_body(false).await;
+        }
+
+        #[tokio::test]
+        #[ignore = "requires Postgres"]
+        async fn w_cutoff_straddle_fresh_token_is_admitted_and_survives_redelivery() {
+            w_cutoff_straddle_body(true).await;
+        }
+
+        async fn w_cutoff_straddle_body(fresh: bool) {
+            use buzz_auth::{
+                DenyEntry, DenyScope, IssuerCapacity, NipFiDenyMap, VerifiedAssertion,
+            };
+            use chrono::{Duration, Utc};
+            use std::collections::HashMap;
+            use std::sync::Arc;
+            use tokio::sync::mpsc;
+            use tokio_util::sync::CancellationToken;
+            use uuid::Uuid;
+
+            let key = Keys::generate();
+            let deadline = Utc::now() + Duration::hours(1);
+            let c = Utc::now().timestamp() - 120;
+            let iat =
+                chrono::DateTime::from_timestamp(c, if fresh { 500_000_000 } else { 0 }).unwrap();
+            let assertion = VerifiedAssertion::for_test(Some(key.public_key()), vec![deadline])
+                .with_issued_at_for_test(iat);
+
+            let challenge = "w-cutoff-straddle-challenge".to_string();
+            let (send_tx, mut send_rx) = mpsc::channel::<WsMessage>(8);
+            let (ctrl_tx, _ctrl_rx) = mpsc::channel::<WsMessage>(8);
+            let (terminal_ctrl_tx, mut terminal_ctrl_rx) = mpsc::channel::<WsMessage>(1);
+            let cancel = CancellationToken::new();
+            let gate = crate::nip_fi_gate::SessionAdmissionGate::new(deadline, cancel.clone());
+            let community = buzz_core::tenant::CommunityId::from_uuid(Uuid::new_v4());
+            let conn = Arc::new(crate::connection::ConnectionState {
+                refusal_budget: Default::default(),
+                conn_id: Uuid::new_v4(),
+                tenant: buzz_core::tenant::TenantContext::resolved(
+                    community,
+                    "test.local".to_string(),
+                ),
+                remote_addr: "127.0.0.1:1234".parse().unwrap(),
+                auth_state: std::sync::Mutex::new(AuthState::Pending {
+                    challenge: challenge.clone(),
+                    started_at: std::time::Instant::now(),
+                }),
+                subscriptions: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+                send_tx,
+                ctrl_tx,
+                terminal_ctrl_tx,
+                cancel: cancel.clone(),
+                backpressure_count: Arc::new(std::sync::atomic::AtomicU8::new(0)),
+                grace_limit: 3,
+                nip_fi_assertion: Some(assertion),
+                session_deadline: Some(deadline),
+                nip_fi_gate: gate,
+                community_control: crate::state::CommunityConnectionControl::new(cancel.clone()),
+            });
+
+            let mut state = Arc::try_unwrap(auth_test_state_real_db_expect().await)
+                .unwrap_or_else(|arc| (*arc).clone());
+            let deny_map = Arc::new(NipFiDenyMap::new(
+                16,
+                vec![IssuerCapacity {
+                    issuer: "test-issuer".to_owned(),
+                    capacity: 16,
+                }],
+            ));
+            state.nip_fi_deny_map = Some(Arc::clone(&deny_map));
+            let state = Arc::new(state);
+            state.conn_manager.register(
+                conn.conn_id,
+                conn.send_tx.clone(),
+                conn.ctrl_tx.clone(),
+                conn.terminal_ctrl_tx.clone(),
+                None,
+                cancel.clone(),
+                community,
+                Arc::clone(&conn.backpressure_count),
+                Arc::clone(&conn.subscriptions),
+                conn.grace_limit,
+                conn.community_control.clone(),
+            );
+
+            let auth_event = nostr::EventBuilder::new(nostr::Kind::Authentication, "")
+                .tag(nostr::Tag::parse(["relay", "ws://test.local"]).unwrap())
+                .tag(nostr::Tag::parse(["challenge", &challenge]).unwrap())
+                .sign_with_keys(&key)
+                .unwrap();
+            let (arrived_rx, release) =
+                crate::nip_fi_test_hooks::deny_set_check_hook::arm(community);
+            let handle = tokio::spawn(handle_auth(
+                auth_event,
+                Arc::clone(&conn),
+                Arc::clone(&state),
+            ));
+            tokio::time::timeout(std::time::Duration::from_secs(5), arrived_rx)
+                .await
+                .expect("handler must reach before_deny_set_check within 5s")
+                .expect("arrived channel closed");
+
+            let scope = DenyScope::IssuedThrough(c);
+            let entry = DenyEntry {
+                until: Utc::now() + Duration::seconds(3600),
+                scope,
+            };
+            assert!(matches!(
+                deny_map.merge_cross_pod_deny("test-issuer", &key.public_key(), entry, Utc::now),
+                buzz_auth::CrossPodMergeResult::Merged
+            ));
+            let pubkey_bytes = key.public_key().to_bytes().to_vec();
+            let closed = state
+                .conn_manager
+                .disconnect_nip_fi("test-issuer", &pubkey_bytes, scope);
+            assert_eq!(closed, usize::from(!fresh), "the scan sees only iat <= C");
+
+            release.notify_one();
+            tokio::time::timeout(std::time::Duration::from_secs(5), handle)
+                .await
+                .expect("handle_auth must return within 5s after hook release")
+                .expect("handle_auth task must not panic");
+
+            // `AuthState` turns Authenticated before the barrier; admission
+            // is `mark_admitted`, i.e. the admitted index entry.
+            let admitted = state
+                .conn_manager
+                .has_admitted_connection(community, &pubkey_bytes);
+            let mut ok_true = false;
+            while let Ok(WsMessage::Text(t)) = send_rx.try_recv() {
+                ok_true |= is_ok_true(t.as_str());
+            }
+            if fresh {
+                assert!(admitted && ok_true, "iat > C must be admitted");
+                for _ in 0..3 {
+                    assert_eq!(
+                        state
+                            .conn_manager
+                            .disconnect_nip_fi("test-issuer", &pubkey_bytes, scope),
+                        0
+                    );
+                }
+                assert!(!cancel.is_cancelled(), "iat > C survives redelivery");
+            } else {
+                assert!(cancel.is_cancelled(), "iat == C must be cancelled");
+                assert!(!admitted, "iat == C must never reach mark_admitted");
+                assert!(!ok_true, "iat == C must never get OK(true)");
+                assert!(
+                    terminal_ctrl_rx.try_recv().is_ok(),
+                    "iat == C must get a terminal denial"
+                );
+            }
         }
 
         /// True iff `frame` is a NIP-01 `["OK", <id>, true, ...]` acceptance.
@@ -4153,7 +4377,7 @@ mod tests {
                 "test-issuer",
                 &denied_key,
                 Utc::now() + Duration::hours(1),
-                Utc::now(),
+                Utc::now,
             );
             assert!(matches!(merge, buzz_auth::CrossPodMergeResult::Merged));
             state.nip_fi_deny_map = Some(deny_map);
@@ -4178,9 +4402,11 @@ mod tests {
 
             // The close scan runs while the connection is still unproven: it
             // must miss it, leaving the handler's check as the only defence.
-            let closed = state
-                .conn_manager
-                .disconnect_nip_fi("test-issuer", &key.public_key().to_bytes());
+            let closed = state.conn_manager.disconnect_nip_fi(
+                "test-issuer",
+                &key.public_key().to_bytes(),
+                buzz_auth::DenyScope::WholeKey,
+            );
             assert_eq!(closed, 0, "close scan must miss the unproven connection");
             assert!(!cancel.is_cancelled());
 
@@ -4526,9 +4752,10 @@ mod tests {
                     .await
                     .expect("pubsub manager"),
             );
-            let audit = buzz_audit::AuditService::new(pool.clone());
+            let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
             let auth = buzz_auth::AuthService::new(config.auth.clone());
-            let search = buzz_search::SearchService::new(pool.clone());
+            let search =
+                buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
             let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
                 db.clone(),
                 buzz_workflow::WorkflowConfig::default(),
@@ -4751,7 +4978,7 @@ mod tests {
                     state
                         .db
                         .add_relay_member(
-                            community,
+                            Scope::Home(community),
                             &owner.public_key().to_hex(),
                             "member",
                             None,
@@ -4766,7 +4993,7 @@ mod tests {
                         state
                             .db
                             .add_relay_member(
-                                community,
+                                Scope::Home(community),
                                 &agent.to_hex(),
                                 "member",
                                 None,
@@ -4778,7 +5005,13 @@ mod tests {
                         let owner_bytes = owner.public_key().to_bytes();
                         state
                             .db
-                            .ban_community_member(community, &owner_bytes, &owner_bytes, None, None)
+                            .ban_community_member(
+                                Scope::Home(community),
+                                &owner_bytes,
+                                &owner_bytes,
+                                None,
+                                None,
+                            )
                             .await
                             .expect("ban owner");
                     }
@@ -4787,13 +5020,17 @@ mod tests {
                         for key in [&agent, &prior] {
                             state
                                 .db
-                                .ensure_user(community, key.as_bytes())
+                                .ensure_user(Scope::Home(community), key.as_bytes())
                                 .await
                                 .expect("ensure user");
                         }
                         assert!(state
                             .db
-                            .set_agent_owner(community, agent.as_bytes(), prior.as_bytes())
+                            .set_agent_owner(
+                                Scope::Home(community),
+                                agent.as_bytes(),
+                                prior.as_bytes()
+                            )
                             .await
                             .expect("seed prior owner"));
                     }
@@ -4815,13 +5052,64 @@ mod tests {
                     ));
                     assert!(state
                         .db
-                        .is_agent_owner(community, agent.as_bytes(), owner.public_key().as_bytes())
+                        .is_agent_owner(
+                            Scope::Home(community),
+                            agent.as_bytes(),
+                            owner.public_key().as_bytes()
+                        )
                         .await
                         .expect("read stored owner"));
                 } else {
                     harness.assert_fi_terminal(buzz_auth::DenialClass::AuthorizationDenied);
                 }
             }
+        }
+
+        /// While the deny map restores, root AUTH refuses with the
+        /// `authorization unavailable` terminal frame and a bare close, never
+        /// `authorization denied`.
+        #[tokio::test]
+        #[ignore = "requires Postgres — runs in postgres-ci nextest lane"]
+        async fn fi_restoring_deny_map_emits_terminal_authorization_unavailable() {
+            let pool = sqlx::PgPool::connect(&crate::test_support::database_url())
+                .await
+                .expect("PostgreSQL must be available");
+            let mut state = (*state_with_pool(pool, |_| {}).await).clone();
+            let deny_map = std::sync::Arc::new(buzz_auth::NipFiDenyMap::new(
+                16,
+                vec![buzz_auth::IssuerCapacity {
+                    issuer: "test-issuer".to_owned(),
+                    capacity: 16,
+                }],
+            ));
+            deny_map.begin_restore();
+            state.nip_fi_deny_map = Some(deny_map);
+            let state = std::sync::Arc::new(state);
+            let mut harness = AuthHarness::new(true);
+            let community = *harness.conn.tenant.community().as_uuid();
+            sqlx::query("INSERT INTO communities (id, host) VALUES ($1, $2)")
+                .bind(community)
+                .bind(format!("fi-restoring-{}.example", community.simple()))
+                .execute(state.db.pool())
+                .await
+                .expect("insert community");
+            harness.run(harness.auth_event(), state).await;
+            assert_eq!(
+                harness
+                    .terminal_rx
+                    .try_recv()
+                    .expect("terminal denial frame"),
+                crate::nip_fi_session::denial_frame(
+                    crate::nip_fi_session::NipFiWsRoute::Root,
+                    buzz_auth::DenialClass::AuthorizationUnavailable,
+                ),
+            );
+            assert!(harness.conn.cancel.is_cancelled());
+            assert_eq!(
+                *harness.conn.community_control.disconnect_reason().borrow(),
+                None,
+                "a bare close, never the 1008 of a revocation"
+            );
         }
 
         /// Carl's coverage gap: a matching-key FI connection whose pubkey is

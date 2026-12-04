@@ -93,7 +93,7 @@ pub const CREATED_AT_FLOOR_SECS: i64 = 960;
 /// commit hook, candidate tracking or ordering against TTL refresh is needed.
 /// NULL-channel rows never enter covered channel windows and need no query.
 pub(crate) async fn guard_event_created_at_floor(
-    tx: &mut crate::AdmittedTx,
+    tx: &mut crate::CommunityTx,
     created_at: DateTime<Utc>,
     channel_id: Option<Uuid>,
 ) -> crate::Result<()> {
@@ -514,6 +514,25 @@ impl ProbeError {
     }
 }
 
+impl crate::error::DatastoreSpanError for ProbeError {
+    fn span_error_type(&self) -> &'static str {
+        match self {
+            Self::Writer(e) => e.span_error_type(),
+            Self::MaskedActivity { .. } => "masked_activity",
+            Self::PreparedTransactions { .. } => "prepared_transactions",
+            Self::HeartbeatRowMissing => "heartbeat_row_missing",
+            Self::Deadline(_) => "deadline",
+        }
+    }
+
+    fn span_driver_error(&self) -> Option<crate::error::SpanDriverError<'_>> {
+        match self {
+            Self::Writer(e) => e.span_driver_error(),
+            _ => None,
+        }
+    }
+}
+
 /// Connect the probe's dedicated one-connection pool.
 ///
 /// The probe must not borrow the serving writer pool: under load its beat
@@ -887,7 +906,8 @@ pub const AURORA_IDENTITY_FN: &str = "aurora_db_instance_identifier";
 /// a wrong answer.
 #[datastore_span(
     name = "replica_fence_reader_supports_aurora_identity",
-    system = "postgresql"
+    system = "postgresql",
+    pool = "reader"
 )]
 pub async fn reader_supports_aurora_identity(conn: &mut PgConnection) -> Result<bool, sqlx::Error> {
     match sqlx::query(sqlx::AssertSqlSafe(format!(

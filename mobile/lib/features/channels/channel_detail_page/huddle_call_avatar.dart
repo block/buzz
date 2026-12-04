@@ -12,6 +12,7 @@ class _HuddleCallAvatar extends HookConsumerWidget {
     required this.preparingResponse,
     required this.onTap,
     this.contextualLabel,
+    this.isHuddleAgent = false,
     this.isSelf = false,
     this.frameSize = _huddleAvatarFrameSize,
   });
@@ -22,6 +23,9 @@ class _HuddleCallAvatar extends HookConsumerWidget {
 
   /// The huddle-scoped identity label, when resolved.
   final String? contextualLabel;
+
+  /// Whether the Huddle roster counts this participant as an agent.
+  final bool isHuddleAgent;
   final bool active;
   final double speakerLevel;
   final bool preparingResponse;
@@ -142,7 +146,8 @@ class _HuddleCallAvatar extends HookConsumerWidget {
       contextualLabel: contextualLabel,
       isSelf: isSelf,
     );
-    final isAgent = profile?.isAgent == true || fallbackLabel != null;
+    final isAgent =
+        isHuddleAgent || profile?.isAgent == true || fallbackLabel != null;
 
     final semanticStates = [
       label,
@@ -193,7 +198,7 @@ class _HuddleCallAvatar extends HookConsumerWidget {
                             : Curves.easeInOutCubic,
                         opacity: active ? 0.5 : 0,
                         child: ClipPath(
-                          clipper: _HuddleSpeakingRingClipper(
+                          clipper: AvatarRingClipper(
                             isAgent: isAgent,
                             strokeWidth: 4 * scale,
                           ),
@@ -310,27 +315,4 @@ String _huddleParticipantLabel({
   return (profileName?.isNotEmpty == true ? profileName : null) ??
       (directoryName?.isNotEmpty == true ? directoryName : null) ??
       (pubkey.isEmpty ? 'Participant' : shortPubkey(pubkey));
-}
-
-class _HuddleSpeakingRingClipper extends CustomClipper<Path> {
-  const _HuddleSpeakingRingClipper({
-    required this.isAgent,
-    required this.strokeWidth,
-  });
-  final bool isAgent;
-  final double strokeWidth;
-
-  @override
-  Path getClip(Size size) {
-    final rect = Offset.zero & size;
-    return Path.combine(
-      PathOperation.difference,
-      avatarPath(rect, isAgent: isAgent),
-      avatarPath(rect.deflate(strokeWidth), isAgent: isAgent),
-    );
-  }
-
-  @override
-  bool shouldReclip(_HuddleSpeakingRingClipper oldClipper) =>
-      oldClipper.isAgent != isAgent || oldClipper.strokeWidth != strokeWidth;
 }

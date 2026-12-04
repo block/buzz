@@ -25,6 +25,15 @@ class SidebarRelay {
   late final session = ConnectedRelaySession(
     httpClient: MockClient(_handleHttp),
     rateLimitGate: rateLimitGate,
+    socketFactory:
+        ({
+          required wsUrl,
+          required nsec,
+          required onMessage,
+          required onConnected,
+          required onDisconnected,
+        }) =>
+            _WorkspaceSocket((frame) => _onSend(frame, onMessage), onConnected),
   );
   late final signer = SignedEventRelay(session: session, nsec: keys.nsec);
   final _storedByRelay = <String?, List<NostrEvent>>{};
@@ -100,7 +109,9 @@ class SidebarRelay {
 
   List<List<dynamic>> reqsFor(String dTag, String prefix) => [
     for (final req in reqs)
-      if ((req[1] as String).startsWith(prefix) && _dTagOf(req) == dTag) req,
+      if ((req[1] as String).startsWith(prefix) &&
+          (_dTagsOf(req)?.contains(dTag) ?? false))
+        req,
   ];
 
   /// Delivers [event] on the live subscription for its `d` tag, or else on
@@ -114,7 +125,8 @@ class SidebarRelay {
   void closeLive(String dTag, String message) =>
       session.debugHandleMessage(['CLOSED', _liveSubIds[dTag], message]);
 
-  void _onSend(List<dynamic> message) {
+  void _onSend(List<dynamic> message, [void Function(List<dynamic>)? reply]) {
+    final acknowledge = reply ?? _reply;
     if (message.first == 'EVENT') {
       final event = NostrEvent.fromJson(message[1] as Map<String, dynamic>);
       published.add(event);
@@ -130,17 +142,21 @@ class SidebarRelay {
       ];
       final hold = holdOk;
       hold == null
-          ? scheduleMicrotask(() => _reply(ok))
-          : hold.future.then((_) => _reply(ok));
+          ? scheduleMicrotask(() => acknowledge(ok))
+          : hold.future.then((_) => acknowledge(ok));
     }
     if (message.first != 'REQ') return;
     reqs.add(message);
     final subId = message[1] as String;
     if (subId.startsWith('h-')) {
-      unawaited(_answerHistory(subId, _dTagOf(message)));
+      unawaited(_answerHistory(subId, _dTagsOf(message)));
       return;
     }
-    _liveSubIds[_dTagOf(message)] = subId;
+    final dTags = _dTagsOf(message);
+    if (dTags == null) _liveSubIds[null] = subId;
+    for (final dTag in dTags ?? const <String>[]) {
+      _liveSubIds[dTag] = subId;
+    }
     final rejection = rejectLive;
     if (rejection == null && withholdEose) return;
     scheduleMicrotask(
@@ -150,26 +166,29 @@ class SidebarRelay {
     );
   }
 
-  Future<void> _answerHistory(String subId, String? dTag) async {
+  Future<void> _answerHistory(String subId, List<String>? dTags) async {
     await holdHistory?.future;
     if (historyFailures > 0) {
       historyFailures--;
       return _reply(['CLOSED', subId, 'error: overloaded']);
     }
-    // A `#t` filter reaches every slot it tags; a `#d` filter, one head.
-    if (dTag == null) {
+    // A `#t` filter reaches every slot it tags; a `#d` filter, one head per
+    // coordinate it names.
+    if (dTags == null) {
       for (final e in stored.where((e) => e.getTagValue('t') != null)) {
         _reply(['EVENT', subId, e.toJson()]);
       }
       return _reply(['EOSE', subId]);
     }
-    final heads = stored.where((e) => e.getTagValue('d') == dTag).toList()
-      ..sort(
-        (a, b) => a.createdAt != b.createdAt
-            ? b.createdAt.compareTo(a.createdAt)
-            : a.id.compareTo(b.id),
-      );
-    if (heads.isNotEmpty) _reply(['EVENT', subId, heads.first.toJson()]);
+    for (final dTag in dTags) {
+      final heads = stored.where((e) => e.getTagValue('d') == dTag).toList()
+        ..sort(
+          (a, b) => a.createdAt != b.createdAt
+              ? b.createdAt.compareTo(a.createdAt)
+              : a.id.compareTo(b.id),
+        );
+      if (heads.isNotEmpty) _reply(['EVENT', subId, heads.first.toJson()]);
+    }
     _reply(['EOSE', subId]);
   }
 
@@ -187,12 +206,12 @@ class SidebarRelay {
         200,
       );
     }
-    expect(request.method, 'POST');
-    expect(request.url.path, '/query');
-    expect(request.headers['Authorization'], isNotNull);
+    expectSync(request.method, 'POST');
+    expectSync(request.url.path, '/query');
+    expectSync(request.headers['Authorization'], isNotNull);
     final filter = (jsonDecode(request.body) as List).single as Map;
     if (filter['#d'] case [final String coordinate]) {
-      expect(filter, {
+      expectSync(filter, {
         'kinds': [30078],
         'authors': [pubkey],
         '#d': [coordinate],
@@ -211,7 +230,7 @@ class SidebarRelay {
       if (hold != null) await hold.future;
       return http.Response(jsonEncode([if (head != null) head.toJson()]), 200);
     }
-    expect(jsonDecode(request.body), [
+    expectSync(jsonDecode(request.body), [
       {
         'kinds': [30078],
         'authors': [pubkey],
@@ -259,19 +278,22 @@ class SidebarRelay {
   void _reply(List<dynamic> message) => session.debugHandleMessage(message);
 
   /// Null for a filter by `#t` alone, such as read state's slot discovery.
-  static String? _dTagOf(List<dynamic> req) =>
-      ((req[2] as Map<String, dynamic>)['#d'] as List?)?.single as String?;
+  static List<String>? _dTagsOf(List<dynamic> req) =>
+      ((req[2] as Map<String, dynamic>)['#d'] as List?)?.cast<String>();
 }
 
 class ConnectedRelaySession extends RelaySessionNotifier {
-  ConnectedRelaySession({super.httpClient, super.rateLimitGate})
-    : super(
-        snapshotDecoder: (input) async => validateReadStateSnapshot(input),
-        queryDecoder: (response) async => parseRelayQueryEvents(
-          response.bodyBytes,
-          response.headers['content-type'],
-        ),
-      );
+  ConnectedRelaySession({
+    super.httpClient,
+    super.rateLimitGate,
+    super.socketFactory,
+  }) : super(
+         snapshotDecoder: (input) async => validateReadStateSnapshot(input),
+         queryDecoder: (response) async => parseRelayQueryEvents(
+           response.bodyBytes,
+           response.headers['content-type'],
+         ),
+       );
 
   void setStatus(SessionStatus status) => state = SessionState(status: status);
 
@@ -281,6 +303,15 @@ class ConnectedRelaySession extends RelaySessionNotifier {
     debugRelayUrl = ref.watch(relayConfigProvider).baseUrl;
     return const SessionState(status: SessionStatus.connected);
   }
+}
+
+class _WorkspaceSocket extends _ScriptedSocket {
+  _WorkspaceSocket(super.sendFrame, this.connected);
+  final void Function() connected;
+  @override
+  Future<void> connect() async => connected();
+  @override
+  Future<void> disconnect() async {}
 }
 
 class _ScriptedSocket extends RelaySocket {

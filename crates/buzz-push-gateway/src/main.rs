@@ -1,3 +1,6 @@
+// Test code may use the production bans in clippy.toml.
+#![cfg_attr(test, allow(clippy::disallowed_methods, clippy::disallowed_macros))]
+
 use buzz_push_gateway::{
     android_attestation::{
         run_refresh_loop, HttpStatusListSource, KeyAttestationPolicy, KeyAttestationVerifier,
@@ -68,9 +71,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .android
             .as_ref()
             .map(|android| -> Result<_, Box<dyn std::error::Error>> {
-                let fcm = FcmTransport::service_account(
+                let fcm = FcmTransport::from_credentials(
                     &android.fcm_project_id,
-                    &fs::read(&android.fcm_service_account_path)?,
+                    &fs::read(&android.fcm_credentials_path)?,
                 )?;
                 let roots = match &android.attestation_roots_path {
                     Some(path) => fs::read_to_string(path)?,

@@ -13,6 +13,7 @@
 //! leader change re-sends the latest one. Receivers must treat a repeated
 //! community and `measured_at` as already recorded.
 
+use buzz_db::Scope;
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -137,21 +138,21 @@ struct DbUsageSource<'a> {
 impl UsageSource for DbUsageSource<'_> {
     async fn completed_at(&self) -> Result<Option<DateTime<Utc>>, String> {
         self.db
-            .load_storage_accounting_completed_at()
+            .load_storage_accounting_completed_at(Scope::Fleet)
             .await
             .map_err(|error| error.to_string())
     }
 
     async fn snapshot(&self) -> Result<Option<StoredStorageSnapshot>, String> {
         self.db
-            .load_storage_accounting_snapshot()
+            .load_storage_accounting_snapshot(Scope::Fleet)
             .await
             .map_err(|error| error.to_string())
     }
 
     async fn communities(&self) -> Result<Vec<StorageUsageCommunity>, String> {
         self.db
-            .storage_usage_communities()
+            .storage_usage_communities(Scope::Fleet)
             .await
             .map_err(|error| error.to_string())
     }
@@ -192,9 +193,8 @@ impl DeliveryTransport for ReqwestDeliveryTransport {
 }
 
 fn build_delivery_http_client() -> Result<reqwest::Client, reqwest::Error> {
-    reqwest::Client::builder()
+    buzz_core::http::client_builder()
         .timeout(REQUEST_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::none())
         .build()
 }
 

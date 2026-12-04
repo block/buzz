@@ -61,11 +61,11 @@ void main() {
 
     Future<void> send(String text) async {
       if (find.byType(TextField).evaluate().isEmpty) {
-        await tester.tap(find.text('Message #general'));
+        await tester.tap(find.text('Message'));
         await tester.pumpAndSettle();
       }
       await tester.enterText(find.byType(TextField), text);
-      await tester.pump();
+      await tester.pumpAndSettle();
       await tester.tap(find.byIcon(BuzzIcons.arrowUp));
       await tester.pump();
     }
@@ -85,6 +85,7 @@ void main() {
     expect(sent.single.getTagValue('h'), _channelId);
 
     ok.complete();
+    await tester.pump();
     await tester.pumpAndSettle();
     expect(find.text('hello team'), findsOneWidget);
     expect(find.bySemanticsLabel('Sending message'), findsNothing);

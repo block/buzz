@@ -9,6 +9,7 @@ use axum::{
 };
 use buzz_auth::{DenialClass, NipFiMode};
 use buzz_db::community_auth::CommunityAuthPolicy;
+use buzz_db::Scope;
 use futures_util::future::{BoxFuture, FutureExt};
 
 pub(crate) const POLICY_READ_BUDGET: std::time::Duration = std::time::Duration::from_millis(500);
@@ -26,7 +27,7 @@ impl PolicySource for buzz_db::Db {
         host: &'a str,
     ) -> BoxFuture<'a, Result<Option<CommunityAuthPolicy>, ()>> {
         async move {
-            self.community_auth_policy_lease_for_host(host)
+            self.community_auth_policy_lease_for_host(Scope::Fleet, host)
                 .await
                 .map_err(|_| ())
         }
@@ -39,7 +40,8 @@ pub(crate) struct Policy {
     pub community_id: uuid::Uuid,
     pub mode: NipFiMode,
     pub required: bool,
-    pub stored_required: bool,
+    /// Stored Required, or inside the shadow rollout cohort.
+    pub policy_required: bool,
 
     // False only for the guard's legacy rejection scope after an authoritative
     // host miss. Such a scope must never yield an admission proof.
@@ -78,11 +80,6 @@ pub(crate) fn request_mode(global: NipFiMode) -> NipFiMode {
 
 pub(crate) async fn with_policy<F: std::future::Future>(policy: Policy, next: F) -> F::Output {
     REQUEST_POLICY.scope(policy, next).await
-}
-
-/// Repair mode precedes all policy and evidence failures.
-pub(crate) fn effective(global: NipFiMode, required: bool) -> NipFiMode {
-    global.with_requirement(required)
 }
 
 /// One bounded policy fill. Its serving row also supplies ordinary routing.
@@ -158,12 +155,18 @@ pub(crate) async fn resolve(
         generation = policy.policy_generation,
         "resolved community auth policy"
     );
+    let policy_required = state
+        .config
+        .nip_fi
+        .policy_required(policy.community_id, policy.requires_nip_fi);
     Ok(Policy {
         community_id: policy.community_id,
-        mode: effective(global, policy.requires_nip_fi),
-        required: !global.is_off() && (policy.requires_nip_fi || global.enforces()),
-
-        stored_required: policy.requires_nip_fi,
+        mode: state
+            .config
+            .nip_fi
+            .effective_mode(policy.community_id, policy.requires_nip_fi),
+        required: !global.is_off() && (policy_required || global.enforces()),
+        policy_required,
         mapped: true,
     })
 }
@@ -203,7 +206,9 @@ pub(crate) async fn bind_for_upgrade(
     }
     let binding = tokio::time::timeout(
         POLICY_READ_BUDGET,
-        state.db.community_auth_binding_for_host(&host),
+        state
+            .db
+            .community_auth_binding_for_host(Scope::Fleet, &host),
     )
     .await;
     let (row, policy) = match binding {
@@ -212,13 +217,19 @@ pub(crate) async fn bind_for_upgrade(
         // failed lookup. Neither outcome can yield a tenant or an upgrade.
         _ => return Err(not_found()),
     };
+    let policy_required = state
+        .config
+        .nip_fi
+        .policy_required(policy.community_id, policy.requires_nip_fi);
     let policy = Policy {
         community_id: policy.community_id,
-        mode: effective(state.config.nip_fi.mode, policy.requires_nip_fi),
+        mode: state
+            .config
+            .nip_fi
+            .effective_mode(policy.community_id, policy.requires_nip_fi),
         required: !state.config.nip_fi.mode.is_off()
-            && (policy.requires_nip_fi || state.config.nip_fi.mode.enforces()),
-
-        stored_required: policy.requires_nip_fi,
+            && (policy_required || state.config.nip_fi.mode.enforces()),
+        policy_required,
         mapped: true,
     };
     Ok((
@@ -259,7 +270,7 @@ pub(crate) fn required_dependencies_ready(state: &crate::state::AppState) -> boo
 
 fn configured_mode(state: &crate::state::AppState, policy: Policy) -> NipFiMode {
     if !state.config.nip_fi.mode.is_off()
-        && policy.stored_required
+        && policy.policy_required
         && !required_dependencies_ready(state)
     {
         NipFiMode::unavailable()

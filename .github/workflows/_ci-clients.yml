@@ -8,6 +8,11 @@ on:
       mobile:
         required: true
         type: boolean
+      # Whether the change touches what the Mobile Swift Native lane builds.
+      mobile_native:
+        required: false
+        type: boolean
+        default: true
       lane:
         required: true
         type: string
@@ -26,7 +31,10 @@ jobs:
   web:
     name: Web
     runs-on: ubuntu-26.04
-    timeout-minutes: 15
+    # Checks and smoke tests need ~10m; Playwright install-deps is bounded by
+    # ci-apt-retry.sh (~25m worst case), so a degraded mirror fails with its
+    # own error instead of the job timeout.
+    timeout-minutes: 40
     if: inputs.lane == 'required' && (github.event_name == 'push' || inputs.web)
     permissions:
       contents: read
@@ -50,6 +58,39 @@ jobs:
         run: just web-check
       - name: Web build
         run: just web-build
+      - name: Get Playwright version
+        id: pw-version
+        run: echo "version=$(cd web && node -e "console.log(require('@playwright/test/package.json').version)")" >> "$GITHUB_OUTPUT"
+      - name: Restore Playwright browser cache
+        id: playwright-cache
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: ${{ env.PLAYWRIGHT_BROWSERS_PATH }}
+          key: playwright-${{ runner.os }}-${{ steps.pw-version.outputs.version }}
+      - name: Install Playwright Chromium
+        if: steps.playwright-cache.outputs.cache-hit != 'true'
+        run: cd web && pnpm exec playwright install chromium
+      - name: Install Playwright system dependencies
+        run: cd web && ../scripts/ci-apt-retry.sh pnpm exec playwright install-deps chromium
+      - name: Save Playwright browser cache
+        if: steps.playwright-cache.outputs.cache-hit != 'true' && github.event_name == 'push'
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+        continue-on-error: true
+        with:
+          path: ${{ env.PLAYWRIGHT_BROWSERS_PATH }}
+          key: playwright-${{ runner.os }}-${{ steps.pw-version.outputs.version }}
+      - name: Web smoke tests
+        run: cd web && pnpm exec playwright test --project=smoke
+      - name: Upload web smoke artifacts
+        if: failure()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: web-e2e-smoke-artifacts
+          path: |
+            web/playwright-report
+            web/test-results
+          if-no-files-found: ignore
+          retention-days: 7
       - name: Save pnpm store cache
         if: github.event_name == 'push'
         uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
@@ -236,12 +277,10 @@ jobs:
     if: inputs.lane == 'mobile-swift' && inputs.mobile
     strategy:
       fail-fast: false
+      # The Native lane spends most of its time on a cold simulator build, so
+      # it runs only when the change touches what that build compiles.
       matrix:
-        include:
-          - name: Native
-            lane: native
-          - name: Release
-            lane: release
+        include: ${{ fromJSON(inputs.mobile_native && '[{"name":"Native","lane":"native"},{"name":"Release","lane":"release"}]' || '[{"name":"Release","lane":"release"}]') }}
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
       - uses: cashapp/activate-hermit@cea9af7913204a965fd488637a8d1811bba2e616 # v1
@@ -276,6 +315,8 @@ jobs:
           /bin/bash scripts/test-mobile-pagination-accessibility.sh "$device"
           /bin/bash scripts/test-mobile-carousel.sh "$device"
           /bin/bash scripts/test-mobile-member-picker.sh "$device"
+          /bin/bash scripts/test-mobile-setting-menu.sh "$device"
+          /bin/bash scripts/test-mobile-create-channel-accessibility.sh "$device"
           if ! wait "$build"; then
             cat "$build_log"
             exit 1

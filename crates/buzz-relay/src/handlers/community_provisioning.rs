@@ -25,6 +25,7 @@
 //! rotate ownership only while the community is active and has no durable
 //! deletion intent. Archive freezes ownership.
 
+use buzz_db::Scope;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -297,6 +298,7 @@ pub async fn provision_community(
         let write = state
             .db
             .create_community_with_owner_and_nip_fi_policy(
+                Scope::Fleet,
                 &request.host,
                 owner_hex,
                 nip_fi_issuers,
@@ -349,7 +351,11 @@ pub async fn provision_community(
     let record = if state.config.multi_community_relay {
         state
             .db
-            .ensure_configured_community_with_nip_fi_issuers(&request.host, nip_fi_issuers)
+            .ensure_configured_community_with_nip_fi_issuers(
+                Scope::Fleet,
+                &request.host,
+                nip_fi_issuers,
+            )
             .await
             .map_err(|e| format!("failed to create community: {e}"))?
     } else {
@@ -357,7 +363,7 @@ pub async fn provision_community(
         // disabled path must be unable to create even if the host disappears.
         state
             .db
-            .existing_configured_community(&request.host)
+            .existing_configured_community(Scope::Fleet, &request.host)
             .await
             .map_err(|e| format!("failed to create community: {e}"))?
             .ok_or_else(|| "community_creation_disabled".to_string())?
@@ -374,7 +380,7 @@ pub async fn provision_community(
     if let Some(owner_hex) = &initial_owner {
         let write = state
             .db
-            .provision_owner(record.id, owner_hex, &state.relay_keypair)
+            .provision_owner(Scope::Home(record.id), owner_hex, &state.relay_keypair)
             .await
             .map_err(|e| format!("community provisioned but owner bootstrap failed: {e}"))?;
         match write.outcome {
@@ -420,7 +426,7 @@ pub async fn ensure_deployment_community(
         return Ok(None);
     }
     let issuers = policy.map_or(&[][..], |policy| policy.issuers_for_new_host(host));
-    db.ensure_configured_community_for_bootstrap(host, issuers)
+    db.ensure_configured_community_for_bootstrap(Scope::Fleet, host, issuers)
         .await
         .map(Some)
 }
@@ -447,7 +453,7 @@ pub async fn verify_reserved_hosts_unbound(
     policy: &buzz_auth::ProvisionBindingPolicy,
 ) -> Result<(), ReservedHostsError> {
     let bound = db
-        .nip_fi_bound_hosts(&policy.reserved_hosts())
+        .nip_fi_bound_hosts(Scope::Fleet, &policy.reserved_hosts())
         .await
         .map_err(ReservedHostsError::Check)?;
     if bound.is_empty() {

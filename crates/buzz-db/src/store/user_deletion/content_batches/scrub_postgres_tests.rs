@@ -3,7 +3,7 @@ use crate::{
     channel::{ChannelType, ChannelVisibility},
     event::ThreadMetadataParams,
     user_deletion::ExecutionMode,
-    CommunityId, Db,
+    CommunityId, Db, Scope,
 };
 use nostr::{EventBuilder, Keys, Kind, Tag, Timestamp};
 
@@ -13,20 +13,23 @@ pub(super) async fn setup() -> (Db, CommunityId, Uuid, Keys, Keys) {
         .unwrap();
     let db = Db::from_pool(pool);
     let community = db
-        .ensure_configured_community(&format!("content-scrub-{}.example", Uuid::new_v4()))
+        .ensure_configured_community(
+            Scope::Fleet,
+            &format!("content-scrub-{}.example", Uuid::new_v4()),
+        )
         .await
         .unwrap()
         .id;
     let alice = Keys::generate();
     let bob = Keys::generate();
     for k in [&alice, &bob] {
-        db.ensure_user(community, k.public_key().as_bytes())
+        db.ensure_user(Scope::Home(community), k.public_key().as_bytes())
             .await
             .unwrap();
     }
     let channel = db
         .create_channel(
-            community,
+            Scope::Home(community),
             "scrubbing",
             ChannelType::Stream,
             ChannelVisibility::Open,
@@ -75,7 +78,7 @@ pub(super) async fn message(
         depth,
         broadcast: false,
     });
-    db.insert_event_with_thread_metadata(community, &e, Some(channel), meta)
+    db.insert_event_with_thread_metadata(Scope::Channel(community, channel), &e, meta)
         .await
         .unwrap();
     e
@@ -99,7 +102,7 @@ async fn batch_crossing_selection_pages_removes_side_rows_before_events() {
     let before = row(&db, c, &survivor).await;
     // This item offsets the event batches by one. Batch two starts with the
     // last event of page one, followed by page two's side row and event.
-    sqlx::query("INSERT INTO subscriptions (community_id,id,owner_pubkey) VALUES ($1,'offset',$2)")
+    sqlx::query("INSERT INTO push_leases (community_id,author,installation_id,source_event_id,source_created_at,generation,active,expires_at) VALUES ($1,$2,'offset',decode(repeat('00',32),'hex'),0,1,false,0)")
         .bind(c.as_uuid())
         .bind(alice.public_key().as_bytes().as_slice())
         .execute(db.pool())
@@ -111,7 +114,7 @@ async fn batch_crossing_selection_pages_removes_side_rows_before_events() {
             .custom_created_at(Timestamp::from(Timestamp::now().as_secs() - 101 + n))
             .sign_with_keys(&alice)
             .unwrap();
-        db.insert_event(c, &e, Some(ch)).await.unwrap();
+        db.insert_event(Scope::Channel(c, ch), &e).await.unwrap();
         if n == 100 {
             sqlx::query("INSERT INTO event_mentions (community_id,event_id,pubkey_hex,event_created_at) VALUES ($1,$2,$3,$4)")
                 .bind(c.as_uuid()).bind(e.id.as_bytes().as_slice())
@@ -157,13 +160,15 @@ async fn plain_references_do_not_require_ancestor_retention() {
         .custom_created_at(Timestamp::from(root.created_at.as_secs() - 1))
         .sign_with_keys(&alice)
         .unwrap();
-    db.insert_event(c, &edit, Some(ch)).await.unwrap();
+    db.insert_event(Scope::Channel(c, ch), &edit).await.unwrap();
     let deletion = EventBuilder::new(Kind::Custom(5), "")
         .tags([Tag::parse(["e", &edit.id.to_hex()]).unwrap()])
         .custom_created_at(Timestamp::from(root.created_at.as_secs() + 1))
         .sign_with_keys(&alice)
         .unwrap();
-    db.insert_event(c, &deletion, Some(ch)).await.unwrap();
+    db.insert_event(Scope::Channel(c, ch), &deletion)
+        .await
+        .unwrap();
     let result = db
         .user_deletion_store()
         .run_message_batches(
@@ -214,12 +219,12 @@ async fn scrub_keeps_multiple_ancestors_and_matches_manual_delete_counters() {
             .iter()
             .all(|t| t[0] == "e" && t.as_array().unwrap().len() <= 4));
         assert!(db
-            .get_event_by_id_including_deleted(c, e.id.as_bytes())
+            .get_event_by_id_including_deleted(Scope::Community(c), e.id.as_bytes())
             .await
             .unwrap()
             .is_none());
         assert!(db
-            .get_thread_metadata_by_event(c, e.id.as_bytes())
+            .get_thread_metadata_by_event(Scope::Community(c), e.id.as_bytes())
             .await
             .unwrap()
             .is_some());
@@ -234,14 +239,14 @@ async fn scrub_keeps_multiple_ancestors_and_matches_manual_delete_counters() {
     assert!(!exists);
     assert_eq!(row(&db, c, &survivor).await, before);
     let meta = db
-        .get_thread_metadata_by_event(c, root.id.as_bytes())
+        .get_thread_metadata_by_event(Scope::Community(c), root.id.as_bytes())
         .await
         .unwrap()
         .unwrap();
     assert_eq!(meta.reply_count, 0);
     assert_eq!(meta.descendant_count, 1);
     let reply_meta = db
-        .get_thread_metadata_by_event(c, b.id.as_bytes())
+        .get_thread_metadata_by_event(Scope::Community(c), b.id.as_bytes())
         .await
         .unwrap()
         .unwrap();
@@ -263,7 +268,7 @@ async fn scrub_keeps_multiple_ancestors_and_matches_manual_delete_counters() {
     let leaf2 = message(&db, c, ch, &alice, "manual leaf", Some((&root2, &root2, 1))).await;
     for (e, parent) in [(&a2, &root2), (&b2, &a2), (&leaf2, &root2)] {
         db.soft_delete_event_and_update_thread(
-            c,
+            Scope::Community(c),
             e.id.as_bytes(),
             Some(parent.id.as_bytes()),
             Some(root2.id.as_bytes()),
@@ -272,7 +277,7 @@ async fn scrub_keeps_multiple_ancestors_and_matches_manual_delete_counters() {
         .unwrap();
     }
     let manual = db
-        .get_thread_metadata_by_event(c, root2.id.as_bytes())
+        .get_thread_metadata_by_event(Scope::Community(c), root2.id.as_bytes())
         .await
         .unwrap()
         .unwrap();
@@ -311,14 +316,14 @@ async fn stale_resolved_reply_cannot_commit_after_parent_erasure() {
         .await
         .unwrap();
     let result = db
-        .insert_event_with_thread_metadata(c, &reply, Some(ch), Some(meta))
+        .insert_event_with_thread_metadata(Scope::Channel(c, ch), &reply, Some(meta))
         .await;
     assert!(result
         .unwrap_err()
         .to_string()
         .contains("reply parent disappeared"));
     assert!(db
-        .get_event_by_id(c, reply.id.as_bytes())
+        .get_event_by_id(Scope::Community(c), reply.id.as_bytes())
         .await
         .unwrap()
         .is_none());
@@ -385,7 +390,7 @@ async fn interruption_retries_without_losing_ancestry_or_decrementing_twice() {
         assert!(!row(&db, c, e).await["deleted_at"].is_null());
     }
     let meta = db
-        .get_thread_metadata_by_event(c, root.id.as_bytes())
+        .get_thread_metadata_by_event(Scope::Community(c), root.id.as_bytes())
         .await
         .unwrap()
         .unwrap();
@@ -504,9 +509,9 @@ pub(super) async fn legacy_reference(
         .sign_with_keys(author)
         .unwrap();
     event.verify().unwrap();
-    db.insert_event(c, &event, None).await.unwrap();
+    db.insert_event(Scope::Home(c), &event).await.unwrap();
     assert!(db
-        .get_thread_metadata_by_event(c, event.id.as_bytes())
+        .get_thread_metadata_by_event(Scope::Community(c), event.id.as_bytes())
         .await
         .unwrap()
         .is_none());
@@ -529,7 +534,7 @@ async fn legacy_references_preserve_parents_for_lower_and_upper_hex() {
             ])
             .sign_with_keys(&bob)
             .unwrap();
-        db.insert_event(c, &unrelated, None).await.unwrap();
+        db.insert_event(Scope::Home(c), &unrelated).await.unwrap();
         let before = row(&db, c, &survivor).await;
         let unrelated_before = row(&db, c, &unrelated).await;
         let root_before = row(&db, c, &root).await;
@@ -612,4 +617,137 @@ async fn late_legacy_references_block_deletion_for_lower_and_upper_hex() {
         assert_eq!(row(&db, c, &root).await["content"], "");
         assert_eq!(row(&db, c, &survivor).await, before);
     }
+}
+
+/// Erasure removes the pin and unpin commands of an account. One under an
+/// hour old keeps its ID and timestamp and nothing else, so sending it again
+/// cannot pin a message another member has unpinned since.
+/// Another member's command names its target, not a reply parent, so it keeps
+/// no tombstone of an erased message.
+/// Mutation: drop `keeps_replay_record` from the plan → RED (the resend pins
+/// again); drop the command kinds from the scrub tag filter → RED (the record
+/// keeps the target); drop them from the legacy reply scan → RED (the erased
+/// message stays as a tombstone).
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn erased_pin_commands_keep_only_a_replay_record() {
+    use crate::pins::{PinChange, PinCommandWrite};
+
+    async fn apply(
+        db: &Db,
+        c: CommunityId,
+        ch: Uuid,
+        relay: &Keys,
+        command: &nostr::Event,
+        target: &nostr::Event,
+    ) -> PinCommandWrite {
+        let notice = EventBuilder::new(Kind::Custom(40099), command.id.to_hex())
+            .tags([Tag::parse(["h", &ch.to_string()]).unwrap()])
+            .sign_with_keys(relay)
+            .unwrap();
+        let change = if command.kind == Kind::Custom(40010) {
+            PinChange::Pin { notice: &notice }
+        } else {
+            PinChange::Unpin
+        };
+        db.apply_pin_command(
+            Scope::Channel(c, ch),
+            command,
+            target.id.as_bytes(),
+            change,
+            relay,
+        )
+        .await
+        .unwrap()
+    }
+
+    let (db, c, ch, alice, bob) = setup().await;
+    let relay = Keys::generate();
+    let pinned = message(&db, c, ch, &bob, "pinned", None).await;
+    let own = message(&db, c, ch, &alice, "own", None).await;
+    let command_for = |target: &nostr::Event, kind: u16, author: &Keys, age_secs: u64| {
+        EventBuilder::new(Kind::Custom(kind), "")
+            .tags([
+                Tag::parse(["h", &ch.to_string()]).unwrap(),
+                // Scrubbing keeps a marked reference like this on a message.
+                Tag::parse(["e", &target.id.to_hex(), "", "reply"]).unwrap(),
+            ])
+            .custom_created_at(Timestamp::from(Timestamp::now().as_secs() - age_secs))
+            .sign_with_keys(author)
+            .unwrap()
+    };
+    let command =
+        |kind: u16, author: &Keys, age_secs: u64| command_for(&pinned, kind, author, age_secs);
+    let exists = |event: &nostr::Event| {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM events WHERE community_id=$1 AND id=$2)",
+        )
+        .bind(c.as_uuid())
+        .bind(event.id.as_bytes().to_vec())
+        .fetch_one(db.pool())
+    };
+    assert!(
+        apply(&db, c, ch, &relay, &command_for(&own, 40010, &bob, 0), &own)
+            .await
+            .list
+            .is_some()
+    );
+
+    // The relay stores no command this old, so it was stored back then.
+    let old = command(40011, &alice, 2 * 60 * 60);
+    sqlx::query(
+        "INSERT INTO events (community_id,id,pubkey,created_at,kind,tags,content,sig,channel_id)
+         VALUES ($1,$2,$3,$4,40011,$5,'',$6,$7)",
+    )
+    .bind(c.as_uuid())
+    .bind(old.id.as_bytes().as_slice())
+    .bind(old.pubkey.to_bytes().as_slice())
+    .bind(timestamp(&old))
+    .bind(serde_json::to_value(&old.tags).unwrap())
+    .bind(old.sig.serialize().as_slice())
+    .bind(ch)
+    .execute(db.pool())
+    .await
+    .unwrap();
+    let pin = command(40010, &alice, 0);
+    assert!(apply(&db, c, ch, &relay, &pin, &pinned)
+        .await
+        .list
+        .is_some());
+
+    let erased = db
+        .user_deletion_store()
+        .run_message_batches(
+            &options(c, &alice),
+            ExecutionMode::Delete,
+            None,
+            &mut Vec::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(erased.scrubbed_events, 1);
+    assert!(
+        !exists(&old).await.unwrap(),
+        "a command too old to resend is removed"
+    );
+    assert!(
+        !exists(&own).await.unwrap(),
+        "a message only a command names is removed"
+    );
+    let record = row(&db, c, &pin).await;
+    assert_eq!(record["pubkey"], "\\x");
+    assert_eq!(record["sig"], "\\x");
+    assert_eq!(record["content"], "");
+    assert_eq!(record["tags"], json!([]));
+
+    let unpin = command(40011, &bob, 0);
+    assert!(apply(&db, c, ch, &relay, &unpin, &pinned)
+        .await
+        .list
+        .is_some());
+    let resent = apply(&db, c, ch, &relay, &pin, &pinned).await;
+    assert!(
+        !resent.inserted && resent.list.is_none(),
+        "the unpin stands"
+    );
 }

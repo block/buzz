@@ -4,6 +4,7 @@ use axum::{
     http::{header, Request},
 };
 use base64::Engine;
+use buzz_db::Scope;
 use nostr::{EventBuilder, JsonUtil, Keys, Kind, Tag};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
@@ -72,6 +73,7 @@ async fn optional_leases_on_another_pod_expire_before_acceptance_with_or_without
         let created = base
             .db
             .create_community_with_owner_and_nip_fi_issuers(
+                Scope::Fleet,
                 &host,
                 &owner,
                 &[issuer.into()],
@@ -126,6 +128,7 @@ async fn optional_leases_on_another_pod_expire_before_acceptance_with_or_without
             pod_a
                 .db
                 .set_community_nip_fi_policy(
+                    Scope::Home(buzz_core::CommunityId::from_uuid(wrong_host.community_id)),
                     &PolicyRequest {
                         tuple: wrong_host.clone(),
                         requires_nip_fi: true,
@@ -158,7 +161,7 @@ async fn optional_leases_on_another_pod_expire_before_acceptance_with_or_without
             .unwrap();
         let mut h = HeaderMap::new();
         h.insert(header::HOST, host.to_uppercase().parse().unwrap());
-        assert!(!resolve(&pod_b, &h).await.unwrap().stored_required);
+        assert!(!resolve(&pod_b, &h).await.unwrap().policy_required);
         let primed_at = pod_b
             .tenant_host_cache
             .policy_read_started_at(&host)
@@ -179,6 +182,7 @@ async fn optional_leases_on_another_pod_expire_before_acceptance_with_or_without
             let request = request.clone();
             tokio::spawn(async move {
                 db.set_community_nip_fi_policy(
+                    Scope::Home(buzz_core::CommunityId::from_uuid(request.community_id)),
                     &PolicyRequest {
                         tuple: request.clone(),
                         requires_nip_fi: true,
@@ -222,7 +226,7 @@ async fn optional_leases_on_another_pod_expire_before_acceptance_with_or_without
         assert_eq!(host_lock_pid(&base.db, &host, true).await, acceptance_pid);
         assert!(pod_b
             .db
-            .community_auth_policy_lease_for_host(&host.to_uppercase())
+            .community_auth_policy_lease_for_host(Scope::Fleet, &host.to_uppercase())
             .await
             .is_err());
         assert_eq!(
@@ -263,7 +267,7 @@ async fn optional_leases_on_another_pod_expire_before_acceptance_with_or_without
             headers.insert(header::HOST, candidate.parse().unwrap());
             let serving = candidate == if double_remap { &host } else { &remapped };
             if serving {
-                assert!(resolve(&pod_b, &headers).await.unwrap().stored_required);
+                assert!(resolve(&pod_b, &headers).await.unwrap().policy_required);
                 assert_eq!(
                     crate::nip_fi_http::admit_nip_fi_http_on_state(
                         &pod_b,
@@ -313,7 +317,7 @@ impl PolicySource for PausedPolicyRead {
         async move {
             let result = self
                 .db
-                .community_auth_policy_for_host(host)
+                .community_auth_policy_for_host(Scope::Fleet, host)
                 .await
                 .map_err(|_| ())?;
             assert!(
@@ -345,7 +349,11 @@ async fn bound_row_policy_wins_when_required_host_becomes_serving_after_initial_
         "unarchive-required-{}.example",
         uuid::Uuid::new_v4().simple()
     );
-    let community = base.db.ensure_configured_community(&host).await.unwrap();
+    let community = base
+        .db
+        .ensure_configured_community(Scope::Fleet, &host)
+        .await
+        .unwrap();
     sqlx::query(
         "UPDATE communities SET requires_nip_fi = true, policy_generation = 1 WHERE id = $1",
     )
@@ -355,80 +363,89 @@ async fn bound_row_policy_wins_when_required_host_becomes_serving_after_initial_
     .unwrap();
     let key = Keys::generate();
     let token = sign_assertion("nip-fi+jwt", &key.public_key().to_hex(), None);
-    for global in [NipFiMode::Shadow, NipFiMode::Enforce] {
-        for path in ["/", "/huddle/00000000-0000-4000-8000-000000000001/audio"] {
-            for assertion in [false, true] {
-                sqlx::query("UPDATE communities SET archived_at = now() WHERE id = $1")
+    // A stored-Optional community inside the shadow rollout cohort must be
+    // enforced by the bound row alone; outside the cohort it stays free.
+    let bucket = crate::nip_fi_config::rollout_bucket(*community.id.as_uuid());
+    for (stored, cohort) in [(true, false), (false, true), (false, false)] {
+        for global in [NipFiMode::Shadow, NipFiMode::Enforce] {
+            let required = stored || cohort || global.enforces();
+            for path in ["/", "/huddle/00000000-0000-4000-8000-000000000001/audio"] {
+                for assertion in [false, true] {
+                    sqlx::query("UPDATE communities SET archived_at = now(), requires_nip_fi = $2 WHERE id = $1")
                     .bind(community.id.as_uuid())
+                    .bind(stored)
                     .execute(base.db.pool())
                     .await
                     .unwrap();
-                let pause = Arc::new(PausedPolicyRead {
-                    db: base.db.clone(),
-                    read: Default::default(),
-                    resume: Default::default(),
-                });
-                let mut state = (*base).clone();
-                let config = Arc::make_mut(&mut state.config);
-                config.nip_fi.mode = global;
-                config.nip_fi.max_connection_lifetime_secs = 3600;
-                config.nip_fi.communities =
-                    crate::nip_fi_core::test_support::any_host(TEST_COMMUNITY_URI);
-                state.nip_fi_policy = pause.clone();
-                state.nip_fi_verifier = Some(Arc::new(assertion_verifier(
-                    buzz_auth::TokenClass::DedicatedNipFi,
-                )));
-                state.nip_fi_deny_map = Some(Arc::new(buzz_auth::NipFiDenyMap::new(100, vec![])));
-                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-                let address = listener.local_addr().unwrap();
-                let app = crate::router::build_router(Arc::new(state))
-                    .into_make_service_with_connect_info::<std::net::SocketAddr>();
-                let server = tokio::spawn(async move { axum::serve(listener, app).await });
-                let mut request = format!("ws://{address}{path}")
-                    .into_client_request()
-                    .unwrap();
-                request.headers_mut().insert("host", host.parse().unwrap());
-                if assertion {
-                    request.headers_mut().insert(
-                        "nostr-federated-identity",
-                        format!("Bearer {token}").parse().unwrap(),
-                    );
-                }
-                let connect = tokio::spawn(async move { connect_async(request).await });
-                tokio::time::timeout(std::time::Duration::from_secs(5), pause.read.notified())
-                    .await
-                    .unwrap();
-                // The initial primary query already observed no serving row.
-                // Make that SAME required row serving before its result reaches
-                // mode selection and the authoritative row-zero binding.
-                sqlx::query("UPDATE communities SET archived_at = NULL WHERE id = $1")
-                    .bind(community.id.as_uuid())
-                    .execute(base.db.pool())
-                    .await
-                    .unwrap();
-                pause.resume.notify_one();
-                let result = tokio::time::timeout(std::time::Duration::from_secs(5), connect)
-                    .await
-                    .unwrap()
-                    .unwrap();
-                if assertion {
-                    let (mut socket, response) = result.expect("valid bound-row evidence upgrades");
-                    assert_eq!(response.status(), StatusCode::SWITCHING_PROTOCOLS);
-                    let _ = socket.close(None).await;
-                } else {
-                    match result {
-                        Err(Error::Http(response)) => assert_eq!(
-                            response.status(),
-                            StatusCode::UNAUTHORIZED,
-                            "{global:?} {path}"
-                        ),
-                        other => panic!(
-                            "bound required row must not become free: {global:?} {path} {other:?}"
-                        ),
+                    base.tenant_host_cache.invalidate(&host);
+                    let pause = Arc::new(PausedPolicyRead {
+                        db: base.db.clone(),
+                        read: Default::default(),
+                        resume: Default::default(),
+                    });
+                    let mut state = (*base).clone();
+                    let config = Arc::make_mut(&mut state.config);
+                    config.nip_fi.mode = global;
+                    config.nip_fi.enforce_percent = bucket + u8::from(cohort);
+                    config.nip_fi.max_connection_lifetime_secs = 3600;
+                    config.nip_fi.communities =
+                        crate::nip_fi_core::test_support::any_host(TEST_COMMUNITY_URI);
+                    state.nip_fi_policy = pause.clone();
+                    state.nip_fi_verifier = Some(Arc::new(assertion_verifier(
+                        buzz_auth::TokenClass::DedicatedNipFi,
+                    )));
+                    state.nip_fi_deny_map =
+                        Some(Arc::new(buzz_auth::NipFiDenyMap::new(100, vec![])));
+                    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let address = listener.local_addr().unwrap();
+                    let app = crate::router::build_router(Arc::new(state))
+                        .into_make_service_with_connect_info::<std::net::SocketAddr>();
+                    let server = tokio::spawn(async move { axum::serve(listener, app).await });
+                    let mut request = format!("ws://{address}{path}")
+                        .into_client_request()
+                        .unwrap();
+                    request.headers_mut().insert("host", host.parse().unwrap());
+                    if assertion {
+                        request.headers_mut().insert(
+                            "nostr-federated-identity",
+                            format!("Bearer {token}").parse().unwrap(),
+                        );
                     }
+                    let connect = tokio::spawn(async move { connect_async(request).await });
+                    tokio::time::timeout(std::time::Duration::from_secs(5), pause.read.notified())
+                        .await
+                        .unwrap();
+                    // The initial primary query already observed no serving row.
+                    // Make that same row serving before its result reaches
+                    // mode selection and the authoritative row-zero binding.
+                    sqlx::query("UPDATE communities SET archived_at = NULL WHERE id = $1")
+                        .bind(community.id.as_uuid())
+                        .execute(base.db.pool())
+                        .await
+                        .unwrap();
+                    pause.resume.notify_one();
+                    let result = tokio::time::timeout(std::time::Duration::from_secs(5), connect)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    let case = format!("{global:?} stored={stored} cohort={cohort} {path}");
+                    if assertion || !required {
+                        let (mut socket, response) = result.expect(&case);
+                        assert_eq!(response.status(), StatusCode::SWITCHING_PROTOCOLS, "{case}");
+                        let _ = socket.close(None).await;
+                    } else {
+                        match result {
+                            Err(Error::Http(response)) => {
+                                assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{case}")
+                            }
+                            other => {
+                                panic!("bound required row must not become free: {case} {other:?}")
+                            }
+                        }
+                    }
+                    server.abort();
+                    let _ = server.await;
                 }
-                server.abort();
-                let _ = server.await;
             }
         }
     }
@@ -451,7 +468,11 @@ async fn real_required_root_audio_upgrades_retain_policy_during_pending_deletion
         .await
         .unwrap();
     let host = format!("ws-required-{}.example", uuid::Uuid::new_v4().simple());
-    let community = base.db.ensure_configured_community(&host).await.unwrap();
+    let community = base
+        .db
+        .ensure_configured_community(Scope::Fleet, &host)
+        .await
+        .unwrap();
     sqlx::query(
         "UPDATE communities SET requires_nip_fi = true, policy_generation = 1 WHERE id = $1",
     )
@@ -561,7 +582,11 @@ async fn signed_unsigned_free_controls_and_required_discovery_use_real_host_rows
     let free = format!("free-{}.example", uuid::Uuid::new_v4().simple());
     let required = format!("required-{}.example", uuid::Uuid::new_v4().simple());
     for host in [&free, &required] {
-        state.db.ensure_configured_community(host).await.unwrap();
+        state
+            .db
+            .ensure_configured_community(Scope::Fleet, host)
+            .await
+            .unwrap();
     }
     sqlx::query(
         "UPDATE communities SET requires_nip_fi = true, policy_generation = 1 WHERE host = $1",
@@ -686,7 +711,7 @@ async fn signed_unsigned_free_controls_and_required_discovery_use_real_host_rows
         assert!(
             state
                 .db
-                .community_auth_policy_for_host(&required)
+                .community_auth_policy_for_host(Scope::Fleet, &required)
                 .await
                 .unwrap()
                 .unwrap()
@@ -706,7 +731,11 @@ async fn remapped_host_uses_one_policy_tenant_for_query_and_discovery() {
         .expect("isolated Postgres and local Redis");
     let host = format!("policy-remap-{}.example", uuid::Uuid::new_v4().simple());
     let old_host = format!("old-{host}");
-    let old = base.db.ensure_configured_community(&host).await.unwrap();
+    let old = base
+        .db
+        .ensure_configured_community(Scope::Fleet, &host)
+        .await
+        .unwrap();
     sqlx::query(
         "UPDATE communities SET requires_nip_fi = true, policy_generation = 1 WHERE id = $1",
     )
@@ -718,7 +747,7 @@ async fn remapped_host_uses_one_policy_tenant_for_query_and_discovery() {
     let _ = base
         .db
         .add_relay_member(
-            old.id,
+            Scope::Home(old.id),
             &caller.public_key().to_hex(),
             "member",
             None,
@@ -729,7 +758,10 @@ async fn remapped_host_uses_one_policy_tenant_for_query_and_discovery() {
     let secret = EventBuilder::new(Kind::TextNote, "old required community data")
         .sign_with_keys(&caller)
         .unwrap();
-    base.db.insert_event(old.id, &secret, None).await.unwrap();
+    base.db
+        .insert_event(Scope::Home(old.id), &secret)
+        .await
+        .unwrap();
     // Prime the actual trunk cache before the operator remaps the same host.
     let bound = crate::tenant::bind_community(&*base, &host).await.unwrap();
     assert_eq!(bound.community(), old.id);
@@ -741,7 +773,11 @@ async fn remapped_host_uses_one_policy_tenant_for_query_and_discovery() {
         .await
         .unwrap();
     tx.commit().await.unwrap();
-    let new = base.db.ensure_configured_community(&host).await.unwrap();
+    let new = base
+        .db
+        .ensure_configured_community(Scope::Fleet, &host)
+        .await
+        .unwrap();
     assert_ne!(old.id, new.id);
     // Refresh only the witness's cache age: this models an unexpired entry
     // deterministically, without requiring database setup to finish inside 1s.
@@ -763,7 +799,7 @@ async fn remapped_host_uses_one_policy_tenant_for_query_and_discovery() {
             let _ = state
                 .db
                 .add_relay_member(
-                    new.id,
+                    Scope::Home(new.id),
                     &caller.public_key().to_hex(),
                     "member",
                     None,

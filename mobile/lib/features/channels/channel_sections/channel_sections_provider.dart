@@ -3,21 +3,34 @@ import 'package:hooks_riverpod/hooks_riverpod.dart';
 import '../../../shared/relay/relay.dart';
 import '../../../shared/theme/theme_provider.dart';
 import '../../../shared/community/community_provider.dart';
+import '../../../shared/me/me_sync.dart';
 import 'channel_sections_manager.dart';
 import 'channel_sections_storage.dart';
+import 'workspace_layout.dart';
 
 class ChannelSectionsState {
   final bool isReady;
+  final Set<String> pendingFilings;
+  final Map<String, String> filingErrors;
   final ChannelSectionStore store;
+
+  /// Desktop's unified layout head, when it has saved one. Legacy group edits
+  /// no longer reach desktop once it exists.
+  final WorkspaceRecord? workspace;
 
   /// Bumped on every change to force downstream rebuilds.
   final int version;
 
   const ChannelSectionsState({
     this.isReady = false,
+    this.pendingFilings = const {},
+    this.filingErrors = const {},
     this.store = const ChannelSectionStore(),
+    this.workspace,
     this.version = 0,
   });
+
+  bool get editable => workspace == null;
 }
 
 class ChannelSectionsNotifier extends Notifier<ChannelSectionsState> {
@@ -64,7 +77,6 @@ class ChannelSectionsNotifier extends Notifier<ChannelSectionsState> {
       onChanged: () => _emitManagerState(manager),
     );
     _manager = manager;
-
     // Resume re-read catches an EVENT a healthy socket never delivered.
     ref.listen(appForegroundProvider, (_, foreground) {
       if (foreground) manager.refreshFromRelay();
@@ -87,14 +99,19 @@ class ChannelSectionsNotifier extends Notifier<ChannelSectionsState> {
     return ChannelSectionsState(
       isReady: false,
       store: manager.store,
+      workspace: manager.workspace,
+      pendingFilings: manager.pendingFilings,
+      filingErrors: Map.of(manager.filingErrors),
       version: 1,
     );
   }
 
-  void createSection(String name) => _manager?.createSection(name);
+  /// Files [channelId] in the new section in the same write, when given.
+  void createSection(String name, {String? channelId}) =>
+      _edit((m) => m.createSection(name, channelId: channelId));
 
-  void renameSection(String sectionId, String newName) =>
-      _manager?.renameSection(sectionId, newName);
+  void renameSection(String sectionId, String? newName, {String? icon}) =>
+      _manager?.renameSection(sectionId, newName, icon: icon);
 
   void deleteSection(String sectionId) {
     final manager = _manager;
@@ -109,16 +126,44 @@ class ChannelSectionsNotifier extends Notifier<ChannelSectionsState> {
       _manager?.moveSectionDown(sectionId);
 
   void assignChannel(String channelId, String sectionId) =>
-      _manager?.assignChannel(channelId, sectionId);
+      _edit((m) => m.assignChannel(channelId, sectionId));
+
+  Future<void> rememberFiling(String id, String target) async {
+    final manager = _manager;
+    if (manager == null) throw StateError('Workspaces are unavailable.');
+    await manager.enqueueFiling(id, target);
+  }
+
+  Future<void> fileSoloChat(
+    String channelId,
+    String? target,
+    String? previous,
+  ) async {
+    final manager = _manager;
+    if (manager == null) throw StateError('Workspaces are unavailable.');
+    await manager.fileSoloChat(channelId, target, previous);
+  }
 
   void unassignChannel(String channelId) =>
-      _manager?.unassignChannel(channelId);
+      _edit((m) => m.unassignChannel(channelId));
+
+  /// Applies a local edit and emits it at once, as [deleteSection] does,
+  /// rather than waiting for the relay to echo it back.
+  void _edit(void Function(ChannelSectionsManager manager) edit) {
+    final manager = _manager;
+    if (manager == null) return;
+    edit(manager);
+    _emitManagerState(manager);
+  }
 
   void _emitManagerState(ChannelSectionsManager manager) {
     if (_manager != manager) return;
     state = ChannelSectionsState(
       isReady: _isInitialized,
       store: manager.store,
+      workspace: manager.workspace,
+      pendingFilings: manager.pendingFilings,
+      filingErrors: Map.of(manager.filingErrors),
       version: state.version + 1,
     );
   }
@@ -141,4 +186,15 @@ final channelSectionsCryptoProvider = Provider<ChannelSectionsCrypto?>((ref) {
   } catch (_) {
     return null;
   }
+});
+
+/// The workspaces and section order the desktop sidebar renders for this
+/// account and community.
+final sidebarLayoutProvider = Provider<WorkspaceLayout>((ref) {
+  final sections = ref.watch(channelSectionsProvider);
+  return effectiveWorkspaceLayout(
+    unified: sections.workspace,
+    team: sections.store,
+    solo: ref.watch(meGroupsProvider).value,
+  );
 });

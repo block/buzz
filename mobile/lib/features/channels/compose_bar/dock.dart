@@ -1,40 +1,53 @@
 part of '../compose_bar.dart';
 
+bool _androidMediaPickerOpen(_AttachmentSurface surface) =>
+    defaultTargetPlatform == TargetPlatform.android &&
+    (surface == _AttachmentSurface.camera ||
+        surface == _AttachmentSurface.photos);
+
+/// Height of the conversation fade behind the composer with the keyboard up.
+const _keyboardUpBackdropHeight = 100.0;
+
 class _ComposerDockFrame extends HookWidget {
   final Animation<double> expansionAnimation;
   final bool forceFullWidth;
+  final bool hasDraft;
+  final bool mediaPickerOpen;
   final Widget child;
 
   const _ComposerDockFrame({
     required this.expansionAnimation,
     required this.forceFullWidth,
+    required this.hasDraft,
+    required this.mediaPickerOpen,
     required this.child,
   });
 
   @override
   Widget build(BuildContext context) {
     final reducedMotion = MediaQuery.disableAnimationsOf(context);
-    final recordingTransition = useAnimationController(
+    final expandDock = forceFullWidth || mediaPickerOpen;
+    final widthTransition = useAnimationController(
       duration: reducedMotion
           ? Duration.zero
           : const Duration(milliseconds: 200),
       reverseDuration: reducedMotion
           ? Duration.zero
           : const Duration(milliseconds: 140),
-      initialValue: forceFullWidth ? 1 : 0,
+      initialValue: expandDock ? 1 : 0,
     );
     useEffect(() {
-      if (forceFullWidth) {
-        recordingTransition.value = math.max(
-          recordingTransition.value,
+      if (expandDock) {
+        widthTransition.value = math.max(
+          widthTransition.value,
           expansionAnimation.value.clamp(0.0, 1.0),
         );
-        recordingTransition.forward();
+        widthTransition.forward();
       } else {
-        recordingTransition.reverse();
+        widthTransition.reverse();
       }
       return null;
-    }, [forceFullWidth, reducedMotion]);
+    }, [expandDock, reducedMotion]);
     const compactVerticalOffset = Grid.twelve + Grid.quarter;
     final visibleBottomGutter = math.max(
       Grid.twelve,
@@ -43,7 +56,32 @@ class _ComposerDockFrame extends HookWidget {
           compactVerticalOffset,
     );
     final recordingGutterDelta = visibleBottomGutter - Grid.twelve;
-    final backdropHeight = mobileTabFooterBackdropHeight(context);
+    final appView = View.of(context);
+    final restingBackdropHeight = mobileTabFooterBackdropHeight(context);
+    // The fade gives up one point per point of keyboard travel until it
+    // reaches its keyboard-up height, so it is continuous while the keyboard
+    // opens, closes or changes height. Clamping here also means the dock only
+    // rebuilds while the fade is actually changing.
+    final fadeTravel = restingBackdropHeight - _keyboardUpBackdropHeight;
+    double fadeInset(double physicalInset) =>
+        math.min(physicalInset / appView.devicePixelRatio, fadeTravel);
+    final keyboardFadeInset = useState(fadeInset(appView.viewInsets.bottom));
+    useEffect(() {
+      final observer = _ComposerKeyboardMetricsObserver(
+        view: appView,
+        onKeyboardShown: () {},
+        onKeyboardHidden: () {},
+        // View insets are physical pixels; the fade is logical.
+        onKeyboardInsetChanged: (inset) =>
+            keyboardFadeInset.value = fadeInset(inset),
+      );
+      WidgetsBinding.instance.addObserver(observer);
+      return () {
+        WidgetsBinding.instance.removeObserver(observer);
+        observer.dispose();
+      };
+    }, [appView, fadeTravel]);
+    final backdropHeight = restingBackdropHeight - keyboardFadeInset.value;
     return Stack(
       clipBehavior: Clip.none,
       children: [
@@ -64,17 +102,18 @@ class _ComposerDockFrame extends HookWidget {
             bottom: MediaQuery.viewPaddingOf(context).bottom + Grid.xxs,
           ),
           child: Align(
+            heightFactor: 1,
             alignment: Alignment.bottomCenter,
             child: AnimatedBuilder(
               animation: Listenable.merge([
                 expansionAnimation,
-                recordingTransition,
+                widthTransition,
               ]),
               child: child,
               builder: (context, child) {
                 final widthProgress = math.max(
                   expansionAnimation.value.clamp(0.0, 1.0),
-                  recordingTransition.value,
+                  widthTransition.value,
                 );
                 final expansionProgress = expansionAnimation.value.clamp(
                   0.0,
@@ -92,13 +131,20 @@ class _ComposerDockFrame extends HookWidget {
                     padding: EdgeInsets.symmetric(
                       horizontal: forceFullWidth
                           ? recordingGutterDelta * compactPositionProgress
-                          : 0,
+                          : hasDraft
+                          ? 0
+                          : closedComposerExtraInset *
+                                (defaultTargetPlatform == TargetPlatform.android
+                                    ? 1 - widthProgress
+                                    : compactPositionProgress),
                     ),
                     child: FractionallySizedBox(
                       key: const ValueKey('composer-width-transition'),
-                      widthFactor:
-                          collapsedComposerWidthFactor +
-                          (1 - collapsedComposerWidthFactor) * widthProgress,
+                      widthFactor: hasDraft
+                          ? 1
+                          : collapsedComposerWidthFactor +
+                                (1 - collapsedComposerWidthFactor) *
+                                    widthProgress,
                       child: child,
                     ),
                   ),
@@ -113,6 +159,7 @@ class _ComposerDockFrame extends HookWidget {
 }
 
 class _ComposerOverlayPortal extends StatelessWidget {
+  final bool suppressed;
   final OverlayPortalController controller;
   final ValueListenable<_AttachmentSurface> attachmentSurface;
   final bool reducedMotion;
@@ -121,6 +168,7 @@ class _ComposerOverlayPortal extends StatelessWidget {
   final Widget child;
 
   const _ComposerOverlayPortal({
+    this.suppressed = false,
     required this.controller,
     required this.attachmentSurface,
     required this.reducedMotion,
@@ -134,6 +182,7 @@ class _ComposerOverlayPortal extends StatelessWidget {
     return OverlayPortal.overlayChildLayoutBuilder(
       controller: controller,
       overlayChildBuilder: (context, layoutInfo) {
+        if (suppressed) return const SizedBox.shrink();
         final composerOrigin = MatrixUtils.transformPoint(
           layoutInfo.childPaintTransform,
           Offset.zero,

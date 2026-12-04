@@ -22,7 +22,9 @@ class ConcentricSheetSurface extends HookWidget {
     ),
     this.providesSheetSurface = true,
     this.usesGlass = false,
+    this.animateGeometry = false,
     this.capsule = false,
+    this.fixedRadius = false,
     this.glassTintColor,
     this.minimumRadius = Radii.dialog,
     this.contentClipRadius,
@@ -36,8 +38,12 @@ class ConcentricSheetSurface extends HookWidget {
   final bool providesSheetSurface;
   final bool usesGlass;
 
+  /// Animates native material corner changes, respecting Reduce Motion.
+  final bool animateGeometry;
+
   /// Rounds the native surface into a capsule independent of screen corners.
   final bool capsule;
+  final bool fixedRadius;
 
   /// Optional tint applied to the native Liquid Glass material.
   final Color? glassTintColor;
@@ -94,6 +100,7 @@ class ConcentricSheetSurface extends HookWidget {
       await channel.invokeMethod<void>('updateGeometry', <String, Object>{
         'minimumRadius': minimumRadius,
         'capsule': capsule,
+        if (fixedRadius) 'fixedRadius': true,
         'brightness': brightness.name,
       });
     } on MissingPluginException {
@@ -216,6 +223,7 @@ class ConcentricSheetSurface extends HookWidget {
         nativeSurfaceChannel.value,
         minimumRadius,
         capsule,
+        fixedRadius,
         brightness,
       ],
     );
@@ -248,9 +256,11 @@ class ConcentricSheetSurface extends HookWidget {
                     'color': surfaceColor.toARGB32(),
                     'minimumRadius': minimumRadius,
                     'capsule': capsule,
+                    if (fixedRadius) 'fixedRadius': true,
                     'independentCorners': providesSheetSurface,
                     if (providesSheetSurface) 'topRadius': sheetTopRadius,
                     'usesGlass': usesGlass,
+                    'animateGeometry': animateGeometry,
                     if (glassTintColor case final tint?)
                       'glassTintColor': tint.toARGB32(),
                     'brightness': brightness.name,

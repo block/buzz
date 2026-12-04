@@ -216,6 +216,13 @@ fn resp_was_success(status: u16) -> bool {
     (200..300).contains(&status)
 }
 
+/// A relay canvas CAS rejection (409 `conflict: canvas …`): the head moved,
+/// the expected head was deleted, or the write would not supersede the head.
+/// The canvas commands settle these by reading the canvas back.
+pub(crate) fn is_canvas_conflict(e: &CliError) -> bool {
+    matches!(e, CliError::Relay { status: 409, body } if body.contains("conflict: canvas"))
+}
+
 /// Returns `true` if a stored-event exhaustion error is ambiguous (the relay
 /// may have executed the command) and should be converted to `DeliveryUnknown`.
 ///
@@ -571,11 +578,10 @@ impl BuzzClient {
     /// A value of zero for either variable is treated as invalid and falls back to the default.
     /// A client for the relay at `relay_url`, as configured.
     pub fn new(relay_url: String, credentials: Credentials) -> Result<Self, CliError> {
-        let http = reqwest::Client::builder()
+        let http = buzz_core::http::client_builder()
             // Never replay credentials to a redirect target: reqwest strips
             // `Authorization` across origins but not `x-auth-tag` or the
             // NIP-FI assertion. A 3xx surfaces as a relay error instead.
-            .redirect(reqwest::redirect::Policy::none())
             .timeout(env_duration_secs("BUZZ_TIMEOUT_SECS", 30))
             .connect_timeout(env_duration_secs("BUZZ_CONNECT_TIMEOUT_SECS", 15))
             .build()
@@ -1123,8 +1129,7 @@ impl BuzzClient {
         let url = format!("{}{path}", self.relay_url);
         let body = serde_json::to_vec(body).map_err(|e| CliError::Other(e.to_string()))?;
         let unknown = |detail: String| CliError::DeliveryUnknown(detail);
-        let http = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
+        let http = buzz_core::http::client_builder()
             .timeout(env_duration_secs("BUZZ_TIMEOUT_SECS", 30))
             .connect_timeout(env_duration_secs("BUZZ_CONNECT_TIMEOUT_SECS", 15))
             .build()?;
@@ -1361,7 +1366,7 @@ impl BuzzClient {
             // Once an attempt may have been stored, no later answer settles
             // the outcome, except a canvas 409, which the canvas command
             // resolves by looking the canvas up.
-            let settled = matches!(e, CliError::Relay { status: 409, body } if body.contains("canvas changed"));
+            let settled = is_canvas_conflict(e);
             if is_stored_event_exhaustion_ambiguous(e)
                 || (maybe_delivered.load(std::sync::atomic::Ordering::Relaxed) && !settled)
             {
@@ -1589,10 +1594,8 @@ impl BuzzClient {
     pub async fn download_media(&self, input: &str) -> Result<bytes::Bytes, CliError> {
         let url = media_url_from_input(&self.relay_url, input)?;
         // Use a dedicated client: 120 s timeout, no redirect forwarding.
-        let client = reqwest::Client::builder()
+        let client = buzz_core::http::client_builder()
             .timeout(Duration::from_secs(120))
-            // Do not forward Authorization or x-auth-tag to redirect targets.
-            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| CliError::Other(format!("http client init failed: {e}")))?;
         self.with_retry_body(|| {

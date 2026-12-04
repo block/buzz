@@ -454,6 +454,7 @@ test("Rust files build only the targets they can be part of, merged per package 
       "crates/buzz-feature-flags/src/launchdarkly.rs::tests::a",
       "crates/buzz-push-gateway/src/lib.rs::tests::b",
       "crates/buzz-core/src/filter.rs::tests::c",
+      "crates/buzz-audit/src/lib.rs::tests::c",
       "desktop/src-tauri/src/lib.rs::tests::d",
       "desktop/src-tauri/tests/rodio_mixer_diagnostic.rs::e",
     ].map((entry) => graphs([entry])),
@@ -463,7 +464,11 @@ test("Rust files build only the targets they can be part of, merged per package 
         "-p buzz-push-gateway --lib --bins",
         "-p buzz-push-gateway --lib --bins --features personal-dev-app-attest",
       ],
-      ["-p buzz-core --lib --bins"],
+      [
+        "-p buzz-core --lib --bins",
+        "-p buzz-core --lib --bins --features http-client",
+      ],
+      ["-p buzz-audit --lib --bins"],
       [
         "-p buzz-desktop --lib --bins",
         "-p buzz-desktop --lib --features mesh-llm",
@@ -1054,11 +1059,23 @@ test("repeat invocations mirror the lanes they stand in for", () => {
   // package test-unit runs under a feature, in each graph it runs there, and
   // the desktop crate's default and lib-only mesh-llm lanes.
   const justfile = read("../Justfile");
+  const nextestToml = read("../.config/nextest.toml");
+  const runsWorkspaceUnit = /^ +cargo nextest run --workspace --profile unit-ci$/m.test(
+    justfile,
+  );
   const graphs = {};
   for (const [, crate, features] of justfile.matchAll(
     /^ +cargo nextest run -p ([\w-]+)(?: --features ([\w,-]+))?$/gm,
   )) {
     graphs[crate] ??= [];
+    if (
+      runsWorkspaceUnit &&
+      features &&
+      !nextestToml.includes(`not package(${crate})`) &&
+      !graphs[crate].some((g) => g.features.length === 0)
+    ) {
+      graphs[crate].push({ features: [] });
+    }
     graphs[crate].push({ features: features?.split(",") ?? [] });
   }
   assert.ok(
@@ -1071,6 +1088,14 @@ test("repeat invocations mirror the lanes they stand in for", () => {
       "\ndesktop-tauri-test-mesh: _ensure-sidecar-stubs\n    cargo test --manifest-path {{desktop_tauri_manifest}} --features mesh-llm --lib\n",
     ),
   );
+  // The workspace unit run also enables reqwest through the relay dependency.
+  if (runsWorkspaceUnit) {
+    assert.match(
+      read("../crates/buzz-relay/Cargo.toml"),
+      /^buzz-workflow = \{ workspace = true, features = \["reqwest"\] \}$/m,
+    );
+    graphs["buzz-workflow"] = [{ features: ["reqwest"] }];
+  }
   graphs["buzz-desktop"] = [
     { features: [] },
     { features: ["mesh-llm"], lib: true },

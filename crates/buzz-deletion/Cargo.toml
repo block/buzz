@@ -14,6 +14,7 @@ buzz-core = { workspace = true }
 buzz-db = { workspace = true }
 buzz-media = { workspace = true }
 buzz-pubsub = { workspace = true }
+buzz-search = { workspace = true }
 chrono = { workspace = true }
 clap = { version = "4", features = ["derive"] }
 hex = { workspace = true }
@@ -21,10 +22,22 @@ nostr = { workspace = true }
 redis = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-sqlx = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
+tracing = { workspace = true }
 uuid = { workspace = true }
 
+fs2 = "0.4"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
+buzz-db = { workspace = true, features = ["test-support"] }
+# Tests seed and inspect rows directly. Production code reaches the
+# database only through buzz-db.
+axum = { workspace = true }
+reqwest = { workspace = true }
+sqlx = { workspace = true }
+tracing-subscriber = { workspace = true }
 url = { workspace = true }

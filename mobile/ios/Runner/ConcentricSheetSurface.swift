@@ -33,6 +33,7 @@ final class ConcentricSheetSurfacePlatformView: NSObject, FlutterPlatformView {
   private let independentCorners: Bool
   private let channel: FlutterMethodChannel
   private let usesGlass: Bool
+  private let animateGeometry: Bool
   private let topRadius: Double?
 
   init(
@@ -47,6 +48,7 @@ final class ConcentricSheetSurfacePlatformView: NSObject, FlutterPlatformView {
     topRadius = (arguments?["topRadius"] as? NSNumber)?.doubleValue
     independentCorners = (arguments?["independentCorners"] as? NSNumber)?.boolValue == true
     usesGlass = (arguments?["usesGlass"] as? NSNumber)?.boolValue == true
+    animateGeometry = arguments?["animateGeometry"] as? Bool == true
 
     rootView = ConcentricSurfaceRootView(frame: frame)
     rootView.isUserInteractionEnabled = false
@@ -80,7 +82,7 @@ final class ConcentricSheetSurfacePlatformView: NSObject, FlutterPlatformView {
       glassTintColorValue: (arguments?["glassTintColor"] as? NSNumber)?.uint32Value
     )
     applyInterfaceStyle(from: arguments?["brightness"])
-    applyCornerConfiguration(minimumRadius: minimumRadius, capsule: arguments?["capsule"] as? Bool == true)
+    applyCornerConfiguration(minimumRadius: minimumRadius, capsule: arguments?["capsule"] as? Bool == true, fixedRadius: arguments?["fixedRadius"] as? Bool == true)
 
     (rootView as? ConcentricSurfaceRootView)?.onLayout = { [weak self] in
       guard let self else { return }
@@ -131,10 +133,17 @@ final class ConcentricSheetSurfacePlatformView: NSObject, FlutterPlatformView {
           return
         }
         self.applyInterfaceStyle(from: arguments["brightness"])
-        self.applyCornerConfiguration(
-          minimumRadius: minimumRadius.doubleValue,
-          capsule: arguments["capsule"] as? Bool == true
-        )
+        let update = {
+          self.applyCornerConfiguration(
+            minimumRadius: minimumRadius.doubleValue,
+            capsule: arguments["capsule"] as? Bool == true,
+            fixedRadius: arguments["fixedRadius"] as? Bool == true
+          )
+          self.surfaceView.layoutIfNeeded()
+        }
+        if self.animateGeometry && !UIAccessibility.isReduceMotionEnabled {
+          UIView.animate(withDuration: 0.18, delay: 0, options: [.beginFromCurrentState, .allowUserInteraction, .curveEaseInOut], animations: update)
+        } else { update() }
         result(nil)
       default:
         result(FlutterMethodNotImplemented)
@@ -169,8 +178,12 @@ final class ConcentricSheetSurfacePlatformView: NSObject, FlutterPlatformView {
     rootView.backgroundColor = .clear
   }
 
-  private func applyCornerConfiguration(minimumRadius: CGFloat, capsule: Bool) {
+  private func applyCornerConfiguration(minimumRadius: CGFloat, capsule: Bool, fixedRadius: Bool) {
     if #available(iOS 26.0, *) {
+      if fixedRadius {
+        surfaceView.cornerConfiguration = .uniformCorners(radius: .fixed(minimumRadius))
+        return
+      }
       if capsule {
         surfaceView.cornerConfiguration = .capsule()
         return

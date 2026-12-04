@@ -73,9 +73,9 @@ mod postgres_tests {
                 .await
                 .ok()?,
         );
-        let audit = buzz_audit::AuditService::new(pool.clone());
+        let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
         let auth = buzz_auth::AuthService::new(config.auth.clone());
-        let search = buzz_search::SearchService::new(pool.clone());
+        let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),
             buzz_workflow::WorkflowConfig::default(),
@@ -143,7 +143,7 @@ mod postgres_tests {
             panic!("local Postgres not reachable");
         };
         let host = format!("nip-fi-settings-{}.local", uuid::Uuid::new_v4().simple());
-        rt.block_on(state.db.ensure_configured_community(&host))
+        rt.block_on(state.db.ensure_configured_community(Scope::Fleet, &host))
             .expect("ensure community");
 
         let keys = Keys::generate();
@@ -247,9 +247,9 @@ mod postgres_tests {
                 .await
                 .ok()?,
         );
-        let audit = buzz_audit::AuditService::new(pool.clone());
+        let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
         let auth = buzz_auth::AuthService::new(config.auth.clone());
-        let search = buzz_search::SearchService::new(pool.clone());
+        let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),
             buzz_workflow::WorkflowConfig::default(),
@@ -346,9 +346,9 @@ mod postgres_tests {
                 .await
                 .ok()?,
         );
-        let audit = buzz_audit::AuditService::new(pool.clone());
+        let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
         let auth = buzz_auth::AuthService::new(config.auth.clone());
-        let search = buzz_search::SearchService::new(pool.clone());
+        let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),
             buzz_workflow::WorkflowConfig::default(),
@@ -518,7 +518,7 @@ mod postgres_tests {
             "nip-fi-settings-pairing-{}.local",
             uuid::Uuid::new_v4().simple()
         );
-        rt.block_on(state.db.ensure_configured_community(&host))
+        rt.block_on(state.db.ensure_configured_community(Scope::Fleet, &host))
             .expect("ensure community");
 
         let key_a = Keys::generate();
@@ -591,7 +591,7 @@ mod postgres_tests {
             "nip-fi-settings-samekey-{}.local",
             uuid::Uuid::new_v4().simple()
         );
-        rt.block_on(state.db.ensure_configured_community(&host))
+        rt.block_on(state.db.ensure_configured_community(Scope::Fleet, &host))
             .expect("ensure community");
 
         let key = Keys::generate();
@@ -651,7 +651,7 @@ mod postgres_tests {
             "nip-fi-settings-post-wrong-method-{}.local",
             uuid::Uuid::new_v4().simple()
         );
-        rt.block_on(state.db.ensure_configured_community(&host))
+        rt.block_on(state.db.ensure_configured_community(Scope::Fleet, &host))
             .expect("ensure community");
 
         let key = Keys::generate();
@@ -730,7 +730,7 @@ mod postgres_tests {
             "nip-fi-settings-post-no-payload-{}.local",
             uuid::Uuid::new_v4().simple()
         );
-        rt.block_on(state.db.ensure_configured_community(&host))
+        rt.block_on(state.db.ensure_configured_community(Scope::Fleet, &host))
             .expect("ensure community");
 
         let key = Keys::generate();
@@ -808,7 +808,7 @@ mod postgres_tests {
             "nip-fi-settings-post-ok-{}.local",
             uuid::Uuid::new_v4().simple()
         );
-        rt.block_on(state.db.ensure_configured_community(&host))
+        rt.block_on(state.db.ensure_configured_community(Scope::Fleet, &host))
             .expect("ensure community");
 
         let key = Keys::generate();
@@ -880,7 +880,7 @@ mod postgres_tests {
             "nip-fi-settings-off-{}.local",
             uuid::Uuid::new_v4().simple()
         );
-        rt.block_on(state.db.ensure_configured_community(&host))
+        rt.block_on(state.db.ensure_configured_community(Scope::Fleet, &host))
             .expect("ensure community");
 
         let key = Keys::generate();
@@ -940,7 +940,7 @@ mod postgres_tests {
             "nip-fi-settings-post-mismatch-{}.local",
             uuid::Uuid::new_v4().simple()
         );
-        rt.block_on(state.db.ensure_configured_community(&host))
+        rt.block_on(state.db.ensure_configured_community(Scope::Fleet, &host))
             .expect("ensure community");
 
         // key_a: the assertion's nostr_pubkey (the "identity" identity).
@@ -1022,7 +1022,7 @@ mod postgres_tests {
             "nip-fi-settings-post-hash-{}.local",
             uuid::Uuid::new_v4().simple()
         );
-        rt.block_on(state.db.ensure_configured_community(&host))
+        rt.block_on(state.db.ensure_configured_community(Scope::Fleet, &host))
             .expect("ensure community");
 
         let key = Keys::generate();
@@ -1099,7 +1099,7 @@ mod postgres_tests {
             "nip-fi-settings-off-post-{}.local",
             uuid::Uuid::new_v4().simple()
         );
-        rt.block_on(state.db.ensure_configured_community(&host))
+        rt.block_on(state.db.ensure_configured_community(Scope::Fleet, &host))
             .expect("ensure community");
 
         let key = Keys::generate();
@@ -1140,6 +1140,7 @@ mod external_infra {
     };
     use base64::Engine;
     use buzz_core::channel::MemberRole;
+    use buzz_db::Scope;
     use nostr::{EventBuilder, Keys, Kind, Tag};
     use sha2::{Digest, Sha256};
     use tower::ServiceExt;
@@ -1190,9 +1191,10 @@ mod external_infra {
                     .await
                     .unwrap(),
             );
-            let audit = buzz_audit::AuditService::new(pool.clone());
+            let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
             let auth = buzz_auth::AuthService::new(config.auth.clone());
-            let search = buzz_search::SearchService::new(pool.clone());
+            let search =
+                buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
             let workflow = Arc::new(buzz_workflow::WorkflowEngine::new(
                 db.clone(),
                 buzz_workflow::WorkflowConfig::default(),
@@ -1214,7 +1216,7 @@ mod external_infra {
             let host = format!("settings-{}.example", uuid::Uuid::new_v4().simple());
             let community = state
                 .db
-                .ensure_configured_community(&host)
+                .ensure_configured_community(Scope::Fleet, &host)
                 .await
                 .unwrap()
                 .id;
@@ -1225,14 +1227,13 @@ mod external_infra {
             let channel = uuid::Uuid::new_v4();
             state
                 .db
-                .ensure_user(community, owner.public_key().as_bytes())
+                .ensure_user(Scope::Home(community), owner.public_key().as_bytes())
                 .await
                 .unwrap();
             state
                 .db
                 .create_channel_with_id(
-                    community,
-                    channel,
+                    Scope::Channel(community, channel),
                     &format!("settings-{channel}"),
                     buzz_db::channel::ChannelType::Stream,
                     buzz_db::channel::ChannelVisibility::Open,
@@ -1249,14 +1250,13 @@ mod external_infra {
             ] {
                 state
                     .db
-                    .ensure_user(community, key.public_key().as_bytes())
+                    .ensure_user(Scope::Home(community), key.public_key().as_bytes())
                     .await
                     .unwrap();
                 state
                     .db
                     .add_member(
-                        community,
-                        channel,
+                        Scope::Channel(community, channel),
                         key.public_key().as_bytes(),
                         role,
                         Some(owner.public_key().as_bytes()),
@@ -1275,7 +1275,7 @@ mod external_infra {
                 .unwrap();
             state
                 .db
-                .insert_event(community, &announcement, None)
+                .insert_event(Scope::Home(community), &announcement)
                 .await
                 .unwrap();
             let f = Self {
@@ -1391,14 +1391,16 @@ mod external_infra {
         async fn add(&self, key: &Keys) {
             self.state
                 .db
-                .ensure_user(self.tenant.community(), key.public_key().as_bytes())
+                .ensure_user(
+                    Scope::Home(self.tenant.community()),
+                    key.public_key().as_bytes(),
+                )
                 .await
                 .unwrap();
             self.state
                 .db
                 .add_member(
-                    self.tenant.community(),
-                    self.channel,
+                    Scope::Channel(self.tenant.community(), self.channel),
                     key.public_key().as_bytes(),
                     MemberRole::Bot,
                     Some(self.owner.public_key().as_bytes()),
@@ -1535,7 +1537,12 @@ mod external_infra {
             global_only: true,
             ..buzz_db::EventQuery::for_community(f.tenant.community())
         };
-        let events = f.state.db.query_events(&notification_query).await.unwrap();
+        let events = f
+            .state
+            .db
+            .query_events(notification_query.scope(), &notification_query)
+            .await
+            .unwrap();
         let event_ids: Vec<_> = events.iter().map(|e| e.event.id).collect();
         assert!(
             events.iter().any(|e| e
@@ -1598,7 +1605,12 @@ mod external_infra {
                 after.digest,
                 "auth denial changed pointer"
             );
-            let denied_events = f.state.db.query_events(&notification_query).await.unwrap();
+            let denied_events = f
+                .state
+                .db
+                .query_events(notification_query.scope(), &notification_query)
+                .await
+                .unwrap();
             assert_eq!(
                 denied_events.iter().map(|e| e.event.id).collect::<Vec<_>>(),
                 event_ids,
@@ -1625,7 +1637,7 @@ mod external_infra {
         let other_host = format!("other-{}.example", uuid::Uuid::new_v4());
         f.state
             .db
-            .ensure_configured_community(&other_host)
+            .ensure_configured_community(Scope::Fleet, &other_host)
             .await
             .unwrap();
         let token = token(&f.owner, "GET", &format!("http://{other_host}{path}"), None);
@@ -1694,7 +1706,7 @@ mod external_infra {
             .state
             .db
             .is_agent_owner(
-                f.tenant.community(),
+                Scope::Home(f.tenant.community()),
                 f.owner.public_key().as_bytes(),
                 f.member.public_key().as_bytes(),
             )
@@ -1704,8 +1716,7 @@ mod external_infra {
         f.state
             .db
             .add_member(
-                f.tenant.community(),
-                f.channel,
+                Scope::Channel(f.tenant.community(), f.channel),
                 f.maintainer.public_key().as_bytes(),
                 MemberRole::Owner,
                 Some(f.owner.public_key().as_bytes()),
@@ -1715,8 +1726,7 @@ mod external_infra {
         f.state
             .db
             .remove_member(
-                f.tenant.community(),
-                f.channel,
+                Scope::Channel(f.tenant.community(), f.channel),
                 f.owner.public_key().as_bytes(),
                 f.owner.public_key().as_bytes(),
             )
@@ -1736,7 +1746,7 @@ mod external_infra {
         f.state
             .db
             .ban_community_member(
-                f.tenant.community(),
+                Scope::Home(f.tenant.community()),
                 f.member.public_key().as_bytes(),
                 f.member.public_key().as_bytes(),
                 Some("test"),

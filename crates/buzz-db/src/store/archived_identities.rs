@@ -5,6 +5,7 @@
 //! relay access, or repository permissions.
 //! All pubkey and event ID values are lowercase hex strings.
 
+use crate::Scope;
 use buzz_core::CommunityId;
 use buzz_datastore_tracing::datastore_span;
 use chrono::{DateTime, Utc};
@@ -150,18 +151,23 @@ fn row_to_archived_identity(
 
 impl Db {
     /// Returns `true` if `pubkey` (64-char hex) is archived in `community_id`.
+    ///
+    /// Scope: [`Scope::Home`].
     #[datastore_span(name = "is_archived", system = "postgresql")]
-    pub async fn is_archived(&self, community_id: CommunityId, pubkey: &str) -> Result<bool> {
+    pub async fn is_archived(&self, scope: Scope, pubkey: &str) -> Result<bool> {
+        let community_id = scope.home_key()?;
         is_archived(&self.pool, community_id, pubkey).await
     }
 
     /// Archives an identity in `community_id`. Returns `true` if inserted,
     /// `false` if already archived.
+    ///
+    /// Scope: [`Scope::Home`].
     #[allow(clippy::too_many_arguments)]
     #[datastore_span(name = "archive", system = "postgresql")]
     pub async fn archive(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         pubkey: &str,
         consent_path: &str,
         actor: &str,
@@ -169,6 +175,7 @@ impl Db {
         replaced_by: Option<&str>,
         request_event_id: &str,
     ) -> Result<bool> {
+        let community_id = scope.home_key()?;
         archive(
             &self.pool,
             community_id,
@@ -184,15 +191,21 @@ impl Db {
 
     /// Unarchives an identity from `community_id`. Returns `true` if deleted,
     /// `false` if absent.
+    ///
+    /// Scope: [`Scope::Home`].
     #[datastore_span(name = "unarchive", system = "postgresql")]
-    pub async fn unarchive(&self, community_id: CommunityId, pubkey: &str) -> Result<bool> {
+    pub async fn unarchive(&self, scope: Scope, pubkey: &str) -> Result<bool> {
+        let community_id = scope.home_key()?;
         unarchive(&self.pool, community_id, pubkey).await
     }
 
     /// Returns all identities archived in `community_id`, ordered by archive
     /// time ascending.
+    ///
+    /// Scope: [`Scope::Home`].
     #[datastore_span(name = "list_archived", system = "postgresql")]
-    pub async fn list_archived(&self, community_id: CommunityId) -> Result<Vec<ArchivedIdentity>> {
+    pub async fn list_archived(&self, scope: Scope) -> Result<Vec<ArchivedIdentity>> {
+        let community_id = scope.home_key()?;
         list_archived(&self.pool, community_id).await
     }
 }

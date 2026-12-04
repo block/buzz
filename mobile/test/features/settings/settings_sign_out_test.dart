@@ -1,12 +1,19 @@
 import 'dart:async';
+import 'dart:collection';
+import 'dart:io';
 
 import 'package:buzz/features/settings/settings_page.dart';
 import 'package:buzz/hosted_app_gate.dart';
 import 'package:buzz/onboarding_app_entry.dart';
 import 'package:buzz/shared/auth/auth.dart';
+import 'package:buzz/shared/channels/saved_message_store.dart';
+import 'package:buzz/shared/crypto/event_signing.dart';
+import 'package:buzz/shared/diagnostics/diagnostic_reporter.dart';
 import 'package:buzz/shared/hosted/account_identity_store.dart';
 import 'package:buzz/shared/hosted/hosted_environment.dart';
 import 'package:buzz/shared/hosted/hosted_flow_provider.dart';
+import 'package:buzz/shared/outbox/text_outbox_store.dart';
+import 'package:buzz/shared/relay/nostr_models.dart';
 import 'package:buzz/shared/relay/relay_session.dart';
 import 'package:buzz/shared/theme/theme.dart';
 import 'package:flutter/material.dart';
@@ -31,7 +38,6 @@ void main() {
       tester.view.devicePixelRatio = 1;
       tester.view.physicalSize = const Size(390, 1600);
       addTearDown(tester.view.reset);
-      FlutterSecureStorage.setMockInitialValues({});
       SharedPreferences.setMockInitialValues({});
       PackageInfo.setMockInitialValues(
         appName: 'Buzz',
@@ -54,10 +60,61 @@ void main() {
         relayUrl: 'wss://other.example.org',
         nsec: otherKeys.nsec,
       );
+      // Records whether the outbox was fenced when each key was copied.
+      final fencedAtKeyCopy = <bool>[];
+      late TextOutboxStore outbox;
+      FlutterSecureStorage.setMockInitialValues(
+        _ObservedWrites((key) {
+          if (key.startsWith('${AccountIdentityStore.storageKey}_pairing_')) {
+            fencedAtKeyCopy.add(outbox.isRetiring(active.id));
+          }
+        }),
+      );
       final storage = CommunityStorage();
       await storage.save(active);
       await storage.save(other);
       await storage.saveActiveId(active.id);
+      // Deleting saved messages needs real async time, which also lets these
+      // app streams subscribe.
+      final messenger = tester.binding.defaultBinaryMessenger;
+      for (final name in [
+        'com.llfbandit.app_links/events',
+        'dev.fluttercommunity.plus/connectivity_status',
+      ]) {
+        final channel = EventChannel(name);
+        messenger.setMockStreamHandler(
+          channel,
+          MockStreamHandler.inline(onListen: (_, _) {}),
+        );
+        addTearDown(() => messenger.setMockStreamHandler(channel, null));
+      }
+      // Both accounts have saved messages from an earlier launch.
+      final savedRoot = (await tester.runAsync(
+        () => Directory.systemTemp.createTemp('saved_root'),
+      ))!;
+      addTearDown(() => savedRoot.delete(recursive: true));
+      final savedMessages = Directory('${savedRoot.path}/saved_messages');
+      await tester.runAsync(() async {
+        final launch = SavedMessageStore(
+          root: () async => savedRoot,
+          diagnostics: const NoopDiagnosticReporter(),
+        );
+        for (final (community, keys) in [
+          (active, activeKeys),
+          (other, otherKeys),
+        ]) {
+          final scope = (communityId: community.id, pubkey: keys.public);
+          final ticket = launch.capture(scope, _savedPage);
+          await launch.save(ticket, [
+            _savedMessage(keys.secret),
+          ], relayAuthor: null);
+          expect(
+            await launch.read(launch.capture(scope, _savedPage)),
+            hasLength(1),
+          );
+        }
+      });
+      expect(savedMessages.listSync(), isNotEmpty);
 
       HostedCommunitiesFixture? hosted;
       final accountStorage = _AccountStorage();
@@ -81,6 +138,11 @@ void main() {
       // show it or be interrupted by its end.
       final sessionAtRemoval = <bool>[];
       final removed = <String>[];
+      // Every community is fenced before the first key is copied, so no
+      // queued send can start while sign-out runs.
+      final fencedAtRemoval = <bool>[];
+      late SavedMessageStore cache;
+      late SavedMessageTicket signOutInFlight;
       // Revocations stay in flight until the landing has been checked.
       final revocations = Completer<void>();
       addTearDown(() {
@@ -98,12 +160,22 @@ void main() {
             ) async {
               removed.add(community.id);
               sessionAtRemoval.add(hosted?.account.account != null);
+              fencedAtRemoval.add(
+                outbox.isRetiring(active.id) && outbox.isRetiring(other.id),
+              );
+              if (community.id == active.id) {
+                signOutInFlight = cache.capture((
+                  communityId: active.id,
+                  pubkey: activeKeys.public,
+                ), _savedPage);
+              }
               return true;
             }),
             communityPushLeaseRevocationTriggerProvider.overrideWithValue(
               () => revocations.future,
             ),
             relaySessionProvider.overrideWith(_OfflineSession.new),
+            savedMessageRootProvider.overrideWith((ref) async => savedRoot),
             if (hosted != null)
               hostedFlowProvider.overrideWithValue(hosted.flow),
           ],
@@ -115,6 +187,11 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
+      final container = ProviderScope.containerOf(
+        tester.element(find.byType(_Root)),
+      );
+      cache = container.read(savedMessageStoreProvider);
+      outbox = container.read(textOutboxStoreProvider);
       await tester.tap(find.text('Open Settings'));
       await tester.pumpAndSettle();
 
@@ -125,6 +202,7 @@ void main() {
       await tester.tap(find.text('Cancel'));
       await tester.pumpAndSettle();
       expect(await storage.loadAll(), hasLength(2));
+      expect(savedMessages.listSync(), isNotEmpty);
 
       Future<void> confirmSignOut() async {
         await tester.tap(find.byKey(const Key('settings-sign-out')));
@@ -182,6 +260,18 @@ void main() {
       });
 
       await confirmSignOut();
+      // Saved messages are deleted on a real worker isolate before each
+      // community's credentials.
+      for (
+        var i = 0;
+        i < 100 && find.byType(SettingsPage).evaluate().isNotEmpty;
+        i++
+      ) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 10)),
+        );
+        await tester.pump();
+      }
       // The landing animates, so it never settles.
       await _pumpFor(tester);
 
@@ -192,6 +282,16 @@ void main() {
       expect(find.textContaining('Signed in as'), findsNothing);
       // The active community goes last, so nothing switches to the other.
       expect(removed, [other.id, active.id]);
+      expect(fencedAtKeyCopy, [true, true]);
+      expect(fencedAtRemoval, [true, true]);
+      expect(outbox.isRetiring(active.id), isFalse);
+      await tester.runAsync(
+        () => cache.save(signOutInFlight, [
+          _savedMessage(activeKeys.secret),
+        ], relayAuthor: null),
+      );
+      // Even a refresh started during sign-out cannot recreate the database.
+      expect(savedMessages.listSync(), isEmpty);
       final saved = await AccountIdentityStore().identities();
       expect(
         saved.map((identity) => identity.pubkey),
@@ -217,6 +317,20 @@ void main() {
     },
   );
 }
+
+const _savedPage = (channelId: 'saved-channel', rootId: '');
+
+NostrEvent _savedMessage(String secret) => NostrEvent.fromJson(
+  signNostrEvent(
+    kind: EventKind.streamMessage,
+    content: 'saved message',
+    secretKey: secret,
+    createdAt: 1700000000,
+    tags: [
+      ['h', _savedPage.channelId],
+    ],
+  ).toMap(),
+);
 
 Future<void> _pumpFor(WidgetTester tester) async {
   for (var i = 0; i < 20; i++) {
@@ -244,6 +358,32 @@ class _AccountStorage extends FlutterSecureStorage {
     }
     return super.delete(key: key);
   }
+}
+
+/// Secure storage contents that report each written key.
+class _ObservedWrites extends MapBase<String, String> {
+  _ObservedWrites(this.onWrite);
+
+  final void Function(String key) onWrite;
+  final _values = <String, String>{};
+
+  @override
+  String? operator [](Object? key) => _values[key];
+
+  @override
+  void operator []=(String key, String value) {
+    onWrite(key);
+    _values[key] = value;
+  }
+
+  @override
+  void clear() => _values.clear();
+
+  @override
+  Iterable<String> get keys => _values.keys;
+
+  @override
+  String? remove(Object? key) => _values.remove(key);
 }
 
 /// Swaps in the Sign in landing once the device is signed out, as the app does.

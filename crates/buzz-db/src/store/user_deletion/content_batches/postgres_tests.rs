@@ -2,7 +2,7 @@ use super::*;
 use crate::{
     channel::{ChannelType, ChannelVisibility},
     user_deletion::ExecutionMode,
-    Db,
+    Db, Scope,
 };
 use nostr::{EventBuilder, Keys, Kind, Tag, Timestamp};
 
@@ -14,7 +14,7 @@ async fn preview_delete_and_retry_preserve_other_users_contributions() {
         .unwrap();
     let db = Db::from_pool(pool.clone());
     let community = db
-        .ensure_configured_community("content-ownership.example")
+        .ensure_configured_community(Scope::Fleet, "content-ownership.example")
         .await
         .unwrap()
         .id;
@@ -22,7 +22,7 @@ async fn preview_delete_and_retry_preserve_other_users_contributions() {
     let bob = Keys::generate();
     let agent = Keys::generate();
     for author in [&alice, &agent, &bob] {
-        db.ensure_user(community, author.public_key().as_bytes())
+        db.ensure_user(Scope::Home(community), author.public_key().as_bytes())
             .await
             .unwrap();
     }
@@ -35,7 +35,7 @@ async fn preview_delete_and_retry_preserve_other_users_contributions() {
         .unwrap();
     let channel = db
         .create_channel(
-            community,
+            Scope::Home(community),
             "content-ownership",
             ChannelType::Stream,
             ChannelVisibility::Private,
@@ -50,7 +50,7 @@ async fn preview_delete_and_retry_preserve_other_users_contributions() {
         .tags([Tag::parse(["h", &channel.to_string()]).unwrap()])
         .sign_with_keys(&alice)
         .unwrap();
-    db.insert_event(community, &original, Some(channel))
+    db.insert_event(Scope::Channel(community, channel), &original)
         .await
         .unwrap();
     let mut authored = vec![original.clone()];
@@ -67,7 +67,7 @@ async fn preview_delete_and_retry_preserve_other_users_contributions() {
                 .custom_created_at(Timestamp::from(original.created_at.as_secs() + 1))
                 .sign_with_keys(author)
                 .unwrap();
-            db.insert_event(community, &event, Some(channel))
+            db.insert_event(Scope::Channel(community, channel), &event)
                 .await
                 .unwrap();
             if kind == 7 {
@@ -97,28 +97,6 @@ async fn preview_delete_and_retry_preserve_other_users_contributions() {
     .execute(&pool)
     .await
     .unwrap();
-    for (name, author) in [
-        ("alice-sub", &alice),
-        ("agent-sub", &agent),
-        ("bob-sub", &bob),
-    ] {
-        sqlx::query("INSERT INTO subscriptions (community_id,id,owner_pubkey) VALUES ($1,$2,$3)")
-            .bind(community.as_uuid())
-            .bind(name)
-            .bind(author.public_key().as_bytes().as_slice())
-            .execute(&pool)
-            .await
-            .unwrap();
-        sqlx::query(
-            "INSERT INTO delivery_log (community_id,subscription_id,event_id) VALUES ($1,$2,$3)",
-        )
-        .bind(community.as_uuid())
-        .bind(name)
-        .bind(original.id.as_bytes().as_slice())
-        .execute(&pool)
-        .await
-        .unwrap();
-    }
     for event in std::iter::once(&original)
         .chain(authored.iter().skip(1))
         .chain(&preserved)
@@ -236,16 +214,6 @@ async fn preview_delete_and_retry_preserve_other_users_contributions() {
             .await
             .unwrap();
     assert_eq!(reaction_authors, vec![bob.public_key().as_bytes().to_vec()]);
-    let deliveries: Vec<String> =
-        sqlx::query_scalar("SELECT subscription_id FROM delivery_log WHERE community_id=$1")
-            .bind(community.as_uuid())
-            .fetch_all(&pool)
-            .await
-            .unwrap();
-    assert!(
-        deliveries.is_empty(),
-        "copies of the erased source must go too"
-    );
     let reply_count: i32 = sqlx::query_scalar(
         "SELECT reply_count FROM thread_metadata WHERE community_id=$1 AND event_id=$2",
     )

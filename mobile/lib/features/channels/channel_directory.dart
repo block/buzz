@@ -681,13 +681,23 @@ extension _ObservedUnreadRecording on ChannelsNotifier {
     if (!countQuiet && isQuietAgentMessage(event.tags)) return false;
     // A counted quiet event is only a backlog marker: it never earns attention
     // through its mentions or thread.
+    final isBroadcast = !countQuiet && _isBroadcastReply(event);
     final isThreadedReply =
-        !countQuiet &&
-        event.threadReference.parentId != null &&
-        !_isBroadcastReply(event);
+        !countQuiet && event.threadReference.parentId != null && !isBroadcast;
+    // A reply also sent to the channel earns attention only in one of the
+    // viewer's threads; elsewhere it is ordinary unread, like a top-level post.
     final isHighPriority =
-        channel.isDm || (!countQuiet && isHighPriorityEvent(event.tags, myPk));
-    recordObservedUnreadEvent(
+        channel.isDm ||
+        (!countQuiet &&
+            (isHighPriorityEvent(event.tags, myPk) ||
+                (isBroadcast &&
+                    isInViewerThread(
+                      event.threadReference.rootId,
+                      participatedRootIds: _participatedRootIds,
+                      followedRootIds: _followedRootIds(),
+                      authoredRootIds: _authoredRootIds,
+                    ))));
+    final inserted = recordObservedUnreadEvent(
       _observedUnreadEventsByChannel,
       channel.id,
       makeObservedUnreadEvent(
@@ -697,10 +707,22 @@ extension _ObservedUnreadRecording on ChannelsNotifier {
         highPriority: isHighPriority,
         channelType: channel.channelType,
         isThreadedReply: isThreadedReply,
-        threadReply: isThreadedReply && !channel.isDm ? event : null,
+        isBroadcast: isBroadcast,
+        // Activity lists DM messages, mentions and the thread replies that
+        // earn attention, including replies also sent to the channel, which
+        // earn it only here. Ordinary channel traffic and quiet backlog
+        // markers stay out.
+        activityEvent:
+            !countQuiet && (channel.isDm || isThreadedReply || isHighPriority)
+            ? event
+            : null,
       ),
       _unreadCatchUpLimit,
     );
+
+    // Refresh and reconnect replay history the registry already holds. Only
+    // an insertion changes the channel's events, so only it stamps them.
+    if (inserted) _observedUnreadRevisions.touch(channel.id);
 
     final current = _latestObservedByChannel[channel.id] ?? 0;
     if (event.createdAt > current) {
@@ -719,16 +741,20 @@ extension ChannelDirectoryForgetting on ChannelsNotifier {
 }
 
 /// Activity projection of the channel unread registry.
-extension ObservedThreadActivity on ChannelsNotifier {
-  /// The same eligible replies that supply channel attention dots. Consumers
-  /// watch [channelsProvider] for changes; this does not fetch extra history.
-  Iterable<NostrEvent> observedThreadReplies(Iterable<Channel> channels) sync* {
+extension ObservedActivity on ChannelsNotifier {
+  /// The received DM messages, mentions and thread replies that also supply
+  /// channel unread state. Activity lists them even when its own history read
+  /// fails or misses them. Consumers watch [channelsProvider] for changes;
+  /// this does not fetch extra history.
+  Iterable<NostrEvent> observedActivityEvents(
+    Iterable<Channel> channels,
+  ) sync* {
     for (final channel in channels) {
-      if (!channel.isMember || channel.isArchived || channel.isDm) continue;
+      if (!channel.isMember || channel.isArchived) continue;
       for (final observed
           in _observedUnreadEventsByChannel[channel.id]?.values ??
               const <ObservedUnreadEvent>[]) {
-        if (observed.threadReply case final reply?) yield reply;
+        if (observed.activityEvent case final event?) yield event;
       }
     }
   }

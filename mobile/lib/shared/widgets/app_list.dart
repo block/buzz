@@ -60,9 +60,8 @@ class AppListRow extends StatelessWidget {
         // its first line.
         children: [
           if (icon != null) ...[
-            Icon(
-              icon,
-              size: 22,
+            AppListRowIcon(
+              icon!,
               color: titleColor ?? context.colors.onSurfaceVariant,
             ),
             const SizedBox(width: Grid.xs),
@@ -74,9 +73,9 @@ class AppListRow extends StatelessWidget {
               children: [
                 Text(
                   title,
-                  style: context.textTheme.bodyLarge?.copyWith(
-                    color: titleColor,
-                  ),
+                  style: AppListInset.titleStyleOf(
+                    context,
+                  )?.copyWith(color: titleColor),
                 ),
                 if (subtitle != null) ...[
                   const SizedBox(height: Grid.quarter),

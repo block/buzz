@@ -1,4 +1,6 @@
 import 'dart:async';
+import 'dart:io';
+import 'package:buzz/features/channels/queued_event_journal.dart';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
@@ -6,9 +8,52 @@ import 'package:nostr/nostr.dart' as nostr;
 import 'package:buzz/features/channels/channel.dart';
 import 'package:buzz/features/channels/channel_management_provider.dart';
 import 'package:buzz/features/channels/send_message_provider.dart';
+import 'package:buzz/features/channels/composer_send_origin.dart';
+import 'package:buzz/shared/outbox/text_outbox_store.dart';
 import 'package:buzz/shared/relay/relay.dart';
 
 void main() {
+  test(
+    'retry publishes the journaled signature after a lost acknowledgement',
+    () async {
+      final nsec = nostr.Keys.generate().nsec;
+      NostrEvent? saved;
+      Future<void> attempt(_PendingPublishRelaySession session) {
+        final sender = SendMessage(
+          signedEventRelay: SignedEventRelay(session: session, nsec: nsec),
+          fetchMembers: (_) async => const [],
+          readUserCache: () => const {},
+          addLocalMessage: (_, _) {},
+          completeLocalMessage: (_, _) {},
+          removeLocalMessage: (_, _) {},
+        );
+        return QueuedEventJournal(saved, (event) async {
+          expect(saved, isNull);
+          saved = event;
+        }).run(() => sender(channelId: _channelId, content: 'retry me'));
+      }
+
+      final first = _PendingPublishRelaySession();
+      final failed = attempt(first);
+      await first.published;
+      expect(saved?.toJson(), first.event.toJson());
+      first.reject();
+      await expectLater(failed, throwsException);
+      final second = _PendingPublishRelaySession();
+      final retried = attempt(second);
+      await second.published;
+      expect(second.event.toJson(), first.event.toJson());
+      second.accept();
+      await retried;
+      final expired = _PendingPublishRelaySession();
+      final uncertain = attempt(expired);
+      await expired.published;
+      expired.reject('invalid: event timestamp too far from server time');
+      await expectLater(uncertain, throwsA(isA<QueuedDeliveryUnconfirmed>()));
+      expect(expired.event.id, saved!.id);
+    },
+  );
+
   test(
     'adds the signed message locally before relay acknowledgement',
     () async {
@@ -71,6 +116,114 @@ void main() {
     await expectLater(result, throwsException);
     expect(completedIds, isEmpty);
     expect(removedIds, [localMessages.single.id]);
+  });
+
+  for (final outcome in [
+    'disconnected',
+    'lost ack',
+    'timeout',
+    'disk failure',
+  ]) {
+    test(
+      'connection fallback retains the correct text and event: $outcome',
+      () async {
+        final directory = await Directory.systemTemp.createTemp(
+          'send-fallback',
+        );
+        addTearDown(() => directory.delete(recursive: true));
+        final outbox = TextOutboxStore(directory: () async => directory);
+        addTearDown(outbox.close);
+        final session = _PendingPublishRelaySession();
+        final keys = nostr.Keys.generate();
+        final scope = (communityId: 'community', pubkey: keys.public);
+        final local = <NostrEvent>[];
+        final removed = <String>[];
+        final send = SendMessage(
+          signedEventRelay: SignedEventRelay(session: session, nsec: keys.nsec),
+          fetchMembers: (_) async => const [],
+          readUserCache: () => const {},
+          addLocalMessage: (_, event) => local.add(event),
+          completeLocalMessage: (_, _) =>
+              fail('Publish has no acknowledgement'),
+          removeLocalMessage: (_, id) => removed.add(id),
+        );
+        final result = ComposerSendOrigin.uponLocalInsertion(
+          () {},
+          () => send(channelId: _channelId, content: 'send this'),
+          connectionFallback: (event) async {
+            expect(removed, isEmpty);
+            if (outcome == 'disk failure') {
+              throw StateError('Outbox unavailable');
+            }
+            await outbox.enqueue(scope, 'local-row', (
+              channelId: _channelId,
+              parentId: null,
+              rootId: null,
+              text: 'send this',
+              content: 'send this',
+              recipients: const [],
+              tags: const [],
+              implicitSoloAgent: null,
+              personal: false,
+            ), possiblySent: event);
+          },
+        );
+        await session.published;
+        expect(local.single.toJson(), session.event.toJson());
+        session.reject(switch (outcome) {
+          'disconnected' => RelayNotConnectedError(),
+          'timeout' => RelayAckTimeoutError('no ack'),
+          _ => RelayAckLostError(),
+        });
+        if (outcome == 'disk failure') {
+          await expectLater(result, throwsStateError);
+          expect(removed, [session.event.id]);
+          expect(await outbox.list(scope), isEmpty);
+        } else {
+          await result;
+          final row = (await outbox.list(scope)).single;
+          expect(row.draft.text, 'send this');
+          expect(
+            row.signedEvent?.toJson(),
+            outcome == 'disconnected' ? isNull : session.event.toJson(),
+          );
+          // The saved send shows as its Pending row, not as a bubble.
+          expect(removed, [session.event.id]);
+        }
+      },
+    );
+  }
+
+  test('a journaled send after a lost acknowledgement stays in its own '
+      'journal', () async {
+    final session = _PendingPublishRelaySession();
+    final keys = nostr.Keys.generate();
+    NostrEvent? journaled;
+    final fallbacks = <NostrEvent?>[];
+    final removed = <String>[];
+    final send = SendMessage(
+      signedEventRelay: SignedEventRelay(session: session, nsec: keys.nsec),
+      fetchMembers: (_) async => const [],
+      readUserCache: () => const {},
+      addLocalMessage: (_, _) {},
+      completeLocalMessage: (_, _) {},
+      removeLocalMessage: (_, id) => removed.add(id),
+    );
+    final result = ComposerSendOrigin.uponLocalInsertion(
+      () {},
+      () => QueuedEventJournal(
+        null,
+        (event) async => journaled = event,
+      ).run(() => send(channelId: _channelId, content: 'solo follow-up')),
+      connectionFallback: (event) async => fallbacks.add(event),
+    );
+    await session.published;
+    session.reject(RelayAckLostError());
+
+    await expectLater(result, throwsA(isA<RelayAckLostError>()));
+    expect(fallbacks, isEmpty);
+    expect(journaled?.toJson(), session.event.toJson());
+    expect(removed, [session.event.id]);
   });
 
   test('final signed event addresses the current DM agent member', () async {
@@ -282,5 +435,18 @@ class _PendingPublishRelaySession extends RelaySessionNotifier {
 
   void accept() => _result.complete(event);
 
-  void reject() => _result.completeError(Exception('relay rejected event'));
+  final queries = <List<NostrFilter>>[];
+  var stored = <NostrEvent>[];
+
+  @override
+  Future<List<NostrEvent>> queryRelay(
+    List<NostrFilter> filters, {
+    Duration timeout = const Duration(seconds: 8),
+  }) async {
+    queries.add(filters);
+    return stored;
+  }
+
+  void reject([Object reason = 'relay rejected event']) =>
+      _result.completeError(reason is String ? Exception(reason) : reason);
 }

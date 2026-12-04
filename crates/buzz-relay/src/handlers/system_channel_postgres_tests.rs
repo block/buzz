@@ -2,6 +2,7 @@
 //! that does not name a system channel leaves it out, and naming it reads it
 //! under the ordinary rules (member, or open channel).
 
+use buzz_db::Scope;
 use std::sync::Arc;
 
 use buzz_core::TenantContext;
@@ -27,7 +28,7 @@ async fn fixture() -> Fixture {
     let host = format!("system-channels-{}.local", Uuid::new_v4().simple());
     let community = state
         .db
-        .ensure_configured_community(&host)
+        .ensure_configured_community(Scope::Fleet, &host)
         .await
         .expect("ensure community")
         .id;
@@ -61,12 +62,15 @@ async fn publish(f: &Fixture, keys: &Keys, kind: u16, content: &str, tags: &[&[&
 async fn group_state_id(f: &Fixture, channel: Uuid, kind: i32) -> String {
     f.state
         .db
-        .query_events(&EventQuery {
-            kinds: Some(vec![kind]),
-            d_tag: Some(channel.to_string()),
-            limit: Some(1),
-            ..EventQuery::for_community(f.tenant.community())
-        })
+        .query_events(
+            Scope::Community(f.tenant.community()),
+            &EventQuery {
+                kinds: Some(vec![kind]),
+                d_tag: Some(channel.to_string()),
+                limit: Some(1),
+                ..EventQuery::for_community(f.tenant.community())
+            },
+        )
         .await
         .expect("query group state")
         .first()
@@ -411,7 +415,7 @@ async fn a_system_channel_joined_mid_request_stays_in_its_named_filter() {
     let mut implicit = f
         .state
         .db
-        .get_accessible_channel_ids(f.tenant.community(), &owner.public_key().to_bytes())
+        .get_accessible_channel_ids(Scope::User(f.tenant.community(), owner.public_key()))
         .await
         .expect("implicit channels");
     assert_eq!(implicit, [ordinary]);
@@ -475,7 +479,7 @@ impl LaterTypeFixture {
         let host = format!("later-type-{}.local", Uuid::new_v4().simple());
         let community = state
             .db
-            .ensure_configured_community(&host)
+            .ensure_configured_community(Scope::Fleet, &host)
             .await
             .expect("ensure community")
             .id;
@@ -680,7 +684,7 @@ async fn a_named_channel_of_a_later_type_stays_in_its_named_filter() {
     .expect("filters");
     let mut implicit = state
         .db
-        .get_accessible_channel_ids(community, &owner.public_key().to_bytes())
+        .get_accessible_channel_ids(Scope::User(community, owner.public_key()))
         .await
         .expect("implicit channels");
     assert_eq!(implicit, [ordinary]);
@@ -988,7 +992,7 @@ async fn membership_notices_reach_only_filters_that_know_their_type() {
     .expect("sign");
     f.state
         .db
-        .insert_event(f.tenant.community(), &legacy, None)
+        .insert_event(Scope::Home(f.tenant.community()), &legacy)
         .await
         .expect("store legacy notice");
     let legacy_id = legacy.id.to_hex();
@@ -1097,10 +1101,13 @@ async fn the_database_returns_only_legacy_type_notices_by_default() {
         all = channels_of(
             f.state
                 .db
-                .query_events(&EventQuery {
-                    notice_channel_types: Some(vec!["stream".into(), "system".into()]),
-                    ..base.clone()
-                })
+                .query_events(
+                    Scope::Home(base.community_id),
+                    &EventQuery {
+                        notice_channel_types: Some(vec!["stream".into(), "system".into()]),
+                        ..base.clone()
+                    },
+                )
                 .await
                 .expect("query"),
         );
@@ -1119,21 +1126,44 @@ async fn the_database_returns_only_legacy_type_notices_by_default() {
         },
     ] {
         assert_eq!(
-            channels_of(f.state.db.query_events(&query).await.expect("query")),
+            channels_of(
+                f.state
+                    .db
+                    .query_events(query.scope(), &query)
+                    .await
+                    .expect("query")
+            ),
             [ordinary.to_string()]
         );
-        assert_eq!(f.state.db.count_events(&query).await.expect("count"), 1);
+        assert_eq!(
+            f.state
+                .db
+                .count_events(query.scope(), &query)
+                .await
+                .expect("count"),
+            1
+        );
     }
     let only_system = EventQuery {
         notice_channel_types: Some(vec!["system".into()]),
         ..base.clone()
     };
     assert_eq!(
-        channels_of(f.state.db.query_events(&only_system).await.expect("query")),
+        channels_of(
+            f.state
+                .db
+                .query_events(only_system.scope(), &only_system)
+                .await
+                .expect("query")
+        ),
         [system.to_string()]
     );
     assert_eq!(
-        f.state.db.count_events(&only_system).await.expect("count"),
+        f.state
+            .db
+            .count_events(only_system.scope(), &only_system)
+            .await
+            .expect("count"),
         1
     );
 }
@@ -1412,7 +1442,7 @@ async fn workflows_in_system_channels_follow_channel_access() {
     let owner_bytes = owner.public_key().to_bytes();
     f.state
         .db
-        .ensure_user(f.tenant.community(), &owner_bytes)
+        .ensure_user(Scope::Home(f.tenant.community()), &owner_bytes)
         .await
         .expect("workflow owner user");
     let workflow = |channel: Uuid| {
@@ -1422,8 +1452,7 @@ async fn workflows_in_system_channels_follow_channel_access() {
             state
                 .db
                 .create_workflow(
-                    community,
-                    Some(channel),
+                    Scope::Channel(community, channel),
                     &owner_bytes,
                     &format!("wf-{}", channel.simple()),
                     "{}",

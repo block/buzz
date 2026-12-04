@@ -14,7 +14,7 @@ pub struct EntityStage {
     pub target_community_id: Option<Uuid>,
     /// Action to dispatch.
     pub stage: String,
-    /// `pending`, `running`, `failed`, or `completed`.
+    /// `pending`, `running`, `failed`, `submitted`, or `completed`.
     pub status: String,
     /// Whether this is the workflow's resume position.
     pub is_current: bool,
@@ -35,7 +35,7 @@ impl EntityDeletionStore {
     pub async fn start_stage(&self, lease: &EntityLease, stage_id: Uuid) -> Result<EntityStage> {
         let mut tx = self.pool.begin().await?;
         let request = lock_owned(&mut tx, lease).await?;
-        validate_approved_inventory(&mut tx, &request).await?;
+        leases::validate_workflow_inventory(&mut tx, &request).await?;
         let stage = current_stage(&mut tx, lease.request_id).await?;
         if stage.id != stage_id
             || !matches!(stage.status.as_str(), "pending" | "running" | "failed")
@@ -120,7 +120,7 @@ impl EntityDeletionStore {
     ) -> Result<()> {
         let mut tx = self.pool.begin().await?;
         let request = lock_owned(&mut tx, lease).await?;
-        validate_approved_inventory(&mut tx, &request).await?;
+        leases::validate_workflow_inventory(&mut tx, &request).await?;
         require_running_stage(&mut tx, lease, stage_id).await?;
         sqlx::query(
             "UPDATE entity_deletion_stage_history SET status = 'completed',
@@ -175,13 +175,13 @@ pub struct NewEntityStage {
 
 /// A workflow decision applied while the request's database lock is held.
 pub enum StageTransition {
-    /// Create the first stage of an approved request.
+    /// Create the first stage of a deletion or preview.
     Initialize(NewEntityStage),
     /// Return the current stage, or its retry deadline if not yet due.
     Resume(Uuid),
-    /// Retire a completed current stage and create its successor, or finish.
+    /// Retire a completed or submitted stage. Finishing requires every stage to be complete.
     Advance {
-        /// The completed stage whose result was interpreted.
+        /// The current stage whose saved result was interpreted.
         previous: Uuid,
         /// Workflow-specific decision retained for recovery and audit.
         decision: serde_json::Value,
@@ -222,7 +222,7 @@ impl EntityDeletionStore {
     {
         let mut tx = self.pool.begin().await?;
         let request = lock_owned(&mut tx, lease).await?;
-        validate_approved_inventory(&mut tx, &request).await?;
+        leases::validate_workflow_inventory(&mut tx, &request).await?;
         let history: Vec<EntityStage> = sqlx::query_as(
             "SELECT id, request_id, target_community_id, stage, status, is_current,
                     started_at, finished_at, metadata_json, last_error, updated_at
@@ -246,9 +246,9 @@ impl EntityDeletionStore {
                 return Ok(NextStage::Finished);
             }
             StageTransition::Initialize(stage) => {
-                if request.status != "approved" || !history.is_empty() {
+                if !request.can_initialize() || !history.is_empty() {
                     return Err(invalid(
-                        "only an approved request without history can initialize",
+                        "only an inventoried preview or approved request without history can initialize",
                     ));
                 }
                 let row = insert_stage(&mut tx, request.id, None, stage).await?;
@@ -295,8 +295,17 @@ impl EntityDeletionStore {
                 successor,
             } => {
                 let row = current
-                    .filter(|row| row.id == previous && row.status == "completed")
-                    .ok_or_else(|| invalid("only a completed current stage can advance"))?;
+                    .filter(|row| {
+                        row.id == previous
+                            && (row.status == "completed"
+                                || (row.status == "submitted" && successor.is_some()))
+                    })
+                    .ok_or_else(|| {
+                        invalid("current stage has no result eligible for this transition")
+                    })?;
+                if successor.is_none() && history.iter().any(|stage| stage.status != "completed") {
+                    return Err(invalid("request still has unfinished stages"));
+                }
                 if request.status != "running" {
                     return Err(invalid("completed stage has inconsistent parent status"));
                 }
