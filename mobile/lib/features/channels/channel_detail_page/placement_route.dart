@@ -14,6 +14,10 @@ class ChannelDetailPage extends ConsumerWidget {
   final String? initialMessageId;
   final String? initialThreadRootId;
   final bool focusComposer;
+
+  /// Reads targets only once the newest window is current, which usually
+  /// holds them, as for a Search hit. A page closed first reads nothing.
+  final bool targetsAwaitWindow;
   final InitialThreadRouteBehavior initialThreadRouteBehavior;
 
   const ChannelDetailPage({
@@ -25,6 +29,7 @@ class ChannelDetailPage extends ConsumerWidget {
     this.initialMessageId,
     this.focusComposer = false,
     this.initialThreadRootId,
+    this.targetsAwaitWindow = false,
     this.initialThreadRouteBehavior = InitialThreadRouteBehavior.push,
   });
 
@@ -65,6 +70,7 @@ class ChannelDetailPage extends ConsumerWidget {
         initialAssistant: initialAssistant,
         initialMessageId: initialMessageId,
         initialThreadRootId: initialThreadRootId,
+        targetsAwaitWindow: targetsAwaitWindow,
         initialThreadRouteBehavior: initialThreadRouteBehavior,
         focusComposer: focusComposer,
       ),

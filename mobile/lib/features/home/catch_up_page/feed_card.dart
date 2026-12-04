@@ -3,12 +3,15 @@ part of '../catch_up_page.dart';
 class _FeedCard extends HookConsumerWidget {
   const _FeedCard({
     required super.key,
-    required this.id,
+    required this.item,
     required this.anchor,
     required this.strokeColor,
     required this.cardColor,
   });
-  final String id;
+
+  /// Held by the [_VisibleHomeValue] above while Home is hidden, so a post
+  /// that arrives meanwhile neither rebuilds nor animates this card.
+  final CatchUpEntry? item;
   final Color strokeColor, cardColor;
   final GlobalKey anchor;
   @override
@@ -25,9 +28,7 @@ class _FeedCard extends HookConsumerWidget {
       Navigator.of(context).push(CenteredConversationRoute(builder: builder));
     }
 
-    final item = ref
-        .watch(_feedIndexProvider.select((index) => _SelectedEntry(index[id])))
-        .entry;
+    final item = this.item;
     if (item == null) return const SizedBox.shrink();
     final community = ref.watch(relayConfigProvider);
     final viewer = ref.watch(myPubkeyProvider);
@@ -156,10 +157,39 @@ class _FeedCard extends HookConsumerWidget {
             onReact: reactTo(channelId, message),
             onActions: () {
               final channel = ref.read(channelByIdProvider(channelId));
+              // Either source can hold the newest edit: the channel cache, or
+              // Home's own history for this message. Format both together,
+              // with edit authority, so Edit never seeds an older revision.
+              final events = {
+                for (final e in [
+                  ...?ref.read(channelMessagesProvider(channelId)).value,
+                  event,
+                  ...aux,
+                ])
+                  e.id: e,
+              }.values.toList();
+              final authority = readEditAuthority(ref.read, events);
               final timeline = formatTimeline(
-                ref.read(channelMessagesProvider(channelId)).value ?? [],
+                events,
                 currentPubkey: viewer,
+                agentOwners: authority.owners,
+                relayPubkey: authority.relayKey,
               );
+              // A deletion may reach the channel cache before Home drops it.
+              if (events.any(
+                (e) =>
+                    (e.kind == EventKind.deletion ||
+                        e.kind == EventKind.nip29DeleteEvent) &&
+                    e.tags.any(
+                      (t) => t.length > 1 && t[0] == 'e' && t[1] == message.id,
+                    ),
+              )) {
+                return;
+              }
+              // Forum kinds aren't timeline messages, so they keep Home's own.
+              final selected =
+                  timeline.where((m) => m.id == message.id).firstOrNull ??
+                  message;
               final reactions = ref.read(
                 catchUpReactionsProvider((
                   channelId: channelId,
@@ -169,7 +199,7 @@ class _FeedCard extends HookConsumerWidget {
               showMessageActions(
                 context: context,
                 ref: ref,
-                message: message,
+                message: selected,
                 onReply: () => openMessage(
                   item,
                   focusComposer: true,
@@ -186,9 +216,8 @@ class _FeedCard extends HookConsumerWidget {
                 isArchived: channel?.isArchived ?? false,
                 reactions: reactions,
                 allMessages: [
-                  for (final other in timeline)
-                    if (other.id != message.id) other,
-                  message,
+                  ...timeline,
+                  if (!timeline.any((m) => m.id == message.id)) selected,
                 ],
               );
             },
@@ -246,7 +275,7 @@ class _FeedCard extends HookConsumerWidget {
                 dimension: size,
                 child: Padding(
                   padding: const EdgeInsets.all(inset),
-                  child: _PauseWhileHidden(child: artwork),
+                  child: artwork,
                 ),
               );
             }

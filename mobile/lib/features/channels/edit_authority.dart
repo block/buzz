@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter_hooks/flutter_hooks.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
+import 'package:hooks_riverpod/misc.dart' show ProviderListenable;
 
 import '../../shared/channels/saved_message_store.dart';
 import '../../shared/profile/user_cache_provider.dart';
@@ -47,15 +48,19 @@ EditAuthority useEditAuthority(WidgetRef ref, List<NostrEvent> events) {
   );
 }
 
-/// [useEditAuthority] for a notifier that formats once: reads the evidence
-/// held now, requests missing profiles without waiting for them, and starts
-/// no relay key lookup.
-EditAuthority readEditAuthority(Ref ref, List<NostrEvent> events) {
+/// [useEditAuthority] for code that formats once, such as a notifier or an
+/// action handler: reads the evidence held now through [read] (`ref.read`),
+/// requests missing profiles without waiting for them, and starts no relay
+/// key lookup.
+EditAuthority readEditAuthority(
+  T Function<T>(ProviderListenable<T> provider) read,
+  List<NostrEvent> events,
+) {
   final needs = editAuthorityNeeds(events);
   if (needs.owners.isNotEmpty) {
-    unawaited(ref.read(userCacheProvider.notifier).preload(needs.owners));
+    unawaited(read(userCacheProvider.notifier).preload(needs.owners));
   }
-  final profiles = ref.read(userCacheProvider);
+  final profiles = read(userCacheProvider);
   return (
     owners: {
       for (final author in needs.owners)
@@ -63,8 +68,8 @@ EditAuthority readEditAuthority(Ref ref, List<NostrEvent> events) {
           author: ?verifiedEvidenceOwner(evidence, author),
     },
     relayKey: needs.relayKey
-        ? ref.read(_learnedRelayKeyProvider).value ??
-              ref.read(savedRelayAuthorProvider).value
+        ? read(_learnedRelayKeyProvider).value ??
+              read(savedRelayAuthorProvider).value
         : null,
   );
 }

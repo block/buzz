@@ -39,9 +39,9 @@ desktop_gate=$(extract_job desktop "$orchestrator")
 macos_gate=$(extract_job desktop-build-macos "$orchestrator")
 relay_e2e_job=$(extract_job relay-e2e "$relay_workflow")
 
-[[ "$desktop_call" == *'uses: ./.github/workflows/_ci-desktop.yml'* ]] ||
+[[ "$desktop_call" == *'uses: $/.github/workflows/_ci-desktop.yml'* ]] ||
   fail "Desktop Domain must call _ci-desktop.yml"
-[[ "$macos_call" == *'uses: ./.github/workflows/_ci-desktop-macos.yml'* ]] ||
+[[ "$macos_call" == *'uses: $/.github/workflows/_ci-desktop-macos.yml'* ]] ||
   fail "Desktop macOS domain must call _ci-desktop-macos.yml"
 [[ "$desktop_gate" == *'needs: [changes, desktop-domain]'* ]] ||
   fail "Desktop required check must depend only on Desktop Domain"

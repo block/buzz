@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'package:duo_kit/duo_kit.dart';
 import '../../shared/widgets/duo_toolbar.dart';
+import '../../shared/widgets/pause_when_hidden.dart';
 import '../../shared/widgets/skeleton.dart';
 import 'dart:ui' as ui;
 
@@ -27,6 +28,7 @@ import 'package:flutter/foundation.dart';
 import '../../shared/widgets/ios_message_create_button.dart';
 import 'package:flutter_hooks/flutter_hooks.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
+import 'package:hooks_riverpod/misc.dart' show ProviderListenable;
 
 import '../../shared/widgets/android_expanding_menu_button.dart';
 import '../../shared/community/community_avatar.dart';
@@ -100,15 +102,24 @@ class CatchUpPage extends HookConsumerWidget {
     final greeting = name.isEmpty
         ? 'Hey'
         : 'Hey, ${name.split(RegExp(r'\s+')).first}';
-    final digest = ref.watch(_feedLayoutProvider).rows;
-    final total = ref.watch(catchUpCountProvider);
-    final ready = ref.watch(catchUpCountReadyProvider);
-    final incomplete = !ready && ref.watch(catchUpIncompleteProvider);
+    // While hidden, hold what Home last showed instead of rebuilding for
+    // each post that arrives, and catch up when it shows again.
+    final (digest, total, ready, incomplete) = _useWhileVisible(ref, visible, (
+      get,
+    ) {
+      final ready = get(catchUpCountReadyProvider);
+      return (
+        get(_feedLayoutProvider).rows,
+        get(catchUpCountProvider),
+        ready,
+        !ready && get(catchUpIncompleteProvider),
+      );
+    });
     final dataPending =
         viewer != null && digest.isEmpty && !ready && !incomplete;
     final phraseIndex = useState(0);
     final hasShownLoader = useRef(false);
-    if (dataPending) hasShownLoader.value = true;
+    if (dataPending && visible) hasShownLoader.value = true;
     final sessionStatus = ref.watch(
       relaySessionProvider.select((s) => s.status),
     );
@@ -242,16 +253,29 @@ class CatchUpPage extends HookConsumerWidget {
       ref.watch(relayConfigProvider).baseUrl,
     ]);
     cards.removeWhere((id, _) => !ids.contains(id));
-    Widget buildCard(_FeedRow row) => cards.putIfAbsent(
-      row.id,
-      () => _FeedCard(
+    Widget buildCard(_FeedRow row) => cards.putIfAbsent(row.id, () {
+      final anchor = cardKeys[row.id]!;
+      final strokeColor = context.colors.surface;
+      return _VisibleHomeValue<CatchUpEntry?>(
         key: ValueKey(('card', row.id)),
-        id: row.id,
-        anchor: cardKeys[row.id]!,
-        strokeColor: context.colors.surface,
-        cardColor: cardColor,
-      ),
-    );
+        initial: null,
+        read: (ref) => ref
+            .watch(
+              _feedIndexProvider.select(
+                (index) => _SelectedEntry(index[row.id]),
+              ),
+            )
+            .entry,
+        equals: (a, b) => _SelectedEntry(a) == _SelectedEntry(b),
+        builder: (item) => _FeedCard(
+          key: ValueKey(('card-body', row.id)),
+          item: item,
+          anchor: anchor,
+          strokeColor: strokeColor,
+          cardColor: cardColor,
+        ),
+      );
+    });
     final content = Padding(
       padding: const EdgeInsets.fromLTRB(Grid.half, 0, Grid.half, 190),
       child: _LoadingTransition(
@@ -559,7 +583,7 @@ class CatchUpPage extends HookConsumerWidget {
                       ),
                       child: Column(
                         children: [
-                          _PauseWhileHidden(
+                          PauseWhenHidden(
                             child: Image.asset(
                               MediaQuery.disableAnimationsOf(context)
                                   ? 'assets/images/inbox-meditation-still.webp'
@@ -647,6 +671,23 @@ class CatchUpPage extends HookConsumerWidget {
   }
 }
 
+/// Watches through [read] while [visible]. Hidden, it returns the last value
+/// it read, or a one-time snapshot on a hidden first mount, without watching
+/// anything, so hidden Home does no work.
+T _useWhileVisible<T>(
+  WidgetRef ref,
+  bool visible,
+  T Function(R Function<R>(ProviderListenable<R> provider) get) read,
+) {
+  final held = useRef<(T,)?>(null);
+  if (visible) {
+    held.value = (read(ref.watch),);
+  } else {
+    held.value ??= (read(ref.read),);
+  }
+  return held.value!.$1;
+}
+
 class _HomeVisibility extends InheritedWidget {
   const _HomeVisibility({required this.visible, required super.child});
   final bool visible;
@@ -655,17 +696,6 @@ class _HomeVisibility extends InheritedWidget {
   @override
   bool updateShouldNotify(_HomeVisibility oldWidget) =>
       oldWidget.visible != visible;
-}
-
-/// Pauses a looping leaf, such as an animated image or avatar video, while
-/// Home is hidden. Keep it on leaves: a [TickerMode] change rebuilds every
-/// Consumer beneath it.
-class _PauseWhileHidden extends StatelessWidget {
-  const _PauseWhileHidden({required this.child});
-  final Widget child;
-  @override
-  Widget build(BuildContext context) =>
-      TickerMode(enabled: _HomeVisibility.of(context), child: child);
 }
 
 /// Only this leaf watches visibility. Preserve the rendered child when

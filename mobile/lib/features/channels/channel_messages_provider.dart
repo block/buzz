@@ -67,7 +67,9 @@ class ChannelMessagesNotifier extends Notifier<AsyncValue<List<NostrEvent>>>
   bool _noticeFillAgain = false;
   final Set<String> _liveSummaryRootsDuringInitialWindowQuery = {};
   final Map<String, NostrEvent> _deepLinkEvents = {};
-  final Set<String> _retainedDeepLinkEventIds = {};
+  final Map<String, int> _deepLinkHolds = {}; // Pages holding each target.
+  final Map<String, Future<void>> _deepLinkReads = {}; // One read per target.
+  Iterable<String> get _retainedDeepLinkEventIds => _deepLinkHolds.keys;
   final Map<String, String> _localReplyRoots = {};
   final Map<String, ChannelWindowThreadSummary> _queryThreadSummaries = {};
   final Map<String, ChannelWindowThreadSummary> _overflowFloors = {};
@@ -140,6 +142,14 @@ class ChannelMessagesNotifier extends Notifier<AsyncValue<List<NostrEvent>>>
   /// history, as after a reconnect, to become current again.
   bool get isCatchingUp => _initInFlight && hasLoadedMessages;
 
+  /// Whether a read of the newest window is running or still to come, as
+  /// while offline, before a detached chat rebuilds or behind Retry.
+  bool get windowRefreshDue =>
+      _initInFlight ||
+      state.hasError ||
+      _liveDetached ||
+      ref.read(relaySessionProvider).status != SessionStatus.connected;
+
   Map<String, ChannelWindowThreadSummary> get threadSummaries => {
     for (final entry in _baseThreadSummaries.entries)
       entry.key: _deletionSummaryUncertainty.containsKey(entry.key)
@@ -189,9 +199,8 @@ class ChannelMessagesNotifier extends Notifier<AsyncValue<List<NostrEvent>>>
       _liveDetachTimer = null;
       if (_liveDetached) {
         // Keep the cached timeline on screen while a rebuild resubscribes
-        // and catches up, as it does after a reconnect. Life-cycle callbacks
-        // can't use ref, so rebuild just after.
-        _liveDetached = false;
+        // and catches up, as after a reconnect. Callbacks can't use ref, so
+        // rebuild just after; until then the window is still due a refresh.
         Future.microtask(() {
           if (ref.mounted) ref.invalidateSelf();
         });
@@ -1116,58 +1125,30 @@ class ChannelMessagesNotifier extends Notifier<AsyncValue<List<NostrEvent>>>
 
   bool get reachedOldest => _reachedOldest;
 
+  /// Whether deep-link target [eventId] sits above unloaded history.
+  bool isDetachedTarget(String eventId) => _isDetachedTarget(eventId);
+
   /// Loads specific deep-link targets that may fall outside the newest window.
+  /// Each call holds its targets until a matching [releaseDeepLinkEvents],
+  /// and shares a read already in flight for any of them.
   Future<void> loadEventsById(Iterable<String> eventIds) async {
-    if (_accessDenial != null) return;
     final ids = eventIds.where((id) => id.isNotEmpty).toSet();
-    if (ids.isEmpty) return;
-    _retainedDeepLinkEventIds.addAll(ids);
+    for (final id in ids) {
+      _deepLinkHolds.update(id, (holds) => holds + 1, ifAbsent: () => 1);
+    }
+    if (_accessDenial != null || ids.isEmpty) return;
 
     final existing = state.value ?? const <NostrEvent>[];
     for (final event in existing) {
       if (ids.contains(event.id)) _deepLinkEvents[event.id] = event;
     }
     ids.removeAll(_deepLinkEvents.keys);
-    if (ids.isEmpty) return;
-
-    final events = await ref
-        .read(relaySessionProvider.notifier)
-        .fetchHistory(
-          NostrFilter(
-            kinds: EventKind.channelTimelineContentKinds,
-            ids: ids.toList(),
-            limit: ids.length,
-          ),
-        );
-    // The session holds a lookup sent while disconnected and answers it after
-    // authentication, past the connect's re-init. Only a denial retires it.
-    if (!ref.mounted || _accessDenial != null) return;
-    for (final event in events) {
-      if (event.channelId == channelId &&
-          _retainedDeepLinkEventIds.contains(event.id)) {
-        _deepLinkEvents[event.id] = event;
-      }
-    }
-
-    // Let the initial history load publish the complete timeline once it
-    // finishes. Publishing a target-only list here would make the UI consume
-    // its one-shot jump against a provisional ordering.
-    if (_initInFlight) return;
-    final merged = _withDeepLinkEvents(
-      state.value ?? _lastKnownMessages ?? const [],
-    );
-    _lastKnownMessages = merged;
-    _reconcileRetainedSummaryPayloads(events);
-    state = AsyncData(merged);
+    if (ids.isNotEmpty) await _readDeepLinkEvents(ids);
   }
 
-  /// Stops pinning deep-link-only events into subsequent window rebuilds.
-  void releaseDeepLinkEvents(Iterable<String> eventIds) {
-    for (final id in eventIds) {
-      _retainedDeepLinkEventIds.remove(id);
-      _deepLinkEvents.remove(id);
-    }
-  }
+  /// Ends one [loadEventsById] hold; a target unpins once nothing holds it.
+  void releaseDeepLinkEvents(Iterable<String> eventIds) =>
+      _releaseDeepLinkHolds(eventIds);
 
   List<NostrEvent> _withDeepLinkEvents(List<NostrEvent> events) {
     final ids = events.map((event) => event.id).toSet();

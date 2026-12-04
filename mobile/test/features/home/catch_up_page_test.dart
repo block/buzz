@@ -278,7 +278,14 @@ void main() {
       ],
       child: MaterialApp(
         theme: AppTheme.light(),
-        home: CatchUpPage(visible: visible),
+        // As HomePage hides it: another tab selected in an IndexedStack.
+        home: IndexedStack(
+          index: visible ? 0 : 1,
+          children: [
+            CatchUpPage(visible: visible),
+            const SizedBox(),
+          ],
+        ),
       ),
     );
     await tester.pumpWidget(home(visible: true));
@@ -301,9 +308,13 @@ void main() {
     );
     expect(TickerMode.valuesOf(tester.element(art)).enabled, isTrue);
 
-    // The animated art stops while another tab covers Home.
+    // The animated art stops while another tab is showing.
     await tester.pumpWidget(home(visible: false));
-    expect(TickerMode.valuesOf(tester.element(art)).enabled, isFalse);
+    final hiddenArt = find.image(
+      const AssetImage('assets/images/inbox-meditation.webp'),
+      skipOffstage: false,
+    );
+    expect(TickerMode.valuesOf(tester.element(hiddenArt)).enabled, isFalse);
   });
 
   testWidgets(

@@ -2,18 +2,9 @@
 //!
 //! ## Authorization: operator, not owner
 //!
-//! Every other admin surface in this relay is community-scoped — the sender's
-//! role is looked up in `relay_members (community_id, pubkey)` for the
-//! host-resolved tenant. Community *creation* cannot work that way: its effect
-//! is the creation of tenancy itself, so the authorizing identity must sit
-//! above tenants. The gate here is the deployment-level
-//! `RELAY_OPERATOR_PUBKEYS` allowlist (see `Config::relay_operator_pubkeys`).
-//! An empty allowlist (the default) disables provisioning entirely.
-//!
-//! The public surface is `POST /operator/communities`, authenticated by NIP-98
-//! and gated by the deployment-level `RELAY_OPERATOR_PUBKEYS` allowlist. The
-//! endpoint is intentionally outside the Nostr event ingest data plane: no
-//! relay-membership bypass, no special event kind, no storage or fan-out.
+//! Community creation spans tenants. The operator HTTP handler verifies the
+//! NIP-98 request and requires an explicit deployment operator grant before
+//! passing the authorized signer to provisioning.
 //!
 //! ## Request shape
 //!
@@ -234,31 +225,18 @@ pub(crate) fn record_binding_creation(
 /// The caller is an HTTP operator endpoint, not the Nostr event ingest path.
 /// That keeps the tenant data-plane fences unchanged: no relay-membership
 /// bypass, no special event kind, no command routed ahead of moderation/write
-/// blocks. The endpoint authenticates its NIP-98 signer first, then passes the
-/// signer here for the deployment-level `RELAY_OPERATOR_PUBKEYS` allowlist.
+/// blocks. The operator endpoint supplies the authorized signer for the audit log.
 ///
 /// Idempotency and owner semantics: the request is idempotent on the host row
 /// (re-sending it never duplicates a community). Initial owner bootstrap still
 /// converges after a partial create, but rotating an existing owner requires an
 /// active, non-archived community with no non-aborted deletion request.
-pub async fn provision_community(
+pub(crate) async fn provision_community(
     state: &Arc<AppState>,
-    operator_pubkey: &nostr::PublicKey,
+    operator: &crate::api::operator::AuthorizedOperator,
     request: ProvisionCommunityRequest,
 ) -> Result<ProvisionCommunityResponse, String> {
-    let operator_hex = operator_pubkey.to_hex();
-
-    // Operator gate. Deliberately NOT a relay_members lookup: provisioning
-    // authority spans tenants and lives in deployment config only. Empty
-    // allowlist → everyone is rejected (fail closed).
-    if !state
-        .config
-        .relay_operator_pubkeys
-        .iter()
-        .any(|pk| pk == &operator_hex)
-    {
-        return Err("actor not authorized: not a relay operator".to_string());
-    }
+    let operator_hex = operator.to_hex();
 
     if request.initial_requires_nip_fi.is_some() && !request.create_only {
         return Err(

@@ -27,21 +27,23 @@ class BuzzLoadingIndicator extends HookConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final reducedMotion = MediaQuery.disableAnimationsOf(context);
+    // A hidden tab keeps its spinner still too.
+    final animate =
+        !MediaQuery.disableAnimationsOf(context) && Visibility.of(context);
     final animation = useAnimationController(
       duration: const Duration(milliseconds: 500),
     );
 
     useEffect(() {
-      if (reducedMotion) {
+      if (animate) {
+        animation.repeat();
+      } else {
         animation
           ..stop()
           ..value = 0;
-      } else {
-        animation.repeat();
       }
       return animation.stop;
-    }, [animation, reducedMotion]);
+    }, [animation, animate]);
 
     final spinnerColor = color ?? context.colors.primary;
     final strokeWidth = (size / 6).clamp(2.0, 4.0);

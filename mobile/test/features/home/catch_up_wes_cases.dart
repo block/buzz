@@ -54,49 +54,52 @@ void _wesRegressionTests() {
       expect(find.text('unauthorized'), findsNothing);
     },
   );
-  testWidgets(
-    'Edit opens the revision shown on Home with older channel history loaded',
-    (tester) async {
+  // The newest edit can reach either source first: Home's own history for
+  // the message, or the channel cache. Edit seeds from the newest of both.
+  for (final newestInChannel in [false, true]) {
+    testWidgets('Edit opens the newest revision when it is in the '
+        '${newestInChannel ? 'channel cache' : 'Home history'}', (
+      tester,
+    ) async {
       final id = 'c' * 64;
       final tags = [
         ['h', 'mobile'],
       ];
+      final original = NostrEvent(
+        id: id,
+        kind: 9,
+        pubkey: author,
+        createdAt: 100,
+        tags: tags,
+        content: 'original',
+        sig: '',
+      );
+      final edit = NostrEvent(
+        id: 'edit',
+        kind: EventKind.streamMessageEdit,
+        pubkey: author,
+        createdAt: 101,
+        tags: [
+          ...tags,
+          ['e', id],
+        ],
+        content: 'latest revision',
+        sig: '',
+      );
       await _openHome(
         tester,
         viewer: author,
         inbox: buildInboxItems([feedMessage(id, 'original')]),
-        timeline: [
-          NostrEvent(
-            id: id,
-            kind: 9,
-            pubkey: author,
-            createdAt: 100,
-            tags: tags,
-            content: 'original',
-            sig: '',
-          ),
-        ],
-        history: [
-          NostrEvent(
-            id: 'edit',
-            kind: EventKind.streamMessageEdit,
-            pubkey: author,
-            createdAt: 101,
-            tags: [
-              ...tags,
-              ['e', id],
-            ],
-            content: 'latest revision',
-            sig: '',
-          ),
-        ],
+        timeline: [original, if (newestInChannel) edit],
+        history: [if (!newestInChannel) edit],
       );
+      final shown = newestInChannel ? 'original' : 'latest revision';
       await Scrollable.ensureVisible(
-        tester.element(find.text('latest revision')),
+        tester.element(find.text(shown)),
         alignment: .5,
       );
       await tester.pumpAndSettle();
-      await tester.longPress(find.text('latest revision'));
+      await tester.longPress(find.text(shown));
       await tester.pumpAndSettle();
       await tester.ensureVisible(find.text('Edit message'));
       await tester.tap(find.text('Edit message'));
@@ -108,8 +111,8 @@ void _wesRegressionTests() {
             .text,
         'latest revision',
       );
-    },
-  );
+    });
+  }
   testWidgets(
     'summary jump reaches the channel after twelve variable-height mentions',
     (tester) async {

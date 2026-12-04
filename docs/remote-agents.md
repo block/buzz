@@ -1672,7 +1672,7 @@ Desktop- and harness-side, discovered during this design:
    same harness change as the I5 reaper (defect 4).
 8. **Cleared numeric config fields ship as strings** (desktop code
    prerequisite, raised by blessing `0`). `coerceConfigValues`
-   (`desktop/src/features/agents/ui/ProviderConfigFields.tsx:6` at
+   (`ProviderConfigFields.tsx:6` in the legacy desktop app at
    `28ae6cd21`) skips numeric coercion when the value is `""`, so a
    *cleared* numeric field reaches the provider as a JSON string instead
    of a number. Blessing `inactivity_seconds: 0` makes clearing that
@@ -1685,18 +1685,22 @@ Desktop- and harness-side, discovered during this design:
 
 ## Implementation Correspondence
 
+Desktop rows name files in the legacy desktop app, which has been removed
+from this repository; the desktop app now lives in
+[block/buzz-app](https://github.com/block/buzz-app).
+
 | spec concept | code |
 |---|---|
-| Discovery, resolution rule | `desktop/src-tauri/src/managed_agents/backend.rs` (`discover_provider_candidates`, `resolve_provider_binary`) |
+| Discovery, resolution rule | `managed_agents/backend.rs` (`discover_provider_candidates`, `resolve_provider_binary`) |
 | Invocation, output caps, exit rule | `backend.rs` (`invoke_provider`) |
 | Pre-secret negotiation gate | *to be added*: `backend.rs` deploy path — resolve-once → stage-and-digest → `info` → explicit-version check → `deploy` on the staged bytes (Known Defect 5) |
 | Redaction | `backend.rs` (`redact_secrets_with`) |
 | I2 validation | `backend.rs` (`validate_provider_config`) |
-| I1 refusal, payload | `desktop/src-tauri/src/commands/agents_deploy.rs` |
-| Launch resolver (shared with local spawn) | `desktop/src-tauri/src/managed_agents/readiness.rs` (`resolve_effective_harness_descriptor`); `launch` block emission *to be added* to `agents_deploy.rs` (Known Defect 3) |
-| Mesh rewrite (why relay-mesh is non-deployable) | `desktop/src-tauri/src/managed_agents/relay_mesh.rs`; create-time rejection in `commands/agents.rs` (`normalize_relay_mesh`) |
-| Reserved-key strip | `desktop/src-tauri/src/managed_agents/env_vars.rs` (`RESERVED_ENV_KEYS`) |
-| Unconditional deploy on Start | `desktop/src-tauri/src/commands/agents.rs` (`start_managed_agent`) |
+| I1 refusal, payload | `commands/agents_deploy.rs` |
+| Launch resolver (shared with local spawn) | `managed_agents/readiness.rs` (`resolve_effective_harness_descriptor`); `launch` block emission *to be added* to `agents_deploy.rs` (Known Defect 3) |
+| Mesh rewrite (why relay-mesh is non-deployable) | `managed_agents/relay_mesh.rs`; create-time rejection in `commands/agents.rs` (`normalize_relay_mesh`) |
+| Reserved-key strip | `managed_agents/env_vars.rs` (`RESERVED_ENV_KEYS`) |
+| Unconditional deploy on Start | `commands/agents.rs` (`start_managed_agent`) |
 | Presence publish / offline-on-exit | `crates/buzz-acp/src/lib.rs` (`publish_presence`, shutdown path) |
 | `!shutdown` owner check | `crates/buzz-acp/src/lib.rs` (main loop) |
 | Graceful shutdown path (budget enforcement *to be added* — Known Defect 7) | `crates/buzz-acp/src/lib.rs` (pool shutdown, then drain / reap / presence / relay close) |

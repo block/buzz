@@ -211,6 +211,7 @@ class _ResolvedChannelDetailPage extends HookConsumerWidget {
   final String? initialMessageId;
   final String? initialThreadRootId;
   final bool focusComposer;
+  final bool targetsAwaitWindow;
 
   /// How the automatically opened initial thread affects the route stack.
   final InitialThreadRouteBehavior initialThreadRouteBehavior;
@@ -225,6 +226,7 @@ class _ResolvedChannelDetailPage extends HookConsumerWidget {
     this.initialMessageId,
     this.focusComposer = false,
     this.initialThreadRootId,
+    this.targetsAwaitWindow = false,
     this.initialThreadRouteBehavior = InitialThreadRouteBehavior.push,
   });
 
@@ -594,9 +596,12 @@ class _ResolvedChannelDetailPage extends HookConsumerWidget {
       return null;
     }, [channel.id]);
 
+    // Rebuilds follow the window's load, so this latches once it is current.
+    final targetsDue = useRef(!targetsAwaitWindow);
+    targetsDue.value |= !ref.read(messagesProvider.notifier).windowRefreshDue;
     useEffect(
       () {
-        if (channel.isForum) return null;
+        if (channel.isForum || !targetsDue.value) return null;
         final eventIds = {
           ?initialMessageId,
           ?initialThreadRootId,
@@ -610,6 +615,7 @@ class _ResolvedChannelDetailPage extends HookConsumerWidget {
       },
       [
         channel.id,
+        targetsDue.value,
         initialMessageId,
         initialThreadRootId,
         initialOldestOrdinaryUnreadMessageId,

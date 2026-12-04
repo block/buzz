@@ -42,6 +42,21 @@ class _HomeThreadRoots {
 }
 
 extension _UnreadCatchUp on ChannelsNotifier {
+  /// The window covers the mute state and read time it was requested with.
+  /// An unmute or an earlier read time since then can expose older posts the
+  /// window never fetched.
+  bool _windowStillCovers(String id) {
+    final window = _completeWindows[id];
+    if (window == null ||
+        _settledUnreadGeneration != _subscriptionVersion ||
+        window.generation != _subscriptionVersion ||
+        window.muted != _mutedChannelIds().contains(id)) {
+      return false;
+    }
+    final readAt = _lifecycleRef.read(readStateProvider).effectiveTimestamp(id);
+    return window.baseline <= (readAt ?? -1) + 1;
+  }
+
   void _notifyUnreadReadinessChanged() {
     final previous = _unreadReadinessChanged;
     _unreadReadinessChanged = Completer<void>();

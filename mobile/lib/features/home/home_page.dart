@@ -24,6 +24,7 @@ import '../../shared/community/community_membership_provider.dart';
 import '../../shared/community/community_provider.dart';
 import '../../shared/shortcuts/keyboard_shortcuts.dart';
 import '../../shared/community/community_icon_provider.dart';
+import '../../shared/community/community_avatar.dart';
 import '../../shared/widgets/ios_message_create_button.dart';
 import '../../shared/widgets/ios_glass_navigation_button.dart';
 import '../../shared/widgets/bottom_up_page_route.dart';
@@ -136,6 +137,8 @@ class HomePage extends HookConsumerWidget {
         expandHome || wide || conversations.selectedId == null;
     final phoneNavigation = strip == null && !wide && showWorkspaceNavigation;
     final homeCommunityAvatar = useMemoized(GlobalKey.new);
+    // Read by the memoized Messages page, which a tab switch doesn't rebuild.
+    final homeShown = useRef(homeSelected)..value = homeSelected;
     final communitySwitcher = useValueNotifier<VoidCallback?>(null);
     final hasUnreadInbox = ref.watch(inboxHasUnreadProvider);
     final inboxLabel = hasUnreadInbox ? 'Activity, unread items' : 'Activity';
@@ -227,7 +230,9 @@ class HomePage extends HookConsumerWidget {
       communityAvatarKey: !ios && strip != null && !wide
           ? null
           : homeCommunityAvatar,
-      communityActions: hasRail
+      // The rail owns this menu, and a folded Android Duo pushes Home over
+      // Messages, whose header owns it.
+      communityActions: hasRail || (strip != null && !wide)
           ? const []
           : communityActions(() => communitySwitcher.value?.call()),
     );
@@ -317,8 +322,12 @@ class HomePage extends HookConsumerWidget {
         onSearch: openSearch,
         settingsPageBuilder: settingsPageBuilder,
         communitySwitcherAction: communitySwitcher,
-        communityAvatarDestination: homeCommunityAvatar,
-        messagesActionsBuilder: (_, _) {
+        // Land on Home's avatar only while Home is showing. A folded Duo
+        // measures the Messages header menu below; Messages elsewhere has
+        // no community avatar, so its landing waits for the list instead.
+        communityAvatarDestination: () =>
+            homeShown.value ? homeCommunityAvatar : null,
+        messagesActionsBuilder: (openSwitcher, avatarKey) {
           if (hasRail) return [];
           return [
             activityButton(),
@@ -343,6 +352,45 @@ class HomePage extends HookConsumerWidget {
                   trigger: const Icon(BuzzIcons.plus),
                   blurBackground: true,
                 ),
+            ] else ...[
+              // Home isn't a tab here, and the list's Home row is missing
+              // while the list fails to load, so keep Settings and
+              // community switching in the header.
+              const SizedBox(width: Grid.xs),
+              SizedBox(
+                key: avatarKey,
+                child: defaultTargetPlatform == TargetPlatform.iOS
+                    ? IosMessageCreateButton(
+                        actions: communityActions(openSwitcher),
+                        dividerBefore: OrganizationEnvironment.enabled
+                            ? const {}
+                            : const {1},
+                        icon: 'more',
+                        avatarUrl: communityIcon,
+                        avatarInitial: communityName.isEmpty
+                            ? '?'
+                            : communityName.characters.first.toUpperCase(),
+                        accessibilityLabel: 'Community menu',
+                        width: buzzNavigationActionSize,
+                        height: buzzNavigationActionSize,
+                        plain: false,
+                      )
+                    : AndroidExpandingMenuButton(
+                        label: 'Community menu',
+                        backgroundColor: context.colors.surfaceContainerHighest,
+                        actions: communityActions(openSwitcher),
+                        dividerBefore: OrganizationEnvironment.enabled
+                            ? const {}
+                            : const {1},
+                        width: 48,
+                        height: 48,
+                        trigger: CommunityAvatar(
+                          name: communityName,
+                          relayUrl: community?.relayUrl,
+                          size: 36,
+                        ),
+                      ),
+              ),
             ],
           ];
         },

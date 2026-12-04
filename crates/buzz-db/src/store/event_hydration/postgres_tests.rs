@@ -360,8 +360,9 @@ async fn hydration_production_sql_executes_only_requested_partitions() {
             hits.len()
         );
         assert_eq!(
-            plan[0]["Plan"]["Actual Rows"].as_u64(),
-            Some(*expected_rows),
+            // PostgreSQL 18 reports `Actual Rows` as a fraction (1.00).
+            plan[0]["Plan"]["Actual Rows"].as_f64(),
+            Some(*expected_rows as f64),
             "{} keys: unexpected hydrated row count: {plan}",
             hits.len()
         );

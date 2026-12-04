@@ -285,7 +285,8 @@ const scenarios = [
   ],
   ["Justfile", ["Justfile"], ["desktop", "mobile", "rust", "web"]],
   ["CI apt retry", ["scripts/ci-apt-retry.sh"], ["desktop", "rust", "web"]],
-  ["CI Hermit retry", ["scripts/ci-hermit-retry.sh"], ["mobile", "rust"]],
+  ["CI Hermit retry", ["scripts/ci-hermit-retry.sh"], ["mobile", "rust", "web"]],
+  ["CI setup action", [".github/actions/setup/action.yml"], ["rust", "web"]],
   ["integration services", ["docker-compose.yml"], ["rust"]],
   ["CI integration images", ["docker-compose.ci.yml"], ["rust"]],
   [

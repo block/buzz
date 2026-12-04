@@ -295,7 +295,8 @@ async fn membership_snapshot_468_channels_size_independent_of_other_members_and_
             viewer_index = true;
         }
         if node["Relation Name"] == "channel_members" {
-            assert_eq!(node["Actual Rows"], 468, "{plan}");
+            // PostgreSQL 18 reports per-loop `Actual Rows` as a fraction.
+            assert_eq!(node["Actual Rows"].as_f64(), Some(468.0), "{plan}");
             assert_eq!(node["Actual Loops"], 1, "{plan}");
             scanned_members = true;
         }
@@ -308,11 +309,11 @@ async fn membership_snapshot_468_channels_size_independent_of_other_members_and_
                 "{plan}"
             );
             assert_eq!(node["Actual Loops"], 468, "{plan}");
-            let rows = node["Actual Rows"].as_u64().unwrap();
-            let filtered = node["Rows Removed by Filter"].as_u64().unwrap_or(0);
-            assert!(rows <= 1 && filtered <= 1, "{plan}");
+            let rows = node["Actual Rows"].as_f64().unwrap();
+            let filtered = node["Rows Removed by Filter"].as_f64().unwrap_or(0.0);
+            assert!(rows <= 1.0 && filtered <= 1.0, "{plan}");
             assert!(
-                rows * node["Actual Loops"].as_u64().unwrap() <= 468,
+                rows * node["Actual Loops"].as_f64().unwrap() <= 468.0,
                 "{plan}"
             );
             channel_key_lookup = true;
