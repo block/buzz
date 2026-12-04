@@ -15,6 +15,7 @@ use crate::{
 /// Most rows one read may name.
 const MAX_NAMED: usize = 200;
 
+// scope-lint: manual: event_mentions, cm, c, e, f all bind community_id = $1; legacy adds a constant type list
 /// The person's unread mentions, from their newest mentions since their
 /// floor. Stops counting one past the largest total reported.
 fn unread_mentions_sql() -> String {
@@ -45,6 +46,7 @@ fn unread_mentions_sql() -> String {
     )
 }
 
+// scope-lint: manual: cm on community_id = $1; c, h, e join on it; f binds community_id = $1
 /// The person's joined conversations, one row each. A conversation sorts by
 /// the arrival of the message it shows, so a reply inside a thread does not
 /// move it.
@@ -77,6 +79,7 @@ fn conversations_sql() -> String {
     )
 }
 
+// scope-lint: manual: f, cm, c, h, e all bind community_id = $1; legacy adds a constant type list
 /// Threads the person muted, flagged, or was part of within the
 /// horizon, in channels they are still in. The horizon bounds the list by
 /// recent activity rather than by a person's whole history.
@@ -110,6 +113,7 @@ fn threads_sql() -> String {
     )
 }
 
+// scope-lint: manual: event_mentions, cm, c, e, f all bind community_id = $1; legacy adds a constant type list
 /// One page of the messages that tag the person, newest first, in channels
 /// they are still in. A row's unread follows the read position of the channel
 /// or thread it is in.
@@ -160,6 +164,7 @@ const MENTIONS_SCANNED: &str = r#"SELECT received_at, event_id FROM event_mentio
         AND ($5::timestamptz IS NULL OR received_at < $5 OR event_id > $6)
     ORDER BY received_at DESC, event_id OFFSET $7 LIMIT 1"#;
 
+// scope-lint: manual: m, cm, c all bind community_id = $1; legacy adds a constant type list
 /// Whether a message tagged the person since the marker, in a channel the
 /// unread mention total counts: the total may have changed though no row of
 /// the list did. Only those channels, so a tag elsewhere tells the person
@@ -176,6 +181,7 @@ fn mentioned_since_sql() -> String {
     )
 }
 
+// scope-lint: manual: both branches: cm/f, c, h, f bind community_id = $1; legacy adds a constant type list
 /// The conversations and threads of the person's list that changed since a
 /// marker: `(channel, thread root or '', whether they joined it)`.
 ///
@@ -227,6 +233,7 @@ const JOINED_THREADS: &str = r#"SELECT f.root_id FROM personal_read_frontiers f
         AND f.root_id <> ''::bytea
     LIMIT $4"#;
 
+// scope-lint: manual: wraps conversations_sql, threads_sql or mentions_sql, each filtered on community_id = $1
 /// Wrap a group's rows with the read's filter, order and limit. `rank` is
 /// the group's place in the sort order, for the cursor.
 fn select_sql(base: &str, rank: u8) -> String {
@@ -240,6 +247,7 @@ fn select_sql(base: &str, rank: u8) -> String {
     )
 }
 
+// scope-lint: manual: wraps conversations_sql, threads_sql or mentions_sql, each filtered on community_id = $1
 fn totals_sql(base: &str) -> String {
     format!(
         "SELECT q.kind, count(*) FILTER (WHERE q.unread) AS unread FROM ({base}) q GROUP BY q.kind"
@@ -283,6 +291,7 @@ impl Binds<'_> {
         sql: String,
         scope: Scope<'q>,
     ) -> sqlx::query::Query<'q, sqlx::Postgres, sqlx::postgres::PgArguments> {
+        // scope-lint: manual: callers pass select_sql, totals_sql or unread_mentions_sql; $1 is the read's community
         sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(self.community)
             .bind(self.actor.as_slice())
@@ -387,6 +396,7 @@ async fn changed(
 ) -> Result<Option<Changed>> {
     let conversations = kinds.iter().any(|kind| kind.rank() == 0);
     let threads = kinds.contains(&RowKind::Thread);
+    // scope-lint: manual: changed_sql() binds community_id = $1 on every table
     let rows = sqlx::query(sqlx::AssertSqlSafe(changed_sql()))
         .bind(community.as_uuid())
         .bind(actor.as_slice())
@@ -671,6 +681,7 @@ impl Db {
         let counted = match (&query.select, since) {
             (Select::Page { .. }, _) => first,
             (Select::Since(_), Some(Since { at, .. })) => {
+                // scope-lint: manual: mentioned_since_sql() binds community_id = $1 on every table
                 !page.rows.is_empty()
                     || !page.removed.is_empty()
                     || changed.as_ref().is_some_and(|changed| !changed.is_empty())
@@ -774,6 +785,7 @@ impl Db {
             Some(started) if unread => floor.max(started),
             _ => floor,
         };
+        // scope-lint: manual: mentions_sql() binds community_id = $1 on every table
         let found = sqlx::query(sqlx::AssertSqlSafe(mentions_sql()))
             .bind(community.as_uuid())
             .bind(actor_bytes.as_slice())
@@ -926,6 +938,7 @@ async fn removed(
 ) -> Result<Vec<Removed>> {
     // A deletion is reported only to current members: someone who left
     // earlier no longer has the row.
+    // scope-lint: manual: cm on community_id = $1, c joins on it; legacy adds a constant type list
     let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT c.id, c.channel_type::text AS channel_type, 'buzz.solo' = ANY(c.labels) AS solo
          FROM channel_members cm
@@ -974,6 +987,7 @@ async fn removed_threads(
 ) -> Result<Vec<Removed>> {
     // Only in conversations the person is still in: leaving one, or its
     // deletion, is reported by [`removed`], and its threads go with it.
+    // scope-lint: manual: f, cm, c, h all bind community_id = $1; legacy adds a constant type list
     let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT encode(f.root_id, 'hex') AS id FROM personal_read_frontiers f
          JOIN channel_members cm ON cm.community_id = $1 AND cm.channel_id = f.channel_id

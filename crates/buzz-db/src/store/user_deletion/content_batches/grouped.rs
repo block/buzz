@@ -265,21 +265,20 @@ async fn forget_activity_previews(
     community: Uuid,
     number: i64,
 ) -> Result<()> {
-    const GONE: &str = "content_batch_work w
-        JOIN events e ON e.community_id = $1 AND e.id = decode(w.row_key->>'id','hex')
-            AND e.created_at = (w.row_key->>'created_at')::timestamptz
-        WHERE w.table_name = 'events' AND w.batch = $2
-            AND w.action IN ('would_delete','would_scrub')";
-    sqlx::query(sqlx::AssertSqlSafe(format!(
+    sqlx::query(
         "UPDATE channel_heads h SET head_id = NULL, head_created_at = NULL,
             head_received_at = NULL, head_pubkey = NULL, head_text = NULL,
             head_edit_at = NULL, head_edit_id = NULL, seen_at = NULL,
             updated_at = clock_timestamp()
-        FROM (SELECT DISTINCT e.channel_id, e.id FROM {GONE}
-            AND e.channel_id IS NOT NULL) gone
+        FROM (SELECT DISTINCT e.channel_id, e.id FROM content_batch_work w
+            JOIN events e ON e.community_id = $1 AND e.id = decode(w.row_key->>'id','hex')
+                AND e.created_at = (w.row_key->>'created_at')::timestamptz
+            WHERE w.table_name = 'events' AND w.batch = $2
+                AND w.action IN ('would_delete','would_scrub')
+                AND e.channel_id IS NOT NULL) gone
         WHERE h.community_id = $1 AND h.channel_id = gone.channel_id
-            AND (h.head_id = gone.id OR h.head_edit_id = gone.id)"
-    )))
+            AND (h.head_id = gone.id OR h.head_edit_id = gone.id)",
+    )
     .bind(community)
     .bind(number)
     .execute(&mut *conn)
