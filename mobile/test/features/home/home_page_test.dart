@@ -42,14 +42,32 @@ import 'package:shared_preferences/shared_preferences.dart';
 void main() {
   final binding = TestWidgetsFlutterBinding.ensureInitialized();
   MethodChannel? homeTabs;
+  Map<Object?, Object?>? homeTabsParams;
+  Future<void> selectNativeTab(String name) async {
+    await binding.defaultBinaryMessenger.handlePlatformMessage(
+      homeTabs!.name,
+      const StandardMethodCodec().encodeMethodCall(
+        MethodCall('selected', name),
+      ),
+      (_) {},
+    );
+  }
+
   setUp(() {
     homeTabs = null;
+    homeTabsParams = null;
     binding.defaultBinaryMessenger.setMockMethodCallHandler(
       SystemChannels.platform_views,
       (call) async {
         if (call.method == 'create' &&
             call.arguments['viewType'] == 'buzz/home_tabs') {
           homeTabs = MethodChannel("buzz/home_tabs/${call.arguments['id']}");
+          final params = call.arguments['params'] as Uint8List;
+          homeTabsParams =
+              const StandardMessageCodec().decodeMessage(
+                    ByteData.sublistView(params),
+                  )
+                  as Map<Object?, Object?>;
           binding.defaultBinaryMessenger.setMockMethodCallHandler(
             homeTabs!,
             (_) async => null,
@@ -479,7 +497,9 @@ void main() {
     final rail = find.byType(MessagesNavigationBar);
     expect(tester.getCenter(rail).dx, greaterThan(390));
     expect(tester.getSize(rail), const Size(50, 118));
-    tester.widget<MessagesNavigationBar>(rail).selectTab(MobileTab.home);
+    // Only the vertical flag makes UIKit build the rail's tab bar.
+    expect(homeTabsParams?['vertical'], isTrue);
+    await selectNativeTab('home');
     await tester.pumpAndSettle();
     final greeting = find
         .descendant(
@@ -490,6 +510,43 @@ void main() {
         )
         .first;
     expect(tester.getTopLeft(greeting).dy, closeTo(29.3, .01));
+    // Cover landscape keeps the same rail-only feed, with no empty header,
+    // and the rail stays clear of the home indicator.
+    final feedState = tester.state<ScrollableState>(
+      find
+          .descendant(
+            of: find.byType(CatchUpPage),
+            matching: find.byType(Scrollable),
+          )
+          .first,
+    );
+    tester.view.physicalSize = const Size(678, 466);
+    tester.view.viewPadding = const FakeViewPadding(right: 76, bottom: 21);
+    tester.view.padding = tester.view.viewPadding;
+    await tester.pumpAndSettle();
+    expect(
+      find.descendant(
+        of: find.byType(CatchUpPage),
+        matching: find.byType(FrostedAppBar),
+      ),
+      findsNothing,
+    );
+    expect(
+      tester.state<ScrollableState>(
+        find
+            .descendant(
+              of: find.byType(CatchUpPage),
+              matching: find.byType(Scrollable),
+            )
+            .first,
+      ),
+      same(feedState),
+    );
+    expect(tester.getRect(rail).bottom, lessThanOrEqualTo(466 - 21));
+    tester.view.physicalSize = const Size(466, 678);
+    tester.view.viewPadding = const FakeViewPadding(right: 76);
+    tester.view.padding = tester.view.viewPadding;
+    await tester.pumpAndSettle();
     expect(find.byTooltip('Messages options'), findsNothing);
     expect(
       find.byWidgetPredicate(
@@ -538,6 +595,13 @@ void main() {
     expect(composerFocus.hasFocus, isFalse);
     expect(composerFocus.canRequestFocus, isFalse);
     expect(find.text('Conversation content'), findsNothing);
+    // The hidden chat must not read messages that arrive meanwhile.
+    expect(
+      ConversationPaneScope.isActiveOf(
+        tester.element(find.text('Conversation content', skipOffstage: false)),
+      ),
+      isFalse,
+    );
     expect(
       tester
           .getSize(
@@ -549,6 +613,17 @@ void main() {
           .width,
       499,
     );
+    // Rotating the open display keeps the Messages chat behind Home.
+    tester.view.physicalSize = const Size(669, 951);
+    tester.view.viewPadding = const FakeViewPadding(top: 82, bottom: 34);
+    tester.view.padding = const FakeViewPadding(top: 82, bottom: 34);
+    await tester.pumpAndSettle();
+    expect(find.byType(CatchUpPage), findsOneWidget);
+    expect(find.text('Conversation content'), findsNothing);
+    tester.view.viewPadding = const FakeViewPadding(right: 76);
+    tester.view.padding = const FakeViewPadding(right: 76);
+    tester.view.physicalSize = const Size(951, 669);
+    await tester.pumpAndSettle();
     tester.view.physicalSize = const Size(466, 678);
     await tester.pumpAndSettle();
     expect(find.byType(CatchUpPage), findsOneWidget);
@@ -596,6 +671,13 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('Personal workspace'), findsOneWidget);
     expect(find.text('Conversation content'), findsOneWidget);
+    // The rail holds the tabs, so the list reserves no bottom tab bar.
+    expect(
+      MediaQuery.paddingOf(
+        tester.element(find.text('Personal workspace')),
+      ).bottom,
+      0,
+    );
 
     tester.view.physicalSize = const Size(466, 678);
     await tester.pumpAndSettle();
@@ -935,9 +1017,7 @@ void main() {
     // Search uses a pane even on an ordinary phone. Drive the real search
     // result and channel page, then dispatch each shortcut through the bridge.
     Future<void> openSearchResult() async {
-      tester
-          .widget<MessagesNavigationBar>(find.byType(MessagesNavigationBar))
-          .onSearch();
+      await tester.tap(find.bySemanticsLabel('Open search'));
       await tester.pumpAndSettle();
       await tester.enterText(find.byType(TextField), '#');
       // Advance the production search debounce, then settle its results.
@@ -1229,16 +1309,6 @@ void main() {
       );
       expect(find.bySemanticsLabel('Open search'), findsOneWidget);
       expect(find.byTooltip('Bestie'), findsNothing);
-      Future<void> selectNativeTab(String name) async {
-        await binding.defaultBinaryMessenger.handlePlatformMessage(
-          homeTabs!.name,
-          const StandardMethodCodec().encodeMethodCall(
-            MethodCall('selected', name),
-          ),
-          (_) {},
-        );
-      }
-
       await selectNativeTab('home');
       await tester.pumpAndSettle();
       expect(find.byTooltip('Bestie'), findsNothing);

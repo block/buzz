@@ -69,8 +69,52 @@ const duoMessagesListWidth = 375.0;
 
 /// Fades the whole window to the chat surface while the native route moves
 /// the centered conversation. Back gestures drive the same animation in reverse.
+///
+/// The conversation gets its own navigator inside the column, so the threads,
+/// sheets and pages it opens stay centered too.
 class CenteredConversationRoute extends MaterialPageRoute<void> {
   CenteredConversationRoute({required super.builder});
+
+  final _column = GlobalKey<NavigatorState>();
+  final _observer = appRouteObserver.createNestedObserver();
+  late final _first = _CenteredFirstPageRoute(this);
+
+  /// The centered route whose first page [context] is in, if any.
+  static CenteredConversationRoute? ofFirstPage(BuildContext context) =>
+      switch (ModalRoute.of(context)) {
+        _CenteredFirstPageRoute(:final column) => column,
+        _ => null,
+      };
+
+  // A page pushed inside the column, or a veto from the conversation, takes
+  // Back first. The swipe is disabled until the column is back at its start.
+  @override
+  RoutePopDisposition get popDisposition =>
+      _first.navigator != null &&
+          (!_first.isCurrent ||
+              _first.popDisposition == RoutePopDisposition.doNotPop)
+      ? RoutePopDisposition.doNotPop
+      : super.popDisposition;
+
+  @override
+  void onPopInvokedWithResult(bool didPop, void result) {
+    if (!didPop) _column.currentState?.maybePop();
+    super.onPopInvokedWithResult(didPop, result);
+  }
+
+  @override
+  Widget buildContent(BuildContext context) => CenteredConversationColumn(
+    child: _ConversationPaneActive(
+      // The column's pages are current inside it even while another route
+      // covers the whole conversation.
+      active: ModalRoute.isCurrentOf(context) ?? true,
+      child: Navigator(
+        key: _column,
+        observers: [_observer],
+        onGenerateInitialRoutes: (_, _) => [_first],
+      ),
+    ),
+  );
 
   @override
   Widget buildTransitions(
@@ -79,20 +123,35 @@ class CenteredConversationRoute extends MaterialPageRoute<void> {
     Animation<double> secondaryAnimation,
     Widget child,
   ) {
-    final backdrop = ColoredBox(
-      color: Theme.of(context).scaffoldBackgroundColor,
-    );
+    // iOS reports Reduce Motion separately from disabled animations.
+    final reduceMotion =
+        MediaQuery.disableAnimationsOf(context) ||
+        WidgetsBinding
+            .instance
+            .platformDispatcher
+            .accessibilityFeatures
+            .reduceMotion;
+    final gesture = navigator!.userGestureInProgressNotifier;
     return Stack(
       fit: StackFit.expand,
       children: [
         IgnorePointer(
-          child: MediaQuery.disableAnimationsOf(context)
-              ? backdrop
-              : FadeTransition(
-                  key: const ValueKey('conversation-backdrop-fade'),
-                  opacity: animation,
-                  child: backdrop,
-                ),
+          child: ListenableBuilder(
+            listenable: Listenable.merge([animation, gesture]),
+            builder: (context, backdrop) => Opacity(
+              key: const ValueKey('conversation-backdrop-fade'),
+              // Reduce Motion paints the surface at once on open. Closing,
+              // including a back swipe, still reveals Home as it goes.
+              opacity:
+                  reduceMotion &&
+                      animation.status != AnimationStatus.reverse &&
+                      !gesture.value
+                  ? 1
+                  : animation.value,
+              child: backdrop,
+            ),
+            child: ColoredBox(color: Theme.of(context).scaffoldBackgroundColor),
+          ),
         ),
         super.buildTransitions(context, animation, secondaryAnimation, child),
       ],
@@ -100,7 +159,33 @@ class CenteredConversationRoute extends MaterialPageRoute<void> {
   }
 }
 
+/// The conversation a [CenteredConversationRoute] opens with. Back from it
+/// closes the whole route, so it returns to Home rather than an empty column.
+class _CenteredFirstPageRoute extends MaterialPageRoute<void> {
+  _CenteredFirstPageRoute(this.column) : super(builder: column.builder);
+
+  final CenteredConversationRoute column;
+
+  @override
+  void install() {
+    super.install();
+    addLocalHistoryEntry(LocalHistoryEntry(onRemove: _close));
+  }
+
+  void _close() {
+    final navigator = column.navigator;
+    if (column.isCurrent) {
+      navigator?.pop();
+    } else if (column.isActive) {
+      navigator?.removeRoute(column);
+    }
+  }
+}
+
 /// Centers the usable Messages detail width in the open Duo window.
+///
+/// Every pose builds the same wrappers, so folding or rotating keeps the
+/// conversation, its composer and its scroll position mounted.
 class CenteredConversationColumn extends StatelessWidget {
   const CenteredConversationColumn({super.key, required this.child});
   final Widget child;
@@ -111,34 +196,45 @@ class CenteredConversationColumn extends StatelessWidget {
     final size = view.physicalSize / view.devicePixelRatio;
     final strip = FoldGeometry.of(context).strip;
     final book = bookDivisionOf(context);
-    if (size.width <= size.height ||
-        (strip == null && book == null) ||
-        !usesConversationPanes(context, strip: strip, windowSize: size)) {
-      return child;
+    final media = MediaQuery.of(context);
+    final parent = DuoToolbarScope.maybeOf(context);
+    final centered =
+        size.width > size.height &&
+        (strip != null || book != null) &&
+        usesConversationPanes(context, strip: strip, windowSize: size);
+    double? width;
+    if (centered) {
+      final available = size.width - (strip?.width ?? 0);
+      final leftInset = strip?.side == FoldStripSide.left ? strip!.width : 0.0;
+      final list = _splitListWidth(
+        available,
+        book,
+        leftInset,
+        strip == null ? null : duoMessagesListWidth,
+        null,
+      );
+      width = available - list - (book == null ? 1 : book.width / 2);
     }
-    final available = size.width - (strip?.width ?? 0);
-    final leftInset = strip?.side == FoldStripSide.left ? strip!.width : 0.0;
-    final list = _splitListWidth(
-      available,
-      book,
-      leftInset,
-      strip == null ? null : duoMessagesListWidth,
-      null,
-    );
-    final width = available - list - (book == null ? 1 : book.width / 2);
     return Center(
       child: SizedBox(
-        width: width,
+        width: width ?? double.infinity,
         height: double.infinity,
         child: MediaQuery(
-          data: MediaQuery.of(context).copyWith(
-            size: Size(width, size.height),
-            padding: MediaQuery.paddingOf(context).copyWith(left: 0, right: 0),
-            viewPadding: MediaQuery.viewPaddingOf(
-              context,
-            ).copyWith(left: 0, right: 0),
+          data: width == null
+              ? media
+              : media.copyWith(
+                  size: Size(width, size.height),
+                  padding: media.padding.copyWith(left: 0, right: 0),
+                  viewPadding: media.viewPadding.copyWith(left: 0, right: 0),
+                ),
+          child: DuoToolbarScope(
+            strip: strip,
+            active: parent?.active ?? true,
+            contentInsets: width == null
+                ? duoContentInsetsOf(context)
+                : EdgeInsets.zero,
+            child: child,
           ),
-          child: DuoToolbarScope(strip: strip, active: true, child: child),
         ),
       ),
     );
@@ -472,108 +568,117 @@ class AdaptiveConversationPane extends HookConsumerWidget {
                           transform: (media) => media.copyWith(
                             size: Size(detailWidth, constraints.maxHeight),
                           ),
-                          child: DuoToolbarScope(
-                            strip: strip,
-                            leadingSlots: wide ? listToolbarSlots : 0,
-                            contentInsets: EdgeInsets.only(
-                              left: wide ? (book?.width ?? 0) / 2 : leftInset,
-                              right: rightInset,
-                            ),
+                          // A conversation hidden behind Home must not read
+                          // what arrives while the user is elsewhere.
+                          child: _ConversationPaneActive(
                             active:
                                 detailActive &&
-                                selected != null &&
                                 (ModalRoute.isCurrentOf(context) ?? true),
-                            child: Semantics(
-                              container: true,
-                              explicitChildNodes: true,
-                              child: PopScope<Object?>(
-                                canPop:
-                                    !detailActive ||
-                                    selected == null ||
-                                    (wide && persistentSelection),
-                                onPopInvokedWithResult: (didPop, result) {
-                                  if (!didPop &&
-                                      detailActive &&
-                                      selected != null &&
-                                      !(wide && persistentSelection)) {
-                                    navigator.currentState!.maybePop(result);
-                                  }
-                                },
-                                child: ExcludeFocus(
-                                  excluding: expandList || selected == null,
-                                  child: NavigatorPopHandler<Object?>(
-                                    enabled:
+                            child: DuoToolbarScope(
+                              strip: strip,
+                              leadingSlots: wide ? listToolbarSlots : 0,
+                              contentInsets: EdgeInsets.only(
+                                left: wide ? (book?.width ?? 0) / 2 : leftInset,
+                                right: rightInset,
+                              ),
+                              active:
+                                  detailActive &&
+                                  selected != null &&
+                                  (ModalRoute.isCurrentOf(context) ?? true),
+                              child: Semantics(
+                                container: true,
+                                explicitChildNodes: true,
+                                child: PopScope<Object?>(
+                                  canPop:
+                                      !detailActive ||
+                                      selected == null ||
+                                      (wide && persistentSelection),
+                                  onPopInvokedWithResult: (didPop, result) {
+                                    if (!didPop &&
                                         detailActive &&
-                                        wide &&
-                                        persistentSelection,
-                                    onPopWithResult: (result) =>
-                                        navigator.currentState!.pop(result),
-                                    child: Navigator(
-                                      requestFocus:
-                                          !expandList && selected != null,
-                                      key: navigator,
-                                      observers: [
-                                        routeObserver,
-                                        screenObserver,
-                                      ],
-                                      pages: [
-                                        if (!(wide &&
-                                            persistentSelection &&
-                                            selected != null))
-                                          MaterialPage<void>(
-                                            key: const ValueKey(
-                                              'conversation-placeholder',
-                                            ),
-                                            // Compact panes show the list
-                                            // through this page while a
-                                            // detail pushes or pops.
-                                            child: !wide
-                                                ? const SizedBox.shrink()
-                                                : Material(
-                                                    color:
-                                                        context.colors.surface,
-                                                    child: Center(
-                                                      child:
-                                                          emptyContent ??
-                                                          Text(
-                                                            emptyLabel,
-                                                            textAlign: TextAlign
-                                                                .center,
-                                                            style: Theme.of(context)
-                                                                .textTheme
-                                                                .bodyLarge
-                                                                ?.copyWith(
-                                                                  color: Theme.of(
-                                                                    context,
-                                                                  ).colorScheme.onSurfaceVariant,
-                                                                  decoration:
-                                                                      TextDecoration
-                                                                          .none,
-                                                                ),
-                                                          ),
+                                        selected != null &&
+                                        !(wide && persistentSelection)) {
+                                      navigator.currentState!.maybePop(result);
+                                    }
+                                  },
+                                  child: ExcludeFocus(
+                                    excluding: expandList || selected == null,
+                                    child: NavigatorPopHandler<Object?>(
+                                      enabled:
+                                          detailActive &&
+                                          wide &&
+                                          persistentSelection,
+                                      onPopWithResult: (result) =>
+                                          navigator.currentState!.pop(result),
+                                      child: Navigator(
+                                        requestFocus:
+                                            !expandList && selected != null,
+                                        key: navigator,
+                                        observers: [
+                                          routeObserver,
+                                          screenObserver,
+                                        ],
+                                        pages: [
+                                          if (!(wide &&
+                                              persistentSelection &&
+                                              selected != null))
+                                            MaterialPage<void>(
+                                              key: const ValueKey(
+                                                'conversation-placeholder',
+                                              ),
+                                              // Compact panes show the list
+                                              // through this page while a
+                                              // detail pushes or pops.
+                                              child: !wide
+                                                  ? const SizedBox.shrink()
+                                                  : Material(
+                                                      color: context
+                                                          .colors
+                                                          .surface,
+                                                      child: Center(
+                                                        child:
+                                                            emptyContent ??
+                                                            Text(
+                                                              emptyLabel,
+                                                              textAlign:
+                                                                  TextAlign
+                                                                      .center,
+                                                              style: Theme.of(context)
+                                                                  .textTheme
+                                                                  .bodyLarge
+                                                                  ?.copyWith(
+                                                                    color: Theme.of(
+                                                                      context,
+                                                                    ).colorScheme.onSurfaceVariant,
+                                                                    decoration:
+                                                                        TextDecoration
+                                                                            .none,
+                                                                  ),
+                                                            ),
+                                                      ),
                                                     ),
-                                                  ),
-                                          ),
-                                        if (selected != null)
-                                          _ConversationDetailPage(
-                                            key: controller.selectionKey,
-                                            animate:
-                                                !wide &&
-                                                controller.animateSelection,
-                                            child: _CoveringDetail(
-                                              covering: coveringDetail,
-                                              mounted: mountedDetails,
-                                              builder:
-                                                  controller.detailBuilder!,
                                             ),
-                                          ),
-                                      ],
-                                      onDidRemovePage: (page) {
-                                        if (page.key ==
-                                            controller.selectionKey) {
-                                          controller.clear();
-                                        }
-                                      },
+                                          if (selected != null)
+                                            _ConversationDetailPage(
+                                              key: controller.selectionKey,
+                                              animate:
+                                                  !wide &&
+                                                  controller.animateSelection,
+                                              child: _CoveringDetail(
+                                                covering: coveringDetail,
+                                                mounted: mountedDetails,
+                                                builder:
+                                                    controller.detailBuilder!,
+                                              ),
+                                            ),
+                                        ],
+                                        onDidRemovePage: (page) {
+                                          if (page.key ==
+                                              controller.selectionKey) {
+                                            controller.clear();
+                                          }
+                                        },
+                                      ),
                                     ),
                                   ),
                                 ),

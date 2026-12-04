@@ -612,7 +612,10 @@ class CatchUpPage extends HookConsumerWidget {
       controller: controller,
       slivers: [intro, ...cardSlivers],
     );
-    if (cover || fullWidth) {
+    // The Duo rail carries the header's controls in every pose. One wrapper
+    // for all of them keeps the feed and its scroll across folds.
+    if ((defaultTargetPlatform == TargetPlatform.iOS && strip != null) ||
+        fullWidth) {
       final themedFeed = dark ? feed : Theme(data: surfaces, child: feed);
       return _HomeVisibility(
         visible: visible,
@@ -620,12 +623,14 @@ class CatchUpPage extends HookConsumerWidget {
           color: dark
               ? theme.colorScheme.surface
               : surfaces.scaffoldBackgroundColor,
-          child: fullWidth
-              ? CenteredConversationColumn(child: themedFeed)
-              : Padding(
-                  padding: duoContentInsetsOf(context),
-                  child: themedFeed,
-                ),
+          child: CenteredConversationColumn(
+            child: Builder(
+              builder: (context) => Padding(
+                padding: duoContentInsetsOf(context),
+                child: themedFeed,
+              ),
+            ),
+          ),
         ),
       );
     }

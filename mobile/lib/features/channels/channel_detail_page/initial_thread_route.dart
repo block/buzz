@@ -60,10 +60,6 @@ extension on _MessageList {
           if (current.isLoading || !identical(current.value, saved)) return;
         }
         opened.value = true;
-        final centered =
-            context
-                .findAncestorWidgetOfExactType<CenteredConversationColumn>() !=
-            null;
         final thread = ThreadDetailPage(
           threadHead: head,
           headFromSavedPage: channelHead == null,
@@ -75,12 +71,18 @@ extension on _MessageList {
           initialMessageId: initialMessageId,
           focusComposer: focusComposer,
         );
-        final route = centered
-            ? CenteredConversationRoute(
-                builder: (_) => CenteredConversationColumn(child: thread),
-              )
+        final replace =
+            initialThreadRouteBehavior ==
+            InitialThreadRouteBehavior.replaceCurrentRoute;
+        // A centered conversation's first page is replaced with its whole
+        // route, so Back from the thread still returns to Home.
+        final column = replace
+            ? CenteredConversationRoute.ofFirstPage(context)
+            : null;
+        final route = column != null
+            ? CenteredConversationRoute(builder: (_) => thread)
             : MaterialPageRoute<void>(builder: (_) => thread);
-        final navigator = Navigator.of(context);
+        final navigator = column?.navigator ?? Navigator.of(context);
         switch (initialThreadRouteBehavior) {
           case InitialThreadRouteBehavior.push:
             navigator.push(route);

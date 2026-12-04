@@ -103,15 +103,23 @@ class HomePage extends HookConsumerWidget {
     );
     final revealMessagesOnOpen = useRef(false);
     revealMessagesOnOpen.value = hasRail || fullWidthHome;
+    // A phone shows a chat opened from Home over it. One opened in Messages
+    // stays behind Home, including after rotating the open Duo to portrait.
+    final openedOnHome = useRef(false);
     useEffect(() {
       conversations.onOpen = () {
         if (revealMessagesOnOpen.value) selectedTab.value = MobileTab.messages;
+        openedOnHome.value = selectedTab.value == MobileTab.home;
       };
       return () => conversations.onOpen = null;
     }, [conversations]);
     final homeSelected =
         selectedTab.value == MobileTab.home && (ios || strip == null || wide);
-    final expandHome = homeSelected && (fullWidthHome || (hasRail && !wide));
+    final expandHome =
+        homeSelected &&
+        (fullWidthHome ||
+            hasRail ||
+            (!wide && conversations.selectedId != null && !openedOnHome.value));
     final showWorkspaceNavigation =
         expandHome || wide || conversations.selectedId == null;
     final phoneNavigation = strip == null && !wide && showWorkspaceNavigation;
@@ -373,17 +381,16 @@ class HomePage extends HookConsumerWidget {
         messages,
         if (!ios && strip != null && !wide)
           const SizedBox.shrink()
-        else if (fullWidthHome)
+        else
+          // Folding keeps the same wrapper, so the feed keeps its scroll.
           OverflowBox(
-            minWidth: window.width,
-            maxWidth: window.width,
+            minWidth: fullWidthHome ? window.width : null,
+            maxWidth: fullWidthHome ? window.width : null,
             child: catchUp(
               context,
               visible: homeSelected && showWorkspaceNavigation,
             ),
-          )
-        else
-          catchUp(context, visible: homeSelected && showWorkspaceNavigation),
+          ),
       ],
     );
     final bottom = mobileTabBarBottom(context);
@@ -393,13 +400,11 @@ class HomePage extends HookConsumerWidget {
       selectTab: (selected) {
         selectedTab.value = selected;
       },
-      onSearch: openSearch,
-      creationActions: creationActions,
     );
     final workspace = DuoWorkspaceScaffold(
       navigationOverflow: 100,
       navigationBuilder: (context, placement) => _NativeControlsGate(
-        builder: (_, visible) {
+        builder: (railContext, visible) {
           if (!hasRail ||
               !showWorkspaceNavigation ||
               !visible ||
@@ -416,7 +421,8 @@ class HomePage extends HookConsumerWidget {
             child: Padding(
               padding: EdgeInsets.only(
                 top: anchor.dy - strip.rect.top,
-                bottom: strip.bottomClearance + Grid.xs,
+                // The workspace gives the rail the home indicator's inset too.
+                bottom: MediaQuery.paddingOf(railContext).bottom + Grid.xs,
               ),
               child: Column(
                 children: [
@@ -529,7 +535,7 @@ class HomePage extends HookConsumerWidget {
                       final insets =
                           DuoToolbarScope.maybeOf(paneContext)?.contentInsets ??
                           EdgeInsets.zero;
-                      final footer = wide
+                      final footer = wide && !hasRail
                           ? mobileTabBarHeight + mobileTabBarBottomGap
                           : 0.0;
                       return Stack(
@@ -548,7 +554,7 @@ class HomePage extends HookConsumerWidget {
                             ),
                             child: destinations,
                           ),
-                          if (wide || phoneNavigation)
+                          if ((wide && !hasRail) || phoneNavigation)
                             Positioned(
                               left: 0,
                               right: 0,

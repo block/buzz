@@ -22,11 +22,7 @@ class _FeedCard extends HookConsumerWidget {
                     >() !=
                 null);
     void openDuoRoute(WidgetBuilder builder) {
-      Navigator.of(context).push(
-        CenteredConversationRoute(
-          builder: (ctx) => CenteredConversationColumn(child: builder(ctx)),
-        ),
-      );
+      Navigator.of(context).push(CenteredConversationRoute(builder: builder));
     }
 
     final item = ref

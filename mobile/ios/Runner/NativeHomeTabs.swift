@@ -47,20 +47,7 @@ private final class NativeHomeTabs: NSObject, FlutterPlatformView, UITabBarContr
 
   private func update(_ arguments: Any?) {
     guard let values = arguments as? [String: Any] else { return }
-    func color(_ key: String) -> UIColor? {
-      guard let bits = (values[key] as? NSNumber)?.uint32Value else { return nil }
-      return UIColor(red: CGFloat((bits >> 16) & 255) / 255, green: CGFloat((bits >> 8) & 255) / 255,
-                     blue: CGFloat(bits & 255) / 255, alpha: CGFloat(bits >> 24) / 255)
-    }
-    if let active = color("active"), let inactive = color("inactive") {
-      host.tabs.tabBar.tintColor = active
-      host.tabs.tabBar.unselectedItemTintColor = inactive
-      // The floating bar can override template tint for inactive items.
-      for (item, outline, filled) in tabImages {
-        item.image = outline.withTintColor(inactive, renderingMode: .alwaysOriginal)
-        item.selectedImage = filled.withTintColor(active, renderingMode: .alwaysOriginal)
-      }
-    }
+    applyTabColors(values, to: host.tabs.tabBar, images: tabImages)
     let name = values["selected"] as? String
     if let name, let index = names.firstIndex(of: name), host.tabs.selectedIndex != index {
       host.tabs.selectedIndex = index
@@ -73,6 +60,26 @@ private final class NativeHomeTabs: NSObject, FlutterPlatformView, UITabBarContr
 
   func view() -> UIView { host }
   deinit { channel.setMethodCallHandler(nil) }
+}
+
+/// Colors the bar from Flutter's theme, which can differ from the system's.
+private func applyTabColors(
+  _ values: [String: Any], to bar: UITabBar,
+  images: [(item: UITabBarItem, outline: UIImage, filled: UIImage)]
+) {
+  func color(_ key: String) -> UIColor? {
+    guard let bits = (values[key] as? NSNumber)?.uint32Value else { return nil }
+    return UIColor(red: CGFloat((bits >> 16) & 255) / 255, green: CGFloat((bits >> 8) & 255) / 255,
+                   blue: CGFloat(bits & 255) / 255, alpha: CGFloat(bits >> 24) / 255)
+  }
+  guard let active = color("active"), let inactive = color("inactive") else { return }
+  bar.tintColor = active
+  bar.unselectedItemTintColor = inactive
+  // The floating bar can override template tint for inactive items.
+  for (item, outline, filled) in images {
+    item.image = outline.withTintColor(inactive, renderingMode: .alwaysOriginal)
+    item.selectedImage = filled.withTintColor(active, renderingMode: .alwaysOriginal)
+  }
 }
 
 // UIKit owns the complete tab bar, including its glass, item hit targets and
@@ -126,10 +133,18 @@ private final class RailTabBarHost: UIView {
     bar.transform = CGAffineTransform(rotationAngle: .pi / 2)
     bar.tintColor = .label
     bar.unselectedItemTintColor = .secondaryLabel
+    // The open display is regular width, where items would center at a fixed width.
+    if #available(iOS 17.0, *) { bar.traitOverrides.horizontalSizeClass = .compact }
     addSubview(bar)
   }
 
   required init?(coder: NSCoder) { nil }
+
+  // Centering below needs the window's coordinates for the item's hit frame.
+  override func didMoveToWindow() {
+    super.didMoveToWindow()
+    if window != nil { setNeedsLayout() }
+  }
 
   override func layoutSubviews() {
     super.layoutSubviews()
@@ -150,6 +165,7 @@ private final class NativeRailTabs: NSObject, FlutterPlatformView, UITabBarDeleg
   private let host: RailTabBarHost
   private let channel: FlutterMethodChannel
   private let names = ["home", "messages"]
+  private var tabImages: [(item: UITabBarItem, outline: UIImage, filled: UIImage)] = []
 
   init(frame: CGRect, id: Int64, arguments: Any?, messenger: FlutterBinaryMessenger) {
     host = RailTabBarHost(frame: frame)
@@ -162,6 +178,11 @@ private final class NativeRailTabs: NSObject, FlutterPlatformView, UITabBarDeleg
       let item = UITabBarItem(title: nil, image: upright(outline), selectedImage: upright(filled))
       item.tag = index
       item.accessibilityLabel = name.capitalized
+      // The Large Content Viewer shows the item outside the rotated bar.
+      item.largeContentSizeImage = outline
+      if let outline = upright(outline), let filled = upright(filled) {
+        tabImages.append((item, outline, filled))
+      }
       return item
     }
     host.bar.delegate = self
@@ -184,9 +205,12 @@ private final class NativeRailTabs: NSObject, FlutterPlatformView, UITabBarDeleg
   }
 
   private func update(_ arguments: Any?) {
-    guard let values = arguments as? [String: Any], let name = values["selected"] as? String,
-          let index = names.firstIndex(of: name), index != host.bar.selectedItem?.tag else { return }
-    host.bar.selectedItem = host.bar.items?[index]
+    guard let values = arguments as? [String: Any] else { return }
+    applyTabColors(values, to: host.bar, images: tabImages)
+    if let name = values["selected"] as? String, let index = names.firstIndex(of: name),
+       index != host.bar.selectedItem?.tag {
+      host.bar.selectedItem = host.bar.items?[index]
+    }
   }
 
   func tabBar(_ tabBar: UITabBar, didSelect item: UITabBarItem) {

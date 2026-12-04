@@ -924,11 +924,12 @@ void main() {
     await tester.tap(reply);
     await tester.pump();
     final fade = find.byKey(const ValueKey('conversation-backdrop-fade'));
-    double opacity() => tester.widget<FadeTransition>(fade).opacity.value;
+    double opacity() => tester.widget<Opacity>(fade).opacity;
     await tester.pump(const Duration(milliseconds: 100));
     expect(opacity(), allOf(greaterThan(0), lessThan(1)));
     await tester.pump(const Duration(milliseconds: 500));
-    final chat = tester.getRect(find.byType(ChannelDetailPage));
+    final chatPage = find.byType(ChannelDetailPage);
+    final chat = tester.getRect(chatPage);
     expect(feed.width, 499);
     expect(chat.width, feed.width);
     expect(chat.center.dx, feed.center.dx);
@@ -944,7 +945,34 @@ void main() {
           .color,
       AppTheme.light().scaffoldBackgroundColor,
     );
-    Navigator.of(tester.element(find.byType(ChannelDetailPage))).pop();
+    // A thread the chat opens stays in its column, and Back returns to it.
+    Navigator.of(tester.element(chatPage)).push(
+      MaterialPageRoute<void>(builder: (_) => const Text('Follow-up thread')),
+    );
+    await tester.pumpAndSettle();
+    final followUp = find.text('Follow-up thread');
+    expect(tester.getCenter(followUp).dx, feed.center.dx);
+    expect(
+      tester
+          .getRect(
+            find.ancestor(of: followUp, matching: find.byType(Navigator)).first,
+          )
+          .width,
+      feed.width,
+    );
+    Navigator.of(tester.element(followUp)).pop();
+    await tester.pumpAndSettle();
+    expect(followUp, findsNothing);
+    expect(chatPage, findsOneWidget);
+    // Folding keeps the open chat mounted, then Back closes it to Home.
+    final chatElement = tester.element(chatPage);
+    tester.view.physicalSize = const Size(466, 678);
+    await tester.pumpAndSettle();
+    expect(tester.element(chatPage), same(chatElement));
+    tester.view.physicalSize = const Size(951, 669);
+    await tester.pumpAndSettle();
+    expect(tester.element(chatPage), same(chatElement));
+    Navigator.of(tester.element(chatPage)).pop();
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 100));
     expect(opacity(), allOf(greaterThan(0), lessThan(1)));
@@ -953,33 +981,61 @@ void main() {
     expect(find.byType(CatchUpPage), findsOneWidget);
   }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
 
-  testWidgets('Reduce Motion paints the chat backdrop immediately', (
-    tester,
-  ) async {
-    tester.platformDispatcher.accessibilityFeaturesTestValue =
-        const FakeAccessibilityFeatures(disableAnimations: true);
-    addTearDown(tester.platformDispatcher.clearAccessibilityFeaturesTestValue);
-    await tester.pumpWidget(
-      MaterialApp(
-        home: Builder(
-          builder: (context) => TextButton(
-            onPressed: () => Navigator.of(context).push(
-              CenteredConversationRoute(builder: (_) => const Text('Chat')),
+  for (final (name, features, closesAtOnce) in [
+    (
+      'disabled animations',
+      const FakeAccessibilityFeatures(disableAnimations: true),
+      true,
+    ),
+    // iOS reports Reduce Motion here, without disabling animations.
+    (
+      'iOS Reduce Motion',
+      const FakeAccessibilityFeatures(reduceMotion: true),
+      false,
+    ),
+  ]) {
+    testWidgets(
+      '$name paints the chat backdrop at once and fades it on close',
+      (tester) async {
+        tester.platformDispatcher.accessibilityFeaturesTestValue = features;
+        addTearDown(
+          tester.platformDispatcher.clearAccessibilityFeaturesTestValue,
+        );
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Builder(
+              builder: (context) => TextButton(
+                onPressed: () => Navigator.of(context).push(
+                  CenteredConversationRoute(builder: (_) => const Text('Chat')),
+                ),
+                child: const Text('Open'),
+              ),
             ),
-            child: const Text('Open'),
           ),
-        ),
-      ),
+        );
+        final fade = find.byKey(const ValueKey('conversation-backdrop-fade'));
+        double opacity() => tester.widget<Opacity>(fade).opacity;
+        await tester.tap(find.text('Open'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 16));
+        expect(find.text('Chat'), findsOneWidget);
+        expect(opacity(), 1);
+        await tester.pumpAndSettle();
+        Navigator.of(tester.element(find.text('Chat'))).pop();
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 100));
+        // Disabled animations close at once; Reduce Motion reveals Home.
+        if (closesAtOnce) {
+          expect(fade, findsNothing);
+        } else {
+          expect(opacity(), allOf(greaterThan(0), lessThan(1)));
+        }
+        await tester.pumpAndSettle();
+        expect(find.text('Chat'), findsNothing);
+      },
+      variant: TargetPlatformVariant.only(TargetPlatform.iOS),
     );
-    await tester.tap(find.text('Open'));
-    await tester.pump();
-    await tester.pump(const Duration(milliseconds: 16));
-    expect(find.text('Chat'), findsOneWidget);
-    expect(
-      find.byKey(const ValueKey('conversation-backdrop-fade')),
-      findsNothing,
-    );
-  });
+  }
 
   testWidgets('Reply and emoji actions share a height and an eight-point gap', (
     tester,

@@ -15,21 +15,16 @@ const _nativeTabWidth = 192.0;
 const _navigationWidth = _nativeTabWidth - 40;
 
 /// Home and Messages tabs for the bottom bar or Duo rail.
-class MessagesNavigationBar extends HookWidget {
+class MessagesNavigationBar extends StatelessWidget {
   const MessagesNavigationBar({
     super.key,
-    required this.onSearch,
     required this.selectedTab,
     required this.selectTab,
-    required this.creationActions,
     this.axis = Axis.horizontal,
   });
   final MobileTab selectedTab;
   final ValueChanged<MobileTab> selectTab;
   final Axis axis;
-  final VoidCallback onSearch;
-  final List<({String label, String symbol, VoidCallback? onPressed})>
-  creationActions;
 
   @override
   Widget build(BuildContext context) {
