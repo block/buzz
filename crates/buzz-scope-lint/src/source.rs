@@ -15,7 +15,8 @@
 //! The text argument of a `sqlx` query call is SQL as a whole when the walk
 //! can resolve it to static text: a literal, an `include_str!` file, a
 //! `concat!` of literals, a `const` or `static` of one of those (when every
-//! const or static with its name is), a `let` that is not `mut` of one of
+//! const or static with its name is, and no `use … as` gives an item that
+//! name), a `let` that is not `mut` of one of
 //! those, or an `if` or `match` whose branches are all one of those (or
 //! `return`). The walk still visits the argument, so a query run inside it
 //! is found too. Any other argument
@@ -240,7 +241,8 @@ struct Walker {
     consts: Vec<(String, Site)>,
     /// Consts and statics whose text is static (see [`Walker::constant`]).
     resolved: BTreeSet<String>,
-    /// Consts and statics whose text is not.
+    /// Consts and statics whose text is not, and names a `use … as …`
+    /// gives an item: the lint does not follow a rename to its declaration.
     opaque: BTreeSet<String>,
     /// Names a `sqlx` query call sends that are not bound in the function,
     /// with the dynamic site each is unless it names a resolved const.
@@ -788,6 +790,11 @@ impl<'ast> Visit<'ast> for Walker {
         self.function(&item.sig, &item.block, |walker| {
             visit::visit_item_fn(walker, item)
         });
+    }
+
+    fn visit_use_rename(&mut self, rename: &'ast syn::UseRename) {
+        self.opaque.insert(rename.rename.to_string());
+        visit::visit_use_rename(self, rename);
     }
 
     fn visit_item_static(&mut self, item: &'ast syn::ItemStatic) {
@@ -1577,6 +1584,34 @@ mod tests {
                 (15, "SELECT 5".to_owned()),
             ]
         );
+    }
+
+    #[test]
+    fn a_renamed_import_is_not_resolved_by_its_new_name() {
+        let tree = Tree::new(
+            "rename",
+            &[
+                (
+                    "src/lib.rs",
+                    "mod a;\nmod b;\nuse a::BATCH as SQL;\nfn f() { let _ = sqlx::raw_sql(SQL); }\n",
+                ),
+                (
+                    "src/a.rs",
+                    "pub const BATCH: &str = include_str!(\"batch.sql\");\n",
+                ),
+                ("src/b.rs", "const SQL: &str = \"SELECT 1\";\n"),
+                ("src/batch.sql", "SET LOCAL lock_timeout = '1s'; DELETE FROM events"),
+            ],
+        );
+        let scan = tree.scan();
+        assert!(scan.errors.is_empty(), "{:?}", scan.errors);
+        let sites: Vec<(usize, &SiteKind)> = scan
+            .sites
+            .iter()
+            .filter(|site| site.file.ends_with("lib.rs"))
+            .map(|site| (site.line, &site.kind))
+            .collect();
+        assert_eq!(sites, [(4, &SiteKind::Dynamic(UNRESOLVED))]);
     }
 
     #[test]
