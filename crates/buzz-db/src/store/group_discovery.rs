@@ -40,6 +40,7 @@ pub struct ChannelMissingDiscovery {
 //
 // Expands to the probe as a string literal, with the kinds array and relay
 // pubkey as the given bind parameters, so each query stays static SQL.
+// scope-lint: manual: probe reads events with e.community_id = ch.community_id (outer row is filtered)
 macro_rules! missing_kind_probe {
     ($kinds:literal, $relay:literal, $also:literal) => {
         concat!(
@@ -64,6 +65,7 @@ macro_rules! missing_kind_probe {
     };
 }
 
+// scope-lint: manual: channels ch.community_id = $1; probe joins events on ch.community_id
 const CHANNEL_MISSING_DISCOVERY_SQL: &str = concat!(
     "SELECT EXISTS (
         SELECT 1 FROM channels ch
@@ -73,6 +75,7 @@ const CHANNEL_MISSING_DISCOVERY_SQL: &str = concat!(
     "))"
 );
 
+// scope-lint: fleet: relay maintenance scan over channels of every active community
 const LIST_CHANNELS_MISSING_DISCOVERY_SQL: &str = concat!(
     "SELECT ch.community_id, community.host, ch.id, ch.created_at
      FROM channels ch
