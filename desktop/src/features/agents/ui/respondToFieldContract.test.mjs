@@ -23,8 +23,9 @@ for (const label of ["Only me (default)", "Selected people", "Anyone"]) {
 test("native and persona controls share one option list", () => {
   assert.match(
     respondToFieldSource,
-    /<select[\s\S]*RESPOND_TO_OPTIONS\.map\(\(option\) => \([\s\S]*<option/,
+    /<select[\s\S]*respondToOptions\.map\(\(option\) => \([\s\S]*<option/,
   );
+  assert.match(respondToFieldSource, /options=\{respondToOptions\}/);
 });
 
 test("every shared-access mode renders a persistent warning", () => {

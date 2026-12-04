@@ -5,7 +5,7 @@ import { cn } from "@/shared/lib/cn";
 import { EnvVarsEditor, type EnvVarsValue } from "./EnvVarsEditor";
 import {
   CreateAgentRespondToField,
-  OWNER_ONLY_ACCESS_DISABLED_REASON,
+  effectiveRespondToMode,
 } from "./RespondToField";
 import type { PersonaBehaviorDraft } from "./personaBehaviorDraft";
 import {
@@ -95,9 +95,10 @@ export function PersonaAdvancedFields({
   selectedRuntime?: AcpRuntimeCatalogEntry;
 }) {
   const { data: agentAccessOwnerOnly = false } = useAgentAccessOwnerOnlyQuery();
-  const respondToMode = agentAccessOwnerOnly
-    ? "owner-only"
-    : (behaviorDraft.respondTo ?? "owner-only");
+  const respondToMode = effectiveRespondToMode(
+    behaviorDraft.respondTo ?? "owner-only",
+    agentAccessOwnerOnly,
+  );
 
   // Numeric tuning descriptors — gate on catalog status so that loading/error
   // never collapses to "no controls": keys stay visible as generic rows.
@@ -142,11 +143,9 @@ export function PersonaAdvancedFields({
   return (
     <div className="space-y-5 pt-2">
       <CreateAgentRespondToField
-        allowlist={agentAccessOwnerOnly ? [] : behaviorDraft.respondToAllowlist}
-        disabled={disabled || agentAccessOwnerOnly}
-        disabledReason={
-          agentAccessOwnerOnly ? OWNER_ONLY_ACCESS_DISABLED_REASON : undefined
-        }
+        allowlist={behaviorDraft.respondToAllowlist}
+        anyoneLocked={agentAccessOwnerOnly}
+        disabled={disabled}
         mode={respondToMode}
         onAllowlistChange={(allowlist) =>
           onBehaviorDraftChange({

@@ -34,11 +34,25 @@ fn access_policy_change_requires_runtime_refresh_for_effective_gate_changes() {
         &[],
         true,
     ));
-    assert!(!managed_agent_access_policy_changed(
+    assert!(managed_agent_access_policy_changed(
         RespondTo::Allowlist,
         &allowlist_a,
         RespondTo::Allowlist,
         &allowlist_b,
+        true,
+    ));
+    assert!(managed_agent_access_policy_changed(
+        RespondTo::OwnerOnly,
+        &[],
+        RespondTo::Allowlist,
+        &allowlist_a,
+        true,
+    ));
+    assert!(!managed_agent_access_policy_changed(
+        RespondTo::OwnerOnly,
+        &[],
+        RespondTo::Anyone,
+        &[],
         true,
     ));
 }

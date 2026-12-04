@@ -79,7 +79,7 @@ async function pickDropdownOption(
 }
 
 test.describe("agent definition dialog", () => {
-  test("owner-only-access build shows disabled agent access with an explanation", async ({
+  test("owner-only-access build locks Anyone but allows Selected people", async ({
     page,
   }) => {
     await installMockBridge(page, {
@@ -94,18 +94,28 @@ test.describe("agent definition dialog", () => {
     await dialog.getByRole("button", { name: "Advanced", exact: true }).click();
 
     await expect(dialog.getByTestId("agent-respond-to")).toBeVisible();
-    await expect(dialog.locator("#agent-respond-to")).toBeDisabled();
+    await expect(dialog.locator("#agent-respond-to")).toBeEnabled();
     await expect(dialog.locator("#agent-respond-to")).toContainText(
       "Only me (default)",
     );
     await expect(
       dialog.getByTestId("agent-respond-to-disabled-reason"),
-    ).toHaveText("This build disallows changing this setting.");
+    ).toHaveText(
+      "This build does not allow Anyone. Choose Only me or Selected people.",
+    );
+    await dialog.locator("#agent-respond-to").click();
+    await expect(
+      page.getByRole("menuitemradio", { name: "Anyone" }),
+    ).toBeDisabled();
+    await page.getByRole("menuitemradio", { name: "Selected people" }).click();
+    await expect(dialog.locator("#agent-respond-to")).toContainText(
+      "Selected people",
+    );
   });
 });
 
 test.describe("edit agent dialog", () => {
-  test("owner-only-access build shows a disabled owner-only access control with an explanation", async ({
+  test("owner-only-access build shows a stored Anyone as Only me and locks Anyone", async ({
     page,
   }) => {
     await installMockBridge(page, {
@@ -126,13 +136,19 @@ test.describe("edit agent dialog", () => {
 
     const accessControl = page.getByTestId("agent-respond-to");
     await expect(accessControl).toBeVisible();
-    await expect(page.locator("#agent-respond-to")).toBeDisabled();
+    await expect(page.locator("#agent-respond-to")).toBeEnabled();
     await expect(page.locator("#agent-respond-to")).toContainText(
       "Only me (default)",
     );
     await expect(
       page.getByTestId("agent-respond-to-disabled-reason"),
-    ).toHaveText("This build disallows changing this setting.");
+    ).toHaveText(
+      "This build does not allow Anyone. Choose Only me or Selected people.",
+    );
+    await page.locator("#agent-respond-to").click();
+    await expect(
+      page.getByRole("menuitemradio", { name: "Anyone" }),
+    ).toBeDisabled();
   });
 
   test("OSS build keeps the managed-agent access control", async ({ page }) => {

@@ -3,24 +3,26 @@
 //! ## What this build capability guarantees, and what it does not
 //!
 //! `BUZZ_BUILD_AGENT_ACCESS_OWNER_ONLY` marks a build whose managed agents may
-//! answer only their owner. Enforcement is applied at the two boundaries where
-//! Desktop hands access to something that runs the agent, and nowhere else. The
-//! stored record and its relay-advertised access fields are left untouched, so
-//! the same profile keeps its user-chosen access when it is opened in an OSS
-//! build.
+//! never be opened to anyone. They answer their owner by default, and an owner
+//! may explicitly widen an agent to a selected allowlist of pubkeys; the
+//! `anyone` mode is unavailable. Enforcement is applied at the two boundaries
+//! where Desktop hands access to something that runs the agent, and nowhere
+//! else. The stored record and its relay-advertised access fields are left
+//! untouched, so the same profile keeps its user-chosen access when it is
+//! opened in an OSS build.
 //!
 //! Enforced:
 //!
-//! - **Local spawn.** [`build_respond_to_env_with_policy`] clamps
-//!   `BUZZ_ACP_RESPOND_TO` to `owner-only` and pins the independent
-//!   `BUZZ_ACP_ALLOWED_RESPOND_TO=owner-only` guard on every start, whatever
-//!   the record says.
+//! - **Local spawn.** [`build_respond_to_env_with_policy`] clamps a stored
+//!   `anyone` to `owner-only` in `BUZZ_ACP_RESPOND_TO` and pins the
+//!   independent `BUZZ_ACP_ALLOWED_RESPOND_TO=owner-only,allowlist` guard on
+//!   every start, whatever the record says.
 //! - **Provider deployment, including upgrades.**
-//!   [`projected_access_with_policy`] projects owner-only into every payload.
-//!   Workspace apply redeploys each existing provider agent before the marked
-//!   build renders community UI. A failed redeploy fails the apply, so Desktop
-//!   does not present the locked owner-only control as applied while the remote
-//!   deployment may still use a wider policy.
+//!   [`projected_access_with_policy`] projects the same clamp into every
+//!   payload. Workspace apply redeploys each existing provider agent before
+//!   the marked build renders community UI. A failed redeploy fails the apply,
+//!   so Desktop does not present the clamped access as applied while the
+//!   remote deployment may still use a wider policy.
 //!
 //! ## "owner-only" is owner plus verified same-owner sibling agents
 //!
@@ -61,11 +63,22 @@ pub(crate) fn projected_access_with_policy(
     record: &ManagedAgentRecord,
     owner_only_access: bool,
 ) -> (RespondTo, Vec<String>) {
-    if owner_only_with_policy(owner_only_access) {
+    if owner_only_with_policy(owner_only_access) && record.respond_to != RespondTo::Allowlist {
         (RespondTo::OwnerOnly, Vec::new())
     } else {
         (record.respond_to, record.respond_to_allowlist.clone())
     }
+}
+
+/// Modes `buzz-acp` may run with under the given build policy, as the
+/// comma-separated `BUZZ_ACP_ALLOWED_RESPOND_TO` value. `None` means
+/// unrestricted.
+pub(crate) fn allowed_respond_to_with_policy(owner_only_access: bool) -> Option<String> {
+    owner_only_with_policy(owner_only_access).then(|| {
+        [RespondTo::OwnerOnly, RespondTo::Allowlist]
+            .map(RespondTo::as_str)
+            .join(",")
+    })
 }
 
 /// Build the inbound-author access environment for a launched agent. The
@@ -86,11 +99,8 @@ pub(crate) fn build_respond_to_env_with_policy(
 
     let mut set = vec![("BUZZ_ACP_RESPOND_TO", respond_to.as_str().to_string())];
     let mut remove = Vec::new();
-    if enforced_owner_only {
-        set.push((
-            "BUZZ_ACP_ALLOWED_RESPOND_TO",
-            RespondTo::OwnerOnly.as_str().to_string(),
-        ));
+    if let Some(allowed) = allowed_respond_to_with_policy(enforced_owner_only) {
+        set.push(("BUZZ_ACP_ALLOWED_RESPOND_TO", allowed));
     } else {
         remove.push("BUZZ_ACP_ALLOWED_RESPOND_TO");
     }
@@ -171,7 +181,7 @@ mod tests {
                 gate_set
                     .get("BUZZ_ACP_ALLOWED_RESPOND_TO")
                     .map(String::as_str),
-                Some("owner-only"),
+                Some("owner-only,allowlist"),
                 "owner-only runtime env omitted the {label} agent guard",
             );
 
@@ -186,5 +196,30 @@ mod tests {
                 "owner-only provider payload retained {label} agent allowlist",
             );
         }
+    }
+
+    #[test]
+    fn owner_only_access_enforcement_keeps_owner_selected_allowlist() {
+        let mut record = record(BackendKind::Local);
+        record.respond_to = RespondTo::Allowlist;
+
+        let (gate_set, gate_remove) =
+            build_respond_to_env_with_policy(&record, Some("owner"), true).unwrap();
+        let gate_set: std::collections::HashMap<_, _> = gate_set.into_iter().collect();
+        assert_eq!(
+            gate_set.get("BUZZ_ACP_RESPOND_TO").map(String::as_str),
+            Some("allowlist"),
+        );
+        assert_eq!(
+            gate_set
+                .get("BUZZ_ACP_RESPOND_TO_ALLOWLIST")
+                .map(String::as_str),
+            Some("a".repeat(64).as_str()),
+        );
+        assert!(!gate_remove.contains(&"BUZZ_ACP_RESPOND_TO_ALLOWLIST"));
+        assert_eq!(
+            projected_access_with_policy(&record, true),
+            (RespondTo::Allowlist, vec!["a".repeat(64)]),
+        );
     }
 }
