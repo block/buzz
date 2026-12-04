@@ -1170,7 +1170,7 @@ pub async fn lock_group_state_snapshot(
 
 /// Partial update for channel metadata. Every field is `None` to leave the
 /// column unchanged.
-#[derive(Default)]
+#[derive(Default, PartialEq)]
 pub struct ChannelUpdate {
     /// New channel name, or `None` to leave unchanged.
     pub name: Option<String>,
@@ -1879,6 +1879,14 @@ pub(crate) async fn apply_channel_metadata_event(
     match (locked.archived(), edit.archived) {
         (true, Some(false)) | (false, None | Some(true)) => {}
         (true, None) if edit.operator_rename && locked.listed() => {}
+        (true, None)
+            if edit.topic.is_none()
+                && edit.purpose.is_none()
+                && edit.columns
+                    == (ChannelUpdate {
+                        official: Some(false),
+                        ..Default::default()
+                    }) => {}
         (true, _) => return Err(DbError::AccessDenied("channel is archived".to_string())),
         (false, Some(false)) => {
             return Err(DbError::AccessDenied("channel is not archived".to_string()));

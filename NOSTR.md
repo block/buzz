@@ -290,7 +290,8 @@ lock and reads the committed role and grants. If a roster change takes the
 lock first, the edit sees the change once it commits. If the edit takes the
 lock first, the roster change waits for the edit to finish. `true` needs a
 channel the event leaves open, listed and unarchived; either value needs it
-open. kind:39000 carries the NIP-32 labels
+open. An Official-only `false` edit may clear the designation while the
+channel is archived. kind:39000 carries the NIP-32 labels
 `["L", "buzz.community"]` and `["l", "official", "buzz.community"]` only while
 the channel is official, open, listed and unarchived. Designation joins nobody
 and changes no access, posting rights or notifications; each change is
