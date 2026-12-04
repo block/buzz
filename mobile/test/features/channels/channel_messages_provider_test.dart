@@ -1683,18 +1683,41 @@ void main() {
 
     final first = notifier.loadEventsById([target]);
     final second = notifier.loadEventsById([target]);
+    final third = notifier.loadEventsById([target]);
     await _pumpEventQueue();
     expect(idReads(), 1);
-    // The first read may have used up its deadline before the second
-    // page joined it, so the second reads again on its own deadline.
+    // The first read may have used up its deadline before the others
+    // joined it, so each reads again once, on its own deadline, rather than
+    // joining another read that may share the fate.
     relaySession.failTargetHistory(Exception('timed out'));
     await expectLater(first, throwsException);
     await _pumpEventQueue();
-    expect(idReads(), 2);
+    expect(idReads(), 3);
+    relaySession.failTargetHistory(Exception('timed out'));
+    await expectLater(second, throwsException);
+    // The failed read leaves the third's read registered, so a new page
+    // joins it rather than sending a fourth.
+    final fourth = notifier.loadEventsById([target]);
+    await _pumpEventQueue();
+    expect(idReads(), 3);
     relaySession.completeTargetHistory([_event(id: target, createdAt: 10)]);
-    await second;
+    await Future.wait([third, fourth]);
     expect(notifier.isDetachedTarget(target), isTrue);
-    expect(idReads(), 2);
+    expect(idReads(), 3);
+
+    // A finished read is not joined: a target it did not return is read
+    // afresh on the next open.
+    final missing = _paddedId('a20');
+    final lost = notifier.loadEventsById([missing]);
+    await _pumpEventQueue();
+    relaySession.completeTargetHistory(const []);
+    await lost;
+    final reopen = notifier.loadEventsById([missing]);
+    await _pumpEventQueue();
+    expect(idReads(), 5);
+    relaySession.completeTargetHistory([_event(id: missing, createdAt: 20)]);
+    await reopen;
+    expect(notifier.isDetachedTarget(missing), isTrue);
   });
 
   test(

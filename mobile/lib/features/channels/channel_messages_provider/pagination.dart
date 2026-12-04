@@ -40,38 +40,37 @@ extension _ChannelHistoryPagination on ChannelMessagesNotifier {
   }
 
   /// Reads targets [ids], joining a read already in flight for any of them.
-  /// If a joined read fails, its deadline may have run out before this call
-  /// joined, so the targets still held and missing are read once more.
-  Future<void> _readDeepLinkEvents(Set<String> ids, {bool retry = true}) async {
+  Future<void> _readDeepLinkEvents(Set<String> ids) async {
     final joined = ids.where(_deepLinkReads.containsKey).toSet();
     final shared = {for (final id in joined) _deepLinkReads[id]!};
     final own = ids.difference(joined);
-    Future<void>? ownRead;
-    if (own.isNotEmpty) {
-      late final Future<void> read;
-      read = _pinDeepLinkEvents(own).whenComplete(
-        () => _deepLinkReads.removeWhere((_, value) => identical(value, read)),
-      );
-      _deepLinkReads.addAll({for (final id in own) id: read});
-      ownRead = read;
-    }
     var sharedFailed = false;
     await Future.wait([
-      ?ownRead,
+      if (own.isNotEmpty) _startDeepLinkRead(own),
       for (final read in shared)
         read.catchError((Object _) {
           sharedFailed = true;
         }),
     ]);
-    if (!retry || !sharedFailed || !_summaryMounted || _accessDenial != null) {
-      return;
-    }
+    if (!sharedFailed || !_summaryMounted || _accessDenial != null) return;
+    // A joined read's deadline may have started before this call joined, so
+    // read the targets still held and missing once more, on its own.
     final missing = {
       for (final id in joined)
         if (_deepLinkHolds.containsKey(id) && !_deepLinkEvents.containsKey(id))
           id,
     };
-    if (missing.isNotEmpty) await _readDeepLinkEvents(missing, retry: false);
+    if (missing.isNotEmpty) await _startDeepLinkRead(missing);
+  }
+
+  /// Starts one read of [ids] that later callers can join until it ends.
+  Future<void> _startDeepLinkRead(Set<String> ids) {
+    late final Future<void> read;
+    read = _pinDeepLinkEvents(ids).whenComplete(
+      () => _deepLinkReads.removeWhere((_, value) => identical(value, read)),
+    );
+    _deepLinkReads.addAll({for (final id in ids) id: read});
+    return read;
   }
 
   /// Reads targets [ids] by ID and pins those still held, publishing once.

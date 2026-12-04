@@ -129,6 +129,78 @@ void main() {
     expect(find.text('newer hit'), findsOneWidget);
     expect(idReads(), 2);
   });
+
+  testWidgets('other opens read a target at once, and a reopen that joined '
+      'a read that timed out offline still lands on it', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final prefs = await SharedPreferences.getInstance();
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final relay = FakeRelay();
+    final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    NostrEvent message(String text, int createdAt) => relay.sign(
+      kind: EventKind.streamMessage,
+      content: text,
+      createdAt: createdAt,
+      tags: [
+        ['h', _channelId],
+      ],
+    );
+    final oldHit = message('old hit', now - 9000);
+    final recentHit = message('recent hit', now - 30);
+    relay.seed([
+      oldHit,
+      for (var i = 0; i < 60; i++) message('filler $i', now - 7000 + i * 100),
+      recentHit,
+    ]);
+    int idReads() => relay.reqs
+        .where(
+          (req) => req
+              .skip(2)
+              .cast<Map<String, dynamic>>()
+              .any((filter) => filter.containsKey('ids')),
+        )
+        .length;
+    Future<void> show(Widget page) => tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          ...relay.overrides,
+          savedPrefsProvider.overrideWithValue(prefs),
+          appLifecycleProvider.overrideWith(_Resumed.new),
+        ],
+        child: MaterialApp(theme: AppTheme.light(), home: page),
+      ),
+    );
+    var opens = 0;
+    // An Activity, push or link open: no wait for the window.
+    Widget open(NostrEvent event) => ChannelDetailPage(
+      key: ValueKey(opens++),
+      channel: _channel,
+      initialMessageId: event.id,
+    );
+
+    await show(open(recentHit));
+    await tester.pumpAndSettle();
+    expect(find.text('recent hit'), findsOneWidget);
+    expect(idReads(), 1, reason: 'a cold open reads its target at once');
+
+    // Offline: the first open's read is held, its page closes, and a
+    // reopen 7 s later joins that read just before it times out.
+    final authenticated = relay.holdAuth();
+    relay.drop();
+    await tester.pump(const Duration(seconds: 2));
+    await show(open(oldHit));
+    await tester.pump(const Duration(seconds: 1));
+    await show(const SizedBox.shrink());
+    await tester.pump(const Duration(seconds: 6));
+    await show(open(oldHit));
+    await tester.pump(const Duration(seconds: 3));
+    authenticated.complete();
+    await tester.pumpAndSettle();
+    expect(find.text('old hit'), findsOneWidget);
+    expect(idReads(), 2);
+  });
 }
 
 class _Resumed extends AppLifecycleNotifier {
