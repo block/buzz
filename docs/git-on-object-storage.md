@@ -110,6 +110,12 @@ longer apply to the code.
 
 ## System Model
 
+This section and §Protocol describe the **legacy protocol**: the pointer CAS
+is the commit point. Relays that predate governed lands still run it. A
+current relay commits every push and default-branch change in Postgres
+instead, and the pointer is a cache of that commit (§Governed lands). The
+theorems hold of both, with "pointer" read as "the row" for a land.
+
 A **repository** `R` has the following state in the object store:
 
 - A set `P_R` of **pack objects**. Each is *content-addressed* (its key is a
@@ -137,7 +143,8 @@ Two operations act on `R`:
 - **Push(R, Δ)** — receive-pack. Δ is a set of requested ref updates
   `refname ↦ (old_id, new_id)`.
 
-**The manifest pointer is the sole source of truth.** In Buzz, a successful
+**Under the legacy protocol, the manifest pointer is the sole source of
+truth.** In Buzz, a successful
 push may also publish a relay event (kind:30618) so subscribers learn refs moved.
 That event is a *derived notification*, never the commit point: a push has
 happened iff `M_R` was CAS-swapped (A3), regardless of whether — or when — any
@@ -178,19 +185,25 @@ HTTP API.
   manage grant capped by an owner who is one. The channel must not be
   archived. Relay admission and the signer's and recorded owner's bans apply.
 - Authorization is judged **at commit**, under the land's locks, in the same
-  transaction that moves the pointer and writes the receipt. A membership
-  removal, rebind, archive, grant expiry or revocation that commits first
-  refuses the change. The shared serving-write lease separately fences
-  community deletion through the write.
+  transaction that moves the repository row and writes the receipt. A
+  membership removal, rebind, archive or grant revocation is a write: one
+  that commits first refuses the change, and one that commits later waits
+  for it. Grant expiry writes nothing. It is a deadline, which the swap
+  compares with the database clock after it locks the row
+  (`git_land::swap`), so a change whose authority has expired by then is
+  refused. The shared serving-write lease separately fences community
+  deletion through the write.
 
 GET returns `{branch, head, manifest}`. POST accepts only
 `{branch, expected_manifest}` (maximum 4096 bytes) and returns the same snapshot
-plus `changed`. The caller's digest must match the loaded pointer. A changed
-manifest records the prior digest as its parent, then commits with that pointer's
-observed ETag. Even a no-op checks the ETag. A concurrent push or default change
+plus `changed`. The caller's digest must match the committed manifest. A
+changed manifest records the prior digest as its parent and lands by swapping
+the row from that digest. Even a no-op lands, so a stale digest or a lost
+admin role is refused and receipted. A concurrent push or default change
 returns 409 instead of silently reloading and overwriting it.
 
-The pointer CAS is the commit point. Notification failure after commit returns
+The land's commit is the commit point; the pointer is then advanced as a
+cache. Notification failure after commit returns
 an explicit error, not a rollback claim. The CLI sends POST once, with redirects
 disabled. Ambiguous delivery (including server errors or a lost response) is
 non-retryable `delivery_unknown` and retains the original expected digest. Read
@@ -249,12 +262,15 @@ A3 is the single load-bearing backend assumption. It replaces the POSIX
 `rename()` atomicity that reftable relies on. See §Conformance for how a backend
 is *admitted* against it.
 
-**Governed lands.** A governed relay moves the commit point from the pointer
-to the repository's Postgres row (`git_repo_names.manifest`), which a
-conditional `UPDATE` swaps in the transaction that reads the authority, decides
-the push and writes its receipt (`docs/spec/GitGovernanceLand.tla`, protocol
-"row"). There the row plays the part A3 gives the pointer: at most one swap
-predicated on the same manifest commits. The pointer becomes a cache written
+**Governed lands.** A current relay moves the commit point from the pointer
+to the repository's Postgres row (`git_repo_names.manifest`), for every
+repository, governed or not. A conditional `UPDATE` swaps the row in the
+transaction that reads the authority, decides the push and writes its receipt
+(`api/git/land.rs`; `docs/spec/GitGovernanceLand.tla`, protocol "row"). There
+the row plays the part A3 gives the pointer: at most one swap predicated on
+the same manifest commits. Packs and the manifest are still written to the
+object store first (§Push steps 4–6), content-addressed and inert until the
+row names them. Only the pointer changes role: it becomes a cache written
 after commit, still by CAS. Each manifest names its parent, so a reader tells a
 cache one land behind (advanced on the next read or write) from a pointer
 written outside the land, on which writes are refused. A3 still governs the
@@ -265,6 +281,24 @@ change that was not published.
 `MCGitGovernanceLand.tla` checks that the row protocol refines `GitRefDB.tla`
 with the commit as the linearization point, so the theorems below hold of a
 governed land with "pointer" read as "the row".
+
+**Rollout: drain legacy writers.** A relay that predates governed lands
+writes the pointer without touching the row. Drain every such relay before
+any current relay takes writes; legacy and current writers must not serve
+the same community at once. A legacy write that gets through anyway shows up
+as a pointer whose manifest the row never committed. For an ungoverned
+repository, a manifest built directly on the row's manifest is adopted: the
+row moves to it on the next read or write. Anything else, and any such
+write to a governed repository, refuses further writes with 409 ("repository
+state was changed outside this relay's commit point"), while reads keep
+serving the row's committed manifest. No command repairs that state yet. An
+operator must decide which manifest is correct, then set the pointer or the
+row to it by hand.
+
+The startup conformance probe (§Conformance) still admits the configured
+backend's pointer CAS (A3) empirically. It is a deployment gate, not a
+proof. Checks, receipts and their audit scope are described in
+[git-governance.md](git-governance.md).
 
 ## Protocol
 
