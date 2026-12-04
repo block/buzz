@@ -156,7 +156,9 @@ error, for example `only members can add people in this channel` for an add.
 The add refusal is the same whether or not the person named has a row.
 
 Only an owner or admin grants it, with kind:9000 `["role", "writer"]`, and only
-an owner or admin changes a writer's role or removes it. Nobody gets it by
+an owner or admin changes a writer's role. An owner or admin can remove a
+writer, as can a member who owns the writer agent, the same as for any agent
+they own; a writer can leave. Nobody gets it by
 joining: `join_role` cannot be `writer` (kind:9002 refuses it), and a
 self-add that asks for `writer` is refused. A member who becomes a writer loses
 read access at once: the relay drops the member's cached access and closes its
