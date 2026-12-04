@@ -701,20 +701,25 @@ const UNLISTED_EXTENSION: &str = "buzz-unlisted-channels";
 /// ignores `unlisted`, so an open channel would end up listed. Call it before
 /// anything is written.
 async fn require_unlisted_support(client: &BuzzClient) -> Result<(), CliError> {
-    let raw = client.get_public("/info").await?;
-    let info: serde_json::Value = serde_json::from_str(&raw)
-        .map_err(|e| CliError::Other(format!("invalid NIP-11 response: {e}")))?;
-    let supported = info
-        .get("supported_extensions")
-        .and_then(|v| v.as_array())
-        .is_some_and(|exts| exts.iter().any(|e| e.as_str() == Some(UNLISTED_EXTENSION)));
-    if supported {
+    if relay_supports_extension(client, UNLISTED_EXTENSION).await? {
         Ok(())
     } else {
         Err(CliError::Other(format!(
             "this relay does not support unlisted channels (missing \"{UNLISTED_EXTENSION}\" in supported_extensions); it would ignore --unlisted and list the channel"
         )))
     }
+}
+
+const OFFICIAL_EXTENSION: &str = "buzz-official-channels";
+
+async fn relay_supports_extension(client: &BuzzClient, extension: &str) -> Result<bool, CliError> {
+    let raw = client.get_public("/info").await?;
+    let info: serde_json::Value = serde_json::from_str(&raw)
+        .map_err(|e| CliError::Other(format!("invalid NIP-11 response: {e}")))?;
+    Ok(info
+        .get("supported_extensions")
+        .and_then(|v| v.as_array())
+        .is_some_and(|exts| exts.iter().any(|e| e.as_str() == Some(extension))))
 }
 
 pub async fn cmd_create_channel(
@@ -1671,6 +1676,7 @@ fn validate_ttl_seconds(secs: i64) -> Result<i32, CliError> {
         .map_err(|_| CliError::Usage(format!("--ttl is too large (max {} seconds)", i32::MAX)))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn validate_update_channel_fields(
     name: Option<&str>,
     description: Option<&str>,
@@ -1679,6 +1685,7 @@ fn validate_update_channel_fields(
     join_role: Option<buzz_sdk::ChannelJoinRole>,
     unlisted: Option<bool>,
     auto_join: Option<bool>,
+    official: Option<bool>,
 ) -> Result<(), CliError> {
     if name.is_none()
         && description.is_none()
@@ -1687,9 +1694,10 @@ fn validate_update_channel_fields(
         && join_role.is_none()
         && unlisted.is_none()
         && auto_join.is_none()
+        && official.is_none()
     {
         return Err(CliError::Usage(
-            "at least one field required (--name, --description, --visibility, --ttl, --no-ttl, --join-role, --unlisted, --auto-join)"
+            "at least one field required (--name, --description, --visibility, --ttl, --no-ttl, --join-role, --unlisted, --auto-join, --official)"
                 .into(),
         ));
     }
@@ -1708,6 +1716,7 @@ pub async fn cmd_update_channel(
     join_role: Option<buzz_sdk::ChannelJoinRole>,
     unlisted: Option<bool>,
     auto_join: Option<bool>,
+    official: Option<bool>,
 ) -> Result<(), CliError> {
     // Outer Option: None leaves TTL unchanged. Inner: Some(secs) sets it,
     // None (from --no-ttl) clears it, making the channel permanent.
@@ -1725,6 +1734,7 @@ pub async fn cmd_update_channel(
         join_role,
         unlisted,
         auto_join,
+        official,
     )?;
     let channel_uuid = parse_uuid(channel_id)?;
     // `--unlisted false` needs no check: a relay without the extension lists
@@ -1733,7 +1743,13 @@ pub async fn cmd_update_channel(
         require_unlisted_support(client).await?;
     }
 
-    let builder = buzz_sdk::build_update_channel(
+    if official.is_some() && !relay_supports_extension(client, OFFICIAL_EXTENSION).await? {
+        return Err(CliError::Other(format!(
+            "this relay does not support Official channels (missing \"{OFFICIAL_EXTENSION}\" in supported_extensions)"
+        )));
+    }
+
+    let builder = buzz_sdk::build_update_channel_with_official(
         channel_uuid,
         name,
         description,
@@ -1742,6 +1758,7 @@ pub async fn cmd_update_channel(
         join_role,
         unlisted,
         auto_join,
+        official,
     )
     .map_err(|e| CliError::Other(format!("build_update_channel failed: {e}")))?;
 
@@ -2295,6 +2312,7 @@ pub async fn dispatch(
             join_role,
             unlisted,
             auto_join,
+            official,
         } => {
             let visibility = visibility.as_ref().map(|v| v.to_string());
             cmd_update_channel(
@@ -2308,6 +2326,7 @@ pub async fn dispatch(
                 join_role.map(Into::into),
                 unlisted,
                 auto_join,
+                official,
             )
             .await
         }
@@ -2655,7 +2674,7 @@ mod tests {
 
     #[test]
     fn update_channel_fields_rejects_empty_update() {
-        let result = validate_update_channel_fields(None, None, None, None, None, None, None);
+        let result = validate_update_channel_fields(None, None, None, None, None, None, None, None);
         assert!(matches!(result, Err(CliError::Usage(_))));
         let msg = result.unwrap_err().to_string();
         assert!(msg.contains("at least one field required"));
@@ -2665,7 +2684,7 @@ mod tests {
     #[test]
     fn update_channel_fields_accepts_visibility_only_update() {
         let result =
-            validate_update_channel_fields(None, None, Some("open"), None, None, None, None);
+            validate_update_channel_fields(None, None, Some("open"), None, None, None, None, None);
         assert!(result.is_ok(), "visibility-only update should be accepted");
     }
 
@@ -5357,6 +5376,7 @@ mod unlisted_support_tests {
             None,
             Some(true),
             None,
+            None,
         )
         .await
         .unwrap_err();
@@ -5384,6 +5404,7 @@ mod unlisted_support_tests {
             None,
             Some(true),
             None,
+            None,
         )
         .await
         .unwrap();
@@ -5391,6 +5412,43 @@ mod unlisted_support_tests {
         let submitted = submitted.lock().unwrap();
         assert_eq!(submitted.len(), 2);
         assert!(submitted.iter().all(has_unlisted_true));
+    }
+
+    #[tokio::test]
+    async fn official_updates_require_relay_support() {
+        for (extensions, supported) in [(r#"[]"#, false), (r#"["buzz-official-channels"]"#, true)] {
+            let (url, submitted) = relay(extensions).await;
+            let result = cmd_update_channel(
+                &client(&url),
+                CHANNEL,
+                None,
+                None,
+                None,
+                None,
+                false,
+                None,
+                None,
+                None,
+                Some(true),
+            )
+            .await;
+            let submitted = submitted.lock().unwrap();
+            if supported {
+                result.expect("official update");
+                assert_eq!(submitted.len(), 1);
+                assert!(submitted[0]["tags"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|tag| tag[0] == "official" && tag[1] == "true"));
+            } else {
+                assert!(result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("buzz-official-channels"));
+                assert!(submitted.is_empty());
+            }
+        }
     }
 
     #[tokio::test]
@@ -5412,6 +5470,7 @@ mod unlisted_support_tests {
             false,
             None,
             Some(false),
+            None,
             None,
         )
         .await

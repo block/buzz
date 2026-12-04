@@ -5,11 +5,16 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use buzz_core::TenantContext;
+use buzz_db::{channel::ChannelUpdate, Scope};
 use nostr::{EventBuilder, Keys, Kind, Tag};
 use uuid::Uuid;
 
-use super::discovery_repair::reconcile_missing_channel_discovery_paged;
-use super::group_state_postgres_tests::{community, create_channel, http_auth, state};
+use super::discovery_repair::{
+    reconcile_missing_channel_discovery_paged, reconcile_startup_windows,
+};
+use super::group_state_postgres_tests::{
+    community, create_channel, group_state_tags, http_auth, state,
+};
 use crate::handlers::ingest::ingest_event;
 use crate::state::AppState;
 
@@ -89,7 +94,8 @@ async fn soft_delete_discovery(
 /// apply to it.
 async fn backdate(state: &AppState, tenant: &TenantContext, channel: Uuid, minutes: i32) {
     sqlx::query(
-        "UPDATE channels SET created_at = NOW() - make_interval(mins => $3)
+        "UPDATE channels SET created_at = NOW() - make_interval(mins => $3),
+                         updated_at = NOW() - make_interval(mins => $3)
          WHERE community_id = $1 AND id = $2",
     )
     .bind(tenant.community().as_uuid())
@@ -235,4 +241,232 @@ async fn the_sweep_republishes_recent_channels_missing_any_discovery_kind() {
             "{channel} is outside the window"
         );
     }
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn the_sweep_repairs_official_labels_after_marking_and_unmarking() {
+    let state = state().await;
+    let tenant = community(&state, "discovery-official-sweep").await;
+    let owner = Keys::generate();
+    let channel = create_channel(&state, &tenant, &owner, &[]).await;
+    backdate(&state, &tenant, channel, 60).await;
+    let labels = [
+        vec!["L".to_owned(), "buzz.community".to_owned()],
+        vec![
+            "l".to_owned(),
+            "official".to_owned(),
+            "buzz.community".to_owned(),
+        ],
+    ];
+    for official in [true, false] {
+        // Commit the metadata change with the previous discovery events still
+        // present, as if the post-commit emission did not run.
+        state
+            .db
+            .update_channel(
+                Scope::Channel(tenant.community(), channel),
+                ChannelUpdate {
+                    official: Some(official),
+                    ..Default::default()
+                },
+                owner.public_key().to_bytes().as_slice(),
+            )
+            .await
+            .expect("change designation");
+        let before = live_discovery(&state, &tenant, channel).await;
+        assert_eq!(before.len(), 3);
+        let tags = group_state_tags(&state, &tenant, channel, 39000).await;
+        for label in &labels {
+            assert_eq!(tags.contains(label), !official);
+        }
+        reconcile_missing_channel_discovery_paged(&state, chrono::Duration::minutes(30), 1)
+            .await
+            .expect("sweep during edit grace period");
+        assert_eq!(live_discovery(&state, &tenant, channel).await, before);
+        sqlx::query(
+            "UPDATE channels SET updated_at = NOW() - INTERVAL '10 minutes'
+             WHERE community_id = $1 AND id = $2",
+        )
+        .bind(tenant.community().as_uuid())
+        .bind(channel)
+        .execute(state.db.pool())
+        .await
+        .expect("backdate the edit past the in-flight grace period");
+        reconcile_missing_channel_discovery_paged(&state, chrono::Duration::minutes(30), 1)
+            .await
+            .expect("sweep");
+        let tags = group_state_tags(&state, &tenant, channel, 39000).await;
+        for label in &labels {
+            assert_eq!(tags.contains(label), official);
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn the_sweep_repairs_official_labels_after_archive_transitions() {
+    let state = state().await;
+    let tenant = community(&state, "discovery-archive-sweep").await;
+    let owner = Keys::generate();
+    let channel = create_channel(&state, &tenant, &owner, &[]).await;
+    let community_id = tenant.community();
+    state
+        .db
+        .update_channel(
+            Scope::Channel(community_id, channel),
+            ChannelUpdate {
+                official: Some(true),
+                ..Default::default()
+            },
+            owner.public_key().to_bytes().as_slice(),
+        )
+        .await
+        .expect("mark channel Official");
+    super::side_effects::emit_group_discovery_events(&tenant, &state, channel)
+        .await
+        .expect("publish the initial Official label");
+    let label = vec![
+        "l".to_owned(),
+        "official".to_owned(),
+        "buzz.community".to_owned(),
+    ];
+
+    for (archived, expired) in [(true, false), (false, false), (true, true)] {
+        backdate(&state, &tenant, channel, 60).await;
+        // Leave the previous discovery event stored across each committed transition.
+        if expired {
+            sqlx::query(
+                "UPDATE channels SET ttl_seconds = 60, ttl_deadline = NOW() - INTERVAL '1 second'
+                 WHERE community_id = $1 AND id = $2",
+            )
+            .bind(community_id.as_uuid())
+            .bind(channel)
+            .execute(state.db.pool())
+            .await
+            .expect("expire the channel");
+            let reaped = state
+                .db
+                .reap_expired_ephemeral_channels(Scope::Fleet)
+                .await
+                .expect("reap");
+            assert!(reaped.iter().any(|event| event.channel_id == channel));
+        } else if archived {
+            state
+                .db
+                .archive_channel(Scope::Channel(community_id, channel))
+                .await
+                .expect("archive");
+        } else {
+            state
+                .db
+                .unarchive_channel(Scope::Channel(community_id, channel))
+                .await
+                .expect("restore");
+        }
+        let tags = group_state_tags(&state, &tenant, channel, 39000).await;
+        assert_eq!(tags.contains(&label), archived);
+
+        sqlx::query(
+            "UPDATE channels SET updated_at = updated_at - INTERVAL '2 minutes'
+             WHERE community_id = $1 AND id = $2",
+        )
+        .bind(community_id.as_uuid())
+        .bind(channel)
+        .execute(state.db.pool())
+        .await
+        .expect("advance past the edit grace period");
+        reconcile_missing_channel_discovery_paged(&state, chrono::Duration::minutes(30), 1)
+            .await
+            .expect("sweep");
+        let tags = group_state_tags(&state, &tenant, channel, 39000).await;
+        assert_eq!(tags.contains(&label), !archived);
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn startup_repair_revisits_only_the_skipped_edit_window() {
+    let state = state().await;
+    let tenant = community(&state, "discovery-startup-grace").await;
+    let owner = Keys::generate();
+    let marked = create_channel(&state, &tenant, &owner, &[]).await;
+    let unmarked = create_channel(&state, &tenant, &owner, &[]).await;
+    let archived = create_channel(&state, &tenant, &owner, &[]).await;
+    let older = create_channel(&state, &tenant, &owner, &[]).await;
+    let newer = create_channel(&state, &tenant, &owner, &[]).await;
+
+    let set_official = |channel, official| {
+        let state = &state;
+        let sender = owner.public_key().to_bytes();
+        let community_id = tenant.community();
+        async move {
+            state
+                .db
+                .update_channel(
+                    Scope::Channel(community_id, channel),
+                    ChannelUpdate {
+                        official: Some(official),
+                        ..Default::default()
+                    },
+                    &sender,
+                )
+                .await
+                .expect("change designation");
+        }
+    };
+    for channel in [unmarked, archived] {
+        set_official(channel, true).await;
+        super::side_effects::emit_group_discovery_events(&tenant, &state, channel)
+            .await
+            .expect("publish Official metadata");
+    }
+    set_official(marked, true).await;
+    set_official(unmarked, false).await;
+    state
+        .db
+        .archive_channel(Scope::Channel(tenant.community(), archived))
+        .await
+        .expect("archive the Official channel");
+    backdate(&state, &tenant, older, 10).await;
+    let label = vec![
+        "l".to_owned(),
+        "official".to_owned(),
+        "buzz.community".to_owned(),
+    ];
+    let has_label = |channel| {
+        let state = &state;
+        let tenant = &tenant;
+        let label = &label;
+        async move {
+            group_state_tags(state, tenant, channel, 39000)
+                .await
+                .contains(label)
+        }
+    };
+
+    let started_at = chrono::Utc::now();
+    let skipped = [marked, unmarked, archived];
+    let mut before = Vec::new();
+    for channel in skipped {
+        before.push(live_discovery(&state, &tenant, channel).await);
+    }
+    reconcile_startup_windows(&state, started_at, chrono::Duration::minutes(30), async {
+        for (channel, previous) in skipped.into_iter().zip(before) {
+            assert_eq!(live_discovery(&state, &tenant, channel).await, previous);
+        }
+        // Gaps outside the skipped window must stay outside the delayed pass.
+        drop_discovery(&state, &tenant, older, &[39002]).await;
+        set_official(newer, true).await;
+    })
+    .await
+    .expect("startup repair");
+
+    assert!(has_label(marked).await);
+    assert!(!has_label(unmarked).await);
+    assert!(!has_label(archived).await);
+    assert!(!has_label(newer).await);
+    assert!(!live_discovery(&state, &tenant, older)
+        .await
+        .contains_key(&39002));
 }

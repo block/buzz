@@ -1009,6 +1009,10 @@ pub enum ChannelsCmd {
         /// on an open, unarchived stream channel.
         #[arg(long, value_name = "true|false")]
         auto_join: Option<bool>,
+        /// Designate or clear an Official channel. Requires an open, listed
+        /// stream or forum and community owner, admin or maintainer authority.
+        #[arg(long, value_name = "true|false")]
+        official: Option<bool>,
     },
     /// Set the channel topic
     Topic {

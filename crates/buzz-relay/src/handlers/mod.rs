@@ -16,6 +16,8 @@ pub mod coalesced_refresh;
 pub mod command_executor;
 #[cfg(test)]
 mod community_grants_postgres_tests;
+#[cfg(test)]
+mod community_official_channels_postgres_tests;
 /// Relay-operator community provisioning HTTP support.
 pub mod community_provisioning;
 /// NIP-45 COUNT handler.

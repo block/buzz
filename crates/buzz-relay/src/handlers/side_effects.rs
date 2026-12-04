@@ -785,7 +785,7 @@ pub async fn validate_admin_event(
                 .any(|t| is_metadata_tag(&t.kind().to_string()));
             if !has_recognized {
                 return Err(anyhow::anyhow!(
-                    "kind:9002 must include at least one metadata tag (name, about, archived, topic, purpose, visibility, ttl, t, join_role, unlisted, auto_join)"
+                    "kind:9002 must include at least one metadata tag (name, about, archived, topic, purpose, visibility, ttl, t, join_role, unlisted, auto_join, official)"
                 ));
             }
 
@@ -860,26 +860,43 @@ pub async fn validate_admin_event(
                 }
             }
 
-            // `auto_join` is a community setting, not a channel one: the
-            // relay joins every new community member into the channel. So it
-            // takes the actor's community authority (owner or admin), not a
-            // channel role, and the actor need not be a channel member. Only
-            // a stream channel can be a default channel; the open-and-
-            // unarchived requirement (just open, for `false`) and the
-            // authority are decided again in the write, under the channel row
-            // lock, on the state the event leaves behind.
+            // `auto_join` and `official` are community settings, not channel
+            // ones: `auto_join` joins every new community member into the
+            // channel, and `official` lists it to every member as one they can
+            // trust. So they take the actor's community authority (owner or
+            // admin; for `official` also maintainer), not a channel role, and
+            // the actor need not be a channel member. The open-and-unarchived
+            // (and, for `official`, listed) requirement is decided in the
+            // write, under the channel row lock, on the state the event leaves
+            // behind.
             let sets_auto_join = bool_metadata_tag(event, "auto_join")?.is_some();
-            if sets_auto_join {
+            let sets_official = bool_metadata_tag(event, "official")?.is_some();
+            if sets_auto_join || sets_official {
                 let authority =
                     community_authority(state, tenant.community(), &event.pubkey.to_hex()).await?;
-                if !authority.is_steward() {
+                if sets_auto_join && !authority.is_steward() {
                     return Err(anyhow::anyhow!(
                         "actor not authorized: auto_join requires a relay owner or admin"
                     ));
                 }
-                if channel.channel_type != buzz_db::channel::ChannelType::Stream.as_str() {
+                if sets_official && !authority.may_maintain_channels() {
+                    return Err(anyhow::anyhow!(
+                        "actor not authorized: official requires a community owner, admin or maintainer"
+                    ));
+                }
+                if sets_auto_join
+                    && channel.channel_type != buzz_db::channel::ChannelType::Stream.as_str()
+                {
                     return Err(anyhow::anyhow!(
                         "auto_join is only available on stream channels"
+                    ));
+                }
+                if sets_official
+                    && channel.channel_type != buzz_db::channel::ChannelType::Stream.as_str()
+                    && channel.channel_type != buzz_db::channel::ChannelType::Forum.as_str()
+                {
+                    return Err(anyhow::anyhow!(
+                        "official is only available on stream and forum channels"
                     ));
                 }
             }
@@ -916,8 +933,8 @@ pub async fn validate_admin_event(
 
             // name/about/archived/visibility/ttl/labels/join_role/unlisted
             // require owner/admin; topic/purpose allow any member who may
-            // post; auto_join was decided above by community authority, so an
-            // event carrying only that tag needs neither.
+            // post; auto_join and official were decided above by community
+            // authority, so an event carrying only those tags needs neither.
             let has_member_tag = event
                 .tags
                 .iter()
@@ -971,7 +988,7 @@ pub async fn validate_admin_event(
                 } else {
                     Err(anyhow::anyhow!("only members can change topic or purpose"))
                 }
-            } else if sets_auto_join {
+            } else if sets_auto_join || sets_official {
                 Ok(())
             } else {
                 // Every recognized tag must be authorized by one of the arms
@@ -1528,9 +1545,8 @@ const PRIVILEGED_METADATA_TAGS: &[&str] = &[
 /// kind:9002 tags that any member who may post may change.
 const MEMBER_METADATA_TAGS: &[&str] = &["topic", "purpose"];
 
-/// kind:9002 tags that a relay owner or admin may change, whatever their
-/// channel role.
-const RELAY_ROLE_METADATA_TAGS: &[&str] = &["auto_join"];
+/// kind:9002 tags gated by community authority independently of channel role.
+const RELAY_ROLE_METADATA_TAGS: &[&str] = &["auto_join", "official"];
 
 /// The value of a kind:9002 `["<name>", "true"|"false"]` tag, refusing any
 /// other value. `None` when the event has no such tag.
@@ -2435,6 +2451,13 @@ pub(crate) async fn persist_edit_metadata(
                     _ => return Err(anyhow::anyhow!("invalid auto_join value: {val}")),
                 });
             }
+            "official" => {
+                edit.columns.official = Some(match val {
+                    "true" => true,
+                    "false" => false,
+                    _ => return Err(anyhow::anyhow!("invalid official value: {val}")),
+                });
+            }
             "ttl" => {
                 // Empty string clears the TTL (permanent); otherwise it is a
                 // positive integer of seconds, validated during authorization.
@@ -2479,8 +2502,9 @@ pub(crate) async fn persist_edit_metadata(
         is_rename_only(event) && actor_is_relay_operator(state, event.pubkey.to_bytes()).await?;
     edit.channel_authority = edit.operator_rename
         && actor_has_channel_authority(state, tenant.community(), channel_id, &actor_bytes).await?;
-    // Settings that take community authority are decided again at commit,
-    // with the actor's role and grants read under the membership-list lock.
+    // `official` and `auto_join` take community authority; the store decides
+    // them again at commit, with the actor's role and grants read under the
+    // membership-list lock.
     edit.community_authority_relay = Some(state.relay_keypair.public_key());
 
     let now = chrono::Utc::now();
@@ -2513,6 +2537,11 @@ pub(crate) async fn persist_edit_metadata(
     if let Some(auto_join) = edit.columns.auto_join {
         notices.push(serde_json::json!({
             "type": "auto_join_changed", "actor": actor_hex, "auto_join": auto_join
+        }));
+    }
+    if let Some(official) = edit.columns.official {
+        notices.push(serde_json::json!({
+            "type": "official_changed", "actor": actor_hex, "official": official
         }));
     }
     if let Some(ttl_seconds) = edit.columns.ttl_seconds {

@@ -683,11 +683,10 @@ fn required_scope_for_kind(kind: u32, event: &Event) -> Result<Scope, &'static s
         // profile-publishing user already holds.
         KIND_IA_ARCHIVE_REQUEST | KIND_IA_UNARCHIVE_REQUEST => Ok(Scope::UsersWrite),
         KIND_NIP29_EDIT_METADATA => {
-            // kind:9002 scope split: archived or auto_join tag → AdminChannels,
-            // else ChannelsWrite
+            // archived, auto_join and official require AdminChannels.
             let has_admin_tag = event.tags.iter().any(|t| {
                 let k = t.kind().to_string();
-                k == "archived" || k == "auto_join"
+                k == "archived" || k == "auto_join" || k == "official"
             });
             if has_admin_tag {
                 Ok(Scope::AdminChannels)
