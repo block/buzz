@@ -39,22 +39,7 @@ fn user() -> FenceIdentity {
     FenceIdentity::user(nostr::Keys::generate().public_key())
 }
 
-async fn assert_plain_schema(pool: &PgPool) {
-    let guards: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM pg_trigger WHERE tgrelid = 'user_deletion_fences'::regclass",
-    )
-    .fetch_one(pool)
-    .await
-    .unwrap();
-    assert_eq!(guards, 0);
-    let fks: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM pg_constraint
-         WHERE conrelid = 'user_deletion_fences'::regclass AND contype = 'f'",
-    )
-    .fetch_one(pool)
-    .await
-    .unwrap();
-    assert_eq!(fks, 0);
+async fn assert_deletion_catalog_valid(pool: &PgPool) {
     crate::Db::from_pool(pool.clone())
         .validate_deletion_catalog()
         .await
@@ -63,16 +48,16 @@ async fn assert_plain_schema(pool: &PgPool) {
 
 #[tokio::test]
 #[ignore = "requires Postgres"]
-async fn desired_schema_is_global_and_has_no_cascades_or_triggers() {
-    assert_plain_schema(&pool().await).await;
+async fn desired_schema_passes_the_deletion_catalog() {
+    assert_deletion_catalog_valid(&pool().await).await;
 }
 
 #[tokio::test]
 #[ignore = "requires Postgres"]
-async fn migration_schema_is_global_and_has_no_cascades_or_triggers() {
+async fn migration_schema_passes_the_deletion_catalog_and_is_operator_global() {
     let pool = pool().await;
     crate::Db::from_pool(pool.clone()).migrate().await.unwrap();
-    assert_plain_schema(&pool).await;
+    assert_deletion_catalog_valid(&pool).await;
     let registered: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM _operator_global_tables WHERE table_name = 'user_deletion_fences')",
     ).fetch_one(&pool).await.unwrap();

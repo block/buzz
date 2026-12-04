@@ -156,6 +156,10 @@ void _messagesActivityJourney(
     expect(find.text('general'), findsOneWidget);
     expect(find.text(solo.name), findsOneWidget);
     expect(find.byKey(ValueKey(dm.id)), findsOneWidget);
+    expect(
+      tester.widget<Text>(find.text(threadOnly.name)).style?.fontWeight,
+      FontWeight.w600,
+    );
     final title = tester.widget<Text>(find.text('general'));
     expect(title.style?.fontWeight, FontWeight.w400);
     expect(

@@ -196,6 +196,15 @@ fn verify_registration_proof(
     Ok(proof.pubkey.to_bytes().to_vec())
 }
 
+/// A signer whose request passed deployment operator authentication and authorization.
+pub(crate) struct AuthorizedOperator(nostr::PublicKey);
+
+impl AuthorizedOperator {
+    pub(crate) fn to_hex(&self) -> String {
+        self.0.to_hex()
+    }
+}
+
 /// Shared deployment-global operator auth prelude. The canonical management
 /// origin and replay namespace are configuration, never tenant registry state
 /// or an inbound proxy `Host` header.
@@ -207,7 +216,7 @@ async fn authorize_operator_request(
     path: &str,
     raw_query: Option<&str>,
     body: Option<&[u8]>,
-) -> Result<nostr::PublicKey, (StatusCode, Json<Value>)> {
+) -> Result<AuthorizedOperator, (StatusCode, Json<Value>)> {
     let origin = state
         .config
         .relay_operator_api_origin
@@ -226,13 +235,15 @@ async fn authorize_operator_request(
     slot.attempt(AuthMethod::Nip98, Some(pubkey), true);
     check_operator_replay(state, event_id_bytes, slot).await?;
 
-    let pubkey_hex = pubkey.to_hex();
-    if !state
-        .config
-        .relay_operator_pubkeys
-        .iter()
-        .any(|pk| pk == &pubkey_hex)
-    {
+    let authorized = super::admin::is_explicit_relay_operator(state, pubkey.to_bytes())
+        .await
+        .map_err(|error| {
+            slot.finish(AuthResult::Denied(
+                crate::access::AuthReason::RosterUnavailable,
+            ));
+            api_error(error.status, &error.message)
+        })?;
+    if !authorized {
         slot.finish(AuthResult::Denied(crate::access::AuthReason::NotOperator));
         return Err(api_error(
             StatusCode::FORBIDDEN,
@@ -240,7 +251,7 @@ async fn authorize_operator_request(
         ));
     }
     slot.finish(AuthResult::Success);
-    Ok(pubkey)
+    Ok(AuthorizedOperator(pubkey))
 }
 
 /// Authenticate a deployment-global operator listener using its configured
@@ -385,23 +396,21 @@ async fn check_operator_replay(
 
 /// Create a community host and atomically bootstrap its initial owner.
 ///
-/// `POST /operator/communities`, NIP-98 signed by a pubkey in
-/// `RELAY_OPERATOR_PUBKEYS`, body:
+/// `POST /operator/communities`, NIP-98 signed by an explicit deployment operator, body:
 ///
 /// ```json
 /// { "host": "acme.communities.buzz.xyz", "initial_owner_pubkey": "<hex>" }
 /// ```
 ///
 /// The request is authenticated against `RELAY_OPERATOR_API_ORIGIN` and does
-/// not bind the inbound host to a tenant. The operator allowlist is the
-/// authority for this deployment-root control-plane surface.
+/// not bind the inbound host to a tenant.
 pub async fn provision_community(
     State(state): State<Arc<AppState>>,
     slot: AccessSlot,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let pubkey = authorize_operator_request(
+    let operator = authorize_operator_request(
         &state,
         &slot,
         &headers,
@@ -419,7 +428,7 @@ pub async fn provision_community(
         )
     })?;
 
-    match crate::handlers::community_provisioning::provision_community(&state, &pubkey, request)
+    match crate::handlers::community_provisioning::provision_community(&state, &operator, request)
         .await
     {
         Ok(response) => Ok(Json(serde_json::to_value(response).map_err(|e| {
@@ -431,9 +440,6 @@ pub async fn provision_community(
             "community_creation_disabled",
             &msg,
         )),
-        Err(msg) if msg.starts_with("actor not authorized") => {
-            Err(api_error(StatusCode::FORBIDDEN, &msg))
-        }
         Err(msg) if msg.starts_with("nip_fi_binding_required:") => Err(coded_api_error(
             StatusCode::BAD_REQUEST,
             "nip_fi_binding_required",
@@ -603,8 +609,7 @@ pub async fn unarchive_community(
 
 /// Persist operator-attested owner deletion intent without executing deletion work.
 ///
-/// `POST /operator/communities/delete`, NIP-98 signed by a pubkey in
-/// `RELAY_OPERATOR_PUBKEYS`, body:
+/// `POST /operator/communities/delete`, NIP-98 signed by an explicit deployment operator, body:
 ///
 /// ```json
 /// {
@@ -837,11 +842,11 @@ pub async fn list_owned_communities(
 
 /// Transfer ownership of a community to a new owner pubkey.
 ///
-/// `POST /operator/communities/transfer`, NIP-98 signed by a pubkey in
-/// `RELAY_OPERATOR_PUBKEYS`, body:
+/// `POST /operator/communities/transfer`, NIP-98 signed by a configured
+/// operator or a signer with an explicit operator role in the Staff roster:
 ///
 /// ```json
-/// { "community_id": "<uuid>", "new_owner_pubkey": "<hex>" }
+/// { "community_id": "<uuid>", "expected_owner_pubkey": "<hex>", "new_owner_pubkey": "<hex>" }
 /// ```
 ///
 /// The previous owner is demoted to `member` (not `admin`). The transfer is
@@ -853,7 +858,7 @@ pub async fn transfer_community(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let _pubkey = authorize_operator_request(
+    authorize_operator_request(
         &state,
         &slot,
         &headers,
@@ -1263,6 +1268,7 @@ mod postgres_tests {
     mod creation_policy_postgres_tests;
     mod initial_policy_postgres_tests;
     mod invite_postgres_tests;
+    mod operator_grant_postgres_tests;
     use std::{
         collections::HashSet,
         sync::{Arc, Mutex},
