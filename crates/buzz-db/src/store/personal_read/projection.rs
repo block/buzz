@@ -70,6 +70,7 @@ impl Db {
         after: Option<Uuid>,
         only: Option<&[Uuid]>,
     ) -> Result<SidebarPage> {
+        // scope-lint: manual: every tenant table in the SQL has community_id = $1 (or joins on it)
         let mut conn = observability::acquire_writer(
             &self.pool,
             observability::WriterOperation::SubscriptionHistory,

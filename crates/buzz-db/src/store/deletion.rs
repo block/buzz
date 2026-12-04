@@ -1409,6 +1409,7 @@ impl DeletionStore {
         community: CommunityId,
         request: Option<Uuid>,
     ) -> Result<SchemaManifest> {
+        // scope-lint: manual: every count binds community_id = $1 (or the relay-admin predicate on $1)
         let live_tables = {
             let mut conn = self.pool.acquire().await?;
             deletion_catalog_on(&mut conn, "inventory", request, community)
@@ -1442,6 +1443,7 @@ impl DeletionStore {
     /// as its count finishes, as autocommit counts did, instead of holding
     /// every table until the last count.
     async fn count_tenant_rows(&self, sql: String, community: CommunityId) -> Result<i64> {
+        // scope-lint: manual: callers pass counts on community_id = $1 or a relay-admin predicate
         let mut tx = self.pool.begin().await?;
         lift_statement_timeout(&mut tx).await?;
         let count = sqlx::query_scalar(AssertSqlSafe(sql))
@@ -2546,6 +2548,7 @@ impl DeletionStore {
         // locks it later commits after the tombstone; this check cannot see
         // that one.
         for (table, column, _) in PROVENANCE_TABLES {
+            // scope-lint: manual: provenance tables are not tenant tables; WHERE community_id = $1
             let linked: bool = sqlx::query_scalar(AssertSqlSafe(format!(
                 "SELECT EXISTS(SELECT 1 FROM {table} WHERE {column} = $1)"
             )))
@@ -2647,6 +2650,7 @@ impl DeletionStore {
         unit: &PurgeUnit<'_>,
         batch_rows: i64,
     ) -> Result<()> {
+        // scope-lint: manual: every pick uses community_id = $1 or a relay-admin predicate on $1
         let PurgeUnit {
             action,
             table,
@@ -2808,6 +2812,7 @@ impl DeletionStore {
             .chain(&optional)
             .map(|table| (*table, "community_id = $1"));
         for (table, predicate) in scoped.chain(RELAY_ADMIN_TABLES.iter().copied()) {
+            // scope-lint: manual: every table uses community_id = $1 or a relay-admin predicate
             let sql = format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE {predicate} LIMIT 1)");
             let remains: bool = sqlx::query_scalar(AssertSqlSafe(sql))
                 .bind(token.community_id.as_uuid())
@@ -4359,6 +4364,7 @@ async fn lock_lease_for_commit(
 /// identifier and a quoted literal, or `None` when the table is gone or its
 /// primary key does not start with `community_id`.
 async fn purge_key_columns(pool: &PgPool, table: &str) -> Result<Option<Vec<(String, String)>>> {
+    // scope-lint: manual: reads only pg_catalog, no tenant table
     let columns: Vec<(String, String)> = sqlx::query_as(
         "SELECT quote_ident(a.attname), quote_literal(a.attname) \
          FROM pg_index i \
@@ -4386,6 +4392,7 @@ fn purge_pick_sql(
     after_cursor: bool,
     lock_rows: bool,
 ) -> String {
+    // scope-lint: manual: {predicate} is community_id = $1, or a RELAY_ADMIN_TABLES predicate on report_community_id = $1
     let lock = if lock_rows { " FOR UPDATE" } else { "" };
     let Some(keys) = keys else {
         return format!(
@@ -4433,6 +4440,7 @@ async fn change_picked_rows(
     community: &Uuid,
     ctids: Vec<String>,
 ) -> Result<u64> {
+    // scope-lint: manual: adds AND {predicate}: community_id = $1, or a RELAY_ADMIN_TABLES predicate on report_community_id = $1
     let (change, set) = match action {
         PurgeAction::Delete => ("DELETE FROM", ""),
         PurgeAction::ClearProvenance { clear } => ("UPDATE", clear),

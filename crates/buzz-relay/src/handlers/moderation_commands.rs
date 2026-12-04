@@ -10,8 +10,8 @@
 //! |------|----------------|----------------------------------------------------|
 //! | 9040 | Ban            | `community_bans` upsert, audit row, live disconnect (L4 fanout), restriction notice DM (L5) |
 //! | 9041 | Unban          | ban lift, audit row                                |
-//! | 9042 | Timeout        | `muted_until` upsert, audit row, notice DM         |
-//! | 9043 | Untimeout      | mute clear, audit row                              |
+//! | 9042 | Timeout        | `muted_until` upsert + audit row (one commit), notice DM |
+//! | 9043 | Untimeout      | mute clear + audit row (one commit)                |
 //! | 9044 | Resolve report | report status update, audit row, reporter notice DM; `delete`/`kick`/`ban` resolutions fan out through the existing 9005/9001 + 9040 paths |
 //!
 //! Targets (`p` tag pubkey, `report` tag row id) are resolved under the
@@ -318,30 +318,28 @@ async fn handle_timeout(
     )
     .await
     .map_err(authz_denial)?;
+    let rule = super::moderation_authz::standing_rule(ModerationAction::Timeout, None);
+    let relay_pubkey = state.relay_keypair.public_key().to_bytes();
+    let standing = buzz_db::relay_members::StandingCheck {
+        actor,
+        target: &target,
+        relay_pubkey: &relay_pubkey,
+        allows: &rule,
+    };
 
-    state
+    let action_id = state
         .db
-        .timeout_community_member(
-            Scope::Home(tenant.community()),
+        .timeout_community_member_with_audit(
+            tenant.community(),
             &target,
             actor,
             muted_until,
             reason.as_deref(),
+            Some(&standing),
         )
         .await
-        .map_err(|e| error(format!("database error: {e}")))?;
+        .map_err(write_denial)?;
     state.invalidate_restrictions(tenant);
-
-    let action_id = insert_audit(
-        state,
-        tenant,
-        actor,
-        "timeout",
-        Some(&target),
-        None,
-        reason.as_deref(),
-    )
-    .await?;
 
     let public_reason = reason.clone().unwrap_or_default();
     if let Err(e) = send_moderation_notice(
@@ -385,18 +383,30 @@ async fn handle_untimeout(
     )
     .await
     .map_err(authz_denial)?;
+    let rule = super::moderation_authz::standing_rule(ModerationAction::Untimeout, None);
+    let relay_pubkey = state.relay_keypair.public_key().to_bytes();
+    let standing = buzz_db::relay_members::StandingCheck {
+        actor,
+        target: &target,
+        relay_pubkey: &relay_pubkey,
+        allows: &rule,
+    };
 
     let cleared = state
         .db
-        .untimeout_community_member(Scope::Home(tenant.community()), &target, actor)
+        .untimeout_community_member_with_audit(
+            Scope::Home(tenant.community()),
+            &target,
+            actor,
+            "community",
+            Some(&standing),
+        )
         .await
-        .map_err(|e| error(format!("database error: {e}")))?;
+        .map_err(write_denial)?;
     if !cleared {
         return Err(invalid("member is not timed out"));
     }
     state.invalidate_restrictions(tenant);
-
-    insert_audit(state, tenant, actor, "untimeout", Some(&target), None, None).await?;
 
     info!(target_pubkey = %hex::encode(&target), "community timeout cleared");
     Ok(())
@@ -558,6 +568,15 @@ async fn insert_audit(
 /// Map an authorization error to a client-safe `restricted:`-prefixed denial.
 fn authz_denial(e: anyhow::Error) -> String {
     format!("restricted: {e}")
+}
+
+/// A moderation write's failure: a standing that changed before it committed
+/// is a refusal, anything else a server error.
+fn write_denial(e: buzz_db::DbError) -> String {
+    match e {
+        buzz_db::DbError::AccessDenied(reason) => format!("restricted: {reason}"),
+        e => error(format!("database error: {e}")),
+    }
 }
 
 fn invalid(message: impl Into<String>) -> String {

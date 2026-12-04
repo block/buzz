@@ -145,6 +145,7 @@ impl Db {
         sqlx::query("SET LOCAL statement_timeout='2s'")
             .execute(&mut *tx)
             .await?;
+        // scope-lint: manual: predicates() pushes WHERE e.community_id=$; joins/subqueries match it
         let mut qb = QueryBuilder::new("SELECT e.id,e.pubkey,e.created_at,e.kind,e.tags,e.content,e.sig,e.received_at,e.channel_id FROM events e ");
         super::artifact_query::predicates(&mut qb, community, reader, query);
         qb.push(" AND a.artifact_id=ANY(").push_bind(ids).push(")");

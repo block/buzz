@@ -1949,7 +1949,7 @@ async fn a_token_scope_narrows_system_channels_on_both_access_paths() {
 /// when this pod's cached member set predates the create (a peer pod that has
 /// not yet seen the membership invalidation). This is buzz-app's
 /// create-then-look-up-by-label sequence.
-/// Mutation: pass the cached access for strong reads in
+/// Mutation: skip `refresh_member_channels` for strong reads in
 /// `query_member_events` → RED.
 #[tokio::test]
 #[ignore = "requires Postgres and Redis"]
@@ -1986,6 +1986,160 @@ async fn a_strong_query_sees_a_just_created_system_channel_past_a_stale_cache() 
     assert_eq!(
         bridge_ids(bridge(&f, &owner, "/query", json!([strong])).await),
         [group_state_id(&f, channel, 39000).await],
-        "strong read takes named-only access from the database"
+        "strong read refreshes the member half"
+    );
+}
+
+/// A strong `POST /query` that needs named-only channels drops a membership
+/// this pod still caches (a peer pod's removal whose invalidation never
+/// arrived), and caches the fresh member half. A strong read that needs no
+/// named-only channel reads no member half and leaves the cache alone.
+/// Mutation: skip `refresh_member_channels` for strong reads, or call it for
+/// every strong read, in `query_member_events` → RED.
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn a_strong_query_drops_a_stale_cached_membership() {
+    let f = fixture().await;
+    let owner = Keys::generate();
+    let outsider = Keys::generate();
+    let label = "agent-config";
+    let channel = create_channel(
+        &f.state,
+        &f.tenant,
+        &owner,
+        &[&["channel_type", "system"], &["t", label]],
+    )
+    .await;
+    let key = (
+        f.tenant.community(),
+        outsider.public_key().to_bytes().to_vec(),
+    );
+    let stale = || {
+        f.state.seed_member_channels(
+            key.clone(),
+            buzz_db::channel_members::ChannelSet {
+                implicit: Vec::new(),
+                named_only: vec![(channel, "system".to_owned())],
+            },
+        );
+    };
+    let cached = || {
+        f.state
+            .member_channels_cache
+            .get(&key)
+            .map(|member| member.set.named_only.clone())
+    };
+    let owner_hex = owner.public_key().to_hex();
+    let lookup = json!({"kinds": [39000], "#P": [owner_hex], "#t": [label]});
+    let mut strong_lookup = lookup.clone();
+    strong_lookup["consistency"] = json!("strong");
+    let meta = group_state_id(&f, channel, 39000).await;
+
+    // The stale entry is in effect: a default read answers from it.
+    stale();
+    assert_eq!(
+        bridge_ids(bridge(&f, &outsider, "/query", json!([lookup.clone()])).await),
+        [meta],
+        "default read answers from the stale cache"
+    );
+
+    // A strong read that needs no named-only channel keeps the entry.
+    let plain = json!({"kinds": [9], "consistency": "strong"});
+    bridge(&f, &outsider, "/query", json!([plain])).await;
+    assert_eq!(
+        cached(),
+        Some(vec![(channel, "system".to_owned())]),
+        "a strong read without named-only needs reads no member half"
+    );
+
+    // A strong opt-in read refreshes the member half: the channel is gone
+    // from its answer and from the cache.
+    assert_eq!(
+        bridge_ids(bridge(&f, &outsider, "/query", json!([strong_lookup])).await),
+        Vec::<String>::new(),
+        "strong read drops the stale membership"
+    );
+    assert_eq!(
+        cached(),
+        Some(Vec::new()),
+        "the fresh member half is cached"
+    );
+    assert_eq!(
+        bridge_ids(bridge(&f, &outsider, "/query", json!([lookup])).await),
+        Vec::<String>::new(),
+        "later default reads use the fresh entry"
+    );
+}
+
+/// A strong read's member refresh reuses a member half its own request just
+/// read (a cache miss) and re-reads one taken from the cache. A membership
+/// written between the lookup and the refresh tells them apart: only a second
+/// read sees it. So a cold reconnect does one member read, not two.
+/// Mutation: set `member_read` to false in `get_channel_access_cached`, or
+/// never skip in `refresh_member_channels` → RED.
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn a_strong_refresh_reads_the_member_half_only_after_a_cache_hit() {
+    let f = fixture().await;
+    let owner = Keys::generate();
+    let reader = Keys::generate();
+    let community = f.tenant.community();
+    let pubkey = reader.public_key().to_bytes().to_vec();
+    let named =
+        |access: &crate::state::ChannelAccess| access.named_only().cloned().collect::<Vec<_>>();
+    let channel = create_channel(
+        &f.state,
+        &f.tenant,
+        &owner,
+        &[&["channel_type", "system"], &["t", "agent-config"]],
+    )
+    .await;
+
+    // Cold: the lookup reads the member half, so the refresh does not.
+    let mut cold = f
+        .state
+        .get_channel_access_cached(community, &pubkey)
+        .await
+        .expect("cold lookup");
+    // Straight to the database: no invalidation reaches the cache.
+    f.state
+        .db
+        .add_member(
+            Scope::Channel(community, channel),
+            &pubkey,
+            buzz_core::channel::MemberRole::Member,
+            Some(&owner.public_key().to_bytes()),
+        )
+        .await
+        .expect("add member");
+    f.state
+        .refresh_member_channels(community, &pubkey, &mut cold)
+        .await
+        .expect("cold refresh");
+    assert_eq!(
+        named(&cold),
+        Vec::new(),
+        "a cold lookup's own read answers the refresh"
+    );
+
+    // Warm: the lookup answers from the cache, so the refresh reads.
+    let mut warm = f
+        .state
+        .get_channel_access_cached(community, &pubkey)
+        .await
+        .expect("warm lookup");
+    assert_eq!(
+        named(&warm),
+        Vec::new(),
+        "the cached half predates the join"
+    );
+    f.state
+        .refresh_member_channels(community, &pubkey, &mut warm)
+        .await
+        .expect("warm refresh");
+    assert_eq!(
+        named(&warm),
+        [(channel, "system".to_owned())],
+        "a cached half is read again"
     );
 }

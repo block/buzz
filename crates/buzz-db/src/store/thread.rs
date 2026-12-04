@@ -448,6 +448,7 @@ pub(crate) async fn get_thread_replies_on(
             " ORDER BY tm.event_created_at ASC, tm.event_id ASC LIMIT ${param_idx}"
         ));
 
+        // scope-lint: manual: base SQL has tm.community_id = $1; pushes only append AND terms
         let mut q = sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(community_id.as_uuid())
             .bind(root_event_id);
@@ -529,6 +530,7 @@ pub async fn get_thread_summary(
         crate::observability::WriterOperation::EventWrite,
     )
     .await?;
+    // scope-lint: manual: thread_metadata and macro subselects bind community_id = $1
     let row = sqlx::query(concat!(
         "SELECT root.reply_count, root.descendant_count, root.last_reply_at, ",
         recent_thread_participants_sql!(""),
@@ -684,6 +686,7 @@ pub(crate) async fn get_channel_window_on(
         pass_sql.push_str(&format!(
             " ORDER BY e.created_at DESC, e.id ASC LIMIT ${param_idx}"
         ));
+        // scope-lint: manual: base SQL has e.community_id = $1; passes only append AND terms
         let mut q = sqlx::query(sqlx::AssertSqlSafe(pass_sql))
             .bind(community_id.as_uuid())
             .bind(channel_id);
@@ -772,6 +775,7 @@ pub(crate) async fn get_channel_window_on(
         .map(|r| r.stored_event.event.id.as_bytes().to_vec())
         .collect();
     if !roots.is_empty() {
+        // scope-lint: manual: macro subselects on thread_metadata and events bind community_id = $1
         let participant_rows = sqlx::query(concat!(
             "SELECT root.event_id, ",
             recent_thread_participants_sql!(""),
@@ -1046,6 +1050,7 @@ impl Db {
             crate::observability::WriterOperation::SubscriptionHistory,
         )
         .await?;
+        // scope-lint: manual: thread_metadata and macro subselects bind community_id = $1
         let rows = sqlx::query(concat!(
             "SELECT root.event_id, root.reply_count, root.descendant_count, root.last_reply_at, ",
             recent_thread_participants_sql!("AND tm.channel_id = root.channel_id"),

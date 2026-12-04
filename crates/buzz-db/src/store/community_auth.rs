@@ -132,6 +132,7 @@ pub struct CommunityAuthPolicy {
     pub policy_generation: i64,
 }
 
+// scope-lint: manual: one upgrade row by operation_id; issuers match its target community by i.community_id = c.id
 // One statement gives status a single primary-database snapshot. Missing trust,
 // host/policy drift and terminal lifecycle never become a usable active result.
 const RECEIPT: &str = "SELECT u.operation_id, u.target_community_id, u.expected_host,
