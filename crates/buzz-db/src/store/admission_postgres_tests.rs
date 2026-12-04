@@ -1,7 +1,7 @@
 //! Live writer-admission regressions. A one-connection pool runs with ordinary
 //! PostgreSQL triggers disabled, so a missing application check is observable.
 
-use crate::{Db, DbError};
+use crate::{Db, DbError, Scope};
 use buzz_core::CommunityId;
 use uuid::Uuid;
 
@@ -670,7 +670,7 @@ async fn personal_read_writer_requires_application_admission() {
     let event = EventBuilder::new(Kind::Custom(9), "read")
         .sign_with_keys(&Keys::generate())
         .expect("sign event");
-    db.insert_event(communities[0], &event, Some(channel.id))
+    db.insert_event(Scope::Channel(communities[0], channel.id), &event)
         .await
         .expect("insert active event");
     let intent = super::personal_read::ReadIntent::MarkThrough {

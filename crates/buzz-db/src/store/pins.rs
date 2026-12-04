@@ -7,13 +7,13 @@
 
 use buzz_core::channel::MAX_CHANNEL_PINS;
 use buzz_core::kind::{KIND_CHANNEL_PINS, KIND_PIN_MESSAGE, KIND_UNPIN_MESSAGE, PINNABLE_KINDS};
-use buzz_core::{CommunityId, StoredEvent};
+use buzz_core::StoredEvent;
 use buzz_datastore_tracing::datastore_span;
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
 use crate::error::{DbError, Result};
-use crate::{AdmittedTx, Db};
+use crate::{CommunityTx, Db, Scope};
 
 pub(crate) const COMMAND_KINDS: [i32; 2] = [KIND_PIN_MESSAGE as i32, KIND_UNPIN_MESSAGE as i32];
 
@@ -59,7 +59,7 @@ pub struct PinCommandWrite {
 /// Take the replacement lock of `channel_id`'s pin list, then read the pinned
 /// message IDs behind it, newest pin first.
 async fn lock_pins(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     channel_id: Uuid,
     relay_pubkey: &[u8],
 ) -> Result<Vec<Vec<u8>>> {
@@ -87,7 +87,7 @@ async fn lock_pins(
 /// to none when the channel has never had a list. Taking the lock before the
 /// read means a pin that commits first is seen.
 async fn lock_recorded_pins(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     channel_id: Uuid,
     relay_pubkey: &[u8],
 ) -> Result<Vec<Vec<u8>>> {
@@ -138,7 +138,7 @@ fn pinned_ids(tags: &[Vec<String>]) -> Result<Vec<Vec<u8>>> {
 
 /// The entries of `ids` that are live messages of `channel_id`, in order.
 async fn live_messages(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     channel_id: Uuid,
     mut ids: Vec<Vec<u8>>,
 ) -> Result<Vec<Vec<u8>>> {
@@ -166,7 +166,7 @@ async fn live_messages(
 /// list head [`lock_recorded_pins`] reads. The caller holds the list's
 /// replacement lock ([`lock_pins`]) and commits.
 async fn replace_pins(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     channel_id: Uuid,
     ids: &[Vec<u8>],
     relay_signer: &nostr::Keys,
@@ -223,7 +223,7 @@ async fn replace_pins(
 /// message while it holds a list lock, and takes the list locks in one order,
 /// so two deletes cannot wait on each other.
 pub(crate) async fn unpin_deleted_messages(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     deleted: &[(Uuid, &[u8])],
     relay_signer: &nostr::Keys,
 ) -> Result<Vec<StoredEvent>> {
@@ -248,7 +248,7 @@ pub(crate) async fn unpin_deleted_messages(
 const ERASED: &[u8] = &[];
 
 /// Remove the community's erased command records from `cutoff` and before.
-async fn delete_erased_command_records(tx: &mut AdmittedTx, cutoff: DateTime<Utc>) -> Result<u64> {
+async fn delete_erased_command_records(tx: &mut CommunityTx, cutoff: DateTime<Utc>) -> Result<u64> {
     let result = sqlx::query(
         "DELETE FROM events WHERE community_id = $1 AND kind = ANY($2) \
          AND pubkey = $3 AND created_at <= $4",
@@ -276,19 +276,21 @@ impl Db {
     /// Returns [`DbError::AccessDenied`], with nothing stored, when the
     /// target of a pin is not a live message of the channel or the channel
     /// already holds [`MAX_CHANNEL_PINS`] pins.
+    ///
+    /// Scope: [`Scope::Channel`].
     #[datastore_span(name = "apply_pin_command", system = "postgresql")]
     pub async fn apply_pin_command(
         &self,
-        community: CommunityId,
-        channel_id: Uuid,
+        scope: Scope,
         event: &nostr::Event,
         target: &[u8],
         change: PinChange<'_>,
         relay_signer: &nostr::Keys,
     ) -> Result<PinCommandWrite> {
+        let (community, channel_id) = scope.channel_key()?;
         let mut tx = crate::begin_community_event_write_transaction(
             &self.pool,
-            community,
+            crate::WriteScope::Channel(community, channel_id),
             crate::observability::WriterOperation::EventWrite,
         )
         .await?;
@@ -358,8 +360,11 @@ impl Db {
     ///
     /// The relay calls this from its leader-only periodic tick, so a record
     /// goes whether or not its channel sees another command.
+    ///
+    /// Scope: [`Scope::Fleet`].
     #[datastore_span(name = "reap_expired_pin_command_records", system = "postgresql")]
-    pub async fn reap_expired_pin_command_records(&self) -> Result<u64> {
+    pub async fn reap_expired_pin_command_records(&self, scope: Scope) -> Result<u64> {
+        scope.fleet_key()?;
         let cutoff = Utc::now() - chrono::Duration::seconds(REPLAY_RECORD_SECS);
         let mut connection = crate::observability::acquire_writer(
             &self.pool,

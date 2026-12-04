@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 use crate::channel::{row_to_channel_record, ChannelRecord};
 use crate::error::{DbError, Result};
-use crate::{AdmittedTx, Db, ReadAt};
+use crate::{CommunityTx, Db, ReadAt};
 use buzz_core::{
     kind::{KIND_NIP29_GROUP_ADMINS, KIND_NIP29_GROUP_MEMBERS},
     CommunityId, StoredEvent,
@@ -127,7 +127,7 @@ async fn take_channel_membership_lock(
 /// On failure, DO raises the PostgreSQL error that migration 0032's retired
 /// trigger raised, so callers see the same SQLSTATE and message.
 pub(crate) async fn validate_channel_roster_snapshot(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     channel_id: Uuid,
     tags: &serde_json::Value,
 ) -> Result<()> {
@@ -183,7 +183,7 @@ pub(crate) async fn validate_channel_roster_snapshot(
 /// holds the membership key takes it again; PostgreSQL advisory locks are
 /// reentrant for their current owner.
 pub(crate) async fn guard_channel_roster_event(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     kind: i32,
     channel_id: Option<Uuid>,
     tags: &serde_json::Value,
@@ -208,14 +208,14 @@ pub(crate) async fn guard_channel_roster_event(
 /// work on the caller's transaction (a huddle join) are methods on it, so
 /// they cannot run without the lock.
 pub struct ChannelMembershipLocks<'tx> {
-    tx: &'tx mut AdmittedTx,
+    tx: &'tx mut CommunityTx,
     channels: Vec<Uuid>,
 }
 
 impl ChannelMembershipLocks<'_> {
     /// The locked transaction, for the other reads and writes of the caller's
     /// operation.
-    pub fn tx(&mut self) -> &mut AdmittedTx {
+    pub fn tx(&mut self) -> &mut CommunityTx {
         self.tx
     }
 
@@ -280,7 +280,7 @@ impl ChannelMembershipLocks<'_> {
 /// then the channel row; see `channel::lock_channel_for_settings_write`).
 /// Take them before any other channel lock on `tx`.
 pub async fn lock_channel_memberships_in_transaction<'tx>(
-    tx: &'tx mut AdmittedTx,
+    tx: &'tx mut CommunityTx,
     channels: &[Uuid],
 ) -> Result<ChannelMembershipLocks<'tx>> {
     let community_id = tx.community();
@@ -312,7 +312,7 @@ pub async fn lock_channel_memberships_in_transaction<'tx>(
 /// blocks archive (a non-key update) and a delete, but is compatible with
 /// `KEY SHARE`. Re-reading under the lock is safe: the caller already holds it.
 pub async fn lock_channel_archived_at_in_transaction(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     channel_id: Uuid,
 ) -> Result<Option<DateTime<Utc>>> {
     let community_id = tx.community();
@@ -340,7 +340,7 @@ pub async fn lock_channel_archived_at_in_transaction(
 /// membership lock, TTL lock, row against a TTL change in `update_channel`.
 /// The commit-time refresh takes the same lock again, which is a no-op.
 pub async fn lock_channel_ttl_shared_in_transaction(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     channel_id: Uuid,
 ) -> Result<()> {
     let community_id = tx.community();
@@ -359,7 +359,7 @@ pub async fn lock_channel_ttl_shared_in_transaction(
 /// under the channel's membership lock, so a caller holding that lock reads
 /// the value that stays in force until it commits.
 pub async fn channel_write_settings_in_transaction(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     channel_id: Uuid,
 ) -> Result<Option<(String, String)>> {
     let community_id = tx.community();
@@ -379,7 +379,7 @@ pub async fn channel_write_settings_in_transaction(
 /// Runs the same query as `is_member` but within the caller's transaction so
 /// the read is serialized with any concurrent membership writes on the same lock.
 pub async fn is_member_in_transaction(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     channel_id: Uuid,
     pubkey: &[u8],
 ) -> Result<bool> {
@@ -401,7 +401,7 @@ pub async fn is_member_in_transaction(
 /// Read a pubkey's active channel role on a caller-owned transaction, or
 /// `None` when it is not an active member.
 pub async fn active_role_in_transaction(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     channel_id: Uuid,
     pubkey: &[u8],
 ) -> Result<Option<String>> {
@@ -434,7 +434,7 @@ pub struct LockedMemberSnapshot {
     pub identity: Option<ChannelIdentity>,
     channel_id: Uuid,
     relay_pubkey: Vec<u8>,
-    tx: AdmittedTx,
+    tx: CommunityTx,
 }
 
 impl LockedMemberSnapshot {
@@ -579,7 +579,7 @@ pub async fn lock_member_snapshot(
 ) -> Result<LockedMemberSnapshot> {
     let mut tx = crate::begin_community_event_write_transaction(
         pool,
-        community_id,
+        crate::WriteScope::Community(community_id),
         crate::observability::WriterOperation::EventWrite,
     )
     .await?;
@@ -874,7 +874,7 @@ pub(crate) async fn put_members_with_event(
     check_distinct_targets(targets)?;
     let mut tx = crate::begin_community_event_write_transaction(
         pool,
-        community_id,
+        crate::WriteScope::Community(community_id),
         crate::observability::WriterOperation::EventWrite,
     )
     .await?;
@@ -917,7 +917,7 @@ pub(crate) async fn put_members_with_event(
 /// membership lock. So an archive either commits before [`put_members_on`]
 /// reads `archived_at`, or waits until this write commits.
 pub(crate) async fn lock_channel_for_member_put(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     channel_id: Uuid,
 ) -> Result<()> {
     let community_id = tx.community();
@@ -942,7 +942,7 @@ fn check_distinct_targets(targets: &[MemberPut<'_>]) -> Result<()> {
 /// `channel_id`'s [`lock_channel_for_member_put`] locks. The caller owns the
 /// commit.
 async fn put_members_on(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     channel_id: Uuid,
     targets: &[MemberPut<'_>],
     invited_by: Option<&[u8]>,
@@ -1208,7 +1208,7 @@ async fn actor_may_remove_member(
 
 /// Apply a removal on an admitted transaction holding the membership lock.
 async fn remove_member_on(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     channel_id: Uuid,
     pubkey: &[u8],
     actor_pubkey: &[u8],
@@ -1457,7 +1457,7 @@ pub struct MembershipRemovalFence {
     pub still_removed: bool,
     // Holds the advisory transaction lock. The caller commits via
     // `commit_disabling_workflows`; on drop without commit the tx rolls back.
-    tx: AdmittedTx,
+    tx: CommunityTx,
 }
 
 impl MembershipRemovalFence {
@@ -2597,7 +2597,7 @@ impl Db {
 
         let mut tx = crate::begin_community_event_write_transaction(
             &self.pool,
-            community,
+            crate::WriteScope::Community(community),
             crate::observability::WriterOperation::EventWrite,
         )
         .await?;
@@ -2661,13 +2661,13 @@ impl Db {
             MemberRole::Admin if agent_owner.as_deref() != Some(actor.as_slice()) => {
                 return Err(denied(
                     "only an agent's owner may grant it Admin in a Solo chat",
-                ))
+                ));
             }
             MemberRole::Member if agent_owner.is_some() => MemberRole::Bot,
             MemberRole::Member if change.expected_role == MemberRole::Guest => {
                 return Err(denied(
                     "only a verified agent may move from Viewing only to Participating",
-                ))
+                ));
             }
             role => role,
         };
@@ -2758,7 +2758,7 @@ impl Db {
                 .await?;
         let mut tx = crate::begin_community_event_write_transaction(
             &self.pool,
-            community_id,
+            crate::WriteScope::Community(community_id),
             crate::observability::WriterOperation::EventWrite,
         )
         .await?;
@@ -3087,6 +3087,7 @@ mod postgres_tests {
     use crate::migration;
     use crate::test_support::ScratchDb;
     use crate::user::{ensure_user, set_agent_owner};
+    use crate::Scope;
     use nostr::Keys;
     use sqlx::postgres::PgPoolOptions;
 
@@ -5604,7 +5605,7 @@ mod postgres_tests {
                 .sign_with_keys(&keys)
                 .expect("sign case");
             let app = db
-                .replace_addressable_event(community, &event, Some(channel.id))
+                .replace_addressable_event(Scope::Channel(community, channel.id), &event)
                 .await
                 .map(|(_, inserted)| inserted)
                 .map_err(|error| match error.into_driver() {
@@ -5642,14 +5643,18 @@ mod postgres_tests {
         let db = Db::from_pool(pool.clone());
 
         for result in [
-            db.insert_event(community, &stale, Some(channel.id)).await,
-            db.insert_event_with_thread_metadata(community, &stale, Some(channel.id), None)
+            db.insert_event(Scope::Channel(community, channel.id), &stale)
                 .await,
+            db.insert_event_with_thread_metadata(
+                Scope::Channel(community, channel.id),
+                &stale,
+                None,
+            )
+            .await,
             db.replace_parameterized_event(
-                community,
+                Scope::Channel(community, channel.id),
                 &stale,
                 &channel.id.to_string(),
-                Some(channel.id),
             )
             .await,
         ] {
@@ -5702,7 +5707,7 @@ mod postgres_tests {
         let old_id = old.id.as_bytes().to_vec();
         let writer = tokio::spawn(async move {
             Db::from_pool(writer_pool)
-                .replace_addressable_event(community, &old, Some(channel.id))
+                .replace_addressable_event(Scope::Channel(community, channel.id), &old)
                 .await
         });
         // A waiting advisory lock proves the old publication has reached the
