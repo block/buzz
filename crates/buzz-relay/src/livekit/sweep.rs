@@ -76,19 +76,33 @@ impl Control {
             let pass = &pass;
             let cause = &cause;
             tasks.push(async move {
-                let (seat, mut failed) = match main_seat(state, community, huddle, info).await {
+                let mut seen = std::borrow::Cow::Borrowed(info);
+                let mut verdict = main_seat(state, community, huddle, info).await;
+                if matches!(verdict, Ok(None) | Err(ControlError::Denied)) {
+                    // The listing can predate a renewal; only a fresh row removes.
+                    let (row, rejudged) = self
+                        .rejudge_main(state, name, community, huddle, info)
+                        .await;
+                    verdict = rejudged;
+                    seen = std::borrow::Cow::Owned(row);
+                }
+                let (seat, mut failed) = match verdict {
                     Ok(seat) => (seat, false),
                     Err(ControlError::Unavailable) => {
                         self.trace_unavailable(pass, name, &info.identity);
                         return (name.clone(), info.identity.clone(), None, true, true);
                     }
-                    Err(ControlError::Denied) => (None, false),
+                    // Gone since the listing: nothing to remove or keep.
+                    Err(ControlError::Denied) => {
+                        self.trace_unavailable(pass, name, &info.identity);
+                        return (name.clone(), info.identity.clone(), None, false, false);
+                    }
                 };
                 if let Some(seat) = &seat {
                     self.trace_keep(
                         pass,
                         name,
-                        info,
+                        &seen,
                         &seat.party,
                         &Room::Main { community, huddle },
                     );
@@ -170,6 +184,42 @@ impl Control {
         } else {
             Ok(())
         }
+    }
+
+    /// Before removing a main seat, judge a fresh read of exactly that seat,
+    /// returning the row judged. `Denied` means it has left.
+    async fn rejudge_main(
+        &self,
+        state: &AppState,
+        room: &str,
+        community: u128,
+        huddle: u128,
+        info: &ParticipantInfo,
+    ) -> (ParticipantInfo, Result<Option<Seat>, ControlError>) {
+        let fresh = match self.rooms.get_participant(room, &info.identity).await {
+            Ok(fresh) => fresh,
+            Err(error) => {
+                let code = super::control::service_error(&error);
+                if code != "not_found" {
+                    tracing::warn!(
+                        operation = "RejudgeMain",
+                        room,
+                        error = code,
+                        "LiveKit RoomService failed"
+                    );
+                }
+                let error = match code {
+                    "not_found" => ControlError::Denied,
+                    _ => ControlError::Unavailable,
+                };
+                return (info.clone(), Err(error));
+            }
+        };
+        let verdict = match main_seat(state, community, huddle, &fresh).await {
+            Err(ControlError::Denied) => Ok(None),
+            verdict => verdict,
+        };
+        (fresh, verdict)
     }
 
     /// Judge a side seat against its exact main dependencies: keep, remove
