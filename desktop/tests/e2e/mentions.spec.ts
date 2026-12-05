@@ -2487,12 +2487,9 @@ test("sends that attach a mentioned agent revalidate at the publish boundary", a
   );
 });
 
-test("sends that enroll agents into an active huddle revalidate at the publish boundary", async ({
+test("an agent mention sends while a huddle is active without enrolling the agent", async ({
   page,
 }) => {
-  // With a huddle live on the channel, the awaited huddle enrollment is a
-  // relay round-trip between the authorization pass and the publish; the
-  // publish boundary re-validates rather than trusting the earlier pass.
   await installMockBridge(page, {
     huddle: {
       parentChannelId: GENERAL_CHANNEL_ID,
@@ -2545,26 +2542,17 @@ test("sends that enroll agents into an active huddle revalidate at the publish b
     .toContain(ALLOWLIST_RELAY_AGENT_PUBKEY);
   const commands = await readCommandLog(page);
   expect(commandCount(commands, "sync_agents_to_active_huddle")).toBe(
-    commandCount(baselineCommands, "sync_agents_to_active_huddle") + 1,
+    commandCount(baselineCommands, "sync_agents_to_active_huddle"),
   );
   expect(commandCount(commands, "revalidate_relay_agents")).toBe(
     commandCount(baselineCommands, "revalidate_relay_agents") + 2,
   );
 });
 
-test("a send held open by a no-write step still revalidates at the publish boundary", async ({
+test("a send without membership changes revalidates at the publish boundary", async ({
   page,
 }) => {
-  // The publish boundary revalidates unconditionally, however brief the gap:
-  // here the only thing separating the authorization pass from the publish is
-  // the huddle sync — which with no active huddle writes nothing to the relay
-  // — and the revocation is released with zero further hold. A revocation
-  // landing in any admission-to-publish gap must block publication; this is the
-  // reviewer's sub-threshold probe of the since-removed elapsed-time bound,
-  // which deliberately accepted this very staleness.
   await installMockBridge(page, {
-    // Released on demand below; long enough that it is never waited out.
-    syncAgentsToActiveHuddleDelayMs: 45_000,
     relayAgents: [
       {
         pubkey: ALLOWLIST_RELAY_AGENT_PUBKEY,
@@ -2606,32 +2594,12 @@ test("a send held open by a no-write step still revalidates at the publish bound
   await page.keyboard.type("hello");
   await expect(input).toHaveText("@quinn hello");
 
-  const baselineCommands = await readCommandLog(page);
-  await page.getByTestId("send-message").click();
-
-  // The pre-side-effect pass has admitted quinn; the huddle sync now holds the
-  // publish open. Revoke before releasing, so the ordering is deterministic by
-  // construction rather than by timing.
-  await expect
-    .poll(async () =>
-      commandCount(await readCommandLog(page), "revalidate_relay_agents"),
-    )
-    .toBe(commandCount(baselineCommands, "revalidate_relay_agents") + 1);
   await page.evaluate((pubkey) => {
     window.__BUZZ_E2E__.mock ??= {};
-    window.__BUZZ_E2E__.mock.relayAgentRevalidationRevokedPubkeys = [pubkey];
+    window.__BUZZ_E2E__.mock.revokeAfterNextRevalidation = [pubkey];
   }, ALLOWLIST_RELAY_AGENT_PUBKEY);
-
-  // Release immediately — no post-revocation hold. Any conditional reuse of
-  // the admission pass (a trigger enumeration, an elapsed-time bound) would
-  // publish quinn's stale p tag here.
-  await expect
-    .poll(() =>
-      page.evaluate(
-        () => window.__BUZZ_E2E_RELEASE_HUDDLE_AGENT_SYNCS__?.() ?? 0,
-      ),
-    )
-    .toBeGreaterThan(0);
+  const baselineCommands = await readCommandLog(page);
+  await page.getByTestId("send-message").click();
 
   await expect(
     page.getByText("Could not authorize a mentioned agent.", { exact: false }),
@@ -2644,7 +2612,7 @@ test("a send held open by a no-write step still revalidates at the publish bound
     commandCount(baselineCommands, "revalidate_relay_agents") + 2,
   );
   expect(commandCount(commands, "sync_agents_to_active_huddle")).toBe(
-    commandCount(baselineCommands, "sync_agents_to_active_huddle") + 1,
+    commandCount(baselineCommands, "sync_agents_to_active_huddle"),
   );
   // Nothing on this leg wrote relay state — the second pass exists only
   // because the publish boundary is unconditional.

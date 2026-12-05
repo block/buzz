@@ -3,13 +3,7 @@ import * as React from "react";
 
 import type { TimelineMessage } from "@/features/messages/types";
 import { relayClient } from "@/shared/api/relayClient";
-import type { RelayEvent } from "@/shared/api/types";
-import {
-  KIND_HUDDLE_ENDED,
-  KIND_HUDDLE_PARTICIPANT_JOINED,
-  KIND_HUDDLE_PARTICIPANT_LEFT,
-  KIND_HUDDLE_STARTED,
-} from "@/shared/constants/kinds";
+import { KIND_HUDDLE_ENDED } from "@/shared/constants/kinds";
 import { cn } from "@/shared/lib/cn";
 import {
   Attachment,
@@ -29,11 +23,6 @@ type HuddleAttachmentProps = {
   message: TimelineMessage;
 };
 
-type HuddleLifecycleState = {
-  ended: boolean;
-  participants: Set<string>;
-};
-
 function parseEphemeralChannelId(content: string): string | null {
   try {
     const parsed = JSON.parse(content) as { ephemeral_channel_id?: unknown };
@@ -43,71 +32,6 @@ function parseEphemeralChannelId(content: string): string | null {
   } catch {
     return null;
   }
-}
-
-function lifecycleEventChannelId(event: RelayEvent): string | null {
-  return parseEphemeralChannelId(event.content);
-}
-
-function lifecycleParticipant(event: RelayEvent): string | null {
-  return (
-    event.tags.find(
-      (tag) => tag[0] === "p" && typeof tag[1] === "string",
-    )?.[1] ??
-    event.pubkey ??
-    null
-  );
-}
-
-function reconstructHuddleLifecycle(
-  events: Iterable<RelayEvent>,
-  fallbackCreatorPubkey: string | undefined,
-  ephemeralChannelId: string,
-): HuddleLifecycleState {
-  const sorted = [...events]
-    .filter((event) => lifecycleEventChannelId(event) === ephemeralChannelId)
-    .sort(
-      (left, right) =>
-        left.created_at - right.created_at ||
-        left.kind - right.kind ||
-        left.id.localeCompare(right.id),
-    );
-  const participants = new Set<string>();
-  let ended = false;
-
-  if (fallbackCreatorPubkey) {
-    participants.add(fallbackCreatorPubkey);
-  }
-
-  for (const event of sorted) {
-    switch (event.kind) {
-      case KIND_HUDDLE_STARTED:
-        ended = false;
-        if (event.pubkey) participants.add(event.pubkey);
-        break;
-      case KIND_HUDDLE_PARTICIPANT_JOINED: {
-        if (ended) break;
-        const pubkey = lifecycleParticipant(event);
-        if (pubkey) participants.add(pubkey);
-        break;
-      }
-      case KIND_HUDDLE_PARTICIPANT_LEFT: {
-        if (ended) break;
-        const pubkey = lifecycleParticipant(event);
-        if (pubkey) participants.delete(pubkey);
-        break;
-      }
-      case KIND_HUDDLE_ENDED:
-        ended = true;
-        break;
-    }
-  }
-
-  return { ended, participants };
-}
-
-function participantLabel(count: number) {
-  return `${count} participant${count === 1 ? "" : "s"}`;
 }
 
 export function HuddleAttachment({
@@ -120,81 +44,33 @@ export function HuddleAttachment({
     [message.body],
   );
   const { viewHuddleChannel } = useHuddle();
-  const [lifecycleState, setLifecycleState] =
-    React.useState<HuddleLifecycleState>(() => ({
-      ended: false,
-      participants: new Set(message.pubkey ? [message.pubkey] : []),
-    }));
-
+  const [endedChannelId, setEndedChannelId] = React.useState<string | null>(
+    null,
+  );
   React.useEffect(() => {
     if (!channelId || !ephemeralChannelId) return;
-
-    const huddleChannelId = ephemeralChannelId;
     let disposed = false;
-    let cleanup: (() => void) | null = null;
-    const seenEvents = new Map<string, RelayEvent>([
-      [
-        message.id,
-        {
-          id: message.id,
-          pubkey: message.pubkey ?? "",
-          kind: message.kind ?? KIND_HUDDLE_STARTED,
-          created_at: message.createdAt,
-          content: message.body,
-          tags: message.tags ?? [],
-          sig: "",
-        },
-      ],
-    ]);
-
-    function updateState() {
-      if (disposed) return;
-      setLifecycleState(
-        reconstructHuddleLifecycle(
-          seenEvents.values(),
-          message.pubkey,
-          huddleChannelId,
-        ),
-      );
-    }
-
-    updateState();
-    relayClient
+    const subscription = relayClient
       .subscribeToHuddleEvents(channelId, (event) => {
-        if (disposed || seenEvents.has(event.id)) return;
-        if (lifecycleEventChannelId(event) !== huddleChannelId) return;
-        seenEvents.set(event.id, event);
-        updateState();
-      })
-      .then((dispose) => {
-        if (disposed) {
-          void dispose();
-          return;
+        if (
+          !disposed &&
+          event.kind === KIND_HUDDLE_ENDED &&
+          parseEphemeralChannelId(event.content) === ephemeralChannelId
+        ) {
+          setEndedChannelId(ephemeralChannelId);
         }
-        cleanup = () => void dispose();
       })
-      .catch((error) => {
-        console.error("[HuddleAttachment] subscription failed:", error);
-      });
-
+      .catch((error) =>
+        console.error("[HuddleAttachment] subscription failed:", error),
+      );
     return () => {
       disposed = true;
-      cleanup?.();
+      void subscription.then((dispose) => dispose?.());
     };
-  }, [
-    channelId,
-    ephemeralChannelId,
-    message.body,
-    message.createdAt,
-    message.id,
-    message.kind,
-    message.pubkey,
-    message.tags,
-  ]);
-
-  const participantCount = Math.max(1, lifecycleState.participants.size);
-  const isEnded = lifecycleState.ended;
-  const displayEnded = isEnded || isHuddleStartStale(message.createdAt);
+  }, [channelId, ephemeralChannelId]);
+  const displayEnded =
+    endedChannelId === ephemeralChannelId ||
+    isHuddleStartStale(message.createdAt);
 
   if (!ephemeralChannelId) {
     return (
@@ -236,9 +112,6 @@ export function HuddleAttachment({
           <span aria-hidden="true"> · </span>
           {displayEnded ? "Ended" : "In progress"}
         </AttachmentTitle>
-        <AttachmentDescription>
-          {participantLabel(participantCount)}
-        </AttachmentDescription>
       </AttachmentContent>
       <AttachmentActions>
         <AttachmentAction
