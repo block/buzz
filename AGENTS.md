@@ -741,7 +741,7 @@ Key files:
 - [CONTRIBUTING.md](CONTRIBUTING.md) — setup, code style, PR process, how to add event kinds / CLI subcommands / HTTP endpoints
 - [TESTING.md](TESTING.md) — multi-agent E2E test guide
 - [ARCHITECTURE.md](ARCHITECTURE.md) — system design and component relationships
-- [RELEASING.md](RELEASING.md) — release process: `release-desktop`, `release-relay`, candidate tags, internal builds
+- [RELEASING.md](RELEASING.md) — release process: `release-desktop`, `release-relay`, candidate tags
 - [README.md](README.md) — project overview and quick start
 
 ### Mention editor contract

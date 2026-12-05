@@ -9,8 +9,7 @@ releases are documented in [block/buzz-mobile](https://github.com/block/buzz-mob
 | Relay | `just release-relay` | `ghcr.io/block/buzz` container image |
 
 The lanes version independently. Desktop reads its manifests and relay reads its
-crate manifest. The handoff to the private release pipeline remains manual
-because OSS CI cannot trigger private CI.
+crate manifest.
 
 ## Quick Start
 
