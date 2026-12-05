@@ -17,7 +17,12 @@ class SoloWorkingDots extends HookWidget {
   @override
   Widget build(BuildContext context) {
     final reducedMotion = MediaQuery.disableAnimationsOf(context);
-    final animate = TickerMode.valuesOf(context).enabled && !reducedMotion;
+    // Visibility.of also stops rows in a hidden IndexedStack tab, such as
+    // Messages while Home is showing, without a tab-wide TickerMode.
+    final animate =
+        TickerMode.valuesOf(context).enabled &&
+        Visibility.of(context) &&
+        !reducedMotion;
     // A per-row revision, not the shared step: a row that rejoins while
     // another row kept the clock running must still rebuild on its next tick.
     final revision = useState(0);

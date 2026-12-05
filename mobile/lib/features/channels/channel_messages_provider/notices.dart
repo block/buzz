@@ -95,7 +95,9 @@ extension _ChannelNotices on ChannelMessagesNotifier {
         // Pages carry their rows' reactions; notices read apart need their
         // own. Read them before the notices count as read, so a failure
         // reads the whole page again.
-        final aux = await _readNoticeAux(session, events);
+        final aux = await readChannelMessageAux(session, channelId, [
+          for (final event in events) event.id,
+        ]);
         if (!_isCurrentInit(initVersion)) return;
         if (page.length < NostrFilters.channelNoticePageSize) {
           if (floor == null) {
@@ -147,75 +149,86 @@ extension _ChannelNotices on ChannelMessagesNotifier {
       }
     }
   }
+}
 
-  /// The reactions to [notices] and the deletions of those reactions, in the
-  /// two steps a page's `include_aux` takes.
-  Future<List<NostrEvent>> _readNoticeAux(
-    RelaySessionNotifier session,
-    List<NostrEvent> notices,
-  ) async {
-    if (notices.isEmpty) return const [];
-    final aux = await _readTargeting(session, [
-      for (final event in notices) event.id,
-    ], NostrFilters.channelAuxKinds);
-    final reactions = [
-      for (final event in aux)
-        if (event.kind == EventKind.reaction) event.id,
-    ];
-    if (reactions.isEmpty) return aux;
-    final removed = await _readTargeting(session, reactions, _deletionKinds);
-    return [...aux, ...removed];
+/// The reactions to [messageIds] and the deletions of those reactions, in the
+/// two steps a page's `include_aux` takes.
+Future<List<NostrEvent>> readChannelMessageAux(
+  RelaySessionNotifier session,
+  String channelId,
+  List<String> messageIds, {
+  bool includeEdits = false,
+}) async {
+  if (messageIds.isEmpty) return const [];
+  final aux = await _readTargeting(session, channelId, messageIds, [
+    ...NostrFilters.channelAuxKinds,
+    if (includeEdits) EventKind.streamMessageEdit,
+  ]);
+  final deletableIds = [
+    for (final event in aux)
+      if (event.kind == EventKind.reaction ||
+          event.kind == EventKind.streamMessageEdit)
+        event.id,
+  ];
+  if (deletableIds.isEmpty) return aux;
+  final removed = await _readTargeting(
+    session,
+    channelId,
+    deletableIds,
+    _deletionKinds,
+  );
+  return [...aux, ...removed];
+}
+
+/// The events of [kinds] in this channel that target [eventIds], and the
+/// deletions that target them with no channel, [_auxTargetBatch] targets
+/// per read. See [NostrFilters.channelAux].
+Future<List<NostrEvent>> _readTargeting(
+  RelaySessionNotifier session,
+  String channelId,
+  List<String> eventIds,
+  List<int> kinds,
+) async {
+  final byId = <String, NostrEvent>{};
+  for (var start = 0; start < eventIds.length; start += _auxTargetBatch) {
+    final batch = eventIds.skip(start).take(_auxTargetBatch).toList();
+    final inChannel = await _readAllAux(
+      session,
+      batch,
+      kinds,
+      channelId: channelId,
+    );
+    final deletions = await _readAllAux(session, batch, _deletionKinds);
+    for (final event in [...inChannel, ...deletions]) {
+      byId[event.id] = event;
+    }
   }
+  return byId.values.toList();
+}
 
-  /// The events of [kinds] in this channel that target [eventIds], and the
-  /// deletions that target them with no channel, [_auxTargetBatch] targets
-  /// per read. See [NostrFilters.channelAux].
-  Future<List<NostrEvent>> _readTargeting(
-    RelaySessionNotifier session,
-    List<String> eventIds,
-    List<int> kinds,
-  ) async {
-    final byId = <String, NostrEvent>{};
-    for (var start = 0; start < eventIds.length; start += _auxTargetBatch) {
-      final batch = eventIds.skip(start).take(_auxTargetBatch).toList();
-      final inChannel = await _readAllAux(
-        session,
-        batch,
-        kinds,
+/// Every [NostrFilters.channelAux] event of [kinds] for [eventIds], page
+/// by page.
+Future<List<NostrEvent>> _readAllAux(
+  RelaySessionNotifier session,
+  List<String> eventIds,
+  List<int> kinds, {
+  String? channelId,
+}) async {
+  final events = <NostrEvent>[];
+  ChannelPageCursor? cursor;
+  for (var page = 0; page < _maxAuxPages; page++) {
+    final read = await session.queryRelay([
+      NostrFilters.channelAux(
+        eventIds,
         channelId: channelId,
-      );
-      final deletions = await _readAllAux(session, batch, _deletionKinds);
-      for (final event in [...inChannel, ...deletions]) {
-        byId[event.id] = event;
-      }
-    }
-    return byId.values.toList();
+        kinds: kinds,
+        until: cursor?.createdAt,
+        beforeId: cursor?.eventId,
+      ),
+    ]);
+    events.addAll(read);
+    if (read.length < NostrFilters.channelAuxLimit) break;
+    cursor = _nextCursor(read, cursor, 'Reactions');
   }
-
-  /// Every [NostrFilters.channelAux] event of [kinds] for [eventIds], page
-  /// by page.
-  Future<List<NostrEvent>> _readAllAux(
-    RelaySessionNotifier session,
-    List<String> eventIds,
-    List<int> kinds, {
-    String? channelId,
-  }) async {
-    final events = <NostrEvent>[];
-    ChannelPageCursor? cursor;
-    for (var page = 0; page < _maxAuxPages; page++) {
-      final read = await session.queryRelay([
-        NostrFilters.channelAux(
-          eventIds,
-          channelId: channelId,
-          kinds: kinds,
-          until: cursor?.createdAt,
-          beforeId: cursor?.eventId,
-        ),
-      ]);
-      events.addAll(read);
-      if (read.length < NostrFilters.channelAuxLimit) break;
-      cursor = _nextCursor(read, cursor, 'Reactions');
-    }
-    return events;
-  }
+  return events;
 }

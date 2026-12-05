@@ -7,6 +7,7 @@ class _ThreadComposer extends ConsumerWidget {
     required this.head,
     required this.effectiveRootId,
     required this.focusNode,
+    required this.focusOnOpen,
     required this.onFocusRestorerChanged,
     required this.onFocusRequested,
     required this.prefillScopeMessages,
@@ -17,6 +18,7 @@ class _ThreadComposer extends ConsumerWidget {
   final TimelineMessage head;
   final String effectiveRootId;
   final FocusNode focusNode;
+  final bool focusOnOpen;
   final ValueChanged<VoidCallback> onFocusRestorerChanged;
   final VoidCallback onFocusRequested;
   final List<TimelineMessage> prefillScopeMessages;
@@ -37,6 +39,7 @@ class _ThreadComposer extends ConsumerWidget {
             visibleEventIds: prefillScopeMessages.map((message) => message.id),
           ),
         ComposeBar(
+          focusOnOpen: focusOnOpen,
           channelId: channelId,
           focusNode: focusNode,
           onFocusRestorerChanged: onFocusRestorerChanged,

@@ -1,3 +1,5 @@
+import '../../../helpers/widget_helpers.dart';
+
 import 'package:buzz/features/channels/huddle_lifecycle_provider.dart';
 import 'package:buzz/features/channels/me/me_messages_provider.dart';
 import 'package:buzz/shared/read_state/read_state_provider.dart';
@@ -1149,7 +1151,6 @@ void main() {
             home: HomePage(
               settingsPageBuilder: (_) => const SizedBox(),
               onAgents: (_) {},
-              defaultAgentBuilder: (_) => const SizedBox(),
               openBestieConversation: (_, _, _) async {},
               mePageBuilder: (_, chat, workspace) => MePage(
                 sliver: true,
@@ -1160,6 +1161,7 @@ void main() {
           ),
         ),
       );
+      WidgetHelpers.selectMessagesTab(tester);
       for (var i = 0; i < 10; i++) {
         await tester.pump(const Duration(milliseconds: 100));
       }

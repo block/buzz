@@ -1,3 +1,5 @@
+import '../../helpers/widget_helpers.dart';
+
 import 'package:buzz/features/channels/channel.dart';
 import 'package:buzz/features/channels/channel_stars/channel_stars_provider.dart';
 import 'package:buzz/features/channels/channel_stars/channel_stars_storage.dart';
@@ -83,7 +85,6 @@ void main() {
           home: HomePage(
             settingsPageBuilder: (_) => const SizedBox(),
             onAgents: (_) {},
-            defaultAgentBuilder: (_) => const SizedBox(),
             openBestieConversation: (_, _, _) async {},
             mePageBuilder: (_, chat, project) => MePage(
               sliver: true,
@@ -109,6 +110,8 @@ void main() {
       await tester.pump(const Duration(milliseconds: 16));
       expect(hiddenAvatar, findsNothing);
     }
+    WidgetHelpers.selectMessagesTab(tester);
+    await tester.pump();
     expect(find.text('Direct messages'), findsOneWidget);
     expect(avatarRequests, isEmpty);
     expect(presenceRequests(), [

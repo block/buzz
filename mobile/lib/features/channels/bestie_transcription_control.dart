@@ -50,7 +50,9 @@ class BestieTranscriptionControl extends HookConsumerWidget {
     required this.scope,
     required this.recipient,
     required this.child,
+    this.recoveryOnly = false,
   });
+  final bool recoveryOnly;
   final String scope;
   final String? recipient;
   final Widget child;
@@ -274,8 +276,21 @@ class BestieTranscriptionControl extends HookConsumerWidget {
       appRouteObserver.subscribe(observer, route);
       return () => appRouteObserver.unsubscribe(observer);
     }, [route]);
+    if (recoveryOnly &&
+        draft.value == null &&
+        progress.draft == null &&
+        error.value == null &&
+        !job.busy &&
+        phase.value != 'Opening conversation') {
+      return const SizedBox.shrink();
+    }
     return BestieTranscriptionSurface(
-      enabled: recipient != null && !job.busy && progress.draft == null,
+      inlineRecovery: recoveryOnly,
+      enabled:
+          !recoveryOnly &&
+          recipient != null &&
+          !job.busy &&
+          progress.draft == null,
       recording: phase.value == 'Listening',
       preparing: phase.value == 'Preparing speech',
       processingLabel: job.busy

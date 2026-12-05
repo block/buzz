@@ -22,6 +22,9 @@ class ObservedUnreadEvent {
   /// as its unread evidence, so eviction and deletion agree.
   final NostrEvent? activityEvent;
 
+  /// Non-quiet message available to the Home recap.
+  final NostrEvent? recapEvent;
+
   const ObservedUnreadEvent({
     required this.id,
     required this.createdAt,
@@ -30,6 +33,7 @@ class ObservedUnreadEvent {
     required this.countsTowardBadge,
     this.channelCatchUp = false,
     this.activityEvent,
+    this.recapEvent,
   });
 }
 
@@ -72,6 +76,7 @@ ObservedUnreadEvent makeObservedUnreadEvent({
   required bool isThreadedReply,
   bool isBroadcast = false,
   NostrEvent? activityEvent,
+  NostrEvent? recapEvent,
 }) {
   final isDm = channelType == 'dm';
   return ObservedUnreadEvent(
@@ -88,6 +93,7 @@ ObservedUnreadEvent makeObservedUnreadEvent({
       highPriority: highPriority,
     ),
     activityEvent: activityEvent,
+    recapEvent: recapEvent,
   );
 }
 

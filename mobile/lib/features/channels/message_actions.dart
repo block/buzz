@@ -82,6 +82,7 @@ Future<void> showMessageActions({
   required TimelineMessage message,
   required String channelId,
   required bool canManageMessage,
+  bool canEdit = true,
   List<TimelineMessage>? allMessages,
   VoidCallback? onReply,
   List<TimelineReaction>? reactions,
@@ -217,18 +218,19 @@ Future<void> showMessageActions({
                   if (canManageMessage)
                     SheetActionSection(
                       children: [
-                        ListTile(
-                          leading: const AppListRowIcon(BuzzIcons.pencil),
-                          title: const Text('Edit message'),
-                          onTap: () {
-                            if (!_selectMessageAction(sheetContext)) return;
-                            showMessageEditSheet(
-                              context: context,
-                              message: message,
-                              channelId: channelId,
-                            );
-                          },
-                        ),
+                        if (canEdit)
+                          ListTile(
+                            leading: const AppListRowIcon(BuzzIcons.pencil),
+                            title: const Text('Edit message'),
+                            onTap: () {
+                              if (!_selectMessageAction(sheetContext)) return;
+                              showMessageEditSheet(
+                                context: context,
+                                message: message,
+                                channelId: channelId,
+                              );
+                            },
+                          ),
                         ListTile(
                           leading: AppListRowIcon(
                             BuzzIcons.trash2,

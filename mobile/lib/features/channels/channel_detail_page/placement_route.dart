@@ -13,6 +13,7 @@ class ChannelDetailPage extends ConsumerWidget {
   final String? initialAssistant;
   final String? initialMessageId;
   final String? initialThreadRootId;
+  final bool focusComposer;
 
   /// Reads targets only once the newest window is current, which usually
   /// holds them, as for a Search hit. A page closed first reads nothing.
@@ -26,6 +27,7 @@ class ChannelDetailPage extends ConsumerWidget {
     this.placement = ChannelRoutePlacement.lookup,
     this.initialAssistant,
     this.initialMessageId,
+    this.focusComposer = false,
     this.initialThreadRootId,
     this.targetsAwaitWindow = false,
     this.initialThreadRouteBehavior = InitialThreadRouteBehavior.push,
@@ -70,6 +72,7 @@ class ChannelDetailPage extends ConsumerWidget {
         initialThreadRootId: initialThreadRootId,
         targetsAwaitWindow: targetsAwaitWindow,
         initialThreadRouteBehavior: initialThreadRouteBehavior,
+        focusComposer: focusComposer,
       ),
     );
   }

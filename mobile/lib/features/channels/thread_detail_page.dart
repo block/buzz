@@ -86,10 +86,6 @@ part 'thread_detail_page/avatar.dart';
 part 'thread_detail_page/app_bar.dart';
 part 'thread_detail_page/composer.dart';
 
-const _landingHighlightDuration = Duration(seconds: 3);
-const _landingHighlightDelay = Duration(milliseconds: 50);
-const _landingHighlightTransitionDuration = Duration(milliseconds: 300);
-
 /// Full-screen thread detail page.
 ///
 /// Shows the thread head message, direct replies, typing indicators scoped to
@@ -103,6 +99,7 @@ class ThreadDetailPage extends HookConsumerWidget {
   final bool isMember;
   final bool isArchived;
   final String? initialMessageId;
+  final bool focusComposer;
 
   /// Overrides the tail jump only in deterministic lazy-layout tests.
   @visibleForTesting
@@ -118,6 +115,7 @@ class ThreadDetailPage extends HookConsumerWidget {
     required this.isMember,
     required this.isArchived,
     this.initialMessageId,
+    this.focusComposer = false,
     this.jumpThreadTailForTesting,
   });
 
@@ -1153,6 +1151,7 @@ class ThreadDetailPage extends HookConsumerWidget {
                     mainAxisSize: MainAxisSize.min,
                     children: [
                       _ThreadComposer(
+                        focusOnOpen: focusComposer,
                         channelId: channelId,
                         channel: channel,
                         head: threadHead,

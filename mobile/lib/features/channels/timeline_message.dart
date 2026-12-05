@@ -462,58 +462,17 @@ List<TimelineMessage> _formatTimeline(
     }
   }
 
-  // 3. Aggregate reactions: targetId → { emoji → { pubkey → eventId } }.
-  final reactionMap = <String, Map<String, Map<String, String>>>{};
-  final reactionEmojiUrls = <String, Map<String, String>>{};
-  for (final event in events) {
-    if (event.kind != EventKind.reaction) continue;
-    if (deletedIds.contains(event.id)) continue;
-
-    final targetId = _lastETag(event.tags);
-    if (targetId == null || deletedIds.contains(targetId)) continue;
-
-    final emoji = event.content.trim();
-    if (emoji.isEmpty) continue;
-
-    reactionMap
-            .putIfAbsent(targetId, () => {})
-            .putIfAbsent(emoji, () => {})[event.pubkey.toLowerCase()] =
-        event.id;
-
-    final shortcode = normalizeShortcode(emoji);
-    if (shortcode != null) {
-      for (final tag in event.tags) {
-        if (tag.length < 3 || tag[0] != 'emoji') continue;
-        if (normalizeShortcode(tag[1]) == shortcode) {
-          reactionEmojiUrls.putIfAbsent(targetId, () => {})[emoji] = tag[2];
-          break;
-        }
-      }
-    }
-  }
-
+  final aggregatedReactions = _aggregateTimelineReactions(events, deletedIds);
+  final reactionMap = aggregatedReactions.reactionMap;
+  final reactionEmojiUrls = aggregatedReactions.reactionEmojiUrls;
   final normalizedCurrentPubkey = currentPubkey?.toLowerCase();
 
-  List<TimelineReaction> reactionsFor(String eventId) {
-    final emojiMap = reactionMap[eventId];
-    if (emojiMap == null) return const [];
-
-    return [
-      for (final entry in emojiMap.entries)
-        TimelineReaction(
-          emoji: entry.key,
-          count: entry.value.length,
-          reactedByCurrentUser:
-              normalizedCurrentPubkey != null &&
-              entry.value.containsKey(normalizedCurrentPubkey),
-          userPubkeys: entry.value.keys.toList(),
-          emojiUrl: reactionEmojiUrls[eventId]?[entry.key],
-          currentUserReactionId: normalizedCurrentPubkey != null
-              ? entry.value[normalizedCurrentPubkey]
-              : null,
-        ),
-    ];
-  }
+  List<TimelineReaction> reactionsFor(String targetId) =>
+      _buildTimelineReactions(
+        reactionMap[targetId],
+        reactionEmojiUrls[targetId],
+        normalizedCurrentPubkey,
+      );
 
   final previousById = formatter?._previousById;
   final nextById = formatter != null
@@ -1069,4 +1028,86 @@ String? _canonicalHuddleRoomId(Object? value) {
     return null;
   }
   return text.toLowerCase();
+}
+
+typedef _AggregatedTimelineReactions = ({
+  Map<String, Map<String, Map<String, String>>> reactionMap,
+  Map<String, Map<String, String>> reactionEmojiUrls,
+});
+
+_AggregatedTimelineReactions _aggregateTimelineReactions(
+  List<NostrEvent> events,
+  Set<String> deletedIds,
+) {
+  // 3. Aggregate reactions: targetId → { emoji → { pubkey → eventId } }.
+  final reactionMap = <String, Map<String, Map<String, String>>>{};
+  final reactionEmojiUrls = <String, Map<String, String>>{};
+  for (final event in events) {
+    if (event.kind != EventKind.reaction) continue;
+    if (deletedIds.contains(event.id)) continue;
+
+    final targetId = _lastETag(event.tags);
+    if (targetId == null || deletedIds.contains(targetId)) continue;
+
+    final emoji = event.content.trim();
+    if (emoji.isEmpty) continue;
+
+    reactionMap
+            .putIfAbsent(targetId, () => {})
+            .putIfAbsent(emoji, () => {})[event.pubkey.toLowerCase()] =
+        event.id;
+
+    final shortcode = normalizeShortcode(emoji);
+    if (shortcode != null) {
+      for (final tag in event.tags) {
+        if (tag.length < 3 || tag[0] != 'emoji') continue;
+        if (normalizeShortcode(tag[1]) == shortcode) {
+          reactionEmojiUrls.putIfAbsent(targetId, () => {})[emoji] = tag[2];
+          break;
+        }
+      }
+    }
+  }
+  return (reactionMap: reactionMap, reactionEmojiUrls: reactionEmojiUrls);
+}
+
+List<TimelineReaction> _buildTimelineReactions(
+  Map<String, Map<String, String>>? emojiMap,
+  Map<String, String>? emojiUrls,
+  String? normalizedCurrentPubkey,
+) {
+  if (emojiMap == null) return const [];
+  return [
+    for (final entry in emojiMap.entries)
+      TimelineReaction(
+        emoji: entry.key,
+        count: entry.value.length,
+        reactedByCurrentUser:
+            normalizedCurrentPubkey != null &&
+            entry.value.containsKey(normalizedCurrentPubkey),
+        userPubkeys: entry.value.keys.toList(),
+        emojiUrl: emojiUrls?[entry.key],
+        currentUserReactionId: normalizedCurrentPubkey != null
+            ? entry.value[normalizedCurrentPubkey]
+            : null,
+      ),
+  ];
+}
+
+Map<String, List<TimelineReaction>> timelineReactionsByMessage(
+  List<NostrEvent> events,
+  Set<String> deletedIds,
+  String? currentPubkey,
+) {
+  final aggregated = _aggregateTimelineReactions(events, deletedIds);
+  final normalizedCurrentPubkey = currentPubkey?.toLowerCase();
+
+  return {
+    for (final message in aggregated.reactionMap.entries)
+      message.key: _buildTimelineReactions(
+        message.value,
+        aggregated.reactionEmojiUrls[message.key],
+        normalizedCurrentPubkey,
+      ),
+  };
 }

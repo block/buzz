@@ -11,6 +11,7 @@ import 'package:buzz/shared/http/app_http_client.dart';
 
 import '../hosted/hosted_relay_auth.dart';
 import '../utils/bounded_fetch.dart';
+import '../widgets/pause_when_hidden.dart';
 import 'media_auth.dart';
 import 'media_disk_cache.dart';
 
@@ -901,16 +902,19 @@ class MediaImage extends ConsumerWidget {
     final image = ResizeImage.resizeIfNeeded(cacheWidth, null, provider);
     return _AbandonWhenGone(
       image: image,
-      child: Image(
-        image: image,
-        fit: fit,
-        width: width,
-        height: height,
-        semanticLabel: semanticLabel,
-        errorBuilder: errorBuilder ?? this.errorBuilder,
-        frameBuilder: frameBuilder,
-        filterQuality: filterQuality,
-        gaplessPlayback: true,
+      // Animated avatars and custom emoji stop in a hidden tab.
+      child: PauseWhenHidden(
+        child: Image(
+          image: image,
+          fit: fit,
+          width: width,
+          height: height,
+          semanticLabel: semanticLabel,
+          errorBuilder: errorBuilder ?? this.errorBuilder,
+          frameBuilder: frameBuilder,
+          filterQuality: filterQuality,
+          gaplessPlayback: true,
+        ),
       ),
     );
   }

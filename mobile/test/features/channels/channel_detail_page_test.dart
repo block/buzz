@@ -4196,11 +4196,11 @@ void main() {
             home: HomePage(
               settingsPageBuilder: (_) => const SizedBox(),
               onAgents: (_) {},
-              defaultAgentBuilder: (_) => const SizedBox(),
               openBestieConversation: (_, _, _) async {},
             ),
           ),
         );
+        WidgetHelpers.selectMessagesTab(tester);
         await tester.pumpAndSettle();
         ConversationPaneScope.maybeOf(
           tester.element(find.byType(ChannelsPage)),

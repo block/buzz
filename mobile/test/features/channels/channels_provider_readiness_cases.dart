@@ -2,6 +2,115 @@ part of 'channels_provider_test.dart';
 
 void _unreadReadinessCases() {
   test(
+    'recap watermark requires a complete window for the current channel generation',
+    () async {
+      final session = _FakeRelaySession(
+        enforceHistoryLimits: true,
+        memberships: [_membership(_channelA, 'me')],
+        metadata: [_meta(id: _channelA, name: 'Alpha')],
+        recentMessages: [
+          for (var i = 0; i < 1001; i++)
+            NostrEvent(
+              id: 'post-$i',
+              pubkey: 'alice',
+              createdAt: 100 + i,
+              kind: 9,
+              tags: const [
+                ['h', _channelA],
+              ],
+              content: 'post',
+              sig: '',
+            ),
+        ],
+      );
+      final container = _buildContainer(session: session);
+      addTearDown(container.dispose);
+      await container.read(channelsProvider.future);
+      final notifier = container.read(channelsProvider.notifier);
+      await notifier.waitForUnreadCatchUp();
+      expect(notifier.hasCompleteUnreadWindow(_channelA), isFalse);
+      session.memberships = [
+        ...session.memberships,
+        _membership(_channelB, 'me'),
+      ];
+      session.metadata = [
+        ...session.metadata,
+        _meta(id: _channelB, name: 'Bravo'),
+      ];
+      session.pauseNextUnreadCatchUpQuery();
+      await notifier.refresh();
+      await session.nextUnreadCatchUpQueryStarted;
+      expect(notifier.hasCompleteUnreadWindow(_channelB), isFalse);
+      session.resumePausedUnreadCatchUpQuery();
+      await notifier.waitForUnreadCatchUp();
+      expect(notifier.hasCompleteUnreadWindow(_channelB), isTrue);
+      await notifier.refresh();
+      await notifier.waitForUnreadCatchUp();
+      expect(notifier.hasCompleteUnreadWindow(_channelB), isTrue);
+      expect(notifier.hasCompleteUnreadWindow(_channelA), isFalse);
+    },
+  );
+  test(
+    'recap watermark needs the mute state and read time its window used',
+    () async {
+      final session = _FakeRelaySession(
+        memberships: [_membership(_channelA, 'me')],
+        metadata: [_meta(id: _channelA, name: 'Alpha')],
+      );
+      final mutes = _TestMutes(initiallyMuted: {_channelA});
+      final container = _buildContainer(
+        session: session,
+        mutes: mutes,
+        overrides: [readStateProvider.overrideWith(_ReadyReadState.new)],
+      );
+      addTearDown(container.dispose);
+      final notifier = container.read(channelsProvider.notifier);
+      final readState =
+          container.read(readStateProvider.notifier) as _ReadyReadState;
+      readState.read({_channelA: 500});
+      await container.read(channelsProvider.future);
+      await notifier.waitForUnreadCatchUp();
+      expect(notifier.hasCompleteUnreadWindow(_channelA), isTrue);
+
+      // Unmuting exposes older backlog the muted window never asked for.
+      mutes.unmute();
+      expect(notifier.hasCompleteUnreadWindow(_channelA), isFalse);
+      await notifier.refresh();
+      await notifier.waitForUnreadCatchUp();
+      expect(notifier.hasCompleteUnreadWindow(_channelA), isTrue);
+
+      // So does a read time that moved back: the window starts after it.
+      readState.read({_channelA: 100});
+      expect(notifier.hasCompleteUnreadWindow(_channelA), isFalse);
+      readState.read({_channelA: 900});
+      expect(notifier.hasCompleteUnreadWindow(_channelA), isTrue);
+
+      // A post skipped while muted is missing from the window after unmute.
+      mutes.mute(_channelA);
+      session.emit(_signedPost(950));
+      await _settle();
+      mutes.unmute();
+      expect(notifier.hasCompleteUnreadWindow(_channelA), isFalse);
+
+      // So is one skipped while a catch-up is out, whatever that fetch saw.
+      mutes.mute(_channelA);
+      await notifier.refresh();
+      await notifier.waitForUnreadCatchUp();
+      mutes.unmute();
+      session.pauseNextUnreadCatchUpQuery();
+      final refreshing = notifier.refresh();
+      await session.nextUnreadCatchUpQueryStarted;
+      mutes.mute(_channelA);
+      session.emit(_signedPost(960));
+      await _settle();
+      mutes.unmute();
+      session.resumePausedUnreadCatchUpQuery();
+      await refreshing;
+      await notifier.waitForUnreadCatchUp();
+      expect(notifier.hasCompleteUnreadWindow(_channelA), isFalse);
+    },
+  );
+  test(
     'retired unread completion cannot overwrite destination settlement',
     () async {
       final session = _FakeRelaySession(

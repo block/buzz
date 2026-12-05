@@ -4937,6 +4937,8 @@ class _TestMutes extends ChannelMutesNotifier {
 
   void unmute() => state = _muted(const {});
 
+  void mute(String id) => state = _muted({id});
+
   static ChannelMutesState _muted(Set<String> channelIds) => ChannelMutesState(
     isReady: true,
     store: ChannelMuteStore(
@@ -5723,6 +5725,7 @@ class _ActivityReadState extends ReadStateNotifier {
 }
 
 class _FakeAppLifecycleNotifier extends AppLifecycleNotifier {
+  void pause() => state = AppLifecycleState.paused;
   @override
   AppLifecycleState build() => AppLifecycleState.resumed;
 }

@@ -1,3 +1,4 @@
+import 'package:buzz/features/home/messages_navigation_bar.dart';
 import 'package:buzz/shared/hosted/known_community_sync_provider.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -30,6 +31,13 @@ class WidgetHelpers {
         ),
       ),
     );
+  }
+
+  /// Selects the Messages inventory from the workspace's default Home tab.
+  static void selectMessagesTab(WidgetTester tester) {
+    tester
+        .widget<MessagesNavigationBar>(find.byType(MessagesNavigationBar))
+        .selectTab(MobileTab.messages);
   }
 
   /// Pumps until [finder] matches, letting real async work such as an image

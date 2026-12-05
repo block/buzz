@@ -6,7 +6,6 @@ import 'package:buzz/features/agents/agents_page.dart';
 import 'package:buzz/features/channels/channel.dart';
 import 'package:buzz/features/channels/channel_detail_page.dart';
 import 'package:buzz/features/channels/channels_provider.dart';
-import 'package:buzz/features/channels/default_agent_launcher.dart';
 import 'package:buzz/features/channels/unread_badge/observed_unread_event.dart';
 import 'package:buzz/features/channels/me/me_section.dart';
 import 'package:buzz/features/home/home_page.dart';
@@ -64,8 +63,6 @@ void main() {
         home: HomePage(
           onAgents: showAgents,
           openBestieConversation: (_, _, _) async {},
-          defaultAgentBuilder: (context) =>
-              DefaultAgentLauncher(onChooseAgent: () => showAgents(context)),
           mePageBuilder: (_, _, _) => const SliverToBoxAdapter(
             child: MeSection(label: 'Chats', children: [Text('Personal')]),
           ),
@@ -108,6 +105,10 @@ void main() {
         await tester.pumpAndSettle();
       }
 
+      tester
+          .widget<MessagesNavigationBar>(find.byType(MessagesNavigationBar))
+          .selectTab(MobileTab.messages);
+      await tester.pumpAndSettle();
       final pane = ConversationPaneScope.maybeOf(
         tester.element(find.text('Personal')),
       )!;
@@ -335,6 +336,10 @@ void main() {
         ],
       ),
     );
+    await tester.pumpAndSettle();
+    tester
+        .widget<MessagesNavigationBar>(find.byType(MessagesNavigationBar))
+        .selectTab(MobileTab.messages);
     await tester.pumpAndSettle();
     final pane = ConversationPaneScope.maybeOf(
       tester.element(find.text('Personal')),

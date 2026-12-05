@@ -33,6 +33,7 @@ class IosMessageCreateButton extends HookConsumerWidget {
     this.width = 64,
     this.height = 48,
     this.plain = true,
+    this.keepVisibleBehindSheet = false,
     this.fillWidth = false,
     this.enabled = true,
     this.selectedIndex,
@@ -45,6 +46,7 @@ class IosMessageCreateButton extends HookConsumerWidget {
     this.navigationAxis = Axis.horizontal,
   });
 
+  final bool keepVisibleBehindSheet;
   final Set<int> dividerBefore;
   final Set<int> destructiveIndices;
   final Map<int, String> sectionTitles;
@@ -122,7 +124,7 @@ class IosMessageCreateButton extends HookConsumerWidget {
       ],
     );
     final avatar = useFuture(avatarFuture, preserveState: false).data;
-    if (!nativeControlsVisible) {
+    if (!nativeControlsVisible && !keepVisibleBehindSheet) {
       return SizedBox(width: width, height: height);
     }
     return HookBuilder(builder: (context) => _buildNative(context, avatar));

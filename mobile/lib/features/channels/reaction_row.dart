@@ -189,6 +189,10 @@ bool Function() captureReactionCommunity(ProviderContainer container) {
 VoidCallback addReactionPickerFor({
   required BuildContext context,
   required TimelineMessage message,
+  ValueChanged<String>? onAdded,
+  ValueChanged<String>? onPicked,
+  VoidCallback? onDismiss,
+  VoidCallback? onFailed,
 }) {
   final container = ProviderScope.containerOf(context, listen: false);
   final navigator = Navigator.of(context);
@@ -197,15 +201,26 @@ VoidCallback addReactionPickerFor({
     final stillCurrent = captureReactionCommunity(container);
     showEmojiPicker(
       context: navigator.context,
+      onDismiss: onDismiss,
       onSelect: (emoji) {
         if (!stillCurrent()) return;
+        onPicked?.call(emoji);
         container.read(recentEmojiProvider.notifier).record(emoji);
         armReactionBurst(container, message, emoji);
         reportReactionFailure(
           navigator.context,
           container
               .read(channelActionsProvider)
-              .addReaction(message.id, emoji, targetAuthor: message.pubkey),
+              .addReaction(message.id, emoji, targetAuthor: message.pubkey)
+              .then(
+                (_) {
+                  if (stillCurrent()) onAdded?.call(emoji);
+                },
+                onError: (Object error, StackTrace stack) {
+                  if (stillCurrent()) onFailed?.call();
+                  Error.throwWithStackTrace(error, stack);
+                },
+              ),
           adding: true,
         );
       },
@@ -224,6 +239,9 @@ class ReactionRow extends HookWidget {
   /// Groups reaction controls in one capsule attached to a bubble.
   final bool combined;
 
+  /// Surface behind a combined capsule when the page overrides its theme.
+  final Color? strokeColor;
+
   final List<TimelineReaction> reactions;
   final void Function(String emoji) onToggle;
 
@@ -235,6 +253,14 @@ class ReactionRow extends HookWidget {
   /// Invoked by the `+` pill. Required when [showAddButton] is set.
   final VoidCallback? onAddReaction;
 
+  final String? enteringEmoji;
+  final double entranceProgress;
+
+  /// Opens the reaction footprint and capsule together over the first 250 ms.
+  static const entranceLayoutCurve = Interval(0, .625, curve: Curves.easeOut);
+
+  final bool enteringCapsule;
+
   const ReactionRow({
     super.key,
     required this.messageId,
@@ -243,6 +269,10 @@ class ReactionRow extends HookWidget {
     required this.onToggle,
     this.showAddButton = false,
     this.combined = false,
+    this.enteringEmoji,
+    this.entranceProgress = 1,
+    this.enteringCapsule = false,
+    this.strokeColor,
     this.onAddReaction,
   });
 
@@ -270,6 +300,23 @@ class ReactionRow extends HookWidget {
     if (reactions.isEmpty && !showAddButton) return const SizedBox.shrink();
 
     if (combined && reactions.isNotEmpty) {
+      const easing = Cubic(.45, 0, .55, 1);
+      final growth = const Interval(
+        0,
+        .375,
+        curve: easing,
+      ).transform(entranceProgress);
+      final settle = entranceLayoutCurve.transform(entranceProgress);
+      final landing = const Interval(
+        .625,
+        1,
+        curve: easing,
+      ).transform(entranceProgress);
+      final capsuleOpacity = enteringCapsule ? settle : 1.0;
+      Widget settleIn(Widget child, double phase) => Transform.translate(
+        offset: Offset(0, 5 * (1 - phase)),
+        child: Transform.scale(scale: .84 + .16 * phase, child: child),
+      );
       final count = reactions.fold<int>(
         0,
         (sum, reaction) => sum + reaction.count,
@@ -302,37 +349,93 @@ class ReactionRow extends HookWidget {
               onTap: openDetails,
               onLongPress: openDetails,
               child: ExcludeSemantics(
-                child: DecoratedBox(
-                  decoration: BoxDecoration(
-                    color: context.colors.secondaryContainer,
-                    borderRadius: BorderRadius.circular(Radii.container),
-                    border: Border.all(color: context.colors.surface, width: 2),
-                  ),
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: Grid.xxs + Grid.quarter,
-                      vertical: Grid.half,
-                    ),
-                    child: Wrap(
-                      crossAxisAlignment: WrapCrossAlignment.center,
-                      spacing: Grid.quarter,
-                      runSpacing: Grid.quarter,
-                      children: [
-                        for (final reaction in reactions)
-                          Padding(
-                            padding: const EdgeInsets.all(Grid.quarter),
-                            child: _ReactionEmoji(reaction: reaction, size: 20),
-                          ),
-                        Padding(
-                          padding: const EdgeInsets.only(left: Grid.half),
-                          child: Text(
-                            '${reactions.fold<int>(0, (sum, reaction) => sum + reaction.count)}',
-                            style: context.textTheme.labelMedium,
+                child: Stack(
+                  children: [
+                    Positioned.fill(
+                      child: settleIn(
+                        DecoratedBox(
+                          decoration: BoxDecoration(
+                            color: context.colors.secondaryContainer.withValues(
+                              alpha: capsuleOpacity,
+                            ),
+                            borderRadius: BorderRadius.circular(
+                              Radii.container,
+                            ),
+                            border: Border.all(
+                              color: (strokeColor ?? context.colors.surface)
+                                  .withValues(alpha: capsuleOpacity),
+                              width: 2,
+                            ),
                           ),
                         ),
-                      ],
+                        capsuleOpacity,
+                      ),
                     ),
-                  ),
+                    Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: Grid.xxs + Grid.quarter + 2,
+                        vertical: Grid.half + 2,
+                      ),
+                      child: Wrap(
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        spacing: Grid.quarter,
+                        runSpacing: Grid.quarter,
+                        children: [
+                          for (final reaction in reactions)
+                            Padding(
+                              padding: const EdgeInsets.all(Grid.quarter),
+                              child: reaction.emoji == enteringEmoji
+                                  ? Transform.scale(
+                                      scale: 1 + .5 * growth * (1 - landing),
+                                      child: Transform.rotate(
+                                        angle: -.10 * growth * (1 - landing),
+                                        child: Opacity(
+                                          opacity: growth,
+                                          child: ReactionEmojiGlyph(
+                                            reaction: reaction,
+                                            size: 20,
+                                          ),
+                                        ),
+                                      ),
+                                    )
+                                  : ReactionEmojiGlyph(
+                                      reaction: reaction,
+                                      size: 20,
+                                    ),
+                            ),
+                          Padding(
+                            padding: const EdgeInsets.only(left: Grid.half),
+                            child: Stack(
+                              alignment: Alignment.center,
+                              children: [
+                                if (enteringEmoji != null &&
+                                    !enteringCapsule &&
+                                    settle < 1 &&
+                                    count > 1)
+                                  Opacity(
+                                    opacity: 1 - settle,
+                                    child: Text(
+                                      '${count - 1}',
+                                      style: context.textTheme.labelMedium,
+                                    ),
+                                  ),
+                                settleIn(
+                                  Opacity(
+                                    opacity: enteringEmoji == null ? 1 : settle,
+                                    child: Text(
+                                      '$count',
+                                      style: context.textTheme.labelMedium,
+                                    ),
+                                  ),
+                                  enteringEmoji == null ? 1 : settle,
+                                ),
+                              ],
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
                 ),
               ),
             ),
@@ -486,7 +589,7 @@ class _ReactionPill extends HookConsumerWidget {
               // in rather than hugging the left edge.
               mainAxisAlignment: MainAxisAlignment.center,
               children: [
-                _ReactionEmoji(reaction: reaction, size: _pillGlyphSize),
+                ReactionEmojiGlyph(reaction: reaction, size: _pillGlyphSize),
                 const SizedBox(width: _pillGap),
                 // Desktop shows the count even at 1; hiding it made a fresh
                 // reaction jump in width the moment a second person joined.
@@ -560,11 +663,15 @@ String? _reactionImageUrl(
 /// A reaction slot never shows shortcode text: a custom emoji is its image, and
 /// a shortcode with no image (unknown, or one that fails to load) is the
 /// neutral [CustomEmojiPlaceholder].
-class _ReactionEmoji extends ConsumerWidget {
+class ReactionEmojiGlyph extends ConsumerWidget {
   final TimelineReaction reaction;
   final double size;
 
-  const _ReactionEmoji({required this.reaction, required this.size});
+  const ReactionEmojiGlyph({
+    super.key,
+    required this.reaction,
+    required this.size,
+  });
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -736,7 +843,7 @@ class _ReactionDetailSheet extends HookConsumerWidget {
                           label: Row(
                             mainAxisSize: MainAxisSize.min,
                             children: [
-                              _ReactionEmoji(reaction: reaction, size: 20),
+                              ReactionEmojiGlyph(reaction: reaction, size: 20),
                               const SizedBox(width: Grid.quarter),
                               Text('${reaction.count}'),
                             ],
@@ -824,7 +931,7 @@ class _ReactorTile extends StatelessWidget {
       trailing: Semantics(
         label: reactionLabel,
         child: ExcludeSemantics(
-          child: _ReactionEmoji(reaction: reaction, size: 26),
+          child: ReactionEmojiGlyph(reaction: reaction, size: 26),
         ),
       ),
       leading: _ReactorAvatar(
