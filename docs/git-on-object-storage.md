@@ -84,8 +84,9 @@ materialized from the current manifest.
 The accepted v1 tradeoff: under concurrent same-repo pushes, every contender
 hydrates and runs receive-pack, and the CAS losers' subprocess work is
 discarded. This is wasted CPU/IO under contention, not a correctness bug —
-`Inv_NoFork` (Theorem 3) holds because the CAS is the only writer
-serialization. Same-ref concurrent push is rare; the alternative (a
+`Inv_NoFork` (Theorem 3) holds because one conditional write serializes
+writers: the pointer CAS here, or the repository row's swap for a governed
+land (§Governed lands). Same-ref concurrent push is rare; the alternative (a
 cross-instance lock service) is the kind of dependency this protocol exists
 to avoid. If contention ever shows up in metrics the fix is a short
 best-effort *local* lock as a latency optimization, never a correctness
@@ -108,6 +109,12 @@ outcome would change the modeled action, and the checked results would no
 longer apply to the code.
 
 ## System Model
+
+This section and §Protocol describe the **legacy protocol**: the pointer CAS
+is the commit point. Relays that predate governed lands still run it. A
+current relay commits every push and default-branch change in Postgres
+instead, and the pointer is a cache of that commit (§Governed lands). The
+theorems hold of both, with "pointer" read as "the row" for a land.
 
 A **repository** `R` has the following state in the object store:
 
@@ -136,7 +143,8 @@ Two operations act on `R`:
 - **Push(R, Δ)** — receive-pack. Δ is a set of requested ref updates
   `refname ↦ (old_id, new_id)`.
 
-**The manifest pointer is the sole source of truth.** In Buzz, a successful
+**Under the legacy protocol, the manifest pointer is the sole source of
+truth.** In Buzz, a successful
 push may also publish a relay event (kind:30618) so subscribers learn refs moved.
 That event is a *derived notification*, never the commit point: a push has
 happened iff `M_R` was CAS-swapped (A3), regardless of whether — or when — any
@@ -170,31 +178,34 @@ HTTP API.
 - Both methods require request-specific NIP-98 (exact host-derived URL/method,
   timestamp, signature, shared fail-closed replay check). POST also requires a
   payload hash. Reusable Smart HTTP credentials are insufficient.
-- GET requires current membership of the channel bound by the current 30617
-  announcement. POST additionally requires a non-archived channel and the repo
-  author, a named maintainer, or the recorded human owner of an agent-authored
-  repo. Push permission, channel admin status and project membership alone do
-  not grant management. Relay admission and signer/attested-owner bans apply.
-- An agent may inherit management from a verified NIP-OA owner who is also a
-  current channel member and manager. Kind-restricted credentials cannot grant
-  this HTTP authority (there is no event kind); temporal restrictions still
-  apply. Direct signer authority does not depend on an optional owner's channel
-  membership. A stored agent-owner relationship is an ownership lookup, not a
-  live delegation credential.
-- Authorization is **admission-time**: later membership/maintainer removal,
-  rebinding or archival does not cancel an already admitted write. This is
-  narrower than the vision's instantaneous-revocation aspiration. The shared
-  serving-write lease separately fences community deletion through the write.
+- GET requires read access to the repository's bound channel: membership, or
+  an owned agent's live read grant capped by its owner's role.
+- POST is a governed land (`api/git/land.rs`): it needs credited admin in the
+  bound channel, either as a channel admin or as an owned agent with a live
+  manage grant capped by an owner who is one. The channel must not be
+  archived. Relay admission and the signer's and recorded owner's bans apply.
+- Authorization is judged **at commit**, under the land's locks, in the same
+  transaction that moves the repository row and writes the receipt. A
+  membership removal, rebind, archive or grant revocation is a write: one
+  that commits first refuses the change, and one that commits later waits
+  for it. Grant expiry writes nothing. It is a deadline, which the swap
+  compares with the database clock after it locks the row
+  (`git_land::swap`), so a change whose authority has expired by then is
+  refused. The shared serving-write lease separately fences community
+  deletion through the write.
 
 GET returns `{branch, head, manifest}`. POST accepts only
 `{branch, expected_manifest}` (maximum 4096 bytes) and returns the same snapshot
-plus `changed`. The caller's digest must match the loaded pointer. A changed
-manifest records the prior digest as its parent, then commits with that pointer's
-observed ETag. Even a no-op checks the ETag. A concurrent push or default change
+plus `changed`. The caller's digest must match the committed manifest. A
+changed manifest records the prior digest as its parent and lands by swapping
+the row from that digest. Even a no-op lands, so a stale digest or a lost
+admin role is refused and receipted. A concurrent push or default change
 returns 409 instead of silently reloading and overwriting it.
 
-The pointer CAS is the commit point. Notification failure after commit returns
-an explicit error, not a rollback claim. The CLI sends POST once, with redirects
+The land's commit is the commit point; the pointer is then advanced as a
+cache. The kind:30618 is stored inside the land, so a failure to build or
+store it rolls the change back (500 or 503); live delivery after commit
+fails silently. The CLI sends POST once, with redirects
 disabled. Ambiguous delivery (including server errors or a lost response) is
 non-retryable `delivery_unknown` and retains the original expected digest. Read
 current state before deciding on another write; blindly running `set` without
@@ -251,6 +262,47 @@ assumption for any S3-compatible backend.
 A3 is the single load-bearing backend assumption. It replaces the POSIX
 `rename()` atomicity that reftable relies on. See §Conformance for how a backend
 is *admitted* against it.
+
+**Governed lands.** A current relay moves the commit point from the pointer
+to the repository's Postgres row (`git_repo_names.manifest`), for every
+repository, governed or not. A conditional `UPDATE` swaps the row in the
+transaction that reads the authority, decides the push and writes its receipt
+(`api/git/land.rs`; `docs/spec/GitGovernanceLand.tla`, protocol "row"). There
+the row plays the part A3 gives the pointer: at most one swap predicated on
+the same manifest commits. Packs and the manifest are still written to the
+object store first (§Push steps 4–6), content-addressed and inert until the
+row names them. Only the pointer changes role: it becomes a cache written
+after commit, still by CAS. Each manifest names its parent, so a reader tells a
+cache one land behind (advanced on the next read or write) from a pointer
+written outside the land, on which writes are refused. A3 still governs the
+cache and every write from a relay that predates the land. A refused land
+answers with git's own report, every `ok` for a ref the push changed rewritten
+to `ng <ref> <reason>`, so the client prints why and is never told `ok` for a
+change that was not published.
+`MCGitGovernanceLand.tla` checks that the row protocol refines `GitRefDB.tla`
+with the commit as the linearization point, so the theorems below hold of a
+governed land with "pointer" read as "the row".
+
+**Rollout: drain legacy writers.** A relay that predates governed lands
+writes the pointer without touching the row. Drain every such relay before
+any current relay takes writes; legacy and current writers must not serve
+the same community at once. A legacy write that gets through anyway shows up
+as a pointer whose manifest the row never committed. For an ungoverned
+repository, a manifest built directly on the row's manifest is adopted: the
+row moves to it on the next read or write. Anything else, and any such
+write to a governed repository, refuses every further push and
+default-branch change with 409 ("repository state was changed outside this
+relay's commit point"), while reads keep serving the row's committed
+manifest. There is no supported command to reconcile the two manifests.
+Do not edit the pointer or the row by hand to clear it: promoting a manifest
+in the row skips the land's decision and writes no receipt. (Repairing a
+stale kind:30618 event is a different problem; it does not reconcile
+divergent manifests.)
+
+The startup conformance probe (§Conformance) still admits the configured
+backend's pointer CAS (A3) empirically. It is a deployment gate, not a
+proof. Checks, receipts and their audit scope are described in
+[git-governance.md](git-governance.md).
 
 ## Protocol
 
@@ -645,18 +697,45 @@ transfer:
   that an unchanged workspace leaves the pointer unwritten and stores no
   kind:30618 event, and `e2e_git::git_partial_push_publishes_accepted_refs`
   drives a partially refused push through a live relay.
-- **kind:30618 derived after CAS.** `cas_publish` is reached only for a push
-  that changed refs, so every successful publication is followed by one
+- **kind:30618 commits with the land.** `cas_publish` is reached only for a
+  push that changed refs, so every successful publication is followed by one
   kind:30618 event and a push that changed nothing emits none. The event is
   built by `manifest_event::build_ref_state_event` from `CasSuccess.manifest` —
   the values that were written by the CAS. The event
   is relay-signed (the relay is authoritative for ref state of repos it hosts);
   the pusher's pubkey rides in a `p` tag (buzz extension; NIP-34 does not
-  define one). 30618 emission happens after `cas_publish` returns `Ok` and
-  before the success `Response` is constructed — so 30618 is a strict
-  consequence of a committed CAS, never the commit itself. A failed 30618
-  insert is non-fatal: the push remains durable in the object store, and the
-  next read/push surfaces the committed state from the manifest.
+  define one). `land::land` inserts it in the transaction that swaps the
+  repository row's manifest, after the swap and before the receipt, and fans
+  it out only after COMMIT. If the event cannot be built the land rolls
+  back and answers 500; if it cannot be stored, or the insert stores no row,
+  the land rolls back and answers 503. Either way nothing committed, so a
+  push or default-branch change that committed always has its event and a
+  client is never told to retry one that landed. A retry that then lands a
+  ref change stores exactly one event; another writer or an expired
+  credential can still keep the retry from landing. A superseded or expired swap and a default-branch
+  no-op emit none. The event's `created_at` is the manifest's
+  `published_at`, raised to one second past the newest stored kind:30618
+  for the repository, read under the row lock. A kind:30617 that reserves a
+  name commits the repository's empty kind:30618 in the same transaction,
+  stamped the same way; if that event cannot be built or stored the relay
+  refuses the announcement and rolls back the reservation, so neither the
+  kind:30617 nor the kind:30618 is stored.
+- **Limits of the kind:30618 stream.** After COMMIT the relay attempts live
+  delivery, publishing to Redis and fanning out locally, with each subscriber
+  passing the same Git visibility check as a REQ. There is no durable replay:
+  a fan-out that fails, or never runs because the relay stops first, is not
+  retried, and the relay promises no delivery count per subscriber. An
+  authorized reader who misses live delivery can query the current ref
+  state. A repository whose stored event already disagreed with its
+  manifest before this change stays that way until its next ref change;
+  there is no repair pass. A reservation whose pointer seed fails after the
+  reservation committed releases the name but leaves its empty kind:30618; a
+  later reservation of the name stamps after it, so the effective event is
+  the new repository's. The ordering guarantee covers only the events the
+  relay signs. The desktop's `fetchRepoState` asks for one kind:30618 across
+  the owner's and the relay's signing keys, so a newer kind:30618 the owner
+  signs can be the one it displays. That is a trust choice, not a clock
+  assumption.
 - **kind:30618 order follows the manifest chain.** kind:30618 events are
   stored side by side, and readers take the one with the greatest
   `created_at` (lowest id on a tie). Stamping each event with the emitting
@@ -664,20 +743,17 @@ transfer:
   later push on a slower clock sorts first. Each published manifest therefore
   carries `published_at`, strictly greater than its parent's (`now + 1` after
   an unstamped parent, such as the announce-time seed), and the derived event
-  uses it as `created_at`. Since the manifests form a chain under CAS, the
-  newest event is the newest manifest regardless of which instance emits it
-  or when. The field is omitted when absent, so the shared empty seed and
+  uses it as `created_at`, raised past the newest stored event if one sorts
+  later. Since the manifests form a chain under CAS and each event is stored
+  with its land, the newest event is the newest manifest regardless of which
+  instance emits it or when. The field is omitted when absent, so the shared empty seed and
   manifests written before the field existed keep their digests. The argument
   for a manifest whose parent carries no stamp rests on an assumption about
   clocks; see "Order of ref-state events" in §Mechanized Verification.
-- **A landed CAS stands when the serving lease lapses after it.** The pointer
-  CAS runs under the community serving-write lease, and the lease check after
-  the operation can fail because the heartbeat missed a renewal, not only
-  because deletion has fenced the community. The CAS cannot be undone at that
-  point, so `finalize_push` (and the default-branch setter) keeps its outcome
-  instead of answering 503, and lets the lease-guarded 30618 insert decide
-  whether publication may continue. Lease loss *during* the operation still
-  drops it and answers 503; whether the pointer PUT landed is then unknown.
+- **A land stands when the serving lease lapses after it.** The land is the
+  commit, so a lease check that fails afterward, whether from a missed
+  heartbeat or a deletion fence, cannot undo it, and `finalize_push` (and the
+  default-branch setter) reports the committed outcome instead of 503.
 - **No advisory lock.** Writer serialization is the CAS. The per-repo mutex the
   legacy persistent-disk path used would only have spanned a single process and
   is incompatible with the multi-instance v1 architecture (§Scope). Dropping it
@@ -934,8 +1010,9 @@ what clients observe:
 | `publicationChangesRefs` | every published manifest differs in its refs from the one it replaced |
 
 The module `fixed` is the implementation: the publish decision of §Push step
-3, a landed conditional write kept when the lease lapses after it, and events
-stamped with the manifest's `published_at`. The other modules each restore one
+3, a landed conditional write kept when the lease lapses after it, events
+stamped with the manifest's `published_at`, and each event committed with the
+land that installs its manifest, so a failed insert lands nothing. The other modules each restore one
 earlier behavior, so that a counterexample is attributed to one defect.
 
 | Module | Restores | Result |
@@ -945,7 +1022,8 @@ earlier behavior, so that a counterexample is attributed to one defect.
 | `reportRuleOnly` | the status-report publish rule | violates `publicationChangesRefs`; `noFalseSuccess` and `noFalseFailure` hold |
 | `leaseBugOnly` | a landed write reported as a failure when the lease lapses | violates `noFalseFailure` |
 | `timestampBugOnly` | events stamped with the emitting instance's clock | violates `refStateMatchesPointer` |
-| `current` | all three original behaviors | violates `safety` |
+| `eventLossOnly` | the event inserted after the land, where a failed insert loses it | violates `refStateMatchesPointer` and `noFalseFailure` |
+| `current` | all four original behaviors | violates `safety` |
 
 The results were obtained with Quint 0.33.0 in two ways. Random simulation
 explores runs of at most 14 steps:
@@ -971,10 +1049,12 @@ quint verify docs/spec/GitPushPath.qnt --main fixed --invariant safety \
   --max-steps 8
 ```
 
-With Apalache 0.62.1 this reports no violation for `fixed` (81 seconds), and
-the same command for `reportRuleOnly` with `publicationChangesRefs` returns a
-counterexample. A push that publishes takes four steps (advertisement,
-receive-pack, conditional write, event), so the bound of eight covers every
+With Apalache 0.62.1 this reports no violation for `fixed` (129 seconds), and
+the same command returns a counterexample for `reportRuleOnly` with
+`publicationChangesRefs` and for `eventLossOnly` with
+`refStateMatchesPointer`. A push that publishes takes three steps
+(advertisement, receive-pack, and the conditional write with its event), so
+the bound of eight covers every
 interleaving of the two pushes in which the clock does not advance. Runs in
 which it advances between steps of both pushes are longer, and are covered by
 simulation only.
@@ -1040,8 +1120,10 @@ clock, had the same effect.
 The implementation removes the dependence on storage order and on the emitting
 clock. Every manifest written by a push or by the default-branch setter carries
 `published_at`, computed by `next_published_at` as the later of the current
-time and one second after the parent's stamp, and the derived event uses that
-value as its `created_at`. Stamps therefore increase strictly along the chain
+time and one second after the parent's stamp. The derived event is stored in
+the transaction that installs the manifest, and `next_ref_state_at` gives it
+the later of that stamp and one second after the newest stored kind:30618 for
+the repository, read under the repository row lock. Stamps therefore increase strictly along the chain
 of manifests, and the chain is totally ordered by the conditional write
 (Theorem 3), so the event with the greatest `created_at` is the event of the
 manifest the pointer names. `refStateMatchesPointer` in the Quint model checks
@@ -1053,16 +1135,22 @@ empty manifest written when a repository is announced, whose bytes are shared
 by all repositories, and any manifest written before the field existed. The
 event of such a manifest was stamped with the clock of the instance that
 emitted it. Its successor takes the current time plus one second on the
-instance that writes it. The successor's event is selected over the
-parent's only if that value exceeds the parent event's `created_at`. This
-holds when one instance handles both, and otherwise when the writing
+instance that writes it. An event stamped with that value alone is selected
+over the parent's only if the value exceeds the parent event's `created_at`,
+which holds when one instance handles both, and otherwise when the writing
 instance's clock is not behind the other's by more than the time that passed
-between the two events. C1 states that it holds. It concerns one write per
+between the two events. It concerns one write per
 repository (the first after creation, or the first after the field was
-introduced); every later manifest has a stamped parent. C1 is established by
-reading the code. It is not modeled: the Quint model starts from a stamped
-manifest. If C1 fails, readers of the newest event see the parent's refs until
-the next push, and the pointer is unaffected.
+introduced); every later manifest has a stamped parent. The land now
+discharges C1 without any clock condition: `next_ref_state_at` stamps the
+successor's event at least one second past the newest stored kind:30618 at
+the same coordinate (community, relay signing key and repository name), read
+under the repository row lock, so the successor's event is selected even
+though its manifest parent has no stamp. The query keys on the relay's
+current signing key, so a kind:30618 signed under an earlier relay key is
+outside it, and rotating that key is not covered. This is established by reading the code and
+by the test `a_land_supersedes_a_shadowing_notice`. It is not modeled: the
+Quint model starts from a stamped manifest.
 
 ### Proposed extensions
 
@@ -1070,9 +1158,7 @@ the next push, and the pointer is unaffected.
   record, per request, the command list it approved, and have step 3 require
   that the observed ref changes are a subset of an approved list. This would
   replace assumption G1's clause about the hook with a check in the relay.
-- Remove assumption C1, for example by having the first push after an
-  unstamped manifest read the `created_at` of the stored event and exceed it,
-  and model the unstamped case in Quint.
+- Model the unstamped case of assumption C1 in Quint.
 - Run the Quint checks in CI with a pinned Quint and Apalache.
 - Run the storage-backed `finalize_push` tests in CI. Their fixture applies the
   migrations itself, which the CI database (built from the desired-state
@@ -1096,7 +1182,7 @@ model. They are kept as aliases in `GitOnObjectStore.tla`: `Inv_NoFork` and
 | Manifest reconstruction (T2) | TLC, finite instances; Lean (`closed`), unbounded | A1, A2, G1; git upstream |
 | Linearizable refs (T3) | TLC refinement, finite instances; Lean (`pointer_step_legal`), unbounded, pointer discipline only | A3, E1, H1, G1 |
 | Authorized publication (T4) | TLC, finite instances | G1; policy correctness not covered |
-| Landed write reported as landed; ref-state events ordered as the manifests | Quint, bounded | C1 |
+| Landed write reported as landed; ref-state events ordered as the manifests | Quint, bounded; unstamped parent (C1) by code and test | — |
 | Model matches the code | Tests and review | — |
 | A1/A2/A3 hold on backend | Empirical | Conformance probe (gate) |
 | Liveness / latency | Empirical | Benchmark (out of scope) |

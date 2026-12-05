@@ -25,11 +25,9 @@ pub async fn handle_count(
 ) {
     let mut access = crate::access::ReadLog::count(&conn, &sub_id, &filters);
     // Require auth
-    let (pubkey_bytes, token_channel_ids) = {
+    let (pubkey, token_channel_ids) = {
         match conn.auth_state_snapshot() {
-            AuthState::Authenticated(ctx) => {
-                (ctx.pubkey.to_bytes().to_vec(), ctx.channel_ids.clone())
-            }
+            AuthState::Authenticated(ctx) => (ctx.pubkey.to_bytes(), ctx.channel_ids.clone()),
             _ => {
                 conn.send(RelayMessage::closed(
                     &sub_id,
@@ -43,6 +41,7 @@ pub async fn handle_count(
 
     // P-gated kinds (gift wraps, member notifications, observer frames) require
     // the caller's own pubkey in the #p tag — same enforcement as WS REQ handler.
+    let pubkey_bytes = pubkey.to_vec();
     let authed_pubkey_hex = hex::encode(&pubkey_bytes);
     if !super::req::p_gated_filters_authorized(&filters, &authed_pubkey_hex) {
         conn.send(RelayMessage::closed(
@@ -229,7 +228,8 @@ pub async fn handle_count(
             // Channel is accessible — count with pushability check.
             let mut query = super::req::build_event_query_from_filter(
                 filter,
-                &pubkey_bytes,
+                &pubkey,
+                token_channel_ids.as_deref(),
                 &state,
                 conn.tenant.community(),
             )
@@ -315,7 +315,8 @@ pub async fn handle_count(
             // query + post-filter to avoid overcounting.
             let mut query = super::req::build_event_query_from_filter(
                 filter,
-                &pubkey_bytes,
+                &pubkey,
+                token_channel_ids.as_deref(),
                 &state,
                 conn.tenant.community(),
             )

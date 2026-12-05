@@ -447,6 +447,8 @@ struct ConnEntry {
     backpressure_count: Arc<AtomicU8>,
     subscriptions: ConnectionSubscriptions,
     authenticated_pubkey: Arc<std::sync::RwLock<Option<Vec<u8>>>>,
+    /// Restriction of the credential that admitted this connection's subscriptions.
+    subscription_channel_scope: std::sync::RwLock<Option<Vec<Uuid>>>,
     /// NIP-FI session (issuer and agent owner) the connection was admitted
     /// under.  Written while holding the `authenticated_pubkey` write lock and
     /// read under its read lock, so `disconnect_nip_fi` never sees the pubkey
@@ -903,6 +905,7 @@ impl ConnectionManager {
                 backpressure_count,
                 subscriptions,
                 authenticated_pubkey: Arc::new(std::sync::RwLock::new(None)),
+                subscription_channel_scope: std::sync::RwLock::new(None),
                 nip_fi: std::sync::RwLock::new(None),
                 admitted_owner: std::sync::OnceLock::new(),
                 admitted: AtomicBool::new(false),
@@ -1048,6 +1051,30 @@ impl ConnectionManager {
         self.connections
             .get(&conn_id)
             .and_then(|entry| entry.authenticated_pubkey.read().ok()?.clone())
+    }
+
+    pub(crate) fn set_subscription_channel_scope(&self, id: Uuid, channels: Option<Vec<Uuid>>) {
+        if let Some(entry) = self.connections.get(&id) {
+            *entry
+                .subscription_channel_scope
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = channels;
+        }
+    }
+
+    pub(crate) fn git_subscription_reader(
+        &self,
+        id: Uuid,
+    ) -> Option<buzz_db::git_visibility::Recipient> {
+        let entry = self.connections.get(&id)?;
+        let key = entry.authenticated_pubkey.read().ok()?;
+        let key = key.as_deref()?.try_into().ok()?;
+        let scope = entry.subscription_channel_scope.read().ok()?.clone();
+        Some(buzz_db::git_visibility::Recipient {
+            id,
+            pubkey: key,
+            channel_ids: scope,
+        })
     }
 
     /// Cancel a single connection by ID. A no-op if the connection is not
@@ -1710,6 +1737,8 @@ pub struct AppState {
     /// See `crates/buzz-conformance/` and `crate::conformance` for the
     /// schema, emitter helpers, and the independent checker.
     pub tracer: Arc<dyn buzz_conformance::Tracer>,
+    /// The Git land's conformance trace (`buzz_conformance::git_land`).
+    pub land_tracer: Arc<dyn buzz_conformance::git_land::LandTracer>,
 
     /// Inter-relay mesh handle, set once by `main.rs` after `mesh_boot` (never
     /// a constructor parameter, so `AppState::new` call sites are untouched).
@@ -2012,6 +2041,7 @@ impl AppState {
             // construction (see test helpers in
             // `crates/buzz-test-client` once those land).
             tracer: Arc::new(crate::conformance::NoopTracer),
+            land_tracer: Arc::new(buzz_conformance::git_land::NoopLandTracer),
             mesh: Arc::new(std::sync::OnceLock::new()),
             nip_fi_verifier,
             nip_fi_policy,

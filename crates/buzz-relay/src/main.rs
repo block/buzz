@@ -1503,6 +1503,7 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
                         .as_ref()
                         .map(buzz_db::AuditLog::pool_stats),
                     search: search_metrics_store.pool_stats(),
+                    search_primary: search_metrics_store.primary_pool_stats(),
                 });
                 pool_state.db.refresh_pool_waiter_metrics();
 

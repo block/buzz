@@ -28,6 +28,7 @@ mod postgres_tests {
         http::{Request, StatusCode},
     };
     use base64::Engine;
+    use buzz_db::Scope;
     use nostr::{EventBuilder, Keys, Kind, Tag};
     use tower::ServiceExt;
 
@@ -206,11 +207,7 @@ mod postgres_tests {
     //
     // Same P-256 key as buzz-auth/src/nip_fi/verifier/tests.rs so
     // the construction pattern can be reviewed against a known-good example.
-    const TEST_EC_PKCS8_PEM: &str = "-----BEGIN PRIVATE KEY-----\n\
-        MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgcnxDM4EiirH9dHUE\n\
-        WZc759TX4s5PAn8kO5ovXSnGxCWhRANCAARFb6ZnsfkqOOXyEhj3KBQphGKF4vTa\n\
-        zhebbavbZ1ZoklqkF1cGg+jTO7rONAVEzXvXUWtV6CdDV+rybiVmFP2w\n\
-        -----END PRIVATE KEY-----\n";
+    const TEST_EC_PKCS8_PEM: &str = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgcnxDM4EiirH9dHUE\nWZc759TX4s5PAn8kO5ovXSnGxCWhRANCAARFb6ZnsfkqOOXyEhj3KBQphGKF4vTa\nzhebbavbZ1ZoklqkF1cGg+jTO7rONAVEzXvXUWtV6CdDV+rybiVmFP2w\n-----END PRIVATE KEY-----\n"; // sadscan:disable np.pem.1 kingfisher.privkey.2 -- unchanged public ES256 test fixture
     const TEST_JWK_X: &str = "RW-mZ7H5Kjjl8hIY9ygUKYRiheL02s4Xm22r22dWaJI";
     const TEST_JWK_Y: &str = "WqQXVwaD6NM7us40BUTNe9dRa1XoJ0NX6vJuJWYU_bA";
     const TEST_KID: &str = "test-key-1";
@@ -620,7 +617,7 @@ mod postgres_tests {
             StatusCode::NOT_FOUND,
             "NIP-FI Enforce: same-key assertion + NIP-98 MUST reach handler → 404 \
              (repo does not exist). \
-             If 403: key pairing is wrongly denying, or authorize_management denied. \
+             If 403: key pairing is wrongly denying, or the land refused. \
              If 401: NIP-FI outer guard is wrongly denying a valid assertion. \
              Body: {body:?}"
         );
@@ -1130,6 +1127,393 @@ mod postgres_tests {
              Falsifying mutation: set mode=Enforce → guard fires → 401."
         );
     }
+
+    #[tokio::test]
+    #[ignore = "requires PostgreSQL"]
+    async fn smart_git_records_the_presented_owner_before_crediting_a_role() {
+        use axum::extract::FromRequestParts;
+        use buzz_core::channel::MemberRole;
+        if std::env::var("BUZZ_TEST_SCHEMA_MODE").as_deref() != Ok("desired") {
+            let pool = sqlx::PgPool::connect(&crate::test_support::database_url())
+                .await
+                .unwrap();
+            buzz_db::Db::from_pool(pool).migrate().await.unwrap();
+        }
+        let state = off_state().await.unwrap();
+        let host = format!("owner-admission-{}.example", uuid::Uuid::new_v4().simple());
+        let community = state
+            .db
+            .ensure_configured_community(Scope::Fleet, &host)
+            .await
+            .unwrap()
+            .id;
+        let agent = Keys::generate();
+        let owner = Keys::generate();
+        let creator = Keys::generate();
+        state
+            .db
+            .ensure_user(Scope::Home(community), agent.public_key().as_bytes())
+            .await
+            .unwrap();
+        let channel = uuid::Uuid::new_v4();
+        state
+            .db
+            .create_channel_with_id(
+                buzz_db::Scope::Channel(community, channel),
+                "owner-admission",
+                buzz_db::channel::ChannelType::Stream,
+                buzz_db::channel::ChannelVisibility::Open,
+                None,
+                creator.public_key().as_bytes(),
+                None,
+            )
+            .await
+            .unwrap();
+        state
+            .db
+            .add_member(
+                buzz_db::Scope::Channel(community, channel),
+                agent.public_key().as_bytes(),
+                MemberRole::Admin,
+                Some(creator.public_key().as_bytes()),
+            )
+            .await
+            .unwrap();
+        let path = format!(
+            "/git/{}/repo/info/refs?service=git-upload-pack",
+            agent.public_key().to_hex()
+        );
+        let url = format!("http://{host}/git/{}/repo", agent.public_key().to_hex());
+        let request = |owner: &Keys| {
+            let auth = buzz_sdk::nip_oa::compute_auth_tag(owner, &agent.public_key(), "").unwrap();
+            let parts: Vec<String> = serde_json::from_str(&auth).unwrap();
+            let event = EventBuilder::new(Kind::Custom(27235), "")
+                .tags([
+                    Tag::parse(["u", &url]).unwrap(),
+                    Tag::parse(["method", "GET"]).unwrap(),
+                    Tag::parse(parts).unwrap(),
+                ])
+                .sign_with_keys(&agent)
+                .unwrap();
+            let token = format!(
+                "Nostr {}",
+                base64::engine::general_purpose::STANDARD
+                    .encode(serde_json::to_vec(&event).unwrap())
+            );
+            Request::builder()
+                .uri(&path)
+                .header("host", &host)
+                .header("authorization", token)
+                .body(Body::empty())
+                .unwrap()
+                .into_parts()
+                .0
+        };
+        let authenticated = super::super::super::transport::GitAuth::from_request_parts(
+            &mut request(&owner),
+            &state,
+        )
+        .await;
+        assert!(
+            authenticated.is_ok(),
+            "valid signed Git request must reach role authorization"
+        );
+        let role = super::super::super::authority::credited_role(
+            &state.db,
+            community,
+            channel,
+            &super::super::super::land::coordinate(&agent.public_key().to_hex(), "repo"),
+            agent.public_key().as_bytes(),
+            !state.config.require_relay_membership,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            role,
+            Ok(MemberRole::Admin),
+            "first presented owner is outside channel; independent admin membership remains"
+        );
+
+        // The recorded owner is first-write-wins: a different one is refused.
+        let other = Keys::generate();
+        let refused = super::super::super::transport::GitAuth::from_request_parts(
+            &mut request(&other),
+            &state,
+        )
+        .await;
+        let status = refused.err().expect("a second owner is refused").status();
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+    #[tokio::test]
+    #[ignore = "requires PostgreSQL"]
+    async fn a_restricted_land_preserves_owner_admission() {
+        use axum::extract::FromRequestParts;
+        use buzz_core::channel::MemberRole;
+        if std::env::var("BUZZ_TEST_SCHEMA_MODE").as_deref() != Ok("desired") {
+            let pool = sqlx::PgPool::connect(&crate::test_support::database_url())
+                .await
+                .unwrap();
+            buzz_db::Db::from_pool(pool).migrate().await.unwrap();
+        }
+        let mut state = off_state().await.unwrap();
+        let host = format!("owner-admission-{}.example", uuid::Uuid::new_v4().simple());
+        let community = state
+            .db
+            .ensure_configured_community(Scope::Fleet, &host)
+            .await
+            .unwrap()
+            .id;
+        let agent = Keys::generate();
+        let owner = Keys::generate();
+        let creator = Keys::generate();
+        state
+            .db
+            .ensure_user(Scope::Home(community), agent.public_key().as_bytes())
+            .await
+            .unwrap();
+        let channel = uuid::Uuid::new_v4();
+        state
+            .db
+            .create_channel_with_id(
+                buzz_db::Scope::Channel(community, channel),
+                "owner-admission",
+                buzz_db::channel::ChannelType::Stream,
+                buzz_db::channel::ChannelVisibility::Open,
+                None,
+                creator.public_key().as_bytes(),
+                None,
+            )
+            .await
+            .unwrap();
+        state
+            .db
+            .add_member(
+                buzz_db::Scope::Channel(community, channel),
+                agent.public_key().as_bytes(),
+                MemberRole::Admin,
+                Some(creator.public_key().as_bytes()),
+            )
+            .await
+            .unwrap();
+        let path = format!(
+            "/git/{}/repo/info/refs?service=git-upload-pack",
+            agent.public_key().to_hex()
+        );
+        let url = format!("http://{host}/git/{}/repo", agent.public_key().to_hex());
+        let request = |owner: &Keys| {
+            let auth = buzz_sdk::nip_oa::compute_auth_tag(owner, &agent.public_key(), "").unwrap();
+            let parts: Vec<String> = serde_json::from_str(&auth).unwrap();
+            let event = EventBuilder::new(Kind::Custom(27235), "")
+                .tags([
+                    Tag::parse(["u", &url]).unwrap(),
+                    Tag::parse(["method", "GET"]).unwrap(),
+                    Tag::parse(parts).unwrap(),
+                ])
+                .sign_with_keys(&agent)
+                .unwrap();
+            let token = format!(
+                "Nostr {}",
+                base64::engine::general_purpose::STANDARD
+                    .encode(serde_json::to_vec(&event).unwrap())
+            );
+            Request::builder()
+                .uri(&path)
+                .header("host", &host)
+                .header("authorization", token)
+                .body(Body::empty())
+                .unwrap()
+                .into_parts()
+                .0
+        };
+        let authenticated = super::super::super::transport::GitAuth::from_request_parts(
+            &mut request(&owner),
+            &state,
+        )
+        .await;
+        assert!(
+            authenticated.is_ok(),
+            "valid signed Git request must reach role authorization"
+        );
+        let role = super::super::super::authority::credited_role(
+            &state.db,
+            community,
+            channel,
+            &super::super::super::land::coordinate(&agent.public_key().to_hex(), "repo"),
+            agent.public_key().as_bytes(),
+            !state.config.require_relay_membership,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            role,
+            Ok(MemberRole::Admin),
+            "first presented owner is outside channel; independent admin membership remains"
+        );
+
+        // The recorded owner is first-write-wins: a different one is refused.
+        let other = Keys::generate();
+        let refused = super::super::super::transport::GitAuth::from_request_parts(
+            &mut request(&other),
+            &state,
+        )
+        .await;
+        let status = refused.err().expect("a second owner is refused").status();
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        state
+            .db
+            .ensure_user(Scope::Home(community), owner.public_key().as_bytes())
+            .await
+            .unwrap();
+        state
+            .db
+            .add_member(
+                buzz_db::Scope::Channel(community, channel),
+                owner.public_key().as_bytes(),
+                MemberRole::Admin,
+                Some(creator.public_key().as_bytes()),
+            )
+            .await
+            .unwrap();
+        let pool = sqlx::PgPool::connect(&crate::test_support::database_url())
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO relay_members (community_id, pubkey, role) VALUES ($1,$2,'member')",
+        )
+        .bind(community.as_uuid())
+        .bind(owner.public_key().to_hex())
+        .execute(&pool)
+        .await
+        .unwrap();
+        let config =
+            Arc::make_mut(&mut Arc::get_mut(&mut state).expect("fixture owns state").config);
+        config.require_relay_membership = true;
+        config.allow_nip_oa_auth = true;
+        assert!(
+            super::super::super::transport::GitAuth::from_request_parts(
+                &mut request(&owner),
+                &state
+            )
+            .await
+            .is_ok(),
+            "owner admits agent on restricted relay"
+        );
+        let repo = buzz_core::governance::RepoCoordinate {
+            owner: agent.public_key().to_hex(),
+            name: "repo".into(),
+        };
+        state
+            .db
+            .reserve_repo_name(Scope::Home(community), &repo.name, &repo.owner)
+            .await
+            .unwrap();
+        let announcement = EventBuilder::new(Kind::Custom(30617), "")
+            .tags([
+                Tag::parse(["d", "repo"]).unwrap(),
+                Tag::parse(["buzz-channel", &channel.to_string()]).unwrap(),
+            ])
+            .sign_with_keys(&agent)
+            .unwrap();
+        state
+            .db
+            .insert_event(buzz_db::Scope::Home(community), &announcement)
+            .await
+            .unwrap();
+        let guard = buzz_deletion::acquire_serving_write(&state.db, community, "restricted-land")
+            .await
+            .unwrap();
+        let result = super::super::super::land::land(
+            &state,
+            guard.lease(),
+            super::super::super::land::Change {
+                kind: "push",
+                repo: &repo,
+                actor: agent.public_key().as_bytes(),
+                seen: None,
+                new: "review-manifest",
+                updates: &[],
+                brought: Some(&[]),
+                issuer_until: None,
+                notice: None,
+            },
+            async |_tx, authority| {
+                assert_eq!(
+                    authority.role,
+                    Some(MemberRole::Admin),
+                    "land must preserve valid owner admission and independent channel role"
+                );
+                Ok(super::super::super::gate::Decision {
+                    verdict: Ok(()),
+                    counted: Default::default(),
+                    heads: None,
+                })
+            },
+        )
+        .await;
+        assert!(result.is_ok());
+        guard.finish().await.unwrap();
+        let principal: Option<String> = sqlx::query_scalar(
+            "SELECT detail->>'for' FROM audit_log WHERE community_id = $1 \
+             AND action = 'git_landed' AND object_id = $2",
+        )
+        .bind(community.as_uuid())
+        .bind(repo.to_string())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            principal,
+            Some(owner.public_key().to_hex()),
+            "an agent's receipt names its owner"
+        );
+
+        // An admitted agent whose owner leaves the community is credited nothing.
+        sqlx::query(
+            "INSERT INTO relay_members (community_id, pubkey, role) VALUES ($1,$2,'member')",
+        )
+        .bind(community.as_uuid())
+        .bind(agent.public_key().to_hex())
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("DELETE FROM relay_members WHERE community_id=$1 AND pubkey=$2")
+            .bind(community.as_uuid())
+            .bind(owner.public_key().to_hex())
+            .execute(&pool)
+            .await
+            .unwrap();
+        let decided = std::sync::atomic::AtomicBool::new(false);
+        let guard = buzz_deletion::acquire_serving_write(&state.db, community, "owner-left")
+            .await
+            .unwrap();
+        let _ = super::super::super::land::land(
+            &state,
+            guard.lease(),
+            super::super::super::land::Change {
+                kind: "default_branch",
+                repo: &repo,
+                actor: agent.public_key().as_bytes(),
+                seen: Some("review-manifest"),
+                new: "owner-left-manifest",
+                updates: &[],
+                brought: Some(&[]),
+                issuer_until: None,
+                notice: None,
+            },
+            async |_tx, authority| {
+                decided.store(true, std::sync::atomic::Ordering::SeqCst);
+                assert_eq!(authority.role, None, "an unadmitted owner admits no agent");
+                Ok(super::super::super::gate::Decision {
+                    verdict: Ok(()),
+                    counted: Default::default(),
+                    heads: None,
+                })
+            },
+        )
+        .await;
+        guard.finish().await.unwrap();
+        assert!(decided.into_inner(), "the land must reach its decision");
+    }
 } // mod postgres_tests
 
 mod external_infra {
@@ -1233,7 +1617,7 @@ mod external_infra {
             state
                 .db
                 .create_channel_with_id(
-                    Scope::Channel(community, channel),
+                    buzz_db::Scope::Channel(community, channel),
                     &format!("settings-{channel}"),
                     buzz_db::channel::ChannelType::Stream,
                     buzz_db::channel::ChannelVisibility::Open,
@@ -1256,7 +1640,7 @@ mod external_infra {
                 state
                     .db
                     .add_member(
-                        Scope::Channel(community, channel),
+                        buzz_db::Scope::Channel(community, channel),
                         key.public_key().as_bytes(),
                         role,
                         Some(owner.public_key().as_bytes()),
@@ -1275,7 +1659,12 @@ mod external_infra {
                 .unwrap();
             state
                 .db
-                .insert_event(Scope::Home(community), &announcement)
+                .insert_event(buzz_db::Scope::Home(community), &announcement)
+                .await
+                .unwrap();
+            state
+                .db
+                .reserve_repo_name(Scope::Home(community), &repo, &owner.public_key().to_hex())
                 .await
                 .unwrap();
             let f = Self {
@@ -1303,13 +1692,39 @@ mod external_infra {
 
         async fn snapshot(&self) -> DefaultBranchSnapshot {
             DefaultBranchSnapshot::load(
-                &self.state.git_store,
+                &self.state,
                 &self.tenant,
-                &self.owner.public_key().to_hex(),
-                &self.repo,
+                crate::api::git::land::coordinate(&self.owner.public_key().to_hex(), &self.repo),
             )
             .await
             .unwrap()
+        }
+
+        /// Set the default branch from `snapshot` as the owner, below the
+        /// HTTP route, so a test can hold a stale snapshot.
+        async fn set_from(
+            &self,
+            snapshot: DefaultBranchSnapshot,
+            request: SetDefaultBranch,
+        ) -> Result<(DefaultBranchSnapshot, bool), Response> {
+            let serving_write = buzz_deletion::acquire_serving_write(
+                &self.state.db,
+                self.tenant.community(),
+                "git_default_branch_test",
+            )
+            .await
+            .unwrap();
+            let result = snapshot
+                .set(
+                    &self.state,
+                    &serving_write,
+                    &self.owner.public_key().to_bytes(),
+                    None,
+                    request,
+                )
+                .await;
+            serving_write.finish().await.unwrap();
+            result
         }
 
         async fn seed_git(&self) {
@@ -1388,6 +1803,279 @@ mod external_infra {
             .await
         }
 
+        /// Push what `push` holds through the land, as the owner, as
+        /// receive-pack's finalize does.
+        async fn land_push(
+            &self,
+            push: &super::super::super::hydrate::HydratedRepo,
+            parent: &super::super::super::cas_publish::ParentState,
+        ) -> super::super::super::land::Verdict {
+            self.land_push_as(&self.owner, push, parent).await
+        }
+
+        /// As `land_push`, as `pusher`, judged as receive-pack judges.
+        async fn land_push_as(
+            &self,
+            pusher: &Keys,
+            push: &super::super::super::hydrate::HydratedRepo,
+            parent: &super::super::super::cas_publish::ParentState,
+        ) -> super::super::super::land::Verdict {
+            self.land_push_by(pusher, push, parent, None).await
+        }
+
+        /// As `land_push_as`, admitted by an assertion lapsing at
+        /// `issuer_until` (enforce mode) when it is set.
+        async fn land_push_by(
+            &self,
+            pusher: &Keys,
+            push: &super::super::super::hydrate::HydratedRepo,
+            parent: &super::super::super::cas_publish::ParentState,
+            issuer_until: Option<chrono::DateTime<chrono::Utc>>,
+        ) -> super::super::super::land::Verdict {
+            let workspace = super::super::super::cas_publish::snapshot_workspace(push.path())
+                .await
+                .unwrap();
+            let prepared = super::super::super::cas_publish::prepare_publish(
+                &self.state.git_store,
+                push.path(),
+                parent,
+                &workspace,
+                limits(push.hydrated_bytes()),
+            )
+            .await
+            .unwrap();
+            let updates = super::super::super::land::ref_updates(
+                push.path(),
+                &parent.parent.refs,
+                &workspace.refs,
+            )
+            .await;
+            let scan =
+                super::super::super::scan::push(push.path(), &parent.parent.refs, &workspace.refs)
+                    .await;
+            let serving_write = buzz_deletion::acquire_serving_write(
+                &self.state.db,
+                self.tenant.community(),
+                "git_publish_test",
+            )
+            .await
+            .unwrap();
+            let repo = super::super::super::land::coordinate(
+                &self.owner.public_key().to_hex(),
+                &self.repo,
+            );
+            let brought = super::super::super::introducers::read(push.path(), &updates)
+                .await
+                .unwrap();
+            let pusher = pusher.public_key().to_bytes();
+            let verdict = super::super::super::land::land(
+                &self.state,
+                serving_write.lease(),
+                super::super::super::land::Change {
+                    kind: "push",
+                    repo: &repo,
+                    actor: &pusher,
+                    seen: parent.parent_digest.as_deref(),
+                    new: prepared.digest(),
+                    updates: &updates,
+                    brought: brought.as_deref(),
+                    issuer_until,
+                    notice: Some(super::super::super::land::Notice {
+                        tenant: &self.tenant,
+                        manifest: prepared.manifest(),
+                    }),
+                },
+                async |tx, authority| {
+                    super::super::super::gate::push(
+                        tx,
+                        authority,
+                        &repo,
+                        &pusher,
+                        &updates,
+                        brought.as_deref(),
+                        scan,
+                        !self.state.config.require_relay_membership,
+                        issuer_until.is_some(),
+                    )
+                    .await
+                },
+            )
+            .await
+            .unwrap();
+            if verdict == super::super::super::land::Verdict::Landed {
+                super::super::super::land::write_cache(
+                    &self.state.git_store,
+                    &self.tenant,
+                    &repo,
+                    parent.if_match.as_ref(),
+                    prepared.digest(),
+                )
+                .await;
+            }
+            serving_write.finish().await.unwrap();
+            verdict
+        }
+
+        /// Publish `body` for `document` as `signer`, through ingest; the
+        /// relay-authored head it installed.
+        async fn govern(
+            &self,
+            signer: &Keys,
+            document: &str,
+            expected: &buzz_core::governance::ExpectedHead,
+            body: &str,
+        ) -> nostr::EventId {
+            let event = buzz_core::governance::command_builder(
+                *self.tenant.community().as_uuid(),
+                &document.parse().unwrap(),
+                expected,
+                body,
+            )
+            .unwrap()
+            .sign_with_keys(signer)
+            .unwrap();
+            let auth = crate::handlers::ingest::IngestAuth::Http {
+                pubkey: signer.public_key(),
+                scopes: vec![buzz_auth::Scope::ReposWrite],
+                auth_method: crate::handlers::ingest::HttpAuthMethod::Nip98,
+                issuer: None,
+            };
+            crate::handlers::ingest::ingest_event(&self.state, &self.tenant, event, auth)
+                .await
+                .unwrap_or_else(|e| panic!("{document}: {e:?}"));
+            let head: String = sqlx::query_scalar(
+                "SELECT detail->'state'->>'id' FROM audit_log WHERE community_id=$1 \
+                 AND action='governance_changed' AND detail->>'document'=$2 ORDER BY seq DESC LIMIT 1",
+            )
+            .bind(self.tenant.community().as_uuid())
+            .bind(document)
+            .fetch_one(&self.pool)
+            .await
+            .unwrap();
+            nostr::EventId::from_hex(&head).unwrap()
+        }
+
+        /// Publish the community's floor, as its admin, so grants can be
+        /// issued under its lifetime cap. Returns its head.
+        async fn floor(&self) -> nostr::EventId {
+            let admin = self.owner.public_key().to_hex();
+            sqlx::query("INSERT INTO relay_members (community_id,pubkey,role) VALUES ($1,$2,'admin') ON CONFLICT (community_id,pubkey) DO UPDATE SET role='admin'")
+                .bind(self.tenant.community().as_uuid()).bind(&admin).execute(&self.pool).await.unwrap();
+            self.govern(
+                &self.owner,
+                "floor",
+                &buzz_core::governance::ExpectedHead::Absent,
+                r#"{"version":1,"body":{"type":"floor","rules":[],"labels":{},"max_grant_seconds":3600}}"#,
+            )
+            .await
+        }
+
+        /// Record `owner`'s grant of `level` to `agent` on the fixture repo,
+        /// lapsing `seconds` from now. Returns its ID.
+        async fn grant(&self, owner: &Keys, agent: &Keys, level: &str, seconds: i64) -> String {
+            super::super::super::authority::test_grants::give(
+                &self.pool,
+                self.tenant.community(),
+                owner.public_key().as_bytes(),
+                agent.public_key().as_bytes(),
+                Some(&super::super::super::land::coordinate(
+                    &self.owner.public_key().to_hex(),
+                    &self.repo,
+                )),
+                level,
+                Some(seconds),
+            )
+            .await
+        }
+
+        async fn revoke(&self, id: &str) {
+            super::super::super::authority::test_grants::revoke(
+                &self.pool,
+                self.tenant.community(),
+                id,
+            )
+            .await;
+        }
+
+        /// The doors of every recorded read of the fixture repo by `key`, in order.
+        async fn reads(&self, key: &Keys) -> Vec<String> {
+            sqlx::query_scalar(
+                "SELECT detail->>'door' FROM audit_log WHERE community_id=$1 \
+                 AND action='git_read' AND object_id=$2 AND actor_pubkey=$3 ORDER BY seq",
+            )
+            .bind(self.tenant.community().as_uuid())
+            .bind(
+                super::super::super::land::coordinate(
+                    &self.owner.public_key().to_hex(),
+                    &self.repo,
+                )
+                .to_string(),
+            )
+            .bind(key.public_key().to_bytes().to_vec())
+            .fetch_all(&self.pool)
+            .await
+            .unwrap()
+        }
+
+        /// Ask upload-pack at `host`, as the member, for `tip`: served its
+        /// pack exactly when `served`, else refused as not a ref it has.
+        async fn assert_served(&self, host: &str, tip: &str, served: bool, label: &str) {
+            let owner = self.owner.public_key().to_hex();
+            let url = format!("http://{host}/git/{owner}/{}", self.repo);
+            let want = format!("want {tip}\n");
+            let request = Request::builder()
+                .method("POST")
+                .uri(format!("/git/{owner}/{}/git-upload-pack", self.repo))
+                .header("host", host)
+                .header("authorization", token(&self.member, "GET", &url, None))
+                .body(Body::from(format!(
+                    "{:04x}{want}00000009done\n",
+                    want.len() + 4
+                )))
+                .unwrap();
+            let response = super::super::super::transport::git_router(self.state.clone())
+                .oneshot(request)
+                .await
+                .unwrap();
+            let bytes = to_bytes(response.into_body(), 4 * 1024 * 1024)
+                .await
+                .unwrap();
+            let shown = String::from_utf8_lossy(&bytes);
+            assert_eq!(
+                bytes.windows(4).any(|w| w == b"PACK"),
+                served,
+                "{label}: {shown}"
+            );
+            if !served {
+                assert!(
+                    shown.contains(&format!("not our ref {tip}")),
+                    "{label}: {shown}"
+                );
+            }
+        }
+
+        /// POST `filter` to the bridge's `/query` as `key`; the status.
+        async fn query(&self, key: &Keys, filter: Value) -> StatusCode {
+            let body = filter.to_string();
+            let url = crate::api::bridge::nip98_expected_url(
+                &self.state.config.relay_url,
+                &self.tenant,
+                "/query",
+            );
+            let request = Request::builder()
+                .method("POST")
+                .uri("/query")
+                .header("host", self.tenant.host())
+                .header("authorization", token(key, "POST", &url, Some(&body)))
+                .body(Body::from(body))
+                .unwrap();
+            crate::router::build_router(self.state.clone())
+                .oneshot(request)
+                .await
+                .unwrap()
+                .status()
+        }
+
         async fn add(&self, key: &Keys) {
             self.state
                 .db
@@ -1400,7 +2088,7 @@ mod external_infra {
             self.state
                 .db
                 .add_member(
-                    Scope::Channel(self.tenant.community(), self.channel),
+                    buzz_db::Scope::Channel(self.tenant.community(), self.channel),
                     key.public_key().as_bytes(),
                     MemberRole::Bot,
                     Some(self.owner.public_key().as_bytes()),
@@ -1459,6 +2147,93 @@ mod external_infra {
         )
     }
 
+    const NIP_FI_ISSUER: &str = "https://nip-fi-settings-test.invalid";
+    const NIP_FI_AUDIENCE: &str = "https://relay.settings-test.invalid";
+    const NIP_FI_KID: &str = "settings-test-key-1";
+    // EC P-256 test key (PKCS#8 PEM) + matching public JWK.
+    const NIP_FI_EC_PEM: &str = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgcnxDM4EiirH9dHUE\nWZc759TX4s5PAn8kO5ovXSnGxCWhRANCAARFb6ZnsfkqOOXyEhj3KBQphGKF4vTa\nzhebbavbZ1ZoklqkF1cGg+jTO7rONAVEzXvXUWtV6CdDV+rybiVmFP2w\n-----END PRIVATE KEY-----\n"; // sadscan:disable np.pem.1 kingfisher.privkey.2 -- unchanged public ES256 test fixture
+    const NIP_FI_JWK_X: &str = "RW-mZ7H5Kjjl8hIY9ygUKYRiheL02s4Xm22r22dWaJI";
+    const NIP_FI_JWK_Y: &str = "WqQXVwaD6NM7us40BUTNe9dRa1XoJ0NX6vJuJWYU_bA";
+
+    /// `state` in NIP-FI `mode`, verifying assertions from [`mint`].
+    fn nip_fi_state(state: &Arc<AppState>, mode: buzz_auth::NipFiMode) -> Arc<AppState> {
+        use buzz_auth::{
+            AssertionKeySet, FederatedAssertionVerifier, FreshnessClass, IssuerPolicy,
+            IssuerRegistry, StaticIssuerKeySource, TokenClass,
+        };
+        let jwks: jsonwebtoken::jwk::JwkSet = serde_json::from_value(json!({
+            "keys": [{
+                "kty": "EC", "crv": "P-256", "use": "sig", "alg": "ES256",
+                "kid": NIP_FI_KID, "x": NIP_FI_JWK_X, "y": NIP_FI_JWK_Y
+            }]
+        }))
+        .unwrap();
+        let hard_deadline = chrono::Utc::now() + chrono::Duration::seconds(3600);
+        let key_set =
+            AssertionKeySet::new_for_test(NIP_FI_ISSUER.to_owned(), 1, jwks, hard_deadline)
+                .unwrap();
+        let jwks_contract = buzz_auth::JwksSourceContract::new(
+            format!("{NIP_FI_ISSUER}/.well-known/jwks.json"),
+            300,
+            3600,
+        )
+        .unwrap();
+        let policy = IssuerPolicy::new(
+            NIP_FI_ISSUER.to_owned(),
+            vec![NIP_FI_AUDIENCE.to_owned()],
+            TokenClass::DedicatedNipFi,
+            FreshnessClass::OfflineJwt,
+            vec![jsonwebtoken::Algorithm::ES256],
+            60,
+            3600,
+            None,
+            jwks_contract,
+        )
+        .unwrap();
+        let mut registry = IssuerRegistry::new();
+        registry.insert(policy);
+        let mut state = (**state).clone();
+        let config = Arc::make_mut(&mut state.config);
+        config.nip_fi.mode = mode;
+        config.nip_fi.communities = crate::nip_fi_core::test_support::any_host(NIP_FI_AUDIENCE);
+        state.nip_fi_verifier = Some(Arc::new(FederatedAssertionVerifier::new(
+            registry,
+            StaticIssuerKeySource::new([key_set]),
+        )));
+        Arc::new(state)
+    }
+
+    /// An assertion for `pubkey_hex` lapsing at `exp`: a person's, or with
+    /// `owner`, an agent's.
+    fn mint(pubkey_hex: &str, owner: Option<&str>, exp: i64) -> String {
+        use jsonwebtoken::{Algorithm, EncodingKey, Header};
+        let mut claims = json!({
+            "iss": NIP_FI_ISSUER,
+            "aud": NIP_FI_AUDIENCE,
+            "iat": chrono::Utc::now().timestamp(),
+            "exp": exp,
+            "sub": format!("subject-{pubkey_hex}"),
+            "nostr_pubkey": pubkey_hex,
+        });
+        let mut header = Header::new(Algorithm::ES256);
+        header.kid = Some(NIP_FI_KID.to_owned());
+        header.typ = Some("nip-fi+jwt".to_owned());
+        if let Some(owner) = owner {
+            claims["nostr_owner_pubkey"] = owner.into();
+            header.typ = Some("nip-fi-agent+jwt".to_owned());
+        }
+        let key = EncodingKey::from_ec_pem(NIP_FI_EC_PEM.as_bytes()).unwrap();
+        jsonwebtoken::encode(&header, &claims, &key).unwrap()
+    }
+
+    /// Wait until the wall clock is past `exp`, a JWT `exp` in seconds.
+    async fn outlive(exp: i64) {
+        let left = exp * 1000 - chrono::Utc::now().timestamp_millis() + 200;
+        if left > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(left as u64)).await;
+        }
+    }
+
     async fn response(response: Response) -> (StatusCode, Value) {
         let status = response.status();
         let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
@@ -1479,9 +2254,9 @@ mod external_infra {
             "refs/heads/legacy"
         );
         assert_eq!(
-            f.set(&f.member, "main", None).await.0,
+            f.set(&f.maintainer, "main", None).await.0,
             StatusCode::FORBIDDEN,
-            "push-capable channel admin is not a repo manager"
+            "being named in the announcement grants nothing; members do not manage"
         );
         assert_eq!(
             f.set(&Keys::generate(), "main", None).await.0,
@@ -1509,8 +2284,12 @@ mod external_infra {
             before.digest,
             "denials do not write"
         );
-        let result = f.set(&f.maintainer, "main", None).await;
-        assert_eq!(result.0, StatusCode::OK, "{result:?}");
+        let result = f.set(&f.member, "main", None).await;
+        assert_eq!(
+            result.0,
+            StatusCode::OK,
+            "channel admins manage: {result:?}"
+        );
         assert_eq!(result.1["changed"], true);
         let after = f.snapshot().await;
         assert_eq!(after.manifest.head, "refs/heads/main");
@@ -1659,16 +2438,21 @@ mod external_infra {
 
     #[tokio::test]
     #[ignore = "requires isolated Postgres, Redis and MinIO"]
-    async fn default_branch_direct_authority_survives_unrelated_tag() {
+    async fn default_branch_owner_attestation_preserves_member_authority() {
         let f = Fixture::new().await;
-        // The signer has no role here and owns no announcer, so only the
-        // caller's own named-maintainer authority can grant this request.
+        // Recording an owner preserves independently held channel authority.
+        assert_eq!(f.set(&f.member, "main", None).await.0, StatusCode::OK);
         let unrelated = Keys::generate();
         let tag =
-            buzz_sdk::nip_oa::compute_auth_tag(&unrelated, &f.maintainer.public_key(), "").unwrap();
+            buzz_sdk::nip_oa::compute_auth_tag(&unrelated, &f.member.public_key(), "").unwrap();
         assert_eq!(
-            f.set(&f.maintainer, "main", Some(&tag)).await.0,
+            f.set(&f.member, "legacy", Some(&tag)).await.0,
             StatusCode::OK
+        );
+        assert_eq!(
+            f.set(&f.member, "legacy", None).await.0,
+            StatusCode::OK,
+            "recorded ownership does not narrow independent membership"
         );
     }
 
@@ -1676,77 +2460,158 @@ mod external_infra {
     #[ignore = "requires isolated Postgres, Redis and MinIO"]
     async fn default_branch_delegation_and_revocation() {
         let f = Fixture::new().await;
+        let community = f.tenant.community();
+        let put = |key: &Keys, role| {
+            let (state, channel, key, by) = (
+                Arc::clone(&f.state),
+                f.channel,
+                key.public_key(),
+                f.owner.public_key(),
+            );
+            async move {
+                state
+                    .db
+                    .add_member(
+                        buzz_db::Scope::Channel(community, channel),
+                        key.as_bytes(),
+                        role,
+                        Some(by.as_bytes()),
+                    )
+                    .await
+                    .unwrap();
+            }
+        };
+        // An owner's credential does not lend the owner's authority: a bot
+        // writes as a member, and members do not manage.
+        f.floor().await;
+        let bot = Keys::generate();
+        f.add(&bot).await;
+        let tag = buzz_sdk::nip_oa::compute_auth_tag(&f.owner, &bot.public_key(), "").unwrap();
+        assert_eq!(
+            f.set(&bot, "main", Some(&tag)).await.0,
+            StatusCode::FORBIDDEN,
+            "direct membership reads and pushes, but cannot manage"
+        );
+        f.grant(&f.owner, &bot, "read", 1800).await;
+        assert_eq!(f.set(&bot, "main", None).await.0, StatusCode::FORBIDDEN);
+        // Direct admin authority does not need its owner's channel role.
+        // Once removed, the same agent relies on capped delegation.
         let agent = Keys::generate();
         f.add(&agent).await;
-        let tag = buzz_sdk::nip_oa::compute_auth_tag(&f.owner, &agent.public_key(), "").unwrap();
-        assert_eq!(f.set(&agent, "main", None).await.0, StatusCode::FORBIDDEN);
-        let limited =
-            buzz_sdk::nip_oa::compute_auth_tag(&f.owner, &agent.public_key(), "kind=1").unwrap();
+        put(&agent, MemberRole::Admin).await;
+        let tag =
+            buzz_sdk::nip_oa::compute_auth_tag(&f.maintainer, &agent.public_key(), "").unwrap();
         assert_eq!(
-            f.set(&agent, "main", Some(&limited)).await.0,
-            StatusCode::FORBIDDEN
+            f.set(&agent, "main", Some(&tag)).await.0,
+            StatusCode::OK,
+            "direct admin authority needs no grant"
         );
-        let expired =
-            buzz_sdk::nip_oa::compute_auth_tag(&f.owner, &agent.public_key(), "created_at<1")
-                .unwrap();
-        assert_eq!(
-            f.set(&agent, "main", Some(&expired)).await.0,
-            StatusCode::FORBIDDEN
-        );
-        assert_eq!(f.set(&agent, "main", Some(&tag)).await.0, StatusCode::OK);
-        // A human can administer a repository announced by their managed agent,
-        // recorded as its owner through the verified tag.
-        let own_tag =
-            buzz_sdk::nip_oa::compute_auth_tag(&f.member, &f.owner.public_key(), "").unwrap();
-        assert_eq!(
-            f.set(&f.owner, "legacy", Some(&own_tag)).await.0,
-            StatusCode::OK
-        );
-        assert!(f
-            .state
-            .db
-            .is_agent_owner(
-                Scope::Home(f.tenant.community()),
-                f.owner.public_key().as_bytes(),
-                f.member.public_key().as_bytes(),
-            )
-            .await
-            .unwrap());
-        assert_eq!(f.set(&f.member, "main", None).await.0, StatusCode::OK);
-        f.state
-            .db
-            .add_member(
-                Scope::Channel(f.tenant.community(), f.channel),
-                f.maintainer.public_key().as_bytes(),
-                MemberRole::Owner,
-                Some(f.owner.public_key().as_bytes()),
-            )
-            .await
-            .unwrap();
         f.state
             .db
             .remove_member(
-                Scope::Channel(f.tenant.community(), f.channel),
+                buzz_db::Scope::Channel(community, f.channel),
+                agent.public_key().as_bytes(),
+                f.owner.public_key().as_bytes(),
+            )
+            .await
+            .unwrap();
+        let manage = f.grant(&f.maintainer, &agent, "manage", 1800).await;
+        assert_eq!(
+            f.set(&agent, "main", None).await.0,
+            StatusCode::FORBIDDEN,
+            "its owner is only a member"
+        );
+        f.revoke(&manage).await;
+        let push = f.grant(&f.maintainer, &agent, "push", 1800).await;
+        put(&f.maintainer, MemberRole::Owner).await;
+        assert_eq!(
+            f.set(&agent, "main", None).await.0,
+            StatusCode::FORBIDDEN,
+            "a push grant does not manage"
+        );
+        let manage = f.grant(&f.maintainer, &agent, "manage", 1800).await;
+        assert_eq!(f.set(&agent, "main", None).await.0, StatusCode::OK);
+        // The floor's grant cap admitted that grant, so the receipt names it.
+        let (floor_in_force, floor_named): (Option<String>, Option<String>) = sqlx::query_as(
+            "SELECT (SELECT g.detail->'state'->>'id' FROM audit_log g WHERE g.community_id = $1 \
+               AND g.action = 'governance_changed' AND g.detail->>'document' = 'floor' \
+               ORDER BY g.seq DESC LIMIT 1), \
+             (SELECT l.detail->'heads'->>'floor' FROM audit_log l WHERE l.community_id = $1 \
+               AND l.action = 'git_landed' ORDER BY l.seq DESC LIMIT 1)",
+        )
+        .bind(community.as_uuid())
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+        assert!(floor_in_force.is_some());
+        assert_eq!(
+            floor_named, floor_in_force,
+            "a grant-reliant default-branch receipt names the floor that capped it"
+        );
+        // Revoking both grants leaves no route, not even a read.
+        f.revoke(&manage).await;
+        f.revoke(&push).await;
+        assert_eq!(
+            f.set(&agent, "legacy", None).await.0,
+            StatusCode::NOT_FOUND,
+            "a revoked grant authorizes nothing"
+        );
+        // Only the recorded owner's grants count.
+        f.grant(&f.owner, &agent, "manage", 1800).await;
+        assert_eq!(
+            f.set(&agent, "legacy", None).await.0,
+            StatusCode::NOT_FOUND,
+            "another key's grant to this agent counts for nothing"
+        );
+        // Presenting another owner is refused at the door.
+        let foreign =
+            buzz_sdk::nip_oa::compute_auth_tag(&f.owner, &agent.public_key(), "").unwrap();
+        assert_eq!(
+            f.set(&agent, "legacy", Some(&foreign)).await,
+            (
+                StatusCode::FORBIDDEN,
+                json!({"error": crate::api::relay_members::OWNER_MISMATCH})
+            ),
+        );
+        // Owning the announcer grants nothing.
+        assert!(f
+            .state
+            .db
+            .set_agent_owner(
+                Scope::Home(community),
+                f.owner.public_key().as_bytes(),
+                f.member.public_key().as_bytes()
+            )
+            .await
+            .unwrap());
+        put(&f.member, MemberRole::Member).await;
+        assert_eq!(
+            f.set(&f.member, "legacy", None).await.0,
+            StatusCode::FORBIDDEN
+        );
+        // Nor does announcing it: the announcer outside the channel cannot
+        // even read.
+        f.state
+            .db
+            .remove_member(
+                buzz_db::Scope::Channel(community, f.channel),
                 f.owner.public_key().as_bytes(),
                 f.owner.public_key().as_bytes(),
             )
             .await
             .unwrap();
-        assert_eq!(
-            f.set(&agent, "legacy", Some(&tag)).await.0,
-            StatusCode::FORBIDDEN
-        );
         assert_eq!(
             f.set(&f.owner, "legacy", None).await.0,
             StatusCode::NOT_FOUND
         );
-        // Durable ban cascades even when the signer has independent maintainer rights.
+        // A durable ban cascades through a presented owner credential even
+        // when the signer holds the role itself.
         let ban_tag =
             buzz_sdk::nip_oa::compute_auth_tag(&f.member, &f.maintainer.public_key(), "").unwrap();
         f.state
             .db
             .ban_community_member(
-                Scope::Home(f.tenant.community()),
+                Scope::Home(community),
                 f.member.public_key().as_bytes(),
                 f.member.public_key().as_bytes(),
                 Some("test"),
@@ -1759,7 +2624,7 @@ mod external_infra {
             StatusCode::FORBIDDEN
         );
         sqlx::query("UPDATE channels SET archived_at = NOW() WHERE community_id = $1 AND id = $2")
-            .bind(f.tenant.community().as_uuid())
+            .bind(community.as_uuid())
             .bind(f.channel)
             .execute(&f.pool)
             .await
@@ -1777,9 +2642,9 @@ mod external_infra {
         let a = f.snapshot().await;
         let b = f.snapshot().await;
         let old_digest = a.digest.clone();
-        let (_, changed) = a
-            .set(
-                &f.state.git_store,
+        let (_, changed) = f
+            .set_from(
+                a,
                 SetDefaultBranch {
                     branch: "main".into(),
                     expected_manifest: old_digest.clone(),
@@ -1788,9 +2653,9 @@ mod external_infra {
             .await
             .unwrap();
         assert!(changed);
-        let loser = b
-            .set(
-                &f.state.git_store,
+        let loser = f
+            .set_from(
+                b,
                 SetDefaultBranch {
                     branch: "legacy".into(),
                     expected_manifest: old_digest,
@@ -1821,23 +2686,10 @@ mod external_infra {
         .await
         .unwrap();
         assert_eq!(f.set(&f.owner, "legacy", None).await.0, StatusCode::OK);
-        let result = super::super::super::cas_publish::cas_publish(
-            &f.state.git_store,
-            &f.tenant,
-            push.path(),
-            &f.owner.public_key().to_hex(),
-            &f.repo,
-            &parent,
-            &super::super::super::cas_publish::snapshot_workspace(push.path())
-                .await
-                .unwrap(),
-            limits(push.hydrated_bytes()),
-        )
-        .await;
-        assert!(matches!(
-            result,
-            Err(super::super::super::cas_publish::CasError::Conflict { .. })
-        ));
+        assert_eq!(
+            f.land_push(&push, &parent).await,
+            super::super::super::land::Verdict::Superseded
+        );
         // Other direction: a push deletes the candidate after settings loaded it.
         let stale = f.snapshot().await;
         let digest = stale.digest.clone();
@@ -1851,33 +2703,22 @@ mod external_infra {
         .await
         .unwrap();
         git(push.path(), &["update-ref", "-d", "refs/heads/main"]).await;
-        super::super::super::cas_publish::cas_publish(
-            &f.state.git_store,
-            &f.tenant,
-            push.path(),
-            &f.owner.public_key().to_hex(),
-            &f.repo,
-            &parent,
-            &super::super::super::cas_publish::snapshot_workspace(push.path())
-                .await
-                .unwrap(),
-            limits(push.hydrated_bytes()),
-        )
-        .await
-        .unwrap();
         assert_eq!(
-            stale
-                .set(
-                    &f.state.git_store,
-                    SetDefaultBranch {
-                        branch: "main".into(),
-                        expected_manifest: digest
-                    }
-                )
-                .await
-                .err()
-                .unwrap()
-                .status(),
+            f.land_push(&push, &parent).await,
+            super::super::super::land::Verdict::Landed
+        );
+        assert_eq!(
+            f.set_from(
+                stale,
+                SetDefaultBranch {
+                    branch: "main".into(),
+                    expected_manifest: digest
+                }
+            )
+            .await
+            .err()
+            .unwrap()
+            .status(),
             StatusCode::CONFLICT
         );
         assert!(!f
@@ -1904,20 +2745,10 @@ mod external_infra {
             &["update-ref", "refs/heads/release/v1", main.trim()],
         )
         .await;
-        super::super::super::cas_publish::cas_publish(
-            &f.state.git_store,
-            &f.tenant,
-            push.path(),
-            &f.owner.public_key().to_hex(),
-            &f.repo,
-            &parent,
-            &super::super::super::cas_publish::snapshot_workspace(push.path())
-                .await
-                .unwrap(),
-            limits(push.hydrated_bytes()),
-        )
-        .await
-        .unwrap();
+        assert_eq!(
+            f.land_push(&push, &parent).await,
+            super::super::super::land::Verdict::Landed
+        );
         assert_eq!(f.set(&f.owner, "release/v1", None).await.0, StatusCode::OK);
         let (push, parent) = super::super::super::hydrate::hydrate_for_write(
             &f.state.git_store,
@@ -1933,20 +2764,10 @@ mod external_infra {
             &["update-ref", "refs/heads/later", main.trim()],
         )
         .await;
-        super::super::super::cas_publish::cas_publish(
-            &f.state.git_store,
-            &f.tenant,
-            push.path(),
-            &f.owner.public_key().to_hex(),
-            &f.repo,
-            &parent,
-            &super::super::super::cas_publish::snapshot_workspace(push.path())
-                .await
-                .unwrap(),
-            limits(push.hydrated_bytes()),
-        )
-        .await
-        .unwrap();
+        assert_eq!(
+            f.land_push(&push, &parent).await,
+            super::super::super::land::Verdict::Landed
+        );
         assert_eq!(f.snapshot().await.manifest.head, "refs/heads/release/v1");
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1993,6 +2814,2395 @@ mod external_infra {
         server.abort();
     }
 
+    /// Seeds unrecorded-read and archive-drops-record: once governance is in
+    /// force, every door that shows the repo records whom it showed it to,
+    /// by door, before showing it; a refused read records nothing, and
+    /// archiving the channel keeps the record. Ungoverned reads are not
+    /// recorded.
+    #[tokio::test]
+    #[ignore = "requires isolated Postgres, Redis and MinIO"]
+    async fn reads_of_a_governed_repo_are_recorded_by_door() {
+        let f = Fixture::new().await;
+        let stranger = Keys::generate();
+        assert_eq!(f.call(&f.member, None, None).await.0, StatusCode::OK);
+        assert!(
+            f.reads(&f.member).await.is_empty(),
+            "ungoverned reads are not recorded"
+        );
+
+        f.floor().await;
+        assert_eq!(f.call(&f.member, None, None).await.0, StatusCode::OK);
+        assert_eq!(f.reads(&f.member).await, ["state"]);
+        assert_eq!(f.call(&stranger, None, None).await.0, StatusCode::NOT_FOUND);
+        assert!(
+            f.reads(&stranger).await.is_empty(),
+            "a refused read records nothing"
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        sqlx::query("UPDATE communities SET host = $1 WHERE id = $2")
+            .bind(addr.to_string())
+            .bind(f.tenant.community().as_uuid())
+            .execute(&f.pool)
+            .await
+            .unwrap();
+        let router = super::super::super::transport::git_router(f.state.clone());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let repo_url = format!(
+            "http://{addr}/git/{}/{}",
+            f.owner.public_key().to_hex(),
+            f.repo
+        );
+        let auth = format!(
+            "http.extraHeader=Authorization: {}",
+            token(&f.member, "GET", &repo_url, None)
+        );
+        git(
+            f.scratch.path(),
+            &["-c", &auth, "clone", &repo_url, "clone"],
+        )
+        .await;
+        server.abort();
+        assert_eq!(
+            f.reads(&f.member).await,
+            ["state", "fetch", "fetch"],
+            "a clone is an advertisement and a pack, each recorded"
+        );
+
+        f.state
+            .db
+            .archive_channel(buzz_db::Scope::Channel(f.tenant.community(), f.channel))
+            .await
+            .unwrap();
+        assert_eq!(f.reads(&f.member).await, ["state", "fetch", "fetch"]);
+    }
+
+    /// Seeds state-for-community, and evidence-for-community as far as the
+    /// relay has an evidence door: the doors that show a repository's state
+    /// are the repository's, not the community's. A community member who
+    /// owns another of its channels is refused at each and leaves no row;
+    /// the repository's channel member is served at the same doors. The
+    /// relay has no evidence read: evidence shows only through the land and
+    /// its receipts, so the door that takes it stands in, and keeps nothing
+    /// from the neighbor.
+    #[tokio::test]
+    #[ignore = "requires isolated Postgres, Redis and MinIO"]
+    async fn a_place_elsewhere_in_the_community_reaches_no_repository_door() {
+        use buzz_core::governance::{Evidence, EvidenceBody};
+        let f = Fixture::new().await;
+        f.floor().await;
+        let community = f.tenant.community();
+        let neighbor = Keys::generate();
+        let elsewhere = uuid::Uuid::new_v4();
+        f.state
+            .db
+            .ensure_user(Scope::Home(community), neighbor.public_key().as_bytes())
+            .await
+            .unwrap();
+        f.state
+            .db
+            .create_channel_with_id(
+                buzz_db::Scope::Channel(community, elsewhere),
+                &format!("elsewhere-{elsewhere}"),
+                buzz_db::channel::ChannelType::Stream,
+                buzz_db::channel::ChannelVisibility::Open,
+                None,
+                neighbor.public_key().as_bytes(),
+                None,
+            )
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO relay_members (community_id,pubkey,role) VALUES ($1,$2,'member')")
+            .bind(community.as_uuid())
+            .bind(neighbor.public_key().to_hex())
+            .execute(&f.pool)
+            .await
+            .unwrap();
+
+        let owner = f.owner.public_key().to_hex();
+        let repo = super::super::super::land::coordinate(&owner, &f.repo).to_string();
+        let repo_url = format!("http://{}/git/{owner}/{}", f.tenant.host(), f.repo);
+        for (door, refused) in [
+            ("fetch", StatusCode::NOT_FOUND),
+            ("default branch", StatusCode::NOT_FOUND),
+            ("effective", StatusCode::FORBIDDEN),
+            ("receipts", StatusCode::FORBIDDEN),
+            ("rules", StatusCode::FORBIDDEN),
+        ] {
+            for (key, expected) in [(&f.member, StatusCode::OK), (&neighbor, refused)] {
+                let status = match door {
+                    "fetch" => {
+                        let request = Request::builder()
+                            .uri(format!(
+                                "/git/{owner}/{}/info/refs?service=git-upload-pack",
+                                f.repo
+                            ))
+                            .header("host", f.tenant.host())
+                            .header("authorization", token(key, "GET", &repo_url, None))
+                            .body(Body::empty())
+                            .unwrap();
+                        super::super::super::transport::git_router(f.state.clone())
+                            .oneshot(request)
+                            .await
+                            .unwrap()
+                            .status()
+                    }
+                    "default branch" => f.call(key, None, None).await.0,
+                    "effective" => {
+                        f.query(key, json!([{"git_effective": 1, "repo": repo}]))
+                            .await
+                    }
+                    "receipts" => {
+                        f.query(key, json!([{"git_receipts": 1, "repo": repo}]))
+                            .await
+                    }
+                    _ => {
+                        f.query(
+                            key,
+                            json!([{"governance_head": 1, "document": format!("rules:{repo}")}]),
+                        )
+                        .await
+                    }
+                };
+                assert_eq!(status, expected, "{door}");
+            }
+        }
+
+        for (key, takes) in [(&f.member, true), (&neighbor, false)] {
+            let approval = Evidence {
+                community: *community.as_uuid(),
+                repo: repo.clone(),
+                git_ref: "refs/heads/main".into(),
+                head: "a".repeat(40),
+                base: "b".repeat(40),
+                body: EvidenceBody::Approval { approved: true },
+            }
+            .builder()
+            .unwrap()
+            .sign_with_keys(key)
+            .unwrap();
+            let auth = crate::handlers::ingest::IngestAuth::Http {
+                pubkey: key.public_key(),
+                scopes: vec![buzz_auth::Scope::ReposWrite],
+                auth_method: crate::handlers::ingest::HttpAuthMethod::Nip98,
+                issuer: None,
+            };
+            let taken =
+                crate::handlers::ingest::ingest_event(&f.state, &f.tenant, approval, auth).await;
+            match taken {
+                Ok(_) => assert!(takes, "the neighbor's evidence was taken"),
+                Err(crate::handlers::ingest::IngestError::AuthFailed(reason)) if !takes => {
+                    assert!(reason.contains("governance authority required"), "{reason}")
+                }
+                Err(e) => panic!("evidence: {e:?}"),
+            }
+            let kept: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM audit_log WHERE community_id=$1 \
+                 AND action='git_evidence' AND actor_pubkey=$2",
+            )
+            .bind(community.as_uuid())
+            .bind(key.public_key().to_bytes().to_vec())
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+            assert_eq!(kept, i64::from(takes), "evidence kept");
+        }
+
+        assert_eq!(
+            f.reads(&f.member).await,
+            ["fetch", "state", "state", "state", "state"]
+        );
+        assert!(
+            f.reads(&neighbor).await.is_empty(),
+            "a refusal records nothing"
+        );
+    }
+
+    /// A read found ungoverned serves only what it picked before that
+    /// decision. Each door is parked after it, while a floor goes up and a
+    /// governed push lands a new commit on a new branch; resumed, it shows
+    /// neither, and records nothing.
+    #[tokio::test]
+    #[ignore = "requires isolated Postgres, Redis and MinIO"]
+    async fn a_read_found_ungoverned_serves_what_it_picked_before() {
+        fn pkt(line: &str) -> String {
+            format!("{:04x}{line}", line.len() + 4)
+        }
+        for door in [
+            "advertisement",
+            "tagged advertisement",
+            "receive-pack advertisement",
+            "upload-pack",
+            "default branch",
+        ] {
+            let f = Fixture::new().await;
+            let owner = f.owner.public_key().to_hex();
+            let hydrate = |dir: &'static str| {
+                let f = &f;
+                let owner = owner.clone();
+                async move {
+                    let scratch = f.scratch.path().join(dir);
+                    std::fs::create_dir(&scratch).unwrap();
+                    super::super::super::hydrate::hydrate_for_write(
+                        &f.state.git_store,
+                        &f.tenant,
+                        &owner,
+                        &f.repo,
+                        super::super::super::hydrate::HydrationOptions {
+                            pack_cache: &f.state.git_pack_cache,
+                            scratch_dir: &scratch,
+                            max_pack_bytes: 1024 * 1024,
+                            max_repo_bytes: 2 * 1024 * 1024,
+                        },
+                    )
+                    .await
+                    .unwrap()
+                }
+            };
+            let _ = f.snapshot().await;
+            if door == "tagged advertisement" {
+                let (push, parent) = hydrate("tag").await;
+                git(
+                    push.path(),
+                    &["update-ref", "refs/tags/v0", "refs/heads/main"],
+                )
+                .await;
+                assert_eq!(
+                    f.land_push(&push, &parent).await,
+                    super::super::super::land::Verdict::Landed
+                );
+            }
+            let before = f.snapshot().await.digest;
+            let repo_url = format!("http://{}/git/{owner}/{}", f.tenant.host(), f.repo);
+            let fetch_token = token(&f.member, "GET", &repo_url, None);
+            let (method, path, body) = match door {
+                "advertisement" | "tagged advertisement" => (
+                    "GET",
+                    "info/refs?service=git-upload-pack".to_string(),
+                    String::new(),
+                ),
+                "receive-pack advertisement" => (
+                    "GET",
+                    "info/refs?service=git-receive-pack".to_string(),
+                    String::new(),
+                ),
+                "upload-pack" => ("POST", "git-upload-pack".to_string(), String::new()),
+                _ => ("GET", "default-branch".to_string(), String::new()),
+            };
+            // The governed commit, made now so upload-pack can want it.
+            let (push, parent) = hydrate("governed").await;
+            let commit = git(
+                push.path(),
+                &[
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@example.invalid",
+                    "commit-tree",
+                    "refs/heads/main^{tree}",
+                    "-p",
+                    "refs/heads/main",
+                    "-m",
+                    "governed",
+                ],
+            )
+            .await;
+            let commit = commit.trim().to_string();
+            let main = git(push.path(), &["rev-parse", "refs/heads/main"]).await;
+            let main = main.trim().to_string();
+            let body = if door == "upload-pack" {
+                format!("{}0000{}", pkt(&format!("want {commit}\n")), pkt("done\n"))
+            } else {
+                body
+            };
+            let request = Request::builder()
+                .method(method)
+                .uri(format!("/git/{owner}/{}/{path}", f.repo))
+                .header("host", f.tenant.host())
+                .header(
+                    "authorization",
+                    if door == "default branch" {
+                        token(
+                            &f.member,
+                            "GET",
+                            &format!("http://{}{}", f.tenant.host(), f.path()),
+                            None,
+                        )
+                    } else {
+                        fetch_token.clone()
+                    },
+                )
+                .body(Body::from(body))
+                .unwrap();
+            let (arrived, release) =
+                crate::nip_fi_test_hooks::git_read_decided_hook::arm(f.tenant.community());
+            let router = super::super::super::transport::git_router(f.state.clone());
+            let read = tokio::spawn(async move { router.oneshot(request).await.unwrap() });
+            tokio::time::timeout(std::time::Duration::from_secs(30), arrived)
+                .await
+                .expect("the read decided ungoverned in time")
+                .unwrap();
+            f.floor().await;
+            git(
+                push.path(),
+                &["update-ref", "refs/heads/governed-only", &commit],
+            )
+            .await;
+            assert_eq!(
+                f.land_push(&push, &parent).await,
+                super::super::super::land::Verdict::Landed,
+                "{door}"
+            );
+            assert_ne!(
+                f.snapshot().await.digest,
+                before,
+                "{door}: the governed push landed"
+            );
+            release.notify_one();
+            let response = read.await.unwrap();
+            let status = response.status();
+            let bytes = to_bytes(response.into_body(), 4 * 1024 * 1024)
+                .await
+                .unwrap();
+            let shown = String::from_utf8_lossy(&bytes);
+            if door.ends_with("advertisement") {
+                assert_eq!(status, StatusCode::OK, "{door}: {shown}");
+                assert!(
+                    shown.contains(&format!("{main} refs/heads/main")),
+                    "{door} shows what it picked: {shown}"
+                );
+            }
+            assert!(
+                !shown.contains("governed-only"),
+                "{door} showed the governed ref: {shown}"
+            );
+            if door == "upload-pack" {
+                assert!(
+                    shown.contains(&format!("not our ref {commit}")),
+                    "{door} refuses what it did not pick: {shown}"
+                );
+            } else {
+                assert!(
+                    !shown.contains(&commit),
+                    "{door} showed the governed commit: {shown}"
+                );
+            }
+            assert!(
+                !bytes.windows(4).any(|w| w == b"PACK"),
+                "{door} served the governed commit"
+            );
+            if door == "default branch" {
+                assert!(
+                    shown.contains(&before),
+                    "{door} shows what it picked: {shown}"
+                );
+            }
+            assert!(
+                f.reads(&f.member).await.is_empty(),
+                "{door}: no row for an ungoverned read"
+            );
+        }
+    }
+
+    /// A governed read is decided in one step after its door picks what it
+    /// shows. Removed from the channel after the pick and before that step,
+    /// the reader is refused and nothing is recorded; removed after it, the
+    /// read shows what it picked, recorded with that manifest. A land after
+    /// the pick and before that step sends the door back to pick again: it
+    /// shows and records the landed manifest. A read whose record cannot be
+    /// written shows nothing.
+    #[tokio::test]
+    #[ignore = "requires isolated Postgres, Redis and MinIO"]
+    async fn a_read_is_decided_once_under_current_authority() {
+        for door in ["advertisement", "upload-pack", "default branch"] {
+            for case in ["revoked before", "revoked after", "moved", "unrecorded"] {
+                let f = Fixture::new().await;
+                f.floor().await;
+                let community = f.tenant.community();
+                let picked = f.snapshot().await;
+                let main = picked.manifest.refs["refs/heads/main"].clone();
+                let owner = f.owner.public_key().to_hex();
+                let repo_url = format!("http://{}/git/{owner}/{}", f.tenant.host(), f.repo);
+                let (method, path, body, url) = match door {
+                    "advertisement" => (
+                        "GET",
+                        "info/refs?service=git-upload-pack",
+                        String::new(),
+                        repo_url.clone(),
+                    ),
+                    "upload-pack" => {
+                        let want = format!("want {main}\n");
+                        let body = format!("{:04x}{want}00000009done\n", want.len() + 4);
+                        ("POST", "git-upload-pack", body, repo_url.clone())
+                    }
+                    _ => (
+                        "GET",
+                        "default-branch",
+                        String::new(),
+                        format!("http://{}{}", f.tenant.host(), f.path()),
+                    ),
+                };
+                let request = Request::builder()
+                    .method(method)
+                    .uri(format!("/git/{owner}/{}/{path}", f.repo))
+                    .header("host", f.tenant.host())
+                    .header("authorization", token(&f.member, "GET", &url, None))
+                    .body(Body::from(body))
+                    .unwrap();
+                let remove = || async {
+                    f.state
+                        .db
+                        .remove_member(
+                            buzz_db::Scope::Channel(community, f.channel),
+                            f.member.public_key().as_bytes(),
+                            f.owner.public_key().as_bytes(),
+                        )
+                        .await
+                        .unwrap()
+                };
+                // A failing audit append for this community's reads only;
+                // the name keeps concurrent fixtures apart.
+                let fail = format!("git_read_fail_{}", community.as_uuid().simple());
+                if case == "unrecorded" {
+                    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+                        "CREATE FUNCTION {fail}() RETURNS trigger LANGUAGE plpgsql AS \
+                         $$BEGIN RAISE EXCEPTION 'audit unavailable'; END$$; \
+                         CREATE TRIGGER {fail} BEFORE INSERT ON audit_log FOR EACH ROW \
+                         WHEN (NEW.action = 'git_read' AND NEW.community_id = '{}') \
+                         EXECUTE FUNCTION {fail}()",
+                        community.as_uuid()
+                    )))
+                    .execute(&f.pool)
+                    .await
+                    .unwrap();
+                }
+                let hook = match case {
+                    "revoked before" | "moved" => Some(
+                        crate::nip_fi_test_hooks::git_read_picked_hook::arm(community),
+                    ),
+                    "revoked after" => Some(crate::nip_fi_test_hooks::git_read_decided_hook::arm(
+                        community,
+                    )),
+                    _ => None,
+                };
+                let router = super::super::super::transport::git_router(f.state.clone());
+                let read = tokio::spawn(async move { router.oneshot(request).await.unwrap() });
+                if let Some((arrived, release)) = hook {
+                    tokio::time::timeout(std::time::Duration::from_secs(30), arrived)
+                        .await
+                        .expect("the read reached its decision in time")
+                        .unwrap();
+                    if case == "moved" {
+                        land_branch(&f, "moved").await;
+                    } else {
+                        remove().await;
+                    }
+                    release.notify_one();
+                }
+                let landed = f.snapshot().await.digest;
+                let response = read.await.unwrap();
+                if case == "unrecorded" {
+                    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+                        "DROP TRIGGER {fail} ON audit_log; DROP FUNCTION {fail}()"
+                    )))
+                    .execute(&f.pool)
+                    .await
+                    .unwrap();
+                }
+                let status = response.status();
+                let bytes = to_bytes(response.into_body(), 4 * 1024 * 1024)
+                    .await
+                    .unwrap();
+                let shown = String::from_utf8_lossy(&bytes);
+                let label = format!("{door}, {case}: {status} {shown}");
+                let served = shown.contains(&main)
+                    || shown.contains(&picked.digest)
+                    || bytes.windows(4).any(|w| w == b"PACK");
+                let rows: Vec<(Option<String>, Option<String>)> = sqlx::query_as(
+                    "SELECT detail->>'door', detail->>'manifest' FROM audit_log \
+                     WHERE community_id=$1 AND action='git_read' AND actor_pubkey=$2 ORDER BY seq",
+                )
+                .bind(community.as_uuid())
+                .bind(f.member.public_key().to_bytes().to_vec())
+                .fetch_all(&f.pool)
+                .await
+                .unwrap();
+                match case {
+                    "revoked before" => {
+                        assert_eq!(status, StatusCode::NOT_FOUND, "{label}");
+                        assert!(!served, "{label}");
+                        assert!(rows.is_empty(), "{label}: refused, unrecorded");
+                    }
+                    "revoked after" => {
+                        assert_eq!(status, StatusCode::OK, "{label}");
+                        assert!(served, "{label}");
+                        let door = if door == "default branch" {
+                            "state"
+                        } else {
+                            "fetch"
+                        };
+                        assert_eq!(
+                            rows,
+                            [(Some(door.into()), Some(picked.digest.clone()))],
+                            "{label}: recorded with the manifest it showed"
+                        );
+                        assert_eq!(
+                            f.call(&f.member, None, None).await.0,
+                            StatusCode::NOT_FOUND,
+                            "{label}: the next read is refused"
+                        );
+                    }
+                    "moved" => {
+                        assert_eq!(status, StatusCode::OK, "{label}");
+                        assert_ne!(landed, picked.digest, "{label}: the land moved it");
+                        let door_name = if door == "default branch" {
+                            "state"
+                        } else {
+                            "fetch"
+                        };
+                        assert_eq!(
+                            rows,
+                            [(Some(door_name.into()), Some(landed.clone()))],
+                            "{label}: recorded with the manifest current at the decision"
+                        );
+                        match door {
+                            "advertisement" => assert!(
+                                shown.contains("refs/heads/moved"),
+                                "{label}: shows the landed refs"
+                            ),
+                            "upload-pack" => assert!(served, "{label}"),
+                            _ => assert!(shown.contains(&landed), "{label}: shows it"),
+                        }
+                    }
+                    _ => {
+                        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{label}");
+                        assert!(!served, "{label}");
+                        assert!(rows.is_empty(), "{label}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// A Git read holds the manifest it decided on until it is recorded: a
+    /// land waits for it, and the read's record comes before the land's.
+    #[tokio::test]
+    #[ignore = "requires isolated Postgres, Redis and MinIO"]
+    async fn a_land_waits_for_a_read_that_decided_on_its_manifest() {
+        for door in ["advertisement", "upload-pack"] {
+            let f = Fixture::new().await;
+            f.floor().await;
+            let community = f.tenant.community();
+            let picked = f.snapshot().await;
+            let main = picked.manifest.refs["refs/heads/main"].clone();
+            let owner = f.owner.public_key().to_hex();
+            let url = format!("http://{}/git/{owner}/{}", f.tenant.host(), f.repo);
+            let (method, path, body) = if door == "advertisement" {
+                ("GET", "info/refs?service=git-upload-pack", String::new())
+            } else {
+                let want = format!("want {main}\n");
+                let body = format!("{:04x}{want}00000009done\n", want.len() + 4);
+                ("POST", "git-upload-pack", body)
+            };
+            let request = Request::builder()
+                .method(method)
+                .uri(format!("/git/{owner}/{}/{path}", f.repo))
+                .header("host", f.tenant.host())
+                .header("authorization", token(&f.member, "GET", &url, None))
+                .body(Body::from(body))
+                .unwrap();
+            let (arrived, release) = crate::nip_fi_test_hooks::git_read_held_hook::arm(community);
+            let router = super::super::super::transport::git_router(f.state.clone());
+            let read = tokio::spawn(async move { router.oneshot(request).await.unwrap() });
+            tokio::time::timeout(std::time::Duration::from_secs(30), arrived)
+                .await
+                .expect("the read reached its decision in time")
+                .unwrap();
+            // The parked read: the one open transaction holding a share of
+            // the repository table, idle at the hook.
+            let readers: Vec<i32> = sqlx::query_scalar(
+                "SELECT DISTINCT l.pid FROM pg_locks l JOIN pg_stat_activity a USING (pid) \
+                 WHERE l.locktype = 'relation' AND l.relation = 'git_repo_names'::regclass \
+                   AND l.mode = 'RowShareLock' AND l.granted \
+                   AND a.state = 'idle in transaction' AND a.datname = current_database()",
+            )
+            .fetch_all(&f.pool)
+            .await
+            .unwrap();
+            let [reader] = readers[..] else {
+                panic!("{door}: expected exactly one parked read, found {readers:?}")
+            };
+            let land = land_branch(&f, "after-read");
+            tokio::pin!(land);
+            // A backend waits on a lock the parked read holds.
+            let blocked = async {
+                loop {
+                    let n: i64 = sqlx::query_scalar(
+                        "SELECT count(*) FROM pg_locks \
+                         WHERE NOT granted AND $1 = ANY(pg_blocking_pids(pid))",
+                    )
+                    .bind(reader)
+                    .fetch_one(&f.pool)
+                    .await
+                    .unwrap();
+                    if n > 0 {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            };
+            tokio::select! {
+                () = &mut land => panic!("{door}: the land passed the held read"),
+                r = tokio::time::timeout(std::time::Duration::from_secs(30), blocked) => {
+                    r.expect("the land waits on the read's share of the row")
+                }
+            }
+            release.notify_one();
+            let response = read.await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{door}");
+            tokio::time::timeout(std::time::Duration::from_secs(30), land)
+                .await
+                .expect("the land finishes once the read commits");
+            let rows: Vec<(String, Option<String>)> = sqlx::query_as(
+                "SELECT action, detail->>'manifest' FROM audit_log \
+                 WHERE community_id=$1 AND action IN ('git_read','git_landed') ORDER BY seq",
+            )
+            .bind(community.as_uuid())
+            .fetch_all(&f.pool)
+            .await
+            .unwrap();
+            let read_at = rows
+                .iter()
+                .position(|(a, _)| a == "git_read")
+                .expect("read");
+            assert_eq!(
+                rows[read_at].1.as_deref(),
+                Some(picked.digest.as_str()),
+                "{door}"
+            );
+            assert!(
+                rows[read_at + 1..].iter().any(|(a, _)| a == "git_landed"),
+                "{door}: the land is recorded after the read: {rows:?}"
+            );
+        }
+    }
+
+    /// Land a new branch at `main`, as the owner.
+    async fn land_branch(f: &Fixture, branch: &str) {
+        let scratch = f.scratch.path().join(branch);
+        std::fs::create_dir(&scratch).unwrap();
+        let (push, parent) = super::super::super::hydrate::hydrate_for_write(
+            &f.state.git_store,
+            &f.tenant,
+            &f.owner.public_key().to_hex(),
+            &f.repo,
+            super::super::super::hydrate::HydrationOptions {
+                pack_cache: &f.state.git_pack_cache,
+                scratch_dir: &scratch,
+                max_pack_bytes: 1024 * 1024,
+                max_repo_bytes: 2 * 1024 * 1024,
+            },
+        )
+        .await
+        .unwrap();
+        git(
+            push.path(),
+            &[
+                "update-ref",
+                &format!("refs/heads/{branch}"),
+                "refs/heads/main",
+            ],
+        )
+        .await;
+        assert_eq!(
+            f.land_push(&push, &parent).await,
+            super::super::super::land::Verdict::Landed,
+            "{branch} landed"
+        );
+    }
+
+    /// A state read selects what it shows under its decision's locks: a
+    /// rules change waits for the read, which shows the rules in force when
+    /// it was decided and records the read before the change.
+    #[tokio::test]
+    #[ignore = "requires isolated Postgres, Redis and MinIO"]
+    async fn a_state_read_shows_what_it_was_decided_on() {
+        let f = Fixture::new().await;
+        f.floor().await;
+        let community = f.tenant.community();
+        let owner = f.owner.public_key().to_hex();
+        let repo = super::super::super::land::coordinate(&owner, &f.repo).to_string();
+        let document = format!("rules:{repo}");
+        let rules = |count: u32| {
+            format!(
+                r#"{{"version":1,"body":{{"type":"rules","rules":[{{"id":"review","refs":["refs/heads/main"],"labels":{{}},"require":[{{"type":"review","count":{count},"group":null}}]}}]}}}}"#
+            )
+        };
+        let first = f
+            .govern(
+                &f.owner,
+                &document,
+                &buzz_core::governance::ExpectedHead::Absent,
+                &rules(1),
+            )
+            .await;
+        let body = json!([{"governance_head": 1, "document": document}]).to_string();
+        let url =
+            crate::api::bridge::nip98_expected_url(&f.state.config.relay_url, &f.tenant, "/query");
+        let request = Request::builder()
+            .method("POST")
+            .uri("/query")
+            .header("host", f.tenant.host())
+            .header("authorization", token(&f.member, "POST", &url, Some(&body)))
+            .body(Body::from(body))
+            .unwrap();
+        let (arrived, release) = crate::nip_fi_test_hooks::git_read_picked_hook::arm(community);
+        let router = crate::router::build_router(f.state.clone());
+        let read = tokio::spawn(async move { router.oneshot(request).await.unwrap() });
+        tokio::time::timeout(std::time::Duration::from_secs(30), arrived)
+            .await
+            .expect("the read selected its state in time")
+            .unwrap();
+        let (expected, second) = (
+            buzz_core::governance::ExpectedHead::Event(first.to_hex()),
+            rules(2),
+        );
+        let change = f.govern(&f.owner, &document, &expected, &second);
+        tokio::pin!(change);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(2), &mut change)
+                .await
+                .is_err(),
+            "the rules change waits for the read"
+        );
+        release.notify_one();
+        let (status, shown) = response(read.await.unwrap()).await;
+        let second = change.await;
+        assert_eq!(status, StatusCode::OK, "{shown}");
+        assert_eq!(
+            shown["head"]["id"],
+            first.to_hex(),
+            "shows the rules it was decided on"
+        );
+        let (read_seq, changed_seq): (i64, i64) = sqlx::query_as(
+            "SELECT (SELECT seq FROM audit_log WHERE community_id=$1 AND action='git_read' \
+             AND actor_pubkey=$2 ORDER BY seq DESC LIMIT 1), \
+             (SELECT seq FROM audit_log WHERE community_id=$1 AND action='governance_changed' \
+             AND detail->'state'->>'id'=$3)",
+        )
+        .bind(community.as_uuid())
+        .bind(f.member.public_key().to_bytes().to_vec())
+        .bind(second.to_hex())
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+        assert!(
+            read_seq < changed_seq,
+            "the read is recorded before the change"
+        );
+    }
+
+    /// Membership works independently; without membership the owner grant
+    /// must cover the repository, action and current floor lifetime.
+    #[tokio::test]
+    #[ignore = "requires isolated Postgres, Redis and MinIO"]
+    async fn an_agent_pushes_by_membership_or_a_live_grant() {
+        use super::super::super::land::Verdict;
+        let f = Fixture::new().await;
+        let agent = Keys::generate();
+        f.add(&agent).await;
+        f.state
+            .db
+            .add_member(
+                buzz_db::Scope::Channel(f.tenant.community(), f.channel),
+                agent.public_key().as_bytes(),
+                MemberRole::Member,
+                Some(f.owner.public_key().as_bytes()),
+            )
+            .await
+            .unwrap();
+        assert!(f
+            .state
+            .db
+            .set_agent_owner(
+                Scope::Home(f.tenant.community()),
+                agent.public_key().as_bytes(),
+                f.owner.public_key().as_bytes()
+            )
+            .await
+            .unwrap());
+        let floor = f.floor().await;
+        // Reconcile the legacy fixture manifest before a governed land.
+        let _ = f.snapshot().await;
+        let push = |branch: &'static str| {
+            let f = &f;
+            let agent = agent.clone();
+            async move {
+                let (push, parent) = super::super::super::hydrate::hydrate_for_write(
+                    &f.state.git_store,
+                    &f.tenant,
+                    &f.owner.public_key().to_hex(),
+                    &f.repo,
+                    super::super::super::hydrate::HydrationOptions {
+                        pack_cache: &f.state.git_pack_cache,
+                        scratch_dir: f.scratch.path(),
+                        max_pack_bytes: 1024 * 1024,
+                        max_repo_bytes: 2 * 1024 * 1024,
+                    },
+                )
+                .await
+                .unwrap();
+                git(push.path(), &["update-ref", branch, "refs/heads/main"]).await;
+                f.land_push_as(&agent, &push, &parent).await
+            }
+        };
+        let refused = |v: &Verdict| matches!(v, Verdict::Refused(_));
+        let repo = super::super::super::land::coordinate(&f.owner.public_key().to_hex(), &f.repo);
+        let elsewhere =
+            super::super::super::land::coordinate(&f.owner.public_key().to_hex(), "other");
+        // Replace the agent's grants with exactly one, recorded 20s ago.
+        let only = |issuer: &Keys,
+                    scope: Option<&buzz_core::governance::RepoCoordinate>,
+                    level: &'static str,
+                    expires_in: Option<i64>| {
+            let (pool, community) = (f.pool.clone(), f.tenant.community());
+            let (issuer, agent) = (issuer.public_key(), agent.public_key());
+            let scope = scope.cloned();
+            async move {
+                sqlx::query("DELETE FROM git_grants WHERE community_id = $1")
+                    .bind(community.as_uuid())
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                super::super::super::authority::test_grants::give(
+                    &pool,
+                    community,
+                    issuer.as_bytes(),
+                    agent.as_bytes(),
+                    scope.as_ref(),
+                    level,
+                    expires_in,
+                )
+                .await
+            }
+        };
+
+        assert_eq!(push("refs/heads/member").await, Verdict::Landed);
+        only(&f.owner, Some(&repo), "push", Some(-1)).await;
+        assert_eq!(
+            push("refs/heads/member-expired").await,
+            Verdict::Landed,
+            "a lapsed grant leaves direct membership"
+        );
+        f.state
+            .db
+            .remove_member(
+                buzz_db::Scope::Channel(f.tenant.community(), f.channel),
+                agent.public_key().as_bytes(),
+                f.owner.public_key().as_bytes(),
+            )
+            .await
+            .unwrap();
+        let v = push("refs/heads/a").await;
+        assert!(refused(&v), "lapsed grant, no membership: {v:?}");
+        for (issuer, scope, level, expires_in, why) in [
+            (
+                &f.owner,
+                Some(&repo),
+                "read",
+                Some(1800),
+                "a read grant does not push",
+            ),
+            (
+                &f.member,
+                Some(&repo),
+                "push",
+                Some(1800),
+                "only the recorded owner's grant counts",
+            ),
+            (
+                &f.owner,
+                Some(&elsewhere),
+                "push",
+                Some(1800),
+                "another repository's grant",
+            ),
+            // The floor caps the lifetime from when the relay recorded it.
+            (&f.owner, Some(&repo), "push", None, "unbounded under a cap"),
+            (
+                &f.owner,
+                Some(&repo),
+                "push",
+                Some(3581),
+                "one second over the cap",
+            ),
+        ] {
+            only(issuer, scope, level, expires_in).await;
+            let v = push("refs/heads/b").await;
+            assert!(refused(&v), "{why}: {v:?}");
+        }
+        only(&f.owner, Some(&repo), "push", Some(3580)).await;
+        assert_eq!(
+            push("refs/heads/b").await,
+            Verdict::Landed,
+            "exactly the cap"
+        );
+        only(&f.owner, Some(&repo), "manage", Some(60)).await;
+        assert_eq!(
+            push("refs/heads/d").await,
+            Verdict::Landed,
+            "manage includes push"
+        );
+        only(&f.owner, None, "push", Some(1800)).await;
+        assert_eq!(
+            push("refs/heads/e").await,
+            Verdict::Landed,
+            "every repository"
+        );
+        // Tightening the floor's cap ends a grant recorded under the old one.
+        f.govern(
+            &f.owner,
+            "floor",
+            &buzz_core::governance::ExpectedHead::Event(floor.to_hex()),
+            r#"{"version":1,"body":{"type":"floor","rules":[],"labels":{},"max_grant_seconds":600}}"#,
+        )
+        .await;
+        let v = push("refs/heads/f").await;
+        assert!(refused(&v), "a 1820s grant under a 600s cap: {v:?}");
+        only(&f.owner, None, "push", Some(500)).await;
+        assert_eq!(
+            push("refs/heads/f").await,
+            Verdict::Landed,
+            "within the new cap"
+        );
+
+        // Revoking a grant before the land commits refuses it; the land
+        // that committed first stands.
+        let grant = only(&f.owner, Some(&repo), "push", Some(500)).await;
+        super::super::super::authority::test_grants::revoke(&f.pool, f.tenant.community(), &grant)
+            .await;
+        let v = push("refs/heads/g").await;
+        assert!(refused(&v), "revoked: {v:?}");
+
+        // A grant live at decision time must still be live at the swap.
+        let before = f
+            .state
+            .db
+            .git_repo_manifest(f.tenant.community(), &repo)
+            .await
+            .unwrap();
+        // Manage until soon, push until later: a change that needs only push
+        // is credited to the push grant, and outlives the manage grant; one
+        // that needs admin lapses with the manage grant.
+        sqlx::query("DELETE FROM git_grants WHERE community_id = $1")
+            .bind(f.tenant.community().as_uuid())
+            .execute(&f.pool)
+            .await
+            .unwrap();
+        for (level, expires_in) in [("manage", 2), ("push", 500)] {
+            super::super::super::authority::test_grants::give(
+                &f.pool,
+                f.tenant.community(),
+                f.owner.public_key().as_bytes(),
+                agent.public_key().as_bytes(),
+                Some(&repo),
+                level,
+                Some(expires_in),
+            )
+            .await;
+        }
+        for (needs, verdict, credited) in [
+            (MemberRole::Admin, Verdict::Superseded, None),
+            (MemberRole::Member, Verdict::Landed, Some("member")),
+        ] {
+            let serving = buzz_deletion::acquire_serving_write(
+                &f.state.db,
+                f.tenant.community(),
+                "expiry-review",
+            )
+            .await
+            .unwrap();
+            let landed = super::super::super::land::land(
+                &f.state,
+                serving.lease(),
+                super::super::super::land::Change {
+                    kind: "push",
+                    repo: &repo,
+                    actor: agent.public_key().as_bytes(),
+                    seen: before.as_deref(),
+                    new: before.as_deref().unwrap(),
+                    updates: &[],
+                    brought: Some(&[]),
+                    issuer_until: None,
+                    notice: None,
+                },
+                async |_tx, authority| {
+                    let permitted = authority.role.is_some_and(|r| r.has_at_least(needs));
+                    // Each route carries the latest expiry among the grants
+                    // that reach it: the manage grant's for admin, the push
+                    // grant's for member and guest, and none for the agent's
+                    // own (absent) role.
+                    let left = authority
+                        .valid_until
+                        .map(|at| (at - chrono::Utc::now()).num_seconds());
+                    match authority.role {
+                        Some(MemberRole::Admin) => {
+                            assert!(matches!(left, Some(0..=2)), "admin: {left:?}")
+                        }
+                        Some(MemberRole::Member | MemberRole::Guest) => {
+                            assert!(matches!(left, Some(400..=500)), "member: {left:?}")
+                        }
+                        role => assert_eq!(left, None, "{role:?}"),
+                    }
+                    if permitted {
+                        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                    }
+                    Ok(super::super::super::gate::Decision {
+                        verdict: if permitted {
+                            Ok(())
+                        } else {
+                            Err(vec![buzz_core::git_perms::Denial {
+                                ref_name: "HEAD".into(),
+                                reason: "role required".into(),
+                            }])
+                        },
+                        counted: Default::default(),
+                        heads: None,
+                    })
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(landed, verdict, "needs {needs:?}");
+            if let Some(credited) = credited {
+                let role: Option<String> = sqlx::query_scalar(
+                    "SELECT detail->>'role' FROM audit_log WHERE community_id = $1 \
+                     AND action = 'git_landed' AND object_id = $2 ORDER BY seq DESC LIMIT 1",
+                )
+                .bind(f.tenant.community().as_uuid())
+                .bind(repo.to_string())
+                .fetch_one(&f.pool)
+                .await
+                .unwrap();
+                assert_eq!(role.as_deref(), Some(credited), "the covering grant's role");
+            }
+            serving.finish().await.unwrap();
+        }
+        assert_eq!(
+            f.state
+                .db
+                .git_repo_manifest(f.tenant.community(), &repo)
+                .await
+                .unwrap(),
+            before
+        );
+
+        // A manage grant raises member authority, but this push only needs
+        // member. Let the grant expire after deciding: the direct route wins.
+        f.state
+            .db
+            .add_member(
+                buzz_db::Scope::Channel(f.tenant.community(), f.channel),
+                agent.public_key().as_bytes(),
+                MemberRole::Member,
+                Some(f.owner.public_key().as_bytes()),
+            )
+            .await
+            .unwrap();
+        let serving = buzz_deletion::acquire_serving_write(
+            &f.state.db,
+            f.tenant.community(),
+            "member-expiry",
+        )
+        .await
+        .unwrap();
+        only(&f.owner, Some(&repo), "manage", Some(2)).await;
+        let verdict = super::super::super::land::land(
+            &f.state,
+            serving.lease(),
+            super::super::super::land::Change {
+                kind: "push",
+                repo: &repo,
+                actor: agent.public_key().as_bytes(),
+                seen: before.as_deref(),
+                new: before.as_deref().unwrap(),
+                updates: &[],
+                brought: Some(&[]),
+                issuer_until: None,
+                notice: None,
+            },
+            async |_tx, authority| {
+                assert_eq!(authority.role, Some(MemberRole::Member));
+                assert_eq!(authority.valid_until, None, "membership has no deadline");
+                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                Ok(super::super::super::gate::Decision {
+                    verdict: Ok(()),
+                    counted: Default::default(),
+                    heads: None,
+                })
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            verdict,
+            Verdict::Landed,
+            "independent membership survives grant expiry"
+        );
+        // The receipt names the role that landed it, not the unused grant's.
+        let role: Option<String> = sqlx::query_scalar(
+            "SELECT detail->>'role' FROM audit_log WHERE community_id = $1 \
+             AND action = 'git_landed' AND object_id = $2 ORDER BY seq DESC LIMIT 1",
+        )
+        .bind(f.tenant.community().as_uuid())
+        .bind(repo.to_string())
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            role.as_deref(),
+            Some("member"),
+            "direct member, manage grant"
+        );
+        serving.finish().await.unwrap();
+    }
+
+    /// A land that needs a wildcard grant waits behind that grant's held
+    /// revocation, then decides on the committed revocation: it is refused,
+    /// the head stays put, and nothing records it as landed.
+    #[tokio::test]
+    #[ignore = "requires isolated Postgres, Redis and MinIO"]
+    async fn a_land_waiting_on_a_wildcard_revocation_is_refused() {
+        use super::super::super::land::Verdict;
+        let f = Fixture::new().await;
+        let agent = Keys::generate();
+        f.add(&agent).await;
+        assert!(f
+            .state
+            .db
+            .set_agent_owner(
+                Scope::Home(f.tenant.community()),
+                agent.public_key().as_bytes(),
+                f.owner.public_key().as_bytes()
+            )
+            .await
+            .unwrap());
+        f.state
+            .db
+            .remove_member(
+                buzz_db::Scope::Channel(f.tenant.community(), f.channel),
+                agent.public_key().as_bytes(),
+                f.owner.public_key().as_bytes(),
+            )
+            .await
+            .unwrap();
+        f.floor().await;
+        let _ = f.snapshot().await;
+        let repo = super::super::super::land::coordinate(&f.owner.public_key().to_hex(), &f.repo);
+        let hydrate = || async {
+            super::super::super::hydrate::hydrate_for_write(
+                &f.state.git_store,
+                &f.tenant,
+                &f.owner.public_key().to_hex(),
+                &f.repo,
+                super::super::super::hydrate::HydrationOptions {
+                    pack_cache: &f.state.git_pack_cache,
+                    scratch_dir: f.scratch.path(),
+                    max_pack_bytes: 1024 * 1024,
+                    max_repo_bytes: 2 * 1024 * 1024,
+                },
+            )
+            .await
+            .unwrap()
+        };
+        let landed = || async {
+            let n: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM audit_log WHERE community_id = $1 \
+                 AND action = 'git_landed' AND object_id = $2",
+            )
+            .bind(f.tenant.community().as_uuid())
+            .bind(repo.to_string())
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+            n
+        };
+        let grant = super::super::super::authority::test_grants::give(
+            &f.pool,
+            f.tenant.community(),
+            f.owner.public_key().as_bytes(),
+            agent.public_key().as_bytes(),
+            None,
+            "push",
+            Some(600),
+        )
+        .await;
+        let (push, parent) = hydrate().await;
+        git(
+            push.path(),
+            &["update-ref", "refs/heads/granted", "refs/heads/main"],
+        )
+        .await;
+        assert_eq!(
+            f.land_push_as(&agent, &push, &parent).await,
+            Verdict::Landed,
+            "the wildcard grant alone permits the push"
+        );
+
+        let (push, parent) = hydrate().await;
+        git(
+            push.path(),
+            &["update-ref", "refs/heads/revoked", "refs/heads/main"],
+        )
+        .await;
+        let (before, receipts) = (
+            f.state
+                .db
+                .git_repo_manifest(f.tenant.community(), &repo)
+                .await
+                .unwrap(),
+            landed().await,
+        );
+        let mut revoking = f
+            .state
+            .db
+            .begin_event_write_transaction(buzz_db::WriteScope::Community(f.tenant.community()))
+            .await
+            .unwrap();
+        let revoke = buzz_core::governance::revoke_command_builder(
+            *f.tenant.community().as_uuid(),
+            &buzz_core::governance::GrantScope::Community,
+            &grant,
+        )
+        .unwrap()
+        .sign_with_keys(&f.owner)
+        .unwrap();
+        let outcome = buzz_db::git_grants::prepare_command(
+            &mut revoking,
+            &revoke,
+            !f.state.config.require_relay_membership,
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(
+                outcome,
+                buzz_db::git_grants::GrantOutcome::Revoked { replay: false, .. }
+            ),
+            "{outcome:?}"
+        );
+        let revoker = revoking.backend_pid().await.unwrap();
+        let land = f.land_push_as(&agent, &push, &parent);
+        tokio::pin!(land);
+        // The shared synchronization point: a backend is blocked on an
+        // advisory lock that this revocation holds.
+        let blocked = async {
+            loop {
+                let n: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() \
+                     AND wait_event_type = 'Lock' AND wait_event = 'advisory' \
+                     AND $1 = ANY(pg_blocking_pids(pid))",
+                )
+                .bind(revoker)
+                .fetch_one(&f.pool)
+                .await
+                .unwrap();
+                if n > 0 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        };
+        tokio::select! {
+            v = &mut land => panic!("the land passed the held revocation: {v:?}"),
+            r = tokio::time::timeout(std::time::Duration::from_secs(30), blocked) => {
+                r.expect("the land waits on the revocation's fence")
+            }
+        }
+        revoking.commit().await.unwrap();
+        let v = tokio::time::timeout(std::time::Duration::from_secs(30), land)
+            .await
+            .expect("the land decides once the revocation commits");
+        assert!(
+            matches!(v, Verdict::Refused(_)),
+            "revoked while waiting: {v:?}"
+        );
+        assert_eq!(
+            f.state
+                .db
+                .git_repo_manifest(f.tenant.community(), &repo)
+                .await
+                .unwrap(),
+            before,
+            "the head stays put"
+        );
+        assert_eq!(landed().await, receipts, "no receipt for the refused push");
+    }
+
+    /// With no floor to bound it, a manage grant can be unbounded. A direct
+    /// member's change that membership permits is still credited to
+    /// membership; only a change that needs the grant is credited to it.
+    #[tokio::test]
+    #[ignore = "requires isolated Postgres, Redis and MinIO"]
+    async fn an_unbounded_grant_is_credited_only_where_it_is_needed() {
+        use super::super::super::land::Verdict;
+        let f = Fixture::new().await;
+        let agent = Keys::generate();
+        f.add(&agent).await;
+        f.state
+            .db
+            .add_member(
+                buzz_db::Scope::Channel(f.tenant.community(), f.channel),
+                agent.public_key().as_bytes(),
+                MemberRole::Member,
+                Some(f.owner.public_key().as_bytes()),
+            )
+            .await
+            .unwrap();
+        assert!(f
+            .state
+            .db
+            .set_agent_owner(
+                Scope::Home(f.tenant.community()),
+                agent.public_key().as_bytes(),
+                f.owner.public_key().as_bytes()
+            )
+            .await
+            .unwrap());
+        let _ = f.snapshot().await;
+        let repo = super::super::super::land::coordinate(&f.owner.public_key().to_hex(), &f.repo);
+        let before = f
+            .state
+            .db
+            .git_repo_manifest(f.tenant.community(), &repo)
+            .await
+            .unwrap();
+        super::super::super::authority::test_grants::give(
+            &f.pool,
+            f.tenant.community(),
+            f.owner.public_key().as_bytes(),
+            agent.public_key().as_bytes(),
+            Some(&repo),
+            "manage",
+            None,
+        )
+        .await;
+        for (needs, credited) in [(MemberRole::Member, "member"), (MemberRole::Admin, "admin")] {
+            let serving = buzz_deletion::acquire_serving_write(
+                &f.state.db,
+                f.tenant.community(),
+                "unbounded",
+            )
+            .await
+            .unwrap();
+            let verdict = super::super::super::land::land(
+                &f.state,
+                serving.lease(),
+                super::super::super::land::Change {
+                    kind: "push",
+                    repo: &repo,
+                    actor: agent.public_key().as_bytes(),
+                    seen: before.as_deref(),
+                    new: before.as_deref().unwrap(),
+                    updates: &[],
+                    brought: Some(&[]),
+                    issuer_until: None,
+                    notice: None,
+                },
+                async |_tx, authority| {
+                    assert_eq!(authority.valid_until, None, "no deadline to fence");
+                    let permitted = authority.role.is_some_and(|r| r.has_at_least(needs));
+                    Ok(super::super::super::gate::Decision {
+                        verdict: if permitted {
+                            Ok(())
+                        } else {
+                            Err(vec![buzz_core::git_perms::Denial {
+                                ref_name: "HEAD".into(),
+                                reason: "role required".into(),
+                            }])
+                        },
+                        counted: Default::default(),
+                        heads: None,
+                    })
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(verdict, Verdict::Landed, "{credited}, unbounded grant");
+            let role: Option<String> = sqlx::query_scalar(
+                "SELECT detail->>'role' FROM audit_log WHERE community_id = $1 \
+             AND action = 'git_landed' AND object_id = $2 ORDER BY seq DESC LIMIT 1",
+            )
+            .bind(f.tenant.community().as_uuid())
+            .bind(repo.to_string())
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+            assert_eq!(
+                role.as_deref(),
+                Some(credited),
+                "direct member, unbounded manage grant, needs {needs:?}"
+            );
+            serving.finish().await.unwrap();
+        }
+    }
+
+    /// Seeds scan-tip-only, scan-governed-only and evidence-shows-quarantine,
+    /// through the land: a secret in a commit below the tip of an ungoverned
+    /// branch refuses the push, moves nothing, and upload-pack serves
+    /// nothing it brought; the same history without it lands and is served.
+    #[tokio::test]
+    #[ignore = "requires isolated Postgres, Redis and MinIO"]
+    async fn a_secret_anywhere_in_a_push_refuses_it() {
+        use super::super::super::land::Verdict;
+        let f = Fixture::new().await;
+        let _ = f.snapshot().await;
+        // Built at run time so no credential-shaped literal is in the source.
+        let secret = ["AK", "IA", &"Q".repeat(16)].concat();
+        let clean = "key = from the environment\n";
+        for (branch, body, replaced, lands) in [
+            (
+                "refs/heads/scratch",
+                format!("key = {secret}\n"),
+                false,
+                false,
+            ),
+            // A replace ref must not show the scan other bytes than the
+            // ones the repository serves.
+            (
+                "refs/heads/masked",
+                format!("key = {secret}\n"),
+                true,
+                false,
+            ),
+            ("refs/heads/clean", clean.into(), false, true),
+        ] {
+            let (push, parent) = super::super::super::hydrate::hydrate_for_write(
+                &f.state.git_store,
+                &f.tenant,
+                &f.owner.public_key().to_hex(),
+                &f.repo,
+                super::super::super::hydrate::HydrationOptions {
+                    pack_cache: &f.state.git_pack_cache,
+                    scratch_dir: f.scratch.path(),
+                    max_pack_bytes: 1024 * 1024,
+                    max_repo_bytes: 2 * 1024 * 1024,
+                },
+            )
+            .await
+            .unwrap();
+            let path = push.path();
+            let file = path.join("blob");
+            std::fs::write(&file, body).unwrap();
+            let blob = git(path, &["hash-object", "-w", file.to_str().unwrap()]).await;
+            std::fs::remove_file(&file).unwrap();
+            let commit = |tree: String, parent: String, message: &'static str| async move {
+                let id = [
+                    "-c",
+                    "user.name=scan",
+                    "-c",
+                    "user.email=scan@example.invalid",
+                ];
+                let mut args = id.to_vec();
+                args.extend(["commit-tree", &tree, "-p", &parent, "-m", message]);
+                git(path, &args).await.trim().to_string()
+            };
+            let main = git(path, &["rev-parse", "refs/heads/main"]).await;
+            let main = main.trim().to_string();
+            let mut tree = tokio::process::Command::new("git");
+            tree.current_dir(path).arg("mktree");
+            super::super::super::transport::harden_git_env(&mut tree);
+            let mut tree = tree
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            tokio::io::AsyncWriteExt::write_all(
+                tree.stdin.as_mut().unwrap(),
+                format!("100644 blob {}\tconfig.txt\n", blob.trim()).as_bytes(),
+            )
+            .await
+            .unwrap();
+            drop(tree.stdin.take());
+            let tree = String::from_utf8(tree.wait_with_output().await.unwrap().stdout).unwrap();
+            let below = commit(tree.trim().to_string(), main, "add config").await;
+            // The tip takes the file away again: only the commit below has it.
+            let tip = commit(
+                git(path, &["rev-parse", "refs/heads/main^{tree}"])
+                    .await
+                    .trim()
+                    .to_string(),
+                below,
+                "remove config",
+            )
+            .await;
+            git(path, &["update-ref", branch, &tip]).await;
+            let mut refused = vec![branch.to_string()];
+            if replaced {
+                std::fs::write(&file, clean).unwrap();
+                let mask = git(path, &["hash-object", "-w", file.to_str().unwrap()]).await;
+                std::fs::remove_file(&file).unwrap();
+                let replace = format!("refs/replace/{}", blob.trim());
+                git(path, &["update-ref", &replace, mask.trim()]).await;
+                refused.push(replace);
+            }
+            let before = f.snapshot().await.digest;
+            let verdict = f.land_push(&push, &parent).await;
+            if lands {
+                assert_eq!(verdict, Verdict::Landed, "{branch}");
+            } else {
+                let denials = refused
+                    .into_iter()
+                    .map(|ref_name| buzz_core::git_perms::Denial {
+                        ref_name,
+                        reason: super::super::super::gate::SECRET_DETECTED.into(),
+                    });
+                assert_eq!(verdict, Verdict::Refused(denials.collect()), "{branch}");
+            }
+            // Seed evidence-shows-quarantine, at upload-pack: a fetch
+            // wanting a refused push's tip is refused; the same fetch of a
+            // landed tip is served its pack.
+            f.assert_served(f.tenant.host(), &tip, lands, branch).await;
+            if !lands {
+                assert_eq!(f.snapshot().await.digest, before, "a refusal moves nothing");
+            }
+        }
+    }
+
+    /// As above, through receive-pack itself: `git push` of a branch whose
+    /// secret sits below its tip is refused with the reason, moves nothing,
+    /// and upload-pack serves nothing it brought; a clean push lands and is
+    /// served.
+    #[tokio::test]
+    #[ignore = "requires isolated Postgres, Redis and MinIO"]
+    async fn receive_pack_refuses_a_secret_and_serves_nothing_it_brought() {
+        let f = Fixture::new().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        sqlx::query("UPDATE communities SET host = $1 WHERE id = $2")
+            .bind(addr.to_string())
+            .bind(f.tenant.community().as_uuid())
+            .execute(&f.pool)
+            .await
+            .unwrap();
+        // The pre-receive hook calls the policy door on the relay's own address.
+        let mut state = (*f.state).clone();
+        Arc::make_mut(&mut state.config).bind_addr = addr;
+        let state = Arc::new(state);
+        let router = super::super::super::transport::git_router(state.clone())
+            .merge(super::super::super::git_policy_router(state))
+            .into_make_service_with_connect_info::<std::net::SocketAddr>();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let repo_url = format!(
+            "http://{addr}/git/{}/{}",
+            f.owner.public_key().to_hex(),
+            f.repo
+        );
+        let auth = format!(
+            "http.extraHeader=Authorization: {}",
+            token(&f.owner, "GET", &repo_url, None)
+        );
+        git(
+            f.scratch.path(),
+            &["-c", &auth, "clone", &repo_url, "clone"],
+        )
+        .await;
+        let clone = f.scratch.path().join("clone");
+        let id = [
+            "-c",
+            "user.name=scan",
+            "-c",
+            "user.email=scan@example.invalid",
+        ];
+        // Built at run time so no credential-shaped literal is in the source.
+        let secret = ["AK", "IA", &"Q".repeat(16)].concat();
+        for (branch, body, lands) in [
+            ("scratch", format!("key = {secret}\n"), false),
+            ("clean", "key = from the environment\n".to_string(), true),
+        ] {
+            git(&clone, &["checkout", "-q", "-B", branch, "origin/main"]).await;
+            std::fs::write(clone.join("config.txt"), body).unwrap();
+            git(&clone, &["add", "config.txt"]).await;
+            git(
+                &clone,
+                &[&id[..], &["commit", "-qm", "add config"]].concat(),
+            )
+            .await;
+            git(&clone, &["rm", "-q", "config.txt"]).await;
+            git(
+                &clone,
+                &[&id[..], &["commit", "-qm", "remove config"]].concat(),
+            )
+            .await;
+            let tip = git(&clone, &["rev-parse", "HEAD"]).await.trim().to_string();
+            let before = f.snapshot().await.digest;
+            let mut push = tokio::process::Command::new("git");
+            push.current_dir(&clone)
+                .args(["-c", &auth, "push", "--porcelain", "origin", branch]);
+            super::super::super::transport::harden_git_env(&mut push);
+            let pushed = push.output().await.unwrap();
+            let said = String::from_utf8_lossy(&pushed.stdout);
+            assert_eq!(pushed.status.success(), lands, "{branch}: {said}");
+            if !lands {
+                assert!(
+                    said.contains(super::super::super::gate::SECRET_DETECTED),
+                    "{branch}: {said}"
+                );
+                assert_eq!(f.snapshot().await.digest, before, "a refusal moves nothing");
+            }
+            f.assert_served(&addr.to_string(), &tip, lands, branch)
+                .await;
+        }
+        server.abort();
+    }
+
+    /// A name announced as `<name>.git` is not a second door to `<name>`:
+    /// a member refused on `r` is refused through the URL `r.git.git`, which
+    /// moves nothing, so the repository's own writers still land. Ungoverned
+    /// (the alias would be adopted) and governed (it would fork the cache).
+    #[tokio::test]
+    #[ignore = "requires isolated Postgres, Redis and MinIO"]
+    async fn a_dot_git_alias_reaches_no_other_repository() {
+        let mut failures = Vec::new();
+        for governed in [false, true] {
+            let arm = if governed { "governed" } else { "ungoverned" };
+            let f = Fixture::new().await;
+            let owner = f.owner.public_key().to_hex();
+            let announce = |name: &str, protect: bool| {
+                let mut tags = vec![
+                    Tag::parse(["d", name]).unwrap(),
+                    Tag::parse(["buzz-channel", &f.channel.to_string()]).unwrap(),
+                ];
+                if protect {
+                    tags.push(
+                        Tag::parse(["buzz-protect", "refs/heads/main", "push:admin"]).unwrap(),
+                    );
+                }
+                EventBuilder::new(Kind::Custom(30617), "")
+                    .tags(tags)
+                    .custom_created_at(nostr::Timestamp::from(
+                        nostr::Timestamp::now().as_secs() + 5,
+                    ))
+                    .sign_with_keys(&f.owner)
+                    .unwrap()
+            };
+            // `r` needs an admin for main; `r.git`, stored as before this
+            // relay refused such names, has no rules.
+            let alias = format!("{}.git", f.repo);
+            for event in [announce(&f.repo, true), announce(&alias, false)] {
+                f.state
+                    .db
+                    .insert_event(buzz_db::Scope::Home(f.tenant.community()), &event)
+                    .await
+                    .unwrap();
+            }
+            f.state
+                .db
+                .reserve_repo_name(Scope::Home(f.tenant.community()), &alias, &owner)
+                .await
+                .unwrap();
+            if governed {
+                let repo = super::super::super::land::coordinate(&owner, &f.repo);
+                f.govern(
+                    &f.owner,
+                    &format!("rules:{repo}"),
+                    &buzz_core::governance::ExpectedHead::Absent,
+                    r#"{"version":1,"body":{"type":"rules","rules":[]}}"#,
+                )
+                .await;
+            }
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            sqlx::query("UPDATE communities SET host = $1 WHERE id = $2")
+                .bind(addr.to_string())
+                .bind(f.tenant.community().as_uuid())
+                .execute(&f.pool)
+                .await
+                .unwrap();
+            let mut state = (*f.state).clone();
+            Arc::make_mut(&mut state.config).bind_addr = addr;
+            let state = Arc::new(state);
+            let router = super::super::super::transport::git_router(state.clone())
+                .merge(super::super::super::git_policy_router(state))
+                .into_make_service_with_connect_info::<std::net::SocketAddr>();
+            let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+            let url = |name: &str| format!("http://{addr}/git/{owner}/{name}");
+            let auth = |key: &Keys, url: &str| {
+                format!(
+                    "http.extraHeader=Authorization: {}",
+                    token(key, "GET", url, None)
+                )
+            };
+            // The owner uses the URL's usual `.git` form: the same repository.
+            let repo_url = url(&alias);
+            git(
+                f.scratch.path(),
+                &[
+                    "-c",
+                    &auth(&f.owner, &repo_url),
+                    "clone",
+                    &repo_url,
+                    "clone",
+                ],
+            )
+            .await;
+            let clone = f.scratch.path().join("clone");
+            git(&clone, &["checkout", "-q", "main"]).await;
+            std::fs::write(clone.join("member.txt"), b"member\n").unwrap();
+            git(&clone, &["add", "member.txt"]).await;
+            git(
+                &clone,
+                &[
+                    "-c",
+                    "user.name=m",
+                    "-c",
+                    "user.email=m@example.invalid",
+                    "commit",
+                    "-qm",
+                    "member",
+                ],
+            )
+            .await;
+            let pointer =
+                super::super::super::manifest::pointer_key(f.tenant.community(), &owner, &f.repo);
+            let cache = || async {
+                f.state
+                    .git_store
+                    .get_pointer(&pointer)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .1
+            };
+            let push = |key: &Keys, url: String| {
+                let auth = auth(key, &url);
+                let clone = clone.clone();
+                async move {
+                    let mut push = tokio::process::Command::new("git");
+                    push.current_dir(&clone).args([
+                        "-c",
+                        &auth,
+                        "push",
+                        "--porcelain",
+                        &url,
+                        "main",
+                    ]);
+                    super::super::super::transport::harden_git_env(&mut push);
+                    push.output().await.unwrap()
+                }
+            };
+            let before = cache().await;
+            // Control: the member may not move `r`'s main.
+            let control = push(&f.maintainer, repo_url.clone()).await;
+            if control.status.success() {
+                failures.push(format!("{arm}: control: the member moved r's main"));
+            }
+            // The alias: the same push, through `r.git.git`.
+            let attack = push(&f.maintainer, url(&format!("{alias}.git"))).await;
+            if attack.status.success() {
+                failures.push(format!(
+                    "{arm}: the member's push through {alias}.git was accepted: {}",
+                    String::from_utf8_lossy(&attack.stdout)
+                ));
+            }
+            if cache().await != before {
+                failures.push(format!("{arm}: the alias moved r's object-store pointer"));
+            }
+            // `r`'s own writer still lands, on `r`.
+            let landed = push(&f.owner, repo_url.clone()).await;
+            if !landed.status.success() {
+                failures.push(format!(
+                    "{arm}: the owner's push to r was refused: {}",
+                    String::from_utf8_lossy(&landed.stderr)
+                ));
+            } else if cache().await == before {
+                failures.push(format!("{arm}: the owner's push did not move r"));
+            }
+            server.abort();
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    /// The land, end to end against Postgres and MinIO: a refused push
+    /// commits only its receipt, the object-store cache one land behind is
+    /// advanced, a pointer written outside the land stops writes, and a
+    /// re-announcement cannot move the repository to another channel.
+    #[tokio::test]
+    #[ignore = "requires isolated Postgres, Redis and MinIO"]
+    async fn the_land_decides_records_and_owns_the_commit_point() {
+        use super::super::super::land::{committed_for_write, coordinate, Verdict};
+        use super::super::super::manifest::pointer_key;
+        use super::super::super::store::{CasOutcome, Precond};
+        let f = Fixture::new().await;
+        let options = || super::super::super::hydrate::HydrationOptions {
+            pack_cache: &f.state.git_pack_cache,
+            scratch_dir: f.scratch.path(),
+            max_pack_bytes: 1024 * 1024,
+            max_repo_bytes: 2 * 1024 * 1024,
+        };
+        let owner = f.owner.public_key().to_hex();
+        let repo = coordinate(&owner, &f.repo);
+        let community = f.tenant.community();
+        let object = repo.to_string();
+        let receipts = |action: &'static str| {
+            let (pool, object) = (f.pool.clone(), object.clone());
+            async move {
+                sqlx::query_scalar::<_, i64>(
+                    "SELECT count(*) FROM audit_log WHERE community_id = $1 AND action = $2 AND object_id = $3",
+                )
+                .bind(community.as_uuid())
+                .bind(action)
+                .bind(object)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+            }
+        };
+
+        // A stranger's push is refused at the land; only its receipt commits.
+        let before = f.snapshot().await.digest;
+        let (push, parent) = super::super::super::hydrate::hydrate_for_write(
+            &f.state.git_store,
+            &f.tenant,
+            &owner,
+            &f.repo,
+            options(),
+        )
+        .await
+        .unwrap();
+        git(
+            push.path(),
+            &["update-ref", "refs/heads/stranger", "refs/heads/main"],
+        )
+        .await;
+        let stranger = Keys::generate();
+        assert!(matches!(
+            f.land_push_as(&stranger, &push, &parent).await,
+            Verdict::Refused(_)
+        ));
+        assert_eq!(f.snapshot().await.digest, before, "a refusal moves nothing");
+        assert_eq!(receipts("git_refused").await, 1);
+        assert_eq!(receipts("git_landed").await, 0);
+
+        // A stale precondition is a land refusal: decided after the role and
+        // receipted, so a member learns only that it may not, and nothing moves.
+        let stale = json!({"branch": "main", "expected_manifest": "0".repeat(64)});
+        let (status, body) = f.call(&f.maintainer, Some(stale.clone()), None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(
+            f.call(&f.owner, Some(stale), None).await.0,
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            f.snapshot().await.digest,
+            before,
+            "a stale request moves nothing"
+        );
+        assert_eq!(receipts("git_refused").await, 3);
+        assert_eq!(receipts("git_landed").await, 0);
+        let stages: Vec<String> = sqlx::query_scalar(
+            "SELECT detail->>'stage' FROM audit_log WHERE community_id = $1 AND object_id = $2",
+        )
+        .bind(community.as_uuid())
+        .bind(&object)
+        .fetch_all(&f.pool)
+        .await
+        .unwrap();
+        assert_eq!(stages, ["land"; 3], "every land receipt names its stage");
+
+        // A land whose cache write was lost leaves the cache one land behind;
+        // the next writer advances it rather than refusing.
+        let a = f.snapshot().await;
+        assert_eq!(f.set(&f.owner, "main", None).await.0, StatusCode::OK);
+        assert_eq!(receipts("git_landed").await, 1);
+        let b = f.snapshot().await;
+        let pointer = pointer_key(f.tenant.community(), &owner, &f.repo);
+        let behind = f
+            .state
+            .git_store
+            .put_pointer(
+                &pointer,
+                a.digest.as_bytes(),
+                Precond::IfMatch(b.etag.clone()),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(behind, CasOutcome::Won(_)));
+        let (_, digest, _) = committed_for_write(&f.state, &f.tenant, &repo)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(digest, b.digest, "the row is the commit point");
+        let (_, cached) = f
+            .state
+            .git_store
+            .get_pointer(&pointer)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&cached[..], b.digest.as_bytes(), "the cache caught up");
+
+        // Re-announcing the repository in another channel moves no authority.
+        let moved = EventBuilder::new(Kind::Custom(30617), "")
+            .tags([
+                Tag::parse(["d", &f.repo]).unwrap(),
+                Tag::parse(["buzz-channel", &uuid::Uuid::new_v4().to_string()]).unwrap(),
+            ])
+            .custom_created_at(nostr::Timestamp::from(
+                nostr::Timestamp::now().as_secs() + 5,
+            ))
+            .sign_with_keys(&f.owner)
+            .unwrap();
+        f.state
+            .db
+            .insert_event(buzz_db::Scope::Home(f.tenant.community()), &moved)
+            .await
+            .unwrap();
+        // The land judges by the pinned channel, so the owner, an admin
+        // there, still lands; the tag it just announced moved nothing.
+        let stale = f.snapshot().await;
+        let expected_manifest = stale.digest.clone();
+        f.set_from(
+            stale,
+            SetDefaultBranch {
+                branch: "legacy".into(),
+                expected_manifest,
+            },
+        )
+        .await
+        .unwrap();
+        let b = f.snapshot().await;
+        assert_eq!(receipts("git_landed").await, 2);
+
+        // A pointer written outside the land stops every write.
+        let mut foreign = b.manifest.clone();
+        foreign.parent = None;
+        foreign.published_at = Some(b.manifest.published_at.unwrap_or(0) + 1);
+        let key = f
+            .state
+            .git_store
+            .put_manifest(&foreign.canonical_bytes().unwrap())
+            .await
+            .unwrap();
+        let (etag, _) = f
+            .state
+            .git_store
+            .get_pointer(&pointer)
+            .await
+            .unwrap()
+            .unwrap();
+        f.state
+            .git_store
+            .put_pointer(
+                &pointer,
+                key.strip_prefix("manifests/").unwrap().as_bytes(),
+                Precond::IfMatch(etag),
+            )
+            .await
+            .unwrap();
+        let refused = committed_for_write(&f.state, &f.tenant, &repo)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(refused.status(), StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated Postgres, Redis and MinIO"]
+    async fn prior_introducers_cannot_approve_a_promotion() {
+        use super::super::super::land::{coordinate, Verdict};
+        use buzz_core::governance::{Evidence, EvidenceBody};
+        let f = Fixture::new().await;
+        let owner = f.owner.public_key().to_hex();
+        let repo = coordinate(&owner, &f.repo);
+        let community = f.tenant.community();
+        let auth = |keys: &Keys| crate::handlers::ingest::IngestAuth::Http {
+            pubkey: keys.public_key(),
+            scopes: vec![buzz_auth::Scope::ReposWrite],
+            auth_method: crate::handlers::ingest::HttpAuthMethod::Nip98,
+            issuer: None,
+        };
+        let rules = r#"{"version":1,"body":{"type":"rules","rules":[{"id":"review","refs":["refs/heads/main"],"labels":{},"require":[{"type":"review","count":1,"group":null}]}]}}"#;
+        f.govern(
+            &f.owner,
+            &format!("rules:{repo}"),
+            &buzz_core::governance::ExpectedHead::Absent,
+            rules,
+        )
+        .await;
+        let _ = f.snapshot().await;
+        let (f, owner, repo) = (&f, &owner, &repo);
+
+        let hydrate = || async {
+            super::super::super::hydrate::hydrate_for_write(
+                &f.state.git_store,
+                &f.tenant,
+                owner,
+                &f.repo,
+                super::super::super::hydrate::HydrationOptions {
+                    pack_cache: &f.state.git_pack_cache,
+                    scratch_dir: f.scratch.path(),
+                    max_pack_bytes: 4 * 1024 * 1024,
+                    max_repo_bytes: 8 * 1024 * 1024,
+                },
+            )
+            .await
+            .unwrap()
+        };
+        let commit = |path: std::path::PathBuf, parent: String, msg: &'static str| async move {
+            let oid = git(
+                &path,
+                &[
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@example.invalid",
+                    "commit-tree",
+                    &format!("{parent}^{{tree}}"),
+                    "-p",
+                    &parent,
+                    "-m",
+                    msg,
+                ],
+            )
+            .await;
+            oid.trim().to_string()
+        };
+        let tip = |path: std::path::PathBuf, r: &'static str| async move {
+            git(&path, &["rev-parse", r]).await.trim().to_string()
+        };
+        let approve = |keys: &Keys, head: &str, base: &str| {
+            let event = Evidence {
+                community: *community.as_uuid(),
+                repo: repo.to_string(),
+                git_ref: "refs/heads/main".into(),
+                head: head.into(),
+                base: base.into(),
+                body: EvidenceBody::Approval { approved: true },
+            }
+            .builder()
+            .unwrap()
+            .sign_with_keys(keys)
+            .unwrap();
+            let (state, tenant, auth) = (f.state.clone(), f.tenant.clone(), auth(keys));
+            async move {
+                crate::handlers::ingest::ingest_event(&state, &tenant, event.clone(), auth)
+                    .await
+                    .unwrap();
+            }
+        };
+        let (push, parent) = hydrate().await;
+        let base = tip(push.path().into(), "refs/heads/main").await;
+        let x = commit(push.path().into(), base.clone(), "x").await;
+        git(push.path(), &["update-ref", "refs/heads/feat", &x]).await;
+        assert_eq!(
+            f.land_push_as(&f.maintainer, &push, &parent).await,
+            Verdict::Landed
+        );
+
+        let (push, parent) = hydrate().await;
+        git(push.path(), &["update-ref", "refs/heads/staging", &x]).await;
+        assert_eq!(
+            f.land_push_as(&f.member, &push, &parent).await,
+            Verdict::Landed
+        );
+
+        let (push, parent) = hydrate().await;
+        git(push.path(), &["update-ref", "refs/heads/main", &x]).await;
+        for prior in [&f.member, &f.maintainer] {
+            approve(prior, &x, &base).await;
+            assert!(matches!(
+                f.land_push_as(&f.owner, &push, &parent).await,
+                Verdict::Refused(_)
+            ));
+        }
+        let add_reviewer = || async {
+            let key = Keys::generate();
+            f.state
+                .db
+                .ensure_user(Scope::Home(community), key.public_key().as_bytes())
+                .await
+                .unwrap();
+            f.state
+                .db
+                .add_member(
+                    buzz_db::Scope::Channel(community, f.channel),
+                    key.public_key().as_bytes(),
+                    MemberRole::Admin,
+                    Some(f.owner.public_key().as_bytes()),
+                )
+                .await
+                .unwrap();
+            key
+        };
+        // An old push without OIDs conservatively disqualifies this reviewer.
+        let legacy = add_reviewer().await;
+        buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(f.pool.clone()))
+            .log(buzz_audit::NewAuditEntry {
+                community_id: community,
+                action: buzz_audit::AuditAction::GitLanded,
+                actor_pubkey: Some(legacy.public_key().to_bytes().to_vec()),
+                object_id: Some(repo.to_string()),
+                detail: serde_json::json!({"kind": "push"}),
+            })
+            .await
+            .unwrap();
+        approve(&legacy, &x, &base).await;
+        assert!(matches!(
+            f.land_push_as(&f.owner, &push, &parent).await,
+            Verdict::Refused(_)
+        ));
+        let reviewer = add_reviewer().await;
+        approve(&reviewer, &x, &base).await;
+        assert_eq!(
+            f.land_push_as(&f.owner, &push, &parent).await,
+            Verdict::Landed
+        );
+        // Five new commits exceed the test walk budget even on promotion.
+        let (push, parent) = hydrate().await;
+        let mut tip = x.clone();
+        for _ in 0..5 {
+            tip = commit(push.path().into(), tip, "large promotion").await;
+        }
+        git(push.path(), &["update-ref", "refs/heads/large", &tip]).await;
+        assert_eq!(
+            f.land_push_as(&reviewer, &push, &parent).await,
+            Verdict::Landed
+        );
+        let recorded: bool = sqlx::query_scalar(
+            "SELECT detail ? 'brought' FROM audit_log WHERE community_id=$1 AND object_id=$2 AND action='git_landed' ORDER BY seq DESC LIMIT 1",
+        ).bind(community.as_uuid()).bind(repo.to_string()).fetch_one(&f.pool).await.unwrap();
+        assert!(!recorded);
+
+        let (push, parent) = hydrate().await;
+        git(push.path(), &["update-ref", "refs/heads/main", &tip]).await;
+        // The member only pushed unrelated work. Both prior pushers are excluded.
+        for prior in [&reviewer, &f.member] {
+            approve(prior, &tip, &x).await;
+            assert!(matches!(
+                f.land_push_as(&f.owner, &push, &parent).await,
+                Verdict::Refused(_)
+            ));
+        }
+        approve(&add_reviewer().await, &tip, &x).await;
+        assert_eq!(
+            f.land_push_as(&f.owner, &push, &parent).await,
+            Verdict::Landed
+        );
+    }
+
+    #[derive(Default)]
+    struct VecLandTracer(std::sync::Mutex<Vec<buzz_conformance::git_land::LandStep>>);
+
+    impl buzz_conformance::git_land::LandTracer for VecLandTracer {
+        fn record(&self, step: buzz_conformance::git_land::LandStep) {
+            self.0.lock().unwrap().push(step);
+        }
+    }
+
+    impl VecLandTracer {
+        fn take(&self) -> Vec<buzz_conformance::git_land::LandStep> {
+            std::mem::take(&mut *self.0.lock().unwrap())
+        }
+    }
+
+    /// The governed land, end to end on real relay traces: a rule written
+    /// through governance ingress refuses an unapproved push (receipted,
+    /// nothing moves), an approval signed through evidence ingress lands it,
+    /// and each recorded trace passes `check_land_trace` while the same trace
+    /// with one fact broken fails it.
+    #[tokio::test]
+    #[ignore = "requires isolated Postgres, Redis and MinIO"]
+    async fn governed_land_traces_check_against_the_land_model() {
+        use super::super::super::land::{coordinate, Verdict};
+        use buzz_conformance::git_land::{check_land_trace, LandAction};
+        use buzz_core::governance::{Evidence, EvidenceBody};
+        let mut f = Fixture::new().await;
+        let tracer = Arc::new(VecLandTracer::default());
+        let mut state = (*f.state).clone();
+        state.land_tracer = tracer.clone();
+        f.state = Arc::new(state);
+        let owner = f.owner.public_key().to_hex();
+        let repo = coordinate(&owner, &f.repo);
+        let auth = |keys: &Keys| crate::handlers::ingest::IngestAuth::Http {
+            pubkey: keys.public_key(),
+            scopes: vec![buzz_auth::Scope::ReposWrite],
+            auth_method: crate::handlers::ingest::HttpAuthMethod::Nip98,
+            issuer: None,
+        };
+        let rules = r#"{"version":1,"body":{"type":"rules","rules":[{"id":"review","refs":["refs/heads/main"],"labels":{},"require":[{"type":"review","count":1,"group":null}]}]}}"#;
+        let command = buzz_core::governance::command_builder(
+            *f.tenant.community().as_uuid(),
+            &format!("rules:{repo}").parse().unwrap(),
+            &buzz_core::governance::ExpectedHead::Absent,
+            rules,
+        )
+        .unwrap()
+        .sign_with_keys(&f.owner)
+        .unwrap();
+        crate::handlers::ingest::ingest_event(&f.state, &f.tenant, command, auth(&f.owner))
+            .await
+            .unwrap();
+
+        let options = super::super::super::hydrate::HydrationOptions {
+            pack_cache: &f.state.git_pack_cache,
+            scratch_dir: f.scratch.path(),
+            max_pack_bytes: 1024 * 1024,
+            max_repo_bytes: 2 * 1024 * 1024,
+        };
+        let (push, parent) = super::super::super::hydrate::hydrate_for_write(
+            &f.state.git_store,
+            &f.tenant,
+            &owner,
+            &f.repo,
+            options,
+        )
+        .await
+        .unwrap();
+        let base = git(push.path(), &["rev-parse", "refs/heads/main"]).await;
+        let base = base.trim().to_string();
+        let tip = git(
+            push.path(),
+            &[
+                "-c",
+                "user.name=land",
+                "-c",
+                "user.email=land@example.invalid",
+                "commit-tree",
+                "refs/heads/main^{tree}",
+                "-p",
+                &base,
+                "-m",
+                "governed",
+            ],
+        )
+        .await;
+        let tip = tip.trim().to_string();
+        git(push.path(), &["update-ref", "refs/heads/main", &tip]).await;
+        let required = ["decide", "receipt"];
+
+        // Seed no-receipt-on-refusal: unapproved, refused, receipted.
+        let before = f.snapshot().await.digest;
+        assert!(matches!(
+            f.land_push_as(&f.owner, &push, &parent).await,
+            Verdict::Refused(_)
+        ));
+        assert_eq!(f.snapshot().await.digest, before, "a refusal moves nothing");
+        let refused = tracer.take();
+        check_land_trace(&refused, &required).unwrap();
+        assert!(!refused.iter().any(|s| s.action.kind() == "land"));
+
+        // An approval of exactly this tip on this target, through ingress.
+        let approval = Evidence {
+            community: *f.tenant.community().as_uuid(),
+            repo: repo.to_string(),
+            git_ref: "refs/heads/main".into(),
+            head: tip.clone(),
+            base: base.clone(),
+            body: EvidenceBody::Approval { approved: true },
+        }
+        .builder()
+        .unwrap()
+        .sign_with_keys(&f.member)
+        .unwrap();
+        crate::handlers::ingest::ingest_event(&f.state, &f.tenant, approval, auth(&f.member))
+            .await
+            .unwrap();
+        assert_eq!(
+            f.land_push_as(&f.owner, &push, &parent).await,
+            Verdict::Landed
+        );
+        let landed = tracer.take();
+        check_land_trace(&landed, &["decide", "land", "receipt"]).unwrap();
+
+        // Seed receipt-omits-evidence: the durable receipt names the
+        // approval the decision counted.
+        let counted = landed
+            .iter()
+            .find_map(|s| match &s.action {
+                LandAction::Decide { evidence, .. } => Some(evidence.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(counted.len(), 1, "the decision counted the approval");
+        let stored: Vec<String> = sqlx::query_scalar(
+            "SELECT jsonb_array_elements_text(detail->'counted'->'refs/heads/main'->'evidence') \
+             FROM audit_log WHERE community_id = $1 AND action = 'git_landed' AND object_id = $2",
+        )
+        .bind(f.tenant.community().as_uuid())
+        .bind(repo.to_string())
+        .fetch_all(&f.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            stored,
+            counted.iter().map(|o| o.0.clone()).collect::<Vec<_>>()
+        );
+
+        // The receipt names whom the push was for and the rules in force.
+        let (principal, rules_head, rules_in_force): (String, Option<String>, String) =
+            sqlx::query_as(
+                "SELECT l.detail->>'for', l.detail->'heads'->>'rules', \
+                   (SELECT g.detail->'state'->>'id' FROM audit_log g WHERE g.community_id = $1 \
+                    AND g.action = 'governance_changed' AND g.detail->>'document' = $3 \
+                    ORDER BY g.seq DESC LIMIT 1) \
+                 FROM audit_log l WHERE l.community_id = $1 AND l.action = 'git_landed' \
+                 AND l.object_id = $2",
+            )
+            .bind(f.tenant.community().as_uuid())
+            .bind(repo.to_string())
+            .bind(format!("rules:{repo}"))
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+        assert_eq!(principal, owner);
+        assert_eq!(rules_head.as_deref(), Some(rules_in_force.as_str()));
+
+        // The checker sees a broken fact in this same real trace.
+        let broken = |edit: &dyn Fn(&mut LandAction) -> bool| {
+            let mut t = landed.clone();
+            assert!(t.iter_mut().any(|s| edit(&mut s.action)), "nothing edited");
+            check_land_trace(&t, &["decide", "land", "receipt"]).is_err()
+        };
+        assert!(
+            broken(&|a| match a {
+                LandAction::Decide { read_version, .. } => {
+                    *read_version += 1;
+                    true
+                }
+                _ => false,
+            }),
+            "authority-at-receive: decided on other authority than it landed on"
+        );
+        assert!(
+            broken(&|a| match a {
+                LandAction::Receipt { evidence, .. } => {
+                    evidence.clear();
+                    true
+                }
+                _ => false,
+            }),
+            "receipt-omits-evidence"
+        );
+        assert!(
+            broken(&|a| match a {
+                LandAction::Decide { valid_until, .. } => {
+                    *valid_until = Some(0);
+                    true
+                }
+                _ => false,
+            }),
+            "expiry-at-read: landed after the authority lapsed"
+        );
+        let mut dropped = refused.clone();
+        dropped.retain(|s| s.action.kind() != "receipt");
+        assert!(
+            check_land_trace(&dropped, &required).is_err(),
+            "no-receipt-on-refusal"
+        );
+    }
+
     struct UnavailableReplayGuard;
 
     impl buzz_auth::Nip98ReplayGuard for UnavailableReplayGuard {
@@ -2010,6 +5220,78 @@ mod external_infra {
                 ))
             })
         }
+    }
+
+    /// A default-branch change commits with its kind:30618 or not at all,
+    /// and a change that leaves HEAD as it is announces nothing.
+    #[tokio::test]
+    #[ignore = "requires isolated Postgres, Redis and MinIO"]
+    async fn default_branch_notice_commits_with_the_change() {
+        use super::super::super::manifest_event::notice_hooks;
+        let f = Fixture::new().await;
+        let community = f.tenant.community();
+        let receipts = || async {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM audit_log WHERE community_id = $1 \
+                 AND action = 'git_landed' AND object_id = $2",
+            )
+            .bind(community.as_uuid())
+            .bind(format!(
+                "30617:{}:{}",
+                f.owner.public_key().to_hex(),
+                f.repo
+            ))
+            .fetch_one(&f.pool)
+            .await
+            .unwrap()
+        };
+        let before = f.snapshot().await;
+        let previous = notice_hooks::ref_states(&f.state, community, &f.repo).await;
+
+        notice_hooks::fail(community, true);
+        let (status, body) = f.set(&f.owner, "main", None).await;
+        notice_hooks::fail(community, false);
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert!(
+            !body.to_string().contains("retry"),
+            "nothing committed: {body}"
+        );
+        let after = f.snapshot().await;
+        assert_eq!(
+            after.digest, before.digest,
+            "the default branch is as it was"
+        );
+        assert_eq!(after.manifest.head, "refs/heads/legacy");
+        assert_eq!(receipts().await, 0, "the receipt rolled back with it");
+        assert_eq!(
+            notice_hooks::ref_states(&f.state, community, &f.repo).await,
+            previous,
+            "the effective notice is the previous one"
+        );
+
+        let (status, body) = f.set(&f.owner, "main", None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["changed"], true);
+        let notices = notice_hooks::ref_states(&f.state, community, &f.repo).await;
+        assert_eq!(
+            notices.len(),
+            previous.len() + 1,
+            "one notice for the change"
+        );
+        assert_eq!(
+            notice_hooks::tag(&notices[0], "HEAD").as_deref(),
+            Some("ref: refs/heads/main"),
+            "the effective notice shows the new HEAD"
+        );
+
+        let (status, body) = f.set(&f.owner, "main", None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["changed"], false);
+        assert_eq!(
+            notice_hooks::ref_states(&f.state, community, &f.repo).await,
+            notices,
+            "a change that leaves HEAD as it is announces nothing"
+        );
     }
 
     #[tokio::test]
@@ -2075,95 +5357,14 @@ mod external_infra {
     #[tokio::test]
     #[ignore = "requires isolated Postgres, Redis and MinIO"]
     async fn nip_fi_denied_assertion_does_not_advance_snapshot_digest() {
-        use buzz_auth::{
-            AssertionKeySet, FederatedAssertionVerifier, FreshnessClass, IssuerPolicy,
-            IssuerRegistry, StaticIssuerKeySource, TokenClass, VerifyAssertion,
-        };
-        use jsonwebtoken::{jwk::JwkSet, Algorithm, EncodingKey, Header};
-
         let f = Fixture::new().await;
         let snapshot_before = f.snapshot().await;
         let digest_before = snapshot_before.digest.clone();
 
         // ── Inject NIP-FI Enforce + static verifier into the fixture state ──
-        //
-        // EC P-256 test key (PKCS#8 PEM) + matching public JWK.
-        const NIP_FI_ISSUER: &str = "https://nip-fi-settings-test.invalid";
-        const NIP_FI_AUDIENCE: &str = "https://relay.settings-test.invalid";
-        const NIP_FI_KID: &str = "settings-test-key-1";
-        const NIP_FI_EC_PEM: &str = "-----BEGIN PRIVATE KEY-----\n\
-            MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgcnxDM4EiirH9dHUE\n\
-            WZc759TX4s5PAn8kO5ovXSnGxCWhRANCAARFb6ZnsfkqOOXyEhj3KBQphGKF4vTa\n\
-            zhebbavbZ1ZoklqkF1cGg+jTO7rONAVEzXvXUWtV6CdDV+rybiVmFP2w\n\
-            -----END PRIVATE KEY-----\n";
-        // Public key coordinates for the JWK (matches the private key above).
-        const NIP_FI_JWK_X: &str = "RW-mZ7H5Kjjl8hIY9ygUKYRiheL02s4Xm22r22dWaJI";
-        const NIP_FI_JWK_Y: &str = "WqQXVwaD6NM7us40BUTNe9dRa1XoJ0NX6vJuJWYU_bA";
-
-        let jwks: JwkSet = serde_json::from_value(serde_json::json!({
-            "keys": [{
-                "kty": "EC", "crv": "P-256", "use": "sig", "alg": "ES256",
-                "kid": NIP_FI_KID,
-                "x": NIP_FI_JWK_X,
-                "y": NIP_FI_JWK_Y
-            }]
-        }))
-        .expect("valid test JWKS");
-        let hard_deadline = chrono::Utc::now() + chrono::Duration::seconds(3600);
-        let key_set =
-            AssertionKeySet::new_for_test(NIP_FI_ISSUER.to_owned(), 1, jwks, hard_deadline)
-                .expect("valid test key set");
-        let jwks_contract = buzz_auth::JwksSourceContract::new(
-            format!("{NIP_FI_ISSUER}/.well-known/jwks.json"),
-            300,
-            3600,
-        )
-        .expect("valid jwks contract");
-        let policy = IssuerPolicy::new(
-            NIP_FI_ISSUER.to_owned(),
-            vec![NIP_FI_AUDIENCE.to_owned()],
-            TokenClass::DedicatedNipFi,
-            FreshnessClass::OfflineJwt,
-            vec![Algorithm::ES256],
-            60,
-            3600,
-            None,
-            jwks_contract,
-        )
-        .expect("valid issuer policy");
-        let mut registry = IssuerRegistry::new();
-        registry.insert(policy);
-        let verifier: Arc<dyn VerifyAssertion> = Arc::new(FederatedAssertionVerifier::new(
-            registry,
-            StaticIssuerKeySource::new([key_set]),
-        ));
-
-        let mut enforced_state = (*f.state).clone();
-        let config = Arc::make_mut(&mut enforced_state.config);
-        config.nip_fi.mode = buzz_auth::NipFiMode::Enforce;
-        config.nip_fi.communities =
-            crate::nip_fi_core::test_support::any_host("https://relay.settings-test.invalid");
-        enforced_state.nip_fi_verifier = Some(verifier);
-        let enforced_state = Arc::new(enforced_state);
-
-        // Helper: mint a NIP-FI assertion whose `nostr_pubkey` = `pubkey_hex`.
-        let mint_assertion = |pubkey_hex: &str| -> String {
-            let now = chrono::Utc::now().timestamp();
-            let claims = serde_json::json!({
-                "iss": NIP_FI_ISSUER,
-                "aud": NIP_FI_AUDIENCE,
-                "iat": now,
-                "exp": now + 600,
-                "sub": "test-subject",
-                "nostr_pubkey": pubkey_hex,
-            });
-            let mut header = Header::new(Algorithm::ES256);
-            header.kid = Some(NIP_FI_KID.to_owned());
-            header.typ = Some("nip-fi+jwt".to_owned());
-            let key =
-                EncodingKey::from_ec_pem(NIP_FI_EC_PEM.as_bytes()).expect("valid test EC PEM");
-            jsonwebtoken::encode(&header, &claims, &key).expect("sign assertion")
-        };
+        let enforced_state = nip_fi_state(&f.state, buzz_auth::NipFiMode::Enforce);
+        let mint_assertion =
+            |pubkey_hex: &str| mint(pubkey_hex, None, chrono::Utc::now().timestamp() + 600);
 
         // Helper: build a NIP-98 POST token for the settings endpoint.
         let settings_path = f.path();
@@ -2298,10 +5499,9 @@ mod external_infra {
 
         // ── Step 5: owner POST → 200 OK, changed=true, new digest ──────────────
         // Owner NIP-98 + owner assertion → pairing passes → handler reached.
-        // `authorize_management` at settings.rs:273-292 authorizes the repository
-        // author OR a named maintainer.  The fixture signs the announcement with
-        // `f.owner` (see fixture:1267-1342), so `named_manager(&auth.caller)` is
-        // true and the request is authorized.  The POST requests `branch: "main"`,
+        // The land authorizes admins of the repository's channel;
+        // the fixture makes `f.owner` the channel's owner, so the request is
+        // authorized.  The POST requests `branch: "main"`,
         // which exists in the seeded git store, so `set_default_branch` runs and
         // returns `changed: true` with a new HEAD digest.
         //
@@ -2325,9 +5525,9 @@ mod external_infra {
             status_ok,
             StatusCode::OK,
             "Owner POST with valid NIP-FI assertion MUST return 200. \
-             authorize_management authorizes the repo author; the seeded 'main' \
+             the land authorizes the repo author; the seeded 'main' \
              branch exists and expected_manifest matches digest_before. \
-             If 403: NIP-FI key-pairing or authorize_management is denying the owner. \
+             If 403: NIP-FI key-pairing or the land is denying the owner. \
              If 401: NIP-FI outer guard is wrongly denying a valid assertion."
         );
         let ok_json: serde_json::Value = body_ok.clone();
@@ -2356,6 +5556,721 @@ mod external_infra {
              The three denials above left digest_before unchanged; the owner POST \
              updated the branch → new digest. \
              Falsifying mutation: set_default_branch skipped → digest unchanged."
+        );
+    }
+    #[tokio::test]
+    #[ignore = "requires PostgreSQL, Redis and MinIO"]
+    async fn channel_metadata_cannot_weaken_a_label_scoped_land_rule() {
+        use super::super::super::land::{coordinate, Verdict};
+        use buzz_core::governance::{command_builder, ExpectedHead};
+        let f = Fixture::new().await;
+        let owner = f.owner.public_key().to_hex();
+        let repo = coordinate(&owner, &f.repo);
+        sqlx::query("INSERT INTO relay_members (community_id,pubkey,role) VALUES ($1,$2,'admin') ON CONFLICT (community_id,pubkey) DO UPDATE SET role='admin'")
+            .bind(f.tenant.community().as_uuid()).bind(&owner).execute(&f.pool).await.unwrap();
+        let auth = crate::handlers::ingest::IngestAuth::Http {
+            pubkey: f.owner.public_key(),
+            scopes: vec![buzz_auth::Scope::ReposWrite],
+            auth_method: crate::handlers::ingest::HttpAuthMethod::Nip98,
+            issuer: None,
+        };
+        let labels_id: buzz_core::governance::DocumentId =
+            format!("labels:{repo}").parse().unwrap();
+        for (document, body) in [
+            (
+                "floor".parse().unwrap(),
+                r#"{"version":1,"body":{"type":"floor","rules":[{"id":"high-review","refs":["refs/heads/main"],"labels":{"tier":"high"},"require":[{"type":"review","count":1,"group":null}]}],"labels":{"tier":{"values":["high","low"],"default":"low"}},"max_grant_seconds":3600}}"#,
+            ),
+            (
+                labels_id.clone(),
+                r#"{"version":1,"body":{"type":"labels","values":{"tier":"high"}}}"#,
+            ),
+        ] {
+            let event = command_builder(
+                *f.tenant.community().as_uuid(),
+                &document,
+                &ExpectedHead::Absent,
+                body,
+            )
+            .unwrap()
+            .sign_with_keys(&f.owner)
+            .unwrap();
+            crate::handlers::ingest::ingest_event(&f.state, &f.tenant, event, auth.clone())
+                .await
+                .unwrap();
+        }
+        // Reconcile the legacy fixture manifest before attempting a governed land.
+        let _ = f.snapshot().await;
+        let options = super::super::super::hydrate::HydrationOptions {
+            pack_cache: &f.state.git_pack_cache,
+            scratch_dir: f.scratch.path(),
+            max_pack_bytes: 1024 * 1024,
+            max_repo_bytes: 2 * 1024 * 1024,
+        };
+        let (push, parent) = super::super::super::hydrate::hydrate_for_write(
+            &f.state.git_store,
+            &f.tenant,
+            &owner,
+            &f.repo,
+            options,
+        )
+        .await
+        .unwrap();
+        let base = git(push.path(), &["rev-parse", "refs/heads/main"]).await;
+        let base = base.trim().to_string();
+        let tip = git(
+            push.path(),
+            &[
+                "-c",
+                "user.name=land",
+                "-c",
+                "user.email=land@example.invalid",
+                "commit-tree",
+                "refs/heads/main^{tree}",
+                "-p",
+                &base,
+                "-m",
+                "governed",
+            ],
+        )
+        .await;
+        let tip = tip.trim().to_string();
+        git(push.path(), &["update-ref", "refs/heads/main", &tip]).await;
+
+        assert!(
+            matches!(f.land_push(&push, &parent).await, Verdict::Refused(_)),
+            "protected high label requires review"
+        );
+        let edit = EventBuilder::new(Kind::Custom(9002), "")
+            .tags([
+                Tag::parse(["h", &f.channel.to_string()]).unwrap(),
+                Tag::parse(["t", "tier:low"]).unwrap(),
+            ])
+            .sign_with_keys(&f.owner)
+            .unwrap();
+        let edit_auth = crate::handlers::ingest::IngestAuth::Http {
+            pubkey: f.owner.public_key(),
+            scopes: vec![
+                buzz_auth::Scope::ChannelsWrite,
+                buzz_auth::Scope::AdminChannels,
+            ],
+            auth_method: crate::handlers::ingest::HttpAuthMethod::Nip98,
+            issuer: None,
+        };
+        crate::handlers::ingest::ingest_event(&f.state, &f.tenant, edit, edit_auth)
+            .await
+            .unwrap();
+        assert!(
+            matches!(f.land_push(&push, &parent).await, Verdict::Refused(_)),
+            "channel metadata must not weaken the land rule"
+        );
+        let head = f
+            .state
+            .db
+            .governance_head(
+                f.tenant.community(),
+                &labels_id,
+                f.owner.public_key().as_bytes(),
+                !f.state.config.require_relay_membership,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let labels = command_builder(
+            *f.tenant.community().as_uuid(),
+            &labels_id,
+            &ExpectedHead::Event(head.id.to_hex()),
+            r#"{"version":1,"body":{"type":"labels","values":{"tier":"low"}}}"#,
+        )
+        .unwrap()
+        .sign_with_keys(&f.owner)
+        .unwrap();
+        crate::handlers::ingest::ingest_event(&f.state, &f.tenant, labels, auth)
+            .await
+            .unwrap();
+        assert_eq!(
+            f.land_push(&push, &parent).await,
+            Verdict::Landed,
+            "a governed label change can alter the decision"
+        );
+    }
+
+    /// NIP-IA archival is visibility, not access (NIP-IA.md:436): an archived
+    /// identity's push lands.
+    #[tokio::test]
+    #[ignore = "requires isolated Postgres, Redis and MinIO"]
+    async fn an_archived_identity_push_lands() {
+        let f = Fixture::new().await;
+        let owner = f.owner.public_key().to_hex();
+        assert!(f
+            .state
+            .db
+            .archive(
+                Scope::Home(f.tenant.community()),
+                &owner,
+                "self",
+                &owner,
+                None,
+                None,
+                &"c".repeat(64)
+            )
+            .await
+            .unwrap());
+        let before = f.snapshot().await.digest;
+        let (push, parent) = super::super::super::hydrate::hydrate_for_write(
+            &f.state.git_store,
+            &f.tenant,
+            &owner,
+            &f.repo,
+            super::super::super::hydrate::HydrationOptions {
+                pack_cache: &f.state.git_pack_cache,
+                scratch_dir: f.scratch.path(),
+                max_pack_bytes: 1024 * 1024,
+                max_repo_bytes: 2 * 1024 * 1024,
+            },
+        )
+        .await
+        .unwrap();
+        git(
+            push.path(),
+            &["update-ref", "refs/heads/archived", "refs/heads/main"],
+        )
+        .await;
+        assert_eq!(
+            f.land_push(&push, &parent).await,
+            super::super::super::land::Verdict::Landed
+        );
+        assert_ne!(f.snapshot().await.digest, before);
+    }
+
+    /// As a relay that predates the land pushes: hydrate the pointer, add
+    /// `branch`, publish by the pointer CAS alone. The row does not move.
+    async fn legacy_publish(
+        f: &Fixture,
+        branch: &str,
+    ) -> (super::super::super::manifest::Manifest, String) {
+        let owner = f.owner.public_key().to_hex();
+        let scratch = f.scratch.path().join(branch);
+        std::fs::create_dir(&scratch).unwrap();
+        let (push, parent) = super::super::super::hydrate::hydrate_for_write(
+            &f.state.git_store,
+            &f.tenant,
+            &owner,
+            &f.repo,
+            super::super::super::hydrate::HydrationOptions {
+                pack_cache: &f.state.git_pack_cache,
+                scratch_dir: &scratch,
+                max_pack_bytes: 1024 * 1024,
+                max_repo_bytes: 2 * 1024 * 1024,
+            },
+        )
+        .await
+        .unwrap();
+        git(
+            push.path(),
+            &[
+                "update-ref",
+                &format!("refs/heads/{branch}"),
+                "refs/heads/main",
+            ],
+        )
+        .await;
+        let published = super::super::super::cas_publish::cas_publish(
+            &f.state.git_store,
+            &f.tenant,
+            push.path(),
+            &owner,
+            &f.repo,
+            &parent,
+            &super::super::super::cas_publish::snapshot_workspace(push.path())
+                .await
+                .unwrap(),
+            limits(push.hydrated_bytes()),
+        )
+        .await
+        .unwrap();
+        let digest = published.manifest_key.strip_prefix("manifests/").unwrap();
+        (published.manifest, digest.to_owned())
+    }
+
+    /// Mixed-version rollout: a relay without the land publishes by the
+    /// pointer CAS alone, moving the cache m0 -> m1 (parent m0) while the
+    /// row stays at m0. An ungoverned repository adopts m1, because it was
+    /// built directly on the row: reads serve it and writes build on it. A
+    /// governed one refuses writes with 409 and reads serve the row, hiding
+    /// m1, until an operator reconciles it. So does an ungoverned one whose
+    /// cache is more than one legacy push past the row.
+    #[tokio::test]
+    #[ignore = "requires isolated Postgres, Redis and MinIO"]
+    async fn a_legacy_pointer_publish_is_adopted_only_when_ungoverned_and_direct() {
+        use super::super::super::land::{committed_for_read, committed_for_write, coordinate};
+        for governed in [false, true] {
+            let f = Fixture::new().await;
+            if governed {
+                f.floor().await;
+            }
+            let repo = coordinate(&f.owner.public_key().to_hex(), &f.repo);
+            let row = || async {
+                f.state
+                    .db
+                    .git_repo_manifest(f.tenant.community(), &repo)
+                    .await
+                    .unwrap()
+            };
+            // A read seeds the row from the cache: row = cache = m0.
+            let m0 = f.snapshot().await;
+            assert_eq!(row().await.as_deref(), Some(m0.digest.as_str()));
+            let (m1, d1) = legacy_publish(&f, "legacy-push").await;
+            assert_eq!(m1.parent.as_deref(), Some(m0.digest.as_str()));
+            assert_eq!(row().await.as_deref(), Some(m0.digest.as_str()));
+            if governed {
+                let refused = committed_for_write(&f.state, &f.tenant, &repo)
+                    .await
+                    .map(|_| ())
+                    .expect_err("a legacy publish refuses governed writes");
+                assert_eq!(refused.status(), StatusCode::CONFLICT);
+                assert_eq!(
+                    f.call(
+                        &f.owner,
+                        Some(json!({"branch": "main", "expected_manifest": m0.digest})),
+                        None
+                    )
+                    .await
+                    .0,
+                    StatusCode::CONFLICT,
+                    "the owner's governed write through the route refuses too"
+                );
+                let read = committed_for_read(&f.state, &f.tenant, &repo)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    read,
+                    (m0.digest.clone(), m0.manifest.clone()),
+                    "governed reads serve the row"
+                );
+                assert_eq!(row().await.as_deref(), Some(m0.digest.as_str()));
+                continue;
+            }
+            // Each door adopts on its own: a write adopts m1, a read adopts
+            // m2 (parent m1).
+            let (_, digest, _) = committed_for_write(&f.state, &f.tenant, &repo)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(digest, d1, "writes build on the adopted push");
+            assert_eq!(row().await.as_deref(), Some(d1.as_str()));
+            let (_, d2) = legacy_publish(&f, "second").await;
+            let read = committed_for_read(&f.state, &f.tenant, &repo)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(read.1.refs.contains_key("refs/heads/second"), "reads adopt");
+            assert_eq!(read.0, d2, "a read names the manifest it serves");
+            assert_eq!(row().await.as_deref(), Some(d2.as_str()));
+            // Two legacy pushes past the row: the cache's parent is not the
+            // row, so nothing is adopted.
+            let (_, d3) = legacy_publish(&f, "third").await;
+            let (m4, _) = legacy_publish(&f, "fourth").await;
+            assert_eq!(m4.parent.as_deref(), Some(d3.as_str()));
+            assert_eq!(
+                committed_for_write(&f.state, &f.tenant, &repo)
+                    .await
+                    .map(|_| ())
+                    .expect_err("an indirect legacy publish refuses")
+                    .status(),
+                StatusCode::CONFLICT
+            );
+            assert_eq!(row().await.as_deref(), Some(d2.as_str()));
+        }
+    }
+
+    /// The land's last refusal in the fixture repo: its reasons.
+    async fn last_refusal(f: &Fixture) -> Value {
+        sqlx::query_scalar(
+            "SELECT detail->'reasons' FROM audit_log WHERE community_id=$1 AND object_id=$2 \
+             AND action='git_refused' ORDER BY seq DESC LIMIT 1",
+        )
+        .bind(f.tenant.community().as_uuid())
+        .bind(
+            super::super::super::land::coordinate(&f.owner.public_key().to_hex(), &f.repo)
+                .to_string(),
+        )
+        .fetch_one(&f.pool)
+        .await
+        .unwrap()
+    }
+
+    /// Hold the next land in `f`'s community at its swap until `exp` has
+    /// passed, while `work` runs.
+    async fn lapse_at_swap<T>(f: &Fixture, exp: i64, work: tokio::task::JoinHandle<T>) -> T {
+        let (arrived, release) = crate::nip_fi_test_hooks::git_swap_hook::arm(f.tenant.community());
+        tokio::time::timeout(std::time::Duration::from_secs(60), arrived)
+            .await
+            .expect("the land reached its swap in time")
+            .unwrap();
+        outlive(exp).await;
+        release.notify_one();
+        work.await.unwrap()
+    }
+
+    /// A push whose assertion lapses after admission, while the land holds
+    /// its locks, is refused at the swap under enforce: the client gets the
+    /// door's expired-evidence answer, nothing moves, and the receipt says
+    /// why. Off and shadow never fold the assertion in, so the same push
+    /// lands as before.
+    #[tokio::test]
+    #[ignore = "requires isolated Postgres, Redis and MinIO"]
+    async fn a_push_whose_assertion_lapses_before_the_swap_is_refused() {
+        use buzz_auth::NipFiMode;
+        let f = Fixture::new().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        sqlx::query("UPDATE communities SET host = $1 WHERE id = $2")
+            .bind(addr.to_string())
+            .bind(f.tenant.community().as_uuid())
+            .execute(&f.pool)
+            .await
+            .unwrap();
+        let mut bound = (*f.state).clone();
+        Arc::make_mut(&mut bound.config).bind_addr = addr;
+        let bound = Arc::new(bound);
+        let mode = Arc::new(std::sync::Mutex::new(nip_fi_state(&bound, NipFiMode::Off)));
+        let serving = mode.clone();
+        // One listener; each request is served by the state of the mode under test.
+        let router = axum::Router::new()
+            .fallback(move |request: Request<Body>| {
+                let state = serving.lock().unwrap().clone();
+                async move {
+                    super::super::super::transport::git_router(state.clone())
+                        .merge(super::super::super::git_policy_router(state))
+                        .oneshot(request)
+                        .await
+                        .unwrap()
+                }
+            })
+            .into_make_service_with_connect_info::<std::net::SocketAddr>();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let owner = f.owner.public_key().to_hex();
+        let repo_url = format!("http://{addr}/git/{owner}/{}", f.repo);
+        let headers = |exp: i64| {
+            [
+                format!(
+                    "http.extraHeader=Authorization: {}",
+                    token(&f.owner, "GET", &repo_url, None)
+                ),
+                format!(
+                    "http.extraHeader={}: Bearer {}",
+                    buzz_auth::CLIENT_ATTACHED_HEADER,
+                    mint(&owner, None, exp)
+                ),
+            ]
+        };
+        let [auth, assertion] = headers(chrono::Utc::now().timestamp() + 600);
+        *mode.lock().unwrap() = nip_fi_state(&bound, NipFiMode::Enforce);
+        git(
+            f.scratch.path(),
+            &["-c", &auth, "-c", &assertion, "clone", &repo_url, "clone"],
+        )
+        .await;
+        let clone = f.scratch.path().join("clone");
+        for (n, mode_under_test) in [NipFiMode::Enforce, NipFiMode::Off, NipFiMode::Shadow]
+            .into_iter()
+            .enumerate()
+        {
+            *mode.lock().unwrap() = nip_fi_state(&bound, mode_under_test);
+            let branch = format!("lapse-{n}");
+            git(&clone, &["checkout", "-q", "-B", &branch, "origin/main"]).await;
+            git(
+                &clone,
+                &[
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@example.invalid",
+                    "commit",
+                    "-q",
+                    "--allow-empty",
+                    "-m",
+                    &branch,
+                ],
+            )
+            .await;
+            let before = f.snapshot().await.digest;
+            let exp = chrono::Utc::now().timestamp() + 4;
+            let [auth, assertion] = headers(exp);
+            let mut push = tokio::process::Command::new("git");
+            push.current_dir(&clone).args([
+                "-c",
+                &auth,
+                "-c",
+                &assertion,
+                "push",
+                "--porcelain",
+                "origin",
+                &branch,
+            ]);
+            super::super::super::transport::harden_git_env(&mut push);
+            let pushed = lapse_at_swap(&f, exp, tokio::spawn(push.output()))
+                .await
+                .unwrap();
+            let said = format!(
+                "{}{}",
+                String::from_utf8_lossy(&pushed.stdout),
+                String::from_utf8_lossy(&pushed.stderr)
+            );
+            if mode_under_test == NipFiMode::Enforce {
+                assert!(!pushed.status.success(), "{mode_under_test:?}: {said}");
+                assert!(said.contains("403"), "the door's expired answer: {said}");
+                assert_eq!(f.snapshot().await.digest, before, "nothing moves");
+                assert_eq!(
+                    last_refusal(&f).await,
+                    json!([{"reason": "nip_fi_expired"}])
+                );
+            } else {
+                assert!(pushed.status.success(), "{mode_under_test:?}: {said}");
+                assert_ne!(
+                    f.snapshot().await.digest,
+                    before,
+                    "{mode_under_test:?} lands"
+                );
+            }
+        }
+        server.abort();
+    }
+
+    /// The default-branch door folds the assertion's deadline in the same
+    /// way: one that lapses at the swap is the door's 403, and nothing moves.
+    #[tokio::test]
+    #[ignore = "requires isolated Postgres, Redis and MinIO"]
+    async fn a_default_branch_change_whose_assertion_lapses_is_refused() {
+        let f = Fixture::new().await;
+        let before = f.snapshot().await.digest;
+        let path = f.path();
+        let body = json!({"branch": "main", "expected_manifest": before}).to_string();
+        let exp = chrono::Utc::now().timestamp() + 3;
+        let request = Request::builder()
+            .method("POST")
+            .uri(&path)
+            .header("host", f.tenant.host())
+            .header(
+                "authorization",
+                token(
+                    &f.owner,
+                    "POST",
+                    &format!("http://{}{path}", f.tenant.host()),
+                    Some(&body),
+                ),
+            )
+            .header(
+                buzz_auth::CLIENT_ATTACHED_HEADER,
+                format!("Bearer {}", mint(&f.owner.public_key().to_hex(), None, exp)),
+            )
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .unwrap();
+        let router =
+            crate::router::build_router(nip_fi_state(&f.state, buzz_auth::NipFiMode::Enforce));
+        let answered = lapse_at_swap(&f, exp, tokio::spawn(router.oneshot(request)))
+            .await
+            .unwrap();
+        assert!(answered.headers().get("www-authenticate").is_none());
+        let (status, body) = response(answered).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(body["error"], "evidence rejected\n");
+        assert_eq!(f.snapshot().await.digest, before, "nothing moves");
+        assert_eq!(
+            last_refusal(&f).await,
+            json!([{"reason": "nip_fi_expired"}])
+        );
+    }
+
+    /// Under enforce, an approval fills a human slot only when the assertion
+    /// that admitted it called its signer a person: not an agent token whose
+    /// owner was never recorded, not an approval admitted outside enforce,
+    /// and not the same event replayed under a person's assertion. A
+    /// person's approval still counts once that assertion lapses. Outside
+    /// enforce every approval counts as before.
+    #[tokio::test]
+    #[ignore = "requires isolated Postgres, Redis and MinIO"]
+    async fn under_enforce_only_a_verified_person_fills_a_review() {
+        use super::super::super::land::{coordinate, Verdict};
+        use buzz_auth::NipFiMode;
+        use buzz_core::governance::{Evidence, EvidenceBody};
+        let f = Fixture::new().await;
+        let owner = f.owner.public_key().to_hex();
+        let repo = coordinate(&owner, &f.repo);
+        let community = f.tenant.community();
+        let rules = r#"{"version":1,"body":{"type":"rules","rules":[{"id":"review","refs":["refs/heads/main"],"labels":{},"require":[{"type":"review","count":1,"group":null}]}]}}"#;
+        f.govern(
+            &f.owner,
+            &format!("rules:{repo}"),
+            &buzz_core::governance::ExpectedHead::Absent,
+            rules,
+        )
+        .await;
+        let _ = f.snapshot().await;
+        let (push, parent) = super::super::super::hydrate::hydrate_for_write(
+            &f.state.git_store,
+            &f.tenant,
+            &owner,
+            &f.repo,
+            super::super::super::hydrate::HydrationOptions {
+                pack_cache: &f.state.git_pack_cache,
+                scratch_dir: f.scratch.path(),
+                max_pack_bytes: 4 * 1024 * 1024,
+                max_repo_bytes: 8 * 1024 * 1024,
+            },
+        )
+        .await
+        .unwrap();
+        let base = git(push.path(), &["rev-parse", "refs/heads/main"])
+            .await
+            .trim()
+            .to_string();
+        let x = git(
+            push.path(),
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.invalid",
+                "commit-tree",
+                &format!("{base}^{{tree}}"),
+                "-p",
+                &base,
+                "-m",
+                "x",
+            ],
+        )
+        .await
+        .trim()
+        .to_string();
+        git(push.path(), &["update-ref", "refs/heads/main", &x]).await;
+        let enforced = Some(chrono::Utc::now() + chrono::Duration::hours(1));
+        let land = |issuer_until| f.land_push_by(&f.owner, &push, &parent, issuer_until);
+        let reviewer = || async {
+            let key = Keys::generate();
+            f.state
+                .db
+                .ensure_user(Scope::Home(community), key.public_key().as_bytes())
+                .await
+                .unwrap();
+            f.state
+                .db
+                .add_member(
+                    buzz_db::Scope::Channel(community, f.channel),
+                    key.public_key().as_bytes(),
+                    MemberRole::Admin,
+                    Some(f.owner.public_key().as_bytes()),
+                )
+                .await
+                .unwrap();
+            key
+        };
+        let approval = |keys: &Keys| {
+            Evidence {
+                community: *community.as_uuid(),
+                repo: repo.to_string(),
+                git_ref: "refs/heads/main".into(),
+                head: x.clone(),
+                base: base.clone(),
+                body: EvidenceBody::Approval { approved: true },
+            }
+            .builder()
+            .unwrap()
+            .sign_with_keys(keys)
+            .unwrap()
+        };
+        // Submit `event` as `keys` through `POST /events` in `mode`, with
+        // `assertion` attached.
+        let submit = |mode, keys: &Keys, event: &nostr::Event, assertion: Option<String>| {
+            let body = serde_json::to_string(event).unwrap();
+            let url = crate::api::bridge::nip98_expected_url(
+                &f.state.config.relay_url,
+                &f.tenant,
+                "/events",
+            );
+            let mut request = Request::builder()
+                .method("POST")
+                .uri("/events")
+                .header("host", f.tenant.host())
+                .header("authorization", token(keys, "POST", &url, Some(&body)))
+                .header("content-type", "application/json");
+            if let Some(assertion) = assertion {
+                request = request.header(
+                    buzz_auth::CLIENT_ATTACHED_HEADER,
+                    format!("Bearer {assertion}"),
+                );
+            }
+            let router = crate::router::build_router(nip_fi_state(&f.state, mode));
+            let request = request.body(Body::from(body)).unwrap();
+            async move {
+                let (status, body) = response(router.oneshot(request).await.unwrap()).await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+                assert_eq!(body["accepted"], true, "{body}");
+            }
+        };
+        let later = chrono::Utc::now().timestamp() + 600;
+        let refused = |label: &'static str| async move {
+            assert!(
+                matches!(land(enforced).await, Verdict::Refused(_)),
+                "{label}"
+            );
+        };
+        refused("no approval").await;
+
+        // An agent token's approval, its owner record since cleared: the
+        // gate now takes its key for a person.
+        let agent = reviewer().await;
+        let agent_hex = agent.public_key().to_hex();
+        let owner_of_agent = Keys::generate().public_key().to_hex();
+        let event = approval(&agent);
+        submit(
+            NipFiMode::Enforce,
+            &agent,
+            &event,
+            Some(mint(&agent_hex, Some(&owner_of_agent), later)),
+        )
+        .await;
+        sqlx::query("UPDATE users SET agent_owner_pubkey=NULL WHERE community_id=$1 AND pubkey=$2")
+            .bind(community.as_uuid())
+            .bind(agent.public_key().to_bytes().to_vec())
+            .execute(&f.pool)
+            .await
+            .unwrap();
+        refused("an agent never fills a human slot").await;
+
+        // Admitted outside enforce, then replayed under a person's assertion.
+        let unattested = reviewer().await;
+        let event = approval(&unattested);
+        submit(NipFiMode::Off, &unattested, &event, None).await;
+        refused("an approval admitted in off").await;
+        let unattested_hex = unattested.public_key().to_hex();
+        submit(
+            NipFiMode::Enforce,
+            &unattested,
+            &event,
+            Some(mint(&unattested_hex, None, later)),
+        )
+        .await;
+        refused("a replay keeps the class first recorded").await;
+
+        // A verified person, whose assertion has lapsed by the land.
+        let person = reviewer().await;
+        let exp = chrono::Utc::now().timestamp() + 2;
+        submit(
+            NipFiMode::Enforce,
+            &person,
+            &approval(&person),
+            Some(mint(&person.public_key().to_hex(), None, exp)),
+        )
+        .await;
+        outlive(exp).await;
+        assert_eq!(
+            land(enforced).await,
+            Verdict::Landed,
+            "a person's approval outlives its assertion"
         );
     }
 }

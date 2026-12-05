@@ -237,6 +237,35 @@ async fn check_fanout_access(
         matches
     };
 
+    let matches = if buzz_db::git_visibility::KINDS.contains(&(kind as i32)) {
+        let ids: std::collections::HashSet<_> = matches.iter().map(|(id, _)| *id).collect();
+        let recipients: Vec<_> = ids
+            .into_iter()
+            .filter_map(|id| state.conn_manager.git_subscription_reader(id))
+            .collect();
+        let relay = state.relay_keypair.public_key().to_bytes();
+        let allowed = match state
+            .db
+            .git_metadata_recipients(community_id, stored_event, &recipients, &relay)
+            .await
+        {
+            Ok(ids) => ids.into_iter().collect::<std::collections::HashSet<_>>(),
+            Err(error) => {
+                warn!(error_kind = %error.kind(), "Git metadata access lookup failed");
+                return FanoutAccess {
+                    allowed: Vec::new(),
+                    unverified: matches,
+                };
+            }
+        };
+        matches
+            .into_iter()
+            .filter(|(id, _)| allowed.contains(id))
+            .collect()
+    } else {
+        matches
+    };
+
     let Some(channel_id) = stored_event.channel_id else {
         return verified(matches);
     };
@@ -378,6 +407,39 @@ pub(crate) async fn fan_out_event_to_local_subscribers(
             "fan-out: {drop_count} connection(s) cancelled due to full/closed buffers"
         );
     }
+}
+
+/// Deliver a committed relay-signed event once: to other relays through Redis,
+/// then to this relay's subscribers. Both sides pass every recipient through
+/// the access gate. Clients that miss it read the stored event on their next
+/// fetch. Whether Redis accepted it.
+pub(crate) async fn deliver_relay_event(
+    state: &AppState,
+    tenant: &TenantContext,
+    stored: &StoredEvent,
+) -> bool {
+    let community = tenant.community();
+    let topic = match stored.channel_id {
+        Some(channel) => EventTopic::Channel(channel),
+        None => EventTopic::Global,
+    };
+    state.mark_local_event(community, &stored.event.id);
+    let published = match state
+        .pubsub
+        .publish_event(tenant, topic, &stored.event)
+        .await
+    {
+        Ok(_) => true,
+        Err(e) => {
+            state
+                .local_event_ids
+                .invalidate(&(community, stored.event.id.to_bytes()));
+            warn!(event_id = %stored.event.id.to_hex(), "Redis publish failed: {e}");
+            false
+        }
+    };
+    fan_out_event_to_local_subscribers(state, community, stored).await;
+    published
 }
 
 /// Fan out one event received from Redis pub/sub to this relay's local subscribers.
@@ -931,11 +993,18 @@ pub async fn handle_event(event: Event, conn: Arc<ConnectionState>, state: Arc<A
         return;
     }
 
+    // The permit below is refused once the session's deadline, which the
+    // assertion's own deadline bounds, has passed, and is held through
+    // ingest: a class is recorded only while its assertion is live.
     let ingest_auth = IngestAuth::Nip42 {
         pubkey: auth_pubkey,
         scopes,
         channel_ids,
         conn_id,
+        issuer: conn
+            .nip_fi_assertion
+            .as_ref()
+            .map(buzz_auth::VerifiedAssertion::actor_class),
     };
 
     // B2: acquire effect permit immediately before the persistent ingest call.

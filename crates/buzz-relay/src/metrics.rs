@@ -502,13 +502,15 @@ pub struct DbPoolMetricsInput {
     pub audit: Option<buzz_db::DbPoolStats>,
     /// Search pool utilization.
     pub search: buzz_db::DbPoolStats,
+    /// Optional dedicated primary search pool utilization.
+    pub search_primary: Option<buzz_db::DbPoolStats>,
 }
 
 /// Record fixed-cardinality utilization for every physical Postgres pool role.
 ///
 /// Optional roles emit zero-valued utilization when absent so the unified
-/// scrape always contains four roles by two states, four maximum-capacity
-/// series, and four configured series. The original writer and reader gauges
+/// scrape always contains a fixed set of roles, each with two utilization states,
+/// one maximum-capacity series, and one configured series. The original writer and reader gauges
 /// are also emitted unchanged for dashboard compatibility.
 pub fn record_db_pool_metrics(input: DbPoolMetricsInput) {
     let DbPoolMetricsInput {
@@ -516,8 +518,9 @@ pub fn record_db_pool_metrics(input: DbPoolMetricsInput) {
         reader,
         audit,
         search,
+        search_primary,
     } = input;
-    let pools = [Some(writer), reader, audit, Some(search)];
+    let pools = [Some(writer), reader, audit, Some(search), search_primary];
     for (role, stats) in buzz_db::DbPoolRole::ALL.into_iter().zip(pools) {
         let role = role.as_str();
         let configured = stats.is_some();
@@ -1084,6 +1087,7 @@ mod contract_tests {
                     idle: 1,
                     max: 10,
                 },
+                search_primary: None,
             });
         });
 
@@ -1100,26 +1104,26 @@ mod contract_tests {
             .lines()
             .filter(|line| line.starts_with("buzz_db_pool_configured{"))
             .collect::<Vec<_>>();
-        assert_eq!(connections.len(), 8, "unexpected scrape:\n{scrape}");
-        assert_eq!(max_connections.len(), 4, "unexpected scrape:\n{scrape}");
-        assert_eq!(configured.len(), 4, "unexpected scrape:\n{scrape}");
+        assert_eq!(connections.len(), 10, "unexpected scrape:\n{scrape}");
+        assert_eq!(max_connections.len(), 5, "unexpected scrape:\n{scrape}");
+        assert_eq!(configured.len(), 5, "unexpected scrape:\n{scrape}");
         assert_eq!(
             connections.len() + max_connections.len() + configured.len(),
-            16,
-            "physical pool contract must stay fixed at 16 raw series:\n{scrape}"
+            20,
+            "physical pool contract must stay fixed at 20 raw series:\n{scrape}"
         );
 
         let roles = connections
             .iter()
             .filter_map(|line| {
-                ["writer", "reader", "audit", "search"]
+                ["writer", "reader", "audit", "search", "search_primary"]
                     .into_iter()
                     .find(|role| line.contains(&format!(r#"pool_role="{role}""#)))
             })
             .collect::<BTreeSet<_>>();
         assert_eq!(
             roles,
-            BTreeSet::from(["writer", "reader", "audit", "search"])
+            BTreeSet::from(["writer", "reader", "audit", "search", "search_primary"])
         );
         assert!(connections
             .iter()
@@ -1204,6 +1208,7 @@ mod contract_tests {
                     idle: 1,
                     max: 10,
                 },
+                search_primary: None,
             });
         });
 
@@ -1244,6 +1249,11 @@ mod contract_tests {
                 reader: None,
                 audit: Some(buzz_db::DbPoolStats::from_pool(&audit_pool)),
                 search: buzz_db::DbPoolStats::from_pool(&search_pool),
+                search_primary: Some(buzz_db::DbPoolStats {
+                    size: 2,
+                    idle: 1,
+                    max: 2,
+                }),
             });
         });
 
@@ -1263,6 +1273,14 @@ mod contract_tests {
                 &[("pool_role", "search")]
             ),
             "10"
+        );
+        assert_eq!(
+            sample_value(
+                &scrape,
+                "buzz_db_pool_max_connections{",
+                &[("pool_role", "search_primary")]
+            ),
+            "2"
         );
     }
 

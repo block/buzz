@@ -1735,6 +1735,96 @@ async fn query_events_routed_defaults_dark_and_routes_covered_when_enabled() {
     assert!(!contents(&rows).contains("writer-only"));
 }
 
+/// Compare the actual routes before and after adding Git authorization to
+/// the same synthetic workload, with a fresh replica and bounded reads enabled.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn git_visibility_routes_history_and_count_to_primary() {
+    use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+
+    let (writer, _writer_db) = ScratchDb::migrated(&admin_url().await, "git_route_w").await;
+    let (replica, _replica_db) = ScratchDb::migrated(&admin_url().await, "git_route_r").await;
+    let mut db = Db::from_pools(writer, replica);
+    db.set_replica_read_max_age_for_tests(Some(std::time::Duration::from_secs(30)));
+    db.fence().force_open_for_tests(chrono::Utc::now());
+    let community = CommunityId::from_uuid(Uuid::new_v4());
+    let pubkey = nostr::Keys::generate().public_key().to_bytes();
+    let reader = crate::git_visibility::Reader {
+        pubkey,
+        channel_ids: None,
+        relay: nostr::Keys::generate().public_key().to_bytes(),
+    };
+    let issue = buzz_core::kind::KIND_GIT_ISSUE as i32;
+    let mut kindless_id = EventQuery::for_community(community);
+    kindless_id.ids = Some(vec![vec![0; 32]]);
+    let mut kindless_author = EventQuery::for_community(community);
+    kindless_author.authors = Some(vec![pubkey.to_vec()]);
+
+    let with_kinds = |kinds| {
+        let mut query = EventQuery::for_community(community);
+        query.kinds = Some(kinds);
+        query
+    };
+    let sample = [
+        (kindless_id, 2, 2),
+        (kindless_author, 2, 2),
+        (with_kinds(vec![issue]), 2, 2),
+        (with_kinds(vec![9, issue]), 2, 2),
+        (with_kinds(vec![9]), 2, 0),
+        (with_kinds(vec![]), 1, 1),
+    ];
+    let mut baseline_replica = 0;
+    let mut shifted = 0;
+    for (mut query, expected_replica, expected_shift) in sample {
+        for (authorized, path) in [(false, "git_sample_baseline"), (true, "git_sample_current")] {
+            let recorder = DebuggingRecorder::new();
+            let snapshot = recorder.snapshotter();
+            let _guard = metrics::set_default_local_recorder(&recorder);
+            if authorized && crate::git_visibility::can_match(query.kinds.as_deref()) {
+                query.git_reader = Some(reader.clone());
+            }
+            db.query_events_routed(query.scope(), path, &query)
+                .await
+                .unwrap();
+            db.count_events_routed(query.scope(), path, &query)
+                .await
+                .unwrap();
+
+            let mut replica_routes = 0;
+            let mut forced_primary = 0;
+            for (key, _, _, value) in snapshot.snapshot().into_vec() {
+                if key.key().name() != "buzz_db_route_decision" {
+                    continue;
+                }
+                let DebugValue::Counter(count) = value else {
+                    continue;
+                };
+                let labels = || key.key().labels();
+                replica_routes += count
+                    * u64::from(
+                        labels()
+                            .any(|label| label.key() == "decision" && label.value() == "replica"),
+                    );
+                forced_primary +=
+                    count
+                        * u64::from(labels().any(|label| {
+                            label.key() == "reason" && label.value() == "git_visibility"
+                        }));
+            }
+            if authorized {
+                assert_eq!(replica_routes, expected_replica - expected_shift);
+                assert_eq!(forced_primary, expected_shift);
+                shifted += forced_primary;
+            } else {
+                assert_eq!(replica_routes, expected_replica);
+                assert_eq!(forced_primary, 0);
+                baseline_replica += replica_routes;
+            }
+        }
+    }
+    eprintln!("Git route sample: {shifted}/{baseline_replica} baseline replica routes shifted");
+}
+
 /// COUNT is bounded-only (rev 5 deletion-visibility rule): a
 /// covered-eligible shape must NOT let a count take the covered arm.
 /// With the budget unset the count reads the WRITER even with an open
