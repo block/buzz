@@ -139,6 +139,11 @@ impl Control {
         state: &AppState,
         shutdown: &CancellationToken,
     ) -> Result<(), ControlError> {
+        // Every pod mints, so every pod re-probes each pass, lease or not.
+        // A failed probe gates mint; eviction still runs.
+        if self.reprobe().await.is_err() {
+            tracing::warn!("LiveKit revocation probe failed; huddle mint refused until it passes");
+        }
         let key = self.lease_key();
         let token = uuid::Uuid::new_v4().to_string();
         let ttl = self.config.sweep_tick.as_secs().max(1);
@@ -309,6 +314,69 @@ mod postgres_tests {
         runtime.shutdown().await;
         mock.server.abort();
         let _ = mock.server.await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Postgres and Redis"]
+    async fn running_control_refuses_mint_while_its_revocation_probe_fails() {
+        let fixture = crate::api::bridge::postgres_tests::bridge_handler_test_state()
+            .await
+            .unwrap();
+        let mock = crate::livekit::test_support::Mock::configured(
+            crate::livekit::test_support::TestConfig {
+                tick: Duration::from_secs(1),
+                ..Default::default()
+            },
+        )
+        .await;
+        let mut state = (*fixture).clone();
+        state.livekit = Arc::new(mock.control.clone().into());
+        let state = Arc::new(state);
+        let shutdown = CancellationToken::new();
+        let worker = tokio::spawn(mock.control.clone().run(state, shutdown.clone()));
+        let party = buzz_huddle_gate::Party {
+            key: buzz_huddle_gate::Key::from_bytes([7; 32]),
+            admission: 1,
+            community: 1,
+            owner: None,
+            authorized: true,
+        };
+        let room = buzz_huddle_gate::Room::Main {
+            community: 1,
+            huddle: 2,
+        };
+        let mints = || {
+            let deadline = chrono::Utc::now().timestamp() as u64 + 10;
+            match mock
+                .control
+                .mint(&[1; 32], &party, &room, deadline, Default::default())
+            {
+                Ok(_) => true,
+                Err(ControlError::Unavailable) => false,
+                Err(ControlError::Denied) => panic!("a passing seat was denied"),
+            }
+        };
+        let until = |want: bool, why: &'static str| async move {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while mints() != want {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect(why);
+        };
+        assert!(mints(), "a probed control mints");
+        // Revocation stops being enforced while the process runs.
+        mock.fail_probes
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        until(false, "a failing probe must stop mint").await;
+        assert!(!mints(), "mint stays refused while the probe fails");
+        mock.fail_probes
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        until(true, "a passing probe must restore mint").await;
+        shutdown.cancel();
+        worker.await.unwrap();
+        mock.server.abort();
     }
 
     #[tokio::test]

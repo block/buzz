@@ -46,6 +46,8 @@ pub struct Control {
     pub(super) config: LiveKitConfig,
     pub(super) rooms: RoomClient,
     pub(super) wake: tokio::sync::Notify,
+    /// The latest revocation probe passed. Mint refuses while it is false.
+    revocable: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     pub(super) unavailable_main: std::sync::Mutex<Option<String>>,
     #[cfg(test)]
@@ -67,22 +69,12 @@ impl Control {
         let rooms = RoomClient::with_api_key(&config.api_url, &config.api_key, &config.api_secret)
             .with_failover(false)
             .with_request_timeout(Duration::from_secs(5));
-        // Random, deliberately noncanonical room: no real admission can use it.
-        let probe = format!("{}:probe:{}", config.prefix, uuid::Uuid::new_v4());
-        rooms
-            .remove_participant_with_options(
-                &probe,
-                "probe",
-                RemoveParticipantOptions {
-                    revoke_token_ts: now_seconds()?,
-                },
-            )
-            .await
-            .map_err(|_| ControlError::Unavailable)?;
+        probe(&rooms, &config.prefix).await?;
         Ok(Self {
             config,
             rooms,
             wake: tokio::sync::Notify::new(),
+            revocable: true.into(),
             #[cfg(test)]
             unavailable_main: std::sync::Mutex::new(None),
             #[cfg(test)]
@@ -92,6 +84,14 @@ impl Control {
             #[cfg(test)]
             renewal_barrier: std::sync::Mutex::new(None),
         })
+    }
+
+    /// Re-probe revocation; mint stays gated until a probe passes again.
+    pub(super) async fn reprobe(&self) -> Result<(), ControlError> {
+        let result = probe(&self.rooms, &self.config.prefix).await;
+        self.revocable
+            .store(result.is_ok(), std::sync::atomic::Ordering::SeqCst);
+        result
     }
 
     /// Remove with an explicit future cutoff in seconds, regardless of sweep rate.
@@ -139,6 +139,9 @@ impl Control {
         deadline: u64,
         attributes: HashMap<String, String>,
     ) -> Result<GrantResponse, ControlError> {
+        if !self.revocable.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(ControlError::Unavailable);
+        }
         let (response, grant) = mint(
             &self.config,
             party,
@@ -156,6 +159,24 @@ impl Control {
         self.trace_mint(request, party, room, &response.room, grant);
         Ok(response)
     }
+}
+
+/// LiveKit answers `not_found` here when token revocation is off, so only an
+/// accepted removal shows that a revoked admission stays out.
+async fn probe(rooms: &RoomClient, prefix: &str) -> Result<(), ControlError> {
+    // Random, deliberately noncanonical room: no real admission can use it.
+    let probe = format!("{prefix}:probe:{}", uuid::Uuid::new_v4());
+    rooms
+        .remove_participant_with_options(
+            &probe,
+            "probe",
+            RemoveParticipantOptions {
+                revoke_token_ts: now_seconds()?,
+            },
+        )
+        .await
+        .map_err(|_| ControlError::Unavailable)?;
+    Ok(())
 }
 
 // Log categories only: SDK messages, URLs and response bodies may contain secrets.

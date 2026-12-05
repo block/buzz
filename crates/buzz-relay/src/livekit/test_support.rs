@@ -224,9 +224,13 @@ impl Mock {
                             let req =
                                 livekit_protocol::RoomParticipantIdentity::decode(body).unwrap();
                             let key = (req.room, req.identity);
-                            removals.lock().unwrap().push(key.clone());
+                            // Probes are not evictions; `removed` lists only real seats.
+                            let probe = key.0.starts_with("buzz-http-test:probe:");
+                            if !probe {
+                                removals.lock().unwrap().push(key.clone());
+                            }
                             let fail = removal_failures.lock().unwrap().contains(&key)
-                                || key.0.starts_with("buzz-http-test:probe:")
+                                || probe
                                     && probe_failures.load(std::sync::atomic::Ordering::Relaxed);
                             async move {
                                 if fail {
@@ -259,7 +263,6 @@ impl Mock {
             .unwrap(),
         );
         *control.renewal_barrier.lock().unwrap() = config.barrier;
-        removed.lock().unwrap().clear();
         Self {
             rooms,
             removed,

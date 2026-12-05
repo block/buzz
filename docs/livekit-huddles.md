@@ -251,7 +251,8 @@ gate G1), so the relay refuses to enable huddles until a startup probe shows
 LiveKit enforcing it: `RemoveParticipant("<prefix>:probe", "probe",
 revoke_token_ts = now)` on an absent participant returns Ok only when
 revocation is on, and `not_found` when it is off (`roomservice.go:265-273`).
-It creates no room.
+It creates no room. Each scheduled sweep pass repeats the probe on every
+replica, and mint answers 503 while the latest probe fails.
 
 **What this does not guarantee.** A join that passed LiveKit's revocation
 check before the tombstone was written can register afterwards, and LiveKit
@@ -326,7 +327,9 @@ falling back to legacy media state. Join authority never comes from either.
 The executable probes LiveKit before enabling huddle requests and starts the
 owned eviction task before opening listeners. A failed probe leaves huddles
 unavailable and retries with backoff up to 30 seconds; the first passing probe
-enables huddle requests and eviction in the same process.
+enables huddle requests and eviction in the same process. After that, a probe
+that fails at the start of a sweep pass refuses mint until one passes again;
+eviction keeps running.
 FI restoration recovers independently through its existing consumer, with
 admission denied while required authority is unavailable. The eviction task is
 cancelled and drained on shutdown, including listener failure. Sweep concurrency
