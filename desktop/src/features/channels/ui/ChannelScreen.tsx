@@ -343,14 +343,6 @@ export function ChannelScreen({
   const messageProfilesQuery = useUsersBatchQuery(messageProfilePubkeys, {
     enabled: messageProfilePubkeys.length > 0,
   });
-  const agentPubkeysPending =
-    activeChannel?.channelType === "dm" &&
-    (channelMembersQuery.isPending ||
-      managedAgentsQuery.isPending ||
-      relayAgentsQuery.isPending ||
-      (messageProfilePubkeys.length > 0 &&
-        (messageProfilesQuery.isPending ||
-          messageProfilesQuery.isPlaceholderData)));
   const {
     agentSessionCandidates,
     botTypingEntries,
@@ -841,7 +833,6 @@ export function ChannelScreen({
                   activeChannel={activeChannel}
                   activityAgents={channelAgentSessionAgents}
                   agentPubkeys={agentPubkeys}
-                  agentPubkeysPending={agentPubkeysPending}
                   agentSessionAgents={agentSessionAgents}
                   autoSendDraftKey={autoSendDraftKey}
                   onAutoSendComplete={clearAutoSend}

@@ -7,10 +7,7 @@ import {
 } from "@/shared/ui/attachment";
 
 type WaveMessageAttachmentProps = {
-  channelId?: string | null;
   fallbackText: string;
-  huddleMemberPubkeys?: readonly string[];
-  huddleMemberPubkeysPending?: boolean;
   searchQuery?: string;
 };
 

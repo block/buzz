@@ -49,8 +49,6 @@ type TimelineMessageListProps = {
   channelName?: string;
   channelType?: ChannelType | null;
   currentPubkey?: string;
-  huddleMemberPubkeys?: readonly string[];
-  huddleMemberPubkeysPending?: boolean;
   /** Event id of the oldest unread top-level message; renders a "New" divider above it. */
   firstUnreadMessageId?: string | null;
   followThreadById?: (rootId: string) => void;
@@ -132,8 +130,6 @@ export const TimelineMessageList = React.memo(function TimelineMessageList({
   firstUnreadMessageId = null,
   followThreadById,
   highlightedMessageId = null,
-  huddleMemberPubkeys,
-  huddleMemberPubkeysPending = false,
   isFollowingThreadById,
   isMessageUnreadById,
   entranceMessageId = null,
@@ -254,8 +250,6 @@ export const TimelineMessageList = React.memo(function TimelineMessageList({
               }
               footer={messageFooters?.[item.entry.message.id] ?? null}
               highlightedMessageId={highlightedMessageId}
-              huddleMemberPubkeys={huddleMemberPubkeys}
-              huddleMemberPubkeysPending={huddleMemberPubkeysPending}
               hideAgentAccessBadges={hideAgentAccessBadges}
               isContinuation={
                 alwaysShowMessageIdentity ? false : item.isContinuation
@@ -300,8 +294,6 @@ export const TimelineMessageList = React.memo(function TimelineMessageList({
       currentPubkey,
       followThreadById,
       highlightedMessageId,
-      huddleMemberPubkeys,
-      huddleMemberPubkeysPending,
       hideAgentAccessBadges,
       isFollowingThreadById,
       isMessageUnreadById,

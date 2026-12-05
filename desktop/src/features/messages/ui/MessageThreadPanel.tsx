@@ -59,8 +59,6 @@ type MessageThreadPanelProps = ThreadPanelLayoutProps & {
   currentPubkey?: string;
   disabled?: boolean;
   firstUnreadReplyId?: string | null;
-  huddleMemberPubkeys?: readonly string[];
-  huddleMemberPubkeysPending?: boolean;
   /** Present the huddle's parent-channel thread as a dedicated live chat. */
   isHuddleTranscript?: boolean;
   editTarget?: MessageComposerEditTarget | null;
@@ -150,8 +148,6 @@ export function MessageThreadPanel({
   currentPubkey,
   disabled = false,
   firstUnreadReplyId,
-  huddleMemberPubkeys,
-  huddleMemberPubkeysPending = false,
   isHuddleTranscript = false,
   layout = "standalone",
   editTarget,
@@ -539,8 +535,6 @@ export function MessageThreadPanel({
                 actionBarPlacement="inside"
                 channelId={channelId}
                 currentPubkey={currentPubkey}
-                huddleMemberPubkeys={huddleMemberPubkeys}
-                huddleMemberPubkeysPending={huddleMemberPubkeysPending}
                 isFollowingThread={isFollowingThread}
                 isUnread={isMessageUnreadById?.(threadHead.id)}
                 message={threadHead}
@@ -693,10 +687,6 @@ export function MessageThreadPanel({
                           }
                           highlightThreadLineDepths={highlight.lineDepths}
                           hoverBackground={!entry.summary}
-                          huddleMemberPubkeys={huddleMemberPubkeys}
-                          huddleMemberPubkeysPending={
-                            huddleMemberPubkeysPending
-                          }
                           isContinuation={isContinuation}
                           isUnread={isMessageUnreadById?.(entry.message.id)}
                           message={entry.message}

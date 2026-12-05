@@ -18,7 +18,6 @@ export type ChannelPaneProps = {
   activeChannel: Channel | null;
   activityAgents?: BotActivityAgent[];
   agentPubkeys?: ReadonlySet<string>;
-  agentPubkeysPending?: boolean;
   agentSessionAgents: ChannelAgentSessionAgent[];
   /**
    * When non-null, the main composer fires `submitMessage` once after loading

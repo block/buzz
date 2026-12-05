@@ -80,8 +80,6 @@ export const MessageRow = React.memo(
     highlightReplyConnector = false,
     highlightThreadLineDepths,
     hoverBackground = true,
-    huddleMemberPubkeys,
-    huddleMemberPubkeysPending = false,
     hideAgentAccessBadge = false,
     actionBarPlacement = "floating",
     collapseDescendantsLabel,
@@ -121,8 +119,6 @@ export const MessageRow = React.memo(
     highlightReplyConnector?: boolean;
     highlightThreadLineDepths?: ReadonlyArray<number>;
     hoverBackground?: boolean;
-    huddleMemberPubkeys?: readonly string[];
-    huddleMemberPubkeysPending?: boolean;
     hideAgentAccessBadge?: boolean;
     actionBarPlacement?: "floating" | "inside";
     collapseDescendantsLabel?: string;
@@ -419,10 +415,7 @@ export const MessageRow = React.memo(
           if (waveMessage) {
             return (
               <WaveMessageAttachment
-                channelId={channelId}
                 fallbackText={waveMessage.fallbackText}
-                huddleMemberPubkeys={huddleMemberPubkeys}
-                huddleMemberPubkeysPending={huddleMemberPubkeysPending}
                 searchQuery={searchQuery}
               />
             );
@@ -980,8 +973,6 @@ export const MessageRow = React.memo(
       next.highlightThreadLineDepths,
     ) &&
     prev.hoverBackground === next.hoverBackground &&
-    prev.huddleMemberPubkeys === next.huddleMemberPubkeys &&
-    prev.huddleMemberPubkeysPending === next.huddleMemberPubkeysPending &&
     prev.hideAgentAccessBadge === next.hideAgentAccessBadge &&
     prev.isContinuation === next.isContinuation &&
     prev.isFollowingThread === next.isFollowingThread &&
