@@ -118,7 +118,9 @@ CONSTANTS
 
 Keys == Humans \cup Agents
 FaultNames ==
-    {"client-community", "room-no-community", "side-unscoped", "side-any-member",
+    {"sweep-stale-main-seat", "sweep-remove-fresh-main",
+     "client-community", "room-no-community",
+     "side-unscoped", "side-any-member",
      "agent-publishes-side", "agent-hears-main", "empty-room", "no-revocation",
      "single-remove", "sweep-main-only", "webhook-authority", "no-deadline",
      "side-agent-unbound", "renew-unchecked", "sweep-no-main-reread",
@@ -608,6 +610,63 @@ NoMissingMainRemoval == snapshot.mainRead = 0 => NoStaleMainRemoval
 NoValidSeatRemoved == ~snapshot.removedValid
 NoFreshRenewalSkewRemoval == NoFreshRenewalInversion \/ NoValidSeatRemoved
 NoRemovalAfterMainRegisters == snapshot.freshMain = 0 => NoValidSeatRemoved
+
+
+-----------------------------------------------------------------------------
+\* Focused main sweep. The listing can expire while a renewal already decided
+\* before the old deadline is applied. A RoomService error defers judgment.
+\* Other authority is held fixed as in the side listing model.
+MainSweepInit ==
+    /\ Init
+    /\ snapshot = [mainPresent |-> TRUE,
+                    mainLease |-> 1,
+                    mainRead |-> Unread,
+                    now |-> 0,
+                    renewalPending |-> FALSE,
+                    decision |-> "pending",
+                    validMainAtJudgment |-> FALSE,
+                    removedValid |-> FALSE]
+
+DecideMainRenewal ==
+    /\ MainView = 1 /\ snapshot.now = 0
+    /\ ~snapshot.renewalPending
+    /\ snapshot' = [snapshot EXCEPT !.renewalPending = TRUE]
+
+ApplyMainRenewal ==
+    /\ snapshot.renewalPending /\ MainView = 1
+    /\ snapshot' = [snapshot EXCEPT !.renewalPending = FALSE, !.mainLease = 2]
+
+RejudgeMain ==
+    /\ snapshot.decision = "pending"
+    /\ snapshot.mainRead \in {1, 2}
+    /\ snapshot.mainRead <= snapshot.now
+    /\ LET legacy == Fault("sweep-stale-main-seat")
+           observed == IF legacy THEN snapshot.mainRead ELSE MainView
+       IN \/ ~legacy /\ snapshot' = [snapshot EXCEPT !.decision = "defer"]
+          \/ snapshot' = [snapshot EXCEPT
+                !.decision = CASE observed = 0 -> "gone"
+                                [] observed > snapshot.now /\ ~Fault("sweep-remove-fresh-main") -> "keep"
+                                [] OTHER -> "remove",
+                !.validMainAtJudgment = MainView > snapshot.now]
+
+ApplyMainRemoval ==
+    /\ snapshot.decision = "remove"
+    /\ snapshot' = [snapshot EXCEPT !.decision = "applied",
+                    !.removedValid = MainView > snapshot.now,
+                    !.mainPresent = FALSE]
+
+MainSweepNext ==
+    \/ ReadMain \/ DisconnectMain \/ RegisterMain \/ PassOldDeadline
+    \/ DecideMainRenewal \/ ApplyMainRenewal \/ RejudgeMain \/ ApplyMainRemoval
+
+MainSweepSpec == MainSweepInit /\ [][MainSweepNext /\ UNCHANGED vars]_snapshotVars
+
+NoMainEvictionOfValidSeatAtJudgment ==
+    snapshot.decision = "applied" => ~snapshot.validMainAtJudgment
+
+\* A decided renewal can still land after a fresh judgment. RoomService
+\* cannot make removal conditional on the observed deadline.
+NoMainRenewalAfterRecheckRemoval == ~snapshot.removedValid
 
 \* Conditional recovery: time passes, the client retries, and the main
 \* dependency stays valid. RetrySide abstracts a new mint and registration.
