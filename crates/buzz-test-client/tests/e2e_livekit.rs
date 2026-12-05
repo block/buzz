@@ -1334,6 +1334,64 @@ async fn set_permission(room: &str, identity: &str, permission: Value) {
     );
 }
 
+/// The pinned SFU applies timeout permissions in place and revokes an older
+/// publishing credential when UpdateParticipant changes permissions.
+#[tokio::test]
+#[ignore = "requires pinned livekit-server with token_revocation.enabled"]
+async fn timeout_permissions_change_in_place_and_revoke_older_token() {
+    let room = room("timeout-permission");
+    let identity = "pk:timeout";
+    let publishing = json!({
+        "roomJoin": true, "room": room, "canPublish": true,
+        "canPublishSources": ["microphone"], "canSubscribe": true,
+        "canPublishData": false, "canUpdateOwnMetadata": false,
+    });
+    let current = token(publishing.clone(), identity, now() - 1);
+    let aged = token(publishing, identity, now() - 90);
+    validate(&aged)
+        .await
+        .expect("aged token valid before update");
+    let seat = Seat::hold(&current, 30).await;
+    let initial = participant(&room, identity)
+        .await
+        .expect("publisher present");
+    let sid = initial["sid"].as_str().expect("publisher SID");
+    assert_eq!(initial["permission"]["can_publish"], true);
+    assert_eq!(initial["permission"]["can_subscribe"], true);
+
+    set_permission(&room, identity, json!({"canSubscribe": true})).await;
+    let demoted = participant(&room, identity)
+        .await
+        .expect("listener present");
+    assert_eq!(demoted["sid"], sid);
+    assert_eq!(demoted["permission"]["can_publish"], false);
+    assert_eq!(demoted["permission"]["can_subscribe"], true);
+    assert!(
+        revoked(validate(&aged).await),
+        "older publishing token survived"
+    );
+
+    set_permission(
+        &room,
+        identity,
+        json!({
+            "canPublish": true, "canPublishSources": ["MICROPHONE"], "canSubscribe": true,
+        }),
+    )
+    .await;
+    let restored = participant(&room, identity)
+        .await
+        .expect("publisher still present");
+    assert_eq!(restored["sid"], sid);
+    assert_eq!(restored["permission"]["can_publish"], true);
+    assert_eq!(
+        restored["permission"]["can_publish_sources"],
+        json!(["MICROPHONE"])
+    );
+    assert_eq!(restored["permission"]["can_subscribe"], true);
+    seat.drop_connection();
+}
+
 /// A live side seat whose wire permission drifts wider than its grant is
 /// removed within one tick and before its own `buzz.deadline`. Control in the
 /// same run: rewriting the exact granted permission (mic only, no subscribe)
