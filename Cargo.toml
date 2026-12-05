@@ -37,6 +37,7 @@ members = [
     "crates/buzz-datastore-tracing",
     "crates/buzz-scope-lint",
     "examples/countdown-bot",
+    "examples/slack-connect-bridge",
 ]
 exclude = ["desktop/src-tauri"]
 resolver = "2"
