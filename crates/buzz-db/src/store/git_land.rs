@@ -496,36 +496,47 @@ pub async fn swap(
     }))
 }
 
+/// The newest stored event, retained ones included, at a kind:30618
+/// coordinate from a stamp on.
+const NEXT_REF_STATE_SQL: &str = "SELECT extract(epoch FROM max(created_at))::bigint FROM events \
+     WHERE community_id = $1 AND kind = $2 AND pubkey = $3 AND d_tag = $4 \
+       AND created_at >= to_timestamp($5)";
+
 /// The `created_at` for this relay's next kind:30618 on `repo_id`: `at`, or
-/// one second after the coordinate's latest stored event when that sorts
-/// later.
+/// one second after the coordinate's newest stored event at or after `at`
+/// when there is one.
 ///
 /// Readers take the latest event at a coordinate, so a notice stamped at or
 /// below an older one would be shadowed by it: by an event a relay with a
 /// faster clock wrote before an upgrade, or by the empty notice of an earlier
 /// reservation of the name. Soft-deleted events count too: one retained at
 /// the chosen stamp could carry the new notice's id, and the insert would
-/// then store nothing. Read under the repository row's lock, so the lands
-/// that write this coordinate take their stamps one at a time.
+/// then store nothing. A stored event below `at` sorts before the notice and
+/// cannot share its id, so only the range from `at` is read, through
+/// `idx_events_community_pubkey_kind_created` (the parameterized index holds
+/// live rows only). `at` stays near now: a land passes its manifest's
+/// `published_at`, which `next_published_at` makes at least the writing
+/// instance's clock (plus one after an unstamped parent), and a reservation
+/// passes the current time. Read under the repository row's lock,
+/// so the lands that write this coordinate take their stamps one at a time.
 pub async fn next_ref_state_at(
     tx: &mut CommunityTx,
     relay: &[u8],
     repo_id: &str,
     at: u64,
 ) -> Result<u64> {
-    let latest: Option<i64> = sqlx::query_scalar(
-        "SELECT extract(epoch FROM created_at)::bigint FROM events \
-         WHERE community_id = $1 AND kind = $2 AND pubkey = $3 AND d_tag = $4 \
-         ORDER BY created_at DESC LIMIT 1",
-    )
-    .bind(tx.community().as_uuid())
-    .bind(buzz_core::kind::KIND_GIT_REPO_STATE as i32)
-    .bind(relay)
-    .bind(repo_id)
-    .fetch_optional(tx.conn())
-    .await?;
-    Ok(match latest.and_then(|latest| u64::try_from(latest).ok()) {
-        Some(latest) => at.max(latest.saturating_add(1)),
+    let since = i64::try_from(at)
+        .map_err(|_| crate::DbError::InvalidData("kind:30618 stamp out of range".into()))?;
+    let newest: Option<i64> = sqlx::query_scalar(NEXT_REF_STATE_SQL)
+        .bind(tx.community().as_uuid())
+        .bind(buzz_core::kind::KIND_GIT_REPO_STATE as i32)
+        .bind(relay)
+        .bind(repo_id)
+        .bind(since)
+        .fetch_one(tx.conn())
+        .await?;
+    Ok(match newest.and_then(|newest| u64::try_from(newest).ok()) {
+        Some(newest) => at.max(newest.saturating_add(1)),
         None => at,
     })
 }

@@ -888,3 +888,117 @@ async fn a_revoke_replay_reads_its_index() {
     );
     tx.rollback().await.expect("rollback");
 }
+
+/// Store a kind:30618 row for `repo` signed by `relay` at `at`, retained
+/// (soft-deleted) or live.
+async fn plant_ref_state(f: &Fixture, relay: &[u8], repo: &str, at: i64, retained: bool) {
+    sqlx::query(
+        "INSERT INTO events (community_id, id, pubkey, created_at, kind, tags, content, sig, \
+                             d_tag, deleted_at) \
+         VALUES ($1, $2, $3, to_timestamp($4), 30618, '[]', '', $5, $6, \
+                 CASE WHEN $7 THEN now() END)",
+    )
+    .bind(f.community.as_uuid())
+    .bind(pk().as_slice())
+    .bind(relay)
+    .bind(at)
+    .bind([0u8; 64].as_slice())
+    .bind(repo)
+    .bind(retained)
+    .execute(&f.pool)
+    .await
+    .expect("plant kind:30618");
+}
+
+/// The stamp clears every stored event at or after the candidate, retained
+/// ones included, however they are spaced, and nothing below it.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn the_next_stamp_clears_every_stored_event_from_the_candidate_on() {
+    let f = fixture().await;
+    let relay = pk();
+    let t = Utc::now().timestamp() + 1000;
+    let next = |repo: String| {
+        let f = &f;
+        async move {
+            let mut tx = f.tx().await;
+            let at = next_ref_state_at(&mut tx, &relay, &repo, t as u64)
+                .await
+                .expect("next stamp");
+            tx.rollback().await.expect("rollback");
+            at
+        }
+    };
+    let repo = |name: &str| format!("{name}-{}", Uuid::new_v4().simple());
+
+    // Below the candidate, live or retained: the candidate stands.
+    let below = repo("below");
+    plant_ref_state(&f, &relay, &below, t - 5, false).await;
+    plant_ref_state(&f, &relay, &below, t - 1, true).await;
+    assert_eq!(next(below).await, t as u64);
+
+    // Consecutive retained stamps: one bump would still collide.
+    let consecutive = repo("consecutive");
+    plant_ref_state(&f, &relay, &consecutive, t - 1, false).await;
+    plant_ref_state(&f, &relay, &consecutive, t, true).await;
+    plant_ref_state(&f, &relay, &consecutive, t + 1, true).await;
+    assert_eq!(next(consecutive).await, t as u64 + 2);
+
+    // A retained stamp past a gap.
+    let gap = repo("gap");
+    plant_ref_state(&f, &relay, &gap, t + 10, true).await;
+    assert_eq!(next(gap).await, t as u64 + 11);
+
+    // Another repository's rows and another key's rows are not this one's.
+    let other = repo("other");
+    plant_ref_state(&f, &pk(), &other, t + 50, false).await;
+    plant_ref_state(&f, &relay, &repo("neighbor"), t + 50, false).await;
+    assert_eq!(next(other).await, t as u64);
+}
+
+/// The stamp read runs under the repository row's lock, so it reads an
+/// index over the range from the candidate on, not every kind:30618 the
+/// relay has signed.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn the_next_stamp_reads_its_index() {
+    let f = fixture().await;
+    let relay = pk();
+    sqlx::query(
+        "INSERT INTO events (community_id, id, pubkey, created_at, kind, tags, content, sig, \
+                             d_tag, deleted_at) \
+         SELECT $1, sha256(convert_to($3 || n, 'UTF8')), $2, \
+                now() - (n % 300) * interval '1 day' - n * interval '1 second', 30618, '[]', '', \
+                $4, 'repo-' || (n % 4000), CASE WHEN n % 7 = 0 THEN now() END \
+         FROM generate_series(1, 20000) n",
+    )
+    .bind(f.community.as_uuid())
+    .bind(relay.as_slice())
+    .bind(Uuid::new_v4().to_string())
+    .bind([0u8; 64].as_slice())
+    .execute(&f.pool)
+    .await
+    .expect("kind:30618 rows");
+    sqlx::raw_sql("ANALYZE events")
+        .execute(&f.pool)
+        .await
+        .expect("analyze");
+    let mut tx = f.tx().await;
+    // Only a fixed EXPLAIN prefix and the production SQL are concatenated.
+    let explain = format!("EXPLAIN (FORMAT JSON) {NEXT_REF_STATE_SQL}");
+    let plan: serde_json::Value = sqlx::query_scalar(sqlx::AssertSqlSafe(explain.as_str()))
+        .bind(f.community.as_uuid())
+        .bind(buzz_core::kind::KIND_GIT_REPO_STATE as i32)
+        .bind(relay.as_slice())
+        .bind("repo-quiet")
+        .bind(Utc::now().timestamp())
+        .fetch_one(tx.conn())
+        .await
+        .expect("explain");
+    let plan = plan[0]["Plan"].to_string();
+    assert!(
+        plan.contains("Index Scan") && !plan.contains("Seq Scan"),
+        "{plan}"
+    );
+    tx.rollback().await.expect("rollback");
+}
