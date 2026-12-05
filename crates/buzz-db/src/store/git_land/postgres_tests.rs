@@ -984,23 +984,41 @@ async fn the_next_stamp_reads_its_index() {
         .await
         .expect("analyze");
     let mut tx = f.tx().await;
+    let default = stamp_plan(&mut tx, &f, &relay).await;
+    assert_bounded(&default);
+    // A bitmap plan bounds its index scan the same way.
+    sqlx::raw_sql("SET LOCAL enable_indexscan = off; SET LOCAL enable_seqscan = off")
+        .execute(tx.conn())
+        .await
+        .expect("force a bitmap plan");
+    let bitmap = stamp_plan(&mut tx, &f, &relay).await;
+    assert!(bitmap.to_string().contains("Bitmap Index Scan"), "{bitmap}");
+    assert_bounded(&bitmap);
+    tx.rollback().await.expect("rollback");
+}
+
+async fn stamp_plan(tx: &mut CommunityTx, f: &Fixture, relay: &[u8]) -> serde_json::Value {
     // Only a fixed EXPLAIN prefix and the production SQL are concatenated.
     let explain = format!("EXPLAIN (FORMAT JSON) {NEXT_REF_STATE_SQL}");
-    let plan: serde_json::Value = sqlx::query_scalar(sqlx::AssertSqlSafe(explain.as_str()))
+    sqlx::query_scalar(sqlx::AssertSqlSafe(explain.as_str()))
         .bind(f.community.as_uuid())
         .bind(buzz_core::kind::KIND_GIT_REPO_STATE as i32)
-        .bind(relay.as_slice())
+        .bind(relay)
         .bind("repo-quiet")
         .bind(Utc::now().timestamp())
         .fetch_one(tx.conn())
         .await
-        .expect("explain");
-    // Every scan bounds the index by the candidate: without the lower bound
-    // it walks every kind:30618 the relay signed and filters on `d_tag`.
+        .expect("explain")
+}
+
+/// Every scan bounds its index by the candidate: without the lower bound it
+/// walks every kind:30618 the relay signed and filters on `d_tag`. A bitmap
+/// heap scan only rechecks; its bitmap index scans carry the bound.
+fn assert_bounded(plan: &serde_json::Value) {
     fn scans(node: &serde_json::Value, out: &mut Vec<serde_json::Value>) {
         if node["Node Type"]
             .as_str()
-            .is_some_and(|t| t.contains("Scan"))
+            .is_some_and(|t| t.contains("Scan") && t != "Bitmap Heap Scan")
         {
             out.push(node.clone());
         }
@@ -1019,5 +1037,4 @@ async fn the_next_stamp_reads_its_index() {
             "{scan}"
         );
     }
-    tx.rollback().await.expect("rollback");
 }
