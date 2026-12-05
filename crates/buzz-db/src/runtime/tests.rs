@@ -1857,22 +1857,28 @@ async fn is_relay_member_is_bounded_routed_and_fails_closed() {
 
     // Budget unset ⇒ bounded arm disabled ⇒ writer.
     assert!(
-        db.is_relay_member(cid, &writer_only)
+        db.is_relay_member(Scope::Home(cid), &writer_only)
             .await
             .expect("gate off"),
         "budget unset must answer from the writer"
     );
-    assert!(!db.is_relay_member(cid, &replica_only).await.unwrap());
+    assert!(!db
+        .is_relay_member(Scope::Home(cid), &replica_only)
+        .await
+        .unwrap());
 
     // Budget set + fresh entry ⇒ replica.
     db.set_replica_read_max_age_for_tests(Some(std::time::Duration::from_secs(5)));
     assert!(
-        db.is_relay_member(cid, &replica_only)
+        db.is_relay_member(Scope::Home(cid), &replica_only)
             .await
             .expect("gate on"),
         "budget set must answer from the replica"
     );
-    assert!(!db.is_relay_member(cid, &writer_only).await.unwrap());
+    assert!(!db
+        .is_relay_member(Scope::Home(cid), &writer_only)
+        .await
+        .unwrap());
 
     // Entry older than the budget ⇒ fail closed to the writer. Close
     // first so no prior fresh entry can be the one proved (matches the
@@ -1883,7 +1889,7 @@ async fn is_relay_member_is_bounded_routed_and_fails_closed() {
         std::time::Instant::now() - std::time::Duration::from_secs(10),
     );
     assert!(
-        db.is_relay_member(cid, &writer_only)
+        db.is_relay_member(Scope::Home(cid), &writer_only)
             .await
             .expect("entry too old"),
         "an over-budget entry must fail closed to the writer"
@@ -1929,14 +1935,20 @@ async fn pending_default_channel_join_routed_reads_the_bounded_replica() {
     db.fence().force_open_for_tests(chrono::Utc::now());
 
     // Budget unset ⇒ writer.
-    let pending = db.pending_default_channel_join_routed(cid, &pubkey).await;
+    let pending = db
+        .pending_default_channel_join_routed(Scope::Home(cid), &pubkey)
+        .await;
     assert_eq!(token(pending.expect("gate off")), writer_token);
 
     // Budget set + fresh entry ⇒ replica; the writer-only read ignores it.
     db.set_replica_read_max_age_for_tests(Some(std::time::Duration::from_secs(5)));
-    let pending = db.pending_default_channel_join_routed(cid, &pubkey).await;
+    let pending = db
+        .pending_default_channel_join_routed(Scope::Home(cid), &pubkey)
+        .await;
     assert_eq!(token(pending.expect("gate on")), replica_token);
-    let pending = db.pending_default_channel_join(cid, &pubkey).await;
+    let pending = db
+        .pending_default_channel_join(Scope::Home(cid), &pubkey)
+        .await;
     assert_eq!(token(pending.expect("writer read")), writer_token);
 
     // Entry older than the budget ⇒ fail closed to the writer.
@@ -1945,7 +1957,9 @@ async fn pending_default_channel_join_routed_reads_the_bounded_replica() {
         chrono::Utc::now(),
         std::time::Instant::now() - std::time::Duration::from_secs(10),
     );
-    let pending = db.pending_default_channel_join_routed(cid, &pubkey).await;
+    let pending = db
+        .pending_default_channel_join_routed(Scope::Home(cid), &pubkey)
+        .await;
     assert_eq!(token(pending.expect("entry too old")), writer_token);
 }
 
@@ -2087,7 +2101,7 @@ async fn saturated_reader_spends_one_acquire_budget_and_rejects_history_reads() 
     let is_member = {
         let _guard = metrics::set_default_local_recorder(&recorder);
         db.is_relay_member(
-            CommunityId::from_uuid(Uuid::new_v4()),
+            Scope::Home(CommunityId::from_uuid(Uuid::new_v4())),
             &nostr::Keys::generate().public_key().to_hex(),
         )
         .await
@@ -2176,18 +2190,16 @@ async fn routed_reads_are_confined_to_the_requested_community() {
         insert_top_level(pool, comm_a, chan_a, &a_shared).await;
         insert_mentions(
             pool,
-            CommunityId::from_uuid(comm_a),
+            crate::Scope::Channel(CommunityId::from_uuid(comm_a), chan_a),
             &a_shared,
-            Some(chan_a),
         )
         .await
         .expect("mentions a-shared");
         insert_top_level(pool, comm_b, chan_b, &b_shared).await;
         insert_mentions(
             pool,
-            CommunityId::from_uuid(comm_b),
+            crate::Scope::Channel(CommunityId::from_uuid(comm_b), chan_b),
             &b_shared,
-            Some(chan_b),
         )
         .await
         .expect("mentions b-shared");
@@ -2197,18 +2209,16 @@ async fn routed_reads_are_confined_to_the_requested_community() {
     insert_top_level(&replica, comm_a, chan_a, &a_replica_only).await;
     insert_mentions(
         &replica,
-        CommunityId::from_uuid(comm_a),
+        crate::Scope::Channel(CommunityId::from_uuid(comm_a), chan_a),
         &a_replica_only,
-        Some(chan_a),
     )
     .await
     .expect("mentions a-replica-only");
     insert_top_level(&replica, comm_b, chan_b, &b_replica_only).await;
     insert_mentions(
         &replica,
-        CommunityId::from_uuid(comm_b),
+        crate::Scope::Channel(CommunityId::from_uuid(comm_b), chan_b),
         &b_replica_only,
-        Some(chan_b),
     )
     .await
     .expect("mentions b-replica-only");
@@ -2221,18 +2231,16 @@ async fn routed_reads_are_confined_to_the_requested_community() {
     insert_top_level(&replica, comm_a, chan_a, &a_approval).await;
     insert_mentions(
         &replica,
-        CommunityId::from_uuid(comm_a),
+        crate::Scope::Channel(CommunityId::from_uuid(comm_a), chan_a),
         &a_approval,
-        Some(chan_a),
     )
     .await
     .expect("mentions a-approval");
     insert_top_level(&replica, comm_b, chan_b, &b_approval).await;
     insert_mentions(
         &replica,
-        CommunityId::from_uuid(comm_b),
+        crate::Scope::Channel(CommunityId::from_uuid(comm_b), chan_b),
         &b_approval,
-        Some(chan_b),
     )
     .await
     .expect("mentions b-approval");
@@ -3410,9 +3418,8 @@ async fn e_tag_fixture(prefix: &str) -> EtagFixture {
         insert_top_level(pool, community, channel, &reply).await;
         insert_mentions(
             pool,
-            CommunityId::from_uuid(community),
+            crate::Scope::Channel(CommunityId::from_uuid(community), channel),
             &reply,
-            Some(channel),
         )
         .await
         .expect("insert mentions");
@@ -3572,7 +3579,7 @@ async fn replica_statement_cancel_propagates_without_writer_rerun() {
         "get_channel_window_with_session",
     );
     cancelled(
-        db.is_relay_member(fx.cid, &fx.mentioned_hex)
+        db.is_relay_member(Scope::Home(fx.cid), &fx.mentioned_hex)
             .await
             .map(drop),
         "is_relay_member",
@@ -3929,10 +3936,10 @@ async fn serving_write_guard_insert_indexes_mentions_in_event_transaction() {
 
     let db = setup_db().await;
     let community = db
-        .ensure_configured_community(&format!(
-            "serving-mentions-{}.example",
-            Uuid::new_v4().simple()
-        ))
+        .ensure_configured_community(
+            Scope::Fleet,
+            &format!("serving-mentions-{}.example", Uuid::new_v4().simple()),
+        )
         .await
         .expect("create serving-write mention community")
         .id;
@@ -4007,7 +4014,7 @@ async fn serving_write_guard_insert_indexes_mentions_in_event_transaction() {
 
     let indexed = build("indexed");
     let result = db
-        .insert_event_with_serving_write_guard(&lease, &indexed, None)
+        .insert_event_with_serving_write_guard(Scope::Home(community), &lease, &indexed)
         .await;
 
     sqlx::query("DROP TRIGGER trg_test_require_event_tx_mentions ON event_mentions")
@@ -4053,7 +4060,7 @@ async fn serving_write_guard_insert_indexes_mentions_in_event_transaction() {
 
     let rejected = build("mention indexing fails");
     let result = db
-        .insert_event_with_serving_write_guard(&lease, &rejected, None)
+        .insert_event_with_serving_write_guard(Scope::Home(community), &lease, &rejected)
         .await;
 
     sqlx::query("DROP TRIGGER trg_test_reject_mentions ON event_mentions")

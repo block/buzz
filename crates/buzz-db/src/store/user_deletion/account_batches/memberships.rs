@@ -140,6 +140,7 @@ pub(super) async fn rebuild(
         Err(DbError::ChannelNotFound(_)) => {
             // Deleted channels can retain membership rows. Never resurrect their
             // discovery heads; retire any remaining heads with the removal.
+            // scope-lint: manual: the UPDATE events and the event_mentions DELETE both pin community_id = $1
             sqlx::query(superseded_with_mentions_sql!(
                 "UPDATE events SET deleted_at=NOW() WHERE community_id=$1 AND channel_id=$2 AND kind IN (39000,39001,39002) AND deleted_at IS NULL"
             )).bind(community.as_uuid()).bind(channel_id).execute(tx.conn()).await?;

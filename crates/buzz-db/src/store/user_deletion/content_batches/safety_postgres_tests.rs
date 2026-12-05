@@ -83,11 +83,11 @@ async fn unrelated_legacy_replies_do_not_exhaust_selected_id_lookup() {
         .bind(json!([["e",unrelated.id.to_hex(),"","reply"]]))
         .execute(db.pool()).await.unwrap();
     let other = db
-        .ensure_configured_community(&format!("other-{}.example", Uuid::new_v4()))
+        .ensure_configured_community(Scope::Fleet, &format!("other-{}.example", Uuid::new_v4()))
         .await
         .unwrap()
         .id;
-    db.ensure_user(other, bob.public_key().as_bytes())
+    db.ensure_user(Scope::Home(other), bob.public_key().as_bytes())
         .await
         .unwrap();
     // An exact match in another community must not preserve the leaf here.
@@ -378,7 +378,7 @@ async fn blocked_batch_output_does_not_hold_community_writers() {
 async fn ownership_change_after_planning_preserves_agent_content() {
     let (db, c, ch, alice, bob) = setup().await;
     let agent = Keys::generate();
-    db.ensure_user(c, agent.public_key().as_bytes())
+    db.ensure_user(Scope::Home(c), agent.public_key().as_bytes())
         .await
         .unwrap();
     sqlx::query("UPDATE users SET agent_owner_pubkey=$2 WHERE community_id=$1 AND pubkey=$3")
@@ -444,14 +444,14 @@ async fn ownership_change_after_planning_preserves_agent_content() {
 async fn conflicting_community_ownership_is_reported_and_preserved() {
     let (db, c, ch, alice, bob) = setup().await;
     let other = db
-        .ensure_configured_community(&format!("other-{}.example", Uuid::new_v4()))
+        .ensure_configured_community(Scope::Fleet, &format!("other-{}.example", Uuid::new_v4()))
         .await
         .unwrap()
         .id;
     let agent = Keys::generate();
     for community in [c, other] {
         for key in [&alice, &bob, &agent] {
-            db.ensure_user(community, key.public_key().as_bytes())
+            db.ensure_user(Scope::Home(community), key.public_key().as_bytes())
                 .await
                 .unwrap();
         }

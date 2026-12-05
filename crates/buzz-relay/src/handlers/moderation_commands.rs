@@ -56,6 +56,7 @@
 //! direct-processing dispatch) for 9040–9044 belong to L3 (Perci):
 //! coordinate, don't edit ingest.rs.
 
+use buzz_db::Scope;
 use std::sync::Arc;
 
 use buzz_core::kind::{
@@ -105,7 +106,7 @@ pub async fn handle_moderation_command(
     // tenant-scoped restriction before any command can lift or mutate it.
     let restriction = state
         .db
-        .moderation_restriction_state(tenant.community(), &actor)
+        .moderation_restriction_state(Scope::Home(tenant.community()), &actor)
         .await
         .map_err(|e| {
             IngestError::ban(
@@ -192,7 +193,7 @@ async fn handle_ban(
     state
         .db
         .ban_community_member(
-            tenant.community(),
+            Scope::Home(tenant.community()),
             &target,
             actor,
             reason.as_deref(),
@@ -280,7 +281,7 @@ async fn handle_unban(
 
     let lifted = state
         .db
-        .unban_community_member(tenant.community(), &target, actor)
+        .unban_community_member(Scope::Home(tenant.community()), &target, actor)
         .await
         .map_err(|e| error(format!("database error: {e}")))?;
     if !lifted {
@@ -321,7 +322,7 @@ async fn handle_timeout(
     state
         .db
         .timeout_community_member(
-            tenant.community(),
+            Scope::Home(tenant.community()),
             &target,
             actor,
             muted_until,
@@ -387,7 +388,7 @@ async fn handle_untimeout(
 
     let cleared = state
         .db
-        .untimeout_community_member(tenant.community(), &target, actor)
+        .untimeout_community_member(Scope::Home(tenant.community()), &target, actor)
         .await
         .map_err(|e| error(format!("database error: {e}")))?;
     if !cleared {
@@ -455,7 +456,7 @@ pub(crate) async fn handle_resolve(
     // the signed 1984 event id (pinned contract); look the row up by it.
     let report = state
         .db
-        .get_moderation_report_by_event(tenant.community(), &report_event_id)
+        .get_moderation_report_by_event(Scope::Home(tenant.community()), &report_event_id)
         .await
         .map_err(|e| error(format!("database error: {e}")))?
         .ok_or_else(|| invalid("report not found in this community"))?;
@@ -536,7 +537,7 @@ async fn insert_audit(
     state
         .db
         .insert_moderation_action(
-            tenant.community(),
+            Scope::Home(tenant.community()),
             NewAction {
                 actor_pubkey: actor,
                 action,

@@ -1952,7 +1952,13 @@ fn production_event_writer_source_files() -> Vec<std::path::PathBuf> {
         .expect("crate lives under crates/");
     let mut files = Vec::new();
     for entry in std::fs::read_dir(crates_root).expect("read crates directory") {
-        let src = entry.expect("read crates entry").path().join("src");
+        let crate_dir = entry.expect("read crates entry").path();
+        // The migration lint matches SQL keywords as text and never writes to
+        // a database: it has no SQLx dependency (`just sqlx-boundary-check`).
+        if crate_dir.ends_with("buzz-migration-lint") {
+            continue;
+        }
+        let src = crate_dir.join("src");
         if src.is_dir() {
             collect_production_rs_files(&src, &mut files);
         }

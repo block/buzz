@@ -21,7 +21,7 @@ use uuid::Uuid;
 use buzz_core::kind::*;
 use buzz_core::tenant::{CommunityId, TenantContext};
 use buzz_datastore_tracing::datastore_span;
-use buzz_db::dm::{DmGrowth, MAX_DM_PEOPLE};
+use buzz_db::dm::{DmGrowMode, DmGrowth, MAX_DM_PEOPLE};
 use buzz_db::workflow::{ApprovalStatus, RunStatus};
 use buzz_db::{DbError, Scope};
 use buzz_workflow::executor::TriggerContext;
@@ -51,7 +51,7 @@ pub async fn handle_command(
     let pubkey_bytes = auth.pubkey().to_bytes().to_vec();
     match state
         .db
-        .ensure_user(tenant.community(), &pubkey_bytes)
+        .ensure_user(Scope::Home(tenant.community()), &pubkey_bytes)
         .await
     {
         Ok(true) => {
@@ -488,6 +488,10 @@ enum History {
     /// relay needs no choice, and refuse with [`NEEDS_HISTORY_CHOICE`] when
     /// people would join a DM of two or more people.
     Ask,
+    /// `["history", "agents"]` (kind:41011 only): agents alone join this DM in
+    /// place, with its history; an add that would bring anyone else in, here
+    /// or in another DM, is refused with [`ONLY_AGENTS_JOIN`].
+    Agents,
 }
 
 fn history_tag(event: &Event, ask_allowed: bool) -> Result<History, IngestError> {
@@ -495,6 +499,7 @@ fn history_tag(event: &Event, ask_allowed: bool) -> Result<History, IngestError>
         None => Ok(History::Untagged),
         Some("include") => Ok(History::Include),
         Some("ask") if ask_allowed => Ok(History::Ask),
+        Some("agents") if ask_allowed => Ok(History::Agents),
         Some(other) => Err(IngestError::Rejected(format!(
             "invalid: history must be \"include\", got \"{other}\""
         ))),
@@ -506,6 +511,11 @@ fn history_tag(event: &Event, ask_allowed: bool) -> Result<History, IngestError>
 /// history and send the add again tagged `include`, or untagged. Clients
 /// match this exact text.
 const NEEDS_HISTORY_CHOICE: &str = "needs-choice: history";
+
+/// Why an add tagged `["history", "agents"]` was refused: someone it names
+/// is not an agent, so it could not join this DM in place. Nothing changed.
+/// Clients match this exact text.
+const ONLY_AGENTS_JOIN: &str = "invalid: only agents join this DM in place";
 
 /// Why the relay's moderation DM cannot take anyone else.
 const MODERATION_DM_REFUSAL: &str = "invalid: this DM cannot be changed";
@@ -523,7 +533,7 @@ async fn dm_agents(
 ) -> Result<HashMap<Vec<u8>, (String, Vec<u8>)>, IngestError> {
     let policies = state
         .db
-        .get_agent_channel_policies(tenant.community(), pubkeys)
+        .get_agent_channel_policies(Scope::Home(tenant.community()), pubkeys)
         .await
         .map_err(|e| IngestError::Internal(format!("error: agent lookup: {e}")))?;
     Ok(policies
@@ -689,15 +699,18 @@ async fn grow_with_agents(
             actor,
             &refs,
             &policy,
-            false,
+            DmGrowMode::Include,
         )
         .await
         .map_err(dm_write_error)?
     {
         DmGrowth::Grown { added } => Ok(added),
-        DmGrowth::Existing(_) | DmGrowth::PeopleStartNewDm | DmGrowth::NeedsChoice => Err(
-            IngestError::Internal("error: adding agents changed the DM's people".into()),
-        ),
+        DmGrowth::Existing(_)
+        | DmGrowth::PeopleStartNewDm
+        | DmGrowth::NeedsChoice
+        | DmGrowth::NotAllAgents => Err(IngestError::Internal(
+            "error: adding agents changed the DM's people".into(),
+        )),
     }
 }
 
@@ -714,8 +727,10 @@ async fn grow_with_agents(
 /// have joined) or makes one, and adds no one to an existing DM. With
 /// `["history", "ask"]`, the relay adds agents alone and people to a DM of at
 /// most one person as with `include`, and refuses people joining any other
-/// DM with [`NEEDS_HISTORY_CHOICE`], changing nothing. An agent cannot send
-/// either tag.
+/// DM with [`NEEDS_HISTORY_CHOICE`], changing nothing. With
+/// `["history", "agents"]`, agents alone join this DM in place, and an add
+/// naming anyone else is refused with [`ONLY_AGENTS_JOIN`], changing nothing,
+/// so the add never lands in another DM. An agent cannot send any of them.
 async fn handle_dm_add_member(
     tenant: &TenantContext,
     state: &Arc<AppState>,
@@ -823,7 +838,11 @@ async fn handle_dm_add_member(
                     &self_bytes,
                     &addition_refs,
                     &policy,
-                    history == History::Ask,
+                    match history {
+                        History::Ask => DmGrowMode::Ask,
+                        History::Agents => DmGrowMode::AgentsOnly,
+                        _ => DmGrowMode::Include,
+                    },
                 )
                 .await
                 .map_err(dm_write_error)?,
@@ -832,6 +851,9 @@ async fn handle_dm_add_member(
         None
     };
     let (target, was_created, added, moved_elsewhere, participants) = match growth {
+        Some(DmGrowth::NotAllAgents) => {
+            return Err(IngestError::Rejected(ONLY_AGENTS_JOIN.into()));
+        }
         // Dropping `tx` uncommitted forgets this command, so the add can be
         // sent again with the caller's choice.
         Some(DmGrowth::NeedsChoice) => {
@@ -1062,7 +1084,11 @@ async fn handle_workflow_def(
     let mut definition_json: serde_json::Value = serde_json::from_str(&definition_json_str)
         .map_err(|e| IngestError::Internal(format!("error: json parse of definition: {e}")))?;
 
-    let existing_workflow = match state.db.get_workflow(tenant.community(), workflow_id).await {
+    let existing_workflow = match state
+        .db
+        .get_workflow(Scope::Community(tenant.community()), workflow_id)
+        .await
+    {
         Ok(workflow) => {
             if workflow.owner_pubkey != self_bytes || workflow.channel_id != Some(channel_id) {
                 return Err(IngestError::Rejected(
@@ -1138,9 +1164,8 @@ async fn handle_workflow_def(
     state
         .db
         .upsert_workflow(
-            community_id,
+            Scope::Channel(community_id, channel_id),
             workflow_id,
-            Some(channel_id),
             &self_bytes,
             &workflow_name,
             &definition_json_final,
@@ -1207,7 +1232,7 @@ async fn handle_workflow_trigger(
     let community_id = tenant.community();
     let workflow = state
         .db
-        .get_workflow(community_id, workflow_id)
+        .get_workflow(Scope::Community(community_id), workflow_id)
         .await
         .map_err(|_| IngestError::Rejected(WORKFLOW_NOT_FOUND.into()))?;
 
@@ -1285,7 +1310,7 @@ async fn handle_workflow_trigger(
     let run_id = state
         .db
         .create_workflow_run(
-            community_id,
+            workflow.scope(),
             workflow_id,
             Some(&event_id_bytes),
             trigger_ctx_json.as_ref(),
@@ -1311,7 +1336,7 @@ async fn handle_workflow_trigger(
                 tracing::error!("workflow_trigger: failed to parse definition: {e}");
                 if let Err(db_err) = db
                     .update_workflow_run(
-                        community_id,
+                        Scope::Community(community_id),
                         run_id,
                         RunStatus::Failed,
                         0,
@@ -1410,7 +1435,7 @@ async fn handle_approval_grant(
     // 2. Look up the approval record
     let approval = state
         .db
-        .get_approval_by_stored_hash(tenant.community(), &token_hash)
+        .get_approval_by_stored_hash(Scope::Community(tenant.community()), &token_hash)
         .await
         .map_err(|_| IngestError::Rejected("invalid: approval not found".into()))?;
 
@@ -1452,7 +1477,7 @@ async fn handle_approval_grant(
     let updated = state
         .db
         .update_approval_by_stored_hash(
-            tenant.community(),
+            Scope::Community(tenant.community()),
             &token_hash,
             ApprovalStatus::Granted,
             Some(&self_bytes),
@@ -1521,7 +1546,7 @@ async fn handle_approval_deny(
     // 2. Look up the approval record
     let approval = state
         .db
-        .get_approval_by_stored_hash(tenant.community(), &token_hash)
+        .get_approval_by_stored_hash(Scope::Community(tenant.community()), &token_hash)
         .await
         .map_err(|_| IngestError::Rejected("invalid: approval not found".into()))?;
 
@@ -1563,7 +1588,7 @@ async fn handle_approval_deny(
     let updated = state
         .db
         .update_approval_by_stored_hash(
-            tenant.community(),
+            Scope::Community(tenant.community()),
             &token_hash,
             ApprovalStatus::Denied,
             Some(&self_bytes),
@@ -1590,7 +1615,10 @@ async fn handle_approval_deny(
     let db = state.db.clone();
 
     tokio::spawn(async move {
-        let run = match db.get_workflow_run(community_id, run_id).await {
+        let run = match db
+            .get_workflow_run(Scope::Community(community_id), run_id)
+            .await
+        {
             Ok(r) => r,
             Err(e) => {
                 tracing::error!("approval_deny: failed to fetch run {run_id}: {e}");
@@ -1609,7 +1637,7 @@ async fn handle_approval_deny(
         let cancel_msg = format!("workflow cancelled: approval denied by {pubkey_hex}");
         if let Err(e) = db
             .update_workflow_run(
-                community_id,
+                Scope::Community(community_id),
                 run_id,
                 RunStatus::Cancelled,
                 run.current_step,
@@ -1648,7 +1676,10 @@ pub(crate) async fn resume_workflow_after_approval(
     workflow_id: Uuid,
     resume_index: usize,
 ) {
-    let run = match db.get_workflow_run(community_id, run_id).await {
+    let run = match db
+        .get_workflow_run(Scope::Community(community_id), run_id)
+        .await
+    {
         Ok(r) => r,
         Err(e) => {
             tracing::error!("resume_workflow: failed to fetch run {run_id}: {e}");
@@ -1665,7 +1696,10 @@ pub(crate) async fn resume_workflow_after_approval(
         return;
     }
 
-    let workflow = match db.get_workflow(community_id, workflow_id).await {
+    let workflow = match db
+        .get_workflow(Scope::Community(community_id), workflow_id)
+        .await
+    {
         Ok(w) => w,
         Err(e) => {
             tracing::error!("resume_workflow: failed to fetch workflow {workflow_id}: {e}");
@@ -1680,7 +1714,7 @@ pub(crate) async fn resume_workflow_after_approval(
             tracing::error!("resume_workflow: failed to parse workflow definition: {e}");
             if let Err(db_err) = db
                 .update_workflow_run(
-                    community_id,
+                    workflow.scope(),
                     run_id,
                     RunStatus::Failed,
                     run.current_step,
@@ -1756,7 +1790,7 @@ mod postgres_tests {
         }
         let host = format!("workflow-cas-{}.example", Uuid::new_v4().simple());
         let community = db
-            .ensure_configured_community(&host)
+            .ensure_configured_community(Scope::Fleet, &host)
             .await
             .expect("create workflow persistence test community")
             .id;

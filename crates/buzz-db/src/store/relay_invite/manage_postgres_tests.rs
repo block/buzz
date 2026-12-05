@@ -7,6 +7,7 @@ use crate::relay_members::{
     add_relay_member, remove_relay_member, transfer_ownership, update_relay_member_role,
 };
 use crate::test_support::ScratchDb;
+use crate::Scope;
 
 async fn add_member(pool: &PgPool, community: CommunityId, pubkey: &str, role: &str) {
     add_relay_member(
@@ -552,7 +553,11 @@ async fn revoke_is_refused_while_the_community_is_quiescing() {
     db.migrate().await.unwrap();
     let pool = db.pool.clone();
     let host = format!("invite-revoke-fence-{}.example", Uuid::new_v4().simple());
-    let community = db.ensure_configured_community(&host).await.unwrap().id;
+    let community = db
+        .ensure_configured_community(Scope::Fleet, &host)
+        .await
+        .unwrap()
+        .id;
     let admin = hex::encode([6; 32]);
     add_member(&pool, community, &admin, "admin").await;
     let invite = crate::test_support::mint_issued_invite(
@@ -631,7 +636,7 @@ async fn readers_accept_an_invite_without_expiry() {
         ScratchDb::migrated(&crate::test_support::database_url(), "invite_null_expiry").await;
     let host = format!("null-expiry-{}.example", Uuid::new_v4().simple());
     let community = crate::Db::from_pool(pool.clone())
-        .ensure_configured_community(&host)
+        .ensure_configured_community(Scope::Fleet, &host)
         .await
         .unwrap()
         .id;

@@ -3,6 +3,7 @@ mod postgres_tests {
     use crate::handlers::group_state_postgres_tests::{create_channel, edit_channel, http_auth};
     use crate::handlers::ingest::ingest_event;
     use crate::handlers::side_effects::auto_join_default_channels;
+    use buzz_db::Scope;
 
     // Cancel the real listing query only after PostgreSQL reports that it is
     // blocked by our table lock. No timer or production-only failure hook.
@@ -43,7 +44,7 @@ mod postgres_tests {
         let state = invite_test_state(&host).await.expect("isolated Postgres");
         let community = state
             .db
-            .lookup_community_by_host(&host)
+            .lookup_community_by_host(Scope::Fleet, &host)
             .await
             .unwrap()
             .unwrap()
@@ -53,7 +54,7 @@ mod postgres_tests {
         let _ = state
             .db
             .add_relay_member(
-                community,
+                Scope::Home(community),
                 &owner.public_key().to_hex(),
                 "owner",
                 None,
@@ -84,7 +85,7 @@ mod postgres_tests {
         let _ = state
             .db
             .add_relay_member_with_default_channels(
-                community,
+                Scope::Home(community),
                 &member.public_key().to_hex(),
                 "member",
                 &member.public_key().to_hex(),
@@ -128,7 +129,7 @@ mod postgres_tests {
         let member_hex = member.public_key().to_hex();
         let pending = state
             .db
-            .pending_default_channel_join(community, &member_hex)
+            .pending_default_channel_join(Scope::Home(community), &member_hex)
             .await
             .unwrap()
             .unwrap();
@@ -162,7 +163,7 @@ mod postgres_tests {
         assert_eq!(
             state
                 .db
-                .pending_default_channel_join(community, &member_hex)
+                .pending_default_channel_join(Scope::Home(community), &member_hex)
                 .await
                 .unwrap()
                 .unwrap()
@@ -176,7 +177,7 @@ mod postgres_tests {
         );
         assert!(state
             .db
-            .pending_default_channel_join(community, &member_hex)
+            .pending_default_channel_join(Scope::Home(community), &member_hex)
             .await
             .unwrap()
             .is_none());
@@ -193,7 +194,7 @@ mod postgres_tests {
         let state = invite_test_state(&host).await.expect("test state");
         let community = state
             .db
-            .lookup_community_by_host(&host)
+            .lookup_community_by_host(Scope::Fleet, &host)
             .await
             .unwrap()
             .unwrap()
@@ -203,7 +204,7 @@ mod postgres_tests {
         let _ = state
             .db
             .add_relay_member(
-                community,
+                Scope::Home(community),
                 &owner.public_key().to_hex(),
                 "owner",
                 None,
@@ -273,12 +274,12 @@ mod postgres_tests {
             blocker.rollback().await.unwrap();
             assert!(state
                 .db
-                .is_relay_member(community, &member_hex)
+                .is_relay_member(Scope::Home(community), &member_hex)
                 .await
                 .unwrap());
             let pending = state
                 .db
-                .pending_default_channel_join(community, &member_hex)
+                .pending_default_channel_join(Scope::Home(community), &member_hex)
                 .await
                 .unwrap();
             assert!(
@@ -300,7 +301,7 @@ mod postgres_tests {
             );
             assert!(state
                 .db
-                .pending_default_channel_join(community, &member_hex)
+                .pending_default_channel_join(Scope::Home(community), &member_hex)
                 .await
                 .unwrap()
                 .is_none());
@@ -335,7 +336,7 @@ mod postgres_tests {
         let state = invite_test_state(&host).await.unwrap();
         let community = state
             .db
-            .lookup_community_by_host(&host)
+            .lookup_community_by_host(Scope::Fleet, &host)
             .await
             .unwrap()
             .unwrap()
@@ -347,7 +348,7 @@ mod postgres_tests {
             let _ = state
                 .db
                 .add_relay_member_with_default_channels(
-                    community,
+                    Scope::Home(community),
                     &keys.public_key().to_hex(),
                     role,
                     &owner.public_key().to_hex(),
@@ -365,7 +366,7 @@ mod postgres_tests {
         }
         let old = state
             .db
-            .pending_default_channel_join(community, &member_hex)
+            .pending_default_channel_join(Scope::Home(community), &member_hex)
             .await
             .unwrap()
             .unwrap()
@@ -397,13 +398,13 @@ mod postgres_tests {
 
         let _ = state
             .db
-            .remove_relay_member(community, &member_hex, &state.relay_keypair)
+            .remove_relay_member(Scope::Home(community), &member_hex, &state.relay_keypair)
             .await
             .unwrap();
         let _ = state
             .db
             .add_relay_member_with_default_channels(
-                community,
+                Scope::Home(community),
                 &member_hex,
                 "member",
                 &owner.public_key().to_hex(),
@@ -413,7 +414,7 @@ mod postgres_tests {
             .unwrap();
         let new = state
             .db
-            .pending_default_channel_join(community, &member_hex)
+            .pending_default_channel_join(Scope::Home(community), &member_hex)
             .await
             .unwrap()
             .unwrap()
@@ -435,13 +436,13 @@ mod postgres_tests {
             .is_none());
         state
             .db
-            .finish_default_channel_join(community, &member_hex, old)
+            .finish_default_channel_join(Scope::Home(community), &member_hex, old)
             .await
             .unwrap();
         assert_eq!(
             state
                 .db
-                .pending_default_channel_join(community, &member_hex)
+                .pending_default_channel_join(Scope::Home(community), &member_hex)
                 .await
                 .unwrap()
                 .unwrap()
@@ -465,7 +466,7 @@ mod postgres_tests {
         // original admin's permission rather than treating the retry as self-join.
         state
             .db
-            .ensure_user(community, &member.public_key().to_bytes())
+            .ensure_user(Scope::Home(community), &member.public_key().to_bytes())
             .await
             .unwrap();
         sqlx::query(
@@ -483,7 +484,7 @@ mod postgres_tests {
         );
         assert!(state
             .db
-            .pending_default_channel_join(community, &member_hex)
+            .pending_default_channel_join(Scope::Home(community), &member_hex)
             .await
             .unwrap()
             .is_none());

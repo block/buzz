@@ -144,7 +144,7 @@ mod postgres_tests {
         let host = format!("snapshot-{}.local", uuid::Uuid::new_v4().simple());
         let community = state
             .db
-            .ensure_configured_community(&host)
+            .ensure_configured_community(Scope::Fleet, &host)
             .await
             .unwrap()
             .id;
@@ -208,7 +208,7 @@ mod postgres_tests {
         state
             .db
             .add_relay_member(
-                community,
+                Scope::Home(community),
                 &key.public_key().to_hex(),
                 "member",
                 None,
@@ -252,7 +252,7 @@ mod postgres_tests {
         let other_host = format!("other-{}.local", uuid::Uuid::new_v4().simple());
         let other_community = state
             .db
-            .ensure_configured_community(&other_host)
+            .ensure_configured_community(Scope::Fleet, &other_host)
             .await
             .unwrap()
             .id;
