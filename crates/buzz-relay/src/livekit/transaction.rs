@@ -99,15 +99,8 @@ pub(super) async fn prepare(
             buzz_db::channel_members::is_member_in_transaction(membership.tx(), parent, actor)
                 .await
                 .map_err(|_| Error::unavailable())?;
-        let linked = buzz_db::event::huddle_started_link_exists_in_transaction(
-            membership.tx(),
-            parent,
-            huddle,
-            channel_created_by,
-        )
-        .await
-        .map_err(|_| Error::unavailable())?;
-        if !member || !linked {
+        // The link was checked above for this creator, under the parent's locks.
+        if !member || *channel_created_by != channel.created_by {
             return Err(denied());
         }
         if !buzz_db::channel_members::is_member_in_transaction(membership.tx(), huddle, actor)
