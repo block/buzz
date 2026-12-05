@@ -2542,9 +2542,25 @@ void main() {
     'websocket fallback folds live replies into an open thread without refetching',
     () async {
       final relaySession = _RecordingRelaySessionNotifier(
-        queryResults: [Exception('channel window unavailable'), <NostrEvent>[]],
+        queryResults: [
+          Exception('channel window unavailable'),
+          <NostrEvent>[],
+          Exception('transient thread query error'),
+          [
+            _event(
+              id: 'recovered-reply',
+              createdAt: 30,
+              extraTags: const [
+                ['e', threadIdOtherRoot, '', 'reply'],
+              ],
+            ),
+          ],
+        ],
       );
-      final container = _buildContainer(relaySession);
+      final container = ProviderContainer(
+        retry: (_, _) => null,
+        overrides: [relaySessionProvider.overrideWith(() => relaySession)],
+      );
       addTearDown(container.dispose);
 
       container.read(channelMessagesProvider(_channelId));
@@ -2584,6 +2600,45 @@ void main() {
         ['reply'],
       );
       expect(relaySession.operations, ['subscribe', 'query', 'fetch', 'query']);
+
+      // A thread whose first query failed with a transient error (no value)
+      // still self-heals when a live reply arrives.
+      const failedArgs = ThreadRepliesArgs(
+        channelId: _channelId,
+        rootId: threadIdOtherRoot,
+      );
+      final failedSub = container.listen(
+        threadRepliesWithLocalProvider(failedArgs),
+        (_, _) {},
+      );
+      addTearDown(failedSub.close);
+      await _pumpEventQueue();
+      expect(
+        container.read(threadRepliesProvider(failedArgs)).hasError,
+        isTrue,
+      );
+      expect(
+        container.read(threadRepliesProvider(failedArgs)).hasValue,
+        isFalse,
+      );
+      final opsBeforeLiveRecovery = relaySession.operations.length;
+      relaySession.emit(
+        _event(
+          id: 'recovered-reply',
+          createdAt: 30,
+          extraTags: const [
+            ['e', threadIdOtherRoot, '', 'reply'],
+          ],
+        ),
+      );
+      await _pumpEventQueue();
+      expect(relaySession.operations.length, opsBeforeLiveRecovery + 1);
+      expect(
+        (await container.read(
+          threadRepliesProvider(failedArgs).future,
+        )).map((event) => event.id),
+        ['recovered-reply'],
+      );
     },
   );
 

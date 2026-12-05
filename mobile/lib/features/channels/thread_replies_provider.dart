@@ -455,7 +455,7 @@ class ThreadLocalRepliesNotifier extends Notifier<List<NostrEvent>> {
   }
 
   void add(NostrEvent event) {
-    state = _mergeReplies(state, [event]);
+    state = mergeThreadEvents(state, [event]);
   }
 
   void remove(String eventId) {
@@ -498,14 +498,15 @@ class ThreadLiveRepliesNotifier extends Notifier<List<NostrEvent>> {
     var stateChanged = false;
     for (final event in incoming) {
       final previous = _entries[event.id];
-      if (previous == null || !identical(previous.event, event)) {
+      if (previous == null) {
+        _entries[event.id] = (event: event, epoch: stamp);
         stateChanged = true;
+      } else if (previous.epoch < stamp) {
+        _entries[event.id] = (event: previous.event, epoch: stamp);
       }
-      _entries[event.id] = (event: event, epoch: stamp);
     }
     if (!stateChanged) return;
-    state = [for (final entry in _entries.values) entry.event]
-      ..sort(compareThreadRepliesChronologically);
+    state = [for (final entry in _entries.values) entry.event];
   }
 
   /// Drops pre-refresh live replies superseded by a completed relay scan while
@@ -516,8 +517,7 @@ class ThreadLiveRepliesNotifier extends Notifier<List<NostrEvent>> {
     if (_entries.length == before) return;
     state = _entries.isEmpty
         ? const []
-        : ([for (final entry in _entries.values) entry.event]
-            ..sort(compareThreadRepliesChronologically));
+        : [for (final entry in _entries.values) entry.event];
   }
 
   /// Clears all folded live replies (for example on channel access denial).
@@ -533,14 +533,19 @@ final threadLiveRepliesProvider = NotifierProvider.autoDispose
       ThreadLiveRepliesNotifier.new,
     );
 
-/// Relay-backed replies merged with live replies folded while the thread is
-/// open and signed local replies still waiting for acknowledgement.
-///
-/// The relay query and live buffer are route-scoped, while the optimistic
-/// local overlay stays alive until confirmation so it can survive closing and
-/// reopening a thread.
-final threadRepliesWithLocalProvider = Provider.autoDispose
-    .family<AsyncValue<List<NostrEvent>>, ThreadRepliesArgs>((ref, args) {
+/// Unmerged thread reply sources watched by the thread view so the page can
+/// dedup and sort once across relay, live, local, saved, and channel events.
+typedef ThreadReplySources = ({
+  AsyncValue<List<NostrEvent>> relay,
+  List<NostrEvent> live,
+  List<NostrEvent> local,
+});
+
+/// Mounts the route-scoped live-reply buffer before the relay query starts and
+/// confirms optimistic local replies once authoritative relay history includes
+/// them, returning the raw reply sources without an intermediate merge/sort.
+final threadReplySourcesProvider = Provider.autoDispose
+    .family<ThreadReplySources, ThreadRepliesArgs>((ref, args) {
       // Mount the live-reply buffer before starting the initial relay fetch so
       // threadRepliesProvider captures its refresh watermark on first open too.
       final liveReplies = ref.watch(threadLiveRepliesProvider(args));
@@ -571,17 +576,31 @@ final threadRepliesWithLocalProvider = Provider.autoDispose
           });
         }
       }
-      if (localReplies.isEmpty &&
-          (liveReplies.isEmpty || authoritative == null)) {
-        return relayReplies;
+      return (relay: relayReplies, live: liveReplies, local: localReplies);
+    });
+
+/// Relay-backed replies merged with live replies folded while the thread is
+/// open and signed local replies still waiting for acknowledgement.
+///
+/// The relay query and live buffer are route-scoped, while the optimistic
+/// local overlay stays alive until confirmation so it can survive closing and
+/// reopening a thread.
+final threadRepliesWithLocalProvider = Provider.autoDispose
+    .family<AsyncValue<List<NostrEvent>>, ThreadRepliesArgs>((ref, args) {
+      final sources = ref.watch(threadReplySourcesProvider(args));
+      final authoritative = sources.relay.value;
+      if (sources.local.isEmpty &&
+          (sources.live.isEmpty || authoritative == null)) {
+        return sources.relay;
       }
       // This provider supplies display events; the original query remains
       // the source of loading/error status. Preserve its retained value when
       // merging live and optimistic replies during a failed refresh or retry.
       return AsyncData(
-        _mergeReplies(authoritative ?? const [], [
-          ...liveReplies,
-          ...localReplies,
+        mergeThreadEventLists([
+          authoritative ?? const <NostrEvent>[],
+          sources.live,
+          sources.local,
         ]),
       );
     });
@@ -595,15 +614,16 @@ final threadRepliesWithLocalProvider = Provider.autoDispose
 List<NostrEvent> mergeThreadEvents(
   Iterable<NostrEvent> first,
   Iterable<NostrEvent> second,
-) => _mergeReplies(first, second);
+) => mergeThreadEventLists([first, second]);
 
-List<NostrEvent> _mergeReplies(
-  Iterable<NostrEvent> first,
-  Iterable<NostrEvent> second,
-) {
+/// Union ordered event sources by id, later-source-wins, sorted once in
+/// chronological thread order.
+List<NostrEvent> mergeThreadEventLists(Iterable<Iterable<NostrEvent>> sources) {
   final byId = <String, NostrEvent>{};
-  for (final event in [...first, ...second]) {
-    byId[event.id] = event;
+  for (final source in sources) {
+    for (final event in source) {
+      byId[event.id] = event;
+    }
   }
   return byId.values.toList()..sort(compareThreadRepliesChronologically);
 }

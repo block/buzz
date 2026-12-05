@@ -7,6 +7,7 @@ import 'package:buzz/features/channels/channel_timeline_projection.dart';
 import 'package:buzz/features/channels/channels_provider.dart';
 import 'package:buzz/features/channels/compose_bar.dart';
 import 'package:buzz/features/channels/thread_detail_page.dart';
+import 'package:buzz/features/channels/thread_replies_provider.dart';
 import 'package:buzz/features/channels/timeline_message.dart';
 import 'package:buzz/shared/relay/relay.dart';
 import 'package:buzz/shared/theme/theme.dart';
@@ -606,15 +607,27 @@ void main() {
 
     // Tapping a cached row's thread footer reads the latest timeline snapshot
     // at tap time and opens the thread; live replies then fold directly into
-    // the open thread with zero additional relay queries.
+    // the open thread with zero additional relay queries and one publication
+    // per burst (zero for a replay).
     await tester.tap(find.text('14 replies'));
     await tester.pumpAndSettle();
     expect(find.byType(ThreadDetailPage), findsOneWidget);
 
+    final threadArgs = ThreadRepliesArgs(
+      channelId: _channelId,
+      rootId: threadRoot.id,
+    );
+    var liveReplyPublications = 0;
+    final liveReplySub = container.listen(
+      threadLiveRepliesProvider(threadArgs),
+      (_, _) => liveReplyPublications++,
+    );
+    addTearDown(liveReplySub.close);
+
     final queriesBeforeOpenThreadBurst = relay.queries.length;
     final reqsBeforeOpenThreadBurst = relay.reqs.length;
-    for (var i = 0; i < 6; i++) {
-      relay.deliver(
+    final openThreadBurstReplies = [
+      for (var i = 0; i < 6; i++)
         post(
           'open-thread-reply-$i',
           liveTs + i,
@@ -624,13 +637,35 @@ void main() {
             ['e', threadRoot.id, '', 'reply'],
           ],
         ),
-      );
+    ];
+    for (final reply in openThreadBurstReplies) {
+      relay.deliver(reply);
     }
     liveTs += 20;
     await tester.pump(const Duration(milliseconds: 20));
     await tester.pumpAndSettle();
 
     expect(find.text('open-thread-reply-5'), findsOneWidget);
+    expect(
+      liveReplyPublications,
+      1,
+      reason:
+          'six-reply live burst must publish threadLiveRepliesProvider once',
+    );
+
+    // Replaying the same six replies (as freshly deserialized copies, matching
+    // WebSocket replay) must not republish threadLiveRepliesProvider or query.
+    for (final reply in openThreadBurstReplies) {
+      relay.deliver(NostrEvent.fromJson(reply.toJson()));
+    }
+    await tester.pump(const Duration(milliseconds: 20));
+    await tester.pumpAndSettle();
+    expect(
+      liveReplyPublications,
+      1,
+      reason:
+          'replaying folded replies must not republish threadLiveRepliesProvider',
+    );
     expect(
       relay.queries.length,
       queriesBeforeOpenThreadBurst,
@@ -837,51 +872,109 @@ void main() {
       recordSeen();
     }
 
-    late double probeOffset;
-    late Map<Key, Widget> outboundRows;
-    var capturedProbe = false;
-    while (seenKeys.length < 430 &&
+    // 1. Scroll up past capacity (400) to ~450 unique rows, capturing a probe
+    // window around ~75 rows deep (still in cache at 450, right at the front
+    // of FIFO's eviction queue) and a midpoint window around ~250 rows deep.
+    late double nearProbeOffset;
+    late Map<Key, Widget> nearProbeRows;
+    var capturedNearProbe = false;
+    late double midProbeOffset;
+    late Map<Key, Widget> midProbeRows;
+    var capturedMidProbe = false;
+    while (seenKeys.length < 450 &&
         position.pixels < position.maxScrollExtent - 1) {
       await scrollStep(position.pixels + 500);
-      if (!capturedProbe && seenKeys.length >= 250) {
-        probeOffset = position.pixels;
-        outboundRows = mountedRows();
-        capturedProbe = true;
+      if (!capturedNearProbe && seenKeys.length >= 75) {
+        nearProbeOffset = position.pixels;
+        nearProbeRows = mountedRows();
+        capturedNearProbe = true;
+      }
+      if (!capturedMidProbe && seenKeys.length >= 250) {
+        midProbeOffset = position.pixels;
+        midProbeRows = mountedRows();
+        capturedMidProbe = true;
       }
     }
     expect(
-      capturedProbe,
+      capturedNearProbe && capturedMidProbe,
       isTrue,
-      reason: 'must capture midpoint rows during outbound scroll',
+      reason: 'must capture near (~75) and midpoint (~250) rows outbound',
     );
     expect(
       seenKeys.length,
-      greaterThan(400),
-      reason: 'outbound scroll must exceed the 400-row cache capacity',
+      greaterThan(440),
+      reason: 'outbound scroll must exceed 400 by >40 rows',
     );
 
-    // Scroll back to the midpoint offset in steps.
-    while (position.pixels > probeOffset + 1) {
-      final next = (position.pixels - 500).clamp(probeOffset, position.pixels);
+    // 2. Scroll back to midpoint (~250): catches wipe-at-400.
+    while (position.pixels > midProbeOffset + 1) {
+      final next = (position.pixels - 500).clamp(
+        midProbeOffset,
+        position.pixels,
+      );
       position.jumpTo(next);
       await tester.pump();
     }
-    final returnRows = mountedRows();
-    final revisited = outboundRows.keys.where(returnRows.containsKey).toList();
+    final midReturnRows = mountedRows();
+    final midRevisited = midProbeRows.keys
+        .where(midReturnRows.containsKey)
+        .toList();
     expect(
-      revisited.length,
+      midRevisited.length,
       greaterThanOrEqualTo(5),
       reason: 'return scroll must revisit the midpoint rows',
     );
-    final reused = revisited
-        .where((key) => identical(outboundRows[key], returnRows[key]))
+    final midReused = midRevisited
+        .where((key) => identical(midProbeRows[key], midReturnRows[key]))
         .length;
     expect(
-      reused,
-      greaterThanOrEqualTo((revisited.length * 3) ~/ 4),
+      midReused,
+      greaterThanOrEqualTo((midRevisited.length * 3) ~/ 4),
       reason:
           'LRU row cache must reuse midpoint rows after scrolling past 400 '
-          '(reused $reused/${revisited.length})',
+          '(reused $midReused/${midRevisited.length})',
+    );
+
+    // 3. Continue scrolling down through nearProbeOffset (~75) all the way to
+    // offset 0. Passing nearProbeOffset refreshes those rows to the MRU end in
+    // LRU while FIFO leaves them next to evict; reaching offset 0 re-inserts
+    // the ~50 previously-evicted newest rows, which evicts nearProbeRows under
+    // FIFO but evicts the distant ~400+ rows under LRU.
+    while (position.pixels > 1) {
+      final next = (position.pixels - 500).clamp(0.0, position.pixels);
+      position.jumpTo(next);
+      await tester.pump();
+    }
+
+    // 4. Scroll slightly back up to nearProbeOffset (~75): LRU retains the
+    // rows refreshed in step 3, whereas FIFO evicted them at offset 0.
+    while (position.pixels < nearProbeOffset - 1) {
+      final next = (position.pixels + 500).clamp(
+        position.pixels,
+        nearProbeOffset,
+      );
+      position.jumpTo(next);
+      await tester.pump();
+    }
+    final nearReturnRows = mountedRows();
+    final nearRevisited = nearProbeRows.keys
+        .where(nearReturnRows.containsKey)
+        .toList();
+    expect(
+      nearRevisited.length,
+      greaterThanOrEqualTo(5),
+      reason: 'return to nearProbeOffset must revisit the ~75-deep rows',
+    );
+    final nearReused = nearRevisited
+        .where((key) => identical(nearProbeRows[key], nearReturnRows[key]))
+        .length;
+    expect(
+      nearReused,
+      greaterThanOrEqualTo((nearRevisited.length * 3) ~/ 4),
+      reason:
+          'LRU recency refresh must retain ~75-deep rows across the offset-0 '
+          'eviction boundary where FIFO evicts them '
+          '(reused $nearReused/${nearRevisited.length})',
     );
   });
 }

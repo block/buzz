@@ -565,11 +565,24 @@ void main() {
       await container.pump();
       final queriesAfterOpen = session.queryCount;
 
-      // Folding a live reply updates combined replies with zero relay queries.
+      // Folding a live reply updates combined replies with zero relay queries,
+      // and replaying a freshly deserialized copy publishes zero times.
+      var livePublishes = 0;
+      final liveSub = container.listen(
+        threadLiveRepliesProvider(args),
+        (_, _) => livePublishes++,
+      );
+      addTearDown(liveSub.close);
       container.read(threadLiveRepliesProvider(args).notifier).fold([
         rLiveDeletedOffline,
       ]);
       await container.pump();
+      expect(livePublishes, 1);
+      container.read(threadLiveRepliesProvider(args).notifier).fold([
+        NostrEvent.fromJson(rLiveDeletedOffline.toJson()),
+      ]);
+      await container.pump();
+      expect(livePublishes, 1);
       expect(combined.read().requireValue.map((e) => e.id), [
         'r1',
         'r-live-deleted',

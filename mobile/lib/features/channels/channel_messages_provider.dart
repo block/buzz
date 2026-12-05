@@ -143,12 +143,20 @@ class ChannelMessagesNotifier extends Notifier<AsyncValue<List<NostrEvent>>>
       pruneSavedMessageTargets(ref, scope, channelId, targets, edited: edited);
 
   void _foldLiveThreadReplies(String root, List<NostrEvent> replies) {
-    final liveReplies = threadLiveRepliesProvider(
-      ThreadRepliesArgs(channelId: channelId, rootId: root),
-    );
-    if (ref.exists(liveReplies)) {
-      ref.read(liveReplies.notifier).fold(replies);
+    final args = ThreadRepliesArgs(channelId: channelId, rootId: root);
+    final liveReplies = threadLiveRepliesProvider(args);
+    if (!ref.exists(liveReplies)) return;
+    final relayReplies = threadRepliesProvider(args);
+    if (ref.exists(relayReplies)) {
+      final current = ref.read(relayReplies);
+      if (current.hasError && !current.hasValue) {
+        if (!isRelayChannelAccessDenied(current.error!)) {
+          ref.invalidate(relayReplies);
+        }
+        return;
+      }
     }
+    ref.read(liveReplies.notifier).fold(replies);
   }
 
   void _confirmLocalThreadReplies(String root, Set<String> ids) {
