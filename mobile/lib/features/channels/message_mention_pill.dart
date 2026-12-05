@@ -62,18 +62,26 @@ class MessageMentionPill extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final viewer = pubkey == null ? null : ref.watch(myPubkeyProvider);
+    final neutral =
+        context
+            .dependOnInheritedWidgetOfExactType<IdentityLinkChannel>()
+            ?.neutralMentionChips ??
+        false;
+    final viewer = pubkey == null || neutral
+        ? null
+        : ref.watch(myPubkeyProvider);
+    final coloredBubble = ownBubble && !neutral;
     final isSelf =
         viewer != null && pubkey?.toLowerCase() == viewer.toLowerCase();
     final chat = ChatColors.of(context);
     final ink = composer
         ? context.colors.primary
-        : ownBubble || isSelf
+        : coloredBubble || isSelf
         ? chat.foreground
         : context.colors.onSurface;
     final fill = composer
         ? context.colors.primary.withValues(alpha: 0.16)
-        : ownBubble
+        : coloredBubble
         ? chatCodeTint(chat.foreground, 0.18)
         : isSelf
         ? chat.outgoing
@@ -242,7 +250,10 @@ InlineSpan? identityMentionSpan(
 class IdentityLinkChannel extends InheritedWidget {
   final String channelId;
 
+  final bool neutralMentionChips;
+
   const IdentityLinkChannel({
+    this.neutralMentionChips = false,
     super.key,
     required this.channelId,
     required super.child,
@@ -254,7 +265,8 @@ class IdentityLinkChannel extends InheritedWidget {
 
   @override
   bool updateShouldNotify(IdentityLinkChannel oldWidget) =>
-      oldWidget.channelId != channelId;
+      oldWidget.channelId != channelId ||
+      oldWidget.neutralMentionChips != neutralMentionChips;
 }
 
 /// An identity link's pill. Under an [IdentityLinkChannel] it names its key

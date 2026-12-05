@@ -164,6 +164,8 @@ class ChannelsPage extends HookConsumerWidget {
     this.onInbox,
     this.communityInvitePageBuilder,
     this.communityAppearancePageBuilder,
+    this.communitySwitcherAction,
+    this.communityAvatarDestination,
     required this.onSettingsTransitionProgress,
     super.key,
   });
@@ -192,6 +194,13 @@ class ChannelsPage extends HookConsumerWidget {
 
   /// Builds the appearance destination opened from the community sheet.
   final WidgetBuilder? communityAppearancePageBuilder;
+
+  /// The workspace's Home menu can open the shared community switcher.
+  final ValueNotifier<VoidCallback?>? communitySwitcherAction;
+
+  /// The visible Home avatar to use for the community-switcher flight, read
+  /// when the flight starts so it follows the selected tab.
+  final GlobalKey? Function()? communityAvatarDestination;
 
   /// Reports Settings route progress so its foreground and Home's background
   /// render from the same timeline.
@@ -355,8 +364,10 @@ class ChannelsPage extends HookConsumerWidget {
             ? MatrixUtils.transformRect(header.getTransformTo(null), bounds)
             : null;
       }
-      final avatar = communityAvatarKey.currentContext?.findRenderObject();
-      return avatar is RenderBox
+      final avatar = (communityAvatarDestination?.call() ?? communityAvatarKey)
+          .currentContext
+          ?.findRenderObject();
+      return avatar is RenderBox && avatar.hasSize
           ? MatrixUtils.transformRect(
               avatar.getTransformTo(null),
               // The menu keeps a larger touch target around its 36dp avatar.
@@ -403,11 +414,12 @@ class ChannelsPage extends HookConsumerWidget {
         await WidgetsBinding.instance.endOfFrame;
         if (!context.mounted) return null;
         final ready =
-            ref.read(_communityContentReadyProvider).value == true &&
-            bodyReady.value &&
-            (messages ||
-                defaultTargetPlatform != TargetPlatform.iOS ||
-                nativeHeaderReady.value);
+            communityAvatarDestination?.call() != null ||
+            (ref.read(_communityContentReadyProvider).value == true &&
+                bodyReady.value &&
+                (messages ||
+                    defaultTargetPlatform != TargetPlatform.iOS ||
+                    nativeHeaderReady.value));
         final bounds = ready ? measureCommunityAvatar() : null;
         stableFrames = ready && bounds == previous ? stableFrames + 1 : 0;
         previous = bounds;
@@ -485,6 +497,11 @@ class ChannelsPage extends HookConsumerWidget {
         if (context.mounted) communityFlightActive.value = false;
       });
     }
+
+    useEffect(() {
+      communitySwitcherAction?.value = openCommunityGrid;
+      return null;
+    });
 
     final showImportedCommunities = ref.watch(communityGridLandingProvider);
     useEffect(() {

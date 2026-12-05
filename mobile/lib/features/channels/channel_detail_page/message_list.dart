@@ -11,6 +11,7 @@ class _MessageList extends HookConsumerWidget {
   final List<TimelineMessage> allMessages;
   final String? initialMessageId;
   final String? initialThreadRootId;
+  final bool focusComposer;
   final InitialThreadRouteBehavior initialThreadRouteBehavior;
   final Set<String> initialOrdinaryUnreadMessageIds;
   final String? initialOldestOrdinaryUnreadMessageId;
@@ -38,6 +39,7 @@ class _MessageList extends HookConsumerWidget {
     required this.stickyDateHeaderState,
     required this.allMessages,
     required this.initialMessageId,
+    this.focusComposer = false,
     required this.initialThreadRootId,
     required this.initialThreadRouteBehavior,
     required this.initialOrdinaryUnreadMessageIds,
@@ -63,9 +65,7 @@ class _MessageList extends HookConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final handoff = useAgentReplyHandoffs(channelId, inlineTyping, allMessages);
     final displayedTyping = handoff.typing;
-    final workingAgents = {
-      for (final agents in threadWorking.values) ...agents,
-    };
+    final workingAgents = {for (final ids in threadWorking.values) ...ids};
     final appView = View.of(context);
     final localSendAnimations = ref.watch(
       localMessageSendAnimationProvider(channelId),

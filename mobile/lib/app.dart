@@ -1,7 +1,6 @@
 import 'features/channels/text_outbox_provider.dart';
 import 'features/activity/activity_provider.dart';
 import 'features/channels/bestie_conversation.dart';
-import 'features/channels/default_agent_launcher.dart';
 import 'features/channels/quick_send_host.dart';
 import 'features/agents/agents_page.dart';
 
@@ -464,9 +463,6 @@ class App extends HookConsumerWidget {
             child: FailedClearNotice(
               child: HomePage(
                 onAgents: showAgents,
-                defaultAgentBuilder: (context) => DefaultAgentLauncher(
-                  onChooseAgent: () => showAgents(context, createOnOpen: true),
-                ),
                 openBestieConversation: openBestieConversation,
                 mePageBuilder: (_, chat, workspace) => MePage(
                   sliver: true,

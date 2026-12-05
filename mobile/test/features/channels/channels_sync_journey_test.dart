@@ -790,6 +790,10 @@ void main() {
         int catchUps() =>
             relay.queries.where((filters) => filters.any(isCatchUp)).length;
         expect(unread(), isEmpty);
+        final incomplete = container.listen(
+          unreadHistoryIncompleteProvider,
+          (_, _) {},
+        );
         final catchUpsBefore = catchUps();
         relay.failQuery(isCatchUp, body: '{"error":"query timed out"}');
         relay.drop();
@@ -805,9 +809,12 @@ void main() {
         ]);
         async.elapse(const Duration(seconds: 2));
         expect(catchUps(), catchUpsBefore + 1);
+        expect(incomplete.read(), isTrue);
         expect(unread(), isEmpty);
         async.elapse(const Duration(seconds: 15));
         expect(catchUps(), catchUpsBefore + 2);
+        expect(incomplete.read(), isFalse);
+        incomplete.close();
         expect(unread(), {_added});
         async.elapse(const Duration(minutes: 10));
         expect(catchUps(), catchUpsBefore + 2);

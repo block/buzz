@@ -1,5 +1,9 @@
 part of 'thread_detail_page.dart';
 
+const _landingHighlightDuration = Duration(seconds: 3);
+const _landingHighlightDelay = Duration(milliseconds: 50);
+const _landingHighlightTransitionDuration = Duration(milliseconds: 300);
+
 const _threadTailScrollTolerance = 0.5;
 
 // Keep the direct-position correction finite in case the viewport cannot

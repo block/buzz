@@ -1,9 +1,10 @@
+import '../../../helpers/widget_helpers.dart';
+
 import 'dart:async';
 
 import 'package:buzz/features/channels/channel_typing_provider.dart';
 import 'package:buzz/features/channels/me/solo_working_dots.dart';
 import 'package:buzz/shared/mentions/agent_identity_provider.dart';
-import 'package:buzz/features/channels/default_agent_launcher.dart';
 import 'package:buzz/features/agents/agents_page.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -359,9 +360,6 @@ void main() {
                   return HomePage(
                     onAgents: showAgents,
                     openBestieConversation: (_, _, _) async {},
-                    defaultAgentBuilder: (context) => DefaultAgentLauncher(
-                      onChooseAgent: () => showAgents(context),
-                    ),
                     settingsPageBuilder: (_) => const SizedBox(),
                     mePageBuilder: (_, action, workspace) => MePage(
                       sliver: true,
@@ -374,6 +372,7 @@ void main() {
             ),
           ),
         );
+        WidgetHelpers.selectMessagesTab(tester);
         await tester.pumpAndSettle();
         final container = ProviderScope.containerOf(
           tester.element(find.byType(HomePage)),

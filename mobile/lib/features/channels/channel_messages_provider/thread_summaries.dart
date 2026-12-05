@@ -3,7 +3,7 @@ part of '../channel_messages_provider.dart';
 /// Edit authority for thread summaries, read when a summary refreshes.
 mixin _SummaryEditAuthority on Notifier<AsyncValue<List<NostrEvent>>> {
   EditAuthority _summaryEditAuthority(List<NostrEvent> events) =>
-      readEditAuthority(ref, events);
+      readEditAuthority(ref.read, events);
 }
 
 extension _ThreadSummaryState on ChannelMessagesNotifier {

@@ -30,6 +30,9 @@ class ComposeBar extends HookConsumerWidget {
   /// Parent-owned if set; otherwise internally created and disposed.
   final FocusNode? focusNode;
 
+  /// Opens the composer when its conversation is presented for a reply.
+  final bool focusOnOpen;
+
   /// Receives a restorer which becomes a no-op after replacement/unmount.
   final ValueChanged<VoidCallback>? onFocusRestorerChanged;
 
@@ -62,6 +65,7 @@ class ComposeBar extends HookConsumerWidget {
     this.rootId,
     this.focusNode,
     this.onFocusRestorerChanged,
+    this.focusOnOpen = false,
     this.onFocusRequested,
     this.prefillScopeMessages,
     this.textStyle,
@@ -876,8 +880,8 @@ class ComposeBar extends HookConsumerWidget {
       androidImeTransitionStarted: androidImeTransitionStarted,
       androidImeFallbackTimer: androidImeFallbackTimer,
     );
-
     _useComposerFocusRestorer(
+      focusOnOpen: focusOnOpen,
       onChanged: onFocusRestorerChanged,
       isExpanded: isComposerExpanded,
       focusNode: focusNode,

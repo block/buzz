@@ -14,6 +14,8 @@ class SkeletonShimmer extends HookWidget {
   Widget build(BuildContext context) {
     final animation = useAnimationController(duration: _shimmerDuration);
     final reducedMotion = MediaQuery.disableAnimationsOf(context);
+    // A hidden tab's skeleton holds still too.
+    final enabled = this.enabled && Visibility.of(context);
     final colors = context.colors;
     final baseColor = colors.primary.withValues(alpha: _skeletonOpacity);
     final highlightColor = colors.primary.withValues(

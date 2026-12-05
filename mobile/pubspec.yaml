@@ -90,6 +90,10 @@ flutter:
     - shaders/toast_island.frag
     - shaders/onboarding_wordmark.frag
   assets:
+    - ios/Runner/Assets.xcassets/tabler-message-circle-filled.imageset/icon.svg
+    - ios/Runner/Assets.xcassets/tabler-home-filled.imageset/icon.svg
+    - assets/images/inbox-meditation.webp
+    - assets/images/inbox-meditation-still.webp
     - assets/images/welcome-bee.svg
     - assets/images/buzz-icon.png
     - assets/images/shell-gradient.png

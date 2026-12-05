@@ -84,18 +84,25 @@ void _showFlutterEmojiPicker({
   VoidCallback? onDismiss,
   bool nativeEmojiOnly = false,
 }) {
+  ModalRoute<dynamic>? pickerRoute;
   showBuzzModalBottomSheet<void>(
     context: context,
     isScrollControlled: true,
     showCloseButton: false,
-    builder: (sheetContext) => EmojiPickerSheet(
-      nativeEmojiOnly: nativeEmojiOnly,
-      onSelect: (emoji) {
-        Navigator.of(sheetContext).pop();
-        onSelect(emoji);
-      },
-    ),
-  ).whenComplete(onDismiss ?? () {});
+    builder: (sheetContext) {
+      pickerRoute = ModalRoute.of(sheetContext);
+      return EmojiPickerSheet(
+        nativeEmojiOnly: nativeEmojiOnly,
+        onSelect: (emoji) {
+          Navigator.of(sheetContext).pop();
+          onSelect(emoji);
+        },
+      );
+    },
+  ).whenComplete(() async {
+    await pickerRoute?.completed;
+    onDismiss?.call();
+  });
 }
 
 class EmojiPickerSheet extends HookConsumerWidget {

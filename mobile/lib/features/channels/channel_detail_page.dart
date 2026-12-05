@@ -210,6 +210,7 @@ class _ResolvedChannelDetailPage extends HookConsumerWidget {
   final String? initialAssistant;
   final String? initialMessageId;
   final String? initialThreadRootId;
+  final bool focusComposer;
   final bool targetsAwaitWindow;
 
   /// How the automatically opened initial thread affects the route stack.
@@ -223,6 +224,7 @@ class _ResolvedChannelDetailPage extends HookConsumerWidget {
     required this.placementKnown,
     this.initialAssistant,
     this.initialMessageId,
+    this.focusComposer = false,
     this.initialThreadRootId,
     this.targetsAwaitWindow = false,
     this.initialThreadRouteBehavior = InitialThreadRouteBehavior.push,
@@ -861,6 +863,8 @@ class _ResolvedChannelDetailPage extends HookConsumerWidget {
       ValueChanged<String>? onEditChanged,
       VoidCallback? removeEmptyEdit,
     ]) => ComposeBar(
+      focusOnOpen:
+          focusComposer && (personalChat || initialThreadRootId == null),
       onMissingRecipient:
           editText == null && personalChat && assistant.selected == null
           ? () async => await assistant.openPicker?.call()
@@ -1067,6 +1071,7 @@ class _ResolvedChannelDetailPage extends HookConsumerWidget {
                           data: (events) {
                             return _MessageList(
                               welcomeAgent: welcomeAgent,
+                              focusComposer: focusComposer,
                               notifier: ref.watch(messagesProvider.notifier),
                               relayHistoryReady: timeline.relayHistoryReady,
                               inlineTyping:
