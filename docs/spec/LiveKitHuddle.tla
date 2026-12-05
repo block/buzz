@@ -124,7 +124,7 @@ FaultNames ==
      "agent-publishes-side", "agent-hears-main", "empty-room", "no-revocation",
      "single-remove", "sweep-main-only", "webhook-authority", "no-deadline",
      "side-agent-unbound", "renew-unchecked", "sweep-no-main-reread",
-     "sweep-no-side-reread", "sweep-parallel-rereads", "timeout-publishes"}
+     "sweep-no-side-reread", "sweep-parallel-rereads", "timeout-publishes", "skip-timeout-reconcile"}
 
 ASSUME Owner \in [Agents -> Humans]
 ASSUME InitAuth \in [Keys -> SUBSET Communities]
@@ -725,4 +725,41 @@ TimeoutGrantSafety ==
     snapshot.operation # "none" =>
         /\ snapshot.publish = (Pub(p.adm, p.room) /\ ~Restricted(p, snapshot.observed))
         /\ snapshot.subscribe = Sub(p.adm, p.room)
+
+-----------------------------------------------------------------------------
+\* A restore decided during a lift can land after a new timeout and a pass
+\* that already saw the seat muted. Keep authority and the timeout stable
+\* after reinstatement. A later successful pass corrects the permission.
+LateRestoreInit ==
+    /\ Init
+    /\ snapshot = [stage |-> "lifted", publish |-> FALSE]
+
+PlanRestore ==
+    /\ snapshot.stage = "lifted"
+    /\ snapshot' = [snapshot EXCEPT !.stage = "restore-planned"]
+
+ObserveNewTimeout ==
+    /\ snapshot.stage = "restore-planned"
+    /\ ~snapshot.publish
+    /\ snapshot' = [snapshot EXCEPT !.stage = "new-timeout-observed"]
+
+ApplyLateRestore ==
+    /\ snapshot.stage = "new-timeout-observed"
+    /\ snapshot' = [snapshot EXCEPT !.stage = "restore-applied", !.publish = TRUE]
+
+ReconcileTimeout ==
+    /\ snapshot.stage = "restore-applied"
+    /\ ~Fault("skip-timeout-reconcile")
+    /\ snapshot' = [snapshot EXCEPT !.stage = "reconciled", !.publish = FALSE]
+
+LateRestoreNext ==
+    PlanRestore \/ ObserveNewTimeout \/ ApplyLateRestore \/ ReconcileTimeout
+
+LateRestoreSpec ==
+    /\ LateRestoreInit
+    /\ [][LateRestoreNext /\ UNCHANGED vars]_snapshotVars
+    /\ WF_snapshotVars(ReconcileTimeout /\ UNCHANGED vars)
+
+NoLateRestore == ~snapshot.publish
+ConvergesAfterRestore == (snapshot.stage = "restore-applied") ~> ~snapshot.publish
 =============================================================================

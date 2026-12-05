@@ -126,11 +126,16 @@ Every request carries a fresh NIP-98 proof bound to the body's hash; a retry
 is a new request with a new proof, never a replay of the old one.
 
 `renew` re-runs `decide` against the current request's proof. On success it
-sets `buzz.deadline` (and `buzz.fi`) with `UpdateParticipant`, attributes
-only (no permission change, so no revocation side effect,
-`roomservice.go:345`), on its validated main and eligible dependent seats:
-its own side seats and, for an agent, owner seats in its side room. Each
-included dependent must pass `main_seat` and `side_decision` during that decision.
+sets `buzz.deadline` (and `buzz.fi`) with `UpdateParticipant` on its
+validated main and eligible dependent seats. An ordinary lease extension
+changes only attributes and has no permission revocation side effect.
+An active timeout can also reduce the caller's publishing permissions.
+Clients must handle loss of publishing permission and may need to republish
+after the sweep restores it.
+
+Renewal can update the caller's own side seats and, for an agent, owner seats
+in its side room. Each included dependent must pass `main_seat` and
+`side_decision` during that decision.
 The plan freezes this set; application does not rediscover or add dependents.
 A seat invalidated after the decision can receive that already-decided update,
 but a new decision cannot include it while it remains invalid.
@@ -226,6 +231,21 @@ and requests revocation of older tokens when updating permission. The protected
 `buzz.timeout.mic` attribute lets the sweep restore a microphone it suppressed
 once the timeout expires or is lifted. Publishing tracks may need to be
 republished by the client.
+
+For a human main seat that reconnects, the timeout still applies. While the
+timeout remains active, a later sweep restores listen-only access once it
+observes the participant and LiveKit confirms the permission update. The
+pinned server's permission-update revocation uses a credential-age comparison
+with 60 seconds of clock leeway ([permission update][lk-timeout-update],
+[token validation][lk-timeout-validation]).
+
+[lk-timeout-update]: https://github.com/livekit/livekit/blob/6fd3a33e0c4844f49e5c8ff748c0ac756e880799/pkg/service/roomservice.go#L345-L348
+[lk-timeout-validation]: https://github.com/livekit/livekit/blob/6fd3a33e0c4844f49e5c8ff748c0ac756e880799/pkg/service/auth.go#L140-L155
+
+A removal may act on any fresh read; a raise requires one snapshot of
+everything that authorizes it. If a delayed restore takes effect after a
+new timeout is observed, a later successful sweep reapplies the active
+timeout and disables the microphone again.
 
 ### Revocation
 
@@ -389,8 +409,10 @@ with signed JWTs and replay sweep and leave journeys through the independent
 checker. Table rejections at the mint boundary emit `refuse` with the actual
 inputs; deadline failures are not table rejections. Verified webhooks emit
 observations before lifecycle handling, including stale and room-only events.
-Renewals record their frozen decision inputs and permissions, followed by one
-update step per attempted call, including failures. Earlier HTTP admission
+Renewals record their frozen decision inputs and planned permissions, followed
+by one update step per attempted call, including failures. Sweep permission
+updates have no separate update step. The Keep records the participant's
+permissions after a successful permission update. Earlier HTTP admission
 refusals are outside the table-refusal trace. This stream does not establish
 complete runtime conformance.
 
@@ -411,7 +433,7 @@ proposal). Steps (schema 3):
 | `leave` | `request`, `room` (main), `identity`, `rooms` (this huddle's side rooms seen) |
 | `remove` | `cause` (pass or leave), `room`, `identity`, `revoke_ts_s`; successful calls only |
 | `renew` | `request`, `room` (main), `identity`, `seats` (each `room`, `identity`, `decision`, `seat`, `deadline_s`) |
-| `update` | `request` (its renew), `room`, `identity`, `deadline_s`; every `UpdateParticipant`, traced before it is sent |
+| `update` | `request` (its renew), `room`, `identity`, `deadline_s`; each renewal `UpdateParticipant`, recorded before sending |
 | `webhook` | `event`, `identity?`, `room?`; an observation only, never cited by another step |
 
 Replay proves, strictly by the end of the trace:
@@ -454,7 +476,7 @@ Bad fixtures for each live beside the existing ones.
 
 | Layer | What | Where |
 |---|---|---|
-| Design | TLA+ model: `MintAuthorized`, `CommunitySeparation`, `SidePublishOwnerOnly`, `AgentDeafInMain`, `Eviction`, `Retirement`, and the focused `TimeoutGrantSafety` check. Seeded faults and the coverage checks `NeverRejoinAfterRemove` and `RenewBeforeDeadline` | `docs/spec/LiveKitHuddle.tla`. Run `docs/spec/check.sh` for the full suite or pass exact names such as `livekit-timeout`. |
+| Design | TLA+ model: `MintAuthorized`, `CommunitySeparation`, `SidePublishOwnerOnly`, `AgentDeafInMain`, `Eviction`, `Retirement`, and the focused timeout checks for grant safety and convergence after a delayed restore. Seeded faults and coverage traces for late restore, rejoin after removal, and renewal before the deadline | `docs/spec/LiveKitHuddle.tla`. Run `docs/spec/check.sh` for the full suite or pass exact names such as `livekit-timeout`. |
 | Policy | Verus proves `decide` meets the model's rules; Cargo compiles the same body | `crates/buzz-huddle-gate`, `just verify-huddle-gate` |
 | Runtime | Traces replayed by the independent checker; CI fails on an illegal step | `crates/buzz-conformance` |
 | System | Live e2e against the pinned livekit-server; each gate runs its failing control first | `crates/buzz-test-client/tests/e2e_livekit.rs` |
@@ -532,7 +554,8 @@ have no shared write fence.
 - Media can flow between a Buzz authority change and the RoomService
   effect. Removing a seat closes existing media. Applying a timeout disables
   its microphone once the permission update succeeds. The focused timeout
-  model checks policy at a successful decision and abstracts this interval.
+  grant check groups decision and effect. A separate coverage trace models
+  the delayed restore and checks that a later successful sweep corrects it.
 - A LiveKit server whose clock is more than 60 s off the relay's: every
   removal then fails loudly, and the sweep keeps retrying.
 - RoomService removal cannot fence its deciding reads. An exact main seat

@@ -137,6 +137,7 @@ livekit() {
   case "$expect" in
     pass) ;;
     # TypeOK stays: fairness over Minted is sound only while it holds.
+    ConvergesAfterRestore) echo "PROPERTY $expect" >>"$cfg" ;;
     Eviction | Retirement) printf 'INVARIANT TypeOK\nPROPERTY %s\n' "$expect" >>"$cfg" ;;
     *) echo "INVARIANT $expect" >>"$cfg" ;;
   esac
@@ -238,6 +239,7 @@ MISSING_MAIN='s/SnapshotStartsMissing = FALSE/SnapshotStartsMissing = TRUE/'
 SNAPSHOT_RECOVERY='s/^SPECIFICATION Spec$/SPECIFICATION SnapshotRecoverySpec/; s/^PROPERTY .*$/PROPERTY RecoversAfterCutoff/'
 SNAPSHOT_SAFETY='s/^INVARIANT Safety$/INVARIANT SnapshotSafety/'
 TIMEOUT='s/^SPECIFICATION Spec$/SPECIFICATION TimeoutSpec/; s/^INVARIANT Safety$/INVARIANT TimeoutGrantSafety/'
+LATE_RESTORE='s/^SPECIFICATION Spec$/SPECIFICATION LateRestoreSpec/; /^INVARIANT /d; s/^PROPERTY .*$/PROPERTY ConvergesAfterRestore/'
 
 echo
 echo "LiveKit huddles as specified (must satisfy every property)"
@@ -250,6 +252,7 @@ livekit livekit-sweep-renew    pass "$SNAPSHOTS" "$SAFETY_ONLY" "$SNAPSHOT_SAFET
 livekit livekit-sweep-join     pass "$SNAPSHOTS" "$SAFETY_ONLY" "$SNAPSHOT_SAFETY" "$MISSING_MAIN"
 livekit livekit-sweep-recovery pass "$SNAPSHOT_RECOVERY" "$SNAPSHOT_SAFETY"
 livekit livekit-timeout        pass "$TIMEOUT" "$SAFETY_ONLY"
+livekit livekit-timeout-reconcile pass "$LATE_RESTORE"
 
 echo
 echo "LiveKit seeded design errors (each must violate the property named)"
@@ -276,10 +279,12 @@ livekit livekit-sweep-stale-join  NoMissingMainRemoval "$SNAPSHOTS" "$(fault swe
 livekit livekit-sweep-stale-expiry NoStaleSideExpiryDenial "$SNAPSHOTS" "$(fault sweep-no-side-reread)"
 livekit livekit-sweep-parallel NoFreshRenewalSkewRemoval "$SNAPSHOTS" "$(fault sweep-parallel-rereads)"
 livekit livekit-timeout-publishes TimeoutGrantSafety "$TIMEOUT" "$(fault timeout-publishes)"
+livekit livekit-timeout-no-reconcile ConvergesAfterRestore "$LATE_RESTORE" "$(fault skip-timeout-reconcile)"
 
 echo
 echo "LiveKit coverage (the races must be reachable)"
 livekit livekit-sweep-main-unfenced NoMainRenewalAfterRecheckRemoval "$MAIN_SWEEP"
+livekit livekit-timeout-late-restore NoLateRestore "$LATE_RESTORE"
 livekit livekit-rejoin-race        NeverRejoinAfterRemove "$ONE_COMMUNITY" "$HISTORY"
 livekit livekit-late-renew         RenewBeforeDeadline  "$ONE_COMMUNITY" "$ONE_HUMAN" "$LEAVES"
 livekit livekit-sweep-unfenced    NoRemovalAfterMainRegisters "$SNAPSHOTS"
