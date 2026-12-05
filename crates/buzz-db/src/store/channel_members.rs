@@ -431,6 +431,8 @@ pub struct HuddleChannelAuthority {
     pub linked: bool,
     /// `(channel, pubkey, active role)` for every channel and key.
     pub roles: Vec<(Uuid, Vec<u8>, Option<String>)>,
+    /// Each key's effective ban and timeout, in `keys` order.
+    pub restrictions: Vec<crate::moderation::RestrictionState>,
 }
 
 const HUDDLE_AUTHORITY_BEGIN: &str = "BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY";
@@ -481,11 +483,18 @@ async fn read_huddle_channel_authority(
         #[cfg(test)]
         huddle_read_hook::after_channel(community_id).await;
     }
+    // Last, so a pause after the channels shows restrictions share their snapshot.
+    let mut restrictions = Vec::with_capacity(keys.len());
+    for key in keys {
+        restrictions
+            .push(crate::moderation::restriction_state_on(&mut tx, community_id, key).await?);
+    }
     tx.rollback().await?;
     Ok(HuddleChannelAuthority {
         channels,
         linked,
         roles,
+        restrictions,
     })
 }
 
@@ -3397,8 +3406,19 @@ mod postgres_tests {
                 .await
         });
         arrived.await.unwrap();
-        // One commit moves the actor from the huddle to the parent.
+        // One commit moves the actor from the huddle to the parent and times
+        // them out.
         let mut tx = pool.begin().await.unwrap();
+        sqlx::query(
+            "INSERT INTO community_bans (community_id,pubkey,muted_until,actor_pubkey) \
+             VALUES ($1,$2,NOW() + interval '5 minutes',$3)",
+        )
+        .bind(community.as_uuid())
+        .bind(&actor)
+        .bind(&creator)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
         sqlx::query(
             "DELETE FROM channel_members WHERE community_id=$1 AND channel_id=$2 AND pubkey=$3",
         )
@@ -3424,6 +3444,10 @@ mod postgres_tests {
 
         let read = read.await.unwrap().unwrap();
         assert!(read.linked);
+        assert_eq!(
+            read.restrictions[0].muted_until, None,
+            "the timeout came from after the huddle's snapshot"
+        );
         let role = |channel| {
             read.roles
                 .iter()

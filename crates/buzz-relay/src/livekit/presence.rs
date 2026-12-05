@@ -247,7 +247,6 @@ async fn check(
             return Err(ControlError::Denied);
         }
     }
-    let mut timed_out = false;
     for key in std::iter::once(actor).chain(owner) {
         let token_owner = if key == actor && (state.config.allow_nip_oa_auth || fi_owner) {
             owner.and_then(|key| nostr::PublicKey::from_slice(&key).ok())
@@ -269,17 +268,10 @@ async fn check(
         ) {
             return Err(ControlError::Denied);
         }
-        let restriction = state
-            .db
-            .moderation_restriction_state(Scope::Home(community), &key)
-            .await
-            .map_err(|_| ControlError::Unavailable)?;
-        if restriction.banned {
-            return Err(ControlError::Denied);
-        }
-        timed_out |= restriction.active_timeout(chrono::Utc::now()).is_some();
     }
-    if !channels(
+    #[cfg(test)]
+    crate::nip_fi_test_hooks::before_huddle_presence_read(community).await;
+    let timed_out = channels(
         state,
         community,
         huddle,
@@ -291,9 +283,8 @@ async fn check(
     .map_err(|error| match error {
         buzz_db::DbError::ChannelNotFound(_) => ControlError::Denied,
         _ => ControlError::Unavailable,
-    })? {
-        return Err(ControlError::Denied);
-    }
+    })?
+    .ok_or(ControlError::Denied)?;
     if seat.deadline.min(seat.agent_deadline) > chrono::Utc::now().timestamp() as u64 {
         Ok(timed_out)
     } else {
@@ -301,9 +292,10 @@ async fn check(
     }
 }
 
-/// The channel rules [`super::transaction::prepare`] enforces under locks,
-/// judged from one lock-free snapshot: presence never commits, so it leaves
-/// channel writers unblocked, but its reads must still agree with each other.
+/// The moderation and channel rules [`super::transaction::prepare`] and the
+/// HTTP admission enforce under locks, judged from one lock-free snapshot:
+/// presence never commits, so it leaves writers unblocked, but its reads must
+/// still agree with each other. `Some(timed_out)` keeps the seat; `None` denies.
 async fn channels(
     state: &AppState,
     community: buzz_core::CommunityId,
@@ -311,7 +303,7 @@ async fn channels(
     parent: Uuid,
     actor: &[u8; 32],
     owner: Option<&[u8; 32]>,
-) -> buzz_db::Result<bool> {
+) -> buzz_db::Result<Option<bool>> {
     let keys: Vec<&[u8]> = std::iter::once(actor)
         .chain(owner)
         .map(|key| key.as_slice())
@@ -320,8 +312,16 @@ async fn channels(
         .db
         .huddle_channel_authority(Scope::Channel(community, huddle), parent, &keys)
         .await?;
+    if read.restrictions.iter().any(|r| r.banned) {
+        return Ok(None);
+    }
+    let now = chrono::Utc::now();
+    let timed_out = read
+        .restrictions
+        .iter()
+        .any(|r| r.active_timeout(now).is_some());
     let shaped = read.channels[0].ttl_seconds.is_some() != (parent == huddle);
-    Ok(shaped
+    Ok((shaped
         && read.linked
         && read.channels.iter().all(|channel| {
             channel.archived_at.is_none()
@@ -337,6 +337,7 @@ async fn channels(
                         ),
                     })
         }))
+    .then_some(timed_out))
 }
 
 #[cfg(test)]

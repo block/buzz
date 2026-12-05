@@ -682,7 +682,7 @@ pub async fn restriction_state_in_transaction(
     restriction_state_on(tx.conn(), community, pubkey).await
 }
 
-async fn restriction_state_on(
+pub(crate) async fn restriction_state_on(
     connection: &mut sqlx::PgConnection,
     community: CommunityId,
     pubkey: &[u8],
