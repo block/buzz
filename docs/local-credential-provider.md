@@ -286,9 +286,18 @@ when fresh: `created_at` within 60 seconds of the provider's clock.
 | `27235` NIP-98 HTTP auth | Exactly one `u` tag whose origin is a bound relay's origin (`wss`→`https`, `ws`→`http`), and exactly one `method` tag |
 | `24242` Blossom auth | Exactly one `server` tag equal to a bound relay's host, a `t` tag of `upload` or `get`, and an `expiration` no later than `created_at + 60` |
 
-A NIP-98 event for any other origin is denied. This rules out using the desktop
-to sign in to other services, including a NIP-FA adapter: a caller using the
-provider gets NIP-FI evidence from `federated_identity` and never mints its own.
+A NIP-98 event for any other origin is denied by default. A desktop operator
+may explicitly configure a set of trusted external HTTPS origins. For one of
+those origins only, the provider may sign a fresh event with empty content and
+exactly four two-element tags: `u`, `method` (`POST`), `payload` (lowercase
+SHA-256 of the exact request body), and `nonce` (a random 32-byte lowercase hex
+value). The URL must not contain user information, query, or fragment. The
+setting must be embedded in a signed desktop build, never supplied by a caller's
+request or inherited environment. The service is responsible for verifying the
+event, target, body hash, timestamp and nonce, and for authorizing the identity.
+Signing a request does not grant access. This exception is not a blind signing
+API and is disabled unless an operator configures trusted origins. A caller
+still gets NIP-FI evidence from `federated_identity` rather than minting its own.
 
 ### Ordinary content
 
