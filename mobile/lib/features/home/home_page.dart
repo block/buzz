@@ -137,6 +137,7 @@ class HomePage extends HookConsumerWidget {
         expandHome || wide || conversations.selectedId == null;
     final phoneNavigation = strip == null && !wide && showWorkspaceNavigation;
     final homeCommunityAvatar = useMemoized(GlobalKey.new);
+    final messagesLayout = useRef<(double, double, EdgeInsets)?>(null);
     // Read by the memoized Messages page, which a tab switch doesn't rebuild.
     final homeShown = useRef(homeSelected)..value = homeSelected;
     final communitySwitcher = useValueNotifier<VoidCallback?>(null);
@@ -438,7 +439,41 @@ class HomePage extends HookConsumerWidget {
     final destinations = IndexedStack(
       index: homeSelected ? 1 : 0,
       children: [
-        PauseWhenCovered(enabled: !homeSelected, child: messages),
+        PauseWhenCovered(
+          enabled: !homeSelected,
+          // Hidden behind expanded Home, Messages keeps its split width and
+          // rail insets instead of laying out again at the window's.
+          child: LayoutBuilder(
+            builder: (context, constraints) {
+              final media = MediaQuery.sizeOf(context).width;
+              final pane = DuoToolbarScope.maybeOf(context);
+              final insets = pane?.contentInsets ?? EdgeInsets.zero;
+              if (!expandHome) {
+                messagesLayout.value = (constraints.maxWidth, media, insets);
+              }
+              final (width, mediaWidth, heldInsets) =
+                  messagesLayout.value ?? (constraints.maxWidth, media, insets);
+              return OverflowBox(
+                alignment: Alignment.centerLeft,
+                minWidth: width,
+                maxWidth: width,
+                child: MediaQueryOverride(
+                  transform: (media) =>
+                      media.copyWith(size: Size(mediaWidth, media.size.height)),
+                  child: pane == null
+                      ? messages
+                      : DuoToolbarScope(
+                          strip: pane.strip,
+                          active: pane.active,
+                          contentInsets: heldInsets,
+                          leadingSlots: pane.leadingSlots,
+                          child: messages,
+                        ),
+                ),
+              );
+            },
+          ),
+        ),
         if (!ios && strip != null && !wide)
           const SizedBox.shrink()
         else
@@ -475,7 +510,6 @@ class HomePage extends HookConsumerWidget {
       },
     );
     final workspace = DuoWorkspaceScaffold(
-      navigationOverflow: 100,
       navigationBuilder: (context, placement) => _NativeControlsGate(
         builder: (railContext, visible) {
           if (!hasRail ||

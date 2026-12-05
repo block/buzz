@@ -1,3 +1,4 @@
+import 'package:buzz/shared/widgets/adaptive_conversation_pane.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_hooks/flutter_hooks.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
@@ -36,6 +37,8 @@ bool isOpenChannelShown(Route<Object?> route, NavigatorState top) {
     final navigator = shown.navigator;
     if (navigator == top) return true;
     if (navigator == null) return false;
+    // A pane hidden behind expanded Home keeps its routes current.
+    if (!ConversationPaneScope.readActive(navigator.context)) return false;
     shown = ModalRoute.of(navigator.context);
   }
   return false;
