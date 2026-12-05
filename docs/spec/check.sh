@@ -279,6 +279,7 @@ livekit livekit-sweep-stale-join  NoMissingMainRemoval "$SNAPSHOTS" "$(fault swe
 livekit livekit-sweep-stale-expiry NoStaleSideExpiryDenial "$SNAPSHOTS" "$(fault sweep-no-side-reread)"
 livekit livekit-sweep-parallel NoFreshRenewalSkewRemoval "$SNAPSHOTS" "$(fault sweep-parallel-rereads)"
 livekit livekit-timeout-publishes TimeoutGrantSafety "$TIMEOUT" "$(fault timeout-publishes)"
+livekit livekit-timeout-renew-restores TimeoutGrantSafety "$TIMEOUT" "$(fault renew-restores)"
 livekit livekit-timeout-no-reconcile ConvergesAfterRestore "$LATE_RESTORE" "$(fault skip-timeout-reconcile)"
 
 echo

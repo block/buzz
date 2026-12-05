@@ -124,7 +124,8 @@ FaultNames ==
      "agent-publishes-side", "agent-hears-main", "empty-room", "no-revocation",
      "single-remove", "sweep-main-only", "webhook-authority", "no-deadline",
      "side-agent-unbound", "renew-unchecked", "sweep-no-main-reread",
-     "sweep-no-side-reread", "sweep-parallel-rereads", "timeout-publishes", "skip-timeout-reconcile"}
+     "sweep-no-side-reread", "sweep-parallel-rereads", "timeout-publishes",
+     "renew-restores", "skip-timeout-reconcile"}
 
 ASSUME Owner \in [Agents -> Humans]
 ASSUME InitAuth \in [Keys -> SUBSET Communities]
@@ -680,7 +681,8 @@ RecoversAfterCutoff ==
 -----------------------------------------------------------------------------
 \* A valid seat can lose publishing authority without losing its admission.
 \* This checks the permission at each successful decision. It abstracts the
-\* read and permission update as one step and does not bound enforcement lag
+\* read and permission update as one step. Renewal can narrow the microphone
+\* grant, while sweep can restore it. This does not bound enforcement lag
 \* or model admission from a token already past LiveKit's revocation check.
 TimeoutSeats == {Seat(i, RoomName(i[2], Main)) : i \in Adm}
     \cup {Seat(a, RoomName(a[2], a)) : a \in Agents \X Communities}
@@ -697,7 +699,8 @@ TimeoutInit ==
     /\ Init
     /\ \E p \in TimeoutSeats :
        snapshot = [seat |-> p, restrictions |-> {}, observed |-> {},
-                  operation |-> "none", publish |-> FALSE, subscribe |-> FALSE]
+                  operation |-> "none", priorPublish |-> FALSE,
+                  publish |-> FALSE, subscribe |-> FALSE]
 
 ChangeTimeout(k, c) ==
     LET entry == <<k, c>> IN
@@ -710,8 +713,10 @@ DecideTimeout(operation) ==
        IN snapshot' = [snapshot EXCEPT
             !.observed = snapshot.restrictions,
             !.operation = operation,
+            !.priorPublish = snapshot.publish,
             !.publish = Pub(p.adm, p.room)
-                /\ (~Restricted(p, snapshot.restrictions) \/ Fault("timeout-publishes")),
+                /\ (~Restricted(p, snapshot.restrictions) \/ Fault("timeout-publishes"))
+                /\ (operation # "renew" \/ snapshot.publish \/ Fault("renew-restores")),
             !.subscribe = Sub(p.adm, p.room)]
 
 TimeoutNext ==
@@ -723,7 +728,8 @@ TimeoutSpec == TimeoutInit /\ [][TimeoutNext /\ UNCHANGED vars]_snapshotVars
 TimeoutGrantSafety ==
     LET p == snapshot.seat IN
     snapshot.operation # "none" =>
-        /\ snapshot.publish = (Pub(p.adm, p.room) /\ ~Restricted(p, snapshot.observed))
+        /\ snapshot.publish = (Pub(p.adm, p.room) /\ ~Restricted(p, snapshot.observed)
+                               /\ (snapshot.operation # "renew" \/ snapshot.priorPublish))
         /\ snapshot.subscribe = Sub(p.adm, p.room)
 
 -----------------------------------------------------------------------------
