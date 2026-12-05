@@ -17,17 +17,9 @@ impl Control {
                 huddle: huddle.as_u128(),
             },
         );
-        let rooms = self
-            .rooms
-            .list_rooms(vec![name.clone()])
-            .await
-            .map_err(|_| ControlError::Unavailable)?;
-        let Some(room) = rooms.into_iter().find(|room| room.name == name) else {
+        let Some(sid) = self.room_sid(&name).await? else {
             return Ok(None);
         };
-        if room.sid.is_empty() {
-            return Err(ControlError::Unavailable);
-        }
         let participants = self
             .rooms
             .list_participants(&name)
@@ -42,11 +34,31 @@ impl Control {
             )
             .await
             {
-                Ok(Some(_)) => return Ok(Some(room.sid)),
+                // The listing names a room, not a generation: report the SID
+                // only if that room was not replaced around the listing.
+                Ok(Some(_)) => {
+                    return match self.room_sid(&name).await? {
+                        Some(current) if current == sid => Ok(Some(sid)),
+                        Some(_) => Err(ControlError::Unavailable),
+                        None => Ok(None),
+                    }
+                }
                 Ok(None) | Err(ControlError::Denied) => {}
                 Err(error) => return Err(error),
             }
         }
         Ok(None)
+    }
+
+    async fn room_sid(&self, name: &str) -> Result<Option<String>, ControlError> {
+        let rooms = self
+            .rooms
+            .list_rooms(vec![name.to_owned()])
+            .await
+            .map_err(|_| ControlError::Unavailable)?;
+        match rooms.into_iter().find(|room| room.name == name) {
+            Some(room) if room.sid.is_empty() => Err(ControlError::Unavailable),
+            room => Ok(room.map(|room| room.sid)),
+        }
     }
 }

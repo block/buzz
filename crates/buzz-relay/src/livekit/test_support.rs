@@ -23,6 +23,10 @@ pub(super) struct Mock {
     /// One-shot: after a current (not stale) listing of this room, replace
     /// every room with these, as a renewal landing right after that read.
     pub change_after_list: Arc<Mutex<Option<Rooms>>>,
+    /// Room SIDs that differ from the default `RM_{name}`: a recreated room.
+    pub sids: Arc<Mutex<HashMap<String, String>>>,
+    /// One-shot: after listing this room, recreate it under a new SID.
+    pub replace_after_list: Arc<Mutex<Option<String>>>,
     pub fail_removals: Arc<Mutex<HashSet<(String, String)>>>,
     pub fail_updates: Arc<Mutex<HashSet<(String, String)>>>,
     pub server: tokio::task::JoinHandle<()>,
@@ -60,6 +64,11 @@ impl Mock {
         let stale = stale_lists.clone();
         let change_after_list = Arc::new(Mutex::new(None::<Rooms>));
         let change = change_after_list.clone();
+        let sids = Arc::new(Mutex::new(HashMap::<String, String>::new()));
+        let room_sids = sids.clone();
+        let replaced_sids = sids.clone();
+        let replace_after_list = Arc::new(Mutex::new(None::<String>));
+        let replace = replace_after_list.clone();
         let fail_rooms = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let room_failure = fail_rooms.clone();
         let fail_removals = Arc::new(Mutex::new(HashSet::<(String, String)>::new()));
@@ -84,13 +93,17 @@ impl Mock {
                         "/twirp/livekit.RoomService/ListRooms",
                         post(move || {
                             let fail = room_failure.load(std::sync::atomic::Ordering::Relaxed);
+                            let sids = room_sids.lock().unwrap();
                             let rooms = listed
                                 .lock()
                                 .unwrap()
                                 .keys()
                                 .map(|name| livekit_protocol::Room {
                                     name: name.clone(),
-                                    sid: format!("RM_{name}"),
+                                    sid: sids
+                                        .get(name)
+                                        .cloned()
+                                        .unwrap_or_else(|| format!("RM_{name}")),
                                     ..Default::default()
                                 })
                                 .collect();
@@ -119,6 +132,14 @@ impl Mock {
                                 let mut change = change.lock().unwrap();
                                 if change.as_ref().is_some_and(|(room, _)| *room == req.room) {
                                     *rooms = change.take().unwrap().1;
+                                }
+                                let mut replace = replace.lock().unwrap();
+                                if replace.as_deref() == Some(req.room.as_str()) {
+                                    replace.take();
+                                    replaced_sids
+                                        .lock()
+                                        .unwrap()
+                                        .insert(req.room.clone(), format!("RM_{}_next", req.room));
                                 }
                                 listed
                             });
@@ -271,6 +292,8 @@ impl Mock {
             fail_lists,
             stale_lists,
             change_after_list,
+            sids,
+            replace_after_list,
             fail_rooms,
             fail_probes,
             server,
