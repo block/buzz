@@ -104,4 +104,19 @@ pub(super) async fn query_presence(
     let expired = query(state, community, parent, child, creator).await;
     assert_eq!(expired, vec![json!(["EOSE", "liveness"])]);
     mock.rooms.lock().unwrap().insert(room.into(), original);
+    // A room recreated between the SID read and the listing must not report
+    // the replaced generation for the replacement's seats.
+    *mock.replace_after_list.lock().unwrap() = Some(room.into());
+    let replaced = query(state, community, parent, child, creator).await;
+    assert!(
+        replaced
+            .iter()
+            .any(|f| f[0] == "CLOSED" && f[2] == "error: liveness unavailable"),
+        "a replaced room must not report its old generation: {replaced:?}"
+    );
+    let stable = query(state, community, parent, child, creator).await;
+    let event: nostr::Event = serde_json::from_value(stable[0][2].clone()).unwrap();
+    let content: Value = serde_json::from_str(&event.content).unwrap();
+    assert_eq!(content["generation"], format!("RM_{room}_next"));
+    mock.sids.lock().unwrap().clear();
 }
