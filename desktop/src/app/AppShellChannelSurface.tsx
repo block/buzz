@@ -1,6 +1,5 @@
 import type * as React from "react";
 import * as BuzzTheme from "@/app/BuzzThemeSurfaces";
-import { HuddleStartingView } from "@/features/huddle";
 import { MainInsetProvider } from "@/shared/layout/MainInsetContext";
 import { chromeCssVarDefaults } from "@/shared/layout/chromeLayout";
 import { cn } from "@/shared/lib/cn";
@@ -9,8 +8,6 @@ import { SidebarInset, useSidebar } from "@/shared/ui/sidebar";
 type AppShellChannelSurfaceProps = {
   children: React.ReactNode;
   hasCommunityRail: boolean;
-  isHuddleRoom: boolean;
-  isHuddleRoomStarting: boolean;
   mainInsetRef: React.RefObject<HTMLElement | null>;
   terminal?: React.ReactNode;
 };
@@ -18,14 +15,11 @@ type AppShellChannelSurfaceProps = {
 export function AppShellChannelSurface({
   children,
   hasCommunityRail,
-  isHuddleRoom,
-  isHuddleRoomStarting,
   mainInsetRef,
   terminal,
 }: AppShellChannelSurfaceProps) {
   const { isMobile, openMobile, state: sidebarState } = useSidebar();
   const hasCollapsedSidebarGutter =
-    !isHuddleRoom &&
     !hasCommunityRail &&
     (isMobile ? !openMobile : sidebarState === "collapsed");
 
@@ -35,11 +29,9 @@ export function AppShellChannelSurface({
         ref={mainInsetRef}
         className={cn(
           "isolate z-0 min-h-0 min-w-0 overflow-hidden",
-          isHuddleRoom ? "bg-background" : "bg-sidebar",
+          "bg-sidebar",
           hasCollapsedSidebarGutter && "pl-2",
         )}
-        data-buzz-content-surface={isHuddleRoom ? true : undefined}
-        data-buzz-content-unframed={isHuddleRoom ? true : undefined}
         data-buzz-glass-inset
         data-buzz-shadow-viewport
         style={chromeCssVarDefaults as React.CSSProperties}
@@ -50,8 +42,8 @@ export function AppShellChannelSurface({
             data-collapsed-content-gutter
           />
         ) : null}
-        <BuzzTheme.ContentSurface terminal={terminal} unframed={isHuddleRoom}>
-          {isHuddleRoomStarting ? <HuddleStartingView /> : children}
+        <BuzzTheme.ContentSurface terminal={terminal}>
+          {children}
         </BuzzTheme.ContentSurface>
       </SidebarInset>
     </MainInsetProvider>
