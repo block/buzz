@@ -238,6 +238,7 @@ observes the participant and LiveKit confirms the permission update. The
 pinned server's permission-update revocation uses a credential-age comparison
 with 60 seconds of clock leeway ([permission update][lk-timeout-update],
 [token validation][lk-timeout-validation]).
+A reconnecting participant may briefly retain an earlier publishing permission.
 
 [lk-timeout-update]: https://github.com/livekit/livekit/blob/6fd3a33e0c4844f49e5c8ff748c0ac756e880799/pkg/service/roomservice.go#L345-L348
 [lk-timeout-validation]: https://github.com/livekit/livekit/blob/6fd3a33e0c4844f49e5c8ff748c0ac756e880799/pkg/service/auth.go#L140-L155
