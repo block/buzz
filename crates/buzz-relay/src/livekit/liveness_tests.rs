@@ -14,7 +14,7 @@ async fn query(
 ) -> Vec<Value> {
     let host = state
         .db
-        .lookup_community_host(community)
+        .lookup_community_host(buzz_db::Scope::Fleet, community)
         .await
         .unwrap()
         .unwrap();

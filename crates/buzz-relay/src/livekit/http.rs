@@ -17,6 +17,7 @@ use axum::{
     http::HeaderMap,
     response::Response,
 };
+use buzz_db::Scope;
 use buzz_huddle_gate::{Key, Party, Room};
 use chrono::Utc;
 use serde::Deserialize;
@@ -80,7 +81,7 @@ pub(crate) async fn handle(
     // by omitting its owner proof on an open relay or a direct membership path.
     let stored = state
         .db
-        .get_agent_channel_policy(principal.tenant.community(), &actor)
+        .get_agent_channel_policy(Scope::Home(principal.tenant.community()), &actor)
         .await
         .map_err(|_| Error::unavailable())?;
     if let Some((_, Some(stored_owner))) = stored {

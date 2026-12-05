@@ -54,13 +54,14 @@ Yes, it's another AI-adjacent developer tool. We're sorry. The difference is wha
 
 ## Where to find things
 
-Buzz's open-source code lives in two repositories. The desktop app has its own; the relay and the mobile client are here.
+Buzz's open-source code is split across the repositories below. The relay, NIP specifications, shared Rust crates and the `buzz` CLI are here.
 
 | Component | Home |
 |---|---|
-| Desktop app | [block/buzz-app](https://github.com/block/buzz-app) |
-| Mobile client (iOS + Android) | This repo, in [`mobile/`](mobile/) |
-| Relay | This repo, in [`crates/buzz-relay/`](crates/buzz-relay/) |
+| Relay, shared crates, `buzz` CLI | This repo ([block/buzz](https://github.com/block/buzz)); the relay is in [`crates/buzz-relay/`](crates/buzz-relay/) |
+| Desktop and web app | [block/buzz-app](https://github.com/block/buzz-app) |
+| Mobile client (iOS + Android) | [block/buzz-mobile](https://github.com/block/buzz-mobile) |
+| Public plugin directory | [block/buzz-plugins](https://github.com/block/buzz-plugins) |
 
 ---
 
@@ -146,13 +147,13 @@ See **Quick start** below — this is the developer / self-host path.
 
 ### I want to work on the mobile app
 
-The Flutter client is in [`mobile/`](mobile/). See [mobile/README.md](mobile/README.md) for setup and run instructions.
+The Flutter client is in [block/buzz-mobile](https://github.com/block/buzz-mobile). See its README for setup and run instructions.
 
 ---
 
 ## Quick start
 
-This stands up the relay locally. For the desktop app, see [block/buzz-app](https://github.com/block/buzz-app); for the mobile app, see [mobile/README.md](mobile/README.md).
+This stands up the relay locally. For the desktop app, see [block/buzz-app](https://github.com/block/buzz-app); for the mobile app, see [block/buzz-mobile](https://github.com/block/buzz-mobile).
 
 You'll need [Docker](https://docs.docker.com/get-docker/) and [Hermit](https://cashapp.github.io/hermit/) (or Rust 1.88+, Node 24+, pnpm 10+, `just`).
 
@@ -196,10 +197,6 @@ If you'd rather point buzz at a different bash-compatible shell, set `BUZZ_SHELL
 │                             Clients                                     │
 │  Human client         AI agent              CLI / scripts               │
 │  (desktop, mobile)    (Goose, Codex, ...)   (buzz-cli, agents)          │
-│       │               ┌──────────────┐               │                  │
-│       │               │  buzz-acp  │                 │                  │
-│       │               │  (ACP ↔ MCP) │               │                  │
-│       │               └──────┬───────┘               │                  │
 │       │                      │                       │                  │
 └───────┼──────────────────────┼───────────────────────┼──────────────────┘
         │ WebSocket            │ WS + REST             │ WS + REST
@@ -216,7 +213,7 @@ If you'd rather point buzz at a different bash-compatible shell, set `BUZZ_SHELL
  └──────────────┘
 ```
 
-A Rust workspace of focused crates. Single source of truth: the relay. The human clients are the desktop app in [block/buzz-app](https://github.com/block/buzz-app) and the mobile app in [`mobile/`](mobile/). See [ARCHITECTURE.md](ARCHITECTURE.md) for the full breakdown.
+A Rust workspace of focused crates. Single source of truth: the relay. The human clients are the desktop app in [block/buzz-app](https://github.com/block/buzz-app) and the mobile app in [block/buzz-mobile](https://github.com/block/buzz-mobile). See [ARCHITECTURE.md](ARCHITECTURE.md) for the full breakdown.
 
 <details>
 <summary><strong>Crate map</strong></summary>
@@ -225,7 +222,7 @@ A Rust workspace of focused crates. Single source of truth: the relay. The human
 
 **Services** — `buzz-db` (Postgres) · `buzz-auth` (NIP-42/98 Schnorr auth, rate limiting) · `buzz-pubsub` (Redis, presence, typing) · `buzz-search` (Postgres FTS) · `buzz-audit` (hash-chain log). Multi-community mode scopes tenant-observable rows, cache keys, search documents, workflow state, media metadata, git repo pointers, and audit chains by the host-derived community; shared infrastructure is an implementation detail, not a user-visible global workspace.
 
-**Agent surface** — `buzz-cli` (agent-first CLI, JSON in / JSON out) · `buzz-acp` (ACP harness for Goose/Codex/Claude Code) · `buzz-agent` (ACP agent — see [VISION_AGENT.md](VISION_AGENT.md)) · `buzz-dev-mcp` (shell + file-edit tools) · `buzz-workflow` (YAML automation) · `buzz-persona` (agent persona packs)
+**Agent surface** — `buzz-cli` (agent-first CLI, JSON in / JSON out) · `buzz-agent` (ACP agent — see [VISION_AGENT.md](VISION_AGENT.md)) · `buzz-dev-mcp` (shell + file-edit tools) · `buzz-workflow` (YAML automation) · `buzz-persona` (agent persona packs)
 
 **Git & pairing** — `git-sign-nostr` / `git-credential-nostr` (nostr-signed git) · `buzz-pair-relay` / `buzz-pairing-cli` (relay pairing)
 
@@ -257,7 +254,6 @@ All defaults work out of the box. Override via `.env`. Full reference in [`.env.
 ```bash
 just setup          # Docker, migrations, JS deps
 just relay          # Run the relay
-just mobile-dev     # Run the mobile app in an iOS Simulator
 just build          # Build the Rust workspace
 just check          # Lint, formatting, and repo policy checks
 just test-unit      # Unit tests (no infra required)

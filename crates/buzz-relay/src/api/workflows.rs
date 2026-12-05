@@ -3,6 +3,7 @@
 //! Runs and approvals are relay-owned database rows, not Nostr events. These
 //! endpoints expose those read models without inventing synthetic events.
 
+use buzz_db::Scope;
 use std::sync::Arc;
 
 use axum::{
@@ -108,7 +109,11 @@ async fn authorize_workflow_read(
     // A workflow the caller cannot read answers exactly like a missing one, so
     // the response never reveals which workflow IDs exist.
     let not_found = || api_error(StatusCode::NOT_FOUND, "workflow not found").into_response();
-    let workflow = match state.db.get_workflow(tenant.community(), workflow_id).await {
+    let workflow = match state
+        .db
+        .get_workflow(Scope::Community(tenant.community()), workflow_id)
+        .await
+    {
         Ok(workflow) => workflow,
         Err(buzz_db::error::DbError::NotFound(_)) => return Err(not_found()),
         Err(other) => {
@@ -129,7 +134,13 @@ async fn authorize_workflow_read(
     let readable = accessible.contains(&channel_id)
         || state
             .db
-            .get_readable_named_only_channels(tenant.community(), &pubkey_bytes, &[channel_id])
+            .get_readable_named_only_channels(
+                crate::state::user_scope(tenant.community(), &pubkey_bytes).map_err(|error| {
+                    internal_error(&format!("workflow channel access lookup: {error}"))
+                        .into_response()
+                })?,
+                &[channel_id],
+            )
             .await
             .map_err(|error| {
                 internal_error(&format!(
@@ -206,7 +217,7 @@ async fn workflow_runs_inner(
     let mut rows = state
         .db
         .list_workflow_runs_page(
-            tenant.community(),
+            Scope::Community(tenant.community()),
             workflow_id,
             query.before,
             query.before_id,
@@ -259,7 +270,7 @@ async fn run_approvals_inner(
 
     let run = state
         .db
-        .get_workflow_run(tenant.community(), run_id)
+        .get_workflow_run(Scope::Community(tenant.community()), run_id)
         .await
         .map_err(|error| match error {
             buzz_db::error::DbError::NotFound(_) => {
@@ -274,7 +285,7 @@ async fn run_approvals_inner(
 
     let approvals = state
         .db
-        .get_run_approvals(tenant.community(), workflow_id, run_id)
+        .get_run_approvals(Scope::Community(tenant.community()), workflow_id, run_id)
         .await
         .map_err(|error| internal_error(&format!("list run approvals: {error}")).into_response())?;
     Ok(Json(serde_json::json!({

@@ -15,6 +15,7 @@
 //! binding is testable without a database.
 
 use buzz_core::tenant::{normalize_host, CommunityId, TenantContext, MAX_HOST_LEN};
+use buzz_db::Scope;
 
 /// Resolves a normalized connection host to its community, or `None` when the
 /// host maps to no community on this deployment.
@@ -142,7 +143,7 @@ impl HostResolver for buzz_db::Db {
         normalized_host: &str,
     ) -> Result<Option<CommunityId>, Self::Error> {
         Ok(self
-            .lookup_community_by_host(normalized_host)
+            .lookup_community_by_host(Scope::Fleet, normalized_host)
             .await?
             .map(|record| record.id))
     }
@@ -183,7 +184,7 @@ impl HostResolver for crate::state::AppState {
         metrics::counter!("buzz_tenant_host_cache_misses_total").increment(1);
         let read = self
             .db
-            .lookup_community_by_host_read_at(normalized_host)
+            .lookup_community_by_host_read_at(Scope::Fleet, normalized_host)
             .await?;
         let community = read.value.map(|record| record.id);
         if let Some(community) = community {

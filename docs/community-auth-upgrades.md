@@ -6,7 +6,7 @@ durable acceptance, never fleet-wide socket closure or current authorization.
 
 ## Operator boundary
 
-POST/GET `/operator/communities/nip-fi-policy` require an allowlisted operator's
+POST/GET `/operator/communities/nip-fi-policy` require a configured or Staff-granted operator's
 NIP-98 signature bound to `RELAY_OPERATOR_API_ORIGIN`, method and URL (including
 the GET query), and POST body hash. Each attempt needs a fresh signature. These
 routes extend provisioning outside tenant event ingest; ordinary membership

@@ -3,6 +3,7 @@ use super::admission::MembershipAdmission;
 use crate::{api::buzz_v1::auth::Error, state::AppState};
 use axum::http::StatusCode;
 use buzz_core::TenantContext;
+use buzz_db::{Scope, WriteScope};
 use uuid::Uuid;
 
 pub(super) fn denied() -> Error {
@@ -18,7 +19,7 @@ pub(super) async fn prepare(
     actor: &[u8],
     owner: Option<&[u8]>,
     admission: &MembershipAdmission,
-) -> Result<buzz_db::AdmittedTx, Error> {
+) -> Result<buzz_db::CommunityTx, Error> {
     let parent = match admission {
         MembershipAdmission::Existing { parent_channel_id }
         | MembershipAdmission::AutoAddRequired {
@@ -30,7 +31,7 @@ pub(super) async fn prepare(
     scopes.dedup();
     let channel = state
         .db
-        .get_channel_for_event_write(tenant.community(), huddle)
+        .get_channel_for_event_write(Scope::Channel(tenant.community(), huddle))
         .await
         .map_err(|error| match error {
             buzz_db::DbError::ChannelNotFound(_) => denied(),
@@ -43,7 +44,7 @@ pub(super) async fn prepare(
     }
     let mut tx = state
         .db
-        .begin_event_write_transaction(tenant.community())
+        .begin_event_write_transaction(WriteScope::Community(tenant.community()))
         .await
         .map_err(|_| Error::unavailable())?;
     #[cfg(test)]

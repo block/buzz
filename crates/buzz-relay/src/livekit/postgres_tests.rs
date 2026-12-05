@@ -87,7 +87,7 @@ async fn http_join_checks_body_replay_and_current_write_role() {
     let host = format!("lk-{}.local", uuid::Uuid::new_v4());
     let community = state
         .db
-        .ensure_configured_community(&host)
+        .ensure_configured_community(buzz_db::Scope::Fleet, &host)
         .await
         .unwrap()
         .id;
@@ -96,7 +96,7 @@ async fn http_join_checks_body_replay_and_current_write_role() {
     let _ = state
         .db
         .add_relay_member(
-            community,
+            buzz_db::Scope::Home(community),
             &actor.public_key().to_hex(),
             "member",
             None,
@@ -107,7 +107,7 @@ async fn http_join_checks_body_replay_and_current_write_role() {
     let channel = state
         .db
         .create_channel(
-            community,
+            buzz_db::Scope::Home(community),
             "huddle",
             buzz_db::channel::ChannelType::Stream,
             buzz_db::channel::ChannelVisibility::Private,
@@ -121,8 +121,7 @@ async fn http_join_checks_body_replay_and_current_write_role() {
     state
         .db
         .add_member(
-            community,
-            channel,
+            buzz_db::Scope::Channel(community, channel),
             &actor.public_key().to_bytes(),
             buzz_db::channel::MemberRole::Member,
             Some(&creator.public_key().to_bytes()),
@@ -210,18 +209,24 @@ async fn http_join_checks_body_replay_and_current_write_role() {
     let agent = Keys::generate();
     state
         .db
-        .ensure_user(community, &actor.public_key().to_bytes())
+        .ensure_user(
+            buzz_db::Scope::Home(community),
+            &actor.public_key().to_bytes(),
+        )
         .await
         .unwrap();
     state
         .db
-        .ensure_user(community, &agent.public_key().to_bytes())
+        .ensure_user(
+            buzz_db::Scope::Home(community),
+            &agent.public_key().to_bytes(),
+        )
         .await
         .unwrap();
     assert!(state
         .db
         .set_agent_owner(
-            community,
+            buzz_db::Scope::Home(community),
             &agent.public_key().to_bytes(),
             &actor.public_key().to_bytes()
         )
@@ -230,8 +235,7 @@ async fn http_join_checks_body_replay_and_current_write_role() {
     state
         .db
         .add_member(
-            community,
-            channel,
+            buzz_db::Scope::Channel(community, channel),
             &agent.public_key().to_bytes(),
             buzz_db::channel::MemberRole::Member,
             Some(&creator.public_key().to_bytes()),
@@ -348,8 +352,7 @@ async fn http_join_checks_body_replay_and_current_write_role() {
     state
         .db
         .add_member(
-            community,
-            channel,
+            buzz_db::Scope::Channel(community, channel),
             &agent.public_key().to_bytes(),
             buzz_db::channel::MemberRole::Guest,
             Some(&creator.public_key().to_bytes()),
@@ -435,8 +438,7 @@ async fn http_join_checks_body_replay_and_current_write_role() {
     state
         .db
         .add_member(
-            community,
-            channel,
+            buzz_db::Scope::Channel(community, channel),
             &actor.public_key().to_bytes(),
             buzz_db::channel::MemberRole::Guest,
             Some(&creator.public_key().to_bytes()),

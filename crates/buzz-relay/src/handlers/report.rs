@@ -17,6 +17,7 @@
 //! Lane ownership: L3 (Perci) — including the `required_scope_for_kind` /
 //! storage-suppression wiring in `ingest.rs`.
 
+use buzz_db::Scope;
 use std::sync::Arc;
 
 use buzz_core::tenant::TenantContext;
@@ -58,7 +59,7 @@ pub async fn handle_report_event(
         ParsedReportTarget::Event { event_id, .. } => {
             let stored = state
                 .db
-                .get_event_by_id(tenant.community(), &event_id)
+                .get_event_by_id(Scope::Community(tenant.community()), &event_id)
                 .await
                 .map_err(|e| format!("error: database error resolving report target: {e}"))?;
             // A target the reporter cannot read is rejected exactly like a
@@ -93,7 +94,7 @@ pub async fn handle_report_event(
                 let access = state
                     .db
                     .media_access(
-                        tenant.community(),
+                        Scope::Community(tenant.community()),
                         &sha_hex,
                         &meta.ext,
                         &base,
@@ -118,7 +119,7 @@ pub async fn handle_report_event(
     state
         .db
         .insert_moderation_report(
-            tenant.community(),
+            Scope::Home(tenant.community()),
             NewReport {
                 report_event_id: event.id.as_bytes(),
                 reporter_pubkey: &reporter_pubkey,

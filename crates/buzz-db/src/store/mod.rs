@@ -92,6 +92,8 @@ pub mod replaceable;
 pub mod search;
 /// Queuing events stored before the search index existed.
 pub mod search_backfill;
+/// The deployment's search index generations: which index searches read.
+pub mod search_index;
 /// The durable queue between event admission and the search index.
 pub mod search_outbox;
 #[cfg(test)]
@@ -123,6 +125,9 @@ mod legacy_channel_types_postgres_tests;
 
 #[cfg(test)]
 mod unlisted_channels_postgres_tests;
+
+#[cfg(test)]
+mod named_only_channels_postgres_tests;
 
 #[cfg(test)]
 mod channel_name_postgres_tests;

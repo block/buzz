@@ -5,6 +5,7 @@
 use super::{sweep::main_seat, Control, ControlError};
 use crate::state::AppState;
 use buzz_core::TenantContext;
+use buzz_db::Scope;
 use buzz_huddle_gate::{parse_room, Name, Parsed};
 use buzz_pubsub::EventTopic;
 use livekit_protocol::WebhookEvent;
@@ -95,14 +96,17 @@ impl Control {
                 ];
                 let previous = state
                     .db
-                    .query_events(&buzz_db::EventQuery {
-                        community_id: community,
-                        kinds: Some(vec![48101]),
-                        pubkey: Some(state.relay_keypair.public_key().to_bytes().to_vec()),
-                        tag_values: tags,
-                        limit: Some(1),
-                        ..buzz_db::EventQuery::for_community(community)
-                    })
+                    .query_events(
+                        Scope::Community(community),
+                        &buzz_db::EventQuery {
+                            community_id: community,
+                            kinds: Some(vec![48101]),
+                            pubkey: Some(state.relay_keypair.public_key().to_bytes().to_vec()),
+                            tag_values: tags,
+                            limit: Some(1),
+                            ..buzz_db::EventQuery::for_community(community)
+                        },
+                    )
                     .await
                     .map_err(|_| ControlError::Unavailable)?;
                 let Some(join) = previous.first() else {
@@ -132,7 +136,7 @@ impl Control {
         };
         let Some(host) = state
             .db
-            .lookup_community_host(community)
+            .lookup_community_host(Scope::Fleet, community)
             .await
             .map_err(|_| ControlError::Unavailable)?
         else {
@@ -141,7 +145,7 @@ impl Control {
         let tenant = TenantContext::resolved(community, host);
         match state
             .db
-            .get_channel_for_event_write(community, parent)
+            .get_channel_for_event_write(Scope::Channel(community, parent))
             .await
         {
             Ok(channel) if channel.archived_at.is_none() => {}
@@ -177,7 +181,7 @@ impl Control {
             .map_err(|_| ControlError::Unavailable)?;
         let (stored, _) = state
             .db
-            .insert_event(community, &signed, Some(parent))
+            .insert_event(Scope::Channel(community, parent), &signed)
             .await
             .map_err(|_| ControlError::Unavailable)?;
         // Re-publish identical IDs on retries so a prior publish failure can recover.

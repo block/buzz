@@ -1,0 +1,376 @@
+//! Lint: every `buzz-db` statement on a tenant table filters on its
+//! community key.
+//!
+//! Every tenant row is keyed by `community_id`, so a statement that does not
+//! filter on it reads or writes across every community, and on a sharded
+//! backend it would go to every shard. The lint finds the SQL the crate
+//! sends (see [`source`]) and checks each statement (see [`sql`]).
+//!
+//! A store call that takes `Scope::Fleet` (its function starts with
+//! `scope.fleet_key()?;`) works across communities by design, so its
+//! statements after that line need no filter.
+//!
+//! Two comments let other statements through, each with a reason:
+//!
+//! - `// scope-lint: fleet: <reason>` — the statement works across
+//!   communities by design, in a function that takes no `Scope` (background
+//!   sweeps, startup checks).
+//! - `// scope-lint: manual: <reason>` — SQL the lint cannot check: built
+//!   at run time (`AssertSqlSafe`, `QueryBuilder`), text the parser cannot
+//!   read, or a fragment that gets its filter elsewhere. The author checked
+//!   by hand that the final statement filters on the key.
+//!
+//! A comment covers the rest of the block it sits in, or the next item when
+//! it sits outside any block. Inside a block or above a function, a
+//! `manual` comment covers only SQL the lint cannot check, so a checkable
+//! statement added there later is still checked, and only the first dynamic
+//! site after it, so a second builder needs its own comment. Above a
+//! `const`, `static` or macro it covers the whole item. A comment that
+//! covers nothing it is needed for fails, so stale ones do not pile up.
+
+pub mod source;
+pub mod sql;
+
+use std::collections::{BTreeMap, HashSet};
+use std::fs;
+use std::path::Path;
+
+use source::{Mark, Scan, Site, SiteKind};
+use sql::Verdict;
+use syn::visit::Visit;
+
+/// The deletion catalog lists every tenant table (see `docs/database.md`).
+const TENANT_LISTS: [&str; 3] = [
+    "EXPECTED_SCOPED_TABLES",
+    "PENDING_SCOPED_TABLES",
+    "RETIRING_SCOPED_TABLES",
+];
+
+/// The result of a lint run.
+#[derive(Debug, Default)]
+pub struct Report {
+    pub errors: Vec<String>,
+    pub statements: usize,
+    pub dynamic_sites: usize,
+    /// Unfiltered statements let through by a `Scope::Fleet` call.
+    pub fleet_scope: usize,
+    pub marks: BTreeMap<&'static str, usize>,
+}
+
+/// Lints the crate at `crate_root` (the directory that holds `src/`).
+pub fn lint(crate_root: &Path) -> Report {
+    let catalog = crate_root.join("src/store/deletion.rs");
+    let tenant = match tenant_tables(&catalog) {
+        Ok(tenant) => tenant,
+        Err(error) => {
+            return Report {
+                errors: vec![error],
+                ..Report::default()
+            }
+        }
+    };
+    let scan = source::scan(&crate_root.join("src/lib.rs"));
+    check(scan, &tenant)
+}
+
+/// Reads the tenant table names from the deletion catalog constants.
+pub fn tenant_tables(catalog: &Path) -> Result<HashSet<String>, String> {
+    let text = fs::read_to_string(catalog)
+        .map_err(|error| format!("{}: cannot read: {error}", catalog.display()))?;
+    let file = syn::parse_file(&text)
+        .map_err(|error| format!("{}: cannot parse Rust: {error}", catalog.display()))?;
+    let mut tables = HashSet::new();
+    let mut found = HashSet::new();
+    for item in &file.items {
+        let syn::Item::Const(constant) = item else {
+            continue;
+        };
+        let name = constant.ident.to_string();
+        if !TENANT_LISTS.contains(&name.as_str()) {
+            continue;
+        }
+        found.insert(name);
+        let mut strings = Strings(Vec::new());
+        strings.visit_expr(&constant.expr);
+        tables.extend(strings.0);
+    }
+    for list in TENANT_LISTS {
+        if !found.contains(list) {
+            return Err(format!(
+                "{}: no `{list}` constant; update the lint's TENANT_LISTS",
+                catalog.display()
+            ));
+        }
+    }
+    Ok(tables)
+}
+
+struct Strings(Vec<String>);
+
+impl<'ast> Visit<'ast> for Strings {
+    fn visit_lit_str(&mut self, literal: &'ast syn::LitStr) {
+        self.0.push(literal.value());
+    }
+}
+
+/// Applies the rules to a finished scan.
+pub fn check(scan: Scan, tenant: &HashSet<String>) -> Report {
+    let mut report = Report {
+        errors: scan.errors,
+        ..Report::default()
+    };
+    let mut used = vec![false; scan.annotations.len()];
+    // Narrow `manual` comments that already cover a dynamic site.
+    let mut claimed = vec![false; scan.annotations.len()];
+    for site in &scan.sites {
+        // The innermost comment wins.
+        let cover = scan
+            .annotations
+            .iter()
+            .enumerate()
+            .filter(|(_, annotation)| annotation.covers(site))
+            .max_by_key(|(_, annotation)| annotation.line);
+        // A narrow `manual` comment does not cover checkable SQL.
+        let checkable_cover =
+            cover.filter(|(_, annotation)| annotation.mark == Mark::Fleet || !annotation.narrow);
+        match &site.kind {
+            SiteKind::Sql(text) => {
+                report.statements += 1;
+                match sql::check(text, tenant) {
+                    Verdict::Filtered => {}
+                    Verdict::Unfiltered(_) if site.fleet => report.fleet_scope += 1,
+                    Verdict::Unfiltered(tables) => match checkable_cover {
+                        Some((index, _)) => used[index] = true,
+                        _ => report.errors.push(format!(
+                            "{}: {} not filtered on {}. Add the filter, or mark the statement \
+                             `// scope-lint: fleet|manual: <reason>`",
+                            location(site),
+                            tables.join(", "),
+                            sql::KEY,
+                        )),
+                    },
+                    Verdict::Unparsed(error) => match cover {
+                        Some((index, _)) => used[index] = true,
+                        None => report.errors.push(format!(
+                            "{}: cannot parse this SQL ({error}). Check by hand that it filters \
+                             on {} and add `// scope-lint: manual: <how>`",
+                            location(site),
+                            sql::KEY,
+                        )),
+                    },
+                }
+            }
+            SiteKind::Dynamic(kind) => {
+                report.dynamic_sites += 1;
+                // A narrow `manual` comment covers one dynamic site.
+                let cover = cover.filter(|(index, annotation)| {
+                    let once = annotation.mark == Mark::Manual && annotation.narrow;
+                    !(once && std::mem::replace(&mut claimed[*index], true))
+                });
+                match cover {
+                    Some((index, _)) => used[index] = true,
+                    None => report.errors.push(format!(
+                        "{}: {kind} builds SQL the lint cannot see. Check by hand that it \
+                         filters on {} and add `// scope-lint: manual: <how>`",
+                        location(site),
+                        sql::KEY,
+                    )),
+                }
+            }
+        }
+    }
+    for (annotation, used) in scan.annotations.iter().zip(used) {
+        *report.marks.entry(annotation.mark.name()).or_default() += 1;
+        if !used {
+            report.errors.push(format!(
+                "{}:{}: this `scope-lint: {}` comment covers no statement that needs it; remove it",
+                annotation.file.display(),
+                annotation.line,
+                annotation.mark.name(),
+            ));
+        }
+    }
+    report
+}
+
+fn location(site: &Site) -> String {
+    format!("{}:{}", site.file.display(), site.line)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::source::Annotation;
+    use super::*;
+
+    fn tenant() -> HashSet<String> {
+        ["events".to_owned()].into_iter().collect()
+    }
+
+    fn site(line: usize, kind: SiteKind) -> Site {
+        Site {
+            file: PathBuf::from("lib.rs"),
+            line,
+            kind,
+            fleet: false,
+        }
+    }
+
+    fn sql(line: usize, text: &str) -> Site {
+        site(line, SiteKind::Sql(text.to_owned()))
+    }
+
+    fn mark(line: usize, mark: Mark, end_line: usize) -> Annotation {
+        Annotation {
+            file: PathBuf::from("lib.rs"),
+            line,
+            mark,
+            reason: "because".to_owned(),
+            end_line,
+            narrow: false,
+        }
+    }
+
+    fn run(sites: Vec<Site>, annotations: Vec<Annotation>) -> Vec<String> {
+        let scan = Scan {
+            sites,
+            annotations,
+            errors: Vec::new(),
+        };
+        check(scan, &tenant()).errors
+    }
+
+    const UNFILTERED: &str = "SELECT id FROM events WHERE id = $1";
+
+    #[test]
+    fn a_filtered_statement_needs_no_comment() {
+        let errors = run(
+            vec![sql(1, "SELECT id FROM events WHERE community_id = $1")],
+            vec![],
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    #[test]
+    fn an_unfiltered_statement_fails_until_marked() {
+        let errors = run(vec![sql(2, UNFILTERED)], vec![]);
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].starts_with("lib.rs:2: events not filtered on community_id"));
+
+        for marked in [Mark::Fleet, Mark::Manual] {
+            let errors = run(vec![sql(2, UNFILTERED)], vec![mark(1, marked, 3)]);
+            assert!(errors.is_empty(), "{marked:?}: {errors:?}");
+        }
+    }
+
+    #[test]
+    fn a_fleet_scope_call_needs_no_comment() {
+        let mut fleet = sql(2, UNFILTERED);
+        fleet.fleet = true;
+        let scan = Scan {
+            sites: vec![fleet],
+            annotations: vec![],
+            errors: Vec::new(),
+        };
+        let report = check(scan, &tenant());
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(report.fleet_scope, 1);
+    }
+
+    #[test]
+    fn dynamic_and_unparseable_sql_needs_a_comment() {
+        let sites = || {
+            vec![
+                site(2, SiteKind::Dynamic("AssertSqlSafe")),
+                sql(3, "SELECT id FROM events WHERE {predicate}"),
+            ]
+        };
+        let errors = run(sites(), vec![]);
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        assert!(errors[0].contains("AssertSqlSafe builds SQL"));
+        assert!(errors[1].contains("cannot parse"));
+
+        let errors = run(sites(), vec![mark(1, Mark::Manual, 4)]);
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    #[test]
+    fn a_manual_comment_in_a_block_does_not_cover_checkable_sql() {
+        let sites = || {
+            vec![
+                site(2, SiteKind::Dynamic("AssertSqlSafe")),
+                sql(3, UNFILTERED),
+            ]
+        };
+        let mut manual = mark(1, Mark::Manual, 9);
+        manual.narrow = true;
+        let errors = run(sites(), vec![manual.clone()]);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(
+            errors[0].starts_with("lib.rs:3: events not filtered"),
+            "{errors:?}"
+        );
+        let mut fleet = mark(1, Mark::Fleet, 9);
+        fleet.narrow = true;
+        assert!(run(sites(), vec![fleet]).is_empty());
+        manual.narrow = false;
+        assert!(run(sites(), vec![manual]).is_empty());
+    }
+
+    #[test]
+    fn a_manual_comment_in_a_block_covers_one_dynamic_site() {
+        let sites = vec![
+            site(2, SiteKind::Dynamic("QueryBuilder")),
+            site(5, SiteKind::Dynamic("QueryBuilder")),
+        ];
+        let mut manual = mark(1, Mark::Manual, 9);
+        manual.narrow = true;
+        let errors = run(sites.clone(), vec![manual.clone()]);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(
+            errors[0].starts_with("lib.rs:5: QueryBuilder builds SQL"),
+            "{errors:?}"
+        );
+        let mut second = mark(4, Mark::Manual, 9);
+        second.narrow = true;
+        assert!(run(sites, vec![manual, second]).is_empty());
+    }
+
+    #[test]
+    fn a_comment_reaches_only_its_lines() {
+        let errors = run(vec![sql(5, UNFILTERED)], vec![mark(1, Mark::Fleet, 4)]);
+        assert_eq!(errors.len(), 2, "{errors:?}");
+    }
+
+    #[test]
+    fn reads_the_tenant_tables_from_the_deletion_catalog() {
+        let dir =
+            std::env::temp_dir().join(format!("buzz-scope-lint-catalog-{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("create dir");
+        let catalog = dir.join("deletion.rs");
+        fs::write(
+            &catalog,
+            "pub const EXPECTED_SCOPED_TABLES: &[&str] = &[\"events\", \"reactions\"];\n\
+             pub const PENDING_SCOPED_TABLES: &[&str] = &[\"thread_heads\"];\n\
+             pub const RETIRING_SCOPED_TABLES: &[&str] = &[];\n\
+             pub const EXCLUDED_SCOPED_TABLES: &[&str] = &[\"audit\"];\n",
+        )
+        .expect("write catalog");
+        let mut tables: Vec<String> = tenant_tables(&catalog)
+            .expect("tables")
+            .into_iter()
+            .collect();
+        tables.sort();
+        assert_eq!(tables, ["events", "reactions", "thread_heads"]);
+
+        fs::write(
+            &catalog,
+            "pub const EXPECTED_SCOPED_TABLES: &[&str] = &[];\n",
+        )
+        .expect("write");
+        let error = tenant_tables(&catalog).expect_err("missing lists fail");
+        assert!(error.contains("PENDING_SCOPED_TABLES"), "{error}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

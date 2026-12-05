@@ -24,6 +24,7 @@
 // Test code may use the production bans in clippy.toml.
 #![cfg_attr(test, allow(clippy::disallowed_methods, clippy::disallowed_macros))]
 
+// scope-lint: manual: mention delete binds community_id = $1; every caller retire SQL does too
 /// Wrap `$retire`, an `UPDATE`/`DELETE` on `events` that retires a
 /// coordinate's previous head, so the same statement drops those rows' mention
 /// index entries. Mention-index reads (`#p` filters and feeds) never return a
@@ -69,8 +70,9 @@ pub mod datastore_span;
 mod test_support;
 
 pub use runtime::{
-    migration, replica_fence, AdmittedTx, ColdStartError, Db, DbConfig, DbConnectionOutcome,
-    DbConnectionStep, DbPoolRole, DbPoolStats, DbReadinessOutcome, ReadSession, SessionIdentity,
+    migration, replica_fence, ColdStartError, CommunityTx, Db, DbConfig, DbConnectionOutcome,
+    DbConnectionStep, DbPoolRole, DbPoolStats, DbReadinessOutcome, ReadSession, Scope,
+    SessionIdentity, WriteScope, HOME_CHANNEL_ID,
 };
 
 /// Valid low-cardinality `(pool_role, operation)` pairs for pool-acquisition telemetry.
@@ -107,8 +109,8 @@ pub use store::{
     event, feed, git_repo, group_discovery, leader_lock, media, membership_snapshot, moderation,
     nip_fi_binding, operator_listener, partition, personal_read, pins, product_feedback, push,
     reaction, read_state, relay_admin_actions, relay_invite, relay_members, relay_operators,
-    reminder, replaceable, search, search_backfill, search_outbox, storage_accounting, thread,
-    thread_window, user, user_deletion, user_deletion_fences, workflow,
+    reminder, replaceable, search, search_backfill, search_index, search_outbox,
+    storage_accounting, thread, thread_window, user, user_deletion, user_deletion_fences, workflow,
 };
 
 pub use allowlist::AllowlistEntry;

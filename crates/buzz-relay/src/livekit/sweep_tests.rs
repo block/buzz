@@ -85,7 +85,7 @@ async fn sweep_requires_exact_main_dependencies_and_owner_fi_authority() {
     let host = format!("sweep-{}.local", Uuid::new_v4());
     let community = state
         .db
-        .ensure_configured_community(&host)
+        .ensure_configured_community(buzz_db::Scope::Fleet, &host)
         .await
         .unwrap()
         .id;
@@ -93,13 +93,16 @@ async fn sweep_requires_exact_main_dependencies_and_owner_fi_authority() {
     let agent_key = Keys::generate();
     state
         .db
-        .ensure_user(community, &owner_key.public_key().to_bytes())
+        .ensure_user(
+            buzz_db::Scope::Home(community),
+            &owner_key.public_key().to_bytes(),
+        )
         .await
         .unwrap();
     let _ = state
         .db
         .add_relay_member(
-            community,
+            buzz_db::Scope::Home(community),
             &owner_key.public_key().to_hex(),
             "member",
             None,
@@ -109,13 +112,16 @@ async fn sweep_requires_exact_main_dependencies_and_owner_fi_authority() {
         .unwrap();
     state
         .db
-        .ensure_user(community, &agent_key.public_key().to_bytes())
+        .ensure_user(
+            buzz_db::Scope::Home(community),
+            &agent_key.public_key().to_bytes(),
+        )
         .await
         .unwrap();
     assert!(state
         .db
         .set_agent_owner(
-            community,
+            buzz_db::Scope::Home(community),
             &agent_key.public_key().to_bytes(),
             &owner_key.public_key().to_bytes()
         )
@@ -124,7 +130,7 @@ async fn sweep_requires_exact_main_dependencies_and_owner_fi_authority() {
     let huddle = state
         .db
         .create_channel(
-            community,
+            buzz_db::Scope::Home(community),
             "sweep",
             buzz_db::channel::ChannelType::Stream,
             buzz_db::channel::ChannelVisibility::Private,
@@ -138,8 +144,7 @@ async fn sweep_requires_exact_main_dependencies_and_owner_fi_authority() {
     state
         .db
         .add_member(
-            community,
-            huddle,
+            buzz_db::Scope::Channel(community, huddle),
             &agent_key.public_key().to_bytes(),
             buzz_db::channel::MemberRole::Member,
             Some(&owner_key.public_key().to_bytes()),
@@ -542,7 +547,7 @@ async fn sweep_requires_exact_main_dependencies_and_owner_fi_authority() {
     let _ = state
         .db
         .add_relay_member(
-            community,
+            buzz_db::Scope::Home(community),
             &agent_key.public_key().to_hex(),
             "member",
             None,
@@ -585,7 +590,11 @@ async fn sweep_requires_exact_main_dependencies_and_owner_fi_authority() {
     assert!(removals(&mock).is_empty());
     let _ = state
         .db
-        .remove_relay_member(community, &agent_key.public_key().to_hex(), &owner_key)
+        .remove_relay_member(
+            buzz_db::Scope::Home(community),
+            &agent_key.public_key().to_hex(),
+            &owner_key,
+        )
         .await
         .unwrap();
     mock.control.sweep(&direct).await.unwrap();
@@ -597,7 +606,7 @@ async fn sweep_requires_exact_main_dependencies_and_owner_fi_authority() {
     let _ = state
         .db
         .add_relay_member(
-            community,
+            buzz_db::Scope::Home(community),
             &agent_key.public_key().to_hex(),
             "member",
             None,
@@ -613,7 +622,7 @@ async fn sweep_requires_exact_main_dependencies_and_owner_fi_authority() {
         state
             .db
             .ban_community_member(
-                community,
+                buzz_db::Scope::Home(community),
                 &banned.public_key().to_bytes(),
                 &owner_key.public_key().to_bytes(),
                 None,
@@ -630,7 +639,7 @@ async fn sweep_requires_exact_main_dependencies_and_owner_fi_authority() {
         state
             .db
             .unban_community_member(
-                community,
+                buzz_db::Scope::Home(community),
                 &banned.public_key().to_bytes(),
                 &owner_key.public_key().to_bytes(),
             )
@@ -639,7 +648,11 @@ async fn sweep_requires_exact_main_dependencies_and_owner_fi_authority() {
     }
     let _ = state
         .db
-        .remove_relay_member(community, &owner_key.public_key().to_hex(), &owner_key)
+        .remove_relay_member(
+            buzz_db::Scope::Home(community),
+            &owner_key.public_key().to_hex(),
+            &owner_key,
+        )
         .await
         .unwrap();
     // Removal cascades to agents. Re-admit this agent independently while its
@@ -647,7 +660,7 @@ async fn sweep_requires_exact_main_dependencies_and_owner_fi_authority() {
     let _ = state
         .db
         .add_relay_member(
-            community,
+            buzz_db::Scope::Home(community),
             &agent_key.public_key().to_hex(),
             "member",
             None,
@@ -657,12 +670,18 @@ async fn sweep_requires_exact_main_dependencies_and_owner_fi_authority() {
         .unwrap();
     assert!(state
         .db
-        .is_relay_member_writer(community, &agent_key.public_key().to_hex())
+        .is_relay_member_writer(
+            buzz_db::Scope::Home(community),
+            &agent_key.public_key().to_hex()
+        )
         .await
         .unwrap());
     assert!(!state
         .db
-        .is_relay_member_writer(community, &owner_key.public_key().to_hex())
+        .is_relay_member_writer(
+            buzz_db::Scope::Home(community),
+            &owner_key.public_key().to_hex()
+        )
         .await
         .unwrap());
     *mock.rooms.lock().unwrap() = only_agent.clone();
@@ -675,7 +694,7 @@ async fn sweep_requires_exact_main_dependencies_and_owner_fi_authority() {
     let _ = state
         .db
         .add_relay_member(
-            community,
+            buzz_db::Scope::Home(community),
             &owner_key.public_key().to_hex(),
             "member",
             None,
@@ -703,11 +722,15 @@ async fn sweep_requires_exact_main_dependencies_and_owner_fi_authority() {
     // A different, fully authorized owner cannot replace the stored owner.
     let other_owner = Keys::generate();
     let other_bytes = other_owner.public_key().to_bytes();
-    state.db.ensure_user(community, &other_bytes).await.unwrap();
+    state
+        .db
+        .ensure_user(buzz_db::Scope::Home(community), &other_bytes)
+        .await
+        .unwrap();
     let _ = state
         .db
         .add_relay_member(
-            community,
+            buzz_db::Scope::Home(community),
             &other_owner.public_key().to_hex(),
             "member",
             None,
@@ -718,8 +741,7 @@ async fn sweep_requires_exact_main_dependencies_and_owner_fi_authority() {
     state
         .db
         .add_member(
-            community,
-            huddle,
+            buzz_db::Scope::Channel(community, huddle),
             &other_bytes,
             buzz_db::channel::MemberRole::Member,
             Some(&owner_key.public_key().to_bytes()),

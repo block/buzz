@@ -23,11 +23,14 @@ async fn rows(
 ) -> Vec<buzz_core::StoredEvent> {
     state
         .db
-        .query_events(&buzz_db::EventQuery {
-            kinds: Some(vec![48101, 48102, 48103]),
-            custom_tag: Some(("livekit_room".into(), sid.into())),
-            ..buzz_db::EventQuery::for_community(community)
-        })
+        .query_events(
+            buzz_db::Scope::Community(community),
+            &buzz_db::EventQuery {
+                kinds: Some(vec![48101, 48102, 48103]),
+                custom_tag: Some(("livekit_room".into(), sid.into())),
+                ..buzz_db::EventQuery::for_community(community)
+            },
+        )
         .await
         .unwrap()
 }
@@ -125,10 +128,13 @@ pub(super) async fn journey(
         .insert(room.into(), live.to_vec());
     let ended = state
         .db
-        .query_events(&buzz_db::EventQuery {
-            kinds: Some(vec![48103]),
-            ..buzz_db::EventQuery::for_community(community)
-        })
+        .query_events(
+            buzz_db::Scope::Community(community),
+            &buzz_db::EventQuery {
+                kinds: Some(vec![48103]),
+                ..buzz_db::EventQuery::for_community(community)
+            },
+        )
         .await
         .unwrap();
     assert!(ended.is_empty(), "no webhook may publish 48103");

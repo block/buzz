@@ -5,6 +5,7 @@ use super::{
 };
 use crate::state::AppState;
 use buzz_conformance::livekit::{Cause, HuddleAction};
+use buzz_db::Scope;
 use buzz_huddle_gate::{decide, identity, parse_room, room_name, Name, Parsed, Room};
 use futures_util::{stream, StreamExt};
 use livekit_protocol::ParticipantInfo;
@@ -220,7 +221,11 @@ impl Control {
                 // A failed listing is unknown; a room absent from ListRooms is not.
                 // Unknown/deleted communities still fail closed.
                 let community = buzz_core::CommunityId::from_uuid(Uuid::from_u128(*community));
-                match state.db.lookup_community_host(community).await {
+                match state
+                    .db
+                    .lookup_community_host(Scope::Fleet, community)
+                    .await
+                {
                     Ok(None) => {}
                     _ => return Err(ControlError::Unavailable),
                 }

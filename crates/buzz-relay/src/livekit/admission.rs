@@ -2,6 +2,7 @@
 
 use crate::state::AppState;
 use buzz_core::TenantContext;
+use buzz_db::Scope;
 use uuid::Uuid;
 
 /// Outcome of [`check_membership_for_admission`].
@@ -57,7 +58,7 @@ pub(crate) async fn check_membership_for_admission(
     // Load channel first — reject archived channels before any membership check.
     let channel = state
         .db
-        .get_channel(tenant.community(), channel_id)
+        .get_channel(Scope::Channel(tenant.community(), channel_id))
         .await
         .map_err(|e| match e {
             buzz_db::DbError::ChannelNotFound(_) => AdmissionRefusal::Denied("channel not found"),
@@ -76,8 +77,7 @@ pub(crate) async fn check_membership_for_admission(
         let linked = state
             .db
             .huddle_started_link_exists(
-                tenant.community(),
-                parent_id,
+                Scope::Channel(tenant.community(), parent_id),
                 channel_id,
                 &channel.created_by,
             )
@@ -103,7 +103,7 @@ pub(crate) async fn check_membership_for_admission(
     } else {
         parent_record = state
             .db
-            .get_channel(tenant.community(), lifecycle_parent_id)
+            .get_channel(Scope::Channel(tenant.community(), lifecycle_parent_id))
             .await
             .map_err(|e| match e {
                 buzz_db::DbError::ChannelNotFound(_) => {

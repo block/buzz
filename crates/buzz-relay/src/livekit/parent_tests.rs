@@ -17,7 +17,7 @@ async fn sweep_rechecks_parent_link_for_existing_members() {
     let host = format!("parent-{}.local", Uuid::new_v4());
     let community = state
         .db
-        .ensure_configured_community(&host)
+        .ensure_configured_community(buzz_db::Scope::Fleet, &host)
         .await
         .unwrap()
         .id;
@@ -26,7 +26,7 @@ async fn sweep_rechecks_parent_link_for_existing_members() {
     let parent = state
         .db
         .create_channel(
-            community,
+            buzz_db::Scope::Home(community),
             "parent",
             buzz_db::channel::ChannelType::Stream,
             buzz_db::channel::ChannelVisibility::Private,
@@ -40,7 +40,7 @@ async fn sweep_rechecks_parent_link_for_existing_members() {
     let child = state
         .db
         .create_channel(
-            community,
+            buzz_db::Scope::Home(community),
             "huddle",
             buzz_db::channel::ChannelType::Stream,
             buzz_db::channel::ChannelVisibility::Private,
@@ -132,8 +132,7 @@ async fn sweep_rechecks_parent_link_for_existing_members() {
         state
             .db
             .add_member(
-                community,
-                scope,
+                buzz_db::Scope::Channel(community, scope),
                 &agent_keys.public_key().to_bytes(),
                 buzz_db::channel::MemberRole::Member,
                 Some(&creator.public_key().to_bytes()),
@@ -206,7 +205,7 @@ async fn sweep_rechecks_parent_link_for_existing_members() {
     );
     state
         .db
-        .soft_delete_channel(community, parent)
+        .soft_delete_channel(buzz_db::Scope::Channel(community, parent))
         .await
         .unwrap();
     assert!(grant.deadline > chrono::Utc::now().timestamp() as u64);

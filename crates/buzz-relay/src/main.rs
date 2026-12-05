@@ -14,7 +14,7 @@ use buzz_audit::AuditService;
 use buzz_auth::AuthService;
 use buzz_db::{
     partition::{PartitionAudit, PARTITION_MANAGER_MONTHS_AHEAD},
-    Db, DbConfig,
+    Db, DbConfig, Scope,
 };
 use buzz_pubsub::PubSubManager;
 use buzz_search::SearchService;
@@ -520,7 +520,7 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     let mut startup_membership_list = None;
     if let Some(tenant) = &deployment_community {
         match db
-            .backfill_from_allowlist(tenant.community(), &relay_keypair)
+            .backfill_from_allowlist(Scope::Home(tenant.community()), &relay_keypair)
             .await
             .map(|write| {
                 if write.snapshot.is_some() {
@@ -552,7 +552,11 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         (&deployment_community, config.relay_owner_pubkey.as_ref())
     {
         match db
-            .bootstrap_owner(tenant.community(), owner_pubkey, &relay_keypair)
+            .bootstrap_owner(
+                Scope::Home(tenant.community()),
+                owner_pubkey,
+                &relay_keypair,
+            )
             .await
             .map(|write| {
                 if write.snapshot.is_some() {
@@ -681,7 +685,10 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
             search_store,
             index.clone(),
             feature_flags.shared_evaluator(),
-        ),
+        )
+        // The registry is read from the primary: deleting a replaced index
+        // waits out the search cache, not a replica's lag.
+        .with_index_registry(db.search_index_store()),
         None => SearchService::new(search_store),
     };
     info!(
@@ -696,6 +703,7 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
 
     let workflow_config = buzz_workflow::WorkflowConfig {
         agent_mentions: config.workflow_agent_mentions,
+        allow_http_webhooks: config.workflow_allow_http_webhooks,
         ..Default::default()
     };
     let workflow_engine = Arc::new(WorkflowEngine::new(db.clone(), workflow_config));
@@ -1104,7 +1112,11 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
             loop {
                 tokio::time::sleep(std::time::Duration::from_secs(reaper_interval_secs)).await;
 
-                let expired = match reaper_state.db.reap_expired_ephemeral_channels().await {
+                let expired = match reaper_state
+                    .db
+                    .reap_expired_ephemeral_channels(Scope::Fleet)
+                    .await
+                {
                     Ok(ids) => ids,
                     Err(e) => {
                         error!("Ephemeral reaper tick failed: {e}");
@@ -1270,7 +1282,7 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
                 let now_secs = chrono::Utc::now().timestamp();
                 let due = match scheduler_state
                     .db
-                    .query_due_reminders(now_secs, scheduler_batch_limit)
+                    .query_due_reminders(Scope::Fleet, now_secs, scheduler_batch_limit)
                     .await
                 {
                     Ok(reminders) => reminders,
@@ -1306,7 +1318,7 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
                     match scheduler_state
                         .db
                         .claim_due_reminder_with_stamp(
-                            reminder.community_id,
+                            Scope::channel_or_home(reminder.community_id, reminder.channel_id),
                             &reminder.id,
                             reminder.created_at,
                             delivery_stamp,
@@ -1343,7 +1355,7 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
                         if let Err(release_err) = scheduler_state
                             .db
                             .release_due_reminder(
-                                reminder.community_id,
+                                Scope::channel_or_home(reminder.community_id, reminder.channel_id),
                                 &reminder.id,
                                 reminder.created_at,
                                 delivery_stamp,
@@ -2515,7 +2527,7 @@ async fn run_usage_metrics_tick(
         let invite_retention_cutoff = chrono::Utc::now() - chrono::Duration::days(30);
         match state
             .db
-            .reap_expired_relay_invites(invite_retention_cutoff)
+            .reap_expired_relay_invites(Scope::Fleet, invite_retention_cutoff)
             .await
         {
             Ok(deleted) if deleted > 0 => {
@@ -2526,7 +2538,11 @@ async fn run_usage_metrics_tick(
                 warn!(error = %error, "failed to reap expired relay invites");
             }
         }
-        match state.db.reap_expired_pin_command_records().await {
+        match state
+            .db
+            .reap_expired_pin_command_records(Scope::Fleet)
+            .await
+        {
             Ok(removed) if removed > 0 => {
                 info!(removed, "reaped expired pin command records");
             }

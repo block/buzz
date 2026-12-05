@@ -33,7 +33,7 @@ impl Fixture {
         let host = format!("auth-{}.local", Uuid::new_v4());
         let community = state
             .db
-            .ensure_configured_community(&host)
+            .ensure_configured_community(buzz_db::Scope::Fleet, &host)
             .await
             .unwrap()
             .id;
@@ -45,7 +45,7 @@ impl Fixture {
                 state
                     .db
                     .create_channel(
-                        community,
+                        buzz_db::Scope::Home(community),
                         "auth-huddle",
                         buzz_db::channel::ChannelType::Stream,
                         buzz_db::channel::ChannelVisibility::Private,
@@ -398,7 +398,7 @@ async fn http_agent_requires_its_token_owner_and_never_falls_back_to_human() {
                 .state
                 .db
                 .add_relay_member(
-                    f.community,
+                    buzz_db::Scope::Home(f.community),
                     &owner.public_key().to_hex(),
                     "member",
                     None,
@@ -412,7 +412,7 @@ async fn http_agent_requires_its_token_owner_and_never_falls_back_to_human() {
                 .state
                 .db
                 .add_relay_member(
-                    f.community,
+                    buzz_db::Scope::Home(f.community),
                     &f.actor.public_key().to_hex(),
                     "member",
                     None,
@@ -423,7 +423,7 @@ async fn http_agent_requires_its_token_owner_and_never_falls_back_to_human() {
             f.state
                 .db
                 .ban_community_member(
-                    f.community,
+                    buzz_db::Scope::Home(f.community),
                     &owner.public_key().to_bytes(),
                     &f.creator.public_key().to_bytes(),
                     None,
@@ -436,7 +436,10 @@ async fn http_agent_requires_its_token_owner_and_never_falls_back_to_human() {
             for key in [&f.actor, &f.creator] {
                 f.state
                     .db
-                    .ensure_user_for_authorization(f.community, &key.public_key().to_bytes())
+                    .ensure_user_for_authorization(
+                        buzz_db::Scope::Home(f.community),
+                        &key.public_key().to_bytes(),
+                    )
                     .await
                     .unwrap();
             }
@@ -444,7 +447,7 @@ async fn http_agent_requires_its_token_owner_and_never_falls_back_to_human() {
                 .state
                 .db
                 .set_agent_owner_for_authorization(
-                    f.community,
+                    buzz_db::Scope::Home(f.community),
                     &f.actor.public_key().to_bytes(),
                     &f.creator.public_key().to_bytes()
                 )
@@ -473,7 +476,11 @@ async fn http_agent_requires_its_token_owner_and_never_falls_back_to_human() {
             let _ = f
                 .state
                 .db
-                .remove_relay_member(f.community, &owner.public_key().to_hex(), &f.creator)
+                .remove_relay_member(
+                    buzz_db::Scope::Home(f.community),
+                    &owner.public_key().to_hex(),
+                    &f.creator,
+                )
                 .await
                 .unwrap();
             release.notify_one();
@@ -507,7 +514,7 @@ async fn http_agent_requires_its_token_owner_and_never_falls_back_to_human() {
                 .state
                 .db
                 .is_agent_owner(
-                    f.community,
+                    buzz_db::Scope::Home(f.community),
                     &f.actor.public_key().to_bytes(),
                     &owner.public_key().to_bytes()
                 )
@@ -614,7 +621,11 @@ async fn http_agent_requires_its_token_owner_and_never_falls_back_to_human() {
             let _ = f
                 .state
                 .db
-                .remove_relay_member(f.community, &owner.public_key().to_hex(), &f.creator)
+                .remove_relay_member(
+                    buzz_db::Scope::Home(f.community),
+                    &owner.public_key().to_hex(),
+                    &f.creator,
+                )
                 .await
                 .unwrap();
             f.mock.control.sweep(&f.state).await.unwrap();
@@ -624,7 +635,7 @@ async fn http_agent_requires_its_token_owner_and_never_falls_back_to_human() {
                 .state
                 .db
                 .add_relay_member(
-                    f.community,
+                    buzz_db::Scope::Home(f.community),
                     &owner.public_key().to_hex(),
                     "member",
                     None,
@@ -637,7 +648,7 @@ async fn http_agent_requires_its_token_owner_and_never_falls_back_to_human() {
                 .state
                 .db
                 .add_relay_member(
-                    f.community,
+                    buzz_db::Scope::Home(f.community),
                     &f.actor.public_key().to_hex(),
                     "member",
                     None,
@@ -694,7 +705,11 @@ async fn http_agent_requires_its_token_owner_and_never_falls_back_to_human() {
             let _ = f
                 .state
                 .db
-                .remove_relay_member(f.community, &f.actor.public_key().to_hex(), &f.creator)
+                .remove_relay_member(
+                    buzz_db::Scope::Home(f.community),
+                    &f.actor.public_key().to_hex(),
+                    &f.creator,
+                )
                 .await
                 .unwrap();
             f.mock.control.sweep(&f.state).await.unwrap();
@@ -724,7 +739,7 @@ async fn http_agent_requires_its_token_owner_and_never_falls_back_to_human() {
                 .state
                 .db
                 .is_agent_owner(
-                    f.community,
+                    buzz_db::Scope::Home(f.community),
                     &f.actor.public_key().to_bytes(),
                     &owner.public_key().to_bytes()
                 )
@@ -807,7 +822,7 @@ async fn http_fi_refusal_and_expiry_cannot_commit_membership_or_mint() {
                 f.state
                     .db
                     .ban_community_member(
-                        f.community,
+                        buzz_db::Scope::Home(f.community),
                         &f.actor.public_key().to_bytes(),
                         &f.creator.public_key().to_bytes(),
                         None,
@@ -939,7 +954,7 @@ async fn concurrent_http_joins_need_only_one_pool_connection_each() {
                 .state
                 .db
                 .add_relay_member(
-                    f.community,
+                    buzz_db::Scope::Home(f.community),
                     &owner.public_key().to_hex(),
                     "member",
                     None,

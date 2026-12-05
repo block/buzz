@@ -1,4 +1,5 @@
 //! Protected presence is evidence of a prior mint, never current authority.
+use buzz_db::Scope;
 use buzz_huddle_gate::{parse_identity, Grant, Key, Party, Sources};
 use livekit_protocol::{ParticipantInfo, ParticipantPermission, TrackSource};
 use uuid::Uuid;
@@ -162,13 +163,13 @@ async fn check(
     // Resolve from the room's community, ignoring any triggering request scope.
     let host = state
         .db
-        .lookup_community_host(community)
+        .lookup_community_host(Scope::Fleet, community)
         .await
         .map_err(|_| ControlError::Unavailable)?
         .ok_or(ControlError::Denied)?;
     let policy = state
         .db
-        .community_auth_policy_lease_for_host(&host)
+        .community_auth_policy_lease_for_host(Scope::Fleet, &host)
         .await
         .map_err(|_| ControlError::Unavailable)?
         .ok_or(ControlError::Denied)?;
@@ -187,7 +188,7 @@ async fn check(
     let owner = seat.party.owner.map(Key::to_bytes);
     if let Some((_, Some(stored))) = state
         .db
-        .get_agent_channel_policy(community, &actor)
+        .get_agent_channel_policy(Scope::Home(community), &actor)
         .await
         .map_err(|_| ControlError::Unavailable)?
     {
@@ -215,7 +216,7 @@ async fn check(
             relay_members::MembershipDecision::Denied
         ) || state
             .db
-            .moderation_restriction_state(community, &key)
+            .moderation_restriction_state(Scope::Home(community), &key)
             .await
             .map_err(|_| ControlError::Unavailable)?
             .banned
