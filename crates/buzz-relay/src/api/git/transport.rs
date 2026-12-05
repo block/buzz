@@ -836,14 +836,15 @@ pub(super) async fn authorize_git_read(
 }
 
 /// Pure decision for [`authorize_git_read`]: a read requires a current
-/// active membership row whose role the relay recognizes.
+/// active membership row whose role the relay recognizes and that may read.
 ///
 /// `None` = not an active member (removed, left, never joined) ⇒ deny.
 /// An unrecognized role string ⇒ deny (fail-closed, same as the push
-/// policy endpoint).
+/// policy endpoint). A `writer` ⇒ deny: it is write-only, and git transport
+/// (fetch, clone, `info/refs`) is a read.
 fn read_role_allows(role: Option<&str>) -> bool {
-    match role {
-        Some(r) => r.parse::<buzz_core::channel::MemberRole>().is_ok(),
+    match role.and_then(|r| r.parse::<buzz_core::channel::MemberRole>().ok()) {
+        Some(role) => role.can_read(),
         None => false,
     }
 }
@@ -3881,10 +3882,18 @@ mod sec005_postgres_tests {
     // ── Pure decision helpers ────────────────────────────────────────────
 
     #[test]
-    fn read_role_allows_every_recognized_role() {
+    fn read_role_allows_every_recognized_role_that_reads() {
         for role in ["owner", "admin", "member", "guest", "bot"] {
             assert!(read_role_allows(Some(role)), "role {role:?} must allow");
         }
+    }
+
+    #[test]
+    fn read_role_denies_the_write_only_writer() {
+        assert!(
+            !read_role_allows(Some("writer")),
+            "writer must not read git"
+        );
     }
 
     #[test]

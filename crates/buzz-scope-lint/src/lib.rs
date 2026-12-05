@@ -20,6 +20,17 @@
 //!   read, or a fragment that gets its filter elsewhere. The author checked
 //!   by hand that the final statement filters on the key.
 //!
+//! - `// scope-lint: roster: <reason>` — see the membership rule below.
+//!
+//! A second rule keeps `writer` members from reading. A `writer` row is an
+//! active `channel_members` row that grants no read access, so a statement
+//! that reads active membership rows (`removed_at IS NULL`) must also say
+//! which roles it means, for example `role <> 'writer'`. A statement that
+//! wants every member, writers included (rosters, write authority, DMs,
+//! counts), carries `// scope-lint: roster: <reason>` instead. The rule
+//! sees static SQL only; dynamic SQL is checked by hand under its `manual`
+//! comment.
+//!
 //! A comment covers the rest of the block it sits in, or the next item when
 //! it sits outside any block. Inside a block or above a function, a
 //! `manual` comment covers only SQL the lint cannot check, so a checkable
@@ -123,12 +134,33 @@ pub fn check(scan: Scan, tenant: &HashSet<String>) -> Report {
     // Narrow `manual` comments that already cover a dynamic site.
     let mut claimed = vec![false; scan.annotations.len()];
     for site in &scan.sites {
-        // The innermost comment wins.
+        if let SiteKind::Sql(text) = &site.kind {
+            if reads_membership_for_access(text) {
+                let roster = scan
+                    .annotations
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, annotation)| {
+                        annotation.mark == Mark::Roster && annotation.covers(site)
+                    })
+                    .max_by_key(|(_, annotation)| annotation.line);
+                match roster {
+                    Some((index, _)) => used[index] = true,
+                    None => report.errors.push(format!(
+                        "{}: reads active channel_members rows without a role filter, so \
+                         `writer` members would pass. Add `role <> 'writer'` (or the roles \
+                         it means), or mark it `// scope-lint: roster: <reason>`",
+                        location(site),
+                    )),
+                }
+            }
+        }
+        // The innermost community comment wins.
         let cover = scan
             .annotations
             .iter()
             .enumerate()
-            .filter(|(_, annotation)| annotation.covers(site))
+            .filter(|(_, annotation)| annotation.mark != Mark::Roster && annotation.covers(site))
             .max_by_key(|(_, annotation)| annotation.line);
         // A narrow `manual` comment does not cover checkable SQL.
         let checkable_cover =
@@ -191,6 +223,40 @@ pub fn check(scan: Scan, tenant: &HashSet<String>) -> Report {
         }
     }
     report
+}
+
+/// Whether `sql` reads active `channel_members` rows (`removed_at IS NULL`)
+/// without a role predicate. Such a statement treats a `writer`, who may
+/// post but not read, like any other member.
+///
+/// Each mention of `channel_members` starts an arm that runs to the next
+/// one, so a filter in one subquery or `UNION` arm does not count for
+/// another, and `role` in a SELECT list (before the table) is not a filter.
+/// An arm passes when `role` is compared (`<>`, `!=`, `=`, `IN`, `NOT IN`).
+pub fn reads_membership_for_access(sql: &str) -> bool {
+    static TABLE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static ACTIVE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static ROLE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let table = TABLE.get_or_init(|| regex::Regex::new(r"(?i)\bchannel_members\b").expect("valid"));
+    let active = ACTIVE.get_or_init(|| {
+        regex::Regex::new(r"(?i)(?:\b(\w+)\.)?\bremoved_at\s+is\s+null\b").expect("valid")
+    });
+    let role = ROLE.get_or_init(|| {
+        regex::Regex::new(
+            r"(?i)(?:\b(\w+)\.)?\brole\s*(?:::\s*\w+\s*)?(?:<>|!=|=|\bin\b|\bnot\s+in\b)",
+        )
+        .expect("valid")
+    });
+    table.split(sql).skip(1).any(|arm| {
+        active.captures_iter(arm).any(|filter| {
+            // A qualified `cm.removed_at IS NULL` needs `cm.role …`.
+            let alias = filter.get(1).map(|m| m.as_str().to_ascii_lowercase());
+            !role.captures_iter(arm).any(|compare| {
+                let other = compare.get(1).map(|m| m.as_str().to_ascii_lowercase());
+                alias.is_none() || other == alias
+            })
+        })
+    })
 }
 
 fn location(site: &Site) -> String {
@@ -372,5 +438,80 @@ mod tests {
         let error = tenant_tables(&catalog).expect_err("missing lists fail");
         assert!(error.contains("PENDING_SCOPED_TABLES"), "{error}");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_active_membership_read_needs_a_role_filter_or_a_roster_comment() {
+        let unfiltered = "SELECT channel_id FROM channel_members \
+                          WHERE community_id = $1 AND pubkey = $2 AND removed_at IS NULL";
+        let filtered = "SELECT channel_id FROM channel_members \
+                        WHERE community_id = $1 AND pubkey = $2 AND removed_at IS NULL \
+                        AND role::text <> 'writer'";
+        let removed = "SELECT channel_id FROM channel_members \
+                       WHERE community_id = $1 AND removed_at IS NOT NULL";
+
+        let errors = run(vec![sql(2, unfiltered)], vec![]);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].starts_with("lib.rs:2: reads active channel_members rows"));
+
+        // `role` only in the SELECT list is not a filter.
+        let selected = "SELECT cm.channel_id, cm.role::text AS role FROM channel_members cm \
+                        WHERE cm.community_id = $1 AND cm.removed_at IS NULL";
+        // One arm filters and the other does not.
+        let one_arm = "SELECT channel_id FROM channel_members \
+                       WHERE community_id = $1 AND removed_at IS NULL AND role <> 'writer' \
+                       UNION SELECT channel_id FROM channel_members \
+                       WHERE community_id = $1 AND removed_at IS NULL";
+        // A role comparison on another alias does not filter `cm`.
+        let other_alias = "SELECT cm.channel_id FROM channel_members cm \
+                           JOIN relay_members rm ON rm.community_id = cm.community_id \
+                           WHERE cm.community_id = $1 AND cm.removed_at IS NULL \
+                           AND rm.role = 'admin'";
+        for text in [selected, one_arm, other_alias] {
+            let errors = run(vec![sql(2, text)], vec![]);
+            assert_eq!(errors.len(), 1, "{text}: {errors:?}");
+        }
+        let in_list = "SELECT channel_id FROM channel_members WHERE community_id = $1 \
+                       AND removed_at IS NULL AND role IN ('owner', 'admin')";
+
+        for text in [filtered, removed, in_list] {
+            let errors = run(vec![sql(2, text)], vec![]);
+            assert!(errors.is_empty(), "{text}: {errors:?}");
+        }
+
+        let errors = run(vec![sql(2, unfiltered)], vec![mark(1, Mark::Roster, 4)]);
+        assert!(errors.is_empty(), "{errors:?}");
+
+        // A community comment does not stand in for a roster one.
+        for other in [Mark::Fleet, Mark::Manual] {
+            let errors = run(vec![sql(2, unfiltered)], vec![mark(1, other, 4)]);
+            assert!(
+                errors
+                    .iter()
+                    .any(|e| e.contains("reads active channel_members rows")),
+                "{other:?}: {errors:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_roster_comment_does_not_cover_the_community_filter() {
+        let unscoped = "SELECT pubkey FROM events, channel_members WHERE removed_at IS NULL";
+        let errors = run(vec![sql(2, unscoped)], vec![mark(1, Mark::Roster, 4)]);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(
+            errors[0].contains("not filtered on community_id"),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn a_roster_comment_that_covers_no_membership_read_fails() {
+        let errors = run(
+            vec![sql(2, "SELECT id FROM events WHERE community_id = $1")],
+            vec![mark(1, Mark::Roster, 4)],
+        );
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("`scope-lint: roster` comment covers no statement"));
     }
 }

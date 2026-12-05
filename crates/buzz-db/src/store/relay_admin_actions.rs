@@ -727,6 +727,7 @@ pub async fn execute_kick_with_marker(
     crate::channel_members::acquire_channel_membership_lock(tx.conn(), community_id, channel_id)
         .await?;
 
+    // scope-lint: roster: a kick removes any active member, writers included
     let kick = sqlx::query(
         r#"
         UPDATE channel_members
@@ -1750,6 +1751,7 @@ pub async fn deploy_kick_member(
         .await?;
     // Use a direct UPDATE to avoid the tenant ownership check in channel::remove_member.
     // This is the deployment-authority primitive: no actor role check.
+    // scope-lint: roster: a kick removes any active member, writers included
     let result = sqlx::query(
         r#"
         UPDATE channel_members
