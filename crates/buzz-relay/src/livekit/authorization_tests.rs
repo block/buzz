@@ -190,6 +190,7 @@ async fn http_huddle_authority_requires_both_scopes_and_commits_auto_add_only_on
     // Prechecks cannot authorize a commit after either scope changes. The same
     // HTTP request crosses the barrier; no test calls the transaction directly.
     for (scope, change) in [
+        (f.child, "recreate"),
         (f.parent, "guest"),
         (f.child, "guest"),
         (f.parent, "archive"),
@@ -198,9 +199,10 @@ async fn http_huddle_authority_requires_both_scopes_and_commits_auto_add_only_on
     ] {
         f.role(f.parent, &f.actor, Some("member")).await;
         f.role(f.child, &f.actor, None).await;
-        sqlx::query("UPDATE channels SET archived_at=NULL WHERE community_id=$1 AND id=ANY($2)")
+        sqlx::query("UPDATE channels SET archived_at=NULL,created_by=$3 WHERE community_id=$1 AND id=ANY($2)")
             .bind(f.community.as_uuid())
             .bind(vec![f.parent, f.child])
+            .bind(f.creator.public_key().to_bytes().to_vec())
             .execute(f.state.db.pool())
             .await
             .unwrap();
@@ -233,6 +235,17 @@ async fn http_huddle_authority_requires_both_scopes_and_commits_auto_add_only_on
             "unlink" => {
                 sqlx::query("UPDATE events SET deleted_at=NOW() WHERE community_id=$1 AND channel_id=$2 AND kind=48100")
                 .bind(f.community.as_uuid()).bind(f.parent).execute(f.state.db.pool()).await.unwrap();
+            }
+            // The huddle UUID now names a row with another creator: only the
+            // locked row's creator may select the link.
+            "recreate" => {
+                sqlx::query("UPDATE channels SET created_by=$3 WHERE community_id=$1 AND id=$2")
+                    .bind(f.community.as_uuid())
+                    .bind(scope)
+                    .bind(Keys::generate().public_key().to_bytes().to_vec())
+                    .execute(f.state.db.pool())
+                    .await
+                    .unwrap();
             }
             _ => unreachable!(),
         }
