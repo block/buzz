@@ -316,9 +316,18 @@ pub async fn lock_channel_archived_at_in_transaction(
     tx: &mut CommunityTx,
     channel_id: Uuid,
 ) -> Result<Option<DateTime<Utc>>> {
+    Ok(lock_channel_row_in_transaction(tx, channel_id).await?.0)
+}
+
+/// [`lock_channel_archived_at_in_transaction`], also returning the locked
+/// row's `created_by`.
+pub async fn lock_channel_row_in_transaction(
+    tx: &mut CommunityTx,
+    channel_id: Uuid,
+) -> Result<(Option<DateTime<Utc>>, Vec<u8>)> {
     let community_id = tx.community();
-    let row: Option<(Option<DateTime<Utc>>, bool)> = sqlx::query_as(
-        "SELECT archived_at, deleted_at IS NOT NULL FROM channels \
+    let row: Option<(Option<DateTime<Utc>>, bool, Vec<u8>)> = sqlx::query_as(
+        "SELECT archived_at, deleted_at IS NOT NULL, created_by FROM channels \
          WHERE community_id = $1 AND id = $2 \
          FOR NO KEY UPDATE",
     )
@@ -328,8 +337,8 @@ pub async fn lock_channel_archived_at_in_transaction(
     .await?;
     match row {
         None => Err(DbError::ChannelNotFound(channel_id)),
-        Some((_, true)) => Ok(None),
-        Some((archived_at, false)) => Ok(archived_at),
+        Some((_, true, created_by)) => Ok((None, created_by)),
+        Some((archived_at, false, created_by)) => Ok((archived_at, created_by)),
     }
 }
 

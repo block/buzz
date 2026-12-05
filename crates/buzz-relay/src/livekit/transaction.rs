@@ -59,16 +59,18 @@ pub(super) async fn prepare(
             .await
             .map_err(|_| Error::unavailable())?;
     }
+    let mut created_by = Vec::new();
     for scope in &scopes {
-        let archived = buzz_db::channel_members::lock_channel_archived_at_in_transaction(
-            membership.tx(),
-            *scope,
-        )
-        .await
-        .map_err(|error| match error {
-            buzz_db::DbError::ChannelNotFound(_) => denied(),
-            _ => Error::unavailable(),
-        })?;
+        let (archived, creator) =
+            buzz_db::channel_members::lock_channel_row_in_transaction(membership.tx(), *scope)
+                .await
+                .map_err(|error| match error {
+                    buzz_db::DbError::ChannelNotFound(_) => denied(),
+                    _ => Error::unavailable(),
+                })?;
+        if *scope == huddle {
+            created_by = creator;
+        }
         let live = buzz_db::channel_members::channel_write_settings_in_transaction(
             membership.tx(),
             *scope,
@@ -84,7 +86,7 @@ pub(super) async fn prepare(
             membership.tx(),
             parent,
             huddle,
-            &channel.created_by,
+            &created_by,
         )
         .await
         .map_err(|_| Error::unavailable())?
@@ -99,15 +101,8 @@ pub(super) async fn prepare(
             buzz_db::channel_members::is_member_in_transaction(membership.tx(), parent, actor)
                 .await
                 .map_err(|_| Error::unavailable())?;
-        let linked = buzz_db::event::huddle_started_link_exists_in_transaction(
-            membership.tx(),
-            parent,
-            huddle,
-            channel_created_by,
-        )
-        .await
-        .map_err(|_| Error::unavailable())?;
-        if !member || !linked {
+        // The link was checked above for the locked creator.
+        if !member || *channel_created_by != created_by {
             return Err(denied());
         }
         if !buzz_db::channel_members::is_member_in_transaction(membership.tx(), huddle, actor)
