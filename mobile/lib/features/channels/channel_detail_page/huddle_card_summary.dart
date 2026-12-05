@@ -3,14 +3,14 @@ part of '../channel_detail_page.dart';
 class _HuddleCardSummary extends HookConsumerWidget {
   const _HuddleCardSummary({
     required this.message,
-    required this.allMessages,
+    required this.huddleEndedAt,
     required this.parentChannelId,
     required this.now,
     required this.finished,
   });
 
   final TimelineMessage message;
-  final List<TimelineMessage> allMessages;
+  final int? huddleEndedAt;
   final String parentChannelId;
   final DateTime now;
   final bool finished;
@@ -104,12 +104,8 @@ class _HuddleCardSummary extends HookConsumerWidget {
         people.add(entry.key);
       }
     }
-    for (final row in allMessages) {
-      if (row.systemEvent?.type == SystemEventType.huddleEnded &&
-          row.systemEvent?.ephemeralChannelId == room &&
-          row.createdAt >= message.createdAt) {
-        endedAt = endedAt == null ? row.createdAt : min(endedAt, row.createdAt);
-      }
+    if (huddleEndedAt case final endTime?) {
+      endedAt = endedAt == null ? endTime : min(endedAt, endTime);
     }
     if (session.ephemeralChannelId == room && session.isConnected) {
       people

@@ -93,7 +93,7 @@ extension _ChannelLiveDelivery on ChannelMessagesNotifier {
     var eventsChanged = false;
     var summariesChanged = false;
     var addedReplyToOverlay = false;
-    final invalidatedThreadRoots = <String>{};
+    final liveRepliesByThreadRoot = <String, List<NostrEvent>>{};
     final overflowCandidateRoots = <String>{};
     final confirmedEventIds = <String>[];
     final confirmedLocalRepliesByRoot = <String, Set<String>>{};
@@ -123,10 +123,14 @@ extension _ChannelLiveDelivery on ChannelMessagesNotifier {
           final thread = event.threadReference;
           if (thread.parentId != null) {
             if (thread.rootId case final rootId?) {
-              invalidatedThreadRoots.add(rootId);
+              (liveRepliesByThreadRoot[rootId] ??= <NostrEvent>[]).add(event);
             }
             if (thread.parentId case final parentId?) {
-              invalidatedThreadRoots.add(parentId);
+              if (parentId != thread.rootId) {
+                (liveRepliesByThreadRoot[parentId] ??= <NostrEvent>[]).add(
+                  event,
+                );
+              }
             }
           }
         }
@@ -270,9 +274,11 @@ extension _ChannelLiveDelivery on ChannelMessagesNotifier {
       _notifySummaryListeners();
     }
 
-    // Invalidate thread reply queries once per affected root/parent.
-    for (final root in invalidatedThreadRoots) {
-      _invalidateThreadRoot(root);
+    // Fold live replies into any open thread once per flush without
+    // re-querying the relay. Reconnects and manual refreshes still refetch via
+    // threadRepliesProvider.
+    for (final entry in liveRepliesByThreadRoot.entries) {
+      _foldLiveThreadReplies(entry.key, entry.value);
     }
 
     // Confirm local overlays after the reply has been stored so clearing its

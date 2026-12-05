@@ -70,7 +70,11 @@ class _MessageList extends HookConsumerWidget {
     final localSendAnimations = ref.watch(
       localMessageSendAnimationProvider(channelId),
     );
-    final displayEntries = groupMembershipTimelineEntries(entries);
+    final displayEntries = useMemoized(
+      () => groupMembershipTimelineEntries(entries),
+      [entries],
+    );
+    final readAllMessages = _useAllMessagesReader(allMessages);
     final itemScrollController = useMemoized(ItemScrollController.new);
     final itemPositionsListener = useMemoized(ItemPositionsListener.create);
     final stickyDayTimestamp = useValueNotifier<int?>(null);
@@ -899,7 +903,7 @@ class _MessageList extends HookConsumerWidget {
     }
 
     final channelNamesMap = ref.watch(channelIdsByNameProvider);
-    final rowCache = _useRowCache(this, [channelNamesMap, localSendAnimations]);
+    final rowCache = _useRowCache(this, [channelNamesMap]);
 
     return Stack(
       children: [
@@ -1010,37 +1014,8 @@ class _MessageList extends HookConsumerWidget {
 
                 // Day boundary for all messages, against the change that
                 // dates the previous group (see the day index above).
-                final prevEntry = chronIdx > 0
-                    ? displayEntries[chronIdx - 1].first
-                    : null;
-                final prevMessage = prevEntry?.message;
-                final showDayDivider =
-                    prevMessage == null ||
-                    !isSameDay(prevMessage.createdAt, message.createdAt);
-
-                final showAuthor =
-                    !message.isSystem &&
-                    (message.hasAttachments ||
-                        prevMessage?.hasAttachments == true ||
-                        prevMessage == null ||
-                        prevMessage.isSystem ||
-                        showDayDivider ||
-                        prevMessage.pubkey.toLowerCase() !=
-                            message.pubkey.toLowerCase() ||
-                        (message.createdAt - prevMessage.createdAt) > 300);
-
-                final nextMessage = chronIdx + 1 < displayEntries.length
-                    ? displayEntries[chronIdx + 1].first.message
-                    : null;
-                final showAvatar =
-                    message.hasAttachments ||
-                    nextMessage == null ||
-                    nextMessage.isSystem ||
-                    nextMessage.hasAttachments ||
-                    !isSameDay(message.createdAt, nextMessage.createdAt) ||
-                    nextMessage.pubkey.toLowerCase() !=
-                        message.pubkey.toLowerCase() ||
-                    nextMessage.createdAt - message.createdAt > 300;
+                final (:showDayDivider, :showAuthor, :showAvatar, :endsDay) =
+                    _rowDisplayFlags(displayEntries, chronIdx);
                 final animate = isRecentLocalMessageSendAnimation(
                   localSendAnimations,
                   message.id,
@@ -1049,12 +1024,13 @@ class _MessageList extends HookConsumerWidget {
                   handoff.messageIds,
                   message.id,
                 );
-                final endsDay =
-                    nextMessage != null &&
-                    !isSameDay(message.createdAt, nextMessage.createdAt);
                 final inputs = _rowInputs(entryGroup, [
-                  prevMessage,
-                  nextMessage,
+                  chronIdx == 0,
+                  index == 0,
+                  showDayDivider,
+                  showAuthor,
+                  showAvatar,
+                  endsDay,
                   animate,
                   isHandoff,
                   threadWorking[message.id.toLowerCase()],
@@ -1104,7 +1080,7 @@ class _MessageList extends HookConsumerWidget {
                                 : null,
                             channelId: channelId,
                             currentPubkey: currentPubkey,
-                            allMessages: allMessages,
+                            huddleEndedAt: entry.huddleEndedAt,
                             isMember: isMember,
                             isArchived: isArchived,
                           )
@@ -1130,7 +1106,7 @@ class _MessageList extends HookConsumerWidget {
                                             .toLowerCase()] ??
                                         const [],
                                     message: message,
-                                    allMessages: allMessages,
+                                    readAllMessages: readAllMessages,
                                     channelId: channelId,
                                     currentPubkey: currentPubkey,
                                     isMember: isMember,
@@ -1139,7 +1115,7 @@ class _MessageList extends HookConsumerWidget {
                             channelNames: channelNamesMap,
                             currentChannelId: channelId,
                             currentPubkey: currentPubkey,
-                            allMessages: allMessages,
+                            readAllMessages: readAllMessages,
                             isMember: isMember,
                             isArchived: isArchived,
                             composerFocusNode: composerFocusNode,

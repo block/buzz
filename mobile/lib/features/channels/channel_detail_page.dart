@@ -735,16 +735,18 @@ class _ResolvedChannelDetailPage extends HookConsumerWidget {
             atBottom: !showsComposer && resolvedChannel.isDm,
           );
     final editAuthority = useEditAuthority(ref, events);
+    final timelineFormatter = useMemoized(TimelineFormatter.new, [channel.id]);
     final timelineMessages = useMemoized(
       () => resolvedChannel.isForum
           ? <TimelineMessage>[]
-          : formatTimeline(
+          : timelineFormatter.format(
               events,
               currentPubkey: currentPubkey,
               agentOwners: editAuthority.owners,
               relayPubkey: editAuthority.relayKey,
             ),
       [
+        timelineFormatter,
         events,
         currentPubkey,
         resolvedChannel.isForum,
@@ -752,17 +754,13 @@ class _ResolvedChannelDetailPage extends HookConsumerWidget {
         editAuthority.relayKey,
       ],
     );
-    final timelineEntries = buildMainTimelineEntries(
-      // End events still update the original card through allMessages.
-      timelineMessages
-          .where(
-            (message) =>
-                !isHiddenMembershipNotice(message) &&
-                !isCollapsedHuddleEnding(message, timelineMessages),
-          )
-          .toList(),
-      flat: personalChat,
-      relaySummaries: timeline.summaries,
+    final timelineEntries = useMemoized(
+      () => buildVisibleMainTimelineEntries(
+        timelineMessages,
+        flat: personalChat,
+        relaySummaries: timeline.summaries,
+      ),
+      [timelineMessages, personalChat, timeline.summaries],
     );
 
     Future<void> submit(

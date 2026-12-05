@@ -5,7 +5,7 @@ class _SystemMessageRow extends HookConsumerWidget {
   final List<TimelineMessage>? groupedMessages;
   final String channelId;
   final String? currentPubkey;
-  final List<TimelineMessage>? allMessages;
+  final int? huddleEndedAt;
   final bool isMember;
   final bool isArchived;
   final bool startsDay;
@@ -16,7 +16,7 @@ class _SystemMessageRow extends HookConsumerWidget {
     this.groupedMessages,
     required this.channelId,
     this.currentPubkey,
-    this.allMessages,
+    this.huddleEndedAt,
     this.isMember = false,
     this.isArchived = false,
     this.startsDay = false,
@@ -317,7 +317,7 @@ class _SystemMessageRow extends HookConsumerWidget {
                       child: _HuddleJoinSurface(
                         isOwn: ownHuddle,
                         message: message,
-                        allMessages: allMessages ?? const [],
+                        huddleEndedAt: huddleEndedAt,
                         parentChannelId: channelId,
                         isMember: isMember,
                         isArchived: isArchived,
@@ -707,7 +707,7 @@ class _ThreadSummaryRow extends ConsumerWidget {
   /// Agents typing in this message's thread.
   final List<String> working;
   final TimelineMessage message;
-  final List<TimelineMessage> allMessages;
+  final List<TimelineMessage> Function() readAllMessages;
   final String channelId;
   final String? currentPubkey;
   final bool isMember;
@@ -717,7 +717,7 @@ class _ThreadSummaryRow extends ConsumerWidget {
     required this.summary,
     this.working = const [],
     required this.message,
-    required this.allMessages,
+    required this.readAllMessages,
     required this.channelId,
     required this.currentPubkey,
     required this.isMember,
@@ -742,7 +742,7 @@ class _ThreadSummaryRow extends ConsumerWidget {
           MaterialPageRoute<void>(
             builder: (_) => ThreadDetailPage(
               threadHead: message,
-              allMessages: allMessages,
+              allMessages: readAllMessages(),
               channelId: channelId,
               currentPubkey: currentPubkey,
               isMember: isMember,

@@ -142,11 +142,14 @@ class ChannelMessagesNotifier extends Notifier<AsyncValue<List<NostrEvent>>>
   }) =>
       pruneSavedMessageTargets(ref, scope, channelId, targets, edited: edited);
 
-  void _invalidateThreadRoot(String root) => ref.invalidate(
-    threadRepliesProvider(
+  void _foldLiveThreadReplies(String root, List<NostrEvent> replies) {
+    final liveReplies = threadLiveRepliesProvider(
       ThreadRepliesArgs(channelId: channelId, rootId: root),
-    ),
-  );
+    );
+    if (ref.exists(liveReplies)) {
+      ref.read(liveReplies.notifier).fold(replies);
+    }
+  }
 
   void _confirmLocalThreadReplies(String root, Set<String> ids) {
     final localReplies = threadLocalRepliesProvider(

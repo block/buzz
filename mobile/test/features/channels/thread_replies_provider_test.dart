@@ -17,6 +17,7 @@ class _FakeRelaySession extends RelaySessionNotifier {
   // When set, each query answers with the next page instead of [replies].
   List<List<NostrEvent>>? pages;
   Completer<List<NostrEvent>>? nextQueryGate;
+  Object? queryError;
 
   @override
   SessionState build() => const SessionState(status: SessionStatus.connected);
@@ -32,6 +33,8 @@ class _FakeRelaySession extends RelaySessionNotifier {
   }) async {
     queryCount++;
     filtersSeen.addAll(filters);
+    final error = queryError;
+    if (error != null) throw error;
     final gate = nextQueryGate;
     if (gate != null) {
       nextQueryGate = null;
@@ -540,4 +543,71 @@ void main() {
     expect(reopened.map((event) => event.id), ['r1', 'r2']);
     expect(fakeSession.queryCount, queriesAfterFirstLoad + 1);
   });
+
+  test(
+    'live replies fold without refetching, reconcile on reconnect, and clear on access denial',
+    () async {
+      final r1 = _reply('r1', 1000);
+      final rLiveDeletedOffline = _reply('r-live-deleted', 1500);
+      final rLiveDuringRefresh = _reply('r-live-late', 2000);
+      final session = _FakeRelaySession()..replies = [r1];
+      final container = ProviderContainer(
+        retry: (_, _) => null,
+        overrides: [relaySessionProvider.overrideWith(() => session)],
+      );
+      addTearDown(container.dispose);
+
+      final combined = container.listen(
+        threadRepliesWithLocalProvider(args),
+        (_, _) {},
+      );
+      await container.read(threadRepliesProvider(args).future);
+      await container.pump();
+      final queriesAfterOpen = session.queryCount;
+
+      // Folding a live reply updates combined replies with zero relay queries.
+      container.read(threadLiveRepliesProvider(args).notifier).fold([
+        rLiveDeletedOffline,
+      ]);
+      await container.pump();
+      expect(combined.read().requireValue.map((e) => e.id), [
+        'r1',
+        'r-live-deleted',
+      ]);
+      expect(session.queryCount, queriesAfterOpen);
+
+      // Reconnect triggers a refresh: a pre-refresh live reply absent from
+      // relay truth (deleted offline) is dropped, while a reply folded during
+      // the in-flight refresh survives reconciliation.
+      final reconnectGate = Completer<List<NostrEvent>>();
+      session.nextQueryGate = reconnectGate;
+      session.setStatus(SessionStatus.reconnecting);
+      await container.pump();
+      session.setStatus(SessionStatus.connected);
+      await container.pump();
+      container.read(threadLiveRepliesProvider(args).notifier).fold([
+        rLiveDuringRefresh,
+      ]);
+      reconnectGate.complete([r1]);
+      await container.read(threadRepliesProvider(args).future);
+      await container.pump();
+      expect(combined.read().requireValue.map((e) => e.id), [
+        'r1',
+        'r-live-late',
+      ]);
+
+      // Access denial clears folded live replies immediately.
+      session.queryError = RelayException(
+        403,
+        '{"error":"restricted: not a channel member"}',
+      );
+      container.invalidate(threadRepliesProvider(args));
+      await expectLater(
+        container.read(threadRepliesProvider(args).future),
+        throwsA(isA<RelayException>()),
+      );
+      await container.pump();
+      expect(container.read(threadLiveRepliesProvider(args)), isEmpty);
+    },
+  );
 }

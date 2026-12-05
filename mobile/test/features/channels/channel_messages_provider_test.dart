@@ -2539,22 +2539,10 @@ void main() {
   );
 
   test(
-    'websocket fallback refetches an open thread when a reply arrives live',
+    'websocket fallback folds live replies into an open thread without refetching',
     () async {
       final relaySession = _RecordingRelaySessionNotifier(
-        queryResults: [
-          Exception('channel window unavailable'),
-          <NostrEvent>[],
-          [
-            _event(
-              id: 'reply',
-              createdAt: 20,
-              extraTags: const [
-                ['e', threadIdRoot, '', 'reply'],
-              ],
-            ),
-          ],
-        ],
+        queryResults: [Exception('channel window unavailable'), <NostrEvent>[]],
       );
       final container = _buildContainer(relaySession);
       addTearDown(container.dispose);
@@ -2570,11 +2558,12 @@ void main() {
         rootId: threadIdRoot,
       );
       final subscription = container.listen(
-        threadRepliesProvider(args),
+        threadRepliesWithLocalProvider(args),
         (_, _) {},
       );
       addTearDown(subscription.close);
       expect(await container.read(threadRepliesProvider(args).future), isEmpty);
+      expect(relaySession.operations, ['subscribe', 'query', 'fetch', 'query']);
 
       relaySession.emit(
         _event(
@@ -2588,11 +2577,13 @@ void main() {
       await _pumpEventQueue();
 
       expect(
-        (await container.read(
-          threadRepliesProvider(args).future,
-        )).map((event) => event.id),
+        container
+            .read(threadRepliesWithLocalProvider(args))
+            .requireValue
+            .map((event) => event.id),
         ['reply'],
       );
+      expect(relaySession.operations, ['subscribe', 'query', 'fetch', 'query']);
     },
   );
 

@@ -1528,4 +1528,338 @@ void main() {
       expect(grouped.map((group) => group.length), [2, 1, 1, 1, 1]);
     });
   });
+
+  group('TimelineFormatter incremental structural sharing', () {
+    NostrEvent editEvent({
+      required String id,
+      required String targetId,
+      required String content,
+      String pubkey = 'alice',
+      int createdAt = 1100,
+      List<List<String>> extraTags = const [],
+    }) => NostrEvent(
+      id: id,
+      pubkey: pubkey,
+      createdAt: createdAt,
+      kind: EventKind.streamMessageEdit,
+      tags: [
+        ['h', 'ch1'],
+        ['e', targetId],
+        ...extraTags,
+      ],
+      content: content,
+      sig: '',
+    );
+
+    NostrEvent reactionEvent({
+      required String id,
+      required String targetId,
+      required String emoji,
+      String pubkey = 'bob',
+      int createdAt = 1100,
+    }) => NostrEvent(
+      id: id,
+      pubkey: pubkey,
+      createdAt: createdAt,
+      kind: EventKind.reaction,
+      tags: [
+        ['h', 'ch1'],
+        ['e', targetId],
+      ],
+      content: emoji,
+      sig: '',
+    );
+
+    NostrEvent deleteEvent({
+      required String id,
+      required String targetId,
+      String pubkey = 'alice',
+      int createdAt = 1200,
+    }) => NostrEvent(
+      id: id,
+      pubkey: pubkey,
+      createdAt: createdAt,
+      kind: EventKind.deletion,
+      tags: [
+        ['h', 'ch1'],
+        ['e', targetId],
+      ],
+      content: '',
+      sig: '',
+    );
+
+    test('reuses untouched TimelineMessage instances and invalidates on '
+        'derived-field or authority changes', () {
+      final msgAId = 'a' * 64;
+      final msgBId = 'b' * 64;
+      final msgCId = 'c' * 64;
+      final edit1Id = '1' * 64;
+      final edit2Id = '2' * 64;
+      final ownerEditId = '3' * 64;
+      final msgA = _textMsg(
+        id: msgAId,
+        pubkey: 'alice',
+        content: 'A',
+        createdAt: 1000,
+      );
+      final msgB = _textMsg(
+        id: msgBId,
+        pubkey: 'bob',
+        content: 'B',
+        createdAt: 1010,
+      );
+      final msgC = _textMsg(
+        id: msgCId,
+        pubkey: 'carol',
+        content: 'C',
+        createdAt: 1020,
+      );
+      final edit1 = editEvent(
+        id: edit1Id,
+        targetId: msgAId,
+        content: 'A-v1',
+        createdAt: 1050,
+      );
+      final edit2 = editEvent(
+        id: edit2Id,
+        targetId: msgAId,
+        content: 'A-v2',
+        createdAt: 1060,
+      );
+      final delEdit2 = deleteEvent(
+        id: 'del-e2',
+        targetId: edit2Id,
+        createdAt: 1070,
+      );
+      final ownerEdit = editEvent(
+        id: ownerEditId,
+        targetId: msgAId,
+        pubkey: 'owner',
+        content: 'A-owner',
+        createdAt: 1080,
+      );
+      final reactFire = reactionEvent(
+        id: 'r1',
+        targetId: msgAId,
+        emoji: '🔥',
+        pubkey: 'bob',
+        createdAt: 1051,
+      );
+      final reactHeart = reactionEvent(
+        id: 'r2',
+        targetId: msgAId,
+        emoji: '❤️',
+        pubkey: 'carol',
+        createdAt: 1052,
+      );
+      final delReactFire = deleteEvent(
+        id: 'del-r1',
+        targetId: 'r1',
+        pubkey: 'bob',
+        createdAt: 1055,
+      );
+      final delMsgA = deleteEvent(
+        id: 'del-a',
+        targetId: msgAId,
+        createdAt: 1090,
+      );
+
+      final cases =
+          <
+            ({
+              String name,
+              List<NostrEvent> initial,
+              String? initialCurrentPubkey,
+              Map<String, String> initialAgentOwners,
+              List<NostrEvent> next,
+              String? nextCurrentPubkey,
+              Map<String, String> nextAgentOwners,
+              bool expectMsgAReused,
+              bool expectMsgBReused,
+              void Function(List<TimelineMessage> result) verify,
+            })
+          >[
+            (
+              name: 'appending sibling keeps untouched messages identical',
+              initial: [msgA, msgB],
+              initialCurrentPubkey: 'bob',
+              initialAgentOwners: const {},
+              next: [msgA, msgB, msgC],
+              nextCurrentPubkey: 'bob',
+              nextAgentOwners: const {},
+              expectMsgAReused: true,
+              expectMsgBReused: true,
+              verify: (r) =>
+                  expect(r.map((m) => m.id), [msgAId, msgBId, msgCId]),
+            ),
+            (
+              name:
+                  'reaction added invalidates only target and keeps insertion order',
+              initial: [msgA, msgB, reactFire],
+              initialCurrentPubkey: 'bob',
+              initialAgentOwners: const {},
+              next: [msgA, msgB, reactFire, reactHeart],
+              nextCurrentPubkey: 'bob',
+              nextAgentOwners: const {},
+              expectMsgAReused: false,
+              expectMsgBReused: true,
+              verify: (r) =>
+                  expect(r.first.reactions.map((g) => g.emoji), ['🔥', '❤️']),
+            ),
+            (
+              name: 'reaction order change invalidates target',
+              initial: [msgA, msgB, reactFire, reactHeart],
+              initialCurrentPubkey: 'bob',
+              initialAgentOwners: const {},
+              next: [msgA, msgB, reactHeart, reactFire],
+              nextCurrentPubkey: 'bob',
+              nextAgentOwners: const {},
+              expectMsgAReused: false,
+              expectMsgBReused: true,
+              verify: (r) =>
+                  expect(r.first.reactions.map((g) => g.emoji), ['❤️', '🔥']),
+            ),
+            (
+              name: 'reaction deletion invalidates only target',
+              initial: [msgA, msgB, reactFire, reactHeart],
+              initialCurrentPubkey: 'bob',
+              initialAgentOwners: const {},
+              next: [msgA, msgB, reactFire, reactHeart, delReactFire],
+              nextCurrentPubkey: 'bob',
+              nextAgentOwners: const {},
+              expectMsgAReused: false,
+              expectMsgBReused: true,
+              verify: (r) =>
+                  expect(r.first.reactions.map((g) => g.emoji), ['❤️']),
+            ),
+            (
+              name: 'deleting latest edit falls back to prior edit',
+              initial: [msgA, msgB, edit1, edit2],
+              initialCurrentPubkey: 'bob',
+              initialAgentOwners: const {},
+              next: [msgA, msgB, edit1, edit2, delEdit2],
+              nextCurrentPubkey: 'bob',
+              nextAgentOwners: const {},
+              expectMsgAReused: false,
+              expectMsgBReused: true,
+              verify: (r) => expect(r.first.content, 'A-v1'),
+            ),
+            (
+              name:
+                  'out-of-order edit before target updates when target arrives',
+              initial: [edit1, msgB],
+              initialCurrentPubkey: 'bob',
+              initialAgentOwners: const {},
+              next: [edit1, msgA, msgB],
+              nextCurrentPubkey: 'bob',
+              nextAgentOwners: const {},
+              expectMsgAReused: false,
+              expectMsgBReused: true,
+              verify: (r) =>
+                  expect(r.firstWhere((m) => m.id == msgAId).content, 'A-v1'),
+            ),
+            (
+              name:
+                  'agentOwners change invalidates newly authorized edit target',
+              initial: [msgA, msgB, ownerEdit],
+              initialCurrentPubkey: 'bob',
+              initialAgentOwners: const {},
+              next: [msgA, msgB, ownerEdit],
+              nextCurrentPubkey: 'bob',
+              nextAgentOwners: const {'alice': 'owner'},
+              expectMsgAReused: false,
+              expectMsgBReused: true,
+              verify: (r) => expect(r.first.content, 'A-owner'),
+            ),
+            (
+              name:
+                  'currentPubkey change invalidates reacted target but keeps unreacted sibling',
+              initial: [msgA, msgB, reactFire],
+              initialCurrentPubkey: 'carol',
+              initialAgentOwners: const {},
+              next: [msgA, msgB, reactFire],
+              nextCurrentPubkey: 'bob',
+              nextAgentOwners: const {},
+              expectMsgAReused: false,
+              expectMsgBReused: true,
+              verify: (r) =>
+                  expect(r.first.reactions.single.reactedByCurrentUser, isTrue),
+            ),
+            (
+              name: 'deleting message removes it without rebuilding sibling',
+              initial: [msgA, msgB],
+              initialCurrentPubkey: 'bob',
+              initialAgentOwners: const {},
+              next: [msgA, msgB, delMsgA],
+              nextCurrentPubkey: 'bob',
+              nextAgentOwners: const {},
+              expectMsgAReused: false,
+              expectMsgBReused: true,
+              verify: (r) => expect(r.map((m) => m.id), [msgBId]),
+            ),
+          ];
+
+      for (final c in cases) {
+        final formatter = TimelineFormatter();
+        final first = formatter.format(
+          c.initial,
+          currentPubkey: c.initialCurrentPubkey,
+          agentOwners: c.initialAgentOwners,
+        );
+        final second = formatter.format(
+          c.next,
+          currentPubkey: c.nextCurrentPubkey,
+          agentOwners: c.nextAgentOwners,
+        );
+        // Must match fresh stateless formatting exactly.
+        final stateless = formatTimeline(
+          c.next,
+          currentPubkey: c.nextCurrentPubkey,
+          agentOwners: c.nextAgentOwners,
+        );
+        expect(
+          [
+            for (final m in second)
+              [
+                m.id,
+                m.content,
+                m.edited,
+                [
+                  for (final r in m.reactions)
+                    [r.emoji, r.userPubkeys, r.reactedByCurrentUser],
+                ],
+              ],
+          ],
+          [
+            for (final m in stateless)
+              [
+                m.id,
+                m.content,
+                m.edited,
+                [
+                  for (final r in m.reactions)
+                    [r.emoji, r.userPubkeys, r.reactedByCurrentUser],
+                ],
+              ],
+          ],
+          reason: '${c.name}: must match stateless formatTimeline',
+        );
+        final prevById = {for (final m in first) m.id: m};
+        final nextById = {for (final m in second) m.id: m};
+        if (prevById.containsKey(msgAId) && nextById.containsKey(msgAId)) {
+          expect(
+            identical(prevById[msgAId], nextById[msgAId]),
+            c.expectMsgAReused,
+            reason: '${c.name}: msg-a identity',
+          );
+        }
+        expect(
+          identical(prevById[msgBId], nextById[msgBId]),
+          c.expectMsgBReused,
+          reason: '${c.name}: msg-b identity',
+        );
+        c.verify(second);
+      }
+    });
+  });
 }

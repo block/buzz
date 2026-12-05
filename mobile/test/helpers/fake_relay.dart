@@ -411,6 +411,8 @@ class FakeRelay {
     }
     final events = filters.length == 1 && filters.single['top_level'] == true
         ? _channelWindow(filters.single)
+        : filters.length == 1 && filters.single.containsKey('thread_cursor')
+        ? _threadPage(filters.single)
         : _query(filters);
     if (events == null) return http.Response('unanswerable', 501);
     return http.Response(jsonEncode([for (final e in events) e.toJson()]), 200);
@@ -478,6 +480,57 @@ class FakeRelay {
         sig: 'sig',
       ),
     ];
+  }
+
+  /// Insertion-complete thread reply page (`thread_cursor`, `thread_cursor_id`,
+  /// `depth_limit`, optional `include_aux`), ordered by `(created_at ASC, id ASC)`.
+  List<NostrEvent>? _threadPage(Map<String, dynamic> filter) {
+    final channel = ((filter['#h'] as List).single as String).toLowerCase();
+    final rootId = (filter['#e'] as List).single as String;
+    final cursorTs = filter['thread_cursor'] as int;
+    final cursorId = (filter['thread_cursor_id'] as String?) ?? '';
+    final limit = filter['limit'] as int?;
+    final base = {
+      for (final MapEntry(:key, :value) in filter.entries)
+        if (!_threadPageKeys.contains(key)) key: value,
+    };
+    if (!_answerable([base])) return null;
+    final rows = <NostrEvent>[];
+    for (final event in stored) {
+      if (!_matches(base, event)) continue;
+      final ref = event.threadReference;
+      if (ref.parentId == null || ref.rootId != rootId) continue;
+      if (event.kind == EventKind.reaction ||
+          event.kind == EventKind.deletion) {
+        continue;
+      }
+      final afterCursor =
+          event.createdAt > cursorTs ||
+          (event.createdAt == cursorTs && event.id.compareTo(cursorId) > 0);
+      if (!afterCursor) continue;
+      rows.add(event);
+    }
+    rows.sort(
+      (a, b) => a.createdAt != b.createdAt
+          ? a.createdAt.compareTo(b.createdAt)
+          : a.id.compareTo(b.id),
+    );
+    final page = limit == null ? rows : rows.take(limit).toList();
+    if (filter['include_aux'] != true) return page;
+    final targets = {rootId, for (final row in page) row.id};
+    final aux = stored.where(
+      (event) =>
+          event.channelId?.toLowerCase() == channel &&
+          (event.kind == EventKind.reaction ||
+              event.kind == EventKind.streamMessageEdit ||
+              event.kind == EventKind.deletion ||
+              event.kind == EventKind.nip29DeleteEvent) &&
+          event.tags.any(
+            (tag) =>
+                tag.length > 1 && tag[0] == 'e' && targets.contains(tag[1]),
+          ),
+    );
+    return [...page, ...aux];
   }
 }
 
@@ -561,6 +614,13 @@ const _windowKeys = {
   'include_aux',
   'before_id',
   'until',
+  'limit',
+};
+const _threadPageKeys = {
+  'thread_cursor',
+  'thread_cursor_id',
+  'depth_limit',
+  'include_aux',
   'limit',
 };
 

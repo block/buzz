@@ -386,7 +386,7 @@ IosNavigationAction _huddleNavigationAction(
 class _HuddleJoinSurface extends HookConsumerWidget {
   const _HuddleJoinSurface({
     required this.message,
-    required this.allMessages,
+    required this.huddleEndedAt,
     required this.parentChannelId,
     required this.isMember,
     required this.isArchived,
@@ -394,7 +394,7 @@ class _HuddleJoinSurface extends HookConsumerWidget {
   });
 
   final TimelineMessage message;
-  final List<TimelineMessage> allMessages;
+  final int? huddleEndedAt;
   final String parentChannelId;
   final bool isMember;
   final bool isArchived;
@@ -412,11 +412,7 @@ class _HuddleJoinSurface extends HookConsumerWidget {
         isThisSession &&
         session.phase == HuddleSessionPhase.failed &&
         _isUnavailableHuddleError(session.error);
-    final ended = _huddleEnded(
-      start: message,
-      allMessages: allMessages,
-      ephemeralChannelId: ephemeralChannelId,
-    );
+    final ended = huddleEndedAt != null;
     final now = useState(DateTime.now());
     final stale =
         now.value.difference(
@@ -510,7 +506,7 @@ class _HuddleJoinSurface extends HookConsumerWidget {
                     ),
                     _HuddleCardSummary(
                       message: message,
-                      allMessages: allMessages,
+                      huddleEndedAt: huddleEndedAt,
                       parentChannelId: parentChannelId,
                       now: now.value,
                       finished: historyState || unavailable,
@@ -566,17 +562,6 @@ class _HuddleJoinSurface extends HookConsumerWidget {
     );
   }
 }
-
-bool _huddleEnded({
-  required TimelineMessage start,
-  required List<TimelineMessage> allMessages,
-  required String ephemeralChannelId,
-}) => allMessages.any((candidate) {
-  final event = candidate.systemEvent;
-  return candidate.createdAt >= start.createdAt &&
-      event?.type == SystemEventType.huddleEnded &&
-      event?.ephemeralChannelId == ephemeralChannelId;
-});
 
 Future<void> _startMobileHuddleFromChannel({
   required BuildContext context,

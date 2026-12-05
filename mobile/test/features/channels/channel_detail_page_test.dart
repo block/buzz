@@ -6890,16 +6890,15 @@ void main() {
 
       // A relay recount changes only the summary, so the next list rebuild
       // must refresh that row while leaving the others alone.
-      summaries['msg1'] = const ChannelWindowThreadSummary(
-        replyCount: 3,
-        descendantCount: 3,
-        lastReplyAt: 1000,
-        participantPubkeys: ['bob'],
-      );
-      await tester.enterText(
-        find.byType(TextField),
-        'one\ntwo\nthree\nfour\nfive',
-      );
+      notifier.setSummaries({
+        ...summaries,
+        'msg1': const ChannelWindowThreadSummary(
+          replyCount: 3,
+          descendantCount: 3,
+          lastReplyAt: 1000,
+          participantPubkeys: ['bob'],
+        ),
+      });
       await tester.pumpAndSettle();
       expect(findRichText('3 replies'), findsOneWidget);
       expect(row('msg2'), same(rowsBefore[1]));
@@ -23640,8 +23639,23 @@ class _FakeMessagesNotifier extends ChannelMessagesNotifier {
 
   /// Makes [fetchOlder] throw, as a legacy history request can.
   bool throwOlderFetch = false;
-  final Map<String, ChannelWindowThreadSummary> summaries;
+  Map<String, ChannelWindowThreadSummary> summaries;
+  final _fakeSummaryListeners = <void Function()>[];
   final loadedEventIds = <String>{};
+
+  @override
+  void Function() addSummaryListener(void Function() listener) {
+    _fakeSummaryListeners.add(listener);
+    return () => _fakeSummaryListeners.remove(listener);
+  }
+
+  void setSummaries(Map<String, ChannelWindowThreadSummary> next) {
+    summaries = Map<String, ChannelWindowThreadSummary>.of(next);
+    for (final listener in List<void Function()>.of(_fakeSummaryListeners)) {
+      listener();
+    }
+  }
+
   @override
   Future<void> loadEventsById(Iterable<String> eventIds) async {
     loadedEventIds.addAll(eventIds);

@@ -1,12 +1,27 @@
 part of '../channel_detail_page.dart';
 
+/// Stable closure returning the latest formatted timeline snapshot at tap time,
+/// so cached rows do not capture `allMessages` in their inputs.
+List<TimelineMessage> Function() _useAllMessagesReader(
+  List<TimelineMessage> allMessages,
+) {
+  final latest = useRef(allMessages);
+  latest.value = allMessages;
+  return useMemoized(
+    () =>
+        () => latest.value,
+    const [],
+  );
+}
+
 /// Built timeline rows, kept for reuse.
 ///
 /// A rebuild of the message list (a new bottom inset as the composer grows
-/// or the keyboard moves, or a page dependency settling after a reconnect)
-/// builds new row widgets, and Flutter rebuilds every visible row for them.
-/// Returning the previous widget instead skips that work. Anything a row reads
-/// from providers still rebuilds it through its own watch.
+/// or the keyboard moves, a live event arriving on another row, or a page
+/// dependency settling after a reconnect) builds new row widgets, and Flutter
+/// rebuilds every visible row for them. Returning the previous widget instead
+/// skips that work. Anything a row reads from providers still rebuilds it
+/// through its own watch.
 _RowCache _useRowCache(_MessageList list, List<Object?> pageInputs) {
   final cache = useMemoized(_RowCache.new);
   cache.retainFor(list, pageInputs);
@@ -16,6 +31,8 @@ _RowCache _useRowCache(_MessageList list, List<Object?> pageInputs) {
 class _RowCache {
   static const _limit = 400;
 
+  // Dart's default Map preserves insertion order, so remove+reinsert tracks
+  // recency for O(1) LRU eviction.
   final Map<String, _BuiltRow> _rows = {};
   List<Object?> _shared = const [];
 
@@ -23,7 +40,6 @@ class _RowCache {
   void retainFor(_MessageList list, List<Object?> pageInputs) {
     final shared = [
       ...pageInputs,
-      list.allMessages,
       list.channelId,
       list.currentPubkey,
       list.isMember,
@@ -43,12 +59,17 @@ class _RowCache {
   Widget? reuse(TimelineMessage message, List<Object?> inputs) {
     final row = _rows[message.id];
     if (row == null || !identical(row.message, message)) return null;
-    return _sameInputs(row.inputs, inputs) ? row.widget : null;
+    if (!_sameInputs(row.inputs, inputs)) return null;
+    _rows.remove(message.id);
+    _rows[message.id] = row;
+    return row.widget;
   }
 
   Widget keep(TimelineMessage message, List<Object?> inputs, Widget widget) {
-    // Scrolling builds rows without a list rebuild, so bound the cache here.
-    if (_rows.length >= _limit) _rows.clear();
+    _rows.remove(message.id);
+    while (_rows.length >= _limit) {
+      _rows.remove(_rows.keys.first);
+    }
     _rows[message.id] = (message: message, inputs: inputs, widget: widget);
     return widget;
   }
@@ -60,18 +81,71 @@ typedef _BuiltRow = ({
   Widget widget,
 });
 
+typedef _RowDisplayFlags = ({
+  bool showDayDivider,
+  bool showAuthor,
+  bool showAvatar,
+  bool endsDay,
+});
+
+/// Derives the neighbor-dependent flags for a main-timeline row so [_rowInputs]
+/// depends only on visual boundaries rather than neighbor object identity.
+_RowDisplayFlags _rowDisplayFlags(
+  List<List<MainTimelineEntry>> displayEntries,
+  int chronIdx,
+) {
+  final message = displayEntries[chronIdx].first.message;
+  final prevMessage = chronIdx > 0
+      ? displayEntries[chronIdx - 1].first.message
+      : null;
+  final nextMessage = chronIdx + 1 < displayEntries.length
+      ? displayEntries[chronIdx + 1].first.message
+      : null;
+  final showDayDivider =
+      prevMessage == null ||
+      !isSameDay(prevMessage.createdAt, message.createdAt);
+  final showAuthor =
+      !message.isSystem &&
+      (message.hasAttachments ||
+          prevMessage?.hasAttachments == true ||
+          prevMessage == null ||
+          prevMessage.isSystem ||
+          showDayDivider ||
+          prevMessage.pubkey.toLowerCase() != message.pubkey.toLowerCase() ||
+          (message.createdAt - prevMessage.createdAt) > 300);
+  final showAvatar =
+      message.hasAttachments ||
+      nextMessage == null ||
+      nextMessage.isSystem ||
+      nextMessage.hasAttachments ||
+      !isSameDay(message.createdAt, nextMessage.createdAt) ||
+      nextMessage.pubkey.toLowerCase() != message.pubkey.toLowerCase() ||
+      nextMessage.createdAt - message.createdAt > 300;
+  final endsDay =
+      nextMessage != null &&
+      !isSameDay(message.createdAt, nextMessage.createdAt);
+  return (
+    showDayDivider: showDayDivider,
+    showAuthor: showAuthor,
+    showAvatar: showAvatar,
+    endsDay: endsDay,
+  );
+}
+
 /// Everything one timeline row is built from beyond the shared inputs.
 ///
-/// [rowInputs] holds the neighbors, which decide the day divider, author and
-/// avatar, and anything else particular to the row.
+/// [rowInputs] holds the derived neighbor flags (day divider, author, avatar,
+/// edge position) and anything else particular to the row.
 List<Object?> _rowInputs(
   List<MainTimelineEntry> entryGroup,
   List<Object?> rowInputs,
 ) {
-  final summary = entryGroup.first.summary;
+  final first = entryGroup.first;
+  final summary = first.summary;
   return [
     for (final input in rowInputs)
       if (input is Iterable) ...[input.length, ...input] else input,
+    first.huddleEndedAt,
     summary?.replyCount,
     summary?.isLowerBound,
     summary?.isCountPending,
