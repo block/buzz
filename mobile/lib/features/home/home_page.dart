@@ -137,7 +137,7 @@ class HomePage extends HookConsumerWidget {
         expandHome || wide || conversations.selectedId == null;
     final phoneNavigation = strip == null && !wide && showWorkspaceNavigation;
     final homeCommunityAvatar = useMemoized(GlobalKey.new);
-    final messagesWidth = useRef<(double, double)?>(null);
+    final messagesLayout = useRef<(double, double, EdgeInsets)?>(null);
     // Read by the memoized Messages page, which a tab switch doesn't rebuild.
     final homeShown = useRef(homeSelected)..value = homeSelected;
     final communitySwitcher = useValueNotifier<VoidCallback?>(null);
@@ -441,16 +441,18 @@ class HomePage extends HookConsumerWidget {
       children: [
         PauseWhenCovered(
           enabled: !homeSelected,
-          // Hidden behind expanded Home, Messages keeps its split width
-          // instead of laying out again at the window's.
+          // Hidden behind expanded Home, Messages keeps its split width and
+          // rail insets instead of laying out again at the window's.
           child: LayoutBuilder(
             builder: (context, constraints) {
               final media = MediaQuery.sizeOf(context).width;
+              final pane = DuoToolbarScope.maybeOf(context);
+              final insets = pane?.contentInsets ?? EdgeInsets.zero;
               if (!expandHome) {
-                messagesWidth.value = (constraints.maxWidth, media);
+                messagesLayout.value = (constraints.maxWidth, media, insets);
               }
-              final (width, mediaWidth) =
-                  messagesWidth.value ?? (constraints.maxWidth, media);
+              final (width, mediaWidth, heldInsets) =
+                  messagesLayout.value ?? (constraints.maxWidth, media, insets);
               return OverflowBox(
                 alignment: Alignment.centerLeft,
                 minWidth: width,
@@ -458,7 +460,15 @@ class HomePage extends HookConsumerWidget {
                 child: MediaQueryOverride(
                   transform: (media) =>
                       media.copyWith(size: Size(mediaWidth, media.size.height)),
-                  child: messages,
+                  child: pane == null
+                      ? messages
+                      : DuoToolbarScope(
+                          strip: pane.strip,
+                          active: pane.active,
+                          contentInsets: heldInsets,
+                          leadingSlots: pane.leadingSlots,
+                          child: messages,
+                        ),
                 ),
               );
             },

@@ -513,15 +513,23 @@ void main() {
           .controller
           .open('sample', (_) => const Scaffold(body: Text('Conversation')));
       await tester.pumpAndSettle();
-      double width() =>
-          tester.getSize(find.byType(ChannelsPage, skipOffstage: false)).width;
-      final split = width();
+      final messages = find.byType(ChannelsPage, skipOffstage: false);
+      // The list body, inside the scaffold's rail insets.
+      final body = find
+          .descendant(
+            of: messages,
+            matching: find.byType(Scrollable, skipOffstage: false),
+          )
+          .first;
+      (double, double) widths() =>
+          (tester.getSize(messages).width, tester.getSize(body).width);
+      final split = widths();
       selectTab(tester, MobileTab.home);
       await tester.pumpAndSettle();
-      expect(width(), split);
+      expect(widths(), split);
       selectTab(tester, MobileTab.messages);
       await tester.pumpAndSettle();
-      expect(width(), split);
+      expect(widths(), split);
     }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
   });
 
