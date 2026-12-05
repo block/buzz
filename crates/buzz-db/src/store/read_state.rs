@@ -287,7 +287,10 @@ mod postgres_tests {
             .unwrap();
         let db = Db::from_pool(pool.clone());
         let community = db
-            .ensure_configured_community(&format!("delta-{}.local", uuid::Uuid::new_v4().simple()))
+            .ensure_configured_community(
+                Scope::Fleet,
+                &format!("delta-{}.local", uuid::Uuid::new_v4().simple()),
+            )
             .await
             .unwrap()
             .id;
