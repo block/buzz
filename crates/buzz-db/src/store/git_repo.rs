@@ -221,6 +221,7 @@ pub struct CommunityNeedingRelayRepo {
 // the relay signs after reserving, so the reservation time bounds the event's
 // `created_at` from below and prunes the monthly partitions at run time. The
 // hour of slack covers a relay clock behind the database's.
+// scope-lint: fleet: the startup sweep finds communities without a current relay repository
 const LIST_COMMUNITIES_NEEDING_RELAY_REPO_SQL: &str = "
 SELECT c.id, c.host
   FROM communities c
