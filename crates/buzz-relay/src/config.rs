@@ -524,6 +524,18 @@ fn positive_u64_from_env(name: &str, default: u64) -> Result<u64, ConfigError> {
     }
 }
 
+/// Reads `BUZZ_MAX_VIDEO_DURATION_SECS`. A malformed, zero, or out-of-range
+/// value fails startup instead of silently keeping the default limit.
+fn max_video_duration_secs_from_env() -> Result<u32, ConfigError> {
+    const NAME: &str = "BUZZ_MAX_VIDEO_DURATION_SECS";
+    let secs = positive_u64_from_env(
+        NAME,
+        u64::from(buzz_media::config::DEFAULT_MAX_VIDEO_DURATION_SECS),
+    )?;
+    u32::try_from(secs)
+        .map_err(|_| ConfigError::InvalidValue(format!("{NAME} must be at most {}", u32::MAX)))
+}
+
 fn rate_limit_config_from_env() -> Result<buzz_auth::RateLimitConfig, ConfigError> {
     let defaults = buzz_auth::RateLimitConfig::default();
     Ok(buzz_auth::RateLimitConfig {
@@ -1191,6 +1203,7 @@ impl Config {
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(500 * 1024 * 1024),
+            max_video_duration_secs: max_video_duration_secs_from_env()?,
             max_file_bytes: std::env::var("BUZZ_MAX_FILE_BYTES")
                 .ok()
                 .and_then(|v| v.parse().ok())
@@ -1973,6 +1986,35 @@ mod tests {
         match before {
             Some(value) => std::env::set_var("BUZZ_NIP_FI_CHANGES", value),
             None => std::env::remove_var("BUZZ_NIP_FI_CHANGES"),
+        }
+    }
+
+    #[test]
+    fn max_video_duration_defaults_to_thirty_minutes_and_rejects_bad_values() {
+        const NAME: &str = "BUZZ_MAX_VIDEO_DURATION_SECS";
+        let (_fi, _cfg) = env_guards();
+        let before = std::env::var(NAME).ok();
+        std::env::remove_var(NAME);
+        assert_eq!(
+            Config::from_env().unwrap().media.max_video_duration_secs,
+            1800
+        );
+        std::env::set_var(NAME, "3600");
+        assert_eq!(
+            Config::from_env().unwrap().media.max_video_duration_secs,
+            3600
+        );
+        for invalid in ["0", "-1", "30m", "", "4294967296"] {
+            std::env::set_var(NAME, invalid);
+            assert!(
+                matches!(Config::from_env(), Err(ConfigError::InvalidValue(message))
+                if message.contains(NAME)),
+                "{invalid:?}"
+            );
+        }
+        match before {
+            Some(value) => std::env::set_var(NAME, value),
+            None => std::env::remove_var(NAME),
         }
     }
 
