@@ -543,6 +543,57 @@ async fn sweep_requires_exact_main_dependencies_and_owner_fi_authority() {
     let steps = std::mem::take(&mut *mock.control.trace_steps.lock().unwrap());
     buzz_conformance::livekit::check_log("buzz-http-test", &steps).unwrap();
 
+    // A main seat listed just before its lease lapsed, then renewed before
+    // judgment, must be judged on a fresh read of that seat, not the listing.
+    let mut lapsed_owner = owner_main.clone();
+    lapsed_owner.attributes.insert(
+        "buzz.deadline".into(),
+        (chrono::Utc::now().timestamp() - 1).to_string(),
+    );
+    let lapsed_listing = vec![lapsed_owner.clone(), agent_main.clone()];
+    let mut expired = baseline.clone();
+    expired.insert(main_name.clone(), lapsed_listing.clone());
+    let mut absent = baseline.clone();
+    absent.insert(main_name.clone(), vec![agent_main.clone()]);
+    for (current, unreadable, expected, label) in [
+        (baseline.clone(), false, vec![], "renewed after listing"),
+        (
+            expired,
+            false,
+            vec![
+                (main_name.clone(), owner_main.identity.clone()),
+                (side_name.clone(), owner_side.identity.clone()),
+            ],
+            "still expired on re-read",
+        ),
+        (
+            absent,
+            false,
+            vec![(side_name.clone(), owner_side.identity.clone())],
+            "left after listing",
+        ),
+        (baseline.clone(), true, vec![], "re-read unavailable"),
+    ] {
+        *mock.rooms.lock().unwrap() = current;
+        mock.stale_lists
+            .lock()
+            .unwrap()
+            .insert(main_name.clone(), lapsed_listing.clone());
+        if unreadable {
+            mock.fail_lists.lock().unwrap().insert(main_name.clone());
+        }
+        mock.control.trace_steps.lock().unwrap().clear();
+        let result = mock.control.sweep(&state).await;
+        mock.fail_lists.lock().unwrap().clear();
+        assert_eq!(result.is_err(), unreadable, "{label}: sweep result");
+        let mut expected = expected;
+        expected.sort();
+        assert_eq!(removals(&mock), expected, "{label}");
+        let steps = std::mem::take(&mut *mock.control.trace_steps.lock().unwrap());
+        buzz_conformance::livekit::check_log("buzz-http-test", &steps).unwrap();
+    }
+    *mock.rooms.lock().unwrap() = baseline.clone();
+
     // Keep the agent directly admitted so owner loss cannot be masked by the
     // actor's delegated membership fallback. Channel roles and FI stay valid.
     let _ = state
