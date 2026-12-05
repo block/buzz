@@ -113,6 +113,8 @@ pub struct QueuedEvent {
     /// admission. `None` for ordinary events and for edits whose original
     /// could not be fetched (routing then falls back to the edit target id).
     pub edit: Option<ResolvedEdit>,
+    /// See [`BatchEvent::fallback_exempt`].
+    pub fallback_exempt: bool,
 }
 
 impl QueuedEvent {
@@ -122,6 +124,7 @@ impl QueuedEvent {
             prompt_tag: self.prompt_tag,
             received_at: self.received_at,
             edit: self.edit,
+            fallback_exempt: self.fallback_exempt,
         }
     }
 }
@@ -134,6 +137,11 @@ pub struct BatchEvent {
     pub received_at: Instant,
     /// See [`QueuedEvent::edit`].
     pub edit: Option<ResolvedEdit>,
+    /// Set when a prompt that carried this request had already invoked a
+    /// tool (the reply or a reaction) before the batch was requeued: no later
+    /// turn owes it a reply fallback. Travels with the event through every
+    /// requeue and merge, so it lasts exactly as long as the request.
+    pub fallback_exempt: bool,
 }
 
 impl BatchEvent {
@@ -747,6 +755,7 @@ impl EventQueue {
                 prompt_tag: be.prompt_tag,
                 received_at: be.received_at, // preserve original timestamp (#46)
                 edit: be.edit,
+                fallback_exempt: be.fallback_exempt,
             });
         }
         // Enforce per-scope cap: trim oldest (back) events if requeue pushed
@@ -812,6 +821,7 @@ impl EventQueue {
                 prompt_tag: be.prompt_tag,
                 received_at: be.received_at,
                 edit: be.edit,
+                fallback_exempt: be.fallback_exempt,
             });
         }
         // Enforce per-scope cap: trim newest (back) events if over limit.
@@ -2720,6 +2730,7 @@ mod tests {
     /// Build a QueuedEvent for the given channel (conversation scope).
     fn make_queued(channel_id: Uuid, content: &str) -> QueuedEvent {
         QueuedEvent {
+            fallback_exempt: false,
             edit: None,
             channel_id,
             scope: conv(channel_id),
@@ -2729,9 +2740,41 @@ mod tests {
         }
     }
 
+    /// A request marked as answered keeps the mark through every requeue
+    /// path and the steer merge.
+    #[test]
+    fn fallback_exemption_survives_requeue_and_merge() {
+        let channel_id = Uuid::new_v4();
+        let mut q = EventQueue::new(DedupMode::Queue);
+        q.push(make_queued(channel_id, "answered"));
+        let mut batch = q.flush_next().unwrap();
+        batch.events[0].fallback_exempt = true;
+        q.mark_complete(channel_id);
+
+        // Backoff retry.
+        assert!(q.requeue(batch).is_none());
+        q.retry_after.clear();
+        let batch = q.flush_next().unwrap();
+        assert!(batch.events[0].fallback_exempt);
+        q.mark_complete(channel_id);
+
+        // Retry without penalty, then a steer carry-over merged with a
+        // fresh request.
+        q.requeue_preserve_timestamps(batch);
+        let batch = q.flush_next().unwrap();
+        assert!(batch.events[0].fallback_exempt);
+        q.mark_complete(channel_id);
+        q.requeue_as_cancelled(batch, CancelReason::Steer);
+        q.push(make_queued(channel_id, "fresh"));
+        let merged = q.flush_next().unwrap();
+        assert!(merged.cancelled_events[0].fallback_exempt);
+        assert!(!merged.events[0].fallback_exempt);
+    }
+
     /// Build a QueuedEvent with a specific `received_at` offset from now.
     fn make_queued_at(channel_id: Uuid, content: &str, age: Duration) -> QueuedEvent {
         QueuedEvent {
+            fallback_exempt: false,
             edit: None,
             channel_id,
             scope: conv(channel_id),
@@ -2754,6 +2797,7 @@ mod tests {
             .sign_with_keys(&keys)
             .unwrap();
         QueuedEvent {
+            fallback_exempt: false,
             edit: None,
             channel_id,
             scope: conv(channel_id),
@@ -2782,6 +2826,7 @@ mod tests {
     /// Build a QueuedEvent for an explicit scope.
     fn make_scoped(scope: SessionScope, content: &str) -> QueuedEvent {
         QueuedEvent {
+            fallback_exempt: false,
             edit: None,
             channel_id: scope.channel_id(),
             scope,
@@ -3094,6 +3139,7 @@ mod tests {
             channel_id: ch,
             scope: conv(ch),
             events: vec![BatchEvent {
+                fallback_exempt: false,
                 edit: None,
                 event,
                 prompt_tag: "@mention".into(),
@@ -3126,12 +3172,14 @@ mod tests {
             channel_id: ch,
             scope: conv(ch),
             events: vec![BatchEvent {
+                fallback_exempt: false,
                 edit: None,
                 event: make_event("the new message"),
                 prompt_tag: "@mention".into(),
                 received_at: Instant::now(),
             }],
             cancelled_events: vec![BatchEvent {
+                fallback_exempt: false,
                 edit: None,
                 event: make_event("the original task"),
                 prompt_tag: "@mention".into(),
@@ -3267,12 +3315,14 @@ mod tests {
             scope: conv(ch),
             events: vec![
                 BatchEvent {
+                    fallback_exempt: false,
                     edit: None,
                     event: make_event("new one"),
                     prompt_tag: "@mention".into(),
                     received_at: Instant::now(),
                 },
                 BatchEvent {
+                    fallback_exempt: false,
                     edit: None,
                     event: make_event("new two"),
                     prompt_tag: "@mention".into(),
@@ -3280,6 +3330,7 @@ mod tests {
                 },
             ],
             cancelled_events: vec![BatchEvent {
+                fallback_exempt: false,
                 edit: None,
                 event: make_event("original"),
                 prompt_tag: "@mention".into(),
@@ -3327,12 +3378,14 @@ mod tests {
             channel_id: ch,
             scope: conv(ch),
             events: vec![BatchEvent {
+                fallback_exempt: false,
                 edit: None,
                 event: steering,
                 prompt_tag: "@mention".into(),
                 received_at: Instant::now(),
             }],
             cancelled_events: vec![BatchEvent {
+                fallback_exempt: false,
                 edit: None,
                 event: original,
                 prompt_tag: "@mention".into(),
@@ -3502,18 +3555,21 @@ mod tests {
             scope: conv(ch),
             events: vec![
                 BatchEvent {
+                    fallback_exempt: false,
                     edit: None,
                     event: e1,
                     prompt_tag: "tag-a".into(),
                     received_at: Instant::now(),
                 },
                 BatchEvent {
+                    fallback_exempt: false,
                     edit: None,
                     event: e2,
                     prompt_tag: "tag-b".into(),
                     received_at: Instant::now(),
                 },
                 BatchEvent {
+                    fallback_exempt: false,
                     edit: None,
                     event: e3,
                     prompt_tag: "tag-c".into(),
@@ -3545,6 +3601,7 @@ mod tests {
             channel_id: ch,
             scope: conv(ch),
             events: vec![BatchEvent {
+                fallback_exempt: false,
                 edit: None,
                 event,
                 prompt_tag: "test".into(),
@@ -3570,6 +3627,7 @@ mod tests {
             channel_id: ch,
             scope: conv(ch),
             events: vec![BatchEvent {
+                fallback_exempt: false,
                 edit: None,
                 event,
                 prompt_tag: "test".into(),
@@ -3604,6 +3662,7 @@ mod tests {
             channel_id: ch,
             scope: conv(ch),
             events: vec![BatchEvent {
+                fallback_exempt: false,
                 edit: None,
                 event,
                 prompt_tag: "test".into(),
@@ -3636,6 +3695,7 @@ mod tests {
             channel_id: ch,
             scope: conv(ch),
             events: vec![BatchEvent {
+                fallback_exempt: false,
                 edit: None,
                 event,
                 prompt_tag: "test".into(),
@@ -3665,6 +3725,7 @@ mod tests {
             channel_id: ch,
             scope: conv(ch),
             events: vec![BatchEvent {
+                fallback_exempt: false,
                 edit: None,
                 event,
                 prompt_tag: "test".into(),
@@ -3691,6 +3752,7 @@ mod tests {
             channel_id: ch,
             scope: conv(ch),
             events: vec![BatchEvent {
+                fallback_exempt: false,
                 edit: None,
                 event,
                 prompt_tag: "test".into(),
@@ -3754,6 +3816,7 @@ mod tests {
             channel_id: ch,
             scope: conv(ch),
             events: vec![BatchEvent {
+                fallback_exempt: false,
                 edit: None,
                 event: make_event("hello"),
                 prompt_tag: "test".into(),
@@ -3809,6 +3872,7 @@ mod tests {
             channel_id: ch,
             scope: conv(ch),
             events: vec![BatchEvent {
+                fallback_exempt: false,
                 edit: None,
                 event,
                 prompt_tag: "test".into(),
@@ -3849,6 +3913,7 @@ mod tests {
             channel_id: ch,
             scope: conv(ch),
             events: vec![BatchEvent {
+                fallback_exempt: false,
                 edit: None,
                 event,
                 prompt_tag: "test".into(),
@@ -4078,6 +4143,7 @@ mod tests {
         let old_time = Instant::now() - Duration::from_secs(10);
 
         q.push(QueuedEvent {
+            fallback_exempt: false,
             edit: None,
             channel_id: ch,
             scope: conv(ch),
@@ -4111,12 +4177,14 @@ mod tests {
             channel_id: ch,
             scope: scope.clone(),
             events: vec![BatchEvent {
+                fallback_exempt: false,
                 edit: None,
                 event: make_event("the follow-up"),
                 prompt_tag: "@mention".into(),
                 received_at: Instant::now(),
             }],
             cancelled_events: vec![BatchEvent {
+                fallback_exempt: false,
                 edit: None,
                 event: make_event("the original request"),
                 prompt_tag: "@mention".into(),
@@ -4442,6 +4510,7 @@ mod tests {
             channel_id: ch,
             scope: conv(ch),
             events: vec![BatchEvent {
+                fallback_exempt: false,
                 edit: None,
                 event,
                 prompt_tag: "test".into(),
@@ -4477,6 +4546,7 @@ mod tests {
             channel_id: ch,
             scope: conv(ch),
             events: vec![BatchEvent {
+                fallback_exempt: false,
                 edit: None,
                 event,
                 prompt_tag: "dm".into(),
@@ -4526,6 +4596,7 @@ mod tests {
                         channel_id,
                         scope: SessionScope::derive(policy, channel_id, is_dm, event),
                         events: vec![BatchEvent {
+                            fallback_exempt: false,
                             edit: None,
                             event: event.clone(),
                             prompt_tag: "@mention".into(),
@@ -4609,6 +4680,7 @@ mod tests {
             channel_id: ch,
             scope: conv(ch),
             events: vec![BatchEvent {
+                fallback_exempt: false,
                 edit: None,
                 event,
                 prompt_tag: "@mention".into(),
@@ -4637,6 +4709,7 @@ mod tests {
             channel_id: ch,
             scope: conv(ch),
             events: vec![BatchEvent {
+                fallback_exempt: false,
                 edit: None,
                 event,
                 prompt_tag: "@mention".into(),
@@ -4748,6 +4821,7 @@ mod tests {
         let root_a = "a".repeat(64);
         let root_b = "b".repeat(64);
         let reply = |content: &str, root: &str| BatchEvent {
+            fallback_exempt: false,
             edit: None,
             event: make_event_with_tags(
                 content,
@@ -4825,6 +4899,7 @@ mod tests {
             channel_id: ch,
             scope: conv(ch),
             events: vec![BatchEvent {
+                fallback_exempt: false,
                 edit: None,
                 event,
                 prompt_tag: "dm".into(),
@@ -4883,6 +4958,7 @@ mod tests {
             channel_id: ch,
             scope: conv(ch),
             events: vec![BatchEvent {
+                fallback_exempt: false,
                 edit: None,
                 event,
                 prompt_tag: "@mention".into(),
@@ -5076,6 +5152,7 @@ mod tests {
             (other_agent.clone(), profile(true)),
         ]);
         let in_thread = |keys: &Keys, content: &str| BatchEvent {
+            fallback_exempt: false,
             edit: None,
             event: EventBuilder::new(Kind::Custom(9), content)
                 .tags([
@@ -5157,6 +5234,7 @@ mod tests {
             channel_id: ch,
             scope: conv(ch),
             events: vec![BatchEvent {
+                fallback_exempt: false,
                 edit: None,
                 event,
                 prompt_tag: "dm".into(),
@@ -5229,6 +5307,7 @@ mod tests {
             channel_id: ch,
             scope: conv(ch),
             events: vec![BatchEvent {
+                fallback_exempt: false,
                 edit: None,
                 event,
                 prompt_tag: "test".into(),
@@ -5264,6 +5343,7 @@ mod tests {
             channel_id: ch,
             scope: conv(ch),
             events: vec![BatchEvent {
+                fallback_exempt: false,
                 edit: None,
                 event: make_event("follow up"),
                 prompt_tag: "dm".into(),
@@ -5316,6 +5396,7 @@ mod tests {
             channel_id: ch,
             scope: conv(ch),
             events: vec![BatchEvent {
+                fallback_exempt: false,
                 edit: None,
                 event,
                 prompt_tag: "dm".into(),
@@ -5360,6 +5441,7 @@ mod tests {
             channel_id: ch,
             scope: conv(ch),
             events: vec![BatchEvent {
+                fallback_exempt: false,
                 edit: None,
                 event,
                 prompt_tag: "test".into(),
@@ -5386,6 +5468,7 @@ mod tests {
             channel_id: ch,
             scope: conv(ch),
             events: vec![BatchEvent {
+                fallback_exempt: false,
                 edit: None,
                 event,
                 prompt_tag: "test".into(),
@@ -5411,6 +5494,7 @@ mod tests {
             channel_id: ch,
             scope: conv(ch),
             events: vec![BatchEvent {
+                fallback_exempt: false,
                 edit: None,
                 event,
                 prompt_tag: "test".into(),
@@ -5446,6 +5530,7 @@ mod tests {
             ch,
             None,
             &BatchEvent {
+                fallback_exempt: false,
                 edit: None,
                 event: direct_event,
                 prompt_tag: "test".into(),
@@ -5474,6 +5559,7 @@ mod tests {
             ch,
             None,
             &BatchEvent {
+                fallback_exempt: false,
                 edit: None,
                 event: nested_event,
                 prompt_tag: "test".into(),
@@ -5842,6 +5928,7 @@ mod tests {
             channel_id: ch,
             scope: conv(ch),
             events: vec![BatchEvent {
+                fallback_exempt: false,
                 edit: None,
                 event,
                 prompt_tag: "@mention".into(),
@@ -5886,6 +5973,7 @@ mod tests {
             channel_id: ch,
             scope: conv(ch),
             events: vec![BatchEvent {
+                fallback_exempt: false,
                 edit: None,
                 event,
                 prompt_tag: "@mention".into(),
@@ -5924,6 +6012,7 @@ mod tests {
             channel_id: ch,
             scope: conv(ch),
             events: vec![BatchEvent {
+                fallback_exempt: false,
                 edit: None,
                 event,
                 prompt_tag: "test".into(),
@@ -5955,6 +6044,7 @@ mod tests {
             channel_id: ch,
             scope: conv(ch),
             events: vec![BatchEvent {
+                fallback_exempt: false,
                 edit: None,
                 event,
                 prompt_tag: "test".into(),
@@ -6001,6 +6091,7 @@ mod tests {
             channel_id: ch,
             scope: conv(ch),
             events: vec![BatchEvent {
+                fallback_exempt: false,
                 edit: None,
                 event,
                 prompt_tag: "@mention".into(),
@@ -6039,6 +6130,7 @@ mod tests {
             channel_id: ch,
             scope: conv(ch),
             events: vec![BatchEvent {
+                fallback_exempt: false,
                 edit: None,
                 event,
                 prompt_tag: "@mention".into(),
@@ -6077,12 +6169,14 @@ mod tests {
             scope: conv(ch),
             events: vec![
                 BatchEvent {
+                    fallback_exempt: false,
                     edit: None,
                     event: plain,
                     prompt_tag: "test".into(),
                     received_at: Instant::now(),
                 },
                 BatchEvent {
+                    fallback_exempt: false,
                     edit: None,
                     event: threaded,
                     prompt_tag: "@mention".into(),
@@ -6117,12 +6211,14 @@ mod tests {
             scope: conv(ch),
             events: vec![
                 BatchEvent {
+                    fallback_exempt: false,
                     edit: None,
                     event: threaded,
                     prompt_tag: "@mention".into(),
                     received_at: Instant::now(),
                 },
                 BatchEvent {
+                    fallback_exempt: false,
                     edit: None,
                     event: plain,
                     prompt_tag: "test".into(),
@@ -6153,6 +6249,7 @@ mod tests {
             channel_id,
             scope: conv(channel_id),
             events: vec![BatchEvent {
+                fallback_exempt: false,
                 edit: None,
                 event: make_event(content),
                 prompt_tag: "test".into(),
@@ -6231,6 +6328,7 @@ mod tests {
         // Multi-event batch → no pass-through.
         let mut multi = make_single_batch("@Eva /init");
         multi.events.push(BatchEvent {
+            fallback_exempt: false,
             edit: None,
             event: make_event("another message"),
             prompt_tag: "test".into(),
@@ -6241,6 +6339,7 @@ mod tests {
         // Cancelled carryover → no pass-through.
         let mut cancelled = make_single_batch("@Eva /init");
         cancelled.cancelled_events.push(BatchEvent {
+            fallback_exempt: false,
             edit: None,
             event: make_event("interrupted"),
             prompt_tag: "test".into(),
@@ -6457,6 +6556,7 @@ mod tests {
             channel_id: ch,
             scope: conv(ch),
             events: vec![BatchEvent {
+                fallback_exempt: false,
                 edit: None,
                 event: make_event("hi"),
                 prompt_tag: "test".into(),
@@ -6488,6 +6588,7 @@ mod tests {
             channel_id: ch,
             scope: conv(ch),
             events: vec![BatchEvent {
+                fallback_exempt: false,
                 edit: None,
                 event: make_event("hi"),
                 prompt_tag: "test".into(),
@@ -6518,6 +6619,7 @@ mod tests {
             channel_id: ch,
             scope: conv(ch),
             events: vec![BatchEvent {
+                fallback_exempt: false,
                 edit: None,
                 event: make_event("hi"),
                 prompt_tag: "test".into(),
@@ -6749,6 +6851,7 @@ mod tests {
 
     fn queued_edit(channel_id: Uuid, target: &str, edit: Option<ResolvedEdit>) -> QueuedEvent {
         QueuedEvent {
+            fallback_exempt: false,
             edit,
             channel_id,
             scope: conv(channel_id),
@@ -6764,6 +6867,7 @@ mod tests {
             channel_id,
             scope: conv(channel_id),
             events: vec![BatchEvent {
+                fallback_exempt: false,
                 event,
                 prompt_tag: "@mention".into(),
                 received_at: Instant::now(),
@@ -7173,6 +7277,7 @@ mod tests {
             channel_id: ch,
             scope: conv(ch),
             events: vec![BatchEvent {
+                fallback_exempt: false,
                 edit: None,
                 event,
                 prompt_tag: "test".into(),
