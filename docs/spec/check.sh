@@ -225,7 +225,7 @@ check relayed-ok           NeverRelaysOk             "$NO_SETTER"
 # Restarts are checked twice: liveness with one human, and safety with two, so
 # a non-owner human still meets a restart.  Separation under restart is argued,
 # not checked: one community cannot leak, and Restart only removes seats.
-MAIN_SWEEP='s/^SPECIFICATION Spec$/SPECIFICATION MainSweepSpec/; s/^INVARIANT Safety$/INVARIANT NoMainEvictionFromStaleListing/'
+MAIN_SWEEP='s/^SPECIFICATION Spec$/SPECIFICATION MainSweepSpec/; s/^INVARIANT Safety$/INVARIANT NoMainEvictionOfValidSeatAtJudgment/'
 ONE_COMMUNITY='s/Communities = {c1, c2}/Communities = {c1}/'
 RESTART='s/MaxRestarts = 0/MaxRestarts = 1/'
 HISTORY='s/History = FALSE/History = TRUE/'
@@ -266,7 +266,8 @@ livekit livekit-side-agent-unbound Retirement           "$(fault side-agent-unbo
 livekit livekit-renew-unchecked    Eviction             "$(fault renew-unchecked)" "$ONE_COMMUNITY" "$ONE_HUMAN" "$LEAVES"
 
 echo
-livekit livekit-sweep-stale-main-seat NoMainEvictionFromStaleListing "$MAIN_SWEEP" "$(fault sweep-stale-main-seat)"
+livekit livekit-sweep-stale-main-seat NoMainEvictionOfValidSeatAtJudgment "$MAIN_SWEEP" "$(fault sweep-stale-main-seat)"
+livekit livekit-sweep-remove-fresh-main NoMainEvictionOfValidSeatAtJudgment "$MAIN_SWEEP" "$(fault sweep-remove-fresh-main)"
 livekit livekit-sweep-stale-renew NoRenewalSkewRemoval "$SNAPSHOTS" "$(fault sweep-no-main-reread)"
 livekit livekit-sweep-stale-join  NoMissingMainRemoval "$SNAPSHOTS" "$(fault sweep-no-main-reread)" "$MISSING_MAIN"
 livekit livekit-sweep-stale-expiry NoStaleSideExpiryDenial "$SNAPSHOTS" "$(fault sweep-no-side-reread)"

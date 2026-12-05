@@ -118,7 +118,8 @@ CONSTANTS
 
 Keys == Humans \cup Agents
 FaultNames ==
-    {"sweep-stale-main-seat", "client-community", "room-no-community",
+    {"sweep-stale-main-seat", "sweep-remove-fresh-main",
+     "client-community", "room-no-community",
      "side-unscoped", "side-any-member",
      "agent-publishes-side", "agent-hears-main", "empty-room", "no-revocation",
      "single-remove", "sweep-main-only", "webhook-authority", "no-deadline",
@@ -623,7 +624,7 @@ MainSweepInit ==
                     now |-> 0,
                     renewalPending |-> FALSE,
                     decision |-> "pending",
-                    staleMainDenial |-> FALSE,
+                    validMainAtJudgment |-> FALSE,
                     removedValid |-> FALSE]
 
 DecideMainRenewal ==
@@ -644,10 +645,9 @@ RejudgeMain ==
        IN \/ ~legacy /\ snapshot' = [snapshot EXCEPT !.decision = "defer"]
           \/ snapshot' = [snapshot EXCEPT
                 !.decision = CASE observed = 0 -> "gone"
-                                [] observed > snapshot.now -> "keep"
+                                [] observed > snapshot.now /\ ~Fault("sweep-remove-fresh-main") -> "keep"
                                 [] OTHER -> "remove",
-                !.staleMainDenial = observed > 0 /\ observed <= snapshot.now
-                    /\ MainView > snapshot.now]
+                !.validMainAtJudgment = MainView > snapshot.now]
 
 ApplyMainRemoval ==
     /\ snapshot.decision = "remove"
@@ -661,8 +661,8 @@ MainSweepNext ==
 
 MainSweepSpec == MainSweepInit /\ [][MainSweepNext /\ UNCHANGED vars]_snapshotVars
 
-NoMainEvictionFromStaleListing ==
-    snapshot.decision = "applied" => ~snapshot.staleMainDenial
+NoMainEvictionOfValidSeatAtJudgment ==
+    snapshot.decision = "applied" => ~snapshot.validMainAtJudgment
 
 \* A decided renewal can still land after a fresh judgment. RoomService
 \* cannot make removal conditional on the observed deadline.
