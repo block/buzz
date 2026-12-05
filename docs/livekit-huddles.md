@@ -258,7 +258,9 @@ refreshed ones). This needs a
 livekit-server build that includes livekit/livekit#4344 (merged after
 v1.13.11); the deployment pins livekit/livekit
 `6fd3a33e0c4844f49e5c8ff748c0ac756e880799`, the commit the e2e gates run
-against. Revocation is load-bearing (with it off, a removed token rejoins,
+against. No tagged release carries #4344 yet: v1.13.11 is the latest and
+predates it. The upgrade target is the first tagged release containing #4344; rerun
+the revocation gates against it before moving the pin. Revocation is load-bearing (with it off, a removed token rejoins,
 gate G1), so the relay refuses to enable huddles until a startup probe shows
 LiveKit enforcing it: `RemoveParticipant("<prefix>:probe", "probe",
 revoke_token_ts = now)` on an absent participant returns Ok only when
@@ -318,7 +320,9 @@ persisted relay-signed valid join and checks that the participant is absent.
 The webhook ID and timestamp make retries persist the same event ID; delivery
 may repeat that ID after a publish failure. Room-finished notifications publish
 nothing: a presence read cannot fence a concurrent room recreation, and clients
-treat `48103` as a terminal end, so it comes only from an explicit Buzz end. Liveness (`48104`)
+treat `48103` as a terminal end, so it comes only from an explicit Buzz end. An empty
+room does not end a huddle: the end is the creator's `48103` or the backing
+channel's TTL, so clients must not wait for a relay-published end. Liveness (`48104`)
 comes from `ListParticipants` after the existing authorized parent/session lookup.
 It reports only a currently valid main participant, uses the LiveKit room SID
 as `generation`, and returns unavailable on RoomService errors rather than
@@ -334,6 +338,15 @@ falling back to legacy media state. Join authority never comes from either.
 | `BUZZ_LIVEKIT_ROOM_PREFIX` | Room name prefix, default `buzz`. Lets one LiveKit serve several relays. |
 | `BUZZ_LIVEKIT_LEASE_SECONDS` | Admission lease, default 120, allowed 1–120. Shorter values support integration tests. |
 | `BUZZ_LIVEKIT_SWEEP_SECONDS` | Scheduled sweep interval, default 30, allowed 1–30. Does not change the `now + 30` revocation cutoff. |
+
+LiveKit itself needs these room settings (`deploy/livekit/dev.yaml`; set the
+same in production):
+
+| LiveKit setting | Value | Why |
+|---|---|---|
+| `token_revocation.enabled` | `true` | Load-bearing; see [Revocation](#revocation). The relay's startup probe refuses to enable huddles without it. |
+| `room.max_participants` | `25` | Caps seats per room. Every main-room `join` creates a new admission (side grants reuse it), so without a cap one member could open unbounded seats. It applies to every room, side rooms included, but a side room holds only its agent and its owner's admissions. Buzz agents count toward it, because their tokens never set LiveKit's agent kind. A join past the cap is refused by LiveKit, not the relay, as HTTP 500 on the signal upgrade (`room has exceeded its max participants`), so clients see a failed connect, not a `403`. |
+| `room.auto_create` | `true` (LiveKit's default) | Kept. LiveKit can admit a previously issued, still-valid token into an auto-created room. Token possession alone does not determine room lifetime, and authority never depends on it: the sweep revalidates that seat as it would in any room, and removes it once it can establish the loss of authority and complete the removal. Deferrals on unavailable reads and failed removal RPCs carry over to later passes, as for any seat. Turning it off would add a `CreateRoom` call to every main and side join, and it would still allow a join into a room that is empty but not yet closed. It would not remove the room-recreation race in [the sweep](#the-sweep), because the relay would recreate the room itself. |
 
 The executable probes LiveKit before enabling huddle requests and starts the
 owned eviction task before opening listeners. A failed probe leaves huddles
@@ -498,6 +511,21 @@ have no shared write fence.
 | `Sweep(p, stored)` | `stored = FALSE`: the tombstone write failed after the removal |
 | `Pass`, `Register`, `Refresh`, `Restart` | LiveKit server, cited per action in the model |
 | `SF_vars(Sweep(p, TRUE))` for each seat in `Minted` | the webhook, hook and tick triggers above, retried for each seat |
+
+## Follow-ups
+
+- **Video.** Seats publish only `microphone` (`Sources { None, Mic }` in
+  `buzz-huddle-gate`). Adding camera or screen share means adding a source to
+  `Sources` and to the grant table, then updating `decide` and its Verus
+  proof, the TLA+ grants, the conformance checker's coverage rule and
+  `control::mint`'s source list, and `presence::permissions_match`, whose
+  exhaustive `Sources` match maps only `None` and `Mic`. Timeout restoration
+  also selects the microphone explicitly.
+- **Mesh profiles.** `Profile::RealtimeMedia` and `Profile::HuddleControl` in
+  `buzz-relay-mesh` have had no producer since the audio relay was removed.
+  They stay until every pod runs this release, so an older pod's hello still
+  decodes. After that, remove them along with their `tunnel/directory.rs` wire
+  names.
 
 ## Not covered
 

@@ -375,14 +375,14 @@ mod tests {
         // conditions reach the exact same `denial_frame(route, AuthorizationDenied)`
         // call.  This test pins that call against the production frame builder
         // and asserts that:
-        //   1. Root and audio denial frames carry the correct denial text.
+        //   1. The root denial frame carries the correct denial text.
         //   2. `AuthorizationDenied` HTTP response is 403 exact bytes.
         //   3. `EvidenceRejected` (public) is distinct from `AuthorizationDenied`
         //      (private-state) — the oracle property.
         //
         // Mutation evidence:
         //   A) Change `DenialClass::AuthorizationDenied` in `denial_frame`
-        //      → `nostr_text()` differs → root/audio text assertions panic.
+        //      → `nostr_text()` differs → the root text assertion panics.
         //   B) Swap the root NOTICE with a raw string → JSON parse fails or
         //      content assertion panics.
         //   C) Map `EvidenceRejected` to the same body → distinctness assert panics.
@@ -429,9 +429,9 @@ mod tests {
         );
     }
 
-    // ── Router-level gate: enforce mode, both WS ingresses ────────────────────
+    // ── Router-level gate: enforce mode, root WS ingress ──────────────────────
     //
-    // `check_nip_fi_at_upgrade` is the single pre-101 gate called by BOTH the
+    // `check_nip_fi_at_upgrade` is the single pre-101 gate called by the
     // root relay handler. Tests here drive it
     // with the exact request shapes that must deny and admit, establishing the
     // per-function mutation boundary.
@@ -852,30 +852,26 @@ mod tests {
         };
     }
 
-    // Pins: a shadow upgrade would-deny records under its own ingress, so
-    // audio refusals never count toward root's rate. Mutation: hard-coding
-    // the `ws` route moves the audio records.
+    // Pins: a shadow upgrade would-deny records under the root `ws` ingress.
     #[test]
     fn shadow_upgrade_would_deny_records_its_ingress_route() {
         use crate::nip_fi_shadow_session::tests::shadow_records_by_route;
         let rejecting =
             ScriptedVerifier::new(Err(buzz_auth::VerifierError::InvalidSignatureOrClaims));
         let records = shadow_records_by_route(async {
-            for route in [ROOT] {
-                for headers in [host_headers(), headers_with("Bearer a.b.c")] {
-                    let verifier = Some(&rejecting as &dyn VerifyAssertion);
-                    let outcome = check_nip_fi_at_upgrade(
-                        &crate::access::AccessSlot::default(),
-                        route,
-                        &headers,
-                        &communities(),
-                        verifier,
-                        NipFiMode::Shadow,
-                    )
-                    .now_or_never()
-                    .expect("env resolution never waits");
-                    assert!(matches!(outcome, NipFiUpgradeOutcome::WouldDeny(_)));
-                }
+            for headers in [host_headers(), headers_with("Bearer a.b.c")] {
+                let verifier = Some(&rejecting as &dyn VerifyAssertion);
+                let outcome = check_nip_fi_at_upgrade(
+                    &crate::access::AccessSlot::default(),
+                    ROOT,
+                    &headers,
+                    &communities(),
+                    verifier,
+                    NipFiMode::Shadow,
+                )
+                .now_or_never()
+                .expect("env resolution never waits");
+                assert!(matches!(outcome, NipFiUpgradeOutcome::WouldDeny(_)));
             }
         });
         let expected = ["ws assertion/missing", "ws assertion/rejected"];
