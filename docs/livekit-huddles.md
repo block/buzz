@@ -162,17 +162,16 @@ time, so it is accepted rather than fenced. What bounds it: the relay decides
 a renew only for a valid admission, the deadline written is absolute
 (decision time + lease, never extended on apply), and the sweep removes on
 any loss of authority whatever the deadline (`renew-unchecked` breaks
-`Eviction`). So an admission retires within one lease plus one sweep tick of
-its last renew decision. The model makes the late write revive the deadline;
-the coverage check `RenewBeforeDeadline` must be violated to show it does.
+`Eviction`). Under T1, once renewals stop, the last seat retires within
+one lease plus one sweep tick of the last renew decision. The model makes
+the late write revive the deadline. The coverage check `RenewBeforeDeadline` must be violated to show it does.
 
 `leave` removes at once, but changes no Buzz fact, so a join of the same
 admission already past LiveKit's check can register afterwards and the sweep
-keeps it until the deadline. The client never renews an admission it left, so
-**the deadline is what retires an admission**: after a leave, a lost join
-reply, or a crash, within one lease plus one sweep tick of the last renew
-decision. The model checks this as `Retirement`: once the deadline has passed
-and no renew is in flight, the admission eventually holds no seat.
+keeps it until the deadline. After a leave, a lost join reply, or a crash,
+the last mint or renew decision determines when the seat expires. The model
+checks this as `Retirement`: once the deadline has passed and no renew is in
+flight, the admission eventually holds no seat.
 
 Side-room hint: when an agent is seated, the relay sends RoomService
 `SendData`, reliable, topic `buzz.huddle.side-room`, empty payload, with
@@ -306,11 +305,10 @@ That eviction is the guarantee, with these bounds:
   after three attempts of 3-5 s, `rtcservice.go:408`).
 
 Under T1 and T2 a refreshed token can only be fresh for a participant the
-sweep would keep. Established media keeps flowing until the removal lands,
-so huddle authority ends within one sweep tick, not instantly. T1 is an
-operational target under healthy dependencies, not a bound under arbitrary
-load or outages. The compose run with a 5 s tick admitted 200 concurrent joins
-in rooms of 10 and in a single room (`LK_ROOM=1000`); measured T1 maxima were
+sweep would keep. Established media keeps flowing until removal succeeds.
+T1 is an operational target under healthy dependencies. Load or outages
+can delay the sweep. The compose run with a 5 s tick admitted 200 concurrent
+joins in rooms of 10 and in a single room (`LK_ROOM=1000`); measured T1 maxima were
 472 ms and 83 ms respectively. Those are eviction latencies, not whole-pass
 sweep durations.
 
