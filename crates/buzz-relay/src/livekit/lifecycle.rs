@@ -96,7 +96,7 @@ impl Control {
                 ];
                 let previous = state
                     .db
-                    .query_events(
+                    .query_events_for_event_write(
                         Scope::Community(community),
                         &buzz_db::EventQuery {
                             community_id: community,
