@@ -93,17 +93,19 @@ impl Mock {
                         "/twirp/livekit.RoomService/ListRooms",
                         post(move || {
                             let fail = room_failure.load(std::sync::atomic::Ordering::Relaxed);
+                            // Release `rooms` before `sids`: ListParticipants
+                            // takes them in the opposite order.
+                            let names: Vec<String> =
+                                listed.lock().unwrap().keys().cloned().collect();
                             let sids = room_sids.lock().unwrap();
-                            let rooms = listed
-                                .lock()
-                                .unwrap()
-                                .keys()
+                            let rooms = names
+                                .into_iter()
                                 .map(|name| livekit_protocol::Room {
-                                    name: name.clone(),
                                     sid: sids
-                                        .get(name)
+                                        .get(&name)
                                         .cloned()
                                         .unwrap_or_else(|| format!("RM_{name}")),
+                                    name,
                                     ..Default::default()
                                 })
                                 .collect();
