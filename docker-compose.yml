@@ -188,7 +188,8 @@ services:
     environment:
       BUZZ_BIND_ADDR: 0.0.0.0:3000
       RELAY_URL: ws://localhost:3000
-      DATABASE_URL: postgres://buzz:${BUZZ_DEV_POSTGRES_PASSWORD:-buzz_dev}@postgres:5432/buzz
+      DATABASE_URL: postgres://buzz@postgres:5432/buzz
+      PGPASSWORD: ${BUZZ_DEV_POSTGRES_PASSWORD:-buzz_dev}
       REDIS_URL: redis://redis:6379
       BUZZ_AUTO_MIGRATE: "true"
       BUZZ_ALLOW_NIP_OA_AUTH: "true"

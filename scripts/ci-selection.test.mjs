@@ -234,6 +234,7 @@ const scenarios = [
   ["CI setup action", [".github/actions/setup/action.yml"], ["rust", "web"]],
   ["integration services", ["docker-compose.yml"], ["rust"]],
   ["CI integration images", ["docker-compose.ci.yml"], ["rust"]],
+  ["LiveKit wire fixture", ["deploy/livekit/dev.yaml"], ["rust"]],
   ["web", ["web/src/main.tsx"], ["web"]],
   ["documentation", ["README.md"], []],
   [
