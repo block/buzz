@@ -382,6 +382,24 @@ async fn huddle_started_link_exists_with_operation(
     operation: crate::observability::WriterOperation,
 ) -> Result<bool> {
     let mut connection = crate::observability::acquire_writer(pool, operation).await?;
+    huddle_started_link_exists_on(
+        &mut connection,
+        community_id,
+        parent_channel_id,
+        ephemeral_channel_id,
+        creator_pubkey,
+    )
+    .await
+}
+
+/// [`huddle_started_link_exists`] on a caller's connection, without locks.
+pub(crate) async fn huddle_started_link_exists_on(
+    conn: &mut sqlx::PgConnection,
+    community_id: CommunityId,
+    parent_channel_id: Uuid,
+    ephemeral_channel_id: Uuid,
+    creator_pubkey: &[u8],
+) -> Result<bool> {
     let uuid_needle = format!("%{}%", ephemeral_channel_id);
     let candidates: Vec<String> = sqlx::query_scalar(
         r#"
@@ -405,7 +423,7 @@ async fn huddle_started_link_exists_with_operation(
     .bind(HUDDLE_LINK_CONTENT_MAX_BYTES)
     .bind(uuid_needle)
     .bind(HUDDLE_LINK_CANDIDATE_LIMIT)
-    .fetch_all(&mut *connection)
+    .fetch_all(conn)
     .await?;
 
     Ok(candidates

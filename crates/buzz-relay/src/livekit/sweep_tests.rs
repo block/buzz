@@ -617,6 +617,60 @@ async fn sweep_requires_exact_main_dependencies_and_owner_fi_authority() {
     ));
     assert!(started.elapsed() < crate::nip_fi_policy::POLICY_READ_BUDGET * 4);
 
+    // Presence is a read: a writer holding the huddle's membership lock (a
+    // join, archive or role change in flight) must not stall the sweep.
+    let mut writer = state
+        .db
+        .begin_event_write_transaction(buzz_db::WriteScope::Community(community))
+        .await
+        .unwrap();
+    let held =
+        buzz_db::channel_members::lock_channel_memberships_in_transaction(&mut writer, &[huddle])
+            .await
+            .unwrap();
+    let read = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        super::sweep::main_seat(&state, owner.community, huddle.as_u128(), &owner_main),
+    )
+    .await;
+    drop(held);
+    writer.rollback().await.unwrap();
+    assert!(
+        matches!(read, Ok(Ok(Some(_)))),
+        "presence waited on a channel writer"
+    );
+    // Without the locks, presence still refuses an archived huddle and a
+    // parent that does not match the channel's shape.
+    for change in [
+        "UPDATE channels SET archived_at = NOW() WHERE community_id = $1 AND id = $2",
+        "UPDATE channels SET ttl_seconds = 600, ttl_deadline = NOW() + interval '600 seconds' \
+         WHERE community_id = $1 AND id = $2",
+    ] {
+        sqlx::query(change)
+            .bind(community.as_uuid())
+            .bind(huddle)
+            .execute(state.db.pool())
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                super::sweep::main_seat(&state, owner.community, huddle.as_u128(), &owner_main)
+                    .await,
+                Ok(None)
+            ),
+            "presence kept a seat after {change}"
+        );
+        sqlx::query(
+            "UPDATE channels SET archived_at = NULL, ttl_seconds = NULL, ttl_deadline = NULL \
+             WHERE community_id = $1 AND id = $2",
+        )
+        .bind(community.as_uuid())
+        .bind(huddle)
+        .execute(state.db.pool())
+        .await
+        .unwrap();
+    }
+
     // Keep the agent directly admitted so owner loss cannot be masked by the
     // actor's delegated membership fallback. Channel roles and FI stay valid.
     let _ = state

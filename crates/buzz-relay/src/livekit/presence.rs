@@ -4,7 +4,7 @@ use buzz_huddle_gate::{parse_identity, Grant, Key, Party, Sources};
 use livekit_protocol::{ParticipantInfo, ParticipantPermission, TrackSource};
 use uuid::Uuid;
 
-use super::{admission::MembershipAdmission, transaction, ControlError};
+use super::ControlError;
 use crate::{api::relay_members, state::AppState};
 
 pub(super) struct Seat {
@@ -222,32 +222,64 @@ async fn check(
             return Err(ControlError::Denied);
         }
     }
-    let tenant = buzz_core::TenantContext::resolved(community, host);
-    // Existing means never auto-add: a sweep cannot restore removed membership.
-    let tx = transaction::prepare(
+    if !channels(
         state,
-        &tenant,
+        community,
         huddle,
+        seat.parent,
         &actor,
-        owner.as_ref().map(|key| key.as_slice()),
-        &MembershipAdmission::Existing {
-            parent_channel_id: seat.parent,
-        },
+        owner.as_ref(),
     )
     .await
     .map_err(|error| match error {
-        crate::api::buzz_v1::auth::Error::Application {
-            status: axum::http::StatusCode::FORBIDDEN,
-            ..
-        } => ControlError::Denied,
+        buzz_db::DbError::ChannelNotFound(_) => ControlError::Denied,
         _ => ControlError::Unavailable,
-    })?;
-    drop(tx);
+    })? {
+        return Err(ControlError::Denied);
+    }
     if seat.deadline.min(seat.agent_deadline) > chrono::Utc::now().timestamp() as u64 {
         Ok(())
     } else {
         Err(ControlError::Denied)
     }
+}
+
+/// The channel rules [`super::transaction::prepare`] enforces under locks,
+/// judged from one lock-free snapshot: presence never commits, so it leaves
+/// channel writers unblocked, but its reads must still agree with each other.
+async fn channels(
+    state: &AppState,
+    community: buzz_core::CommunityId,
+    huddle: Uuid,
+    parent: Uuid,
+    actor: &[u8; 32],
+    owner: Option<&[u8; 32]>,
+) -> buzz_db::Result<bool> {
+    let keys: Vec<&[u8]> = std::iter::once(actor)
+        .chain(owner)
+        .map(|key| key.as_slice())
+        .collect();
+    let read = state
+        .db
+        .huddle_channel_authority(Scope::Channel(community, huddle), parent, &keys)
+        .await?;
+    let shaped = read.channels[0].ttl_seconds.is_some() != (parent == huddle);
+    Ok(shaped
+        && read.linked
+        && read.channels.iter().all(|channel| {
+            channel.archived_at.is_none()
+                && read
+                    .roles
+                    .iter()
+                    .filter(|(id, _, _)| *id == channel.id)
+                    .all(|(_, _, role)| match role.as_deref() {
+                        Some(role) => crate::handlers::ingest::role_may_post(Some(role)),
+                        None => crate::handlers::ingest::non_member_may_post(
+                            &channel.visibility,
+                            &channel.join_role,
+                        ),
+                    })
+        }))
 }
 
 #[cfg(test)]
