@@ -93,8 +93,8 @@ impl Mock {
                         "/twirp/livekit.RoomService/ListRooms",
                         post(move || {
                             let fail = room_failure.load(std::sync::atomic::Ordering::Relaxed);
-                            // Release `rooms` before `sids`: ListParticipants
-                            // takes them in the opposite order.
+                            // Hold one lock at a time: ListParticipants takes
+                            // `rooms` then `sids`.
                             let names: Vec<String> =
                                 listed.lock().unwrap().keys().cloned().collect();
                             let sids = room_sids.lock().unwrap();
