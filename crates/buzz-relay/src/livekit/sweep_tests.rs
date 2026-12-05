@@ -1350,3 +1350,116 @@ async fn sweep_requires_exact_main_dependencies_and_owner_fi_authority() {
     mock.server.abort();
     let _ = mock.server.await;
 }
+
+/// A restore needs one committed state that allows it. Moving from (no
+/// timeout, no posting role) to (timeout, posting role) never allows a
+/// microphone, so presence must not pair the first state's restriction with
+/// the second state's role.
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn presence_reads_restrictions_and_channel_roles_from_one_snapshot() {
+    let fixture = crate::api::bridge::postgres_tests::bridge_handler_test_state()
+        .await
+        .unwrap();
+    let mut state = (*fixture).clone();
+    Arc::make_mut(&mut state.config).require_relay_membership = false;
+    let host = format!("restore-{}.local", Uuid::new_v4());
+    let community = state
+        .db
+        .ensure_configured_community(buzz_db::Scope::Fleet, &host)
+        .await
+        .unwrap()
+        .id;
+    let creator = Keys::generate();
+    let actor = Keys::generate();
+    let huddle = state
+        .db
+        .create_channel(
+            buzz_db::Scope::Home(community),
+            "restore",
+            buzz_db::channel::ChannelType::Stream,
+            buzz_db::channel::ChannelVisibility::Private,
+            None,
+            &creator.public_key().to_bytes(),
+            None,
+        )
+        .await
+        .unwrap()
+        .id;
+    let mock = Mock::start().await;
+    state.livekit = Arc::new(mock.control.clone().into());
+    let party = Party {
+        key: Key::from_bytes(actor.public_key().to_bytes()),
+        admission: 1,
+        community: community.as_uuid().as_u128(),
+        owner: None,
+        authorized: true,
+        timed_out: false,
+    };
+    let room = Room::Main {
+        community: party.community,
+        huddle: huddle.as_u128(),
+    };
+    // A seat muted by an earlier timeout, now waiting for its restore.
+    let mut info = participant(
+        &mock,
+        &party,
+        &room,
+        huddle,
+        vec![],
+        true,
+        (chrono::Utc::now().timestamp() + 15) as u64,
+    );
+    info.attributes
+        .insert(super::presence::TIMEOUT_MIC.into(), "1".into());
+
+    let (arrived, release) = crate::nip_fi_test_hooks::huddle_presence_read_hook::arm(community);
+    let judge = {
+        let state = state.clone();
+        let info = info.clone();
+        tokio::spawn(async move {
+            super::sweep::main_seat(&state, party.community, huddle.as_u128(), &info).await
+        })
+    };
+    arrived.await.unwrap();
+    // One commit: a new timeout, and the posting role back.
+    let mut tx = state.db.pool().begin().await.unwrap();
+    sqlx::query(
+        "INSERT INTO community_bans (community_id, pubkey, muted_until, actor_pubkey) \
+         VALUES ($1, $2, NOW() + interval '5 minutes', $3)",
+    )
+    .bind(community.as_uuid())
+    .bind(actor.public_key().to_bytes().to_vec())
+    .bind(creator.public_key().to_bytes().to_vec())
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO channel_members (community_id, channel_id, pubkey, role, invited_by) \
+         VALUES ($1, $2, $3, 'member', $4)",
+    )
+    .bind(community.as_uuid())
+    .bind(huddle)
+    .bind(actor.public_key().to_bytes().to_vec())
+    .bind(creator.public_key().to_bytes().to_vec())
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    release.notify_one();
+
+    let seat = judge.await.unwrap().unwrap();
+    assert!(
+        seat.as_ref().is_none_or(|seat| seat.party.timed_out),
+        "presence restored a microphone no committed state allowed"
+    );
+    // Control: once both changes are visible to one read, the seat is kept
+    // and stays muted.
+    let seat = super::sweep::main_seat(&state, party.community, huddle.as_u128(), &info)
+        .await
+        .unwrap()
+        .expect("a member under timeout keeps a listening seat");
+    assert!(seat.party.timed_out);
+    mock.server.abort();
+    let _ = mock.server.await;
+}
