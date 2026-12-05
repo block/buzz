@@ -14,9 +14,11 @@ mod help_tree;
 mod links;
 mod validate;
 
+use clap::error::ErrorKind;
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use client::BuzzClient;
 use error::CliError;
+use std::io::IsTerminal;
 use uuid::Uuid;
 
 /// Run the Buzz CLI from raw arguments (including `argv[0]`).
@@ -49,6 +51,10 @@ where
     let cli = match parse_args(args) {
         Ok(cli) => cli,
         Err(e) => {
+            if prints_help_as_text(&e, std::io::stderr().is_terminal()) {
+                let _ = e.print();
+                return 1;
+            }
             if e.use_stderr() {
                 error::print_error(&CliError::Usage(e.to_string()));
                 return 1;
@@ -66,6 +72,12 @@ where
             error::exit_code(&e)
         }
     }
+}
+
+/// A bare `buzz` or `buzz <group>` on a terminal shows its help as text; a
+/// captured stderr keeps the JSON error envelope. Both exit 1.
+fn prints_help_as_text(e: &clap::Error, stderr_is_terminal: bool) -> bool {
+    stderr_is_terminal && e.kind() == ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
 }
 
 /// Root help layout. Identical to clap's default except that `{subcommands}`
@@ -2855,6 +2867,16 @@ mod tests {
         ));
         assert!(parse_args(["buzz", "--format", "agent", "pack", "validate", "x"]).is_ok());
         assert!(parse_args(["buzz", "--format", "agent-v2", "pack", "validate", "x"]).is_err());
+    }
+
+    #[test]
+    fn bare_commands_print_help_as_text_only_on_a_terminal() {
+        let error = |args: &[&str]| parse_args(args.iter().copied()).err().unwrap();
+        for bare in [&["buzz"][..], &["buzz", "messages"][..]] {
+            assert!(prints_help_as_text(&error(bare), true), "{bare:?}");
+            assert!(!prints_help_as_text(&error(bare), false), "{bare:?}");
+        }
+        assert!(!prints_help_as_text(&error(&["buzz", "--bogus"]), true));
     }
 
     #[test]
