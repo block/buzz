@@ -121,9 +121,38 @@ fn agent_error_from_json(error: &serde_json::Value) -> AcpError {
     AcpError::AgentError { code, message }
 }
 
-fn build_initialize_params() -> serde_json::Value {
+/// Protocol version requested first: Buzz's provisional v2 (system prompt in
+/// `session/new`), ahead of the upstream ACP RFD.
+const PREFERRED_PROTOCOL_VERSION: u32 = 2;
+
+/// Stable ACP v1, requested once when an adapter rejects
+/// [`PREFERRED_PROTOCOL_VERSION`].
+const FALLBACK_PROTOCOL_VERSION: u32 = 1;
+
+/// JSON-RPC invalid params. Agents on `@agentclientprotocol/sdk` 2.x route a
+/// `protocolVersion: 2` initialize to the SDK's draft ACP v2 and validate it
+/// strictly; Buzz's provisional v2 params lack the draft's required `info`.
+const JSONRPC_INVALID_PARAMS: i64 = -32602;
+
+/// ACP "unsupported protocol version" (`RequestError.unsupportedProtocolVersion`).
+const ACP_UNSUPPORTED_PROTOCOL_VERSION: i64 = -32022;
+
+/// Whether an `initialize` error means the agent will not take the requested
+/// protocol version, so the request is worth one retry at v1.
+///
+/// The SDK 2.x router leaves the connection uninitialized after such an error,
+/// so the retry goes out on the same stdio, with no respawn.
+fn should_retry_initialize_at_v1(error: &AcpError) -> bool {
+    matches!(
+        error,
+        AcpError::AgentError { code, .. }
+            if *code == JSONRPC_INVALID_PARAMS || *code == ACP_UNSUPPORTED_PROTOCOL_VERSION
+    )
+}
+
+fn build_initialize_params(protocol_version: u32) -> serde_json::Value {
     serde_json::json!({
-        "protocolVersion": 2,
+        "protocolVersion": protocol_version,
         "clientCapabilities": build_client_capabilities(),
         "clientInfo": {
             "name": "buzz-acp",
@@ -602,8 +631,28 @@ impl AcpClient {
     pub async fn initialize(&mut self) -> Result<serde_json::Value, AcpError> {
         // Requesting version 2 is an intentional temporary pin — we are squatting
         // on ACP v2 ahead of the upstream ACP RFD. Revisit when that RFD merges.
-        let params = build_initialize_params();
-        let result = self.send_request("initialize", params).await?;
+        //
+        // Adapters built on `@agentclientprotocol/sdk` 2.x (codex-acp >= 2.3,
+        // which bundles Codex >= 0.164) also expose the SDK's *draft* ACP v2,
+        // whose wire format differs from ours (`info` for `clientInfo`,
+        // `capabilities` for `agentCapabilities`, `auth/login`, new prompt and
+        // update shapes). They reject our v2 initialize with -32602 but keep
+        // serving v1, so retry once at v1. The agent's reported version still
+        // decides framing downstream, exactly as for a v1-only adapter.
+        let params = build_initialize_params(PREFERRED_PROTOCOL_VERSION);
+        let result = match self.send_request("initialize", params).await {
+            Ok(result) => result,
+            Err(err) if should_retry_initialize_at_v1(&err) => {
+                tracing::warn!(
+                    target: "acp::init",
+                    "agent rejected initialize at protocol v{PREFERRED_PROTOCOL_VERSION} ({err}); \
+                     retrying at v{FALLBACK_PROTOCOL_VERSION}"
+                );
+                let params = build_initialize_params(FALLBACK_PROTOCOL_VERSION);
+                self.send_request("initialize", params).await?
+            }
+            Err(err) => return Err(err),
+        };
         self.steering_supported = result
             .pointer("/_meta/steering/supported")
             .and_then(|v| v.as_bool())
@@ -4029,6 +4078,193 @@ mod tests {
             !supported,
             "_meta.steering.supported: false must leave steering_supported false"
         );
+    }
+
+    /// Fixture for an `@agentclientprotocol/sdk` 2.x adapter (codex-acp
+    /// 2.13): reject an initialize that requests protocol v2 with `code`, then
+    /// answer one that requests v1 on the same stdio. Any other first request
+    /// gets a success at v2, so a missing retry fails the test loudly.
+    fn sdk2_router_script(code: i64) -> String {
+        format!(
+            r#"
+            read -t 5 first
+            case "$first" in
+              *'"protocolVersion":2'*)
+                echo '{{"jsonrpc":"2.0","id":0,"error":{{"code":{code},"message":"Invalid params","data":"invalid initialize params: info: expected object"}}}}'
+                ;;
+              *) echo '{{"jsonrpc":"2.0","id":0,"result":{{"protocolVersion":2,"agentCapabilities":{{}}}}}}'; sleep 5; exit 0 ;;
+            esac
+            read -t 5 second
+            case "$second" in
+              *'"protocolVersion":1'*'"clientInfo"'*|*'"clientInfo"'*'"protocolVersion":1'*)
+                echo '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1,"agentInfo":{{"name":"@agentclientprotocol/codex-acp","version":"2.13.0"}},"agentCapabilities":{{}},"_meta":{{"steering":{{"supported":true}}}}}}}}'
+                ;;
+              *) echo '{{"jsonrpc":"2.0","id":1,"error":{{"code":-32600,"message":"unexpected retry"}}}}' ;;
+            esac
+            sleep 5
+            "#
+        )
+    }
+
+    /// codex-acp >= 2.3 rejects Buzz's provisional v2 initialize with -32602;
+    /// the client must retry at v1 on the same connection and adopt that result.
+    #[tokio::test]
+    async fn initialize_retries_at_v1_when_v2_params_are_rejected() {
+        let mut client = spawn_script(&sdk2_router_script(JSONRPC_INVALID_PARAMS)).await;
+        let result = client
+            .initialize()
+            .await
+            .expect("initialize should fall back to v1");
+        assert_eq!(result["protocolVersion"].as_u64(), Some(1));
+        assert_eq!(
+            result["agentInfo"]["name"].as_str(),
+            Some("@agentclientprotocol/codex-acp")
+        );
+        assert!(
+            client.steering_supported(),
+            "steering must be read from the v1 result that was adopted"
+        );
+    }
+
+    /// An SDK router configured without our version answers -32022; same retry.
+    #[tokio::test]
+    async fn initialize_retries_at_v1_when_version_is_unsupported() {
+        let mut client = spawn_script(&sdk2_router_script(ACP_UNSUPPORTED_PROTOCOL_VERSION)).await;
+        let result = client
+            .initialize()
+            .await
+            .expect("initialize should fall back to v1");
+        assert_eq!(result["protocolVersion"].as_u64(), Some(1));
+    }
+
+    /// Other initialize errors are real failures: no retry, error surfaces as is.
+    #[tokio::test]
+    async fn initialize_does_not_retry_other_errors() {
+        let script = r#"
+            read -t 5 _first
+            echo '{"jsonrpc":"2.0","id":0,"error":{"code":-32603,"message":"Internal error"}}'
+            if read -t 2 _second; then
+              echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{}}}'
+            fi
+            sleep 3
+        "#;
+        let mut client = spawn_script(script).await;
+        let err = client
+            .initialize()
+            .await
+            .expect_err("internal error must not be retried");
+        assert!(
+            matches!(err, AcpError::AgentError { code: -32603, .. }),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    /// If the v1 retry fails too, its error is returned (one retry, no loop).
+    #[tokio::test]
+    async fn initialize_returns_v1_error_when_retry_fails() {
+        let script = r#"
+            read -t 5 _first
+            echo '{"jsonrpc":"2.0","id":0,"error":{"code":-32602,"message":"Invalid params"}}'
+            read -t 5 _second
+            echo '{"jsonrpc":"2.0","id":1,"error":{"code":-32022,"message":"Unsupported protocol version"}}'
+            if read -t 2 _third; then
+              echo '{"jsonrpc":"2.0","id":2,"result":{"protocolVersion":1,"agentCapabilities":{}}}'
+            fi
+            sleep 3
+        "#;
+        let mut client = spawn_script(script).await;
+        let err = client
+            .initialize()
+            .await
+            .expect_err("a failed retry must surface");
+        assert!(
+            matches!(err, AcpError::AgentError { code: -32022, .. }),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    /// Live check against a real adapter, for upgrades (e.g. codex-acp bumps).
+    /// Ignored by default; run with
+    /// `BUZZ_ACP_E2E_AGENT_COMMAND=/path/to/codex-acp [BUZZ_ACP_E2E_AGENT_ARGS="acp"]
+    /// [BUZZ_ACP_E2E_MODEL=<id>] cargo test -p buzz-acp --lib live_agent_round_trip -- --ignored --nocapture`.
+    /// Drives the harness's own `initialize` → `session/new` → model switch →
+    /// `session/prompt` path and expects the agent to answer `pong`.
+    #[tokio::test]
+    #[ignore = "spawns a real agent; set BUZZ_ACP_E2E_AGENT_COMMAND"]
+    async fn live_agent_round_trip() {
+        let Ok(command) = std::env::var("BUZZ_ACP_E2E_AGENT_COMMAND") else {
+            eprintln!("BUZZ_ACP_E2E_AGENT_COMMAND unset; skipping");
+            return;
+        };
+        let args: Vec<String> = std::env::var("BUZZ_ACP_E2E_AGENT_ARGS")
+            .unwrap_or_default()
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect();
+        let cwd = std::env::var("BUZZ_ACP_E2E_CWD")
+            .unwrap_or_else(|_| std::env::temp_dir().to_string_lossy().into_owned());
+        let mut client = AcpClient::spawn(&command, &args, &[], false)
+            .await
+            .expect("spawn agent");
+
+        let init = client.initialize().await.expect("initialize");
+        eprintln!(
+            "initialize: protocolVersion={} agent={}",
+            init["protocolVersion"],
+            init.get("agentInfo")
+                .or_else(|| init.get("serverInfo"))
+                .unwrap_or(&serde_json::Value::Null)
+        );
+        let session = client
+            .session_new_full(&cwd, vec![], None, None)
+            .await
+            .expect("session/new");
+        if let Ok(model) = std::env::var("BUZZ_ACP_E2E_MODEL") {
+            match resolve_model_switch_method(&session.raw, &model)
+                .unwrap_or_else(|| panic!("model {model} not offered by session/new"))
+            {
+                ModelSwitchMethod::ConfigOption {
+                    config_id,
+                    option_value,
+                } => {
+                    client
+                        .session_set_config_option(&session.session_id, &config_id, &option_value)
+                        .await
+                        .expect("session/set_config_option");
+                }
+                ModelSwitchMethod::SetModel { model_id } => {
+                    client
+                        .session_set_model(&session.session_id, &model_id)
+                        .await
+                        .expect("session/set_model");
+                }
+            }
+            eprintln!("model: {model}");
+        }
+        let stop = client
+            .session_prompt_with_idle_timeout(
+                &session.session_id,
+                "Reply with exactly the word pong and nothing else. Do not run any tools.",
+                std::time::Duration::from_secs(120),
+                std::time::Duration::from_secs(300),
+            )
+            .await
+            .expect("session/prompt");
+        let output = client.take_agent_output();
+        eprintln!("stop: {stop:?} output: {output:?}");
+        client.shutdown().await;
+        assert!(matches!(stop, StopReason::EndTurn), "stop reason {stop:?}");
+        assert!(output.to_lowercase().contains("pong"), "output {output:?}");
+    }
+
+    #[test]
+    fn initialize_params_carry_requested_version_and_same_capabilities() {
+        let v2 = build_initialize_params(PREFERRED_PROTOCOL_VERSION);
+        let v1 = build_initialize_params(FALLBACK_PROTOCOL_VERSION);
+        assert_eq!(v2["protocolVersion"].as_u64(), Some(2));
+        assert_eq!(v1["protocolVersion"].as_u64(), Some(1));
+        assert_eq!(v1["clientCapabilities"], v2["clientCapabilities"]);
+        assert_eq!(v1["clientInfo"], v2["clientInfo"]);
     }
 
     /// Test 2: no `active_run_id` + capability advertised → the bytes on the
