@@ -331,6 +331,64 @@ async fn http_join_checks_body_replay_and_current_write_role() {
     assert!(permission().can_subscribe);
     assert!(removed.lock().unwrap().is_empty());
 
+    // A delayed restoration can apply after another pass observed a new
+    // timeout. The following pass must bring live permissions back in sync.
+    set_timeout(chrono::Utc::now() + chrono::Duration::minutes(5))
+        .await
+        .unwrap();
+    control.sweep(&state).await.unwrap();
+    assert!(!permission().can_publish);
+    set_timeout(chrono::Utc::now() - chrono::Duration::seconds(1))
+        .await
+        .unwrap();
+    let (arrived, at_update) = tokio::sync::oneshot::channel();
+    let (release, released) = tokio::sync::oneshot::channel();
+    *mock.pause_next_update.lock().unwrap() = Some((arrived, released));
+    let delayed = {
+        let state = state.clone();
+        let control = control.clone();
+        tokio::spawn(async move { control.sweep(&state).await.unwrap() })
+    };
+    tokio::time::timeout(Duration::from_secs(4), at_update)
+        .await
+        .expect("restore did not reach RoomService")
+        .unwrap();
+    set_timeout(chrono::Utc::now() + chrono::Duration::minutes(5))
+        .await
+        .unwrap();
+    control.sweep(&state).await.unwrap();
+    assert!(
+        !permission().can_publish,
+        "newer pass observes the seat still muted"
+    );
+    release.send(()).unwrap();
+    delayed.await.unwrap();
+    assert!(
+        permission().can_publish,
+        "older restore applied after the newer pass"
+    );
+
+    let target = (room.clone(), participant.identity.clone());
+    mock.fail_updates.lock().unwrap().insert(target.clone());
+    assert!(control.sweep(&state).await.is_err());
+    assert!(
+        permission().can_publish,
+        "failed correction leaves the stale permission"
+    );
+    mock.fail_updates.lock().unwrap().remove(&target);
+    control.sweep(&state).await.unwrap();
+    assert!(
+        !permission().can_publish,
+        "a later successful pass corrects the stale restore"
+    );
+    assert!(permission().can_subscribe);
+    assert!(removed.lock().unwrap().is_empty());
+    set_timeout(chrono::Utc::now() - chrono::Duration::seconds(1))
+        .await
+        .unwrap();
+    control.sweep(&state).await.unwrap();
+    mock.updates.lock().unwrap().clear();
+
     // Side requests retain the exact owner admission and use the shorter agent
     // deadline. Two device admissions yield two separately room-bound grants.
     let agent = Keys::generate();

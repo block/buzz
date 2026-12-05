@@ -8,6 +8,10 @@ use std::{
     time::Duration,
 };
 
+type UpdatePause = (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::sync::oneshot::Receiver<()>,
+);
 type Rooms = (String, HashMap<String, Vec<ParticipantInfo>>);
 pub(super) struct Mock {
     pub rooms: Arc<Mutex<HashMap<String, Vec<ParticipantInfo>>>>,
@@ -28,6 +32,7 @@ pub(super) struct Mock {
     /// One-shot: after listing this room, recreate it under a new SID.
     pub replace_after_list: Arc<Mutex<Option<String>>>,
     pub fail_removals: Arc<Mutex<HashSet<(String, String)>>>,
+    pub pause_next_update: Arc<Mutex<Option<UpdatePause>>>,
     pub fail_updates: Arc<Mutex<HashSet<(String, String)>>>,
     pub server: tokio::task::JoinHandle<()>,
 }
@@ -57,6 +62,8 @@ impl Mock {
         let updates = Arc::new(Mutex::new(
             Vec::<livekit_protocol::UpdateParticipantRequest>::new(),
         ));
+        let pause_next_update = Arc::new(Mutex::new(None::<UpdatePause>));
+        let update_pause = pause_next_update.clone();
         let fail_updates = Arc::new(Mutex::new(HashSet::<(String, String)>::new()));
         let fail_lists = Arc::new(Mutex::new(HashSet::<String>::new()));
         let list_failures = fail_lists.clone();
@@ -202,8 +209,17 @@ impl Mock {
                         post(move |body: axum::body::Bytes| {
                             let req =
                                 livekit_protocol::UpdateParticipantRequest::decode(body).unwrap();
-                            written.lock().unwrap().push(req.clone());
-                            let response = if failures
+                            let pause = update_pause.lock().unwrap().take();
+                            let written = written.clone();
+                            let failures = failures.clone();
+                            let updated_rooms = updated_rooms.clone();
+                            async move {
+                                if let Some((arrived, release)) = pause {
+                                    let _ = arrived.send(());
+                                    let _ = release.await;
+                                }
+                                written.lock().unwrap().push(req.clone());
+                                if failures
                                 .lock()
                                 .unwrap()
                                 .contains(&(req.room.clone(), req.identity.clone()))
@@ -237,8 +253,8 @@ impl Mock {
                                     )
                                         .into_response()
                                 }
-                            };
-                            async { response }
+                                }
+                            }
                         }),
                     )
                     .route(
@@ -292,6 +308,7 @@ impl Mock {
             control,
             updates,
             data,
+            pause_next_update,
             fail_updates,
             fail_removals,
             fail_lists,
