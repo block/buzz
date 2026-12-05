@@ -1009,7 +1009,7 @@ where
 /// still `queued` for it, then `close`, then closes the sink, all under one
 /// `WS_TERMINAL_FLUSH_TIMEOUT` deadline. Returns the read half, which the
 /// caller passes to `await_client_close` once it has released anything the
-/// wait must not hold. Shared by the relay and audio routes.
+/// wait must not hold.
 pub(crate) async fn drain_refused_socket(
     socket: WebSocket,
     queued: Option<mpsc::Receiver<WsMessage>>,
@@ -5922,8 +5922,8 @@ pub(crate) mod terminal_close_delivery_tests {
 
     /// When the client closes first, tungstenite only queues our reply Close
     /// and writes it on a later read. The peer wait must keep reading past
-    /// the client's Close so the reply goes out before TCP is dropped, as on
-    /// an audio exit that hands the socket off without sending a Close.
+    /// the client's Close so the reply goes out before TCP is dropped, even when
+    /// the server side ends without sending a Close of its own.
     #[tokio::test]
     async fn peer_wait_replies_to_client_initiated_close() {
         let app = Router::new().route(

@@ -99,13 +99,16 @@ impl Control {
                     }
                 };
                 if let Some(seat) = &seat {
-                    self.trace_keep(
-                        pass,
-                        name,
-                        &seen,
-                        &seat.party,
-                        &Room::Main { community, huddle },
-                    );
+                    failed |= self
+                        .keep_with_timeout(
+                            pass,
+                            name,
+                            &seen,
+                            &seat.party,
+                            &Room::Main { community, huddle },
+                        )
+                        .await
+                        .is_err();
                 } else {
                     self.trace_deny(pass, name, &info.identity);
                     failed |= self.remove(cause, name, &info.identity).await.is_err();
@@ -160,10 +163,10 @@ impl Control {
                     seen = std::borrow::Cow::Owned(row);
                 }
                 match verdict {
-                    Ok(Some((holder, room))) => {
-                        self.trace_keep(pass, name, &seen, &holder, &room);
-                        false
-                    }
+                    Ok(Some((holder, room))) => self
+                        .keep_with_timeout(pass, name, &seen, &holder, &room)
+                        .await
+                        .is_err(),
                     Ok(None) => {
                         self.trace_deny(pass, name, &info.identity);
                         self.remove(cause, name, &info.identity).await.is_err()
@@ -184,6 +187,46 @@ impl Control {
         } else {
             Ok(())
         }
+    }
+
+    async fn keep_with_timeout(
+        &self,
+        pass: &str,
+        name: &str,
+        info: &ParticipantInfo,
+        holder: &buzz_huddle_gate::Party,
+        room: &Room,
+    ) -> Result<(), ControlError> {
+        if let Some(update) = presence::timeout_update(info, holder, room) {
+            match self
+                .rooms
+                .update_participant(name, &info.identity, update)
+                .await
+            {
+                Ok(updated)
+                    if updated.identity == info.identity
+                        && decide(holder, room).is_some_and(|grant| {
+                            presence::permissions_match(updated.permission.as_ref(), grant)
+                        }) =>
+                {
+                    self.trace_keep(pass, name, &updated, holder, room);
+                }
+                result => {
+                    let error = result.as_ref().err().map(super::control::service_error);
+                    tracing::warn!(
+                        operation = "UpdateParticipant",
+                        room = name,
+                        ?error,
+                        "LiveKit timeout permission change was not confirmed"
+                    );
+                    self.trace_unavailable(pass, name, &info.identity);
+                    return Err(ControlError::Unavailable);
+                }
+            }
+        } else {
+            self.trace_keep(pass, name, info, holder, room);
+        }
+        Ok(())
     }
 
     /// Before removing a main seat, judge a fresh read of exactly that seat,
@@ -311,6 +354,7 @@ impl Control {
             community: *community,
             owner: Some(seat.party.owner.unwrap_or(seat.party.key)),
             authorized: true,
+            timed_out: false,
         };
         let holder = buzz_huddle_gate::Party {
             authorized: true,
@@ -469,14 +513,13 @@ impl Control {
         {
             return Ok(None);
         }
-        seat.party.authorized =
-            presence::authorized(state, Uuid::from_u128(*huddle), info, &seat).await?;
+        presence::authorize(state, Uuid::from_u128(*huddle), info, &mut seat).await?;
         let room = Room::Side {
             community: *community,
             huddle: *huddle,
             agent: agent.party,
         };
-        Ok(decide(&seat.party, &room)
+        Ok(presence::permission_ceiling(&seat.party, &room)
             .is_some_and(|grant| presence::permissions_match(info.permission.as_ref(), grant))
             .then_some((seat.party, room)))
     }
@@ -502,9 +545,10 @@ pub(super) async fn main_seat(
     ) else {
         return Ok(None);
     };
-    seat.party.authorized =
-        presence::authorized(state, Uuid::from_u128(huddle), info, &seat).await?;
-    Ok(decide(&seat.party, &Room::Main { community, huddle })
-        .is_some_and(|grant| presence::permissions_match(info.permission.as_ref(), grant))
-        .then_some(seat))
+    presence::authorize(state, Uuid::from_u128(huddle), info, &mut seat).await?;
+    Ok(
+        presence::permission_ceiling(&seat.party, &Room::Main { community, huddle })
+            .is_some_and(|grant| presence::permissions_match(info.permission.as_ref(), grant))
+            .then_some(seat),
+    )
 }

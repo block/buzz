@@ -118,11 +118,13 @@ CONSTANTS
 
 Keys == Humans \cup Agents
 FaultNames ==
-    {"client-community", "room-no-community", "side-unscoped", "side-any-member",
+    {"sweep-stale-main-seat", "sweep-remove-fresh-main",
+     "client-community", "room-no-community",
+     "side-unscoped", "side-any-member",
      "agent-publishes-side", "agent-hears-main", "empty-room", "no-revocation",
      "single-remove", "sweep-main-only", "webhook-authority", "no-deadline",
      "side-agent-unbound", "renew-unchecked", "sweep-no-main-reread",
-     "sweep-no-side-reread", "sweep-parallel-rereads"}
+     "sweep-no-side-reread", "sweep-parallel-rereads", "timeout-publishes"}
 
 ASSUME Owner \in [Agents -> Humans]
 ASSUME InitAuth \in [Keys -> SUBSET Communities]
@@ -146,7 +148,7 @@ VARIABLES
     renewing,  \* admissions with a renew decided but not yet applied
     removed,   \* history: seats the relay has removed
     unauth,    \* history: the relay minted without authority
-    snapshot   \* focused sweep spec only; constant in the authority spec
+    snapshot   \* focused sweep and permission specs only
 vars == <<auth, adms, tok, roomless, pending, present, tomb, restarts, gone, renewing, removed, unauth>>
 
 Adm == Keys \X Communities
@@ -609,6 +611,63 @@ NoValidSeatRemoved == ~snapshot.removedValid
 NoFreshRenewalSkewRemoval == NoFreshRenewalInversion \/ NoValidSeatRemoved
 NoRemovalAfterMainRegisters == snapshot.freshMain = 0 => NoValidSeatRemoved
 
+
+-----------------------------------------------------------------------------
+\* Focused main sweep. The listing can expire while a renewal already decided
+\* before the old deadline is applied. A RoomService error defers judgment.
+\* Other authority is held fixed as in the side listing model.
+MainSweepInit ==
+    /\ Init
+    /\ snapshot = [mainPresent |-> TRUE,
+                    mainLease |-> 1,
+                    mainRead |-> Unread,
+                    now |-> 0,
+                    renewalPending |-> FALSE,
+                    decision |-> "pending",
+                    validMainAtJudgment |-> FALSE,
+                    removedValid |-> FALSE]
+
+DecideMainRenewal ==
+    /\ MainView = 1 /\ snapshot.now = 0
+    /\ ~snapshot.renewalPending
+    /\ snapshot' = [snapshot EXCEPT !.renewalPending = TRUE]
+
+ApplyMainRenewal ==
+    /\ snapshot.renewalPending /\ MainView = 1
+    /\ snapshot' = [snapshot EXCEPT !.renewalPending = FALSE, !.mainLease = 2]
+
+RejudgeMain ==
+    /\ snapshot.decision = "pending"
+    /\ snapshot.mainRead \in {1, 2}
+    /\ snapshot.mainRead <= snapshot.now
+    /\ LET legacy == Fault("sweep-stale-main-seat")
+           observed == IF legacy THEN snapshot.mainRead ELSE MainView
+       IN \/ ~legacy /\ snapshot' = [snapshot EXCEPT !.decision = "defer"]
+          \/ snapshot' = [snapshot EXCEPT
+                !.decision = CASE observed = 0 -> "gone"
+                                [] observed > snapshot.now /\ ~Fault("sweep-remove-fresh-main") -> "keep"
+                                [] OTHER -> "remove",
+                !.validMainAtJudgment = MainView > snapshot.now]
+
+ApplyMainRemoval ==
+    /\ snapshot.decision = "remove"
+    /\ snapshot' = [snapshot EXCEPT !.decision = "applied",
+                    !.removedValid = MainView > snapshot.now,
+                    !.mainPresent = FALSE]
+
+MainSweepNext ==
+    \/ ReadMain \/ DisconnectMain \/ RegisterMain \/ PassOldDeadline
+    \/ DecideMainRenewal \/ ApplyMainRenewal \/ RejudgeMain \/ ApplyMainRemoval
+
+MainSweepSpec == MainSweepInit /\ [][MainSweepNext /\ UNCHANGED vars]_snapshotVars
+
+NoMainEvictionOfValidSeatAtJudgment ==
+    snapshot.decision = "applied" => ~snapshot.validMainAtJudgment
+
+\* A decided renewal can still land after a fresh judgment. RoomService
+\* cannot make removal conditional on the observed deadline.
+NoMainRenewalAfterRecheckRemoval == ~snapshot.removedValid
+
 \* Conditional recovery: time passes, the client retries, and the main
 \* dependency stays valid. RetrySide abstracts a new mint and registration.
 SnapshotRecoverySpec ==
@@ -617,4 +676,53 @@ SnapshotRecoverySpec ==
     /\ WF_snapshotVars(RetrySide /\ UNCHANGED vars)
 RecoversAfterCutoff ==
     (<>[](snapshot.removedValid /\ MainView > snapshot.now)) => <>snapshot.rejoined
+
+-----------------------------------------------------------------------------
+\* A valid seat can lose publishing authority without losing its admission.
+\* This checks the permission at each successful decision. It abstracts the
+\* read and permission update as one step and does not bound enforcement lag
+\* or model admission from a token already past LiveKit's revocation check.
+TimeoutSeats == {Seat(i, RoomName(i[2], Main)) : i \in Adm}
+    \cup {Seat(a, RoomName(a[2], a)) : a \in Agents \X Communities}
+    \cup {Seat(<<Owner[Key(a)], a[2]>>, RoomName(a[2], a)) :
+            a \in Agents \X Communities}
+
+Restricted(p, restrictions) ==
+    \/ <<Key(p.adm), p.room.c>> \in restrictions
+    \/ IF Agent(p.adm)
+       THEN <<Owner[Key(p.adm)], p.room.c>> \in restrictions
+       ELSE FALSE
+
+TimeoutInit ==
+    /\ Init
+    /\ \E p \in TimeoutSeats :
+       snapshot = [seat |-> p, restrictions |-> {}, observed |-> {},
+                  operation |-> "none", publish |-> FALSE, subscribe |-> FALSE]
+
+ChangeTimeout(k, c) ==
+    LET entry == <<k, c>> IN
+    snapshot' = [snapshot EXCEPT !.restrictions =
+        IF entry \in @ THEN @ \ {entry} ELSE @ \cup {entry}]
+
+DecideTimeout(operation) ==
+    /\ ((operation = "mint") <=> (snapshot.operation = "none"))
+    /\ LET p == snapshot.seat
+       IN snapshot' = [snapshot EXCEPT
+            !.observed = snapshot.restrictions,
+            !.operation = operation,
+            !.publish = Pub(p.adm, p.room)
+                /\ (~Restricted(p, snapshot.restrictions) \/ Fault("timeout-publishes")),
+            !.subscribe = Sub(p.adm, p.room)]
+
+TimeoutNext ==
+    \/ \E k \in Keys, c \in Communities : ChangeTimeout(k, c)
+    \/ \E op \in {"mint", "renew", "sweep"} : DecideTimeout(op)
+
+TimeoutSpec == TimeoutInit /\ [][TimeoutNext /\ UNCHANGED vars]_snapshotVars
+
+TimeoutGrantSafety ==
+    LET p == snapshot.seat IN
+    snapshot.operation # "none" =>
+        /\ snapshot.publish = (Pub(p.adm, p.room) /\ ~Restricted(p, snapshot.observed))
+        /\ snapshot.subscribe = Sub(p.adm, p.room)
 =============================================================================

@@ -40,7 +40,6 @@ import {
   saveCustomHarness,
   updateManagedAgent,
 } from "@/shared/api/tauri";
-import { syncAgentsToActiveHuddle } from "@/shared/api/tauriChannels";
 import { discoverAcpCommands } from "@/shared/api/acpCommands";
 import type { HarnessDefinitionInput } from "@/shared/api/tauri";
 import { discoverAcpRuntimes } from "@/shared/api/tauriAcpDiscovery";
@@ -726,11 +725,6 @@ export function useAttachManagedAgentToChannelMutation(
           pubkey: result.agent.pubkey,
         }),
       );
-      void syncAgentsToActiveHuddle(effectiveChannelId, [
-        result.agent.pubkey,
-      ]).catch((error) => {
-        console.warn("Could not sync attached agent into Huddle:", error);
-      });
     },
     onSettled: (_data, _err, variables) => {
       // Invalidate the effective channel (the one the server actually mutated)

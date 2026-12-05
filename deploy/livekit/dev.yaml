@@ -15,3 +15,9 @@ webhook:
   api_key: devkey
   urls:
     - http://relay:3000/livekit/webhook
+room:
+  # Each main join is a new admission (side grants reuse it); cap seats per
+  # room, side rooms included.
+  max_participants: 25
+  # LiveKit's default, kept explicitly; see docs/livekit-huddles.md §Configuration.
+  auto_create: true

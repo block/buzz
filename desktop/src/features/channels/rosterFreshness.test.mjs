@@ -59,9 +59,7 @@ globalThis.window = {
 const { addChannelMembers, joinChannel, getChannelMembers } = await import(
   "@/shared/api/tauri"
 );
-const { ensureStarterChannels, syncAgentsToActiveHuddle } = await import(
-  "@/shared/api/tauriChannels"
-);
+const { ensureStarterChannels } = await import("@/shared/api/tauriChannels");
 const { resolveBestieConversation } = await import(
   "@/protectedFeatures/bestie/api"
 );
@@ -224,43 +222,6 @@ test("starter joins that landed are recorded when a later join fails", async () 
   await assert.rejects(ensureStarterChannels(), {
     message: "starter join rejected",
   });
-  await settle();
-  assert.deepEqual(roster.shown(), [OWNER, BOT]);
-  unmount();
-  roster.teardown();
-});
-
-test("huddle sync records the parent channel it changed", async () => {
-  const roster = setup("huddle-parent");
-  const unmount = await cacheOldRoster(roster);
-  nativeResults.sync_agents_to_active_huddle = {
-    matched_active_huddle: true,
-    added: [BOT],
-    changed_channel_ids: ["huddle-ephemeral", "huddle-parent"],
-    error: null,
-  };
-  await syncAgentsToActiveHuddle("huddle-ephemeral", [BOT]);
-  await settle();
-  assert.deepEqual(roster.shown(), [OWNER, BOT]);
-  unmount();
-  roster.teardown();
-});
-
-test("huddle sync records changes made before it failed", async () => {
-  const roster = setup("huddle-parent-partial");
-  const unmount = await cacheOldRoster(roster);
-  nativeResults.sync_agents_to_active_huddle = {
-    matched_active_huddle: true,
-    added: [],
-    changed_channel_ids: ["huddle-parent-partial"],
-    error: "agent add rejected",
-  };
-  await assert.rejects(
-    syncAgentsToActiveHuddle("huddle-parent-partial", [BOT]),
-    {
-      message: "agent add rejected",
-    },
-  );
   await settle();
   assert.deepEqual(roster.shown(), [OWNER, BOT]);
   unmount();

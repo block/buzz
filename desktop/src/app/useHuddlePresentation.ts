@@ -45,9 +45,6 @@ export function useHuddlePresentation() {
       void goChannel(channelId),
     huddleBackingChannelIds,
     revealedHuddleChannelIds,
-    isHuddleDrawerOpen: false,
-    isHuddleRoom: false,
-    isHuddleRoomStarting: false,
     viewHuddleChannel,
   };
 }

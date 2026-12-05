@@ -244,6 +244,7 @@ mod postgres_tests {
             community: 1,
             owner: None,
             authorized: true,
+            timed_out: false,
         };
         let room = buzz_huddle_gate::Room::Main {
             community: 1,
@@ -338,6 +339,7 @@ mod postgres_tests {
             community: 1,
             owner: None,
             authorized: true,
+            timed_out: false,
         };
         let room = buzz_huddle_gate::Room::Main {
             community: 1,

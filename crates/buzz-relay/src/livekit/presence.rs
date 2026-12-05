@@ -1,7 +1,9 @@
 //! Protected presence is evidence of a prior mint, never current authority.
 use buzz_db::Scope;
-use buzz_huddle_gate::{parse_identity, Grant, Key, Party, Sources};
+use buzz_huddle_gate::{decide, parse_identity, Grant, Key, Party, Room, Sources};
+use livekit_api::services::room::UpdateParticipantOptions;
 use livekit_protocol::{ParticipantInfo, ParticipantPermission, TrackSource};
+use std::collections::HashMap;
 use uuid::Uuid;
 
 use super::ControlError;
@@ -52,6 +54,7 @@ pub(super) fn seat(info: &ParticipantInfo, community: u128, now: u64, side: bool
             community,
             owner,
             authorized: false,
+            timed_out: false,
         },
         deadline,
         agent_deadline,
@@ -80,6 +83,52 @@ pub(super) fn permissions_match(permission: Option<&ParticipantPermission>, gran
         && !p.agent
         && !p.can_subscribe_metrics
         && !p.can_manage_agent_session
+}
+
+// Protected attribute used to restore only the microphone disabled by a timeout.
+pub(super) const TIMEOUT_MIC: &str = "buzz.timeout.mic";
+
+pub(super) fn permission_ceiling(party: &Party, room: &Room) -> Option<Grant> {
+    decide(
+        &Party {
+            timed_out: false,
+            ..*party
+        },
+        room,
+    )
+}
+
+pub(super) fn timeout_update(
+    info: &ParticipantInfo,
+    party: &Party,
+    room: &Room,
+) -> Option<UpdateParticipantOptions> {
+    let mut permission = info.permission.clone()?;
+    if !permission_ceiling(party, room).is_some_and(|grant| grant.publish == Sources::Mic) {
+        return None;
+    }
+    let suspended = info
+        .attributes
+        .get(TIMEOUT_MIC)
+        .is_some_and(|value| value == "1");
+    let marker = match party.timed_out {
+        true if permission.can_publish => "1",
+        true if !permission.can_publish_sources.is_empty() && suspended => "1",
+        true if !permission.can_publish_sources.is_empty() => "",
+        false if suspended => "",
+        _ => return None,
+    };
+    permission.can_publish = !party.timed_out;
+    permission.can_publish_sources = if party.timed_out {
+        Vec::new()
+    } else {
+        vec![TrackSource::Microphone as i32]
+    };
+    Some(UpdateParticipantOptions {
+        permission: Some(permission),
+        attributes: HashMap::from([(TIMEOUT_MIC.into(), marker.into())]),
+        ..Default::default()
+    })
 }
 
 /// Validate protected FI evidence and return whether it proves owner fallback.
@@ -140,15 +189,19 @@ fn fi_owner_allowed(
     Ok(owner_raw.is_some())
 }
 
-pub(super) async fn authorized(
+pub(super) async fn authorize(
     state: &AppState,
     huddle: Uuid,
     info: &ParticipantInfo,
-    seat: &Seat,
-) -> Result<bool, ControlError> {
+    seat: &mut Seat,
+) -> Result<(), ControlError> {
     match check(state, huddle, info, seat).await {
-        Ok(()) => Ok(true),
-        Err(ControlError::Denied) => Ok(false),
+        Ok(timed_out) => {
+            seat.party.authorized = true;
+            seat.party.timed_out = timed_out;
+            Ok(())
+        }
+        Err(ControlError::Denied) => Ok(()),
         Err(error) => Err(error),
     }
 }
@@ -158,7 +211,7 @@ async fn check(
     huddle: Uuid,
     info: &ParticipantInfo,
     seat: &Seat,
-) -> Result<(), ControlError> {
+) -> Result<bool, ControlError> {
     let community = buzz_core::CommunityId::from_uuid(Uuid::from_u128(seat.party.community));
     // Resolve from the room's community, ignoring any triggering request scope.
     let host = state
@@ -194,6 +247,7 @@ async fn check(
             return Err(ControlError::Denied);
         }
     }
+    let mut timed_out = false;
     for key in std::iter::once(actor).chain(owner) {
         let token_owner = if key == actor && (state.config.allow_nip_oa_auth || fi_owner) {
             owner.and_then(|key| nostr::PublicKey::from_slice(&key).ok())
@@ -212,15 +266,18 @@ async fn check(
             .await
             .map_err(|_| ControlError::Unavailable)?,
             relay_members::MembershipDecision::Denied
-        ) || state
+        ) {
+            return Err(ControlError::Denied);
+        }
+        let restriction = state
             .db
             .moderation_restriction_state(Scope::Home(community), &key)
             .await
-            .map_err(|_| ControlError::Unavailable)?
-            .banned
-        {
+            .map_err(|_| ControlError::Unavailable)?;
+        if restriction.banned {
             return Err(ControlError::Denied);
         }
+        timed_out |= restriction.active_timeout(chrono::Utc::now()).is_some();
     }
     if !channels(
         state,
@@ -238,7 +295,7 @@ async fn check(
         return Err(ControlError::Denied);
     }
     if seat.deadline.min(seat.agent_deadline) > chrono::Utc::now().timestamp() as u64 {
-        Ok(())
+        Ok(timed_out)
     } else {
         Err(ControlError::Denied)
     }

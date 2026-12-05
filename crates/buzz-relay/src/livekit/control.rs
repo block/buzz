@@ -264,6 +264,13 @@ fn mint(
     } else {
         attributes.remove("buzz.agent.deadline");
     }
+    attributes.remove(super::presence::TIMEOUT_MIC);
+    if party.timed_out
+        && super::presence::permission_ceiling(party, room)
+            .is_some_and(|grant| grant.publish == Sources::Mic)
+    {
+        attributes.insert(super::presence::TIMEOUT_MIC.into(), "1".into());
+    }
     let name = match room {
         Room::Main { community, huddle } => Name::Main {
             community: *community,
@@ -431,6 +438,7 @@ mod tests {
             community: 1,
             owner: None,
             authorized: true,
+            timed_out: false,
         };
         let agent = Party {
             key: Key::from_bytes([2; 32]),
@@ -438,6 +446,7 @@ mod tests {
             community: 1,
             owner: Some(human.key),
             authorized: true,
+            timed_out: false,
         };
         let main = Room::Main {
             community: 1,
