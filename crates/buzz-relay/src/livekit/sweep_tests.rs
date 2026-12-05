@@ -60,6 +60,18 @@ fn deny_map() -> Arc<buzz_auth::NipFiDenyMap> {
             .collect(),
     ))
 }
+struct StalledPolicy;
+impl crate::nip_fi_policy::PolicySource for StalledPolicy {
+    fn lookup<'a>(
+        &'a self,
+        _host: &'a str,
+    ) -> futures_util::future::BoxFuture<
+        'a,
+        Result<Option<buzz_db::community_auth::CommunityAuthPolicy>, ()>,
+    > {
+        Box::pin(std::future::pending())
+    }
+}
 fn removals(mock: &Mock) -> Vec<(String, String)> {
     let mut result = std::mem::take(&mut *mock.removed.lock().unwrap());
     result.sort();
@@ -593,6 +605,18 @@ async fn sweep_requires_exact_main_dependencies_and_owner_fi_authority() {
         buzz_conformance::livekit::check_log("buzz-http-test", &steps).unwrap();
     }
     *mock.rooms.lock().unwrap() = baseline.clone();
+
+    // Presence reads host policy through the shared bounded reader: a stalled
+    // policy read refuses as unavailable instead of holding the sweep.
+    let mut stalled = state.clone();
+    stalled.tenant_host_cache = Arc::new(crate::host_cache::HostCache::new());
+    stalled.nip_fi_policy = Arc::new(StalledPolicy);
+    let started = std::time::Instant::now();
+    assert!(matches!(
+        super::sweep::main_seat(&stalled, owner.community, huddle.as_u128(), &owner_main).await,
+        Err(super::ControlError::Unavailable)
+    ));
+    assert!(started.elapsed() < crate::nip_fi_policy::POLICY_READ_BUDGET * 4);
 
     // Keep the agent directly admitted so owner loss cannot be masked by the
     // actor's delegated membership fallback. Channel roles and FI stay valid.

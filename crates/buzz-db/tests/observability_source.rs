@@ -347,6 +347,10 @@ fn p0_pool_acquisitions_use_typed_operation_pairs_without_other() {
     assert!(ingest.contains(".huddle_started_link_exists_for_event_write("));
     let admission = include_str!("../../buzz-relay/src/livekit/admission.rs");
     assert!(admission.contains(".huddle_started_link_exists("));
+    // The prior-join read decides a durable leave event: attribute it as a write.
+    let lifecycle = include_str!("../../buzz-relay/src/livekit/lifecycle.rs");
+    assert!(lifecycle.contains(".query_events_for_event_write("));
+    assert!(!lifecycle.contains(".query_events("));
 
     let workflow_sink = include_str!("../../buzz-relay/src/workflow_sink.rs");
     assert!(workflow_sink.contains(".get_members_for_event_write("));
