@@ -954,9 +954,6 @@ mod postgres_tests {
     #[tokio::test]
     #[ignore = "requires Postgres"]
     async fn removing_a_member_closes_their_live_connections() {
-        use crate::state::CommunityConnectionControl;
-        use tokio_util::sync::CancellationToken;
-
         let host = format!("remove-revoke-{}.example", uuid::Uuid::new_v4().simple());
         let (state, tenant) = workspace_profile_test_state(&host, true).await;
         let (owner, member, bystander) = (Keys::generate(), Keys::generate(), Keys::generate());
@@ -979,14 +976,12 @@ mod postgres_tests {
                 .expect("seed member");
         }
         let bound = |keys: &Keys| {
-            let control = CommunityConnectionControl::new(CancellationToken::new());
-            control.bind_pubkey(keys.public_key().to_bytes());
-            let guard = state.community_connections.register(
-                uuid::Uuid::new_v4(),
+            crate::test_support::root_connection(
+                &state,
                 tenant.community(),
-                control.clone(),
-            );
-            (control, guard)
+                keys.public_key().to_bytes(),
+                None,
+            )
         };
         let (member_socket, _g1) = bound(&member);
         let (bystander_socket, _g2) = bound(&bystander);
@@ -1011,9 +1006,6 @@ mod postgres_tests {
     #[tokio::test]
     #[ignore = "requires Postgres"]
     async fn admin_removal_takes_the_members_admin_agent() {
-        use crate::state::CommunityConnectionControl;
-        use tokio_util::sync::CancellationToken;
-
         let host = format!("remove-agent-{}.example", uuid::Uuid::new_v4().simple());
         let (state, tenant) = workspace_profile_test_state(&host, true).await;
         let (owner, admin, member, agent, other_admin) = (
@@ -1062,12 +1054,11 @@ mod postgres_tests {
             )
             .await
             .expect("link agent"));
-        let control = CommunityConnectionControl::new(CancellationToken::new());
-        control.bind_pubkey(agent.public_key().to_bytes());
-        let _guard = state.community_connections.register(
-            uuid::Uuid::new_v4(),
+        let (control, _guard) = crate::test_support::root_connection(
+            &state,
             tenant.community(),
-            control.clone(),
+            agent.public_key().to_bytes(),
+            None,
         );
         let removal = |target: &Keys| {
             EventBuilder::new(Kind::Custom(RELAY_ADMIN_REMOVE_MEMBER as u16), "")
@@ -1311,8 +1302,8 @@ mod postgres_tests {
         cancel
     }
 
-    /// Live sockets around a NIP-43 self-leave: the member's root and audio
-    /// sockets, their owned agent's root and audio sockets, and the member's
+    /// Live sockets around a NIP-43 self-leave: the member's root
+    /// socket, their owned agent's root socket, and the member's
     /// root socket in another community.
     struct SelfLeaveFixture {
         state: std::sync::Arc<crate::state::AppState>,
@@ -1321,13 +1312,9 @@ mod postgres_tests {
         agent: Keys,
         closing: Vec<(&'static str, tokio_util::sync::CancellationToken)>,
         other_community: tokio_util::sync::CancellationToken,
-        _guards: Vec<crate::state::CommunityConnectionGuard>,
     }
 
     async fn self_leave_fixture() -> SelfLeaveFixture {
-        use crate::state::CommunityConnectionControl;
-        use tokio_util::sync::CancellationToken;
-
         let host = format!("self-leave-{}.example", uuid::Uuid::new_v4().simple());
         let (state, tenant) = workspace_profile_test_state(&host, true).await;
         let other_host = format!(
@@ -1371,20 +1358,7 @@ mod postgres_tests {
             .await
             .expect("link agent"));
 
-        let mut guards = Vec::new();
-        let mut audio = |keys: &Keys| {
-            let control = CommunityConnectionControl::new(CancellationToken::new());
-            control.bind_pubkey(keys.public_key().to_bytes());
-            guards.push(state.community_connections.register(
-                uuid::Uuid::new_v4(),
-                tenant.community(),
-                control.clone(),
-            ));
-            control.cancellation_token()
-        };
         let closing = vec![
-            ("member audio", audio(&member)),
-            ("agent audio", audio(&agent)),
             (
                 "member root",
                 bound_root_socket(&state, tenant.community(), &member),
@@ -1402,7 +1376,6 @@ mod postgres_tests {
             agent,
             closing,
             other_community,
-            _guards: guards,
         }
     }
 
@@ -1431,7 +1404,7 @@ mod postgres_tests {
     /// Mutation: drop `revoke_live_access` from the leave path → RED.
     #[tokio::test]
     #[ignore = "requires Postgres — runs in postgres-ci nextest lane"]
-    async fn self_leave_closes_member_audio_and_agent_sockets() {
+    async fn self_leave_closes_member_and_agent_root_sockets() {
         let f = self_leave_fixture().await;
         let auth = crate::handlers::ingest::IngestAuth::Http {
             pubkey: f.member.public_key(),

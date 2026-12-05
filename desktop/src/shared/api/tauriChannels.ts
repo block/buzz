@@ -187,24 +187,6 @@ export async function ensureStarterChannels(): Promise<Channel[]> {
   return result.channels.map(fromRawChannel);
 }
 
-/**
- * Enrolls channel agents into the active Huddle. Native sync can add them to
- * the Huddle's ephemeral and parent channels, whichever `channelId` names, so
- * it reports every channel it changed, including before a failure.
- */
-export async function syncAgentsToActiveHuddle(
-  channelId: string,
-  agentPubkeys: string[],
-): Promise<void> {
-  const record = beginChannelMembershipWrite();
-  const result = await invokeTauri<{
-    changed_channel_ids: string[];
-    error: string | null;
-  }>("sync_agents_to_active_huddle", { channelId, agentPubkeys });
-  for (const id of result.changed_channel_ids) record(id);
-  if (result.error !== null) throw toTauriError(result.error);
-}
-
 export type OpenDmInput = {
   pubkeys: string[];
   /**

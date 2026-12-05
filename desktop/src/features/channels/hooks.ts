@@ -33,10 +33,9 @@ import type {
   SetChannelTopicInput,
   UpdateChannelInput,
 } from "@/shared/api/types";
-import {
-  syncAgentsToActiveHuddle,
-  type GetChannelsPayload,
-  type OpenDmInput,
+import type {
+  GetChannelsPayload,
+  OpenDmInput,
 } from "@/shared/api/tauriChannels";
 import { mergeConcurrentChannelRecency } from "@/features/channels/lib/channelRecencyMerge";
 import { useIdentityQuery } from "@/shared/api/hooks";
@@ -837,20 +836,6 @@ export function useAddChannelMembersMutation(channelId: string | null) {
       }
 
       return addChannelMembers({ ...rest, channelId: effectiveChannelId });
-    },
-    onSuccess: (result, variables) => {
-      const effectiveChannelId = variables.channelId ?? channelId;
-      if (
-        effectiveChannelId &&
-        variables.role === "bot" &&
-        result.added.length > 0
-      ) {
-        void syncAgentsToActiveHuddle(effectiveChannelId, result.added).catch(
-          (error) => {
-            console.warn("Could not sync added agents into Huddle:", error);
-          },
-        );
-      }
     },
     onSettled: async (_data, _err, variables) => {
       // Invalidate the effective channel (the one actually mutated) not the

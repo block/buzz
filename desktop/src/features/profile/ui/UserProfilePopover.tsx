@@ -1,5 +1,5 @@
 import * as React from "react";
-import { Activity, Headphones, MessageSquare } from "lucide-react";
+import { Activity, MessageSquare } from "lucide-react";
 
 import { AgentManagementMarker } from "@/features/agents/ui/OtherSetupAgentMarker";
 
@@ -334,18 +334,11 @@ function UserProfilePopoverBody({
     showProfileActions && !isBotProfile && !isAgentClassificationPending;
   const isCurrentUserOwner = ownsAuthorAgent(profile, currentPubkey);
   const viewerIsOwner = isCurrentUserOwner || isOwner === true;
-  const showHuddleAction =
-    showHumanProfileActions ||
-    (showProfileActions &&
-      isBotProfile &&
-      viewerIsOwner &&
-      !isAgentClassificationPending);
   const showMessageAction =
     showProfileActions &&
     !isAgentClassificationPending &&
     (!isBotProfile || viewerIsOwner);
-  const showAnyProfileActions =
-    showHumanProfileActions || showMessageAction || showHuddleAction;
+  const showAnyProfileActions = showHumanProfileActions || showMessageAction;
   const canViewActivity =
     isBotProfile && viewerIsOwner && canOpenAgentActivity(pubkey);
   const userStatus = visibleUserStatus(
@@ -369,27 +362,20 @@ function UserProfilePopoverBody({
     () => setOpen(false),
     [setOpen],
   );
-  const {
-    handleHuddle,
-    handleMessage,
-    handleWave,
-    isOpeningDm,
-    isStartingHuddle,
-    pendingAction,
-  } = useProfileInteractionActions({
-    availability: {
-      huddle: showHuddleAction,
-      message: showMessageAction,
-      wave: showHumanProfileActions,
-    },
-    effectivePubkey: pubkey,
-    enabled: true,
-    isBot: isBotProfile,
-    isSelf,
-    onBeforeAction: onBeforeAction,
-    onClose: closeProfileActions,
-    viewerIsOwner,
-  });
+  const { handleMessage, handleWave, isOpeningDm, pendingAction } =
+    useProfileInteractionActions({
+      availability: {
+        message: showMessageAction,
+        wave: showHumanProfileActions,
+      },
+      effectivePubkey: pubkey,
+      enabled: true,
+      isBot: isBotProfile,
+      isSelf,
+      onBeforeAction: onBeforeAction,
+      onClose: closeProfileActions,
+      viewerIsOwner,
+    });
 
   const profileHeaderContent = (
     <>
@@ -591,31 +577,6 @@ function UserProfilePopoverBody({
                       <MessageSquare />
                     )}
                     Message
-                  </Button>
-                ) : null}
-                {showHuddleAction ? (
-                  <Button
-                    className="min-w-0 flex-1"
-                    data-testid={`user-profile-popover-huddle-${pubkey}`}
-                    disabled={
-                      pendingAction !== null || isOpeningDm || isStartingHuddle
-                    }
-                    onClick={() => {
-                      void handleHuddle();
-                    }}
-                    size="sm"
-                    type="button"
-                    variant="outline"
-                  >
-                    {pendingAction === "huddle" ? (
-                      <Spinner
-                        aria-hidden="true"
-                        className="h-3.5 w-3.5 border-2"
-                      />
-                    ) : (
-                      <Headphones />
-                    )}
-                    Huddle
                   </Button>
                 ) : null}
               </div>

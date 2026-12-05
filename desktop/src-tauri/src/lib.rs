@@ -12,7 +12,6 @@ mod event_sync;
 mod events;
 #[cfg_attr(not(test), allow(dead_code))]
 mod hpke_key_backup;
-mod huddle;
 mod identity_storage;
 mod initial_window;
 mod key_backup;
@@ -38,7 +37,6 @@ pub mod nostr_convert;
 mod observed_unread;
 mod persona_catalog;
 mod prevent_sleep;
-mod ptt_shortcut;
 mod relay;
 mod relay_admission;
 mod reset;
@@ -66,17 +64,6 @@ use deep_link::{
     handle_deep_link_url, take_pending_community_deep_link, take_pending_entity_deep_link,
     take_pending_navigation_deep_link, PendingCommunityDeepLinks, PendingEntityDeepLinks,
     PendingNavigationDeepLinks,
-};
-use huddle::{
-    add_agent_to_huddle,
-    audio_output::{get_audio_output_device, list_audio_output_devices, set_audio_output_device},
-    check_pipeline_hotstart, close_huddle_companion, confirm_huddle_active, download_voice_models,
-    end_huddle, get_huddle_agent_pubkeys, get_huddle_state, get_model_status, get_voice_input_mode,
-    interrupt_huddle_speech, join_huddle, leave_huddle, open_huddle_window, push_audio_pcm,
-    reconnect::reconnect_huddle_audio,
-    remove_agent_from_huddle, set_huddle_manual_mic_unmuted, set_huddle_transcription_enabled,
-    set_tts_enabled, set_voice_input_mode, speak_agent_message, start_huddle, start_stt_pipeline,
-    HuddlePhase,
 };
 use initial_window::*;
 use managed_agents::{
@@ -203,11 +190,6 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_process::init());
 
-    // The push-to-talk global-shortcut plugin lives in `ptt_shortcut`, next to
-    // the registration lifecycle it drives. Installing it is a no-op in test
-    // builds; see that module for why.
-    let builder = ptt_shortcut::install(builder);
-
     // Register the updater only in configured release builds; omit it locally.
     #[cfg(buzz_updater_enabled)]
     let builder = if cfg!(debug_assertions) {
@@ -331,25 +313,6 @@ pub fn run() {
                 custom_harness_dir.as_deref(),
             );
 
-            // Store the AppHandle so huddle commands can emit `huddle-state-changed`
-            // events via `huddle::emit_huddle_state` without threading the handle
-            // through every call site.
-            if let Ok(mut guard) = state.app_handle.lock() {
-                *guard = Some(app_handle.clone());
-            }
-
-            let (tts_settings, tts_settings_load_error) =
-                huddle::tts_settings::load_for_app(&app_handle);
-            if let Ok(mut guard) = state.huddle_audio.tts.lock() {
-                *guard = tts_settings.clone();
-            }
-            if let Ok(mut guard) = state.huddle_audio.tts_load_error.lock() {
-                *guard = tts_settings_load_error;
-            }
-            if let Ok(mut huddle) = state.huddle_state.lock() {
-                huddle.tts_enabled = tts_settings.agent_text_to_speech;
-            }
-
             // Bring up the runtime-owned shared-compute coordinator before
             // saved agents are restored. Its lifetime is tied to the app, not
             // a UI mount; it publishes discovery and reconciles membership for
@@ -437,11 +400,6 @@ pub fn run() {
             }
 
             try_regenerate_nest(&app_handle);
-
-            if let Some(mgr) = huddle::models::global_model_manager() {
-                mgr.start_stt_download(state.http_client.clone());
-                mgr.start_tts_download(state.http_client.clone());
-            }
 
             // Handle deep link URLs received while the app is running (macOS)
             // and on cold start. The single-instance plugin handles forwarding
@@ -801,44 +759,7 @@ pub fn run() {
             get_note,
             get_note_reactions,
             get_liked_notes,
-            start_huddle,
-            join_huddle,
-            leave_huddle,
-            end_huddle,
-            get_huddle_state,
-            close_huddle_companion,
-            open_huddle_window,
-            push_audio_pcm,
-            reconnect_huddle_audio,
-            start_stt_pipeline,
-            set_huddle_transcription_enabled,
-            download_voice_models,
-            get_model_status,
-            set_tts_enabled,
-            huddle::tts_settings::get_tts_settings,
-            huddle::tts_settings::list_voice_registry,
-            huddle::tts_settings::set_pocket_voice,
-            huddle::tts_settings::preview_pocket_voice,
-            huddle::tts_settings::import_pocket_voice,
-            huddle::tts_settings::delete_pocket_voice,
-            huddle::agent_voice::ensure_huddle_agent_voice_settings,
-            huddle::agent_voice::set_huddle_agent_tts_enabled,
-            huddle::agent_voice::set_huddle_agent_voice,
-            speak_agent_message,
-            interrupt_huddle_speech,
-            add_agent_to_huddle,
-            remove_agent_from_huddle,
-            huddle::agents::sync_agents_to_active_huddle,
-            check_pipeline_hotstart,
-            confirm_huddle_active,
             perform_sidebar_default_haptic,
-            get_huddle_agent_pubkeys,
-            set_voice_input_mode,
-            get_voice_input_mode,
-            set_huddle_manual_mic_unmuted,
-            list_audio_output_devices,
-            set_audio_output_device,
-            get_audio_output_device,
             start_pairing,
             start_identity_recovery_pairing,
             confirm_pairing_sas,
@@ -940,29 +861,6 @@ pub fn run() {
             if let Some(window) = app_handle.get_webview_window("main") {
                 if let Err(error) = window.hide() {
                     eprintln!("buzz-desktop: failed to hide main window: {error}");
-                }
-            }
-        }
-        RunEvent::WindowEvent {
-            label,
-            event: WindowEvent::CloseRequested { .. },
-            ..
-        } if label.starts_with("huddle-") => {
-            let is_active_huddle_window =
-                app_handle
-                    .state::<AppState>()
-                    .huddle()
-                    .ok()
-                    .is_some_and(|huddle| {
-                        !matches!(huddle.phase, HuddlePhase::Idle | HuddlePhase::Leaving)
-                            && huddle
-                                .ephemeral_channel_id
-                                .as_deref()
-                                .is_some_and(|channel_id| label == format!("huddle-{channel_id}"))
-                    });
-            if is_active_huddle_window {
-                if let Err(error) = app_handle.emit("huddle-companion-returned", ()) {
-                    eprintln!("buzz-desktop: failed to restore huddle drawer: {error}");
                 }
             }
         }

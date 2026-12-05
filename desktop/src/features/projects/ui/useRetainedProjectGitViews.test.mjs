@@ -361,7 +361,7 @@ async function renderWorkspaceReviews(initialProps) {
           null,
           React.createElement(
             HuddleProvider,
-            null,
+            { transcriptChannels: new Set(), viewHuddleChannel: () => {} },
             React.createElement(RouterProvider, { router }),
           ),
         ),

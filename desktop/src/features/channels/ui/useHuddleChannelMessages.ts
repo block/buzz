@@ -10,10 +10,10 @@ import { useThreadRepliesForRoots } from "@/features/messages/useThreadReplies";
 import type { Channel, RelayEvent } from "@/shared/api/types";
 
 export function useIsHuddleTranscript(activeChannelId: string | null) {
-  const { activeEphemeralChannelId } = useHuddle();
+  const { transcriptChannels } = useHuddle();
   return (
     huddleWindowChannelId() !== null ||
-    (activeChannelId !== null && activeChannelId === activeEphemeralChannelId)
+    (activeChannelId !== null && transcriptChannels.has(activeChannelId))
   );
 }
 

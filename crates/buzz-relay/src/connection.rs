@@ -986,22 +986,6 @@ fn closed_by_peer(error: &(dyn std::error::Error + 'static)) -> bool {
     })
 }
 
-/// Writes a WebSocket exit path's frames before a writer task owns the socket.
-///
-/// Every write shares one `WS_TERMINAL_FLUSH_TIMEOUT` deadline and the first
-/// failed or timed-out write ends the drain, so a never-ready sink cannot hold
-/// the exit, or the cleanup that follows it, open. [FI-TRACE-TERMINAL-BOUNDED]
-pub(crate) async fn send_exit_frames_bounded<S>(
-    sink: &mut S,
-    frames: impl IntoIterator<Item = WsMessage>,
-) where
-    S: Sink<WsMessage> + Unpin,
-    S::Error: std::error::Error + 'static,
-{
-    let deadline = tokio::time::Instant::now() + WS_TERMINAL_FLUSH_TIMEOUT;
-    send_frames_by(sink, frames, deadline).await;
-}
-
 /// Writes `frames` in order until one fails or `deadline` passes. Returns
 /// whether every frame was written.
 async fn send_frames_by<S>(
@@ -1025,7 +1009,7 @@ where
 /// still `queued` for it, then `close`, then closes the sink, all under one
 /// `WS_TERMINAL_FLUSH_TIMEOUT` deadline. Returns the read half, which the
 /// caller passes to `await_client_close` once it has released anything the
-/// wait must not hold. Shared by the relay and audio routes.
+/// wait must not hold.
 pub(crate) async fn drain_refused_socket(
     socket: WebSocket,
     queued: Option<mpsc::Receiver<WsMessage>>,
@@ -5938,8 +5922,8 @@ pub(crate) mod terminal_close_delivery_tests {
 
     /// When the client closes first, tungstenite only queues our reply Close
     /// and writes it on a later read. The peer wait must keep reading past
-    /// the client's Close so the reply goes out before TCP is dropped, as on
-    /// an audio exit that hands the socket off without sending a Close.
+    /// the client's Close so the reply goes out before TCP is dropped, even when
+    /// the server side ends without sending a Close of its own.
     #[tokio::test]
     async fn peer_wait_replies_to_client_initiated_close() {
         let app = Router::new().route(

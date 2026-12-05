@@ -433,7 +433,7 @@ async function mountWithRouter(client, Component) {
           null,
           React.createElement(
             HuddleProvider,
-            null,
+            { transcriptChannels: new Set(), viewHuddleChannel: () => {} },
             React.createElement(RouterProvider, { router }),
           ),
         ),

@@ -1,5 +1,6 @@
 import { expect, test, type Page } from "@playwright/test";
 
+import { KIND_HUDDLE_STARTED } from "../../src/shared/constants/kinds";
 import { installMockBridge, TEST_IDENTITIES } from "../helpers/bridge";
 
 /**
@@ -87,7 +88,6 @@ test.describe("huddle thread load failure", () => {
     page,
   }) => {
     await installMockBridge(page, {
-      windowLabel: `huddle-${HUDDLE_CHANNEL_ID}`,
       huddle: {
         parentChannelId: HUDDLE_PARENT_ID,
         ephemeralChannelId: HUDDLE_CHANNEL_ID,
@@ -99,6 +99,19 @@ test.describe("huddle thread load failure", () => {
       },
     });
     await page.goto("/");
+    await page.getByTestId("channel-general").click();
+    await waitForMockLiveSubscription(page, "general");
+    await page.evaluate(
+      ({ ephemeralChannelId, kind }) => {
+        window.__BUZZ_E2E_EMIT_MOCK_MESSAGE__?.({
+          channelName: "general",
+          content: JSON.stringify({ ephemeral_channel_id: ephemeralChannelId }),
+          kind,
+        });
+      },
+      { ephemeralChannelId: HUDDLE_CHANNEL_ID, kind: KIND_HUDDLE_STARTED },
+    );
+    await page.getByRole("button", { name: "View huddle" }).click();
 
     await expect(page.getByTestId("huddle-transcript-intro")).toBeVisible();
     await installPerRootThreadFailureSwitch(page);

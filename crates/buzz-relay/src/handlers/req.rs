@@ -1696,18 +1696,14 @@ async fn handle_huddle_liveness_req(
     };
 
     for (session_id, parent_channel_id, _creator) in linked_sessions {
-        let generation = if let Some(mesh) = state.mesh() {
-            match mesh
-                .directory
-                .lookup(conn.tenant.community(), session_id)
+        let generation = if let Some(control) = state.livekit.get() {
+            match control
+                .live_generation(state, conn.tenant.community(), session_id)
                 .await
             {
-                Ok(Some(lease)) if lease.profile == buzz_relay_mesh::Profile::HuddleControl => {
-                    lease.generation.to_string()
-                }
-                Ok(_) => continue,
-                Err(error) => {
-                    warn!(session_id = %session_id, "Huddle liveness lease lookup failed: {error}");
+                Ok(Some(generation)) => generation,
+                Ok(None) => continue,
+                Err(_) => {
                     super::close::close_if_owner(
                         sub_id,
                         owner,
@@ -1720,14 +1716,19 @@ async fn handle_huddle_liveness_req(
                     return;
                 }
             }
-        } else if state
-            .audio_rooms
-            .get(conn.tenant.community(), session_id)
-            .is_some_and(|room| !room.is_empty())
-        {
-            state.huddle_liveness_generation.to_string()
-        } else {
+        } else if state.config.livekit.is_none() {
             continue;
+        } else {
+            super::close::close_if_owner(
+                sub_id,
+                owner,
+                Some("error: liveness unavailable"),
+                conn,
+                state,
+            )
+            .await;
+            access.error("liveness_unavailable");
+            return;
         };
 
         let session = session_id.to_string();

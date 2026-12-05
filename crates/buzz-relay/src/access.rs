@@ -654,7 +654,6 @@ pub(crate) enum AuthReason {
     VerifierUnavailable,
     KeyMismatch,
     DenySet,
-    SessionExpired,
     RosterUnavailable,
     OriginMismatch,
     AdminHostMismatch,
@@ -666,7 +665,6 @@ pub(crate) enum AuthReason {
     Restricted,
     NipOaOwnerUnlinked,
     OwnerMismatch,
-    ChannelMembershipDenied,
     AlreadyAuthenticated,
     AlreadyFailed,
     Timeout,
@@ -691,7 +689,6 @@ impl AuthReason {
             Self::VerifierUnavailable => "verifier_unavailable",
             Self::KeyMismatch => "key_mismatch",
             Self::DenySet => "deny_set",
-            Self::SessionExpired => "session_expired",
             Self::RosterUnavailable => "roster_unavailable",
             Self::OriginMismatch => "origin_mismatch",
             Self::AdminHostMismatch => "admin_host_mismatch",
@@ -703,7 +700,6 @@ impl AuthReason {
             Self::Restricted => "restricted",
             Self::NipOaOwnerUnlinked => "nip_oa_owner_unlinked",
             Self::OwnerMismatch => "owner_mismatch",
-            Self::ChannelMembershipDenied => "channel_membership_denied",
             Self::AlreadyAuthenticated => "already_authenticated",
             Self::AlreadyFailed => "already_failed",
             Self::Timeout => "timeout",
@@ -760,50 +756,6 @@ impl AuthResult {
             O::Disconnect => AuthReason::Disconnect,
             O::Shutdown => AuthReason::Shutdown,
         })
-    }
-}
-
-/// One WebSocket auth attempt (NIP-42 or audio) whose exits are spread
-/// across a long handler: it logs exactly once, at [`AuthLine::finish`], or
-/// on drop as `aborted` if the handler returned (cancellation, teardown)
-/// without deciding. HTTP requests use [`AccessSlot`] instead.
-pub(crate) struct AuthLine<'a> {
-    attempt: AuthAttempt<'a>,
-    abort_reason: &'static str,
-    done: bool,
-}
-
-impl<'a> AuthLine<'a> {
-    pub(crate) fn new(attempt: AuthAttempt<'a>) -> Self {
-        Self {
-            attempt,
-            abort_reason: "connection_closed",
-            done: false,
-        }
-    }
-
-    /// Record that the signature proved `pubkey`.
-    pub(crate) fn proven(&mut self, pubkey: PublicKey) {
-        self.attempt.pubkey = Some(pubkey);
-        self.attempt.pubkey_verified = true;
-    }
-
-    /// The `aborted` reason logged if the line is dropped undecided.
-    pub(crate) fn abort_reason(&mut self, reason: &'static str) {
-        self.abort_reason = reason;
-    }
-
-    /// Log the final decision; later calls are no-ops.
-    pub(crate) fn finish(&mut self, result: AuthResult) {
-        if !std::mem::replace(&mut self.done, true) {
-            self.attempt.log(result);
-        }
-    }
-}
-
-impl Drop for AuthLine<'_> {
-    fn drop(&mut self) {
-        self.finish(AuthResult::Aborted(self.abort_reason));
     }
 }
 
@@ -865,38 +817,6 @@ impl AuthAttempt<'_> {
             client_ip: conn.community_control.client_ip(),
             pubkey: Some(pubkey),
             pubkey_verified,
-        }
-    }
-
-    /// An HTTP signed-request attempt on `route` (a URL path, never a query).
-    pub(crate) fn http<'r>(
-        method: AuthMethod,
-        route: &'r str,
-        pubkey: Option<PublicKey>,
-        pubkey_verified: bool,
-    ) -> AuthAttempt<'r> {
-        AuthAttempt {
-            method,
-            community: None,
-            conn_id: None,
-            route: Some(route),
-            peer_addr: None,
-            client_ip: None,
-            pubkey,
-            pubkey_verified,
-        }
-    }
-
-    /// This attempt, from a request whose configured header gave `client_ip`.
-    pub(crate) fn with_client_ip(self, client_ip: Option<IpAddr>) -> Self {
-        Self { client_ip, ..self }
-    }
-
-    /// This attempt, bound to `community`.
-    pub(crate) fn in_community(self, community: CommunityId) -> Self {
-        Self {
-            community: Some(community),
-            ..self
         }
     }
 
@@ -2184,19 +2104,6 @@ pub(crate) mod tests {
         );
         assert_eq!(line["pubkey_verified"], true);
         assert!(line.get("reason").is_none() && line.get("route").is_none());
-    }
-
-    #[test]
-    fn auth_line_logs_once_and_aborts_when_dropped_undecided() {
-        let attempt = || AuthAttempt::http(AuthMethod::Nip42, "audio", None, false);
-        let ((), out) = capture(|| {
-            let mut line = AuthLine::new(attempt());
-            line.finish(AuthResult::Denied(crate::access::AuthReason::DenySet));
-            line.finish(AuthResult::Success);
-            drop(AuthLine::new(attempt()));
-        });
-        let outcomes: Vec<_> = out.lines().iter().map(|l| l["outcome"].clone()).collect();
-        assert_eq!(outcomes, ["denied", "aborted"]);
     }
 
     /// Lines the layer writes for `req` through a router with one protected

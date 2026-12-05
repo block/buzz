@@ -380,23 +380,15 @@ export function UserProfilePanel({
     setView("summary", { replace: true });
     setTab("info", { replace: true });
   }, [preserveRequestedInstance, setTab, setView, targetKey]);
-  const {
-    canHuddle,
-    canMessage,
-    canWave,
-    handleHuddle,
-    handleMessage,
-    handleWave,
-    isStartingHuddle,
-    pendingAction,
-  } = useProfileInteractionActions({
-    effectivePubkey,
-    enabled: onOpenDm !== undefined,
-    isBot,
-    isSelf,
-    onClose,
-    viewerIsOwner,
-  });
+  const { canMessage, canWave, handleMessage, handleWave, pendingAction } =
+    useProfileInteractionActions({
+      effectivePubkey,
+      enabled: onOpenDm !== undefined,
+      isBot,
+      isSelf,
+      onClose,
+      viewerIsOwner,
+    });
   const openResolvedPersonaEditor = React.useCallback(() => {
     if (!resolvedPersona) return false;
     setPersonaDialogState(
@@ -802,12 +794,10 @@ export function UserProfilePanel({
           handleEditAgent={handleEditAgent}
           handleToggleAgentAutoStart={handleToggleAgentAutoStart}
           handleEditPersona={canManagePersona ? handleEditPersona : undefined}
-          handleHuddle={canHuddle ? handleHuddle : undefined}
           handleInstantiateAgent={handleInstantiateAgent}
           handleMessage={canMessage ? handleMessage : undefined}
           handleWave={canWave ? handleWave : undefined}
           isArchived={archiveActions.isArchived === true}
-          isHuddlePending={pendingAction === "huddle" || isStartingHuddle}
           isMessagePending={pendingAction === "message"}
           isWavePending={pendingAction === "wave"}
           isBot={isBot}

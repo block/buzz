@@ -141,6 +141,10 @@ fmt:
 fmt-check:
     cargo fmt --all -- --check
 
+# Prove the huddle seat decision with Verus
+verify-huddle-gate:
+    ./scripts/verify-huddle-gate.sh
+
 # Run clippy with warnings as errors
 clippy:
     cargo clippy --workspace --all-targets -- -D warnings
@@ -485,8 +489,6 @@ test-unit:
         cargo test -p buzz-auth --doc
         cargo test -p buzz-db --doc
     else
-        # Shared Huddle transport, codec, and loopback authentication regressions.
-        cargo test -p buzz-audio-client
         ./scripts/run-tests.sh unit
     fi
 
