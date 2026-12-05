@@ -19,10 +19,6 @@ import {
   type MessageTimelineHandle,
 } from "@/features/messages/ui/MessageTimeline";
 import { buildDirectMessageIntro } from "@/features/channels/lib/dmParticipantDisplay";
-import {
-  getDmHuddleMemberPubkeys,
-  hasOtherDmParticipant,
-} from "@/features/channels/lib/dmHuddleMembers";
 import { buildVideoReviewPresentationByMessageId } from "@/features/messages/lib/videoReviewContext";
 import { useComposerHeightPadding } from "@/features/messages/ui/useComposerHeightPadding";
 import { UserProfilePanel } from "@/features/profile/ui/UserProfilePanel";
@@ -79,7 +75,6 @@ const HUDDLE_TRANSCRIPT_ROOT_STYLE = {
 export const ChannelPane = React.memo(function ChannelPane({
   activeChannel,
   agentPubkeys,
-  agentPubkeysPending = false,
   agentSessionAgents,
   activityAgents = agentSessionAgents,
   autoSendDraftKey = null,
@@ -227,12 +222,6 @@ export const ChannelPane = React.memo(function ChannelPane({
       void goChannel(activeChannelId, { replace: true });
     }
   }, [activeChannelId, goChannel, onAutoSendComplete]);
-  const huddleMemberPubkeys = React.useMemo(
-    () => getDmHuddleMemberPubkeys(activeChannel, agentPubkeys, currentPubkey),
-    [activeChannel, agentPubkeys, currentPubkey],
-  );
-  const huddleMemberPubkeysPending =
-    agentPubkeysPending && hasOtherDmParticipant(activeChannel, currentPubkey);
   const isActiveWelcomeChannel =
     activeChannel !== null && isWelcomeExperience(activeChannel);
   useComposerHeightPadding(
@@ -653,8 +642,6 @@ export const ChannelPane = React.memo(function ChannelPane({
               pinnedIntro={
                 isHuddleTranscript ? <HuddleTranscriptIntro /> : undefined
               }
-              huddleMemberPubkeys={huddleMemberPubkeys}
-              huddleMemberPubkeysPending={huddleMemberPubkeysPending}
               isFetchingOlder={isFetchingOlder}
               isFollowingThreadById={isFollowingThreadById}
               isMessageUnreadById={isMessageUnreadById}
@@ -856,8 +843,6 @@ export const ChannelPane = React.memo(function ChannelPane({
                 disabled={isComposerDisabled}
                 editTarget={threadEditTarget}
                 firstUnreadReplyId={threadFirstUnreadReplyId}
-                huddleMemberPubkeys={huddleMemberPubkeys}
-                huddleMemberPubkeysPending={huddleMemberPubkeysPending}
                 isHuddleTranscript={isHuddleTranscript}
                 isFollowingThread={isFollowingThread}
                 isMessageUnreadById={isMessageUnreadById}

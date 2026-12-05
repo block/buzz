@@ -47,8 +47,6 @@ type MessageTimelineProps = {
   channelIntro?: ChannelIntro | null;
   channelName?: string;
   channelType?: ChannelType | null;
-  huddleMemberPubkeys?: readonly string[];
-  huddleMemberPubkeysPending?: boolean;
   messages: TimelineMessage[];
   mainEntries?: MainTimelineEntry[];
   /** Relay thread summaries (root id → summary) for the deferred-pass entry
@@ -189,8 +187,6 @@ const MessageTimelineBase = React.forwardRef<
     historyExhausted = false,
     isFetchingOlder = false,
     followThreadById,
-    huddleMemberPubkeys,
-    huddleMemberPubkeysPending = false,
     isFollowingThreadById,
     isMessageUnreadById,
     messageFooters,
@@ -709,8 +705,6 @@ const MessageTimelineBase = React.forwardRef<
       firstUnreadMessageId={firstUnreadMessageId}
       followThreadById={followThreadById}
       highlightedMessageId={highlightedMessageId}
-      huddleMemberPubkeys={huddleMemberPubkeys}
-      huddleMemberPubkeysPending={huddleMemberPubkeysPending}
       isFollowingThreadById={isFollowingThreadById}
       isMessageUnreadById={isMessageUnreadById}
       entranceMessageId={entranceMessageId}
