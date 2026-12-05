@@ -225,6 +225,7 @@ check relayed-ok           NeverRelaysOk             "$NO_SETTER"
 # Restarts are checked twice: liveness with one human, and safety with two, so
 # a non-owner human still meets a restart.  Separation under restart is argued,
 # not checked: one community cannot leak, and Restart only removes seats.
+MAIN_SWEEP='s/^SPECIFICATION Spec$/SPECIFICATION MainSweepSpec/; s/^INVARIANT Safety$/INVARIANT NoMainEvictionFromStaleListing/'
 ONE_COMMUNITY='s/Communities = {c1, c2}/Communities = {c1}/'
 RESTART='s/MaxRestarts = 0/MaxRestarts = 1/'
 HISTORY='s/History = FALSE/History = TRUE/'
@@ -242,6 +243,7 @@ livekit livekit                pass "$SAFETY_ONLY"
 livekit livekit-restart        pass "$ONE_COMMUNITY" "$ONE_HUMAN" "$RESTART"
 livekit livekit-restart-safety pass "$ONE_COMMUNITY" "$RESTART" "$SAFETY_ONLY"
 livekit livekit-leave          pass "$ONE_COMMUNITY" "$ONE_HUMAN" "$LEAVES"
+livekit livekit-sweep-main     pass "$MAIN_SWEEP" "$SAFETY_ONLY"
 livekit livekit-sweep-renew    pass "$SNAPSHOTS" "$SAFETY_ONLY" "$SNAPSHOT_SAFETY"
 livekit livekit-sweep-join     pass "$SNAPSHOTS" "$SAFETY_ONLY" "$SNAPSHOT_SAFETY" "$MISSING_MAIN"
 livekit livekit-sweep-recovery pass "$SNAPSHOT_RECOVERY" "$SNAPSHOT_SAFETY"
@@ -264,6 +266,7 @@ livekit livekit-side-agent-unbound Retirement           "$(fault side-agent-unbo
 livekit livekit-renew-unchecked    Eviction             "$(fault renew-unchecked)" "$ONE_COMMUNITY" "$ONE_HUMAN" "$LEAVES"
 
 echo
+livekit livekit-sweep-stale-main-seat NoMainEvictionFromStaleListing "$MAIN_SWEEP" "$(fault sweep-stale-main-seat)"
 livekit livekit-sweep-stale-renew NoRenewalSkewRemoval "$SNAPSHOTS" "$(fault sweep-no-main-reread)"
 livekit livekit-sweep-stale-join  NoMissingMainRemoval "$SNAPSHOTS" "$(fault sweep-no-main-reread)" "$MISSING_MAIN"
 livekit livekit-sweep-stale-expiry NoStaleSideExpiryDenial "$SNAPSHOTS" "$(fault sweep-no-side-reread)"
@@ -271,6 +274,7 @@ livekit livekit-sweep-parallel NoFreshRenewalSkewRemoval "$SNAPSHOTS" "$(fault s
 
 echo
 echo "LiveKit coverage (the races must be reachable)"
+livekit livekit-sweep-main-unfenced NoMainRenewalAfterRecheckRemoval "$MAIN_SWEEP"
 livekit livekit-rejoin-race        NeverRejoinAfterRemove "$ONE_COMMUNITY" "$HISTORY"
 livekit livekit-late-renew         RenewBeforeDeadline  "$ONE_COMMUNITY" "$ONE_HUMAN" "$LEAVES"
 livekit livekit-sweep-unfenced    NoRemovalAfterMainRegisters "$SNAPSHOTS"
