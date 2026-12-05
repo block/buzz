@@ -632,6 +632,13 @@ pub struct RestrictionState {
     pub muted_until: Option<DateTime<Utc>>,
 }
 
+impl RestrictionState {
+    /// Timeout expiry at the caller's decision time.
+    pub fn active_timeout(&self, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        self.muted_until.filter(|until| *until > now)
+    }
+}
+
 /// Fetch the effective restriction state for a pubkey in one community.
 ///
 /// An agent is restricted by its own row and by its owner's row

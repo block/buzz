@@ -1,8 +1,13 @@
 //! Renewal decisions contain absolute values; sending never extends a lease.
-use super::{presence::Seat, sweep::main_seat, Control, ControlError};
+use super::{
+    presence::{self, Seat},
+    sweep::main_seat,
+    Control, ControlError,
+};
 use crate::state::AppState;
-use buzz_huddle_gate::{identity, room_name, Name, Parsed, Party, Room};
+use buzz_huddle_gate::{decide, identity, room_name, Name, Parsed, Party, Room};
 use livekit_api::services::room::UpdateParticipantOptions;
+use livekit_protocol::{ParticipantInfo, ParticipantPermission};
 use std::collections::HashMap;
 use uuid::Uuid;
 
@@ -12,8 +17,10 @@ pub(super) struct Update {
     pub deadline: u64,
     /// The caller's own attributes on this seat, never another admission's.
     pub attributes: HashMap<String, String>,
-    pub decision: buzz_conformance::livekit::Decision,
-    pub seat: buzz_conformance::livekit::Wire,
+    pub party: Party,
+    pub grant_room: Room,
+    pub info: ParticipantInfo,
+    pub permission: Option<ParticipantPermission>,
 }
 
 pub(super) struct Renewal {
@@ -21,6 +28,28 @@ pub(super) struct Renewal {
     pub old_deadline: u64,
     pub main: Update,
     pub sides: Vec<Update>,
+}
+
+impl Renewal {
+    pub(super) fn apply_timeout(&mut self, timed_out: bool) {
+        let identity = self.main.identity.clone();
+        for update in std::iter::once(&mut self.main).chain(&mut self.sides) {
+            if update.identity != identity {
+                continue;
+            }
+            update.party.timed_out = timed_out;
+            // An in-flight renewal only narrows permissions. The sweep
+            // restores the microphone against current authority after expiry.
+            if timed_out {
+                if let Some(mute) =
+                    presence::timeout_update(&update.info, &update.party, &update.grant_room)
+                {
+                    update.attributes.extend(mute.attributes);
+                    update.permission = mute.permission;
+                }
+            }
+        }
+    }
 }
 
 impl Control {
@@ -75,15 +104,6 @@ impl Control {
             .iter()
             .find(|info| info.identity == own)
             .ok_or(ControlError::Denied)?;
-        let main_wire =
-            super::trace::wire(main_info.permission.as_ref().ok_or(ControlError::Denied)?);
-        let main_decision = super::trace::decision(
-            &holder.party,
-            &Room::Main {
-                community,
-                huddle: huddle.as_u128(),
-            },
-        );
         let old_deadline = holder.deadline;
         // LiveKit removes attributes whose update value is empty.
         let own_attributes = HashMap::from([
@@ -122,6 +142,15 @@ impl Control {
                 else {
                     continue;
                 };
+                // An agent's renewal writes dependency leases. Permission
+                // changes to another participant belong to the sweep.
+                if info.identity != own
+                    && !decide(&judged, &judged_room).is_some_and(|grant| {
+                        presence::permissions_match(info.permission.as_ref(), grant)
+                    })
+                {
+                    continue;
+                }
                 let mut written = HashMap::new();
                 if info.identity == own {
                     written.extend(own_attributes.clone());
@@ -134,8 +163,10 @@ impl Control {
                     identity: info.identity.clone(),
                     deadline,
                     attributes: written,
-                    decision: super::trace::decision(&judged, &judged_room),
-                    seat: super::trace::wire(info.permission.as_ref().ok_or(ControlError::Denied)?),
+                    party: judged,
+                    grant_room: judged_room,
+                    info,
+                    permission: None,
                 });
             }
         }
@@ -147,8 +178,13 @@ impl Control {
                 identity: own,
                 deadline,
                 attributes: own_attributes,
-                decision: main_decision,
-                seat: main_wire,
+                party: holder.party,
+                grant_room: Room::Main {
+                    community,
+                    huddle: huddle.as_u128(),
+                },
+                info: main_info.clone(),
+                permission: None,
             },
             sides,
         })
@@ -191,6 +227,7 @@ impl Control {
                 &update.identity,
                 UpdateParticipantOptions {
                     attributes: update.attributes.clone(),
+                    permission: update.permission.clone(),
                     ..Default::default()
                 },
             )

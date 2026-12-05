@@ -41,7 +41,7 @@ pub(super) async fn journey(
     room: &str,
     live: &[ParticipantInfo],
 ) {
-    let Parsed::Ours(Name::Main { community, .. }) = parse_room("buzz-http-test", room) else {
+    let Parsed::Ours(Name::Main { community, huddle }) = parse_room("buzz-http-test", room) else {
         panic!()
     };
     let community = buzz_core::CommunityId::from_uuid(uuid::Uuid::from_u128(community));
@@ -86,6 +86,37 @@ pub(super) async fn journey(
     );
     event.event = "participant_left".into();
     event.id = uuid::Uuid::new_v4().to_string();
+    let other_host = format!("lifecycle-{}.local", uuid::Uuid::new_v4());
+    let other = state
+        .db
+        .ensure_configured_community(buzz_db::Scope::Fleet, &other_host)
+        .await
+        .unwrap()
+        .id;
+    let parent = joined[0].channel_id.unwrap();
+    state
+        .db
+        .create_channel_with_id(
+            buzz_db::Scope::Channel(other, parent),
+            "same lifecycle parent id",
+            buzz_db::channel::ChannelType::Stream,
+            buzz_db::channel::ChannelVisibility::Private,
+            None,
+            &state.relay_keypair.public_key().to_bytes(),
+            None,
+        )
+        .await
+        .unwrap();
+    let mut other_leave = event.clone();
+    other_leave.id = uuid::Uuid::new_v4().to_string();
+    // Same channel, room SID and participant identity. Only the tenant differs.
+    other_leave.room.as_mut().unwrap().name = format!(
+        "buzz-http-test:{}:{}",
+        other.as_uuid(),
+        uuid::Uuid::from_u128(huddle)
+    );
+    deliver(state.clone(), &other_host, &other_leave).await;
+    assert!(rows(&state, other, &sid).await.is_empty());
     deliver(state.clone(), host, &event).await;
     assert_eq!(
         rows(&state, community, &sid).await.len(),

@@ -204,6 +204,133 @@ async fn http_join_checks_body_replay_and_current_write_role() {
         removed.lock().unwrap().is_empty(),
         "valid seat must survive"
     );
+    // The timeout policy must apply to both new credentials and an admission
+    // that was already publishing. Expire it in the database without sleeping.
+    let actor_key = actor.public_key();
+    let creator_key = creator.public_key();
+    let set_timeout = |until| {
+        state.db.timeout_community_member(
+            buzz_db::Scope::Home(community),
+            actor_key.as_bytes(),
+            creator_key.as_bytes(),
+            until,
+            None,
+        )
+    };
+    let other_host = format!("lk-{}.local", uuid::Uuid::new_v4());
+    let other = state
+        .db
+        .ensure_configured_community(buzz_db::Scope::Fleet, &other_host)
+        .await
+        .unwrap()
+        .id;
+    let _ = state
+        .db
+        .add_relay_member(
+            buzz_db::Scope::Home(other),
+            &actor_key.to_hex(),
+            "member",
+            None,
+            &creator,
+        )
+        .await
+        .unwrap();
+    state
+        .db
+        .create_channel_with_id(
+            buzz_db::Scope::Channel(other, channel),
+            "same huddle id",
+            buzz_db::channel::ChannelType::Stream,
+            buzz_db::channel::ChannelVisibility::Private,
+            None,
+            creator_key.as_bytes(),
+            None,
+        )
+        .await
+        .unwrap();
+    state
+        .db
+        .add_member(
+            buzz_db::Scope::Channel(other, channel),
+            actor_key.as_bytes(),
+            buzz_db::channel::MemberRole::Member,
+            Some(creator_key.as_bytes()),
+        )
+        .await
+        .unwrap();
+    let other_room = format!("buzz-http-test:{}:{channel}", other.as_uuid());
+    rooms
+        .lock()
+        .unwrap()
+        .insert(other_room.clone(), vec![participant.clone()]);
+    set_timeout(chrono::Utc::now() + chrono::Duration::minutes(5))
+        .await
+        .unwrap();
+    let (status, timed_out) = request(
+        state.clone(),
+        &host,
+        &path,
+        &proof(&actor, &host, &path, body),
+        body,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let timed_out_claims = jsonwebtoken::decode::<Value>(
+        timed_out["grant"]["token"].as_str().unwrap(),
+        &jsonwebtoken::DecodingKey::from_secret(b"test-secret"),
+        &jsonwebtoken::Validation::default(),
+    )
+    .unwrap()
+    .claims;
+    assert_eq!(timed_out_claims["video"]["canPublish"], false);
+    assert_eq!(timed_out_claims["video"]["canSubscribe"], true);
+
+    let permission = || rooms.lock().unwrap()[&room][0].permission.clone().unwrap();
+    let renew = serde_json::to_vec(&json!({
+        "op": "renew",
+        "admission": grant["admission"],
+    }))
+    .unwrap();
+    assert_eq!(
+        request(
+            state.clone(),
+            &host,
+            &path,
+            &proof(&actor, &host, &path, &renew),
+            &renew,
+        )
+        .await
+        .0,
+        StatusCode::OK,
+    );
+    assert!(
+        !permission().can_publish,
+        "renew demotes an existing publisher"
+    );
+    // Exercise the independent sweep entry point on the original permission.
+    rooms
+        .lock()
+        .unwrap()
+        .insert(room.clone(), vec![participant.clone()]);
+    control.sweep(&state).await.unwrap();
+    assert!(
+        !permission().can_publish,
+        "sweep demotes an existing publisher"
+    );
+    assert!(permission().can_subscribe);
+    assert!(removed.lock().unwrap().is_empty(), "timeout must not kick");
+    let other_seats = rooms.lock().unwrap().remove(&other_room).unwrap();
+    assert_eq!(other_seats[0].identity, participant.identity);
+    assert!(other_seats[0].permission.as_ref().unwrap().can_publish);
+
+    set_timeout(chrono::Utc::now() - chrono::Duration::seconds(1))
+        .await
+        .unwrap();
+    control.sweep(&state).await.unwrap();
+    assert!(permission().can_publish, "publishing restored on expiry");
+    assert!(permission().can_subscribe);
+    assert!(removed.lock().unwrap().is_empty());
+
     // Side requests retain the exact owner admission and use the shorter agent
     // deadline. Two device admissions yield two separately room-bound grants.
     let agent = Keys::generate();
@@ -253,6 +380,7 @@ async fn http_join_checks_body_replay_and_current_write_role() {
                 actor.public_key().to_bytes(),
             )),
             authorized: true,
+            timed_out: false,
         };
         let grant = control
             .mint(
@@ -337,6 +465,40 @@ async fn http_join_checks_body_replay_and_current_write_role() {
     .claims;
     assert_eq!(claims["video"]["canPublish"], false);
     assert_eq!(claims["video"]["canSubscribe"], true);
+    set_timeout(chrono::Utc::now() + chrono::Duration::minutes(5))
+        .await
+        .unwrap();
+    let signed = proof(&agent, &host, &path, body);
+    let (status, muted_agent) =
+        request_with_tag(state.clone(), &host, &path, &signed, body, Some(&tag)).await;
+    assert_eq!(status, StatusCode::OK);
+    let muted_agent_claims = jsonwebtoken::decode::<Value>(
+        muted_agent["grant"]["token"].as_str().unwrap(),
+        &jsonwebtoken::DecodingKey::from_secret(b"test-secret"),
+        &jsonwebtoken::Validation::default(),
+    )
+    .unwrap()
+    .claims;
+    assert_eq!(muted_agent_claims["video"]["canPublish"], false);
+    assert_eq!(muted_agent_claims["video"]["canSubscribe"], false);
+
+    control.sweep(&state).await.unwrap();
+    for seat in &rooms.lock().unwrap()[&room][1..] {
+        let permission = seat.permission.as_ref().unwrap();
+        assert!(
+            !permission.can_publish,
+            "delegated owner timeout demotes agent"
+        );
+        assert!(!permission.can_subscribe, "main remains deaf to the agent");
+    }
+    set_timeout(chrono::Utc::now() - chrono::Duration::seconds(1))
+        .await
+        .unwrap();
+    control.sweep(&state).await.unwrap();
+    assert_eq!(rooms.lock().unwrap()[&room], mains);
+    assert!(removed.lock().unwrap().is_empty());
+    mock.updates.lock().unwrap().clear();
+
     super::webhook_tests::router_webhook(state.clone(), &mock, &host, &room, &mains).await;
     super::renewal_postgres_tests::router_renewal(
         state.clone(),

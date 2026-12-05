@@ -2449,13 +2449,11 @@ fn write_restriction_denial(
             IngestError::AuthFailed("blocked: you are banned from this community".to_string()),
         ));
     }
-    match restriction.muted_until {
-        Some(until) if until > now && !allowed_while_timed_out(kind) => {
-            Some(IngestError::AuthFailed(format!(
-                "restricted: you are timed out until {}",
-                until.timestamp()
-            )))
-        }
+    match restriction.active_timeout(now) {
+        Some(until) if !allowed_while_timed_out(kind) => Some(IngestError::AuthFailed(format!(
+            "restricted: you are timed out until {}",
+            until.timestamp()
+        ))),
         _ => None,
     }
 }

@@ -63,6 +63,9 @@ pub struct Party {
     pub owner: Option<String>,
     /// Every Buzz rule for this huddle held.
     pub authorized: bool,
+    /// Current effective community timeout.
+    #[serde(default)]
+    pub timed_out: bool,
 }
 
 /// The inputs `decide` was given.
@@ -339,16 +342,15 @@ pub fn table(d: &Decision, room_community: Uuid, side: bool) -> Option<Grant> {
     if !p.authorized || p.community != room_community {
         return None;
     }
+    let publish = if p.timed_out {
+        Sources::None
+    } else {
+        Sources::Mic
+    };
     if !side {
-        return Some(match p.owner {
-            Some(_) => Grant {
-                publish: Sources::Mic,
-                subscribe: false,
-            },
-            None => Grant {
-                publish: Sources::Mic,
-                subscribe: true,
-            },
+        return Some(Grant {
+            publish,
+            subscribe: p.owner.is_none(),
         });
     }
     let a = d.agent.as_ref()?;
@@ -361,7 +363,7 @@ pub fn table(d: &Decision, room_community: Uuid, side: bool) -> Option<Grant> {
         })
     } else if p.owner.is_none() && a.owner.as_deref() == Some(p.key.as_str()) {
         Some(Grant {
-            publish: Sources::Mic,
+            publish,
             subscribe: false,
         })
     } else {

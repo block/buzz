@@ -47,6 +47,8 @@ pub struct Party {
     /// channel and parent write role, not archived, the admission's deadline
     /// unpassed, no NIP-FI deny, and for an agent its owner's own authority.
     pub authorized: bool,
+    /// An active community timeout for the holder or their delegated owner.
+    pub timed_out: bool,
 }
 
 /// A room. `Side` is the side room of the agent admission `agent`, named in
@@ -83,22 +85,19 @@ pub open spec fn community_of(r: Room) -> u128 {
 // ---------------------------------------------------------------------------
 
 pub open spec fn table(p: Party, r: Room) -> Option<Grant> {
+    let publish = if p.timed_out { Sources::None } else { Sources::Mic };
     if !p.authorized || p.community != community_of(r) {
         None
     } else {
         match r {
-            Room::Main { .. } => Some(if is_agent(p) {
-                Grant { publish: Sources::Mic, subscribe: false }
-            } else {
-                Grant { publish: Sources::Mic, subscribe: true }
-            }),
+            Room::Main { .. } => Some(Grant { publish, subscribe: !is_agent(p) }),
             Room::Side { agent: a, .. } =>
                 if !a.authorized || !is_agent(a) || a.community != community_of(r) {
                     None
                 } else if same_seat(p, a) {
                     Some(Grant { publish: Sources::None, subscribe: true })
                 } else if !is_agent(p) && a.owner == Some(p.key) {
-                    Some(Grant { publish: Sources::Mic, subscribe: false })
+                    Some(Grant { publish, subscribe: false })
                 } else {
                     None
                 },
@@ -160,16 +159,17 @@ pub fn decide(p: &Party, r: &Room) -> (out: Option<Grant>)
         community_separation(*p, *r, out),
         side_publish_owner_only(*p, *r, out),
         agent_deaf_in_main(*p, *r, out),
+        match out {
+            Some(grant) => p.timed_out ==> grant.publish == Sources::None,
+            None => true,
+        },
 {
     let agent = p.owner.is_some();
+    let publish = if p.timed_out { Sources::None } else { Sources::Mic };
     match r {
         Room::Main { community, .. } => {
             if !p.authorized || p.community != *community { return None; }
-            Some(if agent {
-                Grant { publish: Sources::Mic, subscribe: false }
-            } else {
-                Grant { publish: Sources::Mic, subscribe: true }
-            })
+            Some(Grant { publish, subscribe: !agent })
         }
         Room::Side { community, agent: a, .. } => {
             if !p.authorized || !a.authorized || a.owner.is_none()
@@ -179,7 +179,7 @@ pub fn decide(p: &Party, r: &Room) -> (out: Option<Grant>)
             if p.key == a.key && p.admission == a.admission {
                 Some(Grant { publish: Sources::None, subscribe: true })
             } else if !agent && owned_by(a, p.key) {
-                Some(Grant { publish: Sources::Mic, subscribe: false })
+                Some(Grant { publish, subscribe: false })
             } else {
                 None
             }

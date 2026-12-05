@@ -124,7 +124,7 @@ FaultNames ==
      "agent-publishes-side", "agent-hears-main", "empty-room", "no-revocation",
      "single-remove", "sweep-main-only", "webhook-authority", "no-deadline",
      "side-agent-unbound", "renew-unchecked", "sweep-no-main-reread",
-     "sweep-no-side-reread", "sweep-parallel-rereads"}
+     "sweep-no-side-reread", "sweep-parallel-rereads", "timeout-publishes"}
 
 ASSUME Owner \in [Agents -> Humans]
 ASSUME InitAuth \in [Keys -> SUBSET Communities]
@@ -148,7 +148,7 @@ VARIABLES
     renewing,  \* admissions with a renew decided but not yet applied
     removed,   \* history: seats the relay has removed
     unauth,    \* history: the relay minted without authority
-    snapshot   \* focused sweep spec only; constant in the authority spec
+    snapshot   \* focused sweep and permission specs only
 vars == <<auth, adms, tok, roomless, pending, present, tomb, restarts, gone, renewing, removed, unauth>>
 
 Adm == Keys \X Communities
@@ -676,4 +676,53 @@ SnapshotRecoverySpec ==
     /\ WF_snapshotVars(RetrySide /\ UNCHANGED vars)
 RecoversAfterCutoff ==
     (<>[](snapshot.removedValid /\ MainView > snapshot.now)) => <>snapshot.rejoined
+
+-----------------------------------------------------------------------------
+\* A valid seat can lose publishing authority without losing its admission.
+\* This checks the permission at each successful decision. It abstracts the
+\* read and permission update as one step and does not bound enforcement lag
+\* or model admission from a token already past LiveKit's revocation check.
+TimeoutSeats == {Seat(i, RoomName(i[2], Main)) : i \in Adm}
+    \cup {Seat(a, RoomName(a[2], a)) : a \in Agents \X Communities}
+    \cup {Seat(<<Owner[Key(a)], a[2]>>, RoomName(a[2], a)) :
+            a \in Agents \X Communities}
+
+Restricted(p, restrictions) ==
+    \/ <<Key(p.adm), p.room.c>> \in restrictions
+    \/ IF Agent(p.adm)
+       THEN <<Owner[Key(p.adm)], p.room.c>> \in restrictions
+       ELSE FALSE
+
+TimeoutInit ==
+    /\ Init
+    /\ \E p \in TimeoutSeats :
+       snapshot = [seat |-> p, restrictions |-> {}, observed |-> {},
+                  operation |-> "none", publish |-> FALSE, subscribe |-> FALSE]
+
+ChangeTimeout(k, c) ==
+    LET entry == <<k, c>> IN
+    snapshot' = [snapshot EXCEPT !.restrictions =
+        IF entry \in @ THEN @ \ {entry} ELSE @ \cup {entry}]
+
+DecideTimeout(operation) ==
+    /\ ((operation = "mint") <=> (snapshot.operation = "none"))
+    /\ LET p == snapshot.seat
+       IN snapshot' = [snapshot EXCEPT
+            !.observed = snapshot.restrictions,
+            !.operation = operation,
+            !.publish = Pub(p.adm, p.room)
+                /\ (~Restricted(p, snapshot.restrictions) \/ Fault("timeout-publishes")),
+            !.subscribe = Sub(p.adm, p.room)]
+
+TimeoutNext ==
+    \/ \E k \in Keys, c \in Communities : ChangeTimeout(k, c)
+    \/ \E op \in {"mint", "renew", "sweep"} : DecideTimeout(op)
+
+TimeoutSpec == TimeoutInit /\ [][TimeoutNext /\ UNCHANGED vars]_snapshotVars
+
+TimeoutGrantSafety ==
+    LET p == snapshot.seat IN
+    snapshot.operation # "none" =>
+        /\ snapshot.publish = (Pub(p.adm, p.room) /\ ~Restricted(p, snapshot.observed))
+        /\ snapshot.subscribe = Sub(p.adm, p.room)
 =============================================================================

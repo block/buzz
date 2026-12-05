@@ -78,6 +78,7 @@ async fn sweep_rechecks_parent_link_for_existing_members() {
         community: community.as_uuid().as_u128(),
         owner: None,
         authorized: true,
+        timed_out: false,
     };
     let grant = mock
         .control

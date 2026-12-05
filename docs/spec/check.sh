@@ -3,8 +3,9 @@
 # and LiveKit huddle authority (docs/livekit-huddles.md).
 #
 #   docs/spec/check.sh            run the whole suite
-#   docs/spec/check.sh NAME...    run only the named checks; a name that is
-#                                 not a check is an error (exit status 2)
+#   docs/spec/check.sh NAME...    run only the exact check names given
+#                                 (livekit selects one configuration)
+#                                 unknown name: exit status 2
 #
 # The suite has two halves.  The protocol as specified must satisfy every
 # property.  Each seeded design error must violate the property named for it;
@@ -236,6 +237,7 @@ SNAPSHOTS='s/^SPECIFICATION Spec$/SPECIFICATION SnapshotSpec/'
 MISSING_MAIN='s/SnapshotStartsMissing = FALSE/SnapshotStartsMissing = TRUE/'
 SNAPSHOT_RECOVERY='s/^SPECIFICATION Spec$/SPECIFICATION SnapshotRecoverySpec/; s/^PROPERTY .*$/PROPERTY RecoversAfterCutoff/'
 SNAPSHOT_SAFETY='s/^INVARIANT Safety$/INVARIANT SnapshotSafety/'
+TIMEOUT='s/^SPECIFICATION Spec$/SPECIFICATION TimeoutSpec/; s/^INVARIANT Safety$/INVARIANT TimeoutGrantSafety/'
 
 echo
 echo "LiveKit huddles as specified (must satisfy every property)"
@@ -247,6 +249,7 @@ livekit livekit-sweep-main     pass "$MAIN_SWEEP" "$SAFETY_ONLY"
 livekit livekit-sweep-renew    pass "$SNAPSHOTS" "$SAFETY_ONLY" "$SNAPSHOT_SAFETY"
 livekit livekit-sweep-join     pass "$SNAPSHOTS" "$SAFETY_ONLY" "$SNAPSHOT_SAFETY" "$MISSING_MAIN"
 livekit livekit-sweep-recovery pass "$SNAPSHOT_RECOVERY" "$SNAPSHOT_SAFETY"
+livekit livekit-timeout        pass "$TIMEOUT" "$SAFETY_ONLY"
 
 echo
 echo "LiveKit seeded design errors (each must violate the property named)"
@@ -272,6 +275,7 @@ livekit livekit-sweep-stale-renew NoRenewalSkewRemoval "$SNAPSHOTS" "$(fault swe
 livekit livekit-sweep-stale-join  NoMissingMainRemoval "$SNAPSHOTS" "$(fault sweep-no-main-reread)" "$MISSING_MAIN"
 livekit livekit-sweep-stale-expiry NoStaleSideExpiryDenial "$SNAPSHOTS" "$(fault sweep-no-side-reread)"
 livekit livekit-sweep-parallel NoFreshRenewalSkewRemoval "$SNAPSHOTS" "$(fault sweep-parallel-rereads)"
+livekit livekit-timeout-publishes TimeoutGrantSafety "$TIMEOUT" "$(fault timeout-publishes)"
 
 echo
 echo "LiveKit coverage (the races must be reachable)"

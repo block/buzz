@@ -30,6 +30,7 @@ fn human(k: char, a: char) -> Party {
         community: C,
         owner: None,
         authorized: true,
+        timed_out: false,
     }
 }
 fn agent() -> Party {

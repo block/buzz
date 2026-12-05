@@ -156,12 +156,13 @@ pub(crate) async fn handle(
         tokio_util::sync::CancellationToken::new(),
     );
     let owner_bytes = owner.map(|owner| owner.to_bytes());
-    let party = Party {
+    let mut party = Party {
         key: Key::from_bytes(actor),
         admission: side_id.unwrap_or_else(|| Uuid::new_v4().as_u128()),
         community: principal.tenant.community().as_uuid().as_u128(),
         owner: owner_bytes.map(Key::from_bytes),
         authorized: true,
+        timed_out: false,
     };
     let renewal = if renewing {
         Some(
@@ -180,9 +181,6 @@ pub(crate) async fn handle(
     } else {
         None
     };
-    if let Some(plan) = &renewal {
-        control.trace_renew(&evidence.request, plan);
-    }
     // Shared HTTP admission may persist an owner link. Finish that precheck
     // before taking channel locks or retaining a pooled connection.
     auth::recheck(&state, &headers, &principal).await?;
@@ -220,13 +218,14 @@ pub(crate) async fn handle(
                 return Err(denied());
             }
         }
-        if buzz_db::moderation::restriction_state_in_transaction(&mut tx, &key.to_bytes())
-            .await
-            .map_err(|_| Error::unavailable())?
-            .banned
-        {
+        let restriction =
+            buzz_db::moderation::restriction_state_in_transaction(&mut tx, &key.to_bytes())
+                .await
+                .map_err(|_| Error::unavailable())?;
+        if restriction.banned {
             return Err(denied());
         }
+        party.timed_out |= restriction.active_timeout(Utc::now()).is_some();
     }
     recheck_fi(&state, &evidence)?;
     #[cfg(test)]
@@ -235,11 +234,13 @@ pub(crate) async fn handle(
     tx.commit().await.map_err(|_| Error::unavailable())?;
     // A slow commit cannot release an already-expired bearer credential.
     recheck_fi(&state, &evidence)?;
-    if let Some(plan) = renewal {
+    if let Some(mut plan) = renewal {
         // Only a decision made before expiry may be applied late.
         if plan.old_deadline <= Utc::now().timestamp() as u64 {
             return Err(denied());
         }
+        plan.apply_timeout(party.timed_out);
+        control.trace_renew(&evidence.request, &plan);
         let deadline = control
             .apply_renewal(&evidence.request, plan)
             .await
