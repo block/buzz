@@ -89,8 +89,21 @@ impl Control {
     /// Re-probe revocation; mint stays gated until a probe passes again.
     pub(super) async fn reprobe(&self) -> Result<(), ControlError> {
         let result = probe(&self.rooms, &self.config.prefix).await;
-        self.revocable
-            .store(result.is_ok(), std::sync::atomic::Ordering::SeqCst);
+        let passed = result.is_ok();
+        // Log transitions only, so a refused join is explained exactly once.
+        if self
+            .revocable
+            .swap(passed, std::sync::atomic::Ordering::SeqCst)
+            != passed
+        {
+            if passed {
+                tracing::info!("LiveKit revocation probe passed; huddle mint restored");
+            } else {
+                tracing::warn!(
+                    "LiveKit revocation probe failed; huddle mint refused until it passes"
+                );
+            }
+        }
         result
     }
 

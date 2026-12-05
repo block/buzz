@@ -252,7 +252,9 @@ LiveKit enforcing it: `RemoveParticipant("<prefix>:probe", "probe",
 revoke_token_ts = now)` on an absent participant returns Ok only when
 revocation is on, and `not_found` when it is off (`roomservice.go:265-273`).
 It creates no room. Each scheduled sweep pass repeats the probe on every
-replica, and mint answers 503 while the latest probe fails.
+replica, and mint answers 503 while the latest probe fails. Joins refused
+this way stay refused until after the next successful probe; the relay logs
+each change of state once.
 
 **What this does not guarantee.** A join that passed LiveKit's revocation
 check before the tombstone was written can register afterwards, and LiveKit

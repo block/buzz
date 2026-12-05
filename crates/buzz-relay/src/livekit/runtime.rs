@@ -141,9 +141,7 @@ impl Control {
     ) -> Result<(), ControlError> {
         // Every pod mints, so every pod re-probes each pass, lease or not.
         // A failed probe gates mint; eviction still runs.
-        if self.reprobe().await.is_err() {
-            tracing::warn!("LiveKit revocation probe failed; huddle mint refused until it passes");
-        }
+        let _ = self.reprobe().await;
         let key = self.lease_key();
         let token = uuid::Uuid::new_v4().to_string();
         let ttl = self.config.sweep_tick.as_secs().max(1);
