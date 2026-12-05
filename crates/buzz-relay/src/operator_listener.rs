@@ -718,7 +718,7 @@ mod tests {
                     .labels()
                     .find(|label| label.key() == "outcome")
                     .map(|label| label.value().to_owned())
-                    .unwrap();
+                    .expect("outcome label");
                 let DebugValue::Counter(count) = value else {
                     panic!("{outcome}: expected a counter, got {value:?}");
                 };
@@ -785,6 +785,29 @@ mod tests {
             store.calls().as_slice(),
             [StoreCall::Retry(id, claim_id, _)] if *id == delivery.id && *claim_id == delivery.claim_id
         ));
+    }
+
+    #[test]
+    fn exhausted_event_load_errors_count_as_failed() {
+        let (routes, relay_keypair, delivery) =
+            delivery_fixture(buzz_db::operator_listener::MAX_DELIVERY_ATTEMPTS);
+        let store = MockStore::loading(Err("database unavailable".to_owned()));
+        let transport = MockTransport::new(Ok(StatusCode::NO_CONTENT));
+
+        let outcomes = delivery_outcomes(deliver_one(
+            &routes,
+            &relay_keypair,
+            &store,
+            &transport,
+            delivery.clone(),
+        ));
+
+        assert_eq!(outcomes, [("failed".to_owned(), 1)]);
+        assert_eq!(transport.request_count(), 0);
+        assert_eq!(
+            store.calls(),
+            [StoreCall::Fail(delivery.id, delivery.claim_id)]
+        );
     }
 
     #[tokio::test]
