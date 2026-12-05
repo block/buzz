@@ -433,6 +433,10 @@ pub struct HuddleChannelAuthority {
     pub roles: Vec<(Uuid, Vec<u8>, Option<String>)>,
     /// Each key's effective ban and timeout, in `keys` order.
     pub restrictions: Vec<crate::moderation::RestrictionState>,
+    /// Each key's direct relay membership, in `keys` order.
+    pub relay_members: Vec<bool>,
+    /// The first key's stored agent owner, if it is a bound agent.
+    pub agent_owner: Option<Vec<u8>>,
 }
 
 const HUDDLE_AUTHORITY_BEGIN: &str = "BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY";
@@ -485,16 +489,34 @@ async fn read_huddle_channel_authority(
     }
     // Last, so a pause after the channels shows restrictions share their snapshot.
     let mut restrictions = Vec::with_capacity(keys.len());
+    let mut relay_members = Vec::with_capacity(keys.len());
     for key in keys {
         restrictions
             .push(crate::moderation::restriction_state_on(&mut tx, community_id, key).await?);
+        relay_members.push(
+            crate::relay_members::is_relay_member_on(&mut tx, community_id, &hex::encode(key))
+                .await?,
+        );
     }
+    let agent_owner = match keys.first() {
+        Some(agent) => sqlx::query_scalar(
+            "SELECT agent_owner_pubkey FROM users WHERE community_id = $1 AND pubkey = $2",
+        )
+        .bind(community_id.as_uuid())
+        .bind(*agent)
+        .fetch_optional(&mut *tx)
+        .await?
+        .flatten(),
+        None => None,
+    };
     tx.rollback().await?;
     Ok(HuddleChannelAuthority {
         channels,
         linked,
         roles,
         restrictions,
+        relay_members,
+        agent_owner,
     })
 }
 

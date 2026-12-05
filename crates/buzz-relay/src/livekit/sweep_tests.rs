@@ -1463,3 +1463,136 @@ async fn presence_reads_restrictions_and_channel_roles_from_one_snapshot() {
     mock.server.abort();
     let _ = mock.server.await;
 }
+
+/// Relay membership is part of the snapshot too: one commit that removes the
+/// member and lifts their timeout never allows a microphone, so presence must
+/// not pair the old membership with the lifted timeout.
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn presence_reads_relay_membership_and_restrictions_from_one_snapshot() {
+    let fixture = crate::api::bridge::postgres_tests::bridge_handler_test_state()
+        .await
+        .unwrap();
+    let mut state = (*fixture).clone();
+    Arc::make_mut(&mut state.config).require_relay_membership = true;
+    let host = format!("member-{}.local", Uuid::new_v4());
+    let community = state
+        .db
+        .ensure_configured_community(buzz_db::Scope::Fleet, &host)
+        .await
+        .unwrap()
+        .id;
+    let creator = Keys::generate();
+    let actor = Keys::generate();
+    let _ = state
+        .db
+        .add_relay_member(
+            buzz_db::Scope::Home(community),
+            &actor.public_key().to_hex(),
+            "member",
+            None,
+            &creator,
+        )
+        .await
+        .unwrap();
+    let huddle = state
+        .db
+        .create_channel(
+            buzz_db::Scope::Home(community),
+            "member",
+            buzz_db::channel::ChannelType::Stream,
+            buzz_db::channel::ChannelVisibility::Private,
+            None,
+            &creator.public_key().to_bytes(),
+            None,
+        )
+        .await
+        .unwrap()
+        .id;
+    state
+        .db
+        .add_member(
+            buzz_db::Scope::Channel(community, huddle),
+            &actor.public_key().to_bytes(),
+            buzz_db::channel::MemberRole::Member,
+            Some(&creator.public_key().to_bytes()),
+        )
+        .await
+        .unwrap();
+    state
+        .db
+        .timeout_community_member(
+            buzz_db::Scope::Home(community),
+            &actor.public_key().to_bytes(),
+            &creator.public_key().to_bytes(),
+            chrono::Utc::now() + chrono::Duration::minutes(5),
+            None,
+        )
+        .await
+        .unwrap();
+    let mock = Mock::start().await;
+    state.livekit = Arc::new(mock.control.clone().into());
+    let party = Party {
+        key: Key::from_bytes(actor.public_key().to_bytes()),
+        admission: 1,
+        community: community.as_uuid().as_u128(),
+        owner: None,
+        authorized: true,
+        timed_out: false,
+    };
+    let room = Room::Main {
+        community: party.community,
+        huddle: huddle.as_u128(),
+    };
+    let mut info = participant(
+        &mock,
+        &party,
+        &room,
+        huddle,
+        vec![],
+        true,
+        (chrono::Utc::now().timestamp() + 15) as u64,
+    );
+    info.attributes
+        .insert(super::presence::TIMEOUT_MIC.into(), "1".into());
+    // Control: the muted member under timeout keeps a listening seat.
+    let seat = super::sweep::main_seat(&state, party.community, huddle.as_u128(), &info)
+        .await
+        .unwrap()
+        .expect("a member under timeout keeps a listening seat");
+    assert!(seat.party.timed_out);
+
+    let (arrived, release) = crate::nip_fi_test_hooks::huddle_presence_read_hook::arm(community);
+    let judge = {
+        let state = state.clone();
+        let info = info.clone();
+        tokio::spawn(async move {
+            super::sweep::main_seat(&state, party.community, huddle.as_u128(), &info).await
+        })
+    };
+    arrived.await.unwrap();
+    // One commit: the member is removed and their timeout lifted.
+    let mut tx = state.db.pool().begin().await.unwrap();
+    for remove in [
+        "DELETE FROM relay_members WHERE community_id = $1 AND pubkey = $2",
+        "DELETE FROM community_bans WHERE community_id = $1 AND pubkey = $3",
+    ] {
+        sqlx::query(remove)
+            .bind(community.as_uuid())
+            .bind(actor.public_key().to_hex())
+            .bind(actor.public_key().to_bytes().to_vec())
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+    }
+    tx.commit().await.unwrap();
+    release.notify_one();
+
+    let seat = judge.await.unwrap().unwrap();
+    assert!(
+        seat.as_ref().is_none_or(|seat| seat.party.timed_out),
+        "presence restored a microphone no committed state allowed"
+    );
+    mock.server.abort();
+    let _ = mock.server.await;
+}

@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use uuid::Uuid;
 
 use super::ControlError;
-use crate::{api::relay_members, state::AppState};
+use crate::state::AppState;
 
 pub(super) struct Seat {
     pub party: Party,
@@ -237,47 +237,19 @@ async fn check(
     let fi_owner = fi_owner_allowed(state, info, seat, mode.enforces())?;
     let actor = seat.party.key.to_bytes();
     let owner = seat.party.owner.map(Key::to_bytes);
-    if let Some((_, Some(stored))) = state
-        .db
-        .get_agent_channel_policy(Scope::Home(community), &actor)
-        .await
-        .map_err(|_| ControlError::Unavailable)?
-    {
-        if owner.as_ref().is_none_or(|key| key.as_slice() != stored) {
-            return Err(ControlError::Denied);
-        }
-    }
-    for key in std::iter::once(actor).chain(owner) {
-        let token_owner = if key == actor && (state.config.allow_nip_oa_auth || fi_owner) {
-            owner.and_then(|key| nostr::PublicKey::from_slice(&key).ok())
-        } else {
-            None
-        };
-        if matches!(
-            relay_members::check_relay_membership_authoritative(
-                state,
-                community,
-                &key,
-                None,
-                None,
-                token_owner
-            )
-            .await
-            .map_err(|_| ControlError::Unavailable)?,
-            relay_members::MembershipDecision::Denied
-        ) {
-            return Err(ControlError::Denied);
-        }
-    }
+    // An agent seat may count its owner's relay membership only when the
+    // relay accepts delegation or the seat's FI evidence names the owner.
+    let delegated = state.config.allow_nip_oa_auth || fi_owner;
     #[cfg(test)]
     crate::nip_fi_test_hooks::before_huddle_presence_read(community).await;
-    let timed_out = channels(
+    let timed_out = authority(
         state,
         community,
         huddle,
         seat.parent,
         &actor,
         owner.as_ref(),
+        delegated,
     )
     .await
     .map_err(|error| match error {
@@ -292,17 +264,18 @@ async fn check(
     }
 }
 
-/// The moderation and channel rules [`super::transaction::prepare`] and the
-/// HTTP admission enforce under locks, judged from one lock-free snapshot:
+/// The owner binding, relay membership, moderation and channel rules that
+/// admission enforces under locks, judged from one lock-free snapshot:
 /// presence never commits, so it leaves writers unblocked, but its reads must
 /// still agree with each other. `Some(timed_out)` keeps the seat; `None` denies.
-async fn channels(
+async fn authority(
     state: &AppState,
     community: buzz_core::CommunityId,
     huddle: Uuid,
     parent: Uuid,
     actor: &[u8; 32],
     owner: Option<&[u8; 32]>,
+    delegated: bool,
 ) -> buzz_db::Result<Option<bool>> {
     let keys: Vec<&[u8]> = std::iter::once(actor)
         .chain(owner)
@@ -312,7 +285,24 @@ async fn channels(
         .db
         .huddle_channel_authority(Scope::Channel(community, huddle), parent, &keys)
         .await?;
-    if read.restrictions.iter().any(|r| r.banned) {
+    // A bound agent sits only beside its stored owner.
+    if read
+        .agent_owner
+        .as_ref()
+        .is_some_and(|stored| owner.is_none_or(|key| key.as_slice() != stored))
+    {
+        return Ok(None);
+    }
+    // Each key is a direct member, or the actor is a delegated agent whose
+    // owner (the second key) is one. An open relay requires neither.
+    let owner_member = owner.is_some() && read.relay_members[1];
+    let members = !state.config.require_relay_membership
+        || read
+            .relay_members
+            .iter()
+            .enumerate()
+            .all(|(i, member)| *member || (i == 0 && delegated && owner_member));
+    if !members || read.restrictions.iter().any(|r| r.banned) {
         return Ok(None);
     }
     let now = chrono::Utc::now();
