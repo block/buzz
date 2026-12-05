@@ -203,8 +203,9 @@ admin role is refused and receipted. A concurrent push or default change
 returns 409 instead of silently reloading and overwriting it.
 
 The land's commit is the commit point; the pointer is then advanced as a
-cache. Notification failure after commit returns
-an explicit error, not a rollback claim. The CLI sends POST once, with redirects
+cache. The kind:30618 is stored inside the land, so a failure to build or
+store it rolls the change back (500 or 503); live delivery after commit
+fails silently. The CLI sends POST once, with redirects
 disabled. Ambiguous delivery (including server errors or a lost response) is
 non-retryable `delivery_unknown` and retains the original expected digest. Read
 current state before deciding on another write; blindly running `set` without
@@ -749,15 +750,10 @@ transfer:
   manifests written before the field existed keep their digests. The argument
   for a manifest whose parent carries no stamp rests on an assumption about
   clocks; see "Order of ref-state events" in §Mechanized Verification.
-- **A landed CAS stands when the serving lease lapses after it.** The pointer
-  CAS runs under the community serving-write lease, and the lease check after
-  the operation can fail because the heartbeat missed a renewal, not only
-  because deletion has fenced the community. The CAS cannot be undone at that
-  point, so `finalize_push` (and the default-branch setter) keeps its outcome
-  instead of answering 503, and lets the land, a serving-write transaction
-  that commits the 30618, decide whether publication may
-  continue. Lease loss *during* the operation still
-  drops it and answers 503; whether the pointer PUT landed is then unknown.
+- **A land stands when the serving lease lapses after it.** The land is the
+  commit, so a lease check that fails afterward, whether from a missed
+  heartbeat or a deletion fence, cannot undo it, and `finalize_push` (and the
+  default-branch setter) reports the committed outcome instead of 503.
 - **No advisory lock.** Writer serialization is the CAS. The per-repo mutex the
   legacy persistent-disk path used would only have spanned a single process and
   is incompatible with the multi-instance v1 architecture (§Scope). Dropping it
