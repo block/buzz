@@ -167,9 +167,7 @@ async fn check(
         .await
         .map_err(|_| ControlError::Unavailable)?
         .ok_or(ControlError::Denied)?;
-    let policy = state
-        .db
-        .community_auth_policy_lease_for_host(Scope::Fleet, &host)
+    let policy = crate::nip_fi_policy::cached_lookup(state, &host)
         .await
         .map_err(|_| ControlError::Unavailable)?
         .ok_or(ControlError::Denied)?;
