@@ -29,6 +29,7 @@ import 'package:buzz/shared/profile/user_profile.dart';
 import 'package:buzz/shared/shortcuts/home_screen_shortcuts.dart';
 import 'package:buzz/shared/widgets/frosted_app_bar.dart';
 import 'package:buzz/features/home/home_page.dart';
+import 'package:buzz/features/channels/open_channel_routes.dart';
 import 'package:buzz/features/home/messages_navigation_bar.dart';
 import 'package:buzz/shared/widgets/ios_message_create_button.dart';
 import 'package:buzz/shared/widgets/ios_navigation_bar.dart';
@@ -447,6 +448,82 @@ void main() {
     },
     variant: TargetPlatformVariant.only(TargetPlatform.iOS),
   );
+
+  group('open Duo with a Messages chat selected', () {
+    Future<void> openDuo(WidgetTester tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(951, 669);
+      tester.view.viewPadding = const FakeViewPadding(right: 76);
+      tester.view.padding = tester.view.viewPadding;
+      addTearDown(tester.view.reset);
+      await pumpMessages(tester, await buildHome(disableAnimations: true));
+    }
+
+    void selectTab(WidgetTester tester, MobileTab tab) => tester
+        .widget<MessagesNavigationBar>(find.byType(MessagesNavigationBar).first)
+        .selectTab(tab);
+
+    testWidgets('taps beside the rail reach the conversation', (tester) async {
+      await openDuo(tester);
+      final taps = <Offset>[];
+      ConversationPaneScope.maybeOf(
+        tester.element(find.text('Personal workspace')),
+      )!.open(
+        'sample',
+        (_) => GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTapUp: (details) => taps.add(details.globalPosition),
+          child: const ColoredBox(color: Colors.white),
+        ),
+      );
+      await tester.pumpAndSettle();
+      // The rail starts at x=875.
+      const nearRail = Offset(850, 360);
+      await tester.tapAt(nearRail);
+      expect(taps, [nearRail]);
+    }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+
+    testWidgets('a chat hidden behind Home is not shown', (tester) async {
+      await openDuo(tester);
+      late Route<Object?> route;
+      ConversationPaneScope.maybeOf(
+        tester.element(find.text('Personal workspace')),
+      )!.open('sample', (context) {
+        route = ModalRoute.of(context)!;
+        return const Scaffold(body: Text('Conversation'));
+      });
+      await tester.pumpAndSettle();
+      NavigatorState top() => tester.state<NavigatorState>(
+        find.byType(Navigator, skipOffstage: false).first,
+      );
+      expect(isOpenChannelShown(route, top()), isTrue);
+      selectTab(tester, MobileTab.home);
+      await tester.pumpAndSettle();
+      expect(isOpenChannelShown(route, top()), isFalse);
+    }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+
+    testWidgets('hidden Messages keeps its split width behind Home', (
+      tester,
+    ) async {
+      await openDuo(tester);
+      tester
+          .widget<AdaptiveConversationPane>(
+            find.byType(AdaptiveConversationPane),
+          )
+          .controller
+          .open('sample', (_) => const Scaffold(body: Text('Conversation')));
+      await tester.pumpAndSettle();
+      double width() =>
+          tester.getSize(find.byType(ChannelsPage, skipOffstage: false)).width;
+      final split = width();
+      selectTab(tester, MobileTab.home);
+      await tester.pumpAndSettle();
+      expect(width(), split);
+      selectTab(tester, MobileTab.messages);
+      await tester.pumpAndSettle();
+      expect(width(), split);
+    }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+  });
 
   testWidgets('folded Duo reaches community settings from the rail', (
     tester,

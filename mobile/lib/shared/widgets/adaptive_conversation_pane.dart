@@ -383,6 +383,13 @@ class ConversationPaneScope
           ?.active ??
       true;
 
+  /// [isActiveOf] read once, for callers outside build.
+  static bool readActive(BuildContext context) =>
+      context
+          .getInheritedWidgetOfExactType<_ConversationPaneActive>()
+          ?.active ??
+      true;
+
   static ConversationPaneController? maybeOf(BuildContext context) => context
       .dependOnInheritedWidgetOfExactType<ConversationPaneScope>()
       ?.notifier;

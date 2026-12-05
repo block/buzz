@@ -214,6 +214,7 @@ class CatchUpPage extends HookConsumerWidget {
         ? utilitySheetThemeData(theme).scaffoldBackgroundColor
         : surfaces.colorScheme.surfaceContainerHighest;
     final controller = useScrollController(keepScrollOffset: false);
+    final feedKey = useMemoized(GlobalKey.new);
     final fold = FoldGeometry.of(context);
     final strip = DuoToolbarScope.maybeStripOf(context) ?? fold.strip;
     final window =
@@ -642,6 +643,8 @@ class CatchUpPage extends HookConsumerWidget {
       ],
     ];
     final feed = CustomScrollView(
+      // Rotation swaps the wrapper; the key moves the feed with its scroll.
+      key: feedKey,
       controller: controller,
       slivers: [intro, ...cardSlivers],
     );

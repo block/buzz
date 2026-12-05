@@ -927,6 +927,43 @@ void main() {
     });
   }
 
+  testWidgets('rotating the open Duo keeps Home scrolled', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(951, 669);
+    tester.view.viewPadding = const FakeViewPadding(right: 76);
+    tester.view.padding = tester.view.viewPadding;
+    addTearDown(tester.view.reset);
+    await _openHome(
+      tester,
+      timeline: const [],
+      page: Builder(
+        builder: (context) {
+          final size = MediaQuery.sizeOf(context);
+          return CatchUpPage(fullWidth: size.width > size.height);
+        },
+      ),
+    );
+    ScrollPosition position() => tester
+        .state<ScrollableState>(
+          find
+              .descendant(
+                of: find.byType(CatchUpPage),
+                matching: find.byType(Scrollable),
+              )
+              .first,
+        )
+        .position;
+    position().jumpTo(150);
+    await tester.pumpAndSettle();
+    // Portrait drops the side strip, so Home leaves the centered column.
+    tester.view.physicalSize = const Size(669, 951);
+    tester.view.viewPadding = const FakeViewPadding(top: 82, bottom: 34);
+    tester.view.padding = tester.view.viewPadding;
+    await tester.pumpAndSettle();
+    expect(position().maxScrollExtent, greaterThanOrEqualTo(150));
+    expect(position().pixels, 150);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+
   testWidgets('Home opens a chat in the same centered Duo column', (
     tester,
   ) async {
