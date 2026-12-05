@@ -103,6 +103,7 @@ pub(super) async fn fixture_with_roles(roles: &[&str]) -> Fixture {
             max_image_bytes: 1,
             max_gif_bytes: 1,
             max_video_bytes: 1,
+            max_video_duration_secs: 1800,
             max_file_bytes: 1,
             public_base_url: "https://media.example".into(),
             upload_records_enabled: false,
