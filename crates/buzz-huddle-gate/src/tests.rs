@@ -17,6 +17,7 @@ fn human(key: Key, admission: u128, community: u128) -> Party {
         community,
         owner: None,
         authorized: true,
+        timed_out: false,
     }
 }
 fn agent(admission: u128, community: u128) -> Party {
@@ -26,6 +27,7 @@ fn agent(admission: u128, community: u128) -> Party {
         community,
         owner: Some(OWNER),
         authorized: true,
+        timed_out: false,
     }
 }
 fn main(community: u128) -> Room {

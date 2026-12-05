@@ -158,6 +158,7 @@ async fn sweep_requires_exact_main_dependencies_and_owner_fi_authority() {
         community: community.as_uuid().as_u128(),
         owner: None,
         authorized: true,
+        timed_out: false,
     };
     let agent = Party {
         key: Key::from_bytes(agent_key.public_key().to_bytes()),

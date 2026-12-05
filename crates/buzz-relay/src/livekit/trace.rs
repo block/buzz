@@ -15,6 +15,7 @@ fn party(p: &buzz_huddle_gate::Party) -> Party {
         community: Uuid::from_u128(p.community),
         owner: p.owner.map(|key| hex::encode(key.to_bytes())),
         authorized: p.authorized,
+        timed_out: p.timed_out,
     }
 }
 
@@ -39,8 +40,14 @@ impl Control {
                 .map(|update| Renewed {
                     room: update.room.clone(),
                     identity: update.identity.clone(),
-                    decision: update.decision.clone(),
-                    seat: update.seat.clone(),
+                    decision: decision(&update.party, &update.grant_room),
+                    seat: wire(
+                        update
+                            .permission
+                            .as_ref()
+                            .or(update.info.permission.as_ref())
+                            .expect("a renewal requires observed participant permissions"),
+                    ),
                     deadline_s: update.deadline,
                 })
                 .collect(),
@@ -236,6 +243,7 @@ mod tests {
             community: 1,
             owner: None,
             authorized: true,
+            timed_out: false,
         };
         let agent = buzz_huddle_gate::Party {
             key: Key::from_bytes([2; 32]),

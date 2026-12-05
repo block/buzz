@@ -185,7 +185,8 @@ whether it is an agent and its owner, and `authorized`. `authorized` folds what
 the relay already enforces for huddles today, each read from Postgres or the
 request:
 
-- relay membership and community ban;
+- relay membership and community ban, with publishing additionally subject to an
+  active community timeout for the holder or their delegated owner;
 - huddle and parent channels exist and are not archived; write role in the
   huddle and in its lifecycle parent (the rules of
   `check_membership_for_admission` today, ported with their tests);
@@ -203,17 +204,28 @@ and a side seat's identity is the holder's exact main identity, so another
 admission of the same key cannot stand in for either.
 
 ```
+mic(p)                      = none if p.timed_out, otherwise mic
 decide(p, Main{c})          = p.authorized ∧ p.community = c
-                              → { publish: mic, subscribe: ¬agent }
+                              → { publish: mic(p), subscribe: ¬agent }
 decide(p, Side{c, agent a}) = p.authorized ∧ a.authorized ∧ a.agent ∧ p.community = a.community = c
                               ∧ ( p = a             → { publish: none, subscribe: true }
-                                | p.key = a.owner ∧ ¬p.agent → { publish: mic, subscribe: false } )
+                                | p.key = a.owner ∧ ¬p.agent → { publish: mic(p), subscribe: false } )
 ```
 
-Mint calls `decide` for the requested seat. The sweep calls it for each
-participant, and also checks that the participant's current permissions equal
-the grant. A `None`, a mismatch, or an identity or room name that does not
-parse is invalid.
+Mint calls `decide` for the requested seat. The sweep permits current
+permissions that are a subset of the room's grant. Invalid authority,
+malformed room names or identities, and privileges outside the room's grant
+cause removal.
+
+A timeout removes microphone permission and preserves the room's subscription
+rules. A timed-out human can still listen in main. The owner's side seat and
+an agent's main seat retain their existing subscription restrictions. The sweep
+and a timed-out holder's renewal disable an existing microphone with
+`UpdateParticipant`. The pinned LiveKit server refreshes the participant's token
+and requests revocation of older tokens when updating permission. The protected
+`buzz.timeout.mic` attribute lets the sweep restore a microphone it suppressed
+once the timeout expires or is lifted. Publishing tracks may need to be
+republished by the client.
 
 ### Revocation
 
@@ -429,7 +441,7 @@ Bad fixtures for each live beside the existing ones.
 
 | Layer | What | Where |
 |---|---|---|
-| Design | TLA+ model: `MintAuthorized`, `CommunitySeparation`, `SidePublishOwnerOnly`, `AgentDeafInMain`, `Eviction`, `Retirement`; seeded faults; the coverage checks `NeverRejoinAfterRemove` and `RenewBeforeDeadline` | `docs/spec/LiveKitHuddle.tla`, `check.sh livekit` |
+| Design | TLA+ model: `MintAuthorized`, `CommunitySeparation`, `SidePublishOwnerOnly`, `AgentDeafInMain`, `Eviction`, `Retirement`, and the focused `TimeoutGrantSafety` check. Seeded faults and the coverage checks `NeverRejoinAfterRemove` and `RenewBeforeDeadline` | `docs/spec/LiveKitHuddle.tla`. Run `docs/spec/check.sh` for the full suite or pass exact names such as `livekit-timeout`. |
 | Policy | Verus proves `decide` meets the model's rules; Cargo compiles the same body | `crates/buzz-huddle-gate`, `just verify-huddle-gate` |
 | Runtime | Traces replayed by the independent checker; CI fails on an illegal step | `crates/buzz-conformance` |
 | System | Live e2e against the pinned livekit-server; each gate runs its failing control first | `crates/buzz-test-client/tests/e2e_livekit.rs` |
@@ -489,8 +501,10 @@ have no shared write fence.
 
 ## Not covered
 
-- Media already flowing between a loss of authority and the removal (bounded
-  by T1). LiveKit closes established media only on removal.
+- Media can flow between a Buzz authority change and the RoomService
+  effect. Removing a seat closes existing media. Applying a timeout disables
+  its microphone once the permission update succeeds. The focused timeout
+  model checks policy at a successful decision and abstracts this interval.
 - A LiveKit server whose clock is more than 60 s off the relay's: every
   removal then fails loudly, and the sweep keeps retrying.
 - RoomService removal cannot fence its deciding reads. An exact main seat
@@ -501,8 +515,8 @@ have no shared write fence.
   cutoff. After the cutoff, a freshly minted token can rejoin if both main
   admissions remain valid.
   `livekit-sweep-recovery` checks eventual recovery given fair retries.
-  Mobile requests new side grants after a side disconnect and backs off
-  from 1 s to 30 s on retryable failures. A terminal grant refusal ends
-  retries. The cutoff does not bound the total interruption.
-  [Mobile retry path](../mobile/lib/shared/huddle/huddle_session.dart#L448)
+  To recover, the client requests a fresh side grant after disconnect, backs
+  off on transient failures, and stops on a terminal refusal. The cutoff
+  determines when a newly issued token can join. Total recovery time depends on
+  retry timing and service availability.
 - Desktop (block/buzz-app) client work, in its own PR.
