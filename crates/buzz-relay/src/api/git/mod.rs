@@ -5,6 +5,7 @@
 //! - `transport` — Smart HTTP protocol (info/refs, upload-pack, receive-pack)
 //! - `hook` — Pre-receive hook script and injection
 //! - `policy` — Internal policy endpoint (HMAC-authenticated callback from hook)
+//! - `plugin_store` — The relay-owned per-community plugin store repository
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -29,6 +30,7 @@ pub mod hydrate;
 pub mod manifest;
 pub mod manifest_event;
 pub mod pack_cache;
+pub mod plugin_store;
 pub mod policy;
 mod settings;
 pub mod store;
