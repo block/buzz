@@ -134,6 +134,7 @@ pub(crate) async fn index_maintained(conn: &mut sqlx::PgConnection) -> Result<bo
     if !tables {
         return Ok(false);
     }
+    // scope-lint: fleet: checks whether the search index holds rows in any community
     Ok(sqlx::query_scalar(
         "SELECT (SELECT is_called FROM search_index_version) \
                 OR EXISTS (SELECT 1 FROM search_outbox) \
@@ -207,6 +208,7 @@ pub(crate) async fn enqueue_events_in_transaction(
     }
     let community = tx.community();
     // An edit queues the message it targets in its own channel.
+    // scope-lint: manual: every events join and the search_outbox insert bind community_id = $1
     let sql = format!(
         "INSERT INTO search_outbox (community_id, event_id, event_created_at) \
          SELECT $1, e.id, e.created_at \
@@ -491,6 +493,7 @@ async fn claim_batch_inner(
     };
     let mut refused: Vec<Uuid> = skip.iter().map(|community| *community.as_uuid()).collect();
     for _ in 0..CLAIM_COMMUNITY_CANDIDATES {
+        // scope-lint: fleet: picks the next community with queued rows
         let candidate_sql = match mode {
             ClaimMode::Active { .. } => {
                 "SELECT o.community_id FROM search_outbox o \
@@ -539,6 +542,7 @@ async fn claim_batch_inner(
             ClaimMode::Active { .. } => &[head, head.saturating_mul(16)],
             ClaimMode::Parked { .. } => &[head],
         };
+        // scope-lint: manual: search_outbox WHERE community_id = $2; {filter_sql} only adds AND terms
         let part_sql = format!(
             "SELECT p FROM ( \
                  SELECT p FROM ( \
@@ -655,6 +659,7 @@ async fn read_documents(
     // one partition. The latest edit is the one clients show (see
     // `media::latest_message_edit_sql`), read through the partial
     // `idx_events_media_edit_target`, whose predicate needs the literal kind.
+    // scope-lint: manual: every events, channels, users, thread_metadata join is on community_id = $1
     let sql = format!(
         "SELECT e.id, e.kind, e.pubkey, e.channel_id, e.created_at, \
                 COALESCE(edit.content, e.content) AS content, \
@@ -716,6 +721,7 @@ async fn read_documents(
 /// Active (unparked) queued rows, for lag checks and tests.
 pub async fn depth(pool: &PgPool) -> Result<i64> {
     Ok(
+        // scope-lint: fleet: queue depth across all communities
         sqlx::query_scalar("SELECT count(*) FROM search_outbox WHERE parked_at IS NULL")
             .fetch_one(pool)
             .await?,
@@ -725,6 +731,7 @@ pub async fn depth(pool: &PgPool) -> Result<i64> {
 /// Parked rows waiting for a rate-limited retry, across all communities.
 pub async fn parked_depth(pool: &PgPool) -> Result<i64> {
     Ok(
+        // scope-lint: fleet: parked queue depth across all communities
         sqlx::query_scalar("SELECT count(*) FROM search_outbox WHERE parked_at IS NOT NULL")
             .fetch_one(pool)
             .await?,
@@ -734,6 +741,7 @@ pub async fn parked_depth(pool: &PgPool) -> Result<i64> {
 /// Parked row count for each active community that currently has parked rows.
 /// Scans only the partial `search_outbox_parked_queue` index.
 pub async fn parked_counts(pool: &PgPool) -> Result<Vec<(CommunityId, u64)>> {
+    // scope-lint: fleet: parked rows per community, across all communities
     let rows: Vec<(Uuid, i64)> = sqlx::query_as(
         "SELECT o.community_id, count(*) \
          FROM search_outbox o \
@@ -811,6 +819,7 @@ impl SearchOutboxStore {
     /// outage cannot make the count itself slow, and the age of its oldest
     /// row, read through the queue's `created_at` index.
     pub async fn stats(&self, depth_cap: i64) -> Result<OutboxStats> {
+        // scope-lint: fleet: queue depth and lag across all communities
         let (depth, lag_seconds): (i64, Option<f64>) = sqlx::query_as(
             "SELECT \
                  (SELECT count(*) FROM (SELECT 1 FROM search_outbox WHERE parked_at IS NULL LIMIT $1) AS capped), \

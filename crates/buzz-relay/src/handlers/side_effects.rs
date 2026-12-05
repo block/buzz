@@ -244,7 +244,10 @@ async fn disable_departed_member_workflows(
 ) {
     match state
         .db
-        .disable_workflows_for_owner_in_channel(tenant.community(), channel_id, target_pubkey)
+        .disable_workflows_for_owner_in_channel(
+            Scope::Channel(tenant.community(), channel_id),
+            target_pubkey,
+        )
         .await
     {
         Ok(0) => {}
@@ -462,7 +465,7 @@ pub(crate) async fn authorized_standard_deletion_target(
     let authorized = author == actor
         || state
             .db
-            .is_agent_owner(tenant.community(), &author, actor)
+            .is_agent_owner(Scope::Home(tenant.community()), &author, actor)
             .await?;
     Ok(authorized.then_some(target))
 }
@@ -504,7 +507,7 @@ async fn may_delete_channel_event(
         actor,
     ) || state
         .db
-        .is_agent_owner(tenant.community(), author, actor)
+        .is_agent_owner(Scope::Home(tenant.community()), author, actor)
         .await?)
 }
 
@@ -544,7 +547,11 @@ pub async fn validate_standard_deletion_event(
         if target_pubkey_bytes != actor_bytes
             && !state
                 .db
-                .is_agent_owner(tenant.community(), &target_pubkey_bytes, &actor_bytes)
+                .is_agent_owner(
+                    Scope::Home(tenant.community()),
+                    &target_pubkey_bytes,
+                    &actor_bytes,
+                )
                 .await?
         {
             return Err(anyhow::anyhow!(DELETION_TARGET_DENIED));
@@ -636,7 +643,7 @@ async fn actor_owns_any_owner_agent(
     for owner in members.iter().filter(|m| m.role == "owner") {
         if state
             .db
-            .is_agent_owner(community_id, &owner.pubkey, actor_bytes)
+            .is_agent_owner(Scope::Home(community_id), &owner.pubkey, actor_bytes)
             .await?
         {
             return Ok(true);
@@ -678,7 +685,7 @@ pub async fn validate_admin_event(
         for member in members {
             if let Some((policy, owner)) = state
                 .db
-                .get_agent_channel_policy(tenant.community(), &member)
+                .get_agent_channel_policy(Scope::Home(tenant.community()), &member)
                 .await?
             {
                 channel_authz::decide_channel_add_policy(&policy, owner.as_deref(), &actor_bytes)?;
@@ -716,11 +723,15 @@ pub async fn validate_admin_event(
         if target != actor_bytes
             && !state
                 .db
-                .is_agent_owner(tenant.community(), &target, &actor_bytes)
+                .is_agent_owner(Scope::Home(tenant.community()), &target, &actor_bytes)
                 .await?
             && !state
                 .db
-                .may_remove_agent_from_dm(tenant.community(), channel_id, &target, &actor_bytes)
+                .may_remove_agent_from_dm(
+                    Scope::Channel(tenant.community(), channel_id),
+                    &target,
+                    &actor_bytes,
+                )
                 .await?
         {
             return Err(anyhow::anyhow!(DM_MEMBERSHIP_REFUSAL));
@@ -751,7 +762,11 @@ pub async fn validate_admin_event(
                         if channel.channel_type == "dm"
                             || state
                                 .db
-                                .is_agent_owner(tenant.community(), &target_pubkey, &actor_bytes)
+                                .is_agent_owner(
+                                    Scope::Home(tenant.community()),
+                                    &target_pubkey,
+                                    &actor_bytes,
+                                )
                                 .await?
                         {
                             Ok(())
@@ -876,7 +891,7 @@ pub async fn validate_admin_event(
             if sets_auto_join {
                 let relay_role = state
                     .db
-                    .get_relay_member(tenant.community(), &event.pubkey.to_hex())
+                    .get_relay_member(Scope::Home(tenant.community()), &event.pubkey.to_hex())
                     .await?
                     .map(|m| m.role);
                 if !matches!(relay_role.as_deref(), Some("owner" | "admin")) {
@@ -1783,7 +1798,7 @@ async fn handle_agent_profile(
     let pubkey_bytes = event.pubkey.to_bytes().to_vec();
     if state
         .db
-        .ensure_user(tenant.community(), &pubkey_bytes)
+        .ensure_user(Scope::Home(tenant.community()), &pubkey_bytes)
         .await?
     {
         metrics::counter!(
@@ -1794,7 +1809,7 @@ async fn handle_agent_profile(
     }
     state
         .db
-        .set_channel_add_policy(tenant.community(), &pubkey_bytes, policy)
+        .set_channel_add_policy(Scope::Home(tenant.community()), &pubkey_bytes, policy)
         .await?;
 
     info!(pubkey = %hex::encode(&pubkey_bytes), policy, "kind:10100 channel_add_policy updated");
@@ -1841,7 +1856,7 @@ async fn handle_kind0_profile(
 
     if state
         .db
-        .ensure_user(tenant.community(), &pubkey_bytes)
+        .ensure_user(Scope::Home(tenant.community()), &pubkey_bytes)
         .await?
     {
         metrics::counter!(
@@ -1858,7 +1873,7 @@ async fn handle_kind0_profile(
     let result = state
         .db
         .update_user_profile(
-            tenant.community(),
+            Scope::Home(tenant.community()),
             &pubkey_bytes,
             Some(display_name),
             Some(avatar_url),
@@ -1875,7 +1890,7 @@ async fn handle_kind0_profile(
             state
                 .db
                 .update_user_profile(
-                    tenant.community(),
+                    Scope::Home(tenant.community()),
                     &pubkey_bytes,
                     Some(display_name),
                     Some(avatar_url),
@@ -1991,7 +2006,7 @@ pub(crate) async fn validate_put_user(
         .collect();
     let policies = state
         .db
-        .get_agent_channel_policies(tenant.community(), &policy_keys)
+        .get_agent_channel_policies(Scope::Home(tenant.community()), &policy_keys)
         .await?;
 
     // Authorization policy — visibility gate, elevated-grant gate,
@@ -3119,13 +3134,13 @@ async fn finish_default_channel_joins(
         Some(_) => {
             state
                 .db
-                .pending_default_channel_join_routed(tenant.community(), pubkey_hex)
+                .pending_default_channel_join_routed(Scope::Home(tenant.community()), pubkey_hex)
                 .await?
         }
         None => {
             state
                 .db
-                .pending_default_channel_join(tenant.community(), pubkey_hex)
+                .pending_default_channel_join(Scope::Home(tenant.community()), pubkey_hex)
                 .await?
         }
     };
@@ -3143,7 +3158,7 @@ async fn finish_default_channel_joins(
     if let Some(actor) = actor.as_deref().filter(|actor| *actor != pubkey.as_slice()) {
         if let Some((policy, owner)) = state
             .db
-            .get_agent_channel_policy(tenant.community(), &pubkey)
+            .get_agent_channel_policy(Scope::Home(tenant.community()), &pubkey)
             .await?
         {
             if let Err(denied) =
@@ -3152,7 +3167,11 @@ async fn finish_default_channel_joins(
                 info!(member = %pubkey_hex, error = %denied, "default-channel add refused by member policy");
                 state
                     .db
-                    .finish_default_channel_join(tenant.community(), pubkey_hex, admission.token)
+                    .finish_default_channel_join(
+                        Scope::Home(tenant.community()),
+                        pubkey_hex,
+                        admission.token,
+                    )
                     .await?;
                 return Ok(());
             }
@@ -3188,7 +3207,7 @@ async fn finish_default_channel_joins(
     }
     state
         .db
-        .finish_default_channel_join(tenant.community(), pubkey_hex, admission.token)
+        .finish_default_channel_join(Scope::Home(tenant.community()), pubkey_hex, admission.token)
         .await?;
     Ok(())
 }
@@ -3433,7 +3452,7 @@ pub(crate) async fn persist_workflow_deletion(
         .ok_or_else(|| anyhow::anyhow!("invalid workflow coordinate"))?;
     let (stored, dispatch, channel_id) = state
         .db
-        .insert_workflow_deletion(tenant.community(), event, &owner, d_tag)
+        .insert_workflow_deletion(Scope::Community(tenant.community()), event, &owner, d_tag)
         .await
         .map_err(|e| {
             // The write carries the whole event: log only a fixed kind.
@@ -4134,7 +4153,7 @@ pub(crate) async fn seed_repo_announcement(
         if reserved_by_this_attempt {
             if let Err(release_err) = state
                 .db
-                .release_repo_name(community, &repo_id, &owner_hex)
+                .release_repo_name(Scope::Home(community), &repo_id, &owner_hex)
                 .await
             {
                 warn!(
@@ -4589,7 +4608,10 @@ pub async fn publish_nipia_archival_list(
     // replacing it. Rebuild from canonical state on rejection so an older snapshot
     // can never strand the final archive set.
     for _ in 0..MAX_REPLACEMENT_ATTEMPTS {
-        let archived = state.db.list_archived(tenant.community()).await?;
+        let archived = state
+            .db
+            .list_archived(Scope::Home(tenant.community()))
+            .await?;
         // Test-only barrier: lets a test hold a stale publisher here — after it
         // has read canonical state, before it replaces the head — so the
         // stale-read/late-write ordering the drift check must catch is
@@ -4637,7 +4659,10 @@ pub async fn publish_nipia_archival_list(
             continue;
         }
 
-        let current_archived = state.db.list_archived(tenant.community()).await?;
+        let current_archived = state
+            .db
+            .list_archived(Scope::Home(tenant.community()))
+            .await?;
         let snapshot_is_current =
             archived
                 .iter()

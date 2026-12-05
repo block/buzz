@@ -74,16 +74,19 @@ transaction that owns the write:
 Dropping or narrowing an existing trigger or function is welcome. Follow the
 retirement sequence below.
 
-**Enforcement.** `migrations_after_retirement_add_no_triggers_functions_or_foreign_keys`
-in `crates/buzz-db/src/runtime/migration.rs` fails CI when a migration numbered
-after `0104` contains `CREATE FUNCTION`, `CREATE PROCEDURE`, `CREATE TRIGGER`,
-`CREATE RULE` (each with or without `OR REPLACE`), `CREATE CONSTRAINT TRIGGER`,
-`CREATE EVENT TRIGGER`, `REFERENCES`, or `FOREIGN KEY`. It names the file and
-line. Comments, quoted identifiers, and string values are skipped; a string
-passed to `EXECUTE` or `format(` is checked as SQL. The desired-state layout
-test applies the same check to every file under `schema/`.
-`admin_schema_parity_between_desired_state_and_migrations` asserts that both
-bootstrap paths leave no trigger, function, rule, or foreign key.
+**Enforcement.** `just migration-lint` (crate `crates/buzz-migration-lint`)
+fails CI when a relay migration (`migrations/`) numbered after `0104` contains `CREATE FUNCTION`,
+`CREATE PROCEDURE`, `CREATE TRIGGER`, `CREATE RULE` (each with or without
+`OR REPLACE`), `CREATE CONSTRAINT TRIGGER`, `CREATE EVENT TRIGGER`,
+`REFERENCES`, or `FOREIGN KEY`. It names the file and line. Comments, quoted
+identifiers, and string values are skipped; a string passed to `EXECUTE` or
+`format(` is checked as SQL. The lint applies the same check to push gateway
+migrations (`crates/buzz-push-gateway/migrations/`) numbered after `0008`,
+which dropped the gateway's last foreign key, and to every file under the
+relay's `schema/` and the gateway's `schema/`.
+`admin_schema_parity_between_desired_state_and_migrations` stays the
+live-catalog backstop: it asserts that both bootstrap paths leave no trigger,
+function, rule, or foreign key.
 
 **No exception for the community write fence.** Migration 0090 dropped the
 universal fence triggers and their helper functions; a new table MUST NOT bring
@@ -142,7 +145,6 @@ All in the PR that adds the table:
       before parent. A table missing here keeps its rows after the purge, and
       deletion verification fails closed. `purge_list_matches_expected_tables`
       checks the two lists match.
-- [ ] The migration count in `embedded_migrator_contains_consolidated_initial_schema`.
 - [ ] A Postgres-gated test showing that a write to the table is refused once
       deletion of its community has started, and that the purge removes its
       rows.
@@ -208,7 +210,7 @@ PR follows this checklist. All in the same PR:
 - [ ] Register it as operator-global in all three places: the
       `_operator_global_tables` seed row in the migration, `schema/seeds/`, and
       the hard-coded name list in `operator_global_tables()`
-      (`crates/buzz-db/src/runtime/migration.rs`). The lint ignores a registry
+      (`crates/buzz-migration-lint/src/rules.rs`). The lint ignores a registry
       row whose name is not on that list, and without registration the
       `community_id NOT NULL` and key-leads-with-`community_id` lints fail.
 - [ ] Choose and implement its community-deletion disposition in
@@ -300,9 +302,10 @@ holding a write-blocking lock. Scans that do not block writes, such as
   asserted in `scripts/reconcile-schema-after-pgschema.sql`. Rows read only by
   the static lint, such as `_operator_global_tables`, do not go there.
 
-**Enforcement.** `migrations_after_last_data_write_write_no_rows` in
-`crates/buzz-db/src/runtime/migration.rs` fails CI when a migration numbered
-after `0055` contains `UPDATE … SET` (including `ON CONFLICT DO UPDATE`),
+**Enforcement.** `just migration-lint` (crate `crates/buzz-migration-lint`)
+fails CI when a relay migration (`migrations/`) numbered after `0055` contains
+`UPDATE … SET`
+(including `ON CONFLICT DO UPDATE`),
 `DELETE FROM`, `MERGE INTO`, `TRUNCATE`, an `INSERT` whose rows are not a
 `VALUES` list of constants or `DEFAULT VALUES`, `CREATE TABLE … AS`, a
 top-level `SELECT … INTO`, or `CREATE MATERIALIZED VIEW`. It names the file
@@ -320,26 +323,31 @@ apply:
 
 | Location | What goes there |
 |---|---|
-| `migrations/NNNN_<name>.sql` | The forward migration for existing databases. Use the next free number; rebase and renumber on a collision. Never edit a merged migration: its checksum changes, and relays that run the migrator fail with sqlx `VersionMismatch`. Fix forward in a new migration. |
+| `migrations/NNNN_<name>.sql` | The forward migration for existing databases. Use the next free number; rebase and renumber on a collision. `just migration-lint` fails when the versions in a migrations directory do not run 1..N with no gap or duplicate. Never edit a merged migration: its checksum changes, and relays that run the migrator fail with sqlx `VersionMismatch`. Fix forward in a new migration. |
 | `schema/tables/public/<table>.sql` | The table's final `CREATE TABLE` and its `CREATE INDEX` statements, one table per file. This is the declarative schema source. |
 | `schema/schema.sql` | An `\i` line for each new file, after the tables it depends on. |
-| `schema/types/`, `schema/sequences/`, `schema/partitions/`, `schema/seeds/` | The matching non-table objects. The layout test permits nothing else here. `schema/` has no `functions/` or `triggers/` directory, and Rule 1 forbids adding one. |
+| `schema/types/`, `schema/sequences/`, `schema/partitions/`, `schema/seeds/` | The matching non-table objects. The layout lint permits nothing else here. `schema/` has no `functions/` or `triggers/` directory, and Rule 1 forbids adding one. |
 | `scripts/reconcile-schema-after-pgschema.sql` | Idempotent convergence, plus a live assertion, for anything `pgschema` does not preserve: seed rows, some storage parameters, partition attachment, and the shapes listed in AGENTS.md *Common Gotchas* #7. |
 | `crates/buzz-push-gateway/migrations/`, `crates/buzz-push-gateway/schema/`, **and** the relay copies | The six `push_gateway_*` tables have two homes. The gateway applies its own migration history to its own database, through a pre-install/pre-upgrade Helm Job ([push-gateway-deployment.md](push-gateway-deployment.md)). `crates/buzz-push-gateway/schema/tables/public/` holds the gateway's declarative end state, one table per file; its parity test fails when it drifts from the gateway migrations. The relay schema also defines them: `migrations/` (`0015`, `0043`, `0045`, `0060`), `schema/tables/public/push_gateway_*.sql`, and `schema/seeds/push_gateway_*.sql`. Until the duplication is removed, a gateway schema change goes in both, as relay `0060` mirrors gateway `0006`. Every rule here applies to both. The target is for the gateway to own its tables alone, in its own migrations and declarative schema; do not add new gateway tables to the relay schema. |
 
 A fresh desired-state database and a migrated database MUST converge on the
-same live catalog. The desired-state layout test in
-`crates/buzz-db/src/runtime/migration.rs` checks file structure only. Parity
-tests cover selected surfaces, and the full drift gate does not exist yet. For
-tables and indexes you touch, add or extend a parity assertion that compares
-the live catalog from both bootstrap paths, following
-`admin_schema_parity_between_desired_state_and_migrations`. A string match
-against `schema.sql` does not count.
+same live catalog. The desired-state layout rule of `just migration-lint`
+(crate `crates/buzz-migration-lint`) checks file structure only, in `schema/`
+and in `crates/buzz-push-gateway/schema/`. Parity tests cover selected
+surfaces, and the full drift gate does not exist yet. For tables and indexes
+you touch, add or extend a parity assertion that compares the live catalog from
+both bootstrap paths, following
+`admin_schema_parity_between_desired_state_and_migrations`, which stays the
+live-catalog backstop. A string match against `schema.sql` does not count.
 
-The existing migration lints still apply. Every tenant-scoped table has
-`community_id NOT NULL`, every key on a scoped table leads with `community_id`,
-and operator-global tables are registered in all three places listed in the
-provenance-only checklist under Rule 1.
+The migration lint (`just migration-lint`) also applies these rules to the
+relay's migration history. Every table not registered in
+`_operator_global_tables` has `community_id NOT NULL`. On those tables, every
+primary key, unique constraint and unique index leads with `community_id`; the
+`delivery_log` partitioned primary key is the one exception. `channels.community_id`
+is never changed after insert. The lint reads only the migrations. Registering
+an operator-global table in the other two places in the provenance-only
+checklist under Rule 1 is a review step, not a lint check.
 
 ### 5. Every schema change is backward compatible with the running app
 
@@ -479,8 +487,9 @@ foreign keys on `events` and `delivery_log`, apply `0104`.
 
 ### 6. Bound every lock and statement
 
-- Every migration MUST start with `SET LOCAL lock_timeout` (enforced by a
-  `buzz-db` test after `0066`, and after `0006` for push gateway), and SHOULD
+- Every migration MUST start with `SET LOCAL lock_timeout` (enforced by
+  `just migration-lint` after `0066`, and after `0006` for push gateway), and
+  SHOULD
   set `SET LOCAL statement_timeout` when a statement can scan. A migration that
   cannot get its lock fails and is retried. It MUST NOT queue behind
   traffic on a hot table.
@@ -506,8 +515,8 @@ foreign keys on `events` and `delivery_log`, apply `0104`.
   `ON ONLY` parent index.
 - The declarative schema source declares indexes with plain `CREATE INDEX`.
   The tool that applies it out of band decides how to build them online, so
-  `schema/` files MUST NOT add `CONCURRENTLY`. The desired-state layout test
-  rejects it.
+  `schema/` files MUST NOT add `CONCURRENTLY`. The desired-state layout rule of
+  `just migration-lint` rejects it.
 - A change MUST NOT rewrite or fully scan a large table under a
   write-blocking lock. That includes column type changes, volatile defaults,
   `SET NOT NULL` without a validated check, and changes to the generated
@@ -525,6 +534,31 @@ written by the new release, such as backfill rows, outbox items, and new enum
 values, MUST be handled safely by the old one. This means ignoring them,
 leaving them for the new release, or failing closed. The old release MUST NOT
 misinterpret them.
+
+### 8. Every tenant statement filters on `community_id`
+
+A statement that reads or writes a tenant table (the deletion catalog lists
+them) MUST filter on `community_id`. `just scope-lint-check` checks every
+statement in `crates/buzz-db` and runs in CI. See
+[crates/buzz-scope-lint](../crates/buzz-scope-lint/src/lib.rs) for the rules.
+
+The lint fails closed: it passes a statement only when it can prove the
+filter. A store call whose first statement is `scope.fleet_key()?;` takes
+`Scope::Fleet` and may work across communities. Any other
+statement the lint cannot pass needs a comment with a reason:
+
+- `// scope-lint: fleet: <reason>` for cross-community work in a function that
+  takes no `Scope`, such as a background sweep.
+- `// scope-lint: manual: <reason>` for SQL built at run time, text the lint
+  cannot parse, or a filter it cannot prove, after checking by hand that it
+  filters on `community_id`. Inside a function body or above a function, a
+  `manual` comment covers only SQL the lint cannot check, and only the first
+  dynamic site after it, so a checkable statement or a second builder added
+  later is still checked. Call `sqlx` query functions by their full path
+  (`sqlx::query`); the lint fails a `use` that imports one. The
+  text a `sqlx` call sends is SQL as a whole when it resolves to static text (a
+  literal, an `include_str!` file, a `concat!` of literals, a const, or a `let`
+  of one); any other argument is a dynamic site.
 
 ## Review checklist
 

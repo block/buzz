@@ -73,14 +73,23 @@ impl Db {
     /// only when the issuer, names or label changed or the refresh interval
     /// passed, so the latest verification from any issuer wins. Returns the
     /// new event for delivery, or `None` when nothing was written.
+    ///
+    /// Scope: [`Scope::Home`], for the same community as `input.community`.
     pub async fn publish_verified_profile(
         &self,
+        scope: Scope,
         input: ProfileAdmission<'_>,
         keys: &Keys,
     ) -> Result<Option<Event>> {
+        let community = scope.home_key()?;
+        if community != input.community {
+            return Err(DbError::InvalidData(
+                "profile admission community does not match its scope".into(),
+            ));
+        }
         let mut tx = crate::begin_community_write_transaction(
             &self.pool,
-            input.community,
+            community,
             crate::observability::WriterOperation::Authorization,
         )
         .await?;

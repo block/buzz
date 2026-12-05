@@ -163,6 +163,7 @@ pub(crate) async fn validate_channel_roster_snapshot(
     .bind(tags)
     .fetch_one(tx.conn())
     .await?;
+    // scope-lint: manual: the DO blocks only raise an error; they read no table
     match verdict {
         0 => return Ok(()),
         1 => sqlx::query(
@@ -487,6 +488,7 @@ impl LockedMemberSnapshot {
             true,
             crate::replaceable::hard_deletes_superseded(kind),
         );
+        // scope-lint: manual: replacement_sql head read: events WHERE community_id = $1 (replacement_scope!)
         let existing: Option<(chrono::DateTime<Utc>, Vec<u8>)> = sqlx::query_as(head_sql)
             .bind(community_id.as_uuid())
             .bind(kind)
@@ -519,6 +521,7 @@ impl LockedMemberSnapshot {
         )
         .await?;
         // A superseded roster is deleted, not soft-deleted.
+        // scope-lint: manual: replacement_sql supersede: events and event_mentions pin community_id = $1
         sqlx::query(supersede_sql)
             .bind(community_id.as_uuid())
             .bind(kind)
@@ -1762,6 +1765,10 @@ pub async fn get_member_channel_ids(
 /// when its connection was checked out. Its implicit half is
 /// [`get_member_channel_ids`]; its named-only half is the member part of
 /// [`get_readable_named_only_channels`].
+///
+/// The member ids drive primary-key lookups on `channels`. As a join, a
+/// reader with thousands of memberships got a plan that scanned every live
+/// channel in the community.
 pub async fn get_member_channels_read_at(
     pool: &PgPool,
     community_id: CommunityId,
@@ -1775,10 +1782,13 @@ pub async fn get_member_channels_read_at(
     let read_at = std::time::Instant::now();
     let rows: Vec<(Uuid, String)> = sqlx::query_as(
         r#"
-        SELECT cm.channel_id, c.channel_type::text
-        FROM channel_members cm
-        JOIN channels c ON cm.community_id = c.community_id AND cm.channel_id = c.id AND c.deleted_at IS NULL
-        WHERE cm.community_id = $1 AND cm.pubkey = $2 AND cm.removed_at IS NULL
+        SELECT c.id, c.channel_type::text
+        FROM channels c
+        WHERE c.community_id = $1 AND c.deleted_at IS NULL
+          AND c.id = ANY(ARRAY(
+            SELECT cm.channel_id FROM channel_members cm
+            WHERE cm.community_id = $1 AND cm.pubkey = $2 AND cm.removed_at IS NULL
+          ))
         "#,
     )
     .bind(community_id.as_uuid())
@@ -1868,6 +1878,24 @@ pub struct ReadableNamedOnlyChannel {
 /// loaded; an unlisted channel is loaded only when named, since a community
 /// can have many, and it is marked so the opt-in never adds it for a
 /// non-member ([`ReadableNamedOnlyChannel::opt_in`]).
+///
+/// This runs on the writer for every strong query that opts in to system
+/// channels. It is the union of three arms, deduplicated by channel id. Each
+/// arm is shaped for one index; the planner still picks the access path, so a
+/// community where most channels are open still has the listed arm read most of
+/// them:
+/// - the non-legacy channels where the pubkey is an active member: the
+///   member ids come from `idx_channel_members_pubkey`, and `channels` is read
+///   by primary key for just those. The ids go in as an array on purpose. Joined
+///   plainly, the planner reads every channel of the community first, since
+///   few are non-legacy and `NOT IN` cannot use an index;
+/// - the non-legacy open listed channels, for
+///   `idx_channels_community_visibility`;
+/// - the unlisted open channels of any type among `named`, by primary key.
+///   Skipped when `named` is empty.
+///
+/// A channel in several arms is one row, and its `opt_in` is true if any arm
+/// says so (`NOT unlisted OR is_member`).
 pub async fn get_readable_named_only_channels(
     pool: &PgPool,
     community_id: CommunityId,
@@ -1879,37 +1907,17 @@ pub async fn get_readable_named_only_channels(
         crate::observability::WriterOperation::Authorization,
     )
     .await?;
-    let sql = format!(
-        r#"
-        SELECT c.id AS channel_id, c.channel_type::text AS channel_type,
-               (NOT c.unlisted OR {is_member}) AS opt_in
-        FROM channels c
-        WHERE c.community_id = $1 AND c.deleted_at IS NULL
-          AND (
-            (
-              NOT {legacy_types}
-              AND (
-                (c.visibility = 'open' AND (NOT c.unlisted OR c.id = ANY($3)))
-                OR {is_member}
-              )
-            )
-            OR ({legacy_types} AND c.visibility = 'open' AND c.unlisted AND c.id = ANY($3))
-          )
-        "#,
-        legacy_types = crate::store::channel::legacy_channel_type_sql("c.channel_type"),
-        is_member = "EXISTS (
-                  SELECT 1 FROM channel_members cm
-                  WHERE cm.community_id = c.community_id AND cm.channel_id = c.id
-                    AND cm.pubkey = $2 AND cm.removed_at IS NULL
-                )",
-    );
-    // Built only from constants.
-    let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+    // scope-lint: manual: named_only_channels_sql() filters every arm on community_id = $1
+    let sql = named_only_channels_sql(!named.is_empty());
+    let query = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(community_id.as_uuid())
-        .bind(pubkey)
-        .bind(named)
-        .fetch_all(&mut *connection)
-        .await?;
+        .bind(pubkey);
+    let query = if named.is_empty() {
+        query
+    } else {
+        query.bind(named)
+    };
+    let rows = query.fetch_all(&mut *connection).await?;
 
     rows.into_iter()
         .map(|r| {
@@ -1920,6 +1928,50 @@ pub async fn get_readable_named_only_channels(
             })
         })
         .collect()
+}
+
+/// The SQL of [`get_readable_named_only_channels`]. `$1` is the community,
+/// `$2` the pubkey and, with `with_named`, `$3` the named channel ids.
+fn named_only_channels_sql(with_named: bool) -> String {
+    // scope-lint: manual: every channels and channel_members arm binds community_id = $1
+    let legacy_types = crate::store::channel::legacy_channel_type_sql("c.channel_type");
+    // Built only from constants.
+    let named_arm = if with_named {
+        "
+          UNION ALL
+          SELECT c.id, c.channel_type::text AS channel_type,
+                 EXISTS (
+                   SELECT 1 FROM channel_members cm
+                   WHERE cm.community_id = c.community_id AND cm.channel_id = c.id
+                     AND cm.pubkey = $2 AND cm.removed_at IS NULL
+                 ) AS opt_in
+          FROM channels c
+          WHERE c.community_id = $1 AND c.id = ANY($3)
+            AND c.visibility = 'open' AND c.unlisted AND c.deleted_at IS NULL"
+    } else {
+        ""
+    };
+    format!(
+        r#"
+        SELECT arms.id AS channel_id, arms.channel_type, bool_or(arms.opt_in) AS opt_in
+        FROM (
+          SELECT c.id, c.channel_type::text AS channel_type, TRUE AS opt_in
+          FROM channels c
+          WHERE c.community_id = $1
+            AND c.id = ANY(ARRAY(
+              SELECT cm.channel_id FROM channel_members cm
+              WHERE cm.community_id = $1 AND cm.pubkey = $2 AND cm.removed_at IS NULL
+            ))
+            AND c.deleted_at IS NULL AND NOT {legacy_types}
+          UNION ALL
+          SELECT c.id, c.channel_type::text AS channel_type, TRUE AS opt_in
+          FROM channels c
+          WHERE c.community_id = $1 AND c.visibility = 'open' AND NOT c.unlisted
+            AND c.deleted_at IS NULL AND NOT {legacy_types}{named_arm}
+        ) arms
+        GROUP BY arms.id, arms.channel_type
+        "#,
+    )
 }
 
 /// The type of channel `channel_id`, deleted or not, or `None` when no such
@@ -1960,6 +2012,7 @@ pub async fn named_only_channels_among(
         crate::observability::WriterOperation::Authorization,
     )
     .await?;
+    // scope-lint: manual: channels WHERE community_id = $1; the {} predicate has no tables
     let sql = format!(
         "SELECT id, channel_type::text FROM channels \
          WHERE community_id = $1 AND id = ANY($2) AND NOT {}",
@@ -1988,6 +2041,7 @@ pub async fn listed_channels_among(
         crate::observability::WriterOperation::Authorization,
     )
     .await?;
+    // scope-lint: manual: channels WHERE community_id = $1; the {} predicate has no tables
     let sql = format!(
         "SELECT id FROM channels WHERE community_id = $1 AND id = ANY($2) AND {}",
         crate::store::channel::LISTED_CHANNEL_SQL
@@ -2031,6 +2085,7 @@ pub async fn list_large_channel_rosters_needing_reconciliation(
         crate::observability::WriterOperation::Maintenance,
     )
     .await?;
+    // scope-lint: fleet: the roster reconciler finds large rosters in every community
     let rows = sqlx::query(
         r#"
         WITH large_rosters AS (
@@ -2210,6 +2265,7 @@ pub async fn get_accessible_channels(
         "AND ((c.visibility = 'open' AND NOT c.unlisted) OR cm.channel_id IS NOT NULL)"
     };
 
+    // scope-lint: manual: channels WHERE c.community_id = $1; cm joined on community_id
     let base = format!(
         r#"
         SELECT c.id, c.name, c.channel_type::text AS channel_type,
@@ -2335,6 +2391,7 @@ async fn get_users_bulk_with_operation(
     }
     let mut connection = crate::observability::acquire_writer(pool, operation).await?;
 
+    // scope-lint: manual: users filtered by WHERE community_id = $1; only placeholders are formatted
     // Build a parameterised IN clause: ($2, $3, ...); $1 is community_id.
     let placeholders = (2..(pubkeys.len() + 2))
         .map(|i| format!("${i}"))
@@ -2416,6 +2473,7 @@ pub async fn get_member_counts_bulk(
     )
     .await?;
 
+    // scope-lint: manual: channel_members is filtered by WHERE community_id = bound first
     let mut qb: sqlx::QueryBuilder<sqlx::Postgres> = sqlx::QueryBuilder::new(
         "SELECT channel_id, COUNT(*) as cnt FROM channel_members \
          WHERE community_id = ",

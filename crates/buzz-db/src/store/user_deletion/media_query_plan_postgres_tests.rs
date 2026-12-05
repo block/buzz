@@ -1,5 +1,6 @@
 //! Exercise the production query with sparse targets amid unrelated upload history.
 use super::*;
+use crate::Scope;
 use serde_json::Value;
 
 #[tokio::test]
@@ -72,9 +73,12 @@ async fn media_discovery_and_sharing_use_indexes_without_current_membership() {
         .await
         .unwrap();
     let db = Db::from_pool(pool.clone());
-    let targets = db.user_media_targets(&alice).await.unwrap();
+    let targets = db.user_media_targets(Scope::Fleet, &alice).await.unwrap();
     assert_eq!(targets.agents, vec![(community, agent)]);
-    let actual = db.user_media_candidates(&targets, "", 500).await.unwrap();
+    let actual = db
+        .user_media_candidates(Scope::Fleet, &targets, "", 500)
+        .await
+        .unwrap();
     assert_eq!(
         actual,
         [1, 20001, 40001, 40002].map(|n| (format!("{n:064x}"), n < 40000))

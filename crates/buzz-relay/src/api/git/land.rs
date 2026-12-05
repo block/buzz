@@ -147,7 +147,7 @@ pub(super) async fn land(
     let trace = Trace::new(&tracer, &change);
     let mut tx = state
         .db
-        .begin_serving_write_transaction(lease)
+        .begin_serving_write_transaction(buzz_db::WriteScope::Community(lease.community_id), lease)
         .await
         .map_err(unavailable)?;
     let mut counted = BTreeMap::new();

@@ -84,6 +84,10 @@ run_unit_tests() {
   run_test_step "buzz-audit tests" \
     cargo test -p buzz-audit --lib -- --nocapture
 
+  # The docs/database.md migration lint, also run by `just migration-lint`.
+  run_test_step "buzz-migration-lint tests" \
+    cargo test -p buzz-migration-lint -- --nocapture
+
   run_test_step "buzz-auth unit tests" \
     cargo test -p buzz-auth --lib -- --nocapture
 

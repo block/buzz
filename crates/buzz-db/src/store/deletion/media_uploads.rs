@@ -58,6 +58,7 @@ impl DeletionStore {
                     "media drain requires the primary database".into(),
                 ));
             }
+            // scope-lint: fleet: user deletion reads one user's upload leases in every community; users match each lease by community_id
             let mut rows = sqlx::query_as::<_, MediaUploadActivity>(
                 "SELECT l.community_id,
                     count(*) FILTER (WHERE l.actor_pubkey IS NOT NULL) AS active,

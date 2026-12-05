@@ -16,10 +16,13 @@ async fn fixture() -> (Db, CommunityId, CommunityId, Keys) {
     let mut communities = Vec::new();
     for _ in 0..2 {
         communities.push(
-            db.ensure_configured_community(&format!("hydrate-{}.local", Uuid::new_v4()))
-                .await
-                .unwrap()
-                .id,
+            db.ensure_configured_community(
+                Scope::Fleet,
+                &format!("hydrate-{}.local", Uuid::new_v4()),
+            )
+            .await
+            .unwrap()
+            .id,
         );
     }
     (db, communities[0], communities[1], Keys::generate())
@@ -357,8 +360,9 @@ async fn hydration_production_sql_executes_only_requested_partitions() {
             hits.len()
         );
         assert_eq!(
-            plan[0]["Plan"]["Actual Rows"].as_u64(),
-            Some(*expected_rows),
+            // PostgreSQL 18 reports `Actual Rows` as a fraction (1.00).
+            plan[0]["Plan"]["Actual Rows"].as_f64(),
+            Some(*expected_rows as f64),
             "{} keys: unexpected hydrated row count: {plan}",
             hits.len()
         );

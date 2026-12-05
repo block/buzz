@@ -23,7 +23,10 @@ pub(crate) async fn channel_role(
     let own = db
         .get_member_role(buzz_db::Scope::Channel(community, channel), key)
         .await?;
-    let (owner, grant) = match db.get_agent_channel_policy(community, key).await? {
+    let (owner, grant) = match db
+        .get_agent_channel_policy(buzz_db::Scope::Home(community), key)
+        .await?
+    {
         Some((_, Some(owner))) => (
             Some(
                 db.get_member_role(buzz_db::Scope::Channel(community, channel), &owner)

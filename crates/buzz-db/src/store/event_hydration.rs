@@ -31,6 +31,7 @@ fn validate(hits: &[([u8; 32], i64)]) -> Result<Vec<Lookup>> {
 }
 
 fn lookup_sql(community: CommunityId, keys: &[Lookup]) -> QueryBuilder<sqlx::Postgres> {
+    // scope-lint: manual: events WHERE community_id = bound first; other predicates only AND
     let mut query = QueryBuilder::new(
         "SELECT id, pubkey, created_at, kind, tags, content, sig, received_at, channel_id \
          FROM events WHERE community_id = ",

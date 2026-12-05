@@ -1304,7 +1304,7 @@ async fn an_archived_repo_admin_still_governs() {
     assert!(state
         .db
         .archive(
-            tenant.community(),
+            buzz_db::Scope::Home(tenant.community()),
             &hex,
             "self",
             &hex,
@@ -1465,7 +1465,10 @@ async fn evidence_records_verified_owner_and_refuses_owner_switch() {
     assert!(
         state
             .db
-            .get_agent_channel_policy(tenant.community(), agent.public_key().as_bytes())
+            .get_agent_channel_policy(
+                buzz_db::Scope::Home(tenant.community()),
+                agent.public_key().as_bytes()
+            )
             .await
             .unwrap()
             .and_then(|(_, owner)| owner)
@@ -1479,7 +1482,10 @@ async fn evidence_records_verified_owner_and_refuses_owner_switch() {
         .unwrap();
     let policy = state
         .db
-        .get_agent_channel_policy(tenant.community(), agent.public_key().as_bytes())
+        .get_agent_channel_policy(
+            buzz_db::Scope::Home(tenant.community()),
+            agent.public_key().as_bytes(),
+        )
         .await
         .unwrap();
     assert_eq!(

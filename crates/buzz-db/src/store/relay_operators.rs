@@ -9,6 +9,7 @@
 //!
 //! Lane ownership: relay admin API (Duncan).
 
+use crate::Scope;
 use buzz_datastore_tracing::datastore_span;
 use chrono::{DateTime, Utc};
 use sqlx::{PgPool, Postgres, Row as _, Transaction};
@@ -312,14 +313,24 @@ pub async fn list(pool: &PgPool) -> Result<Vec<RelayOperatorRecord>> {
 
 impl crate::Db {
     /// Fetch one relay operator/moderator row by pubkey (32-byte binary).
+    ///
+    /// Scope: [`Scope::Fleet`].
     #[datastore_span(name = "get_relay_operator", system = "postgresql")]
-    pub async fn get_relay_operator(&self, pubkey: &[u8]) -> Result<Option<RelayOperatorRecord>> {
+    pub async fn get_relay_operator(
+        &self,
+        scope: Scope,
+        pubkey: &[u8],
+    ) -> Result<Option<RelayOperatorRecord>> {
+        scope.fleet_key()?;
         get(&self.pool, pubkey).await
     }
 
     /// List all relay operator/moderator rows ordered by creation time.
+    ///
+    /// Scope: [`Scope::Fleet`].
     #[datastore_span(name = "list_relay_operators", system = "postgresql")]
-    pub async fn list_relay_operators(&self) -> Result<Vec<RelayOperatorRecord>> {
+    pub async fn list_relay_operators(&self, scope: Scope) -> Result<Vec<RelayOperatorRecord>> {
+        scope.fleet_key()?;
         list(&self.pool).await
     }
 
@@ -328,14 +339,18 @@ impl crate::Db {
     /// `config_operator_exists` is the caller's request-time snapshot of
     /// whether a config-backed operator is effective; a demotion that would
     /// leave no effective operator is rejected with [`DbError::LastOperator`].
+    ///
+    /// Scope: [`Scope::Fleet`].
     #[datastore_span(name = "upsert_relay_operator", system = "postgresql")]
     pub async fn upsert_relay_operator(
         &self,
+        scope: Scope,
         pubkey: &[u8],
         role: &str,
         added_by: &[u8],
         config_operator_exists: bool,
     ) -> Result<()> {
+        scope.fleet_key()?;
         upsert(&self.pool, pubkey, role, added_by, config_operator_exists).await
     }
 
@@ -345,13 +360,17 @@ impl crate::Db {
     /// is the caller's request-time snapshot of whether a config-backed
     /// operator is effective; deleting the sole effective operator is rejected
     /// with [`DbError::LastOperator`].
+    ///
+    /// Scope: [`Scope::Fleet`].
     #[datastore_span(name = "remove_relay_operator", system = "postgresql")]
     pub async fn remove_relay_operator(
         &self,
+        scope: Scope,
         pubkey: &[u8],
         actor: &[u8],
         config_operator_exists: bool,
     ) -> Result<bool> {
+        scope.fleet_key()?;
         remove(&self.pool, pubkey, actor, config_operator_exists).await
     }
 }

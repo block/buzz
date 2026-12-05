@@ -52,6 +52,7 @@ pub fn can_match(kinds: Option<&[i32]>) -> bool {
     kinds.is_none_or(|kinds| kinds.is_empty() || kinds.iter().any(|kind| KINDS.contains(kind)))
 }
 
+// scope-lint: manual: correlated subqueries on the caller's {event} row, each joined on its community_id
 pub(crate) fn push_filter(q: &mut QueryBuilder<Postgres>, event: &str, reader: &Reader) {
     q.push(format!(" AND (CASE WHEN {event}.kind = ANY("));
     q.push_bind(KINDS.to_vec());
@@ -72,6 +73,7 @@ pub(crate) fn push_filter(q: &mut QueryBuilder<Postgres>, event: &str, reader: &
 // Every supported reference must be readable. A missing local coordinate is a
 // normal foreign-repo reference. A known binding to a missing or deleted
 // channel has no audience. A pinned binding outranks the announcement tag.
+// scope-lint: manual: every table joins on {event}.community_id
 fn push_required_channels(q: &mut QueryBuilder<Postgres>, event: &str, relay: &[u8; 32]) {
     q.push("WITH source_tags AS (SELECT ");
     q.push(format!(
@@ -119,6 +121,7 @@ fn push_required_channels(q: &mut QueryBuilder<Postgres>, event: &str, relay: &[
     ));
 }
 
+// scope-lint: manual: channel_members joined on {event}.community_id
 fn push_missing_membership(q: &mut QueryBuilder<Postgres>, event: &str, reader: Option<&[u8; 32]>) {
     q.push(format!(
         "NOT EXISTS (SELECT 1 FROM channel_members member WHERE member.community_id = {event}.community_id
@@ -154,6 +157,7 @@ impl Db {
                 })
             })
             .collect();
+        // scope-lint: manual: candidate binds community_id; helpers join on it
         let mut q = QueryBuilder::new("WITH candidate AS (SELECT ");
         q.push_bind(*community.as_uuid());
         q.push(" AS community_id, ")

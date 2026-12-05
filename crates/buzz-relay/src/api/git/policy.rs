@@ -47,7 +47,7 @@ use buzz_core::git_perms::{
     evaluate_push, parse_protection_tags, Denial, RefUpdate, UpdateKind,
     GIT_NO_CHANNEL_BINDING_BODY,
 };
-use buzz_db::EventQuery;
+use buzz_db::{EventQuery, Scope};
 
 use crate::state::AppState;
 
@@ -249,7 +249,11 @@ pub async fn hook_policy_check(
     // than Host. Keep the control-plane transport usable for canonical pushes
     // without authorizing an extra community in single-community mode.
     if !state.config.multi_community_relay {
-        match state.db.lookup_community_host(community).await {
+        match state
+            .db
+            .lookup_community_host(Scope::Fleet, community)
+            .await
+        {
             Ok(Some(host)) if crate::single_community::serves_host(&state.config, &host) => {}
             _ => return (StatusCode::FORBIDDEN, "community not served").into_response(),
         }
@@ -973,7 +977,7 @@ printf '%s' "$HMAC_INPUT" | openssl dgst -sha256 -hmac "{secret}" -hex 2>/dev/nu
         // As the announcement handler does: the name row carries the pin.
         state
             .db
-            .reserve_repo_name(community, repo_id, &keys.public_key().to_hex())
+            .reserve_repo_name(Scope::Home(community), repo_id, &keys.public_key().to_hex())
             .await
             .expect("reserve repo name");
     }
@@ -1031,7 +1035,7 @@ printf '%s' "$HMAC_INPUT" | openssl dgst -sha256 -hmac "{secret}" -hex 2>/dev/nu
         let host = format!("policy-{}.example", uuid::Uuid::new_v4().simple());
         let community = state
             .db
-            .ensure_configured_community(&host)
+            .ensure_configured_community(Scope::Fleet, &host)
             .await
             .expect("community")
             .id;
@@ -1091,7 +1095,7 @@ printf '%s' "$HMAC_INPUT" | openssl dgst -sha256 -hmac "{secret}" -hex 2>/dev/nu
         let host = format!("policy-{}.example", uuid::Uuid::new_v4().simple());
         let community = state
             .db
-            .ensure_configured_community(&host)
+            .ensure_configured_community(Scope::Fleet, &host)
             .await
             .expect("community")
             .id;
@@ -1103,7 +1107,7 @@ printf '%s' "$HMAC_INPUT" | openssl dgst -sha256 -hmac "{secret}" -hex 2>/dev/nu
         for key in [&admin, &human, &agent, &announcer_agent] {
             state
                 .db
-                .ensure_user(community, key.public_key().as_bytes())
+                .ensure_user(Scope::Home(community), key.public_key().as_bytes())
                 .await
                 .expect("user");
         }
@@ -1141,7 +1145,7 @@ printf '%s' "$HMAC_INPUT" | openssl dgst -sha256 -hmac "{secret}" -hex 2>/dev/nu
             state
                 .db
                 .set_agent_owner(
-                    community,
+                    Scope::Home(community),
                     owned.public_key().as_bytes(),
                     human.public_key().as_bytes(),
                 )
