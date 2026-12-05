@@ -1,5 +1,6 @@
 //! NIP-11 relay information document.
 
+use buzz_db::Scope;
 use serde::{Deserialize, Serialize};
 
 #[cfg(test)]
@@ -283,6 +284,10 @@ impl RelayInfo {
             "buzz-unlisted-channels".to_string(),
             // kind:9050 edits an existing Solo member's access.
             "buzz-solo-member-role".to_string(),
+            // kind:41011 `["history","agents"]`: agents join this DM in place,
+            // or nothing changes. A relay without it ignores or refuses the
+            // tag, so a client checks this before sending it.
+            "buzz-dm-agents".to_string(),
         ];
         let gif = gif_provider.map(|provider| {
             supported_extensions.push("buzz-gif".to_string());
@@ -497,6 +502,7 @@ pub(crate) async fn nip11_document(
     info.requires_nip_fi = policy.required;
     info.workflow_agent_mentions = state.config.workflow_agent_mentions;
     info.artifacts["incremental"] = crate::api::artifact_sync::capability();
+    info.artifacts["summary"] = serde_json::json!({ "version": 1 });
     if let Some(tenant) = tenant.as_ref() {
         if let Some(profile) = crate::verified_profiles::discovery(state, tenant).await {
             if let Some(fi) = info.federated_identity.as_mut() {
@@ -569,7 +575,7 @@ async fn workspace_icon_for_tenant(
 ) -> Option<String> {
     state
         .db
-        .get_community_icon(tenant.community())
+        .get_community_icon(Scope::Home(tenant.community()))
         .await
         .ok()
         .flatten()
@@ -892,6 +898,7 @@ mod tests {
         assert!(extensions.contains(&"buzz-search-from".to_string()));
         assert!(extensions.contains(&"buzz-unlisted-channels".to_string()));
         assert!(extensions.contains(&"buzz-solo-member-role".to_string()));
+        assert!(extensions.contains(&"buzz-dm-agents".to_string()));
     }
 
     /// NIP-WP → NIP-11 mirror: a set workspace icon is served in the standard

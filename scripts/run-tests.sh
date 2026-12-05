@@ -84,6 +84,10 @@ run_unit_tests() {
   run_test_step "buzz-audit tests" \
     cargo test -p buzz-audit --lib -- --nocapture
 
+  # The docs/database.md migration lint, also run by `just migration-lint`.
+  run_test_step "buzz-migration-lint tests" \
+    cargo test -p buzz-migration-lint -- --nocapture
+
   run_test_step "buzz-auth unit tests" \
     cargo test -p buzz-auth --lib -- --nocapture
 
@@ -600,6 +604,12 @@ run_unit_tests() {
     cargo test -p buzz-relay --lib feature_flags::tests:: -- --nocapture
   run_test_step "buzz-relay AUTH concurrency shed" \
     cargo test -p buzz-relay --lib handlers::auth::tests::auth_cap_sheds_a_verified_login_with_a_bare_close -- --exact --nocapture
+
+  run_test_step "buzz-relay store-call scope tests" \
+    cargo test -p buzz-relay --lib -- --exact --nocapture \
+      handlers::req::tests::channel_scoped_query_names_every_key_it_reads \
+      handlers::artifact_sync::tests::requests_use_the_narrowest_scope_for_their_channels \
+      state::tests::user_scope_keeps_the_pubkey_bytes_and_rejects_other_lengths
 
   run_test_step "buzz-relay mesh receive lifetime regression" \
     cargo test -p buzz-relay --lib mesh_boot::tests::demo_echo_retains_pending_receive_across_housekeeping_ticks -- --exact --nocapture

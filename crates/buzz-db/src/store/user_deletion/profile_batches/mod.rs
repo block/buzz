@@ -198,6 +198,7 @@ impl UserDeletionStore {
                     "SET LOCAL lock_timeout='3s'",
                     "SET LOCAL TIME ZONE 'UTC'",
                 ] {
+                    // scope-lint: manual: SET LOCAL session settings read no table
                     sqlx::query(setting).execute(&mut *raw).await?;
                 }
                 lock(&mut raw, &plan.scope).await?;
@@ -212,10 +213,12 @@ impl UserDeletionStore {
                     )
                     .await?;
                 }
-                let mut tx = crate::AdmittedTx::admit(
+                let mut tx = crate::CommunityTx::admit(
                     raw,
                     &crate::deletion::DeletionStore::new(self.pool.clone()),
-                    buzz_core::CommunityId::from_uuid(plan.scope.community),
+                    crate::WriteScope::Community(buzz_core::CommunityId::from_uuid(
+                        plan.scope.community,
+                    )),
                 )
                 .await?;
                 ownership::recheck(tx.conn(), &plan.scope, &remaining_targets).await?;

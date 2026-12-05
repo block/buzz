@@ -1,4 +1,5 @@
 use super::*;
+use buzz_db::Scope;
 use metrics_util::debugging::{DebugValue, DebuggingRecorder};
 
 #[tokio::test(flavor = "current_thread")]
@@ -224,7 +225,7 @@ async fn nonmember_mention_wakes_reach_the_gateway_only_for_admitted_readers() {
     let host = format!("push-gate-{}.local", uuid::Uuid::new_v4().simple());
     let community = state
         .db
-        .ensure_configured_community(&host)
+        .ensure_configured_community(Scope::Fleet, &host)
         .await
         .expect("ensure community")
         .id;
@@ -243,7 +244,7 @@ async fn nonmember_mention_wakes_reach_the_gateway_only_for_admitted_readers() {
             state
                 .db
                 .add_relay_member(
-                    community,
+                    Scope::Home(community),
                     &keys.public_key().to_hex(),
                     "member",
                     None,
@@ -284,7 +285,7 @@ async fn nonmember_mention_wakes_reach_the_gateway_only_for_admitted_readers() {
     state
         .db
         .ban_community_member(
-            community,
+            Scope::Home(community),
             &banned.public_key().to_bytes(),
             &owner.public_key().to_bytes(),
             None,
@@ -296,7 +297,7 @@ async fn nonmember_mention_wakes_reach_the_gateway_only_for_admitted_readers() {
         state
             .db
             .remove_relay_member(
-                community,
+                Scope::Home(community),
                 &removed.public_key().to_hex(),
                 &state.relay_keypair,
             )
@@ -376,7 +377,11 @@ async fn nonmember_mention_wakes_reach_the_gateway_only_for_admitted_readers() {
             }
             let claimed = state
                 .db
-                .claim_due_push_wakes(community, 10, Utc::now() + TimeDelta::seconds(60))
+                .claim_due_push_wakes(
+                    buzz_db::Scope::Community(community),
+                    10,
+                    Utc::now() + TimeDelta::seconds(60),
+                )
                 .await
                 .expect("claim wakes");
             assert_eq!(claimed.len(), queued.len(), "every queued wake is claimed");

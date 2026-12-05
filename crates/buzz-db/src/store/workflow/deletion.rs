@@ -1,13 +1,13 @@
 //! Keep the executable workflow and its client-visible definition in sync.
 
-use buzz_core::{kind::KIND_WORKFLOW_DEF, CommunityId, StoredEvent};
+use buzz_core::{kind::KIND_WORKFLOW_DEF, StoredEvent};
 use buzz_datastore_tracing::datastore_span;
 use chrono::{DateTime, Utc};
 use nostr::Event;
 use uuid::Uuid;
 
-use crate::AdmittedTx;
-use crate::{Db, DbError, Result};
+use crate::CommunityTx;
+use crate::{Db, DbError, Result, Scope};
 
 /// Committed changes made by a workflow-coordinate deletion.
 #[derive(Debug, Default)]
@@ -26,15 +26,22 @@ impl Db {
     /// retry can remove definitions left behind by older relay versions.
     /// Reports committed changes independently of the optional workflow channel.
     /// No tombstone is retained: clients may intentionally publish backdated definitions.
+    ///
+    /// Scope: [`Scope::Community`]. It looks the workflow up by owner and `d`
+    /// tag, so its channel is not known yet, and deletes the workflow and its
+    /// runs, approvals and scheduled fires in whatever channel the workflow is.
     #[datastore_span(name = "delete_workflow_by_coordinate", system = "postgresql")]
     pub async fn delete_workflow_by_coordinate(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         owner_pubkey: &[u8],
         d_tag: &str,
         deletion_created_at_secs: i64,
     ) -> Result<WorkflowDeletionOutcome> {
-        let mut tx = self.begin_event_write_transaction(community_id).await?;
+        let community = scope.whole_community_key()?;
+        let mut tx = self
+            .begin_event_write_transaction(crate::WriteScope::Community(community))
+            .await?;
         let outcome =
             delete_workflow_in_transaction(&mut tx, owner_pubkey, d_tag, deletion_created_at_secs)
                 .await?;
@@ -48,14 +55,23 @@ impl Db {
     /// inserted the request, or it repaired an older relay's incomplete deletion.
     /// Concurrent identical requests cannot split those two outcomes across commits.
     /// Authorization of the coordinate is the caller's responsibility.
+    ///
+    /// Scope: [`Scope::Community`]. The workflow's channel is not known yet,
+    /// and it deletes the workflow in whatever channel it is. A cross-scope
+    /// write: it also stores the deletion request, a channel-less event
+    /// ([`Scope::Home`]), and writes one mention row per p-tagged user
+    /// ([`Scope::User`]).
     pub async fn insert_workflow_deletion(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         event: &Event,
         owner_pubkey: &[u8],
         d_tag: &str,
     ) -> Result<(StoredEvent, bool, Option<Uuid>)> {
-        let mut tx = self.begin_event_write_transaction(community_id).await?;
+        let community = scope.whole_community_key()?;
+        let mut tx = self
+            .begin_event_write_transaction(crate::WriteScope::Community(community))
+            .await?;
         let (stored, inserted) =
             crate::event::insert_event_in_transaction(&mut tx, event, None).await?;
         if inserted {
@@ -76,7 +92,7 @@ impl Db {
 }
 
 async fn delete_workflow_in_transaction(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     owner_pubkey: &[u8],
     d_tag: &str,
     deletion_created_at_secs: i64,
@@ -160,7 +176,7 @@ async fn delete_workflow_in_transaction(
 /// Delete a locked workflow and the rows that hang off it, children first, so
 /// no foreign-key action is needed: scheduled fires, approvals (of the workflow
 /// or any of its runs), then runs. Returns the workflow's `channel_id`.
-async fn delete_workflow_with_children(tx: &mut AdmittedTx, id: Uuid) -> Result<Option<Uuid>> {
+async fn delete_workflow_with_children(tx: &mut CommunityTx, id: Uuid) -> Result<Option<Uuid>> {
     let community = *tx.community().as_uuid();
     // Fires go before the run lock. A new fire claim key-share locks the
     // workflow, which is already locked. Attaching a run to a fire locks the

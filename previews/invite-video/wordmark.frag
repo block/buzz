@@ -1,4 +1,4 @@
-// Port of mobile/shaders/onboarding_wordmark.frag. Same noise and 400ms phase.
+// Port of shaders/onboarding_wordmark.frag in block/buzz-mobile. Same noise and 400ms phase.
 precision highp float;
 
 uniform vec2 uSize;

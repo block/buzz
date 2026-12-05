@@ -14,6 +14,7 @@
 //! Lane ownership: L1 (Max). Signatures below are the contract; changes go
 //! through the integration thread.
 
+use crate::Scope;
 use buzz_datastore_tracing::datastore_span;
 use chrono::{DateTime, Utc};
 use sqlx::{PgPool, Row as _};
@@ -918,56 +919,71 @@ fn row_to_action(row: sqlx::postgres::PgRow) -> Result<ActionRecord> {
 
 impl Db {
     /// Insert a tenant-scoped NIP-56 report row, idempotent by report event id.
+    ///
+    /// Scope: [`Scope::Home`].
     #[datastore_span(name = "insert_moderation_report", system = "postgresql")]
     pub async fn insert_moderation_report(
         &self,
-        community: CommunityId,
+        scope: Scope,
         report: NewReport<'_>,
     ) -> Result<Uuid> {
+        let community = scope.home_key()?;
         insert_report(&self.pool, community, report).await
     }
 
     /// List moderation reports for a community, newest first.
+    ///
+    /// Scope: [`Scope::Home`].
     #[datastore_span(name = "list_moderation_reports", system = "postgresql")]
     pub async fn list_moderation_reports(
         &self,
-        community: CommunityId,
+        scope: Scope,
         status: Option<&str>,
         limit: i64,
     ) -> Result<Vec<ReportRecord>> {
+        let community = scope.home_key()?;
         list_reports(&self.pool, community, status, limit).await
     }
 
     /// Fetch one moderation report by row id.
+    ///
+    /// Scope: [`Scope::Home`].
     #[datastore_span(name = "get_moderation_report", system = "postgresql")]
     pub async fn get_moderation_report(
         &self,
-        community: CommunityId,
+        scope: Scope,
         report_id: Uuid,
     ) -> Result<Option<ReportRecord>> {
+        let community = scope.home_key()?;
         get_report(&self.pool, community, report_id).await
     }
 
     /// Fetch one moderation report by signed NIP-56 report event id.
+    ///
+    /// Scope: [`Scope::Home`].
     #[datastore_span(name = "get_moderation_report_by_event", system = "postgresql")]
     pub async fn get_moderation_report_by_event(
         &self,
-        community: CommunityId,
+        scope: Scope,
         report_event_id: &[u8],
     ) -> Result<Option<ReportRecord>> {
+        let community = scope.home_key()?;
         get_report_by_event(&self.pool, community, report_event_id).await
     }
 
     /// Resolve, dismiss, or escalate an open moderation report.
+    ///
+    /// Scope: [`Scope::Home`].
     #[datastore_span(name = "resolve_moderation_report", system = "postgresql")]
     pub async fn resolve_moderation_report(
         &self,
-        community: CommunityId,
+        scope: Scope,
         report_id: Uuid,
         status: &str,
         resolved_by: &[u8],
         action_id: Option<Uuid>,
     ) -> Result<bool> {
+        let community = scope.home_key()?;
         resolve_report(
             &self.pool,
             community,
@@ -980,26 +996,32 @@ impl Db {
     }
 
     /// Upsert a community ban for a member pubkey.
+    ///
+    /// Scope: [`Scope::Home`].
     #[datastore_span(name = "ban_community_member", system = "postgresql")]
     pub async fn ban_community_member(
         &self,
-        community: CommunityId,
+        scope: Scope,
         pubkey: &[u8],
         actor: &[u8],
         reason: Option<&str>,
         expires_at: Option<DateTime<Utc>>,
     ) -> Result<()> {
+        let community = scope.home_key()?;
         ban_member(&self.pool, community, pubkey, actor, reason, expires_at).await
     }
 
     /// Lift a community ban for a member pubkey.
+    ///
+    /// Scope: [`Scope::Home`].
     #[datastore_span(name = "unban_community_member", system = "postgresql")]
     pub async fn unban_community_member(
         &self,
-        community: CommunityId,
+        scope: Scope,
         pubkey: &[u8],
         actor: &[u8],
     ) -> Result<bool> {
+        let community = scope.home_key()?;
         unban_member(&self.pool, community, pubkey, actor).await
     }
 
@@ -1009,95 +1031,116 @@ impl Db {
     /// audit row is only inserted when the lift commits. Expired bans
     /// (`banned AND ban_expires_at <= now()`) return `false` — read paths
     /// already treat them as inactive.
+    ///
+    /// Scope: [`Scope::Home`].
     #[datastore_span(name = "unban_community_member_with_audit", system = "postgresql")]
     pub async fn unban_community_member_with_audit(
         &self,
-        community: CommunityId,
+        scope: Scope,
         pubkey: &[u8],
         actor: &[u8],
         actor_authority: &str,
     ) -> Result<bool> {
+        let community = scope.home_key()?;
         unban_member_with_audit(&self.pool, community, pubkey, actor, actor_authority).await
     }
 
     /// Lift an active timeout and insert the audit row atomically.
     ///
     /// Returns `false` when no active timeout exists (409 signal).
+    ///
+    /// Scope: [`Scope::Home`].
     #[datastore_span(name = "untimeout_community_member_with_audit", system = "postgresql")]
     pub async fn untimeout_community_member_with_audit(
         &self,
-        community: CommunityId,
+        scope: Scope,
         pubkey: &[u8],
         actor: &[u8],
         actor_authority: &str,
     ) -> Result<bool> {
+        let community = scope.home_key()?;
         untimeout_member_with_audit(&self.pool, community, pubkey, actor, actor_authority).await
     }
 
     /// Upsert a community timeout/write-block for a member pubkey.
+    ///
+    /// Scope: [`Scope::Home`].
     #[datastore_span(name = "timeout_community_member", system = "postgresql")]
     pub async fn timeout_community_member(
         &self,
-        community: CommunityId,
+        scope: Scope,
         pubkey: &[u8],
         actor: &[u8],
         muted_until: DateTime<Utc>,
         reason: Option<&str>,
     ) -> Result<()> {
+        let community = scope.home_key()?;
         timeout_member(&self.pool, community, pubkey, actor, muted_until, reason).await
     }
 
     /// Clear a community timeout/write-block for a member pubkey.
+    ///
+    /// Scope: [`Scope::Home`].
     #[datastore_span(name = "untimeout_community_member", system = "postgresql")]
     pub async fn untimeout_community_member(
         &self,
-        community: CommunityId,
+        scope: Scope,
         pubkey: &[u8],
         actor: &[u8],
     ) -> Result<bool> {
+        let community = scope.home_key()?;
         untimeout_member(&self.pool, community, pubkey, actor).await
     }
 
     /// Fetch the effective (own or agent-owner) ban/timeout restriction state
     /// for enforcement hot paths.
+    ///
+    /// Scope: [`Scope::Home`].
     pub async fn moderation_restriction_state(
         &self,
-        community: CommunityId,
+        scope: Scope,
         pubkey: &[u8],
     ) -> Result<RestrictionState> {
+        let community = scope.home_key()?;
         Ok(self
-            .moderation_restriction_state_read_at(community, pubkey)
+            .moderation_restriction_state_read_at(Scope::Home(community), pubkey)
             .await?
             .value)
     }
 
     /// [`Self::moderation_restriction_state`], with when its connection was
     /// checked out, for caches that bound staleness from the read.
+    ///
+    /// Scope: [`Scope::Home`].
     #[datastore_span(name = "moderation_restriction_state", system = "postgresql")]
     pub async fn moderation_restriction_state_read_at(
         &self,
-        community: CommunityId,
+        scope: Scope,
         pubkey: &[u8],
     ) -> Result<ReadAt<RestrictionState>> {
+        let community = scope.home_key()?;
         restriction_state_read_at(&self.pool, community, pubkey).await
     }
 
     /// Fetch the full ban/timeout row for a member pubkey.
+    ///
+    /// Scope: [`Scope::Home`].
     #[datastore_span(name = "get_community_ban", system = "postgresql")]
     pub async fn get_community_ban(
         &self,
-        community: CommunityId,
+        scope: Scope,
         pubkey: &[u8],
     ) -> Result<Option<BanRecord>> {
+        let community = scope.home_key()?;
         get_ban(&self.pool, community, pubkey).await
     }
 
     /// List currently restricted members in a community.
+    ///
+    /// Scope: [`Scope::Home`].
     #[datastore_span(name = "list_community_restrictions", system = "postgresql")]
-    pub async fn list_community_restrictions(
-        &self,
-        community: CommunityId,
-    ) -> Result<Vec<BanRecord>> {
+    pub async fn list_community_restrictions(&self, scope: Scope) -> Result<Vec<BanRecord>> {
+        let community = scope.home_key()?;
         list_restricted(&self.pool, community).await
     }
 
@@ -1105,33 +1148,42 @@ impl Db {
     ///
     /// Returns at most `limit` rows. Supply the `(updated_at, pubkey)` of the
     /// last row as `cursor` to advance to the next page.
+    ///
+    /// Scope: [`Scope::Home`].
     #[datastore_span(name = "list_community_restrictions_page", system = "postgresql")]
     pub async fn list_community_restrictions_page(
         &self,
-        community: CommunityId,
+        scope: Scope,
         limit: i64,
         cursor: Option<(DateTime<Utc>, Vec<u8>)>,
     ) -> Result<Vec<BanRecord>> {
+        let community = scope.home_key()?;
         list_restricted_page(&self.pool, community, limit, cursor).await
     }
 
     /// Insert a moderation audit action row.
+    ///
+    /// Scope: [`Scope::Home`].
     #[datastore_span(name = "insert_moderation_action", system = "postgresql")]
     pub async fn insert_moderation_action(
         &self,
-        community: CommunityId,
+        scope: Scope,
         action: NewAction<'_>,
     ) -> Result<Uuid> {
+        let community = scope.home_key()?;
         insert_action(&self.pool, community, action).await
     }
 
     /// List moderation audit action rows, newest first.
+    ///
+    /// Scope: [`Scope::Home`].
     #[datastore_span(name = "list_moderation_actions", system = "postgresql")]
     pub async fn list_moderation_actions(
         &self,
-        community: CommunityId,
+        scope: Scope,
         limit: i64,
     ) -> Result<Vec<ActionRecord>> {
+        let community = scope.home_key()?;
         list_actions(&self.pool, community, limit).await
     }
 }
@@ -1548,5 +1600,114 @@ mod postgres_tests {
                 "a {report_type} report must land open, not escalated"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod wrong_scope_tests {
+    use super::*;
+    use crate::DbError;
+
+    /// A `Db` whose pool is closed: a call that reaches a statement
+    /// fails with a database error, not `InvalidData`.
+    async fn unreachable_db() -> Db {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://u@127.0.0.1:1/db?sslmode=disable")
+            .expect("lazy pool");
+        pool.close().await;
+        Db::from_pool(pool)
+    }
+
+    fn invalid_data<T: std::fmt::Debug>(result: Result<T>) {
+        assert!(
+            matches!(result, Err(DbError::InvalidData(_))),
+            "wrong scope must be rejected before any statement: {result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn community_calls_reject_a_scope_of_the_wrong_kind() {
+        let db = unreachable_db().await;
+        let community = CommunityId::from_uuid(Uuid::new_v4());
+        let pubkey = [7u8; 32];
+
+        // A home call rejects every other scope.
+        invalid_data(
+            db.ban_community_member(Scope::Fleet, &pubkey, &[8u8; 32], None, None)
+                .await,
+        );
+        invalid_data(
+            db.list_moderation_actions(Scope::Channel(community, Uuid::new_v4()), 10)
+                .await,
+        );
+        // A fleet call rejects a community scope.
+        invalid_data(
+            db.lookup_community_by_host(Scope::Home(community), "example.test")
+                .await,
+        );
+        // The operator-table and admin-action calls are fleet scoped.
+        invalid_data(db.list_relay_operators(Scope::Home(community)).await);
+        invalid_data(
+            db.get_admin_action(Scope::Home(community), Uuid::new_v4())
+                .await,
+        );
+
+        // Calls whose input also names a community reject a home scope for
+        // another community.
+        let other = Scope::Home(CommunityId::from_uuid(Uuid::new_v4()));
+        let policy = crate::store::community_auth::PolicyRequest {
+            tuple: crate::store::community_auth::UpgradeRequest {
+                operation_id: Uuid::new_v4(),
+                community_id: *community.as_uuid(),
+                expected_host: "example.test".into(),
+                actor_pubkey: "a".repeat(64),
+                expected_owner_pubkey: "a".repeat(64),
+                expected_issuer: "issuer".into(),
+                operator_pubkey: "b".repeat(64),
+            },
+            requires_nip_fi: true,
+            expected_policy_generation: 0,
+            expected_requires_nip_fi: false,
+        };
+        invalid_data(
+            db.set_community_nip_fi_policy(other.clone(), &policy, Ok(()))
+                .await,
+        );
+
+        let direct = crate::store::relay_admin_actions::DirectActionInput {
+            community_id: community,
+            request_id: Uuid::new_v4(),
+            actor_pubkey: &pubkey,
+            actor_role: "operator",
+            actor_authority: "relay_operator",
+            action: "ban",
+            reason: None,
+            timeout_secs: None,
+            timeout_until: None,
+            target_pubkey: Some(&[8u8; 32]),
+            target_event_id: None,
+            channel_id: None,
+        };
+        invalid_data(db.claim_direct_action(other.clone(), &direct).await);
+        invalid_data(db.find_direct_action(other.clone(), &direct).await);
+
+        let now = chrono::Utc::now();
+        let profile = crate::store::verified_profiles::ProfileAdmission {
+            community,
+            issuer: "issuer",
+            pubkey: "a",
+            issued_at: now,
+            admitted_at: now,
+            display_name: "Name",
+            username: "name",
+            full_name: None,
+            label: "Label",
+            refresh_seconds: 60,
+            membership_required: false,
+        };
+        invalid_data(
+            db.publish_verified_profile(other, profile, &nostr::Keys::generate())
+                .await,
+        );
     }
 }
