@@ -956,9 +956,9 @@ async fn the_next_stamp_clears_every_stored_event_from_the_candidate_on() {
     assert_eq!(next(other).await, t as u64);
 }
 
-/// The stamp read runs under the repository row's lock, so it reads an
-/// index over the range from the candidate on, not every kind:30618 the
-/// relay has signed.
+/// The stamp read runs under the repository row's lock, so every scan it
+/// makes is bounded by the candidate in its index condition, not a walk of
+/// every kind:30618 the relay has signed.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn the_next_stamp_reads_its_index() {
@@ -995,10 +995,29 @@ async fn the_next_stamp_reads_its_index() {
         .fetch_one(tx.conn())
         .await
         .expect("explain");
-    let plan = plan[0]["Plan"].to_string();
-    assert!(
-        plan.contains("Index Scan") && !plan.contains("Seq Scan"),
-        "{plan}"
-    );
+    // Every scan bounds the index by the candidate: without the lower bound
+    // it walks every kind:30618 the relay signed and filters on `d_tag`.
+    fn scans(node: &serde_json::Value, out: &mut Vec<serde_json::Value>) {
+        if node["Node Type"]
+            .as_str()
+            .is_some_and(|t| t.contains("Scan"))
+        {
+            out.push(node.clone());
+        }
+        for child in node["Plans"].as_array().into_iter().flatten() {
+            scans(child, out);
+        }
+    }
+    let mut found = Vec::new();
+    scans(&plan[0]["Plan"], &mut found);
+    assert!(!found.is_empty(), "{plan}");
+    for scan in &found {
+        assert!(
+            scan["Index Cond"]
+                .as_str()
+                .is_some_and(|cond| cond.contains("created_at >=")),
+            "{scan}"
+        );
+    }
     tx.rollback().await.expect("rollback");
 }
