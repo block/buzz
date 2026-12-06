@@ -258,7 +258,7 @@ fn integration_response(state: &AppState, view: IntegrationView) -> Response {
 }
 
 fn delivery_url(scheme: RelayScheme, community_host: &str, id: Uuid) -> String {
-    format!("{}://{community_host}/webhooks/{id}", scheme.as_str())
+    format!("{}://{community_host}/v1/webhooks/{id}", scheme.as_str())
 }
 
 fn integration_json(

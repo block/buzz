@@ -109,7 +109,7 @@ pub enum IntakeOutcome {
     Unavailable,
 }
 
-/// Record the outcome of one `POST /webhooks/{id}` request.
+/// Record the outcome of one `POST /v1/webhooks/{id}` request.
 pub fn record_intake(outcome: IntakeOutcome) {
     let label = match outcome {
         IntakeOutcome::Queued => "queued",
