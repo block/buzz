@@ -1,5 +1,5 @@
 //! Protected presence is evidence of a prior mint, never current authority.
-use buzz_db::Scope;
+use buzz_db::{channel_members::HuddleChannelAuthority, Scope};
 use buzz_huddle_gate::{decide, parse_identity, Grant, Key, Party, Room, Sources};
 use livekit_api::services::room::UpdateParticipantOptions;
 use livekit_protocol::{ParticipantInfo, ParticipantPermission, TrackSource};
@@ -16,6 +16,7 @@ pub(super) struct Seat {
     /// A side seat's agent lease, `buzz.agent.deadline`; a main seat's own.
     pub agent_deadline: u64,
     pub parent: Uuid,
+    delegated: bool,
 }
 
 /// Each admission writes only its own lease on a seat, so no renewal reads
@@ -59,6 +60,7 @@ pub(super) fn seat(info: &ParticipantInfo, community: u128, now: u64, side: bool
         deadline,
         agent_deadline,
         parent,
+        delegated: false,
     })
 }
 
@@ -88,6 +90,12 @@ pub(super) fn permissions_match(permission: Option<&ParticipantPermission>, gran
 // Protected attribute used to restore only the microphone disabled by a timeout.
 pub(super) const TIMEOUT_MIC: &str = "buzz.timeout.mic";
 
+pub(super) fn timeout_suspended(info: &ParticipantInfo) -> bool {
+    info.attributes
+        .get(TIMEOUT_MIC)
+        .is_some_and(|value| value == "1")
+}
+
 pub(super) fn permission_ceiling(party: &Party, room: &Room) -> Option<Grant> {
     decide(
         &Party {
@@ -107,10 +115,7 @@ pub(super) fn timeout_update(
     if !permission_ceiling(party, room).is_some_and(|grant| grant.publish == Sources::Mic) {
         return None;
     }
-    let suspended = info
-        .attributes
-        .get(TIMEOUT_MIC)
-        .is_some_and(|value| value == "1");
+    let suspended = timeout_suspended(info);
     let marker = match party.timed_out {
         true if permission.can_publish => "1",
         true if !permission.can_publish_sources.is_empty() && suspended => "1",
@@ -194,11 +199,13 @@ pub(super) async fn authorize(
     huddle: Uuid,
     info: &ParticipantInfo,
     seat: &mut Seat,
+    peer: Option<&Seat>,
 ) -> Result<(), ControlError> {
-    match check(state, huddle, info, seat).await {
-        Ok(timed_out) => {
+    match check(state, huddle, info, seat, peer).await {
+        Ok((timed_out, delegated)) => {
             seat.party.authorized = true;
             seat.party.timed_out = timed_out;
+            seat.delegated = delegated;
             Ok(())
         }
         Err(ControlError::Denied) => Ok(()),
@@ -211,7 +218,8 @@ async fn check(
     huddle: Uuid,
     info: &ParticipantInfo,
     seat: &Seat,
-) -> Result<bool, ControlError> {
+    peer: Option<&Seat>,
+) -> Result<(bool, bool), ControlError> {
     let community = buzz_core::CommunityId::from_uuid(Uuid::from_u128(seat.party.community));
     // Resolve from the room's community, ignoring any triggering request scope.
     let host = state
@@ -242,56 +250,97 @@ async fn check(
     let delegated = state.config.allow_nip_oa_auth || fi_owner;
     #[cfg(test)]
     crate::nip_fi_test_hooks::before_huddle_presence_read(community).await;
+    let scope = Scope::Channel(community, huddle);
+    let keys: Vec<&[u8]> = std::iter::once(actor.as_slice())
+        .chain(owner.as_ref().map(|key| key.as_slice()))
+        .collect();
+    let (read, now) = match peer {
+        Some(peer) => {
+            let peer_actor = peer.party.key.to_bytes();
+            let peer_owner = peer.party.owner.map(Key::to_bytes);
+            let peer_keys: Vec<&[u8]> = std::iter::once(peer_actor.as_slice())
+                .chain(peer_owner.as_ref().map(|key| key.as_slice()))
+                .collect();
+            let [read, peer_read] = state
+                .db
+                .huddle_channel_authorities(
+                    scope,
+                    [(seat.parent, &keys), (peer.parent, &peer_keys)],
+                )
+                .await
+                .map_err(authority_error)?;
+            let now = chrono::Utc::now();
+            // The peer's protected FI evidence was checked on its exact
+            // main admission. Re-evaluate its database authority in this
+            // snapshot before using it to restore the side microphone.
+            if authority(
+                state,
+                huddle,
+                peer.parent,
+                peer_owner.as_ref(),
+                peer.delegated,
+                &peer_read,
+                now,
+            )
+            .is_none()
+                || peer.deadline <= now.timestamp() as u64
+            {
+                return Err(ControlError::Denied);
+            }
+            (read, now)
+        }
+        None => {
+            let read = state
+                .db
+                .huddle_channel_authority(scope, seat.parent, &keys)
+                .await
+                .map_err(authority_error)?;
+            (read, chrono::Utc::now())
+        }
+    };
     let timed_out = authority(
         state,
-        community,
         huddle,
         seat.parent,
-        &actor,
         owner.as_ref(),
         delegated,
+        &read,
+        now,
     )
-    .await
-    .map_err(|error| match error {
-        buzz_db::DbError::ChannelNotFound(_) => ControlError::Denied,
-        _ => ControlError::Unavailable,
-    })?
     .ok_or(ControlError::Denied)?;
-    if seat.deadline.min(seat.agent_deadline) > chrono::Utc::now().timestamp() as u64 {
-        Ok(timed_out)
+    if seat.deadline.min(seat.agent_deadline) > now.timestamp() as u64 {
+        Ok((timed_out, delegated))
     } else {
         Err(ControlError::Denied)
     }
 }
 
-/// The owner binding, relay membership, moderation and channel rules that
-/// admission enforces under locks, judged from one lock-free snapshot:
-/// presence never commits, so it leaves writers unblocked, but its reads must
-/// still agree with each other. `Some(timed_out)` keeps the seat; `None` denies.
-async fn authority(
+fn authority_error(error: buzz_db::DbError) -> ControlError {
+    match error {
+        buzz_db::DbError::ChannelNotFound(_) => ControlError::Denied,
+        _ => ControlError::Unavailable,
+    }
+}
+
+/// Judge the owner binding, membership, moderation and channel rules from
+/// one primary snapshot. A timeout narrows the participant's publishing
+/// permission while leaving its admission in place.
+fn authority(
     state: &AppState,
-    community: buzz_core::CommunityId,
     huddle: Uuid,
     parent: Uuid,
-    actor: &[u8; 32],
     owner: Option<&[u8; 32]>,
     delegated: bool,
-) -> buzz_db::Result<Option<bool>> {
-    let keys: Vec<&[u8]> = std::iter::once(actor)
-        .chain(owner)
-        .map(|key| key.as_slice())
-        .collect();
-    let read = state
-        .db
-        .huddle_channel_authority(Scope::Channel(community, huddle), parent, &keys)
-        .await?;
+    read: &HuddleChannelAuthority,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<bool> {
     // A bound agent sits only beside its stored owner.
     if read
         .agent_owner
         .as_ref()
         .is_some_and(|stored| owner.is_none_or(|key| key.as_slice() != stored))
     {
-        return Ok(None);
+        return None;
     }
     // Each key is a direct member, or the actor is a delegated agent whose
     // owner (the second key) is one. An open relay requires neither.
@@ -303,15 +352,14 @@ async fn authority(
             .enumerate()
             .all(|(i, member)| *member || (i == 0 && delegated && owner_member));
     if !members || read.restrictions.iter().any(|r| r.banned) {
-        return Ok(None);
+        return None;
     }
-    let now = chrono::Utc::now();
     let timed_out = read
         .restrictions
         .iter()
         .any(|r| r.active_timeout(now).is_some());
     let shaped = read.channels[0].ttl_seconds.is_some() != (parent == huddle);
-    Ok((shaped
+    (shaped
         && read.linked
         && read.channels.iter().all(|channel| {
             channel.archived_at.is_none()
@@ -327,7 +375,7 @@ async fn authority(
                         ),
                     })
         }))
-    .then_some(timed_out))
+    .then_some(timed_out)
 }
 
 #[cfg(test)]

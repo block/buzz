@@ -441,18 +441,18 @@ pub struct HuddleChannelAuthority {
 
 const HUDDLE_AUTHORITY_BEGIN: &str = "BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY";
 
-/// Read a huddle seat's channel facts in one `REPEATABLE READ, READ ONLY`
+/// Read each subject's channel facts from one `REPEATABLE READ, READ ONLY`
 /// transaction on the primary, without locks. An atomic change that moves
-/// authority between the two channels is seen whole or not at all, which
-/// separate statements cannot promise. A missing or deleted channel is
+/// authority between channels or between subjects is seen whole or not at
+/// all, which separate statements cannot promise. Each subject supplies its
+/// own parent and keys. A missing or deleted channel is
 /// [`DbError::ChannelNotFound`].
-async fn read_huddle_channel_authority(
+async fn read_huddle_channel_authorities<const N: usize>(
     pool: &PgPool,
     community_id: CommunityId,
     huddle: Uuid,
-    parent: Uuid,
-    keys: &[&[u8]],
-) -> Result<HuddleChannelAuthority> {
+    subjects: [(Uuid, &[&[u8]]); N],
+) -> Result<[HuddleChannelAuthority; N]> {
     use sqlx::Connection as _;
     let mut connection = crate::observability::acquire_writer(
         pool,
@@ -460,6 +460,25 @@ async fn read_huddle_channel_authority(
     )
     .await?;
     let mut tx = connection.begin_with(HUDDLE_AUTHORITY_BEGIN).await?;
+    let mut reads = Vec::with_capacity(N);
+    for (parent, keys) in subjects {
+        reads.push(
+            read_huddle_channel_authority(&mut tx, community_id, huddle, parent, keys).await?,
+        );
+    }
+    tx.rollback().await?;
+    reads
+        .try_into()
+        .map_err(|_| DbError::InvalidData("huddle authority subject count".into()))
+}
+
+async fn read_huddle_channel_authority(
+    conn: &mut PgConnection,
+    community_id: CommunityId,
+    huddle: Uuid,
+    parent: Uuid,
+    keys: &[&[u8]],
+) -> Result<HuddleChannelAuthority> {
     let mut ids = vec![huddle];
     if parent != huddle {
         ids.push(parent);
@@ -468,10 +487,10 @@ async fn read_huddle_channel_authority(
     let mut linked = true;
     let mut roles = Vec::new();
     for id in ids {
-        let channel = get_channel_tx(&mut tx, community_id, id).await?;
+        let channel = get_channel_tx(conn, community_id, id).await?;
         if id != huddle {
             linked = crate::event::huddle_started_link_exists_on(
-                &mut tx,
+                conn,
                 community_id,
                 parent,
                 huddle,
@@ -480,7 +499,7 @@ async fn read_huddle_channel_authority(
             .await?;
         }
         for key in keys {
-            let role = get_active_role_tx(&mut tx, community_id, id, key).await?;
+            let role = get_active_role_tx(conn, community_id, id, key).await?;
             roles.push((id, key.to_vec(), role));
         }
         channels.push(channel);
@@ -491,11 +510,9 @@ async fn read_huddle_channel_authority(
     let mut restrictions = Vec::with_capacity(keys.len());
     let mut relay_members = Vec::with_capacity(keys.len());
     for key in keys {
-        restrictions
-            .push(crate::moderation::restriction_state_on(&mut tx, community_id, key).await?);
+        restrictions.push(crate::moderation::restriction_state_on(conn, community_id, key).await?);
         relay_members.push(
-            crate::relay_members::is_relay_member_on(&mut tx, community_id, &hex::encode(key))
-                .await?,
+            crate::relay_members::is_relay_member_on(conn, community_id, &hex::encode(key)).await?,
         );
     }
     let agent_owner = match keys.first() {
@@ -504,12 +521,11 @@ async fn read_huddle_channel_authority(
         )
         .bind(community_id.as_uuid())
         .bind(*agent)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(conn)
         .await?
         .flatten(),
         None => None,
     };
-    tx.rollback().await?;
     Ok(HuddleChannelAuthority {
         channels,
         linked,
@@ -3343,7 +3359,24 @@ impl Db {
         keys: &[&[u8]],
     ) -> Result<HuddleChannelAuthority> {
         let (community_id, huddle) = scope.channel_key()?;
-        read_huddle_channel_authority(&self.pool, community_id, huddle, parent, keys).await
+        let [authority] =
+            read_huddle_channel_authorities(&self.pool, community_id, huddle, [(parent, keys)])
+                .await?;
+        Ok(authority)
+    }
+
+    /// Read several huddle seats' channel facts from one snapshot, so that
+    /// a decision needing all of them never pairs two committed states.
+    ///
+    /// Scope: [`Scope::Channel`] of the huddle shared by the seats.
+    #[datastore_span(name = "huddle_channel_authorities", system = "postgresql")]
+    pub async fn huddle_channel_authorities<const N: usize>(
+        &self,
+        scope: Scope,
+        subjects: [(Uuid, &[&[u8]]); N],
+    ) -> Result<[HuddleChannelAuthority; N]> {
+        let (community_id, huddle) = scope.channel_key()?;
+        read_huddle_channel_authorities(&self.pool, community_id, huddle, subjects).await
     }
 }
 
@@ -3362,6 +3395,81 @@ mod postgres_tests {
         PgPool::connect(&crate::test_support::database_url())
             .await
             .expect("connect to test DB")
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn huddle_channel_authorities_share_one_snapshot() {
+        let pool = setup_pool().await;
+        let community = CommunityId::from_uuid(make_test_community(&pool).await);
+        let huddle = create_test_channel(
+            &pool,
+            *community.as_uuid(),
+            "original name",
+            ChannelType::Stream,
+            ChannelVisibility::Private,
+            None,
+            &random_pubkey(),
+            None,
+        )
+        .await
+        .unwrap()
+        .id;
+        let db = crate::Db::from_pool(pool.clone());
+        let scope = Scope::Channel(community, huddle);
+        // The independent reads are a control for the test. A display-name
+        // change should be visible only to reads started after the write.
+        for (joint, before, after) in [
+            (false, "original name", "updated name"),
+            (true, "updated name", "final name"),
+        ] {
+            let (arrived, release) = huddle_read_hook::arm(community);
+            let reader = db.clone();
+            let scope = scope.clone();
+            let read = tokio::spawn(async move {
+                let first = random_pubkey();
+                let second = random_pubkey();
+                if joint {
+                    reader
+                        .huddle_channel_authorities(
+                            scope,
+                            [
+                                (huddle, &[first.as_slice()]),
+                                (huddle, &[second.as_slice()]),
+                            ],
+                        )
+                        .await
+                } else {
+                    let first = reader
+                        .huddle_channel_authority(scope.clone(), huddle, &[first.as_slice()])
+                        .await?;
+                    let second = reader
+                        .huddle_channel_authority(scope, huddle, &[second.as_slice()])
+                        .await?;
+                    Ok([first, second])
+                }
+            });
+            tokio::time::timeout(std::time::Duration::from_secs(5), arrived)
+                .await
+                .expect("first subject was not read")
+                .unwrap();
+            sqlx::query("UPDATE channels SET name = $1 WHERE community_id = $2 AND id = $3")
+                .bind(after)
+                .bind(community.as_uuid())
+                .bind(huddle)
+                .execute(&pool)
+                .await
+                .unwrap();
+            release.notify_one();
+
+            let [first, second] = read.await.unwrap().unwrap();
+            assert_eq!(first.channels[0].name, before);
+            assert_eq!(
+                second.channels[0].name,
+                if joint { before } else { after },
+                "only the joint read should retain the first subject's snapshot"
+            );
+        }
     }
 
     /// An atomic change that moves a key's role from the huddle to its parent

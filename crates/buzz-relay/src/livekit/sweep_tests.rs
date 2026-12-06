@@ -1351,6 +1351,199 @@ async fn sweep_requires_exact_main_dependencies_and_owner_fi_authority() {
     let _ = mock.server.await;
 }
 
+/// A side microphone raise needs one committed state that authorizes both
+/// the holder and the exact agent. One commit lifts the owner's timeout and
+/// bans the agent, so the state before it mutes the owner and the state after
+/// it denies the agent: reading the agent before the commit and the holder
+/// after it must not restore the owner's microphone.
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn side_raise_reads_holder_and_agent_from_one_snapshot() {
+    let fixture = crate::api::bridge::postgres_tests::bridge_handler_test_state()
+        .await
+        .unwrap();
+    let mut state = (*fixture).clone();
+    Arc::make_mut(&mut state.config).require_relay_membership = false;
+    let mock = Mock::configured(super::test_support::TestConfig {
+        lease: std::time::Duration::from_secs(120),
+        ..Default::default()
+    })
+    .await;
+    state.livekit = Arc::new(mock.control.clone().into());
+    let host = format!("side-raise-{}.local", Uuid::new_v4());
+    let community = state
+        .db
+        .ensure_configured_community(buzz_db::Scope::Fleet, &host)
+        .await
+        .unwrap()
+        .id;
+    let home = buzz_db::Scope::Home(community);
+    let owner_key = Keys::generate();
+    let agent_key = Keys::generate();
+    let (owner_bytes, agent_bytes) = (
+        owner_key.public_key().to_bytes(),
+        agent_key.public_key().to_bytes(),
+    );
+    for key in [&owner_bytes, &agent_bytes] {
+        state.db.ensure_user(home.clone(), key).await.unwrap();
+    }
+    assert!(state
+        .db
+        .set_agent_owner(home.clone(), &agent_bytes, &owner_bytes)
+        .await
+        .unwrap());
+    let huddle = state
+        .db
+        .create_channel(
+            home.clone(),
+            "side-raise",
+            buzz_db::channel::ChannelType::Stream,
+            buzz_db::channel::ChannelVisibility::Private,
+            None,
+            &owner_bytes,
+            None,
+        )
+        .await
+        .unwrap()
+        .id;
+    state
+        .db
+        .add_member(
+            buzz_db::Scope::Channel(community, huddle),
+            &agent_bytes,
+            buzz_db::channel::MemberRole::Member,
+            Some(&owner_bytes),
+        )
+        .await
+        .unwrap();
+    state
+        .db
+        .timeout_community_member(
+            home.clone(),
+            &owner_bytes,
+            &agent_bytes,
+            chrono::Utc::now() + chrono::Duration::minutes(5),
+            None,
+        )
+        .await
+        .unwrap();
+    let deadline = (chrono::Utc::now().timestamp() + 120) as u64;
+    let owner = Party {
+        key: Key::from_bytes(owner_bytes),
+        admission: 1,
+        community: community.as_uuid().as_u128(),
+        owner: None,
+        authorized: true,
+        timed_out: false,
+    };
+    let agent = Party {
+        key: Key::from_bytes(agent_bytes),
+        admission: 2,
+        owner: Some(owner.key),
+        ..owner
+    };
+    let main = Room::Main {
+        community: owner.community,
+        huddle: huddle.as_u128(),
+    };
+    let side = Room::Side {
+        community: owner.community,
+        huddle: huddle.as_u128(),
+        agent,
+    };
+    let main_name = format!("buzz-http-test:{}:{huddle}", community.as_uuid());
+    let side_name = format!(
+        "{main_name}:agent:{}",
+        buzz_huddle_gate::identity(agent.key, agent.admission)
+    );
+    let mic = vec![TrackSource::Microphone as i32];
+    let owner_main = participant(&mock, &owner, &main, huddle, vec![], true, deadline);
+    let agent_main = participant(&mock, &agent, &main, huddle, mic.clone(), false, deadline);
+    let agent_side = participant(&mock, &agent, &side, huddle, vec![], true, deadline);
+    // The owner's side microphone, disabled by the timeout.
+    let mut owner_side = participant(&mock, &owner, &side, huddle, vec![], false, deadline);
+    owner_side
+        .attributes
+        .insert(super::presence::TIMEOUT_MIC.into(), "1".into());
+    let parsed = buzz_huddle_gate::parse_room("buzz-http-test", &side_name);
+
+    // The sweep judges every main seat before any side seat, so a commit can
+    // land between the agent's read and the holder's.
+    let mut mains = HashMap::new();
+    for info in [&owner_main, &agent_main] {
+        let seat = super::sweep::main_seat(&state, owner.community, huddle.as_u128(), info)
+            .await
+            .unwrap()
+            .expect("both main seats are authorized before the commit");
+        mains.insert((main_name.clone(), info.identity.clone()), seat);
+    }
+    let mut tx = state.db.pool().begin().await.unwrap();
+    sqlx::query(
+        "UPDATE community_bans SET muted_until = NULL WHERE community_id = $1 AND pubkey = $2",
+    )
+    .bind(community.as_uuid())
+    .bind(owner_bytes.to_vec())
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO community_bans (community_id, pubkey, banned, actor_pubkey) \
+         VALUES ($1, $2, true, $3)",
+    )
+    .bind(community.as_uuid())
+    .bind(agent_bytes.to_vec())
+    .bind(owner_bytes.to_vec())
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    let verdict = mock
+        .control
+        .side_decision(&state, &parsed, &owner_side, &mains)
+        .await
+        .unwrap();
+    assert!(
+        verdict.as_ref().is_none_or(|(holder, room)| {
+            super::presence::timeout_update(&owner_side, holder, room)
+                .is_none_or(|update| !update.permission.is_some_and(|p| p.can_publish))
+        }),
+        "side microphone restored by holder and agent reads no single snapshot authorizes"
+    );
+
+    // Control: once the agent is authorized again, the pair is jointly
+    // authorized, and the sweep restores only the owner's side microphone.
+    sqlx::query("DELETE FROM community_bans WHERE community_id = $1 AND pubkey = $2")
+        .bind(community.as_uuid())
+        .bind(agent_bytes.to_vec())
+        .execute(state.db.pool())
+        .await
+        .unwrap();
+    *mock.rooms.lock().unwrap() = HashMap::from([
+        (main_name.clone(), vec![owner_main, agent_main]),
+        (
+            side_name.clone(),
+            vec![owner_side.clone(), agent_side.clone()],
+        ),
+    ]);
+    mock.control.sweep(&state).await.unwrap();
+    {
+        let rooms = mock.rooms.lock().unwrap();
+        let restored = &rooms[&side_name][0];
+        assert_eq!(restored.identity, owner_side.identity);
+        let permission = restored.permission.as_ref().unwrap();
+        assert!(permission.can_publish);
+        assert_eq!(permission.can_publish_sources, mic);
+        assert!(!permission.can_subscribe);
+        assert!(!restored
+            .attributes
+            .contains_key(super::presence::TIMEOUT_MIC));
+        assert_eq!(rooms[&side_name][1], agent_side);
+    }
+    assert!(removals(&mock).is_empty());
+    mock.server.abort();
+    let _ = mock.server.await;
+}
+
 /// A restore needs one committed state that allows it. Moving from (no
 /// timeout, no posting role) to (timeout, posting role) never allows a
 /// microphone, so presence must not pair the first state's restriction with
