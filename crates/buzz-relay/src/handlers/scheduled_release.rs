@@ -80,19 +80,18 @@ pub(crate) struct Release<'a> {
     /// Stored NIP-FI admission metadata for release-time disconnect re-checking
     /// (protects communities that aborted deletion back to `active`).
     pub due_nip_fi: Option<DueNipFi<'a>>,
-    /// Its `sent` status.
-    pub status: &'a Event,
-    /// The end time to record, seconds.
+    /// Fallback end time (seconds) when `clock` is `None`.
     pub now: i64,
-    /// Latest timestamp at which this schedule may still release
-    /// (`not_before + RELEASE_WINDOW`).
-    pub max_release_at: i64,
-    /// Optional clock sampled inside the commit transaction after acquiring the
-    /// DB connection so pool/Redis waits cannot release past `max_release_at`.
+    /// Optional clock sampled inside the commit transaction AFTER acquiring
+    /// all blocking locks (message insert, channel TTL/row lock, NIP-FI shared
+    /// locks, and schedule row lock) so lock waits cannot release past
+    /// `not_before + RELEASE_WINDOW` and `status.created_at == ended_at`.
     pub clock: Option<&'a (dyn Fn() -> i64 + Sync)>,
-    /// Set when the commit-time window check aborted the release so the caller
+    /// Set when the post-lock window check aborted the release so the caller
     /// ends the schedule as `missed`.
     pub window_expired: AtomicBool,
+    /// The signed `sent` status event committed atomically by [`store`].
+    pub committed_status: std::sync::Mutex<Option<Event>>,
 }
 
 /// Outcome of [`store`].
@@ -136,16 +135,11 @@ pub(crate) async fn store(
         ))
         .await
         .map_err(internal)?;
-    // Re-check the NIP-SL release window after acquiring the DB connection so
-    // pool, Redis, or membership waits never commit a release past
-    // `not_before + RELEASE_WINDOW`.
-    let commit_now = release.clock.map_or(release.now, |c| c());
-    if commit_now > release.max_release_at {
-        release.window_expired.store(true, Ordering::Relaxed);
-        return Ok(StoreOutcome::AlreadyEnded);
-    }
-    // The message goes first, so that a release takes the channel's rows
-    // before the schedule's, as a channel deletion that cancels schedules does.
+    // The message goes first, followed immediately by any staged ephemeral
+    // channel TTL refresh (which takes the shared TTL advisory lock and the
+    // `channels` row lock) BEFORE locking `scheduled_sends`. That matches
+    // `soft_delete_channel_capturing_members`'s lock order (`channels` row
+    // before `scheduled_sends`) and prevents deadlocks on TTL channels.
     let (stored, inserted, snapshots) = match dm {
         Some(dm) => super::side_effects::persist_dm_message_in_transaction(
             &mut tx,
@@ -169,22 +163,34 @@ pub(crate) async fn store(
             (stored, inserted, Vec::new())
         }
     };
-    // `commit_now <= release.max_release_at` has already verified the live clock
-    // is inside the release window; pass `release.now` (which equals
-    // `release.status.created_at`) so `ended_at` is never later than the signed
-    // `sent` status timestamp.
+    tx.flush_channel_ttl_refreshes().await.map_err(internal)?;
+
+    // Sample `commit_now` and sign the `sent` status INSIDE
+    // `mark_schedule_sent_in_transaction`, after every blocking lock (message
+    // insert, channel TTL/row lock, NIP-FI shared locks, and schedule row lock)
+    // has been acquired. That ensures lock waits cannot commit past
+    // `not_before + RELEASE_WINDOW` and `status.created_at == ended_at`.
     match buzz_db::scheduled_send::mark_schedule_sent_in_transaction(
         &mut tx,
         &release.schedule,
         release.due_nip_fi,
-        release.status,
-        release.now,
         RELEASE_WINDOW,
+        || {
+            let commit_now = release.clock.map_or(release.now, |c| c());
+            let sent = status(
+                state,
+                &release.schedule,
+                Outcome::Sent(&message.id),
+                commit_now,
+            )
+            .map_err(DbError::InvalidData)?;
+            Ok((commit_now, sent))
+        },
     )
     .await
     .map_err(internal)?
     {
-        MarkSentOutcome::Sent => {
+        MarkSentOutcome::Sent(sent) => {
             let media_mode = state.config.media_read_mode;
             let pub_hashes =
                 super::media_access::publication_hashes_for_release(tenant, state, message);
@@ -203,6 +209,10 @@ pub(crate) async fn store(
                 }
             }
             tx.commit().await.map_err(internal)?;
+            *release
+                .committed_status
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(*sent);
             if media_mode == MediaReadMode::Shadow
                 && !pub_hashes.is_empty()
                 && state
@@ -219,6 +229,10 @@ pub(crate) async fn store(
                 .increment(1);
             }
             Ok(StoreOutcome::Stored(Box::new(stored), inserted, snapshots))
+        }
+        MarkSentOutcome::WindowExpired => {
+            release.window_expired.store(true, Ordering::Relaxed);
+            Ok(StoreOutcome::AlreadyEnded)
         }
         MarkSentOutcome::AlreadyEnded => Ok(StoreOutcome::AlreadyEnded),
         MarkSentOutcome::Disconnected => Ok(StoreOutcome::Disconnected),
@@ -584,10 +598,16 @@ struct ReleasePassResult {
 enum ReleaseOutcome {
     /// Completed (sent, failed, missed, cancelled, or skipped as already ended).
     Done,
-    /// Deferred with a `claimed_until` lease written to Postgres (e.g. rate
-    /// limit or transient ingest failure). Does not count as an unclaimed error.
-    DeferredClaimed,
-    /// Hit a transient error without setting `claimed_until`; leader backs off.
+    /// Author hit their per-minute message rate limit and `claimed_until` was
+    /// written. Normal user throttling; never triggers leader step-down.
+    DeferredRateLimited,
+    /// Deferred due to a pod/dependency error (e.g., broken Redis limiter or
+    /// transient DB/storage failure) even though `claimed_until` was written.
+    /// Counts toward `FAILED_PASS_STEP_DOWN_THRESHOLD` so a pod with a broken
+    /// local dependency yields leadership to a healthy standby.
+    DeferredDependencyError,
+    /// Hit a transient error without setting `claimed_until`; leader backs off
+    /// and counts toward step-down.
     UnclaimedError,
 }
 
@@ -662,8 +682,8 @@ async fn release_due_pass(
                     return;
                 }
                 match release_one(state, due, clock).await {
-                    ReleaseOutcome::Done | ReleaseOutcome::DeferredClaimed => {}
-                    ReleaseOutcome::UnclaimedError => {
+                    ReleaseOutcome::Done | ReleaseOutcome::DeferredRateLimited => {}
+                    ReleaseOutcome::DeferredDependencyError | ReleaseOutcome::UnclaimedError => {
                         unclaimed_err_ref.store(true, Ordering::Relaxed);
                     }
                 }
@@ -840,9 +860,27 @@ impl From<String> for ReleaseDeferral {
     }
 }
 
-/// Attempt to release `due` and classify the outcome so rate-limit / claimed
-/// deferrals do not pollute leader backoff while unclaimed DB errors retry
-/// promptly via `failed_pass_pause`.
+/// Compute the `claimed_until` backoff deadline for a deferred release.
+///
+/// For `RateLimited(reset_in_secs)`, holds until `now + max(reset_in_secs, 1)`
+/// (capped at the end of the release window) so a rate limit resetting within
+/// seconds near the end of the window is not skipped by the 120s backoff floor.
+fn deferral_held_until(not_before: i64, now: i64, deferral: &ReleaseDeferral) -> i64 {
+    let retry_in = match deferral {
+        ReleaseDeferral::RateLimited(reset_in_secs) => i64::try_from(*reset_in_secs)
+            .unwrap_or(*RETRY_SECS.end())
+            .max(1),
+        ReleaseDeferral::Other(_) => {
+            (now - not_before).clamp(*RETRY_SECS.start(), *RETRY_SECS.end())
+        }
+    };
+    now.saturating_add(retry_in)
+        .min(not_before.saturating_add(RELEASE_WINDOW + 1))
+}
+
+/// Attempt to release `due` and classify the outcome so user rate-limit
+/// deferrals do not trigger leader step-down while dependency errors
+/// (`ReleaseDeferral::Other` or failed backoff claims) count toward step-down.
 async fn release_one(
     state: &Arc<AppState>,
     due: &DueSchedule,
@@ -861,31 +899,29 @@ async fn release_one(
                 schedule_id: &due.schedule_id,
                 generation: due.generation,
             };
-            let retry_in = (now - due.not_before).clamp(*RETRY_SECS.start(), *RETRY_SECS.end());
-            let held_until = (now + retry_in).min(due.not_before + RELEASE_WINDOW + 1);
+            let held_until = deferral_held_until(due.not_before, now, &deferral);
             match state
                 .db
                 .claim_schedule(due.community_id, &schedule, now, held_until)
                 .await
             {
-                Ok(_) => {
-                    match deferral {
-                        ReleaseDeferral::RateLimited(reset_in_secs) => {
-                            debug!(
-                                community = %due.community_id,
-                                reset_in_secs,
-                                "scheduled send rate-limited; deferred until {held_until}"
-                            );
-                        }
-                        ReleaseDeferral::Other(reason) => {
-                            warn!(
-                                community = %due.community_id,
-                                "scheduled send deferred until {held_until}: {reason}"
-                            );
-                        }
+                Ok(_) => match deferral {
+                    ReleaseDeferral::RateLimited(reset_in_secs) => {
+                        debug!(
+                            community = %due.community_id,
+                            reset_in_secs,
+                            "scheduled send rate-limited; deferred until {held_until}"
+                        );
+                        ReleaseOutcome::DeferredRateLimited
                     }
-                    ReleaseOutcome::DeferredClaimed
-                }
+                    ReleaseDeferral::Other(reason) => {
+                        warn!(
+                            community = %due.community_id,
+                            "scheduled send deferred until {held_until}: {reason}"
+                        );
+                        ReleaseOutcome::DeferredDependencyError
+                    }
+                },
                 Err(claim_err) => {
                     warn!(
                         community = %due.community_id,
@@ -1019,13 +1055,22 @@ async fn release_with_clock(
         }
     }
     if state.config.require_relay_membership {
+        // Mirror live-post relay-membership semantics: only honor owner
+        // membership fallback when the send was admitted under a NIP-FI
+        // assertion (which carries a verified `nostr_owner_pubkey` for agents)
+        // or when `allow_nip_oa_auth` is enabled on the relay.
+        let membership_owner = if due.issuer.is_some() || state.config.allow_nip_oa_auth {
+            due_owner_pk
+        } else {
+            None
+        };
         let decision = crate::api::relay_members::check_relay_membership_authoritative(
             state,
             community,
             &due.author,
             None,
             None,
-            due_owner_pk,
+            membership_owner,
         )
         .await?;
         if decision == crate::api::relay_members::MembershipDecision::Denied {
@@ -1107,20 +1152,25 @@ async fn release_with_clock(
         return Ok(end_unsent(state, &tenant, &schedule, None, release_now).await?);
     }
 
-    let sent = status(state, &schedule, Outcome::Sent(&message.id), release_now)?;
     let release = Release {
         schedule,
         due_nip_fi,
-        status: &sent,
         now: release_now,
-        max_release_at,
         clock: Some(clock),
         window_expired: AtomicBool::new(false),
+        committed_status: std::sync::Mutex::new(None),
     };
     match super::ingest::release_scheduled_message(state, &tenant, message.clone(), &release).await
     {
         Ok(result) if result.accepted => {
-            deliver(&tenant, state, &sent).await;
+            let sent = release
+                .committed_status
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            if let Some(sent) = sent {
+                deliver(&tenant, state, &sent).await;
+            }
             count("sent");
             Ok(())
         }
@@ -1354,5 +1404,31 @@ mod tests {
         // Reset returns to full sweep (leadership re-election / retention pass).
         wm.reset();
         assert_eq!(wm.after_recorded(), None);
+    }
+
+    #[test]
+    fn rate_limit_deferral_uses_reset_in_secs_within_window() {
+        let t = 1_900_000_000i64;
+        // At T+810 with reset in 10s, must retry at T+820 instead of skipping
+        // past T+900 via the 120s generic backoff.
+        assert_eq!(
+            deferral_held_until(t, t + 810, &ReleaseDeferral::RateLimited(10)),
+            t + 820
+        );
+        // Zero reset clamps to +1s to avoid hot spinning.
+        assert_eq!(
+            deferral_held_until(t, t + 810, &ReleaseDeferral::RateLimited(0)),
+            t + 811
+        );
+        // Reset beyond the window caps at T + RELEASE_WINDOW + 1.
+        assert_eq!(
+            deferral_held_until(t, t + 810, &ReleaseDeferral::RateLimited(600)),
+            t + RELEASE_WINDOW + 1
+        );
+        // Non-rate-limit deferrals keep elapsed-time backoff within RETRY_SECS.
+        assert_eq!(
+            deferral_held_until(t, t + 30, &ReleaseDeferral::Other("blip".into())),
+            t + 60
+        );
     }
 }

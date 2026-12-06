@@ -319,29 +319,15 @@ async fn a_change_and_a_release_cannot_both_win() {
         .claim_schedule(b.f.tenant.community(), &sched, race_due + 10, race_due + 20)
         .await
         .unwrap());
-    let mk_status = |ts: i64| {
-        super::scheduled_send::status_event(
-            &b.f.state.relay_keypair,
-            &b.author.public_key(),
-            &race_addr,
-            1,
-            super::scheduled_send::Outcome::Sent(&race_msg.id),
-            ts as u64,
-            super::scheduled_send::STATUS_RETENTION,
-        )
-        .unwrap()
-    };
-    let (st_a, st_b) = (mk_status(race_due + 10), mk_status(race_due + 11));
-    let mk_rel = |st, ts| super::scheduled_release::Release {
+    let mk_rel = |ts| super::scheduled_release::Release {
         schedule: sched,
         due_nip_fi: None,
-        status: st,
         now: ts,
-        max_release_at: race_due + super::scheduled_send::RELEASE_WINDOW,
         clock: None,
         window_expired: std::sync::atomic::AtomicBool::new(false),
+        committed_status: std::sync::Mutex::new(None),
     };
-    let (rel_a, rel_b) = (mk_rel(&st_a, race_due + 10), mk_rel(&st_b, race_due + 11));
+    let (rel_a, rel_b) = (mk_rel(race_due + 10), mk_rel(race_due + 11));
     let (res_a, res_b) = tokio::join!(
         super::ingest::release_scheduled_message(&b.f.state, &b.f.tenant, race_msg.clone(), &rel_a),
         super::ingest::release_scheduled_message(&b.f.state, &b.f.tenant, race_msg.clone(), &rel_b),
@@ -714,7 +700,10 @@ async fn release_denies_removed_relay_member_owner_and_non_allowlisted_author() 
     );
     assert!(stored(&b, &[&msg1]).await.is_empty());
 
-    // Case 2: agent whose stored owner is removed from `relay_members` before release.
+    // Case 2a: `allow_nip_oa_auth = false` — direct-member agent linked to
+    // member owner `O`; once the agent is removed from `relay_members`,
+    // release MUST refuse with `failed:not_permitted` even while `O` remains
+    // a relay member (matching live-post enforcement).
     let owner = Keys::generate();
     let owner_hex = owner.public_key().to_hex();
     let agent = b.author.public_key().to_bytes();
@@ -752,6 +741,58 @@ async fn release_denies_removed_relay_member_owner_and_non_allowlisted_author() 
             )
             .await
             .expect("add owner relay member");
+    let _ =
+        b.f.state
+            .db
+            .add_relay_member(
+                buzz_db::Scope::Home(community),
+                &author_hex,
+                "member",
+                None,
+                &relay_keys,
+            )
+            .await
+            .expect("re-add agent direct relay member");
+    let msg2a = note(
+        &b,
+        b.channel,
+        due + 30,
+        "direct agent removed while allow_nip_oa_auth=false",
+        &[],
+    );
+    let addr2a = schedule(&b, &msg2a).await;
+    let _ =
+        b.f.state
+            .db
+            .remove_relay_member(buzz_db::Scope::Home(community), &author_hex, &relay_keys)
+            .await
+            .expect("remove agent direct relay member");
+    assert!(!b.f.state.config.allow_nip_oa_auth);
+    pass(&b.f.state, due + 30).await;
+    assert_eq!(
+        outcome(&b, &addr2a).await,
+        Some("failed:not_permitted".to_string()),
+        "removed direct-member agent must not inherit owner membership when allow_nip_oa_auth=false"
+    );
+    assert!(stored(&b, &[&msg2a]).await.is_empty());
+
+    // Case 2b: `allow_nip_oa_auth = true` — non-member agent linked to member
+    // owner `O` releases while `O` is a member, and fails once `O` is removed.
+    let state_nip_oa = with_config(&b.f.state, |cfg| {
+        cfg.allow_nip_oa_auth = true;
+    });
+    let msg2_ok = note(
+        &b,
+        b.channel,
+        due + 45,
+        "owner active under allow_nip_oa_auth",
+        &[],
+    );
+    let addr2_ok = schedule(&b, &msg2_ok).await;
+    pass(&state_nip_oa, due + 45).await;
+    assert_eq!(outcome(&b, &addr2_ok).await, sent(&msg2_ok));
+    assert_eq!(stored(&b, &[&msg2_ok]).await, vec![msg2_ok.id.to_hex()]);
+
     let msg2 = note(&b, b.channel, due + 60, "owner removed from relay", &[]);
     let addr2 = schedule(&b, &msg2).await;
     let _ =
@@ -760,7 +801,7 @@ async fn release_denies_removed_relay_member_owner_and_non_allowlisted_author() 
             .remove_relay_member(buzz_db::Scope::Home(community), &owner_hex, &relay_keys)
             .await
             .expect("remove owner relay member");
-    pass(&b.f.state, due + 60).await;
+    pass(&state_nip_oa, due + 60).await;
     assert_eq!(
         outcome(&b, &addr2).await,
         Some("failed:not_permitted".to_string())

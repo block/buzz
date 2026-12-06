@@ -718,10 +718,11 @@ VerifyCommandJwt(token, request_method, request_path, request_body_pubkey):
 ```
 
 Any failure during `VerifyCommandJwt` is fail-closed: no sessions are closed
-and the relay returns the appropriate error. Only an unknown shared-storage
-outcome (described below) can leave deny-set state behind without closing
-sessions; once step 7 succeeds, live sessions are closed immediately even if
-recording a deferred-action disconnect later fails `503` (see Deferred actions).
+and the relay returns the appropriate error. Step 7 atomically records the
+`(iss, jti)` replay claim together with the durable disconnect record in shared
+storage before closing any sessions, so a `503` at step 7 closes nothing (see
+Deferred actions). Only an unknown shared-storage outcome (described below) can
+leave disconnect state behind without closing sessions.
 
 ### Request
 
@@ -740,13 +741,12 @@ mutation (step 7), simultaneously reserves the `(iss, jti)` replay identity and
 inserts the deny entry — both or neither.  A capacity failure at that step rejects
 `503`; neither the jti nor the deny entry is recorded, and the caller may safely
 retry the same signed command.  A relay that keeps the deny set in shared storage and cannot learn whether its write applied MUST reject `503` `authorization_unavailable` and close no sessions. The `jti` and deny entry may already be recorded, so the caller retries with a freshly signed command (new `jti`), not the same one.
-After step 7 succeeds, the relay MUST close every live connection
+After step 7 succeeds (having already persisted the durable disconnect record
+required by "Deferred actions"), the relay MUST close every live connection
 registered under the command's issuer (`claims.iss`) whose proven key equals
 `CommandResult.target_pubkey` or whose recorded owner equals
 `CommandResult.target_pubkey`, and whose admitting assertion falls in the
 close scope (see Deny scope), whether or not admission has completed.
-A relay that supports deferred actions MUST then record the disconnect in
-durable storage as specified by "Deferred actions" before answering `200`.
 Disconnect cancellation is terminal: a cancelled in-progress connection MUST NOT
 be subsequently admitted.  This close scan matches the deny
 entry's `target_pubkey` against each connection's proven key and recorded

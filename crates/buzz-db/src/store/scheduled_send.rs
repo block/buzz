@@ -58,7 +58,7 @@ pub enum NipFiAdmissionTime {
 /// Checked inside the acceptance transaction against durable disconnect records
 /// and stored on `scheduled_sends` so the background disconnect sweep cancels
 /// matching pending sends and release-time enforcement re-checks disconnect
-/// records (serialized against `record_nip_fi_disconnect`) before any send can
+/// records (serialized against [`Db::claim_nip_fi_disconnect`]) before any send can
 /// execute (NIP-FI §Deferred actions).
 #[derive(Clone, Copy, Debug)]
 pub struct NipFiAdmissionContext<'a> {
@@ -76,12 +76,16 @@ pub struct NipFiAdmissionContext<'a> {
 }
 
 /// Outcome of [`mark_schedule_sent_in_transaction`].
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum MarkSentOutcome {
     /// Schedule transitioned `pending` -> `sent`, instruction erased, status stored.
-    Sent,
+    /// Carries the signed `sent` status committed at the post-lock clock instant.
+    Sent(Box<Event>),
     /// Schedule was no longer `pending` at `generation` (cancelled, replaced, or sent).
     AlreadyEnded,
+    /// Post-lock clock exceeded `not_before + release_window`; caller must roll
+    /// back and end the schedule as `missed`.
+    WindowExpired,
     /// Schedule's NIP-FI admission is fenced by a durable disconnect record
     /// (for example, committed while its community was write-fenced before
     /// aborting back to `active`). Caller must roll back and cancel as `disconnected`.
@@ -1011,20 +1015,28 @@ pub async fn cancel_schedules_in_transaction(
 ///
 /// If `due_nip_fi` is present, acquires shared per-`(issuer, target)` advisory
 /// locks and re-checks `nip_fi_disconnects` inside the same transaction,
-/// serializing against [`Db::record_nip_fi_disconnect`] so no release can
+/// serializing against [`Db::claim_nip_fi_disconnect`] so no release can
 /// commit after a disconnect answers `200` and no schedule in a community that
-/// later aborts deletion back to `active` can release. Also enforces
-/// `now <= not_before + release_window` in SQL. Returns
-/// [`MarkSentOutcome::AlreadyEnded`] or [`MarkSentOutcome::Disconnected`] when
+/// later aborts deletion back to `active` can release.
+///
+/// Locks the pending `scheduled_sends` row `FOR UPDATE` BEFORE invoking
+/// `sample_and_sign`, so the commit timestamp and signed `sent` status are
+/// sampled after every blocking lock wait (message insert, channel TTL/row
+/// lock, NIP-FI shared locks, and schedule row lock) and `status.created_at`
+/// always equals `ended_at`. Returns [`MarkSentOutcome::WindowExpired`] when
+/// the post-lock timestamp exceeds `not_before + release_window`, or
+/// [`MarkSentOutcome::AlreadyEnded`] / [`MarkSentOutcome::Disconnected`] when
 /// the caller must roll back.
-pub async fn mark_schedule_sent_in_transaction(
+pub async fn mark_schedule_sent_in_transaction<F>(
     tx: &mut CommunityTx,
     schedule: &PendingSchedule<'_>,
     due_nip_fi: Option<DueNipFi<'_>>,
-    status: &Event,
-    now: i64,
     release_window: i64,
-) -> Result<MarkSentOutcome> {
+    sample_and_sign: F,
+) -> Result<MarkSentOutcome>
+where
+    F: FnOnce() -> Result<(i64, Event)>,
+{
     if let Some(fi) = due_nip_fi {
         let author: [u8; 32] = schedule
             .author
@@ -1047,19 +1059,40 @@ pub async fn mark_schedule_sent_in_transaction(
             return Ok(MarkSentOutcome::Disconnected);
         }
     }
+    let not_before: Option<i64> = sqlx::query_scalar(
+        "SELECT not_before FROM scheduled_sends \
+         WHERE community_id = $1 AND author = $2 AND schedule_id = $3 \
+           AND state = 'pending' AND generation = $4 \
+         FOR UPDATE",
+    )
+    .bind(tx.community().as_uuid())
+    .bind(schedule.author)
+    .bind(schedule.schedule_id)
+    .bind(schedule.generation)
+    .fetch_optional(tx.conn())
+    .await?;
+    let Some(not_before) = not_before else {
+        return Ok(MarkSentOutcome::AlreadyEnded);
+    };
+
+    let (commit_now, status) = sample_and_sign()?;
+    if commit_now > not_before.saturating_add(release_window) {
+        return Ok(MarkSentOutcome::WindowExpired);
+    }
+
     if end_pending(
         tx,
         schedule,
         "sent",
         None,
-        status,
+        &status,
         false,
-        now,
+        commit_now,
         Some(release_window),
     )
     .await?
     {
-        Ok(MarkSentOutcome::Sent)
+        Ok(MarkSentOutcome::Sent(Box::new(status)))
     } else {
         Ok(MarkSentOutcome::AlreadyEnded)
     }

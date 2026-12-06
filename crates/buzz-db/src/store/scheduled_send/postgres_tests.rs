@@ -973,9 +973,12 @@ async fn nip_fi_disconnect_commits_past_fenced_community_and_release_rechecks_fe
     };
     let st = status_event(&Keys::generate(), &author, &s_fenced);
     assert_eq!(
-        mark_schedule_sent_in_transaction(&mut tx, &pending, Some(due_fi), &st, T, 300)
-            .await
-            .expect("mark sent recheck"),
+        mark_schedule_sent_in_transaction(&mut tx, &pending, Some(due_fi), 300, || Ok((
+            T,
+            st.clone()
+        )))
+        .await
+        .expect("mark sent recheck"),
         MarkSentOutcome::Disconnected,
         "fenced schedule must be refused as Disconnected after deletion abort"
     );
@@ -1187,9 +1190,11 @@ async fn concurrent_accept_and_disconnect_never_release_fenced_send() {
                 };
                 let st = status_event(&Keys::generate(), &racer, &sched);
                 assert_eq!(
-                    mark_schedule_sent_in_transaction(&mut tx, &pending, Some(due_fi), &st, T, 300)
-                        .await
-                        .expect("mark sent"),
+                    mark_schedule_sent_in_transaction(&mut tx, &pending, Some(due_fi), 300, || Ok(
+                        (T, st.clone())
+                    ))
+                    .await
+                    .expect("mark sent"),
                     MarkSentOutcome::Disconnected,
                     "racing stored send must never release after disconnect"
                 );
@@ -1302,17 +1307,13 @@ async fn concurrent_accept_and_disconnect_never_release_fenced_send() {
                 .await
                 .expect("late tx");
         assert_eq!(
-            mark_schedule_sent_in_transaction(
-                &mut late_tx,
-                &pending,
-                Some(due_fi),
-                &st_late,
+            mark_schedule_sent_in_transaction(&mut late_tx, &pending, Some(due_fi), 300, || Ok((
                 T + 301,
-                300,
-            )
+                st_late.clone()
+            )))
             .await
             .expect("late mark sent"),
-            MarkSentOutcome::AlreadyEnded,
+            MarkSentOutcome::WindowExpired,
             "release past not_before + release_window must not commit as sent"
         );
         drop(late_tx);
@@ -1323,12 +1324,14 @@ async fn concurrent_accept_and_disconnect_never_release_fenced_send() {
             f.db.begin_event_write_transaction(crate::WriteScope::Home(f.community))
                 .await
                 .expect("release tx");
-        assert_eq!(
-            mark_schedule_sent_in_transaction(&mut release_tx, &pending, Some(due_fi), &st, T, 300)
-                .await
-                .expect("mark sent"),
-            MarkSentOutcome::Sent
-        );
+        assert!(matches!(
+            mark_schedule_sent_in_transaction(&mut release_tx, &pending, Some(due_fi), 300, || {
+                Ok((T, st.clone()))
+            })
+            .await
+            .expect("mark sent"),
+            MarkSentOutcome::Sent(_)
+        ));
 
         let db_for_disc = f.db.clone();
         let iss_for_disc = ser_issuer.clone();

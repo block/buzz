@@ -160,6 +160,44 @@ async fn schedule_events_reach_only_their_author() {
         }
     }
 
+    // Mixed-kind `limit: 1` probe with a strictly newer hidden `kind:30360`
+    // instruction: pre-LIMIT SQL pushdown must exclude the foreign author-only
+    // row before `LIMIT 1`, so the outsider still receives the older visible
+    // public message instead of an empty page that would leak existence/time.
+    let newer_schedule = Uuid::new_v4().simple().to_string();
+    let newer_instruction =
+        nostr::EventBuilder::new(Kind::Custom(KIND_SCHEDULE_INSTRUCTION as u16), &word)
+            .tags([
+                Tag::parse(["d", &newer_schedule]).expect("d tag"),
+                Tag::parse(["not_before", "1900000000"]).expect("not_before tag"),
+                Tag::parse(["generation", "1"]).expect("generation tag"),
+            ])
+            .custom_created_at(nostr::Timestamp::from(
+                nostr::Timestamp::now().as_secs() + 60,
+            ))
+            .sign_with_keys(&author)
+            .expect("sign newer instruction");
+    f.state
+        .db
+        .insert_event(
+            buzz_db::Scope::Home(f.tenant.community()),
+            &newer_instruction,
+        )
+        .await
+        .expect("store newer instruction");
+    let mixed_limit_one =
+        json!({"kinds": [9, KIND_SCHEDULE_INSTRUCTION], "authors": [author_hex], "limit": 1});
+    assert_eq!(
+        req(&f, &outsider, mixed_limit_one.clone()).await,
+        vec![message.clone()],
+        "outsider REQ with limit:1 must return the older public message, not an empty page"
+    );
+    assert_eq!(
+        bridge_ids(bridge(&f, &outsider, "/query", json!([mixed_limit_one])).await),
+        vec![message.clone()],
+        "outsider /query with limit:1 must return the older public message, not an empty page"
+    );
+
     // Search finds the public message and neither schedule event, even for
     // their author.
     for (filter, expected) in [
