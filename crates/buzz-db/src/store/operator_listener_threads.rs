@@ -4,7 +4,7 @@ use chrono::{TimeDelta, Utc};
 use nostr::Event;
 use uuid::Uuid;
 
-use crate::{error::Result, AdmittedTx, CommunityId, Db};
+use crate::{error::Result, CommunityId, CommunityTx, Db};
 
 /// A watch must be renewed with fresh target consent within 30 days.
 pub const THREAD_WATCH_RETENTION: TimeDelta = TimeDelta::days(30);
@@ -169,7 +169,7 @@ impl Db {
 
 /// Enqueue only committed canonical replies, never root events or channel chatter.
 /// Called after thread metadata is persisted, in the event's admitted transaction.
-pub(crate) async fn enqueue_thread_replies(tx: &mut AdmittedTx, event: &Event) -> Result<u64> {
+pub(crate) async fn enqueue_thread_replies(tx: &mut CommunityTx, event: &Event) -> Result<u64> {
     let community = tx.community();
     let created = chrono::DateTime::from_timestamp(event.created_at.as_secs() as i64, 0).ok_or(
         crate::error::DbError::InvalidTimestamp(event.created_at.as_secs() as i64),
