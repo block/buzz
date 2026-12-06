@@ -140,11 +140,15 @@ async fn exercise(store: Arc<dyn Store>) {
     let create = "/v1/integrations";
     let mut config = serde_json::json!({"operation_id":Uuid::new_v4(),"revision":1,"source_agent":agent.public_key(),"delivery_mode":"channel_subscriptions","provider":"github","message_expr":"payload.message","secret":"example-test-secret"});
     let method = |path: &str| if path == create { "POST" } else { "PUT" };
-    let send = |app: Router, route: String, header: String, body: Vec<u8>| async move {
+    let send_to = |app: Router,
+                   route: String,
+                   host: &'static str,
+                   header: String,
+                   body: Vec<u8>| async move {
         let req = Request::builder()
             .method(method(&route))
             .uri(route)
-            .header("host", "gateway.example.org")
+            .header("host", host)
             .header(AUTHORIZATION, header)
             .body(Body::from(body))
             .unwrap();
@@ -156,6 +160,7 @@ async fn exercise(store: Arc<dyn Store>) {
             serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
         )
     };
+    let send = |app, route, header, body| send_to(app, route, "gateway.example.org", header, body);
     let auth = |key, path: &str, body: &[u8]| {
         super::super::tests::signed_header(
             key,
@@ -171,8 +176,7 @@ async fn exercise(store: Arc<dyn Store>) {
         operation_id: Uuid::new_v4(),
         integration_id: legacy_id,
         revision: 1,
-        mutation: Mutation::PutIntegration {
-            create: true,
+        mutation: Mutation::CreateIntegration {
             registration: None,
             provider: Provider::Github,
             config: IntegrationConfig::default(),
@@ -181,19 +185,21 @@ async fn exercise(store: Arc<dyn Store>) {
     };
     store.apply(legacy, chrono::Utc::now()).await.unwrap();
     let legacy_path = format!("/v1/integrations/{legacy_id}");
-    let mut edit_legacy = config.clone();
-    edit_legacy["revision"] = 2.into();
-    let edit_body = serde_json::to_vec(&edit_legacy).unwrap();
+    let edit = serde_json::json!({
+        "operation_id":Uuid::new_v4(), "revision":2, "message_expr":"payload.updated",
+        "message_data_expr":"payload", "channel_expr":"payload.channel", "group_key_expr":"payload.id",
+    });
+    let edit_body = serde_json::to_vec(&edit).unwrap();
     assert_eq!(
         send(
             first.clone(),
             legacy_path.clone(),
             auth(&owner, &legacy_path, &edit_body),
-            edit_body
+            edit_body.clone()
         )
         .await
         .0,
-        StatusCode::CONFLICT
+        StatusCode::NOT_FOUND
     );
     let mut no_secret = config.clone();
     no_secret.as_object_mut().unwrap().remove("secret");
@@ -296,35 +302,42 @@ async fn exercise(store: Arc<dyn Store>) {
         .1,
         created
     );
-    let mut different_mode = config.clone();
-    different_mode["operation_id"] = Uuid::new_v4().to_string().into();
-    different_mode["revision"] = 2.into();
-    different_mode["delivery_mode"] = "caller_selects_channel".into();
-    different_mode["channel_expr"] = "payload.channel_id".into();
-    let changed_body = serde_json::to_vec(&different_mode).unwrap();
-    let (status, refused) = send(
-        second.clone(),
-        path.clone(),
-        auth(&owner, &path, &changed_body),
-        changed_body,
-    )
-    .await;
-    assert_eq!(status, StatusCode::CONFLICT);
-    assert_eq!(refused["error"], "delivery_mode_immutable");
+    for (field, value) in [
+        ("provider", "pagerduty"),
+        ("community_host", "other.example.org"),
+        ("delivery_mode", "caller_selects_channel"),
+        ("group_key_action", "update_message"),
+        ("source_agent", &agent.public_key().to_hex()),
+        ("secret", "example-secret"),
+    ] {
+        let mut invalid = edit.clone();
+        invalid[field] = value.into();
+        let bytes = serde_json::to_vec(&invalid).unwrap();
+        let (status, refused) = send(
+            first.clone(),
+            path.clone(),
+            auth(&owner, &path, &bytes),
+            bytes,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{field}");
+        assert_eq!(refused["error"], "invalid_request");
+    }
+
     let other = format!("/v1/integrations/{}", Uuid::new_v4());
-    config["operation_id"] = Uuid::new_v4().to_string().into();
-    let body = serde_json::to_vec(&config).unwrap();
     assert_eq!(
         send(
             first.clone(),
             other.clone(),
-            auth(&owner, &other, &body),
-            body.clone()
+            auth(&owner, &other, &edit_body),
+            edit_body.clone()
         )
         .await
         .0,
         StatusCode::NOT_FOUND
     );
+    config["operation_id"] = Uuid::new_v4().to_string().into();
+    let body = serde_json::to_vec(&config).unwrap();
     let (status, duplicate) = send(
         first.clone(),
         create.into(),
@@ -334,20 +347,107 @@ async fn exercise(store: Arc<dyn Store>) {
     .await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(duplicate["error"], "registration_conflict");
-    config["revision"] = 2.into();
-    config.as_object_mut().unwrap().remove("secret");
-    config["message_expr"] = "payload.updated".into();
-    let body = serde_json::to_vec(&config).unwrap();
-    assert_eq!(
-        send(
-            first.clone(),
-            path.clone(),
-            auth(&owner, &path, &body),
-            body.clone()
-        )
+    let secret_path = format!("{path}/secret");
+    let secret_body = serde_json::to_vec(&serde_json::json!({
+        "operation_id":Uuid::new_v4(), "revision":3, "secret":"rotated-secret"
+    }))
+    .unwrap();
+    for (route, bytes) in [(&path, &edit_body), (&secret_path, &secret_body)] {
+        assert_eq!(
+            send(
+                first.clone(),
+                route.clone(),
+                auth(&stranger, route, bytes),
+                bytes.clone()
+            )
+            .await
+            .0,
+            StatusCode::FORBIDDEN
+        );
+        let header = super::super::tests::signed_header(
+            &owner,
+            "PUT",
+            &format!("https://other.example.org{route}"),
+            Some(bytes),
+        );
+        assert_eq!(
+            send_to(
+                first.clone(),
+                route.clone(),
+                "other.example.org",
+                header,
+                bytes.clone()
+            )
+            .await
+            .0,
+            StatusCode::NOT_FOUND
+        );
+    }
+    let initial_secret = store
+        .verifying_secrets(id, chrono::Utc::now())
         .await
-        .0,
-        StatusCode::OK
+        .unwrap();
+    let body = edit_body;
+    let (status, updated) = send(
+        first.clone(),
+        path.clone(),
+        auth(&owner, &path, &body),
+        body.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    for field in [
+        "channel_expr",
+        "message_expr",
+        "message_data_expr",
+        "group_key_expr",
+    ] {
+        assert_eq!(updated[field], edit[field]);
+    }
+    assert_eq!(
+        initial_secret,
+        store
+            .verifying_secrets(id, chrono::Utc::now())
+            .await
+            .unwrap()
+    );
+    let (status, rotated) = send(
+        first.clone(),
+        secret_path.clone(),
+        auth(&owner, &secret_path, &secret_body),
+        secret_body.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{rotated}");
+    assert_eq!(rotated["message_expr"], edit["message_expr"]);
+    assert!(!rotated.to_string().contains("rotated-secret"));
+    let current_secret = store
+        .verifying_secrets(id, chrono::Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(current_secret.len(), 1);
+    assert_ne!(current_secret[0].id, initial_secret[0].id);
+    for (route, bytes, result) in [
+        (&path, &body, updated),
+        (&secret_path, &secret_body, rotated),
+    ] {
+        assert_eq!(
+            send(
+                second.clone(),
+                route.clone(),
+                auth(&owner, route, bytes),
+                bytes.clone()
+            )
+            .await,
+            (StatusCode::OK, result)
+        );
+    }
+    assert_eq!(
+        current_secret,
+        store
+            .verifying_secrets(id, chrono::Utc::now())
+            .await
+            .unwrap()
     );
     profile.write().unwrap()[0] = profile_builder(&owner, &agent, "")
         .sign_with_keys(&agent)
@@ -373,7 +473,18 @@ async fn exercise(store: Arc<dyn Store>) {
         .0,
         StatusCode::FORBIDDEN
     );
-    assert_eq!(store.integration(id).await.unwrap().unwrap().revision, 2);
+    assert_eq!(
+        send(
+            second.clone(),
+            secret_path.clone(),
+            auth(&owner, &secret_path, &secret_body),
+            secret_body
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(store.integration(id).await.unwrap().unwrap().revision, 3);
 
     let management = |app: Router, key: &Keys, host: &str, method: &str, path: &str| {
         let proof = super::super::tests::signed_header(
@@ -481,8 +592,6 @@ async fn exercise(store: Arc<dyn Store>) {
         .0,
         StatusCode::NOT_FOUND
     );
-    config["operation_id"] = Uuid::new_v4().to_string().into();
-    let body = serde_json::to_vec(&config).unwrap();
     assert_eq!(
         send(second, path.clone(), auth(&owner, &path, &body), body)
             .await
@@ -576,14 +685,10 @@ impl Harness {
 
     async fn save(
         &self,
-        id: Option<Uuid>,
+        method: &str,
+        path: &str,
         body: &serde_json::Value,
     ) -> (StatusCode, serde_json::Value) {
-        let method = if id.is_some() { "PUT" } else { "POST" };
-        let path = id.map_or_else(
-            || "/v1/integrations".into(),
-            |id| format!("/v1/integrations/{id}"),
-        );
         let body = serde_json::to_vec(body).unwrap();
         let header = super::super::tests::signed_header(
             &self.owner,
@@ -619,7 +724,9 @@ impl Harness {
 #[tokio::test]
 async fn secret_can_be_added_after_creation_with_the_next_revision() {
     let h = Harness::new().await;
-    let (status, created) = h.save(None, &h.configure("pagerduty", 1)).await;
+    let (status, created) = h
+        .save("POST", "/v1/integrations", &h.configure("pagerduty", 1))
+        .await;
     let id = Uuid::parse_str(created["id"].as_str().unwrap()).unwrap();
     assert_eq!(status, StatusCode::OK, "{created}");
     assert_eq!(created["has_secret"], false);
@@ -636,9 +743,17 @@ async fn secret_can_be_added_after_creation_with_the_next_revision() {
         )
     );
 
-    let mut with_secret = h.configure("pagerduty", 2);
-    with_secret["secret"] = "provider-generated-secret".into();
-    let (status, updated) = h.save(Some(id), &with_secret).await;
+    let path = format!("/v1/integrations/{id}/secret");
+    let with_secret = serde_json::json!({
+        "operation_id": Uuid::new_v4(), "revision": 2, "secret": "provider-generated-secret"
+    });
+    let mut invalid = with_secret.clone();
+    invalid["message_expr"] = "payload.unexpected".into();
+    assert_eq!(
+        h.save("PUT", &path, &invalid).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    let (status, updated) = h.save("PUT", &path, &with_secret).await;
     assert_eq!(status, StatusCode::OK, "{updated}");
     assert_eq!(updated["has_secret"], true);
     assert_eq!(updated["revision"], 2);
@@ -658,7 +773,7 @@ async fn secret_can_be_added_after_creation_with_the_next_revision() {
 async fn provider_that_needs_its_secret_up_front_refuses_creation_without_one() {
     let h = Harness::new().await;
     let config = h.configure("github", 1);
-    let (status, body) = h.save(None, &config).await;
+    let (status, body) = h.save("POST", "/v1/integrations", &config).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(body["error"], "secret_required");
     let op = Uuid::parse_str(config["operation_id"].as_str().unwrap()).unwrap();

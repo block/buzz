@@ -5,8 +5,8 @@ mod outbox;
 use crate::store::{
     transition, AppliedOperation, ApplyOutcome, ClaimedDelivery, DeliveryMode, DeliveryPage,
     DeliveryState, DeliverySummary, InsertOutcome, Integration, IntegrationConfig,
-    IntegrationSecret, IntegrationView, MessageCounts, Mutation, NewDelivery, Operation,
-    OwnedIntegration, Provider, Store, StoreError,
+    IntegrationExpressions, IntegrationSecret, IntegrationView, MessageCounts, Mutation,
+    NewDelivery, Operation, OwnedIntegration, Provider, Store, StoreError,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
@@ -159,10 +159,12 @@ fn config_from_row(row: &PgRow) -> Result<IntegrationConfig, StoreError> {
         delivery_mode: DeliveryMode::parse(&delivery_mode).ok_or(StoreError::Invalid(
             "unknown delivery mode stored for integration",
         ))?,
-        channel_expr: row.try_get("channel_expr")?,
-        message_expr: row.try_get("message_expr")?,
-        message_data_expr: row.try_get("message_data_expr")?,
-        group_key_expr: row.try_get("group_key_expr")?,
+        expressions: IntegrationExpressions {
+            channel_expr: row.try_get("channel_expr")?,
+            message_expr: row.try_get("message_expr")?,
+            message_data_expr: row.try_get("message_data_expr")?,
+            group_key_expr: row.try_get("group_key_expr")?,
+        },
         group_key_action: row.try_get("group_key_action")?,
     })
 }
@@ -271,6 +273,26 @@ impl Store for PostgresStore {
         .await?
         .map(integration_from_row)
         .transpose()
+    }
+
+    async fn individual_source_agent(
+        &self,
+        id: Uuid,
+        community: &str,
+    ) -> Result<Option<nostr::PublicKey>, StoreError> {
+        let row = sqlx::query(
+            "SELECT b.agent_pubkey FROM webhook_gateway_agent_bindings b
+             JOIN webhook_gateway_integrations i ON i.id = b.integration_id
+             WHERE i.id = $1 AND i.community_host = $2 AND b.owner_channel_id IS NULL",
+        )
+        .bind(id)
+        .bind(community)
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => public_key_column(&row, "agent_pubkey"),
+            None => Ok(None),
+        }
     }
 
     async fn owned_integrations(
@@ -474,11 +496,7 @@ impl Store for PostgresStore {
         if let Err(outcome) = operation.check_target(integration.is_some()) {
             return Ok(outcome);
         }
-        if let Mutation::PutIntegration {
-            registration: Some(r),
-            ..
-        } = &operation.mutation
-        {
+        if let Some(r) = operation.verified_owner() {
             // The integration advisory lock covers unbound rows too. The unique agent key
             // arbitrates concurrent creates for the same agent at different URLs.
             let bound = if integration.is_some() {
@@ -507,14 +525,10 @@ impl Store for PostgresStore {
                   delivery_mode, channel_expr, message_expr, message_data_expr, group_key_expr, group_key_action)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
              ON CONFLICT (id) DO UPDATE SET
-                 community_host = EXCLUDED.community_host,
-                 provider = EXCLUDED.provider,
-                 delivery_mode = EXCLUDED.delivery_mode,
                  channel_expr = EXCLUDED.channel_expr,
                  message_expr = EXCLUDED.message_expr,
                  message_data_expr = EXCLUDED.message_data_expr,
                  group_key_expr = EXCLUDED.group_key_expr,
-                 group_key_action = EXCLUDED.group_key_action,
                  revision = EXCLUDED.revision,
                  enabled = EXCLUDED.enabled,
                  disabled_at = EXCLUDED.disabled_at,
@@ -529,10 +543,10 @@ impl Store for PostgresStore {
         .bind(next.created_at)
         .bind(next.updated_at)
         .bind(next.config.delivery_mode.as_str())
-        .bind(&next.config.channel_expr)
-        .bind(&next.config.message_expr)
-        .bind(&next.config.message_data_expr)
-        .bind(&next.config.group_key_expr)
+        .bind(&next.config.expressions.channel_expr)
+        .bind(&next.config.expressions.message_expr)
+        .bind(&next.config.expressions.message_data_expr)
+        .bind(&next.config.expressions.group_key_expr)
         .bind(next.config.group_key_action)
         .execute(&mut *tx)
         .await?;

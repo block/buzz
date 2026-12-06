@@ -149,6 +149,25 @@ impl Store for MemoryStore {
         Ok(s.integrations.get(&id).cloned())
     }
 
+    async fn individual_source_agent(
+        &self,
+        id: Uuid,
+        community: &str,
+    ) -> Result<Option<nostr::PublicKey>, StoreError> {
+        let s = self.0.lock().map_err(|_| StoreError::Unavailable(None))?;
+        if s.integrations
+            .get(&id)
+            .is_some_and(|i| i.community_host == community)
+            && s.owners.contains_key(&id)
+        {
+            return Ok(s
+                .bindings
+                .iter()
+                .find_map(|(agent, bound)| (*bound == id).then_some(*agent)));
+        }
+        Ok(None)
+    }
+
     async fn owned_integrations(
         &self,
         community: &str,
@@ -272,21 +291,15 @@ impl Store for MemoryStore {
         if let Err(outcome) = operation.check_target(integration.is_some()) {
             return Ok(outcome);
         }
-        let binding = match &operation.mutation {
-            super::Mutation::PutIntegration {
-                registration: Some(r),
-                ..
-            } => {
-                if s.bindings
-                    .get(&r.agent)
-                    .map_or(integration.is_some(), |id| *id != operation.integration_id)
-                {
-                    return Ok(ApplyOutcome::BindingConflict);
-                }
-                Some((r.agent, r.owner))
+        let binding = operation.verified_owner();
+        if let Some(r) = binding {
+            if s.bindings
+                .get(&r.agent)
+                .map_or(integration.is_some(), |id| *id != operation.integration_id)
+            {
+                return Ok(ApplyOutcome::BindingConflict);
             }
-            _ => None,
-        };
+        }
         let next = match transition(integration, &mut secrets, &operation, now) {
             Ok(next) => next,
             Err(outcome) => return Ok(outcome),
@@ -306,9 +319,9 @@ impl Store for MemoryStore {
             response,
             applied_at: now,
         };
-        if let Some((agent, owner)) = binding {
-            s.bindings.insert(agent, next.id);
-            s.owners.insert(next.id, owner);
+        if let Some(r) = binding {
+            s.bindings.insert(r.agent, next.id);
+            s.owners.insert(next.id, r.owner);
         }
         s.integrations.insert(next.id, next);
         s.secrets.insert(operation.integration_id, secrets);
@@ -387,7 +400,7 @@ impl Store for MemoryStore {
             .filter(|((id, delivery_id), d)| {
                 s.integrations
                     .get(id)
-                    .is_none_or(|i| i.config.group_key_expr.is_none())
+                    .is_none_or(|i| i.config.expressions.group_key_expr.is_none())
                     || !s.deliveries.iter().any(|((other, other_id), older)| {
                         other == id
                             && older.state == DeliveryState::Queued

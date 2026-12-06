@@ -1,5 +1,5 @@
 use super::*;
-use crate::secrets::{SecretKey, SecretKeyring};
+use crate::secrets::{SecretKey, SecretKeyring, MAX_SECRET_BYTES};
 use crate::store::{MemoryStore, Store};
 use axum::body::{to_bytes, Body};
 use axum::http::Request;
@@ -93,13 +93,17 @@ pub(super) async fn call(
     (status, json)
 }
 
-pub(super) fn put_body(operation_id: Uuid, revision: i64) -> serde_json::Value {
+fn create_body(operation_id: Uuid, revision: i64) -> serde_json::Value {
     serde_json::json!({
         "operation_id": operation_id,
         "revision": revision,
         "community_host": "acme.communities.example.org",
         "provider": "github",
     })
+}
+
+fn put_body(operation_id: Uuid, revision: i64) -> serde_json::Value {
+    serde_json::json!({ "operation_id": operation_id, "revision": revision })
 }
 
 async fn create_integration(fx: &Fixture) -> Uuid {
@@ -110,7 +114,7 @@ async fn create_integration(fx: &Fixture) -> Uuid {
         "POST",
         path,
         path,
-        Some(put_body(Uuid::new_v4(), 1)),
+        Some(create_body(Uuid::new_v4(), 1)),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -129,7 +133,7 @@ async fn relay_creates_reads_and_idempotently_retries_an_integration() {
         "POST",
         create,
         create,
-        Some(put_body(op, 1)),
+        Some(create_body(op, 1)),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -150,7 +154,7 @@ async fn relay_creates_reads_and_idempotently_retries_an_integration() {
         "POST",
         create,
         create,
-        Some(put_body(op, 1)),
+        Some(create_body(op, 1)),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -171,11 +175,20 @@ async fn relay_creates_reads_and_idempotently_retries_an_integration() {
         serde_json::json!({ "error": "stale_revision", "current": 1 })
     );
 
-    let mut moved = put_body(Uuid::new_v4(), 2);
-    moved["community_host"] = serde_json::json!("other.communities.example.org");
-    let (status, refused) = call(&fx, &fx.relay, "PUT", &path, &path, Some(moved)).await;
-    assert_eq!(status, StatusCode::CONFLICT, "queued messages stay bound");
-    assert_eq!(refused["error"], "community_host_immutable");
+    for (field, value) in [
+        ("community_host", "other.communities.example.org"),
+        ("provider", "pagerduty"),
+        ("delivery_mode", "caller_selects_channel"),
+        ("group_key_action", "update_message"),
+        ("secret", "test-secret"),
+    ] {
+        let mut edit = put_body(Uuid::new_v4(), 2);
+        edit["message_expr"] = "payload.title".into();
+        edit[field] = value.into();
+        let (status, refused) = call(&fx, &fx.relay, "PUT", &path, &path, Some(edit)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{field}");
+        assert_eq!(refused["error"], "invalid_request");
+    }
 
     let (status, read) = call(&fx, &fx.relay, "GET", &path, &path, None).await;
     assert_eq!(status, StatusCode::OK);
@@ -227,27 +240,13 @@ async fn relay_creates_reads_and_idempotently_retries_an_integration() {
     assert_eq!(body["group_key_action"], "reply_in_thread");
     let mut configured = put_body(Uuid::new_v4(), 2);
     for (field, value) in [
-        ("delivery_mode", "caller_selects_channel"),
         ("channel_expr", "payload.channel_id"),
         ("message_expr", "\"PR #\" + string(payload.number)"),
         ("message_data_expr", "{\"status\": payload.action}"),
         ("group_key_expr", "string(payload.number)"),
-        ("group_key_action", "update_message_and_reply_in_thread"),
     ] {
-        configured[field] = serde_json::json!(value);
+        configured[field] = value.into();
     }
-    let (status, refused) = call(
-        &fx,
-        &fx.relay,
-        "PUT",
-        &path,
-        &path,
-        Some(configured.clone()),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CONFLICT);
-    assert_eq!(refused["error"], "delivery_mode_immutable");
-    configured["delivery_mode"] = "channel_subscriptions".into();
     let (status, updated) = call(
         &fx,
         &fx.relay,
@@ -259,20 +258,32 @@ async fn relay_creates_reads_and_idempotently_retries_an_integration() {
     .await;
     assert_eq!(status, StatusCode::OK, "{updated}");
     for field in [
-        "delivery_mode",
         "channel_expr",
         "message_expr",
         "message_data_expr",
         "group_key_expr",
-        "group_key_action",
     ] {
         assert_eq!(updated[field], configured[field], "{field}");
     }
-    let mut changed_action = configured.clone();
-    changed_action["group_key_action"] = serde_json::json!("reply_in_thread");
-    let (status, conflict) = call(&fx, &fx.relay, "PUT", &path, &path, Some(changed_action)).await;
-    assert_eq!(status, StatusCode::CONFLICT);
-    assert_eq!(conflict["error"], "operation_conflict");
+    for field in [
+        "provider",
+        "community_host",
+        "delivery_mode",
+        "group_key_action",
+    ] {
+        assert_eq!(updated[field], body[field], "{field}");
+    }
+    let (status, replay) = call(
+        &fx,
+        &fx.relay,
+        "PUT",
+        &path,
+        &path,
+        Some(configured.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(replay, updated);
 
     let mut changed = configured;
     changed["group_key_expr"] = serde_json::json!("payload.id");
@@ -281,10 +292,6 @@ async fn relay_creates_reads_and_idempotently_retries_an_integration() {
     assert_eq!(conflict["error"], "operation_conflict");
 
     for (field, bad) in [
-        (
-            "channel_expr",
-            serde_json::json!({ "delivery_mode": "caller_selects_channel" }),
-        ),
         ("channel_expr", serde_json::json!({ "channel_expr": "1" })),
         (
             "message_expr",
@@ -308,15 +315,53 @@ async fn relay_creates_reads_and_idempotently_retries_an_integration() {
         assert_eq!(refused["error"], "invalid_expression");
         assert_eq!(refused["field"], field, "{refused}");
     }
-    let mut unknown_action = put_body(Uuid::new_v4(), 3);
-    unknown_action["group_key_action"] = serde_json::json!("replace_thread");
-    let (status, _) = call(&fx, &fx.relay, "PUT", &path, &path, Some(unknown_action)).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, cleared) = call(
+        &fx,
+        &fx.relay,
+        "PUT",
+        &path,
+        &path,
+        Some(put_body(Uuid::new_v4(), 3)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    for field in [
+        "channel_expr",
+        "message_expr",
+        "message_data_expr",
+        "group_key_expr",
+    ] {
+        assert_eq!(
+            cleared.get(field),
+            Some(&serde_json::Value::Null),
+            "{field}"
+        );
+    }
+}
 
-    let mut unknown_mode = put_body(Uuid::new_v4(), 3);
-    unknown_mode["delivery_mode"] = serde_json::json!("broadcast");
-    let (status, _) = call(&fx, &fx.relay, "PUT", &path, &path, Some(unknown_mode)).await;
+#[tokio::test]
+async fn replacing_expressions_uses_the_stored_delivery_mode_and_group_action() {
+    let fx = fixture();
+    let create = "/v1/integrations";
+    let mut settings = create_body(Uuid::new_v4(), 1);
+    settings["delivery_mode"] = "caller_selects_channel".into();
+    settings["channel_expr"] = "payload.channel".into();
+    settings["group_key_expr"] = "payload.id".into();
+    settings["group_key_action"] = "update_message".into();
+    let (status, created) = call(&fx, &fx.relay, "POST", create, create, Some(settings)).await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    let path = format!("{create}/{}", created["id"].as_str().unwrap());
+    let mut edit = put_body(Uuid::new_v4(), 2);
+    let (status, refused) = call(&fx, &fx.relay, "PUT", &path, &path, Some(edit.clone())).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(refused["field"], "channel_expr");
+
+    edit["channel_expr"] = "payload.destination".into();
+    let (status, updated) = call(&fx, &fx.relay, "PUT", &path, &path, Some(edit)).await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(updated["channel_expr"], "payload.destination");
+    assert_eq!(updated["delivery_mode"], "caller_selects_channel");
+    assert_eq!(updated["group_key_action"], "update_message");
 }
 
 #[tokio::test]
@@ -583,17 +628,16 @@ async fn unauthorized_callers_and_mismatched_signatures_are_rejected() {
 #[tokio::test]
 async fn malformed_requests_are_rejected_before_reaching_the_store() {
     let fx = fixture();
-    let id = Uuid::new_v4();
-    let path = format!("/v1/integrations/{id}");
-    let mut unknown_field = put_body(Uuid::new_v4(), 1);
+    let path = "/v1/integrations";
+    let mut unknown_field = create_body(Uuid::new_v4(), 1);
     unknown_field["extra"] = serde_json::json!(true);
-    let mut bad_host = put_body(Uuid::new_v4(), 1);
+    let mut bad_host = create_body(Uuid::new_v4(), 1);
     bad_host["community_host"] = serde_json::json!("Acme.Example.org");
-    let mut bad_provider = put_body(Uuid::new_v4(), 1);
+    let mut bad_provider = create_body(Uuid::new_v4(), 1);
     bad_provider["provider"] = serde_json::json!("carrier_pigeon");
-    let zero_revision = put_body(Uuid::new_v4(), 0);
+    let zero_revision = create_body(Uuid::new_v4(), 0);
     for body in [unknown_field, bad_host, bad_provider, zero_revision] {
-        let (status, _) = call(&fx, &fx.relay, "PUT", &path, &path, Some(body)).await;
+        let (status, _) = call(&fx, &fx.relay, "POST", path, path, Some(body)).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 

@@ -22,6 +22,13 @@ management API on the private listener. Callers sign each request with NIP-98
 using a key listed in `BUZZ_WEBHOOK_RELAY_PUBKEYS`. In production the relay
 makes these calls; locally you make them yourself.
 
+On both the private relay and public owner listeners, `PUT /v1/integrations/{id}`
+replaces the complete set of CEL expressions. Send a new `operation_id`, a higher `revision`, and the desired
+`channel_expr`, `message_expr`, `message_data_expr`, and `group_key_expr`.
+Omitting an expression or sending `null` clears it. Caller-selected delivery
+requires `channel_expr`. Other settings, including `provider`, `community_host`,
+`delivery_mode`, and `group_key_action`, are rejected in this request.
+
 ## Configure an individually owned integration
 
 Enable direct user management by setting `BUZZ_WEBHOOK_MANAGEMENT_ORIGINS` to a JSON
@@ -69,16 +76,29 @@ The gateway generates an integration UUID and returns it as `id` alongside
 `delivery_url`, the saved settings, revision and `has_secret`. During the
 gateway's operation retention window, repeat the same signed operation with a
 fresh proof to recover the original response. If the integration was deleted,
-that retry returns `404`. Use `PUT /v1/integrations/{id}` to edit an existing
-integration. GitHub registrations require a secret on creation. PagerDuty
-generates its secret after you add the webhook URL, so create the registration
-without one and send the secret in the next revision. On an edit, omit it to
-keep the current secret or supply a replacement to rotate immediately. For each
-edit use a new operation ID and a higher revision. To retry
+that retry returns `404`. On the owner listener, the gateway resolves the source
+agent from the integration ID and the community selected by the signed URL.
+Send only the operation ID, revision, and desired CEL expressions to
+`PUT /v1/integrations/{id}`.
+
+GitHub registrations require a secret on creation. For PagerDuty, create the
+registration first and give PagerDuty the returned webhook URL. Once PagerDuty
+provides the secret, sign a separate `PUT /v1/integrations/{id}/secret` with
+the next revision. Use the same route for immediate rotation.
+
+```json
+{
+  "operation_id": "fa009678-94a3-49b7-9af0-83eba975ad2e",
+  "revision": 2,
+  "secret": "<provider signing secret>"
+}
+```
+
+For each edit use a new operation ID and a higher revision. To retry
 an edit, keep the body and integration UUID and issue a new proof
 (use a unique nonce tag for same-second retries). The gateway rejects a reused
 proof with 401, a different signer with 403, and a conflicting registration or
-revision with 409. Delivery mode is fixed at creation. Switching modes requires
+revision with 409. The provider and delivery mode are fixed at creation. Switching either requires
 a new integration, agent key and webhook URL. If the relay cannot answer the ownership query, it returns 503.
 
 Channel-owned integrations depend on the relay's proposed countersigned channel
