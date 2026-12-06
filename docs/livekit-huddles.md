@@ -268,7 +268,8 @@ room issued before the cutoff (`roomservice.go:238-277`). Two traps:
   admission, so after a side removal LiveKit refuses the next side grant on
   that admission until the cutoff passes, although the relay still answers
   200. A client whose side join is refused rejoins main and requests side
-  grants with the new admission, which LiveKit admits at once.
+  grants with the new admission; the prior identity's cutoff does not apply
+  to it.
 - Removal and tombstone are not atomic: the participant is gone before the
   tombstone write that can fail. Presence is therefore not the retry ledger.
   A token that survives can only rejoin, which the sweep sees and removes

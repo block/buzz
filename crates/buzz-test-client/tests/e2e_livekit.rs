@@ -1522,7 +1522,7 @@ async fn a_refused_side_grant_recovers_by_rejoining_main() {
             .is_some(),
         "recovered side seat not registered"
     );
-    eprintln!("recovered {} s after the removal", now() - widened_at);
+    eprintln!("recovered {} s after widening", now() - widened_at);
     seat.drop_connection();
 }
 
