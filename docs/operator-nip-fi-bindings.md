@@ -330,9 +330,13 @@ What this covers, and what it does not:
   denies in Redis (`buzz:nip-fi:deny*`) rather than PostgreSQL. Before rolling
   out this release on an `enforce` or `shadow` fleet, check whether any live
   denies exist in Redis (`ZCOUNT buzz:nip-fi:deny:<sha256(iss)> (<now_ms> +inf`,
-  plus `shadow-deny`). If non-zero, either copy those active entries into
-  `nip_fi_disconnects` (`is_active = true`) after applying the migration or have
-  the issuer re-push active disconnects once all pods are on the new build.
+  plus `shadow-deny`). Repeat that `ZCOUNT` check after the last old pod
+  terminates to catch any disconnect accepted by an old pod during the rolling
+  update. If either check is non-zero, either copy those active entries into
+  `nip_fi_disconnects` (`is_active = true`) or have the issuer re-push active
+  disconnects once all pods are on the new build. Rolling back to a previous
+  Redis-backed build drops denies recorded only in PostgreSQL; re-push active
+  disconnects after any such rollback.
 - **Covered:** pod restarts, Redis restarts, and a pod that loses its Redis
   subscription or falls behind on it. During a Redis outage, protected
   admission stays closed because pods cannot hear cross-pod broadcasts, while

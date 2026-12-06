@@ -27,7 +27,7 @@ CREATE TABLE IF NOT EXISTS nip_fi_disconnects (
     revoke_through BIGINT CHECK (revoke_through IS NULL OR (revoke_through >= -8334601228800 AND revoke_through <= 8210266876799)),
     recorded_at_secs BIGINT NOT NULL CHECK (recorded_at_secs >= 0 AND recorded_at_secs <= 8210266876799),
     recorded_at_nanos INTEGER NOT NULL CHECK (recorded_at_nanos >= 0 AND recorded_at_nanos < 1000000000),
-    until_secs BIGINT NOT NULL CHECK (until_secs >= 0 AND until_secs <= 8210266876799),
+    until_secs BIGINT NOT NULL CHECK (until_secs >= -8334601228800 AND until_secs <= 8210266876799),
     until_nanos INTEGER NOT NULL CHECK (until_nanos >= 0 AND until_nanos < 1000000000),
     retain_until_secs BIGINT NOT NULL CHECK (retain_until_secs >= 0 AND retain_until_secs <= 8210266876799)
 );
