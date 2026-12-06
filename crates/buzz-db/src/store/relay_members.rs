@@ -290,6 +290,21 @@ pub enum RemoveResult {
     RoleMismatch,
 }
 
+/// Take the Git community fence before invite admission, as Git decisions do.
+async fn begin_member_removal(pool: &PgPool, community: CommunityId) -> Result<crate::CommunityTx> {
+    let mut tx = crate::begin_community_write_transaction(
+        pool,
+        community,
+        observability::WriterOperation::Authorization,
+    )
+    .await?;
+    // Fence the entire cascade: reciprocal owner links can make it lock
+    // member rows in the reverse order to a governance command.
+    crate::governance::fence_community_exclusive(&mut tx, community).await?;
+    crate::relay_invite::lock_admission(tx.conn(), community).await?;
+    Ok(tx)
+}
+
 /// Deletes a membership and its join-policy acceptances inside the caller's
 /// admitted transaction.
 ///
@@ -307,10 +322,6 @@ async fn delete_member_with_acceptances(
     expected_role: Option<&str>,
 ) -> Result<bool> {
     let community = tx.community();
-    // A governed decision locks the recorded owner before the agent. A
-    // cascade can encounter those rows in reverse order for reciprocal
-    // ownership links. Serialize with governed decisions before either row.
-    crate::governance::fence_community_exclusive(tx, community).await?;
     let locked = sqlx::query(
         "SELECT 1 FROM relay_members WHERE community_id = $1 AND pubkey = $2 \
          AND CASE WHEN $3::text IS NULL THEN role <> 'owner' ELSE role = $3 END \
@@ -362,13 +373,7 @@ pub async fn remove_relay_member(
     pubkey: &str,
     relay_keypair: &nostr::Keys,
 ) -> Result<MembershipWrite<RemoveResult>> {
-    let mut tx = crate::begin_community_write_transaction(
-        pool,
-        community,
-        observability::WriterOperation::Authorization,
-    )
-    .await?;
-    crate::relay_invite::lock_admission(tx.conn(), community).await?;
+    let mut tx = begin_member_removal(pool, community).await?;
     if delete_member_with_acceptances(&mut tx, pubkey, None).await? {
         return commit_membership_write(tx, RemoveResult::Removed, true, relay_keypair).await;
     }
@@ -408,13 +413,7 @@ pub async fn remove_relay_member_if_role(
     expected_role: &str,
     relay_keypair: &nostr::Keys,
 ) -> Result<MembershipWrite<RemoveResult>> {
-    let mut tx = crate::begin_community_write_transaction(
-        pool,
-        community,
-        observability::WriterOperation::Authorization,
-    )
-    .await?;
-    crate::relay_invite::lock_admission(tx.conn(), community).await?;
+    let mut tx = begin_member_removal(pool, community).await?;
     if delete_member_with_acceptances(&mut tx, pubkey, Some(expected_role)).await? {
         return commit_membership_write(tx, RemoveResult::Removed, true, relay_keypair).await;
     }

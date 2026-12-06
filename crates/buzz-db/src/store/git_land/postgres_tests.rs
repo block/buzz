@@ -143,6 +143,50 @@ fn is_lock_timeout(result: Result<impl std::fmt::Debug>) -> bool {
     }
 }
 
+/// A removal waiting on the Git community fence leaves admission available
+/// to the decision that holds the fence. Exercise both removal entry points.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn member_removal_leaves_admission_available_to_a_git_decision() {
+    for conditional in [false, true] {
+        let f = fixture().await;
+        let mut decision = f.tx().await;
+        crate::governance::fence_community_shared(&mut decision, f.community)
+            .await
+            .expect("start Git decision");
+        let pool = f.pool.clone();
+        let community = f.community;
+        let member = hex::encode(f.member);
+        let removal = tokio::spawn(async move {
+            let signer = nostr::Keys::generate();
+            if conditional {
+                crate::relay_members::remove_relay_member_if_role(
+                    &pool, community, &member, "member", &signer,
+                )
+                .await
+            } else {
+                crate::relay_members::remove_relay_member(&pool, community, &member, &signer).await
+            }
+        });
+        wait_until_blocked_by(decision.conn()).await;
+        let available: bool = sqlx::query_scalar(
+            "SELECT pg_try_advisory_xact_lock_shared(hashtextextended('invite-admission:' || $1::text, 0))",
+        )
+        .bind(community.as_uuid())
+        .fetch_one(decision.conn())
+        .await
+        .expect("probe admission without blocking");
+        assert!(available, "waiting removal already holds admission");
+        hold(&mut decision, &f.repo)
+            .await
+            .expect("hold")
+            .expect("repo");
+        decision.commit().await.expect("commit decision");
+        let write = removal.await.expect("join removal").expect("remove member");
+        assert_eq!(write.outcome, crate::relay_members::RemoveResult::Removed);
+    }
+}
+
 /// Every writer that can revoke a push waits while a land holds the repo,
 /// and gets through once the land commits.
 #[tokio::test]
