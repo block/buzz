@@ -27,7 +27,10 @@ pub(crate) async fn exercise_grouped_delivery(store: Arc<dyn Store>) {
     let agent = Keys::generate().public_key();
     for (id, action) in actions {
         let config = IntegrationConfig {
-            group_key_expr: Some("payload.incident".into()),
+            expressions: IntegrationExpressions {
+                group_key_expr: Some("payload.incident".into()),
+                ..Default::default()
+            },
             group_key_action: action,
             ..Default::default()
         };
@@ -35,8 +38,7 @@ pub(crate) async fn exercise_grouped_delivery(store: Arc<dyn Store>) {
             operation_id: Uuid::new_v4(),
             integration_id: id,
             revision: 1,
-            mutation: Mutation::PutIntegration {
-                create: true,
+            mutation: Mutation::CreateIntegration {
                 registration: None,
                 community_host: "relay.example.org".into(),
                 provider: Provider::Pagerduty,

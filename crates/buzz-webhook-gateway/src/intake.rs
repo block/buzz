@@ -266,8 +266,7 @@ mod tests {
                     operation_id: Uuid::new_v4(),
                     integration_id: id,
                     revision: 1,
-                    mutation: Mutation::PutIntegration {
-                        create: true,
+                    mutation: Mutation::CreateIntegration {
                         registration: None,
                         community_host: HOST_NAME.into(),
                         provider: Provider::Github,
@@ -305,6 +304,7 @@ mod tests {
                     integration_id: fx.id,
                     revision,
                     mutation: Mutation::PutSecret {
+                        binding: None,
                         key_id: "test".into(),
                         ciphertext: keyring.seal(secret).unwrap(),
                         grace: Duration::seconds(grace_secs),
@@ -472,6 +472,7 @@ mod tests {
                     integration_id: fx.id,
                     revision: 2,
                     mutation: Mutation::PutSecret {
+                        binding: None,
                         key_id: "other".into(),
                         ciphertext: other.seal(b"whsec").unwrap(),
                         grace: Duration::zero(),

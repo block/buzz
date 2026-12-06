@@ -129,6 +129,7 @@ fn directed(delivery: &ClaimedDelivery, input: &Delivery) -> Result<FanoutOutcom
         .ok_or_else(|| failed("caller-selected routing requires a registered source-agent"))?;
     let source = delivery
         .config
+        .expressions
         .channel_expr
         .as_deref()
         .ok_or_else(|| failed("missing channel_expr"))?;
@@ -184,7 +185,7 @@ fn compile_failure(error: CompileError) -> EvalError {
 /// Render the integration's message for this delivery.
 fn message_for(delivery: &ClaimedDelivery, input: &Delivery) -> Result<Rendered, EvalError> {
     let config = &delivery.config;
-    let content = match config.message_expr.as_deref() {
+    let content = match config.expressions.message_expr.as_deref() {
         Some(source) => render(source, input)?,
         None => default_message(delivery),
     };
@@ -192,6 +193,7 @@ fn message_for(delivery: &ClaimedDelivery, input: &Delivery) -> Result<Rendered,
         return Err(EvalError::Failed("message contains a NUL character".into()));
     }
     let group_key = config
+        .expressions
         .group_key_expr
         .as_deref()
         .map(|source| render(source, input))
@@ -202,6 +204,7 @@ fn message_for(delivery: &ClaimedDelivery, input: &Delivery) -> Result<Rendered,
         ));
     }
     let data = config
+        .expressions
         .message_data_expr
         .as_deref()
         .map(|source| {
@@ -366,8 +369,8 @@ mod tests {
     use super::*;
     use crate::channel_subscriptions::fixtures::TestSubscriptions;
     use crate::store::{
-        DeliveryState, IntegrationConfig, MemoryStore, MessageKey, Mutation, NewDelivery,
-        Operation, Provider,
+        DeliveryState, IntegrationConfig, IntegrationExpressions, MemoryStore, MessageKey,
+        Mutation, NewDelivery, Operation, Provider,
     };
     use chrono::TimeZone;
     use uuid::Uuid;
@@ -390,14 +393,16 @@ mod tests {
             operation_id: Uuid::new_v4(),
             integration_id,
             revision: 1,
-            mutation: Mutation::PutIntegration {
-                create: true,
+            mutation: Mutation::CreateIntegration {
                 registration: None,
                 community_host: "acme.communities.example.org".to_owned(),
                 provider: Provider::Github,
                 config: IntegrationConfig {
-                    message_expr: message_expr.map(str::to_owned),
-                    message_data_expr: message_data_expr.map(str::to_owned),
+                    expressions: IntegrationExpressions {
+                        message_expr: message_expr.map(str::to_owned),
+                        message_data_expr: message_data_expr.map(str::to_owned),
+                        ..Default::default()
+                    },
                     ..IntegrationConfig::default()
                 },
             },

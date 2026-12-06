@@ -2,7 +2,8 @@ use super::*;
 use crate::fanout::Fanout;
 use crate::postgres::PostgresStore;
 use crate::store::{
-    ApplyOutcome, DeliveryMode, DeliveryPage, InsertOutcome, MessageCounts, Registration,
+    ApplyOutcome, DeliveryMode, DeliveryPage, InsertOutcome, IntegrationExpressions, MessageCounts,
+    Registration,
 };
 use serde_json::{json, Value};
 
@@ -34,8 +35,7 @@ async fn exercise(store: Arc<dyn Store>) {
         operation_id: Uuid::new_v4(),
         revision: 1,
         integration_id,
-        mutation: Mutation::PutIntegration {
-            create: true,
+        mutation: Mutation::CreateIntegration {
             registration: Some(Registration {
                 agent: agent.public_key(),
                 owner: Keys::generate().public_key(),
@@ -45,8 +45,11 @@ async fn exercise(store: Arc<dyn Store>) {
             provider: Provider::Github,
             config: IntegrationConfig {
                 delivery_mode: DeliveryMode::CallerSelectsChannel,
-                channel_expr: Some("payload.destination_channel_id".into()),
-                message_expr: Some("payload.message".into()),
+                expressions: IntegrationExpressions {
+                    channel_expr: Some("payload.destination_channel_id".into()),
+                    message_expr: Some("payload.message".into()),
+                    ..Default::default()
+                },
                 ..Default::default()
             },
         },
@@ -54,7 +57,7 @@ async fn exercise(store: Arc<dyn Store>) {
     let mut unbound = op.clone();
     unbound.operation_id = Uuid::new_v4();
     unbound.integration_id = Uuid::new_v4();
-    if let Mutation::PutIntegration { registration, .. } = &mut unbound.mutation {
+    if let Mutation::CreateIntegration { registration, .. } = &mut unbound.mutation {
         *registration = None;
     }
     let unbound_id = unbound.integration_id;

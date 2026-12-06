@@ -2,23 +2,16 @@
 //! fails the request instead of every delivery.
 use crate::filter::{check_expression, CompileError, Returns};
 use crate::http::error;
-use crate::store::{DeliveryMode, IntegrationConfig};
+use crate::store::IntegrationExpressions;
 use axum::{
     http::StatusCode,
     response::{IntoResponse, Json, Response},
 };
 
-/// An integration's expressions. Caller-selected delivery needs a
-/// `channel_expr`, since nothing else names the destination channel.
-pub(super) async fn refuse_config(config: &IntegrationConfig) -> Option<Response> {
-    if config.delivery_mode == DeliveryMode::CallerSelectsChannel && config.channel_expr.is_none() {
-        return Some(invalid_expression(
-            "channel_expr",
-            "required when delivery_mode is caller_selects_channel",
-        ));
-    }
-    let expressions = config
-        .expressions()
+/// Compile the expressions before opening a store transaction.
+pub(super) async fn refuse_expressions(expressions: &IntegrationExpressions) -> Option<Response> {
+    let expressions = expressions
+        .fields()
         .into_iter()
         .filter_map(|(field, source)| {
             let returns = match field {
@@ -55,7 +48,7 @@ async fn refuse(expressions: Vec<(&'static str, String, Returns)>) -> Option<Res
     }
 }
 
-fn invalid_expression(field: &str, message: &str) -> Response {
+pub(super) fn invalid_expression(field: &str, message: &str) -> Response {
     let body = serde_json::json!({
         "error": "invalid_expression",
         "field": field,
