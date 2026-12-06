@@ -482,7 +482,7 @@ async fn relay_refuses_a_channel_from_another_community() {
     assert_ne!(community(&home), community(&away));
 }
 
-/// G8: every join is a new seat identity, so a revoked identity can never be
+/// G8: every main join is a new seat identity, so a revoked identity can never be
 /// re-entered by rejoining.
 #[tokio::test]
 #[ignore = "requires a LiveKit-wired relay and the pinned livekit-server"]
@@ -1441,6 +1441,89 @@ async fn side_seat_widened_on_the_wire_is_removed() {
             deadline - gone
         );
     }
+}
+
+/// S1, side recovery (docs/livekit-huddles.md, Revocation, G8): a side grant
+/// reuses its holder's main admission, so a side removal's 30 s cutoff also
+/// refuses the relay's next side grant on that admission. The relay still
+/// answers 200; LiveKit is what refuses it. A fresh main join is the
+/// recovery: its new identity gets a side grant LiveKit admits.
+#[tokio::test]
+#[ignore = "requires the pinned livekit-server and a LiveKit-enabled relay"]
+async fn a_refused_side_grant_recovers_by_rejoining_main() {
+    let h = owner_agent_side().await;
+    let (room, id) = (
+        h.side["room"].as_str().unwrap(),
+        h.side["identity"].as_str().unwrap(),
+    );
+    // The sweep removes a widened side seat, with its 30 s cutoff.
+    let widened_at = now();
+    set_permission(
+        room,
+        id,
+        json!({"canPublish": true, "canPublishSources": [2], "canSubscribe": true}),
+    )
+    .await;
+    h.seat
+        .gone(widened_at + TICK + 1)
+        .await
+        .expect("control: the sweep removed the widened side seat");
+    let side_grant = |keys: Keys, admission: Value| {
+        let ch = h.ch.clone();
+        async move {
+            huddle(
+                "127.0.0.1",
+                &keys,
+                &ch,
+                json!({"op": "side_rooms", "admission": admission}),
+            )
+            .await
+            .expect("relay mints the side grant")["grants"][0]
+                .clone()
+        }
+    };
+
+    // 1. Same main admission: the relay mints, LiveKit refuses.
+    let refused = side_grant(h.owner.clone(), h.mine["admission"].clone()).await;
+    assert_eq!(
+        refused["identity"], h.side["identity"],
+        "reuses the main identity"
+    );
+    assert!(
+        refused["deadline"].as_i64().unwrap() > now(),
+        "control: an unexpired grant"
+    );
+    assert!(
+        revoked(validate(refused["token"].as_str().unwrap()).await),
+        "LiveKit admitted a side grant inside its own removal's cutoff"
+    );
+    assert!(
+        Seat::open(refused["token"].as_str().unwrap(), 5, true)
+            .await
+            .is_none(),
+        "LiveKit seated a side grant inside its own removal's cutoff"
+    );
+
+    // 2. Rejoin main: a new admission, so a new identity.
+    let fresh = join("127.0.0.1", &h.owner, &h.ch).await.unwrap();
+    assert_ne!(fresh["identity"], h.mine["identity"]);
+    let _main = Seat::hold(fresh["token"].as_str().unwrap(), 40).await;
+
+    // 3. A side grant tied to the new admission, and LiveKit seats it.
+    let recovered = side_grant(h.owner.clone(), fresh["admission"].clone()).await;
+    let seat = Seat::open(recovered["token"].as_str().unwrap(), 20, true)
+        .await
+        .expect("LiveKit refused the side grant after a fresh main admission");
+    assert_eq!(recovered["room"], h.side["room"], "same side room");
+    assert_eq!(recovered["identity"], fresh["identity"]);
+    assert!(
+        participant(room, recovered["identity"].as_str().unwrap())
+            .await
+            .is_some(),
+        "recovered side seat not registered"
+    );
+    eprintln!("recovered {} s after the removal", now() - widened_at);
+    seat.drop_connection();
 }
 
 /// Gate 4: owner and agent renew at staggered times; every renewal by either

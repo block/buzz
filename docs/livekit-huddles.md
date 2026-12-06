@@ -262,8 +262,13 @@ room issued before the cutoff (`roomservice.go:238-277`). Two traps:
   token issued in the last 60 s still joins (gate G2), and for an absent
   participant LiveKit writes the tombstone yet returns `not_found`
   (`roomservice.go:268-270`). Always pass it.
-- The cutoff also refuses the relay's own new mints for that identity for
-  30 s (gate G8). Harmless: every join is a new admission, so a new identity.
+- The cutoff also refuses the relay's own new mints for that identity in that
+  room for 30 s (gate G8). A main `join` is unaffected: it is a new admission,
+  so a new identity. A side grant is not: it reuses its holder's main
+  admission, so after a side removal LiveKit refuses the next side grant on
+  that admission until the cutoff passes, although the relay still answers
+  200. A client whose side join is refused rejoins main and requests side
+  grants with the new admission, which LiveKit admits at once.
 - Removal and tombstone are not atomic: the participant is gone before the
   tombstone write that can fail. Presence is therefore not the retry ledger.
   A token that survives can only rejoin, which the sweep sees and removes
@@ -572,8 +577,8 @@ have no shared write fence.
   cutoff. After the cutoff, a freshly minted token can rejoin if both main
   admissions remain valid.
   `livekit-sweep-recovery` checks eventual recovery given fair retries.
-  To recover, the client requests a fresh side grant after disconnect, backs
-  off on transient failures, and stops on a terminal refusal. The cutoff
-  determines when a newly issued token can join. Total recovery time depends on
+  To recover, the client rejoins main and requests side grants with the new
+  admission (see [Revocation](#revocation)), backs off on transient failures,
+  and stops on a terminal refusal. Total recovery time depends on
   retry timing and service availability.
 - Desktop (block/buzz-app) client work, in its own PR.
