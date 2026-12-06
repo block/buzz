@@ -130,7 +130,10 @@ pub(crate) async fn store(
         |error: DbError| IngestError::Internal(format!("error: database error: {}", error.kind()));
     let mut tx = state
         .db
-        .begin_event_write_transaction(tenant.community())
+        .begin_event_write_transaction(buzz_db::WriteScope::channel_or_home(
+            tenant.community(),
+            channel,
+        ))
         .await
         .map_err(internal)?;
     // Re-check the NIP-SL release window after acquiring the DB connection so
@@ -204,7 +207,7 @@ pub(crate) async fn store(
                 && !pub_hashes.is_empty()
                 && state
                     .db
-                    .record_media_publications(tenant.community(), pub_hashes)
+                    .record_media_publications(buzz_db::Scope::Home(tenant.community()), pub_hashes)
                     .await
                     .is_err()
             {
@@ -1008,7 +1011,7 @@ async fn release_with_clock(
     if state.config.pubkey_allowlist_enabled {
         let allowed = state
             .db
-            .is_pubkey_allowed(community, &due.author)
+            .is_pubkey_allowed(buzz_db::Scope::Home(community), &due.author)
             .await
             .map_err(db_err)?;
         if !allowed {
@@ -1225,7 +1228,7 @@ async fn refusal(
     }
     let row = match state
         .db
-        .get_channel_for_event_write(community, channel)
+        .get_channel_for_event_write(buzz_db::Scope::Channel(community, channel))
         .await
     {
         Ok(row) => row,

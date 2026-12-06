@@ -82,12 +82,15 @@ async fn outcome(b: &Bench, address: &str) -> Option<String> {
     let statuses =
         b.f.state
             .db
-            .query_events(&EventQuery {
-                kinds: Some(vec![KIND_SCHEDULE_STATUS as i32]),
-                d_tag: Some(format!("{}:{address}", b.author.public_key().to_hex())),
-                limit: Some(1),
-                ..EventQuery::for_community(b.f.tenant.community())
-            })
+            .query_events(
+                buzz_db::Scope::Community(b.f.tenant.community()),
+                &EventQuery {
+                    kinds: Some(vec![KIND_SCHEDULE_STATUS as i32]),
+                    d_tag: Some(format!("{}:{address}", b.author.public_key().to_hex())),
+                    limit: Some(1),
+                    ..EventQuery::for_community(b.f.tenant.community())
+                },
+            )
             .await
             .expect("query statuses");
     let status = &statuses.first()?.event;
@@ -214,7 +217,10 @@ async fn a_due_schedule_is_sent_once_at_its_time() {
     assert_eq!(req(&b.f, &peer, in_dm).await, [messages[2].id.to_hex()]);
     let replies = state
         .db
-        .get_thread_metadata_by_event(community, &hex::decode(&root).expect("root id"))
+        .get_thread_metadata_by_event(
+            buzz_db::Scope::Community(community),
+            &hex::decode(&root).expect("root id"),
+        )
         .await
         .expect("thread metadata")
         .map(|thread| thread.reply_count);
@@ -346,6 +352,25 @@ async fn a_change_and_a_release_cannot_both_win() {
         "exactly one racer wins"
     );
     assert_eq!(stored(&b, &[&race_msg]).await, vec![race_msg.id.to_hex()]);
+    let race_statuses =
+        b.f.state
+            .db
+            .query_events(
+                buzz_db::Scope::Community(b.f.tenant.community()),
+                &EventQuery {
+                    kinds: Some(vec![KIND_SCHEDULE_STATUS as i32]),
+                    d_tag: Some(format!("{}:{race_addr}", b.author.public_key().to_hex())),
+                    limit: Some(10),
+                    ..EventQuery::for_community(b.f.tenant.community())
+                },
+            )
+            .await
+            .expect("query race statuses");
+    assert_eq!(
+        race_statuses.len(),
+        1,
+        "only one sent status must be stored after racing releases"
+    );
     assert_eq!(outcome(&b, &race_addr).await, sent(&race_msg));
 }
 
@@ -373,8 +398,7 @@ async fn a_schedule_that_cannot_be_sent_ends_with_its_reason() {
     state
         .db
         .add_member(
-            community,
-            left,
+            buzz_db::Scope::Channel(community, left),
             &author,
             MemberRole::Member,
             Some(&moderator),
@@ -406,12 +430,12 @@ async fn a_schedule_that_cannot_be_sent_ends_with_its_reason() {
 
     state
         .db
-        .archive_channel(community, archived)
+        .archive_channel(buzz_db::Scope::Channel(community, archived))
         .await
         .expect("archive");
     state
         .db
-        .remove_member(community, left, &author, &author)
+        .remove_member(buzz_db::Scope::Channel(community, left), &author, &author)
         .await
         .expect("leave");
     state.invalidate_membership(tenant, left, &author);
@@ -475,7 +499,13 @@ async fn a_schedule_that_cannot_be_sent_ends_with_its_reason() {
     let muted_until = chrono::Utc::now() + chrono::Duration::hours(1);
     state
         .db
-        .timeout_community_member(community, &author, &moderator, muted_until, None)
+        .timeout_community_member(
+            buzz_db::Scope::Home(community),
+            &author,
+            &moderator,
+            muted_until,
+            None,
+        )
         .await
         .expect("time out the author");
     state.invalidate_restrictions(tenant);
@@ -586,17 +616,26 @@ async fn an_agents_schedule_is_sent_and_ends_with_its_owners_ban() {
         owner.public_key().to_bytes(),
     );
     for user in [&agent, &owner] {
-        state.db.ensure_user(community, user).await.expect("user");
+        state
+            .db
+            .ensure_user(buzz_db::Scope::Home(community), user)
+            .await
+            .expect("user");
     }
     let owned = state
         .db
-        .set_agent_owner(community, &agent, &owner)
+        .set_agent_owner(buzz_db::Scope::Home(community), &agent, &owner)
         .await
         .expect("set the owner");
     assert!(owned);
     state
         .db
-        .add_member(community, b.channel, &agent, MemberRole::Member, None)
+        .add_member(
+            buzz_db::Scope::Channel(community, b.channel),
+            &agent,
+            MemberRole::Member,
+            None,
+        )
         .await
         .expect("join");
     state.invalidate_membership(&b.f.tenant, b.channel, &agent);
@@ -612,7 +651,7 @@ async fn an_agents_schedule_is_sent_and_ends_with_its_owners_ban() {
     assert_eq!(outcome(&b, &first_address).await, sent(&first));
     state
         .db
-        .ban_community_member(community, &owner, &owner, None, None)
+        .ban_community_member(buzz_db::Scope::Home(community), &owner, &owner, None, None)
         .await
         .expect("ban the owner");
     pass(state, due).await;
@@ -650,7 +689,13 @@ async fn release_denies_removed_relay_member_owner_and_non_allowlisted_author() 
     let _ =
         b.f.state
             .db
-            .add_relay_member(community, &author_hex, "member", None, &relay_keys)
+            .add_relay_member(
+                buzz_db::Scope::Home(community),
+                &author_hex,
+                "member",
+                None,
+                &relay_keys,
+            )
             .await
             .expect("add relay member");
     let due = b.now + 3600;
@@ -659,7 +704,7 @@ async fn release_denies_removed_relay_member_owner_and_non_allowlisted_author() 
     let _ =
         b.f.state
             .db
-            .remove_relay_member(community, &author_hex, &relay_keys)
+            .remove_relay_member(buzz_db::Scope::Home(community), &author_hex, &relay_keys)
             .await
             .expect("remove relay member");
     pass(&b.f.state, due).await;
@@ -675,23 +720,36 @@ async fn release_denies_removed_relay_member_owner_and_non_allowlisted_author() 
     let agent = b.author.public_key().to_bytes();
     b.f.state
         .db
-        .ensure_user(community, owner.public_key().as_bytes())
+        .ensure_user(
+            buzz_db::Scope::Home(community),
+            owner.public_key().as_bytes(),
+        )
         .await
         .expect("ensure owner");
     b.f.state
         .db
-        .ensure_user(community, &agent)
+        .ensure_user(buzz_db::Scope::Home(community), &agent)
         .await
         .expect("ensure agent");
     b.f.state
         .db
-        .set_agent_owner(community, &agent, &owner.public_key().to_bytes())
+        .set_agent_owner(
+            buzz_db::Scope::Home(community),
+            &agent,
+            &owner.public_key().to_bytes(),
+        )
         .await
         .expect("link owner");
     let _ =
         b.f.state
             .db
-            .add_relay_member(community, &owner_hex, "member", None, &relay_keys)
+            .add_relay_member(
+                buzz_db::Scope::Home(community),
+                &owner_hex,
+                "member",
+                None,
+                &relay_keys,
+            )
             .await
             .expect("add owner relay member");
     let msg2 = note(&b, b.channel, due + 60, "owner removed from relay", &[]);
@@ -699,7 +757,7 @@ async fn release_denies_removed_relay_member_owner_and_non_allowlisted_author() 
     let _ =
         b.f.state
             .db
-            .remove_relay_member(community, &owner_hex, &relay_keys)
+            .remove_relay_member(buzz_db::Scope::Home(community), &owner_hex, &relay_keys)
             .await
             .expect("remove owner relay member");
     pass(&b.f.state, due + 60).await;
@@ -721,7 +779,7 @@ async fn release_denies_removed_relay_member_owner_and_non_allowlisted_author() 
     let author3 = b3.author.public_key().to_bytes();
     b3.f.state
         .db
-        .add_to_allowlist(community3, &author3, &author3, None)
+        .add_to_allowlist(buzz_db::Scope::Home(community3), &author3, &author3, None)
         .await
         .expect("allowlist author");
     let due3 = b3.now + 3600;
@@ -729,7 +787,7 @@ async fn release_denies_removed_relay_member_owner_and_non_allowlisted_author() 
     let addr3 = schedule(&b3, &msg3).await;
     b3.f.state
         .db
-        .remove_from_allowlist(community3, &author3)
+        .remove_from_allowlist(buzz_db::Scope::Home(community3), &author3)
         .await
         .expect("remove allowlist author");
     pass(&b3.f.state, due3).await;
@@ -777,6 +835,21 @@ async fn release_respects_relay_key_prerequisite_and_nip_fi_upgrade() {
     );
     assert_eq!(outcome(&b, &address).await, None);
     assert!(stored(&b, &[&message]).await.is_empty());
+    let deferred_head =
+        b.f.state
+            .db
+            .schedule_head(
+                b.f.tenant.community(),
+                &b.author.public_key().to_bytes(),
+                &address,
+            )
+            .await
+            .expect("schedule head after transient deferral")
+            .expect("schedule must still exist");
+    assert_eq!(
+        deferred_head.state, "pending",
+        "transient failure must leave schedule pending"
+    );
 
     // 1. Unset `relay_private_key` blocks release (process prerequisite).
     let state_no_key = with_config(&b.f.state, |cfg| {

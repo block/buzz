@@ -567,7 +567,7 @@ pub(crate) async fn accept(
     } else {
         state
             .db
-            .get_agent_channel_policy(community, &author)
+            .get_agent_channel_policy(buzz_db::Scope::Home(community), &author)
             .await
             .map_err(internal)?
             .and_then(|(_, owner)| owner)

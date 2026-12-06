@@ -58,6 +58,7 @@ impl Db {
                 "SET tcp_keepalives_interval = 5",
                 "SET tcp_keepalives_count = 3",
             ] {
+                // scope-lint: manual: session-level TCP keepalive SET statements touch no table
                 if let Err(e) = sqlx::query(stmt).execute(&mut *connection).await {
                     tracing::debug!(
                         stmt,

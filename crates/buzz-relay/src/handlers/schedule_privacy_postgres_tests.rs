@@ -100,7 +100,7 @@ async fn schedule_events_reach_only_their_author() {
     for event in [&instruction, &status] {
         f.state
             .db
-            .insert_event(f.tenant.community(), event, None)
+            .insert_event(buzz_db::Scope::Home(f.tenant.community()), event)
             .await
             .expect("store the schedule event");
         crate::handlers::event::fan_out_pubsub_event(
@@ -204,14 +204,17 @@ async fn nip09_deletion_refuses_schedule_instructions_and_statuses() {
     for keys in [&owner, &agent] {
         f.state
             .db
-            .ensure_user(f.tenant.community(), keys.public_key().as_bytes())
+            .ensure_user(
+                buzz_db::Scope::Home(f.tenant.community()),
+                keys.public_key().as_bytes(),
+            )
             .await
             .expect("ensure user");
     }
     f.state
         .db
         .set_agent_owner(
-            f.tenant.community(),
+            buzz_db::Scope::Home(f.tenant.community()),
             &agent.public_key().to_bytes(),
             &owner.public_key().to_bytes(),
         )
@@ -242,12 +245,12 @@ async fn nip09_deletion_refuses_schedule_instructions_and_statuses() {
 
     f.state
         .db
-        .insert_event(f.tenant.community(), &instruction, None)
+        .insert_event(buzz_db::Scope::Home(f.tenant.community()), &instruction)
         .await
         .expect("store instruction");
     f.state
         .db
-        .insert_event(f.tenant.community(), &status, None)
+        .insert_event(buzz_db::Scope::Home(f.tenant.community()), &status)
         .await
         .expect("store status");
 
@@ -297,7 +300,10 @@ async fn nip09_deletion_refuses_schedule_instructions_and_statuses() {
             assert!(
                 f.state
                     .db
-                    .get_event_by_id_for_event_write(f.tenant.community(), del_id.as_bytes())
+                    .get_event_by_id_for_event_write(
+                        buzz_db::Scope::Community(f.tenant.community()),
+                        del_id.as_bytes(),
+                    )
                     .await
                     .expect("lookup kind:5")
                     .is_none(),

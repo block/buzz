@@ -20,7 +20,7 @@ use crate::observability::WriterOperation;
 use crate::store::nip_fi_disconnect::{
     lock_nip_fi_targets_shared, nip_fi_fence_sql, storage_clock_now_on, NipFiDisconnectMode,
 };
-use crate::{AdmittedTx, Db};
+use crate::{CommunityTx, Db, WriteScope};
 
 /// The stored head of one schedule address.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -390,7 +390,7 @@ const NO_AUTHOR: &[u8] = &[];
 
 /// Delete one stored schedule event by its primary key.
 async fn delete_schedule_event(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     kind: u32,
     id: &[u8],
     created_at: i64,
@@ -419,7 +419,7 @@ async fn delete_schedule_event(
 /// Postgres keeps runtime monthly partition pruning (nested loop) instead of
 /// switching to a cross-partition hash join on large batches.
 async fn delete_schedule_events_batch(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     kind: u32,
     ids: &[Vec<u8>],
     created_ats: &[DateTime<chrono::Utc>],
@@ -457,7 +457,7 @@ async fn delete_schedule_events_batch(
 /// Delete the stored `kind:30360` instruction event for each returned row in
 /// one set-based batch statement.
 async fn delete_instruction_rows(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     rows: &[sqlx::postgres::PgRow],
 ) -> Result<()> {
     if rows.is_empty() {
@@ -473,7 +473,7 @@ async fn delete_instruction_rows(
 }
 
 /// Store a schedule event, which no other writer stores.
-async fn insert_schedule_event(tx: &mut AdmittedTx, event: &Event) -> Result<()> {
+async fn insert_schedule_event(tx: &mut CommunityTx, event: &Event) -> Result<()> {
     let (_, inserted) = crate::event::insert_event_in_transaction(tx, event, None).await?;
     if inserted {
         // Status events (`kind:30361`) carry `["p", "<author>"]` and are read
@@ -506,7 +506,7 @@ fn replaces(event: &Event, head: &ScheduleHead) -> bool {
 /// concurrent retention sweeps cannot deadlock with per-author trims.
 /// Callers MUST hold [`lock_author_schedules`] so concurrent ends cannot exceed
 /// `max`.
-async fn trim_ended_instructions(tx: &mut AdmittedTx, author: &[u8], max: i32) -> Result<()> {
+async fn trim_ended_instructions(tx: &mut CommunityTx, author: &[u8], max: i32) -> Result<()> {
     let erased = sqlx::query(
         "WITH targets AS ( \
              SELECT schedule_id FROM scheduled_sends \
@@ -537,7 +537,7 @@ async fn trim_ended_instructions(tx: &mut AdmittedTx, author: &[u8], max: i32) -
     delete_instruction_rows(tx, &erased).await
 }
 
-async fn lock_author_schedules(tx: &mut AdmittedTx, author: &[u8]) -> Result<()> {
+async fn lock_author_schedules(tx: &mut CommunityTx, author: &[u8]) -> Result<()> {
     sqlx::query(
         "SELECT pg_advisory_xact_lock(\
              hashtextextended('buzz_scheduled_sends:' || $1::text || ':' || encode($2, 'hex'), 0))",
@@ -574,6 +574,7 @@ async fn is_admission_fenced(
             targets.push(owner.as_slice());
         }
     }
+    // scope-lint: manual: nip_fi_disconnects is operator-global (no community_id); macro builds predicate only
     let fenced: bool = sqlx::query_scalar(concat!(
         "SELECT EXISTS( \
              SELECT 1 FROM nip_fi_disconnects \
@@ -602,7 +603,7 @@ async fn is_admission_fenced(
 /// instruction was stored OR when a fenced-but-unswept pending head was
 /// durably cancelled as `disconnected` inside this transaction.
 async fn write_instruction(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     instruction: &ScheduleInstruction<'_>,
     now: i64,
 ) -> Result<(InstructionOutcome, bool)> {
@@ -844,7 +845,7 @@ async fn write_instruction(
 /// is supplied and `now > not_before + release_window`).
 #[allow(clippy::too_many_arguments)]
 async fn end_pending(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     schedule: &PendingSchedule<'_>,
     state: &str,
     reason: Option<&str>,
@@ -914,6 +915,7 @@ pub enum CancelTarget<'a> {
 
 macro_rules! bulk_cancel_sql {
     ($predicate:expr, $reason_param:literal, $now_param:literal) => {
+        // scope-lint: manual: locked CTE filters scheduled_sends by community_id = $1 and UPDATE joins on locked.community_id
         concat!(
             "WITH locked AS ( \
                  SELECT community_id, author, schedule_id FROM scheduled_sends \
@@ -947,7 +949,7 @@ macro_rules! bulk_cancel_sql {
 /// Call it in the transaction that records the ban or channel deletion, so
 /// that the cancellation and its cause are one change.
 pub async fn cancel_schedules_in_transaction(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     target: CancelTarget<'_>,
     reason: &str,
     now: i64,
@@ -955,6 +957,7 @@ pub async fn cancel_schedules_in_transaction(
     let community = *tx.community().as_uuid();
     let cancelled = match target {
         CancelTarget::Pubkey(pubkey) => {
+            // scope-lint: manual: bulk_cancel_sql! binds community_id = $1 from CommunityTx
             sqlx::query(bulk_cancel_sql!(
                 " AND (author = $2 OR owner = $2)",
                 "$3",
@@ -968,6 +971,7 @@ pub async fn cancel_schedules_in_transaction(
             .await?
         }
         CancelTarget::Channel(channel_id) => {
+            // scope-lint: manual: bulk_cancel_sql! binds community_id = $1 from CommunityTx
             sqlx::query(bulk_cancel_sql!(" AND channel_id = $2", "$3", "$4"))
                 .bind(community)
                 .bind(channel_id)
@@ -1014,7 +1018,7 @@ pub async fn cancel_schedules_in_transaction(
 /// [`MarkSentOutcome::AlreadyEnded`] or [`MarkSentOutcome::Disconnected`] when
 /// the caller must roll back.
 pub async fn mark_schedule_sent_in_transaction(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     schedule: &PendingSchedule<'_>,
     due_nip_fi: Option<DueNipFi<'_>>,
     status: &Event,
@@ -1068,7 +1072,7 @@ pub async fn mark_schedule_sent_in_transaction(
 /// Locks rows in primary-key order `(community_id, author, schedule_id)` so
 /// concurrent per-author trims cannot deadlock with retention sweeps.
 async fn expire_in_transaction(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     text_cutoff: i64,
     status_cutoff: i64,
 ) -> Result<(u64, bool)> {
@@ -1205,7 +1209,7 @@ impl Db {
     ) -> Result<InstructionOutcome> {
         let mut tx = crate::begin_community_event_write_transaction(
             &self.pool,
-            community,
+            WriteScope::Home(community),
             WriterOperation::EventWrite,
         )
         .await?;
@@ -1237,6 +1241,7 @@ impl Db {
             ),
             None => (i64::MIN, Uuid::nil(), NO_AUTHOR, ""),
         };
+        // scope-lint: fleet: single-leader release scheduler lists due schedules across active communities
         let rows = sqlx::query(
             "SELECT s.community_id, c.host, c.requires_nip_fi, s.author, s.schedule_id, \
                     s.generation, s.not_before, s.instruction_id, s.instruction_created_at, \
@@ -1296,7 +1301,7 @@ impl Db {
     ) -> Result<bool> {
         let mut tx = crate::begin_community_event_write_transaction(
             &self.pool,
-            community,
+            WriteScope::Home(community),
             WriterOperation::Maintenance,
         )
         .await?;
@@ -1332,7 +1337,7 @@ impl Db {
     ) -> Result<u64> {
         let mut tx = crate::begin_community_event_write_transaction(
             &self.pool,
-            community,
+            WriteScope::Home(community),
             WriterOperation::EventWrite,
         )
         .await?;
@@ -1359,7 +1364,7 @@ impl Db {
         let state = if reason.is_some() { "failed" } else { "missed" };
         let mut tx = crate::begin_community_event_write_transaction(
             &self.pool,
-            community,
+            WriteScope::Home(community),
             WriterOperation::EventWrite,
         )
         .await?;
@@ -1382,6 +1387,7 @@ impl Db {
     ) -> Result<Vec<UnpublishedCancellation>> {
         let mut conn =
             crate::observability::acquire_writer(&self.pool, WriterOperation::Maintenance).await?;
+        // scope-lint: fleet: single-leader status publisher lists unpublished cancellations across active communities
         let rows = sqlx::query(
             "SELECT s.community_id, c.host, s.author, s.schedule_id, s.generation, s.reason, \
                     s.ended_at \
@@ -1425,7 +1431,7 @@ impl Db {
     ) -> Result<bool> {
         let mut tx = crate::begin_community_event_write_transaction(
             &self.pool,
-            community,
+            WriteScope::Home(community),
             WriterOperation::Maintenance,
         )
         .await?;
@@ -1459,7 +1465,7 @@ impl Db {
     ) -> Result<bool> {
         let mut tx = crate::begin_community_event_write_transaction(
             &self.pool,
-            community,
+            WriteScope::Home(community),
             WriterOperation::EventWrite,
         )
         .await?;
@@ -1553,6 +1559,7 @@ impl Db {
         }
 
         let (after_secs, after_nanos) = after_recorded.unwrap_or((i64::MIN, -1));
+        // scope-lint: fleet: disconnect sweep matches operator-global nip_fi_disconnects across active communities; cancellations run per community via sweep_admitted_communities
         let rows = sqlx::query(concat!(
             "WITH d AS ( \
                  SELECT issuer, target_pubkey, revoke_through, \
@@ -1710,6 +1717,7 @@ impl Db {
     pub async fn expire_schedules(&self, text_cutoff: i64, status_cutoff: i64) -> Result<u64> {
         let mut conn =
             crate::observability::acquire_writer(&self.pool, WriterOperation::Maintenance).await?;
+        // scope-lint: fleet: retention sweep discovers communities with expired schedules; deletions run per community via sweep_admitted_communities
         let communities: Vec<Uuid> = sqlx::query_scalar(
             "SELECT community_id FROM ( \
                  SELECT DISTINCT community_id FROM scheduled_sends \

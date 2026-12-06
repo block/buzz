@@ -348,7 +348,7 @@ async fn an_active_instruction_meets_every_check_before_it_is_stored() {
     let archived = create_channel(&b.f.state, &b.f.tenant, &b.author, &[]).await;
     b.f.state
         .db
-        .archive_channel(b.f.tenant.community(), archived)
+        .archive_channel(buzz_db::Scope::Channel(b.f.tenant.community(), archived))
         .await
         .expect("archive");
 
@@ -524,7 +524,7 @@ async fn an_active_instruction_meets_every_check_before_it_is_stored() {
     b.f.state
         .db
         .timeout_community_member(
-            b.f.tenant.community(),
+            buzz_db::Scope::Home(b.f.tenant.community()),
             &b.author.public_key().to_bytes(),
             &stranger.public_key().to_bytes(),
             muted_until,

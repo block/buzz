@@ -61,7 +61,7 @@ pub struct MessageEditState {
 /// Used by atomic scheduled-send release so uploader previews are only consumed
 /// when the message actually commits.
 pub async fn record_media_publications_in_transaction(
-    tx: &mut crate::AdmittedTx,
+    tx: &mut crate::CommunityTx,
     hashes: &[String],
 ) -> Result<()> {
     if hashes.is_empty() {

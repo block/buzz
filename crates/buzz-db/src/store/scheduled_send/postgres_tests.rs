@@ -104,10 +104,13 @@ const ACTIVE: ActiveSchedule = ActiveSchedule {
 };
 
 async fn new_community(db: &Db, prefix: &str) -> CommunityId {
-    db.ensure_configured_community(&format!("{prefix}-{}.test", Uuid::new_v4().simple()))
-        .await
-        .expect("community")
-        .id
+    db.ensure_configured_community(
+        crate::Scope::Fleet,
+        &format!("{prefix}-{}.test", Uuid::new_v4().simple()),
+    )
+    .await
+    .expect("community")
+    .id
 }
 
 async fn head_state(db: &Db, community: CommunityId, author: &Keys, schedule: &str) -> String {
@@ -217,7 +220,10 @@ impl Fixture {
 
     async fn stored(&self, event: &Event) -> bool {
         self.db
-            .get_event_by_id_including_deleted(self.community, event.id.as_bytes())
+            .get_event_by_id_including_deleted(
+                crate::Scope::Community(self.community),
+                event.id.as_bytes(),
+            )
             .await
             .expect("read event")
             .is_some()
@@ -354,7 +360,7 @@ async fn relay_cancellation_erases_instructions_and_stores_one_status() {
     let moved_event = f.open(&bystander, &moved, elsewhere).await;
 
     let mut tx =
-        f.db.begin_event_write_transaction(f.community)
+        f.db.begin_event_write_transaction(crate::WriteScope::Home(f.community))
             .await
             .unwrap();
     let cancelled = cancel_schedules_in_transaction(
@@ -373,7 +379,7 @@ async fn relay_cancellation_erases_instructions_and_stores_one_status() {
     assert_eq!(f.state(&bystander, &other).await, "pending");
 
     let mut tx =
-        f.db.begin_event_write_transaction(f.community)
+        f.db.begin_event_write_transaction(crate::WriteScope::Home(f.community))
             .await
             .unwrap();
     let cancelled = cancel_schedules_in_transaction(
@@ -758,7 +764,7 @@ async fn fenced_community_does_not_starve_statuses_and_retention_keeps_unpublish
     status_query.kinds = Some(vec![KIND_SCHEDULE_STATUS as i32]);
     status_query.p_tag_hex = Some(author.public_key().to_hex());
     let found_statuses =
-        f.db.query_events(&status_query)
+        f.db.query_events(crate::Scope::Community(active), &status_query)
             .await
             .expect("query status by #p");
     assert!(
@@ -957,7 +963,7 @@ async fn nip_fi_disconnect_commits_past_fenced_community_and_release_rechecks_fe
         owner: None,
     };
     let mut tx =
-        f.db.begin_event_write_transaction(fenced)
+        f.db.begin_event_write_transaction(crate::WriteScope::Home(fenced))
             .await
             .expect("begin tx");
     let pending = PendingSchedule {
@@ -1162,7 +1168,7 @@ async fn concurrent_accept_and_disconnect_never_release_fenced_send() {
                 // Release-time check MUST refuse with `Disconnected` even before
                 // the background sweep runs.
                 let mut tx =
-                    f.db.begin_event_write_transaction(f.community)
+                    f.db.begin_event_write_transaction(crate::WriteScope::Home(f.community))
                         .await
                         .expect("begin tx");
                 let pending = PendingSchedule {
@@ -1292,7 +1298,7 @@ async fn concurrent_accept_and_disconnect_never_release_fenced_send() {
         };
         let st_late = status_event(&Keys::generate(), &ser_author, &sched);
         let mut late_tx =
-            f.db.begin_event_write_transaction(f.community)
+            f.db.begin_event_write_transaction(crate::WriteScope::Home(f.community))
                 .await
                 .expect("late tx");
         assert_eq!(
@@ -1314,7 +1320,7 @@ async fn concurrent_accept_and_disconnect_never_release_fenced_send() {
         // Hold an open release tx past `mark_schedule_sent_in_transaction`.
         let st = status_event(&Keys::generate(), &ser_author, &sched);
         let mut release_tx =
-            f.db.begin_event_write_transaction(f.community)
+            f.db.begin_event_write_transaction(crate::WriteScope::Home(f.community))
                 .await
                 .expect("release tx");
         assert_eq!(

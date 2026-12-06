@@ -4908,7 +4908,7 @@ pub async fn persist_dm_message(
 /// caller that commits related writes with the message. The caller owns
 /// commit or rollback.
 pub(crate) async fn persist_dm_message_in_transaction(
-    tx: &mut buzz_db::AdmittedTx,
+    tx: &mut buzz_db::CommunityTx,
     state: &Arc<AppState>,
     event: &Event,
     channel_id: Uuid,

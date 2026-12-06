@@ -581,7 +581,11 @@ impl Db {
                 .bind(claim.revoke_through)
                 .bind(now_secs)
                 .bind(now_nanos)
-                .bind(claim.until_secs)
+                .bind(
+                    claim
+                        .until_secs
+                        .clamp(MIN_NIP_FI_TIMESTAMP_SECS, MAX_NIP_FI_TIMESTAMP_SECS),
+                )
                 .bind(claim.until_nanos)
                 .bind(retain_until_secs)
                 .execute(&mut *tx)
@@ -704,6 +708,7 @@ impl Db {
         let mut conn =
             crate::observability::acquire_writer(&self.pool, WriterOperation::Maintenance).await?;
         let (_, now_secs, now_nanos) = storage_clock_now_on(&mut conn).await?;
+        // scope-lint: fleet: operator-global nip_fi_disconnects pruner checks pending scheduled_sends across all non-tombstone communities
         let deleted = sqlx::query(concat!(
             "DELETE FROM nip_fi_disconnects \
              WHERE id IN ( \
@@ -998,8 +1003,9 @@ mod postgres_tests {
         );
 
         // 3b. Negative `until_secs` (disconnect now, no future block) also
-        // takes the past-until replay-only path without returning InvalidData.
-        let mut neg_past = claim(issuer, "jti-past-neg", target, -100, 0, None);
+        // takes the past-until path without returning InvalidData.
+        let neg_issuer = "https://neg-until.example";
+        let mut neg_past = claim(neg_issuer, "jti-past-neg", target, -100, 0, None);
         neg_past.active_capacity = 1;
         assert_eq!(
             db.claim_nip_fi_disconnect(NipFiDisconnectMode::Enforce, &neg_past)
@@ -1274,6 +1280,55 @@ mod postgres_tests {
         .unwrap();
         assert_eq!(concurrent_active, 2);
 
+        // 8b. Concurrent past-until claims for one issuer serialize on
+        // `lock_nip_fi_issuer` and never overshoot `retained_capacity`.
+        let concurrent_ret_issuer = "https://concurrent-ret-cap.example";
+        let mut ret_tasks = Vec::new();
+        for idx in 0u8..8 {
+            let db_c = db.clone();
+            ret_tasks.push(tokio::spawn(async move {
+                let jti = format!("jti-conc-ret-{idx}");
+                let mut c = claim(
+                    concurrent_ret_issuer,
+                    &jti,
+                    [0x80 + idx; 32],
+                    now_secs - 10,
+                    0,
+                    None,
+                );
+                c.retained_capacity = 2;
+                db_c.claim_nip_fi_disconnect(NipFiDisconnectMode::Enforce, &c)
+                    .await
+                    .unwrap()
+            }));
+        }
+        let mut ret_claimed = 0usize;
+        let mut ret_full = 0usize;
+        for task in ret_tasks {
+            match task.await.unwrap() {
+                NipFiClaimOutcome::Claimed => ret_claimed += 1,
+                NipFiClaimOutcome::Full => ret_full += 1,
+                other => panic!("unexpected concurrent retained outcome: {other:?}"),
+            }
+        }
+        assert_eq!(
+            ret_claimed, 2,
+            "concurrent retained claims must honor cap=2"
+        );
+        assert_eq!(
+            ret_full, 6,
+            "remaining concurrent retained claims must return Full"
+        );
+        let concurrent_retained: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM nip_fi_disconnects \
+             WHERE mode = 'enforce' AND issuer = $1 AND NOT is_active",
+        )
+        .bind(concurrent_ret_issuer)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(concurrent_retained, 2);
+
         // 9. Every schema CHECK constraint rejects out-of-range writes under its
         // own constraint name (distinct targets so unique indexes cannot mask it).
         let check_cases: Vec<(&str, std::result::Result<_, sqlx::Error>)> = vec![
@@ -1383,12 +1438,18 @@ mod postgres_tests {
         let pruned_replays = db.prune_expired_nip_fi_command_replays(100).await.unwrap();
         assert!(pruned_replays >= 1);
 
+        let expected_inactive: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM nip_fi_disconnects WHERE NOT is_active")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!(expected_inactive >= 4);
         sqlx::query("UPDATE nip_fi_disconnects SET retain_until_secs = $1 WHERE NOT is_active")
             .bind(now_secs - 1)
             .execute(&pool)
             .await
             .unwrap();
         let pruned_disconnects = db.prune_expired_nip_fi_disconnects(100).await.unwrap();
-        assert_eq!(pruned_disconnects, 4);
+        assert_eq!(pruned_disconnects, expected_inactive as u64);
     }
 }

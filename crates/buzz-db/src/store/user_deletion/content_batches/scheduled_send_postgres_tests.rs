@@ -94,7 +94,7 @@ async fn schedules_of_a_user_and_their_agents_are_removed_with_their_events() {
     let (db, c, _, alice, bob) = setup().await;
     let relay = Keys::generate();
     let agent = Keys::generate();
-    db.ensure_user(c, agent.public_key().as_bytes())
+    db.ensure_user(crate::Scope::Home(c), agent.public_key().as_bytes())
         .await
         .unwrap();
     sqlx::query("UPDATE users SET agent_owner_pubkey=$2 WHERE community_id=$1 AND pubkey=$3")
