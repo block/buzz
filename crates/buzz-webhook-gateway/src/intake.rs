@@ -1,4 +1,4 @@
-//! Public intake: `POST /webhooks/{integration_id}`.
+//! Public intake: `POST /v1/webhooks/{integration_id}`.
 //!
 //! ```text
 //! provider ──POST──▶ host == integration.community_host? ──▶ enabled? ──▶ adapter.verify
@@ -30,7 +30,7 @@ use uuid::Uuid;
 
 /// Intake routes, mounted on the public router only.
 pub fn routes() -> Router<AppState> {
-    Router::new().route("/webhooks/{integration_id}", post(receive))
+    Router::new().route("/v1/webhooks/{integration_id}", post(receive))
 }
 
 /// Fixed one-minute window per integration. Keys are ids of integrations
@@ -329,7 +329,7 @@ mod tests {
         delivery_id: &str,
         body: &[u8],
     ) -> (StatusCode, serde_json::Value) {
-        let request = Request::post(format!("/webhooks/{}", fx.id))
+        let request = Request::post(format!("/v1/webhooks/{}", fx.id))
             .header("host", host)
             .header("content-type", "application/json")
             .header("x-github-delivery", delivery_id)
@@ -394,7 +394,7 @@ mod tests {
         let (status, _) = deliver(&fx, HOST_NAME, b"whsec", "", body).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
 
-        let unknown = Request::post(format!("/webhooks/{}", Uuid::new_v4()))
+        let unknown = Request::post(format!("/v1/webhooks/{}", Uuid::new_v4()))
             .header("host", HOST_NAME)
             .body(Body::from("{}"))
             .unwrap();
