@@ -141,7 +141,7 @@ async fn relay_creates_reads_and_idempotently_retries_an_integration() {
     assert_eq!(body["has_secret"], false);
     assert_eq!(
         body["delivery_url"],
-        format!("https://acme.communities.example.org/webhooks/{id}")
+        format!("https://acme.communities.example.org/v1/webhooks/{id}")
     );
 
     let (status, replay) = call(

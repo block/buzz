@@ -8,7 +8,7 @@ For Kubernetes installation and container packages, see the
 [webhook gateway Helm chart](../../deploy/charts/buzz-webhook-gateway/README.md).
 
 ```text
-provider ──POST /webhooks/{integration}──▶ intake: Host check, HMAC, dedupe
+provider ──POST /v1/webhooks/{integration}──▶ intake: Host check, HMAC, dedupe
                                               │ webhook_gateway_deliveries
                                               ▼
                                            fan-out: channel expression or subscription filters, then render
@@ -299,7 +299,7 @@ integration's `community_host`, so send it to `localhost`, not `127.0.0.1`.
 
 ```bash
 BODY='{"action":"opened","number":42,"pull_request":{"title":"Fix the build"}}'
-curl -s -X POST http://localhost:8480/webhooks/$INTEGRATION \
+curl -s -X POST http://localhost:8480/v1/webhooks/$INTEGRATION \
   -H 'Content-Type: application/json' \
   -H 'X-GitHub-Event: pull_request' -H "X-GitHub-Delivery: $(uuidgen)" \
   -H "X-Hub-Signature-256: sha256=$(printf '%s' "$BODY" | openssl dgst -sha256 -hmac "$(cat $GW/github.secret)" -hex | awk '{print $NF}')" \
@@ -366,7 +366,7 @@ its record, including other community members in an open channel.
        '{action:$action,number:42,pull_request:{title:"Example"}}')
      signature=$(printf '%s' "$body" | openssl dgst -sha256 \
        -hmac "$(cat "$GW/github.secret")" | awk '{print $NF}')
-     curl -fsS "http://localhost:8480/webhooks/$INTEGRATION" \
+     curl -fsS "http://localhost:8480/v1/webhooks/$INTEGRATION" \
        -H 'Content-Type: application/json' -H 'X-GitHub-Event: pull_request' \
        -H "X-GitHub-Delivery: $2" -H "X-Hub-Signature-256: sha256=$signature" \
        --data-binary "$body"
