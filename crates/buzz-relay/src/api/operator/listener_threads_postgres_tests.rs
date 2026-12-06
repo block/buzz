@@ -53,6 +53,7 @@ async fn listener_thread_route_requires_both_listener_auth_and_target_scoped_con
     state
         .db
         .register_operator_listener_pubkeys(
+            buzz_db::Scope::Fleet,
             listener.public_key().as_bytes(),
             &[target.public_key().to_bytes().to_vec()],
         )
