@@ -51,8 +51,8 @@ pub(crate) async fn run_migrations_through(pool: &PgPool, target: i64) -> Result
 /// the historical fence objects. These fixtures never migrate further.
 #[cfg(test)]
 pub(crate) async fn add_catalog_schema_after_fence_retirement(pool: &PgPool) -> Result<()> {
-    // Tenant tables (0106, 0107) and upload lease attribution (0111).
-    for version in [106, 107, 111] {
+    // Tenant tables (0106, 0107, 0112) and upload lease attribution (0111).
+    for version in [106, 107, 111, 112] {
         let migration = MIGRATOR
             .iter()
             .find(|migration| migration.version == version)
