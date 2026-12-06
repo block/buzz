@@ -7,7 +7,9 @@ mod integration_config;
 mod memory;
 mod outbox;
 
-pub use integration_config::{DeliveryMode, GroupKeyAction, IntegrationConfig};
+pub use integration_config::{
+    DeliveryMode, GroupKeyAction, IntegrationConfig, IntegrationExpressions,
+};
 
 #[cfg(test)]
 pub(crate) use memory::MemoryStore;
@@ -89,7 +91,7 @@ impl IntegrationSecret {
     }
 }
 
-/// Verified source-agent binding and optional encrypted provider secret from a user PUT.
+/// Verified source-agent binding and optional encrypted provider secret at creation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Registration {
     pub agent: nostr::PublicKey,
@@ -97,19 +99,31 @@ pub struct Registration {
     pub secret: Option<(String, Vec<u8>)>,
 }
 
+/// The source agent and its individual owner, verified against the current profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VerifiedOwner {
+    pub agent: nostr::PublicKey,
+    pub owner: nostr::PublicKey,
+}
+
 /// A management mutation. Every mutation carries the caller's `operation_id`
 /// and the integration revision it produces; the store applies it at most once.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Mutation {
-    /// Create at a gateway-assigned ID or update an existing integration.
-    PutIntegration {
-        create: bool,
+    /// Create at a gateway-assigned ID.
+    CreateIntegration {
         registration: Option<Registration>,
         community_host: String,
         provider: Provider,
         config: IntegrationConfig,
     },
+    /// Replace only the four CEL expressions on an existing integration.
+    ReplaceExpressions {
+        binding: Option<VerifiedOwner>,
+        expressions: IntegrationExpressions,
+    },
     PutSecret {
+        binding: Option<VerifiedOwner>,
         key_id: String,
         ciphertext: Vec<u8>,
         grace: Duration,
@@ -128,11 +142,24 @@ pub struct Operation {
 }
 
 impl Operation {
+    pub(crate) fn verified_owner(&self) -> Option<VerifiedOwner> {
+        match &self.mutation {
+            Mutation::CreateIntegration {
+                registration: Some(r),
+                ..
+            } => Some(VerifiedOwner {
+                agent: r.agent,
+                owner: r.owner,
+            }),
+            Mutation::ReplaceExpressions { binding, .. } | Mutation::PutSecret { binding, .. } => {
+                *binding
+            }
+            _ => None,
+        }
+    }
+
     pub(crate) fn creates_integration(&self) -> bool {
-        matches!(
-            &self.mutation,
-            Mutation::PutIntegration { create: true, .. }
-        )
+        matches!(&self.mutation, Mutation::CreateIntegration { .. })
     }
 
     pub(crate) fn check_target(&self, exists: bool) -> Result<(), ApplyOutcome> {
@@ -156,8 +183,15 @@ impl Operation {
             hasher.update(self.integration_id.as_bytes());
         }
         hasher.update(self.revision.to_be_bytes());
+        if !self.creates_integration() {
+            if let Some(binding) = self.verified_owner() {
+                hasher.update(b"owner_edit\0");
+                hasher.update(binding.agent.as_bytes());
+                hasher.update(binding.owner.as_bytes());
+            }
+        }
         match &self.mutation {
-            Mutation::PutIntegration {
+            Mutation::CreateIntegration {
                 community_host,
                 provider,
                 config,
@@ -176,6 +210,10 @@ impl Operation {
                 hasher.update(provider.as_str().as_bytes());
                 hasher.update(b"\0");
                 config.fingerprint(&mut hasher);
+            }
+            Mutation::ReplaceExpressions { expressions, .. } => {
+                hasher.update(b"replace_expressions\0");
+                expressions.fingerprint(&mut hasher);
             }
             Mutation::PutSecret { grace, .. } => {
                 hasher.update(b"put_secret\0");
@@ -220,11 +258,8 @@ pub enum ApplyOutcome {
     StaleRevision { current: i64 },
     /// The mutation needs an integration that does not exist.
     NotFound,
-    /// An integration stays bound to the community it was created for:
-    /// queued messages are signed for and sent to that community.
-    CommunityChanged,
-    /// An integration keeps the routing mode selected when its source-agent was created.
-    DeliveryModeChanged,
+    /// Caller-selected delivery requires a destination channel expression.
+    MissingChannelExpression,
     /// This integration or agent is already bound to another registration.
     BindingConflict,
     /// A new registration for a shared-secret provider requires its secret.
@@ -432,6 +467,12 @@ pub trait Store: OutboxStore + Send + Sync {
     ) -> Result<bool, StoreError>;
     /// Look up an integration by id.
     async fn integration(&self, id: Uuid) -> Result<Option<Integration>, StoreError>;
+    /// Source agent of a person-owned integration in this community.
+    async fn individual_source_agent(
+        &self,
+        id: Uuid,
+        community: &str,
+    ) -> Result<Option<nostr::PublicKey>, StoreError>;
     async fn owned_integrations(
         &self,
         community: &str,
@@ -506,36 +547,15 @@ pub fn transition(
             });
         }
     }
-    if let (
-        Mutation::PutIntegration {
-            community_host,
-            config,
-            ..
-        },
-        Some(current),
-    ) = (&operation.mutation, &integration)
-    {
-        if *community_host != current.community_host {
-            return Err(ApplyOutcome::CommunityChanged);
-        }
-        if current.config.delivery_mode != config.delivery_mode {
-            return Err(ApplyOutcome::DeliveryModeChanged);
-        }
-    }
     let replacement = match &operation.mutation {
-        Mutation::PutIntegration {
+        Mutation::CreateIntegration {
             registration: Some(registration),
             provider,
             ..
         } => {
             let secret_added_later = crate::providers::adapter(*provider).secret_policy()
                 == crate::providers::SecretPolicy::Optional;
-            if registration.secret.is_none()
-                && !secret_added_later
-                && integration
-                    .as_ref()
-                    .is_none_or(|old| old.provider != *provider)
-            {
+            if registration.secret.is_none() && !secret_added_later {
                 return Err(ApplyOutcome::MissingSecret);
             }
             registration
@@ -547,30 +567,36 @@ pub fn transition(
             key_id,
             ciphertext,
             grace,
+            ..
         } => Some((key_id, ciphertext, *grace)),
         _ => None,
     };
     let mut next = match (&operation.mutation, integration) {
         (
-            Mutation::PutIntegration {
+            Mutation::CreateIntegration {
                 community_host,
                 provider,
                 config,
                 ..
             },
-            existing,
+            None,
         ) => Integration {
             id: operation.integration_id,
             community_host: community_host.clone(),
             provider: *provider,
             config: config.clone(),
             revision: operation.revision,
-            enabled: existing.as_ref().is_none_or(|e| e.enabled),
-            disabled_at: existing.as_ref().and_then(|e| e.disabled_at),
-            created_at: existing.as_ref().map_or(now, |e| e.created_at),
+            enabled: true,
+            disabled_at: None,
+            created_at: now,
             updated_at: now,
         },
+        (Mutation::CreateIntegration { .. }, Some(_)) => return Err(ApplyOutcome::Conflict),
         (_, None) => return Err(ApplyOutcome::NotFound),
+        (Mutation::ReplaceExpressions { expressions, .. }, Some(mut existing)) => {
+            existing.config.expressions = expressions.clone();
+            existing
+        }
         (Mutation::PutSecret { .. }, Some(existing)) => existing,
         (Mutation::Disable, Some(mut existing)) => {
             existing.enabled = false;
@@ -583,6 +609,14 @@ pub fn transition(
             existing
         }
     };
+    if matches!(
+        operation.mutation,
+        Mutation::CreateIntegration { .. } | Mutation::ReplaceExpressions { .. }
+    ) && next.config.delivery_mode == DeliveryMode::CallerSelectsChannel
+        && next.config.expressions.channel_expr.is_none()
+    {
+        return Err(ApplyOutcome::MissingChannelExpression);
+    }
     if let Some((key_id, ciphertext, grace)) = replacement {
         for secret in secrets.iter_mut().filter(|s| s.retired_at.is_none()) {
             secret.retired_at = Some(now);

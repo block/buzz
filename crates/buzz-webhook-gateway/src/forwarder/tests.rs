@@ -232,8 +232,7 @@ async fn seed_message(
                 operation_id: Uuid::new_v4(),
                 integration_id,
                 revision: 1,
-                mutation: Mutation::PutIntegration {
-                    create: true,
+                mutation: Mutation::CreateIntegration {
                     registration,
                     community_host: host.to_owned(),
                     provider: Provider::Github,

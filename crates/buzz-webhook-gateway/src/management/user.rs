@@ -1,6 +1,7 @@
 //! Direct, user-signed integration configuration on an operator-configured HTTPS origin.
 use super::{
-    apply, delivery_url, invalid, parse_body, store_error, Reject, MAX_MANAGEMENT_BODY_BYTES,
+    apply, apply_secret, delivery_url, invalid, parse_body, store_error, PutSecretBody, Reject,
+    ReplaceExpressionsBody, MAX_MANAGEMENT_BODY_BYTES,
 };
 use crate::config::RelayScheme;
 use crate::http::{error, AppState};
@@ -8,12 +9,13 @@ use crate::relay_client::NetworkRelayClient;
 use crate::signer::MessageSigner;
 use crate::store::Registration;
 use crate::store::{
-    DeliveryMode, GroupKeyAction, IntegrationConfig, Mutation, Operation, Provider,
+    DeliveryMode, GroupKeyAction, IntegrationConfig, IntegrationExpressions, Mutation, Operation,
+    Provider, VerifiedOwner,
 };
 use axum::http::{header, Uri};
 use axum::{
     body::Bytes,
-    extract::{OriginalUri, Path, Query, State},
+    extract::{FromRequest, FromRequestParts, OriginalUri, Path, Query, Request, State},
     http::{header::AUTHORIZATION, HeaderMap, Method, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post, put},
@@ -26,7 +28,7 @@ use nostr::{
     Event, JsonUtil, PublicKey, Timestamp,
 };
 use nostr::{Kind, Url};
-use serde::Deserialize;
+use serde::{de::DeserializeOwned, Deserialize};
 use std::{collections::HashMap, sync::Arc};
 use tokio::sync::Semaphore;
 use tower_http::{
@@ -76,6 +78,7 @@ pub(crate) fn routes() -> Router<AppState> {
     Router::new()
         .route("/v1/integrations", get(list).post(create))
         .route("/v1/integrations/{id}", put(configure))
+        .route("/v1/integrations/{id}/secret", put(put_secret))
         .route("/v1/integrations/{id}/delete", post(delete))
         .layer(RequestBodyLimitLayer::new(MAX_MANAGEMENT_BODY_BYTES))
         .layer(
@@ -88,7 +91,7 @@ pub(crate) fn routes() -> Router<AppState> {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Configure {
+struct CreateIntegration {
     operation_id: Uuid,
     revision: i64,
     source_agent: PublicKey,
@@ -292,84 +295,31 @@ async fn create(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    save(&state, None, &uri, &headers, &body).await
-}
-
-async fn configure(
-    State(state): State<AppState>,
-    Path(id): Path<Uuid>,
-    OriginalUri(uri): OriginalUri,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    save(&state, Some(id), &uri, &headers, &body).await
-}
-
-async fn save(
-    state: &AppState,
-    id: Option<Uuid>,
-    uri: &Uri,
-    headers: &HeaderMap,
-    body: &[u8],
-) -> Response {
-    let method = if id.is_none() {
-        HttpMethod::POST
-    } else {
-        HttpMethod::PUT
+    let user = match authorize(&state, &uri, &headers, HttpMethod::POST, &body).await {
+        Ok(user) => user,
+        Err(err) => return err.into_response(),
     };
-    let UserRequest {
-        management,
-        community,
-        owner,
-        timestamp,
-        ..
-    } = match authorize(state, uri, headers, method, body).await {
-        Ok(request) => request,
-        Err(rejection) => return rejection.into_response(),
-    };
-    let request: Configure = match parse_body(body) {
+    let request: CreateIntegration = match parse_body(&body) {
         Ok(request) => request,
         Err(err) => return err.into_response(),
     };
-    if request.revision <= 0
-        || (id.is_none() && request.revision != 1)
+    if request.revision != 1
         || (request.group_key_action.is_some() && request.group_key_expr.is_none())
     {
         return invalid();
     }
-    let Ok(query) = Url::parse(&format!(
-        "{}/query",
-        management.relay_scheme.origin(community, false)
-    )) else {
-        return invalid();
+    let binding = match verify_source(&user, request.source_agent).await {
+        Ok(binding) => binding,
+        Err(err) => return err.into_response(),
     };
-    let profile = match management
-        .current_profile(&query, request.source_agent)
-        .await
-    {
-        Ok(profile) => profile,
-        Err(()) => return error(StatusCode::SERVICE_UNAVAILABLE, "ownership_unavailable"),
-    };
-    let Some(profile) =
-        profile.filter(|p| individual_owner(p, request.source_agent, timestamp) == Some(owner))
-    else {
-        return error(StatusCode::FORBIDDEN, "not_integration_owner");
-    };
-    if !profile.tags.iter().any(|tag| {
-        let fields = tag.as_slice();
-        fields.first().is_some_and(|key| key == "t")
-            && fields
-                .get(1)
-                .is_some_and(|value| value == "buzz:integration-source")
-    }) {
-        return error(StatusCode::CONFLICT, "invalid_source_profile");
-    }
     let config = IntegrationConfig {
         delivery_mode: request.delivery_mode,
-        channel_expr: request.channel_expr,
-        message_expr: Some(request.message_expr),
-        message_data_expr: request.message_data_expr,
-        group_key_expr: request.group_key_expr,
+        expressions: IntegrationExpressions {
+            channel_expr: request.channel_expr,
+            message_expr: Some(request.message_expr),
+            message_data_expr: request.message_data_expr,
+            group_key_expr: request.group_key_expr,
+        },
         group_key_action: request.group_key_action.unwrap_or_default(),
     };
     let secret = match request.secret {
@@ -380,23 +330,109 @@ async fn save(
         None => None,
     };
     apply(
-        state,
+        &state,
         Operation {
             operation_id: request.operation_id,
-            integration_id: id.unwrap_or_else(Uuid::new_v4),
+            integration_id: Uuid::new_v4(),
             revision: request.revision,
-            mutation: Mutation::PutIntegration {
-                create: id.is_none(),
-                community_host: community.to_owned(),
+            mutation: Mutation::CreateIntegration {
+                community_host: user.community.to_owned(),
                 provider: request.provider,
                 config,
                 registration: Some(Registration {
-                    owner,
-                    agent: request.source_agent,
+                    owner: binding.owner,
+                    agent: binding.agent,
                     secret,
                 }),
             },
         },
+    )
+    .await
+}
+
+async fn verify_source(user: &UserRequest<'_>, agent: PublicKey) -> Result<VerifiedOwner, Reject> {
+    let query = Url::parse(&format!(
+        "{}/query",
+        user.management.relay_scheme.origin(user.community, false)
+    ))
+    .map_err(|_| Reject::Invalid)?;
+    let profile = user
+        .management
+        .current_profile(&query, agent)
+        .await
+        .map_err(|_| Reject::OwnershipUnavailable)?;
+    let Some(profile) =
+        profile.filter(|p| individual_owner(p, agent, user.timestamp) == Some(user.owner))
+    else {
+        return Err(Reject::NotIntegrationOwner);
+    };
+    if !profile.tags.iter().any(|tag| {
+        let fields = tag.as_slice();
+        fields.first().is_some_and(|key| key == "t")
+            && fields
+                .get(1)
+                .is_some_and(|value| value == "buzz:integration-source")
+    }) {
+        return Err(Reject::InvalidSourceProfile);
+    }
+    Ok(VerifiedOwner {
+        agent,
+        owner: user.owner,
+    })
+}
+
+/// An owner edit resolves the source agent from the community-scoped binding and
+/// verifies its current profile even when the operation is an idempotent retry.
+struct OwnedEdit<T> {
+    id: Uuid,
+    binding: VerifiedOwner,
+    body: T,
+}
+
+impl<T: DeserializeOwned + Send> FromRequest<AppState> for OwnedEdit<T> {
+    type Rejection = Response;
+
+    async fn from_request(request: Request, state: &AppState) -> Result<Self, Response> {
+        let (mut parts, body) = request.into_parts();
+        let Path(id) = Path::<Uuid>::from_request_parts(&mut parts, state)
+            .await
+            .map_err(IntoResponse::into_response)?;
+        let Ok(OriginalUri(uri)) = OriginalUri::from_request_parts(&mut parts, state).await;
+        let headers = parts.headers.clone();
+        let bytes = Bytes::from_request(Request::from_parts(parts, body), state)
+            .await
+            .map_err(IntoResponse::into_response)?;
+        let user = authorize(state, &uri, &headers, HttpMethod::PUT, &bytes)
+            .await
+            .map_err(IntoResponse::into_response)?;
+        let body = parse_body(&bytes).map_err(IntoResponse::into_response)?;
+        let agent = state
+            .store
+            .individual_source_agent(id, user.community)
+            .await
+            .map_err(store_error)?
+            .ok_or_else(|| Reject::NotFound.into_response())?;
+        let binding = verify_source(&user, agent)
+            .await
+            .map_err(IntoResponse::into_response)?;
+        Ok(Self { id, binding, body })
+    }
+}
+
+async fn configure(
+    State(state): State<AppState>,
+    edit: OwnedEdit<ReplaceExpressionsBody>,
+) -> Response {
+    apply(&state, edit.body.operation(edit.id, Some(edit.binding))).await
+}
+
+async fn put_secret(State(state): State<AppState>, edit: OwnedEdit<PutSecretBody>) -> Response {
+    apply_secret(
+        &state,
+        edit.id,
+        edit.body,
+        chrono::Duration::zero(),
+        Some(edit.binding),
     )
     .await
 }

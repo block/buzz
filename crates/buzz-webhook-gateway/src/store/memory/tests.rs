@@ -10,12 +10,18 @@ fn put(integration_id: Uuid, revision: i64) -> Operation {
         operation_id: Uuid::new_v4(),
         integration_id,
         revision,
-        mutation: Mutation::PutIntegration {
-            create: revision == 1,
-            registration: None,
-            community_host: "acme.communities.example.org".into(),
-            provider: Provider::Github,
-            config: IntegrationConfig::default(),
+        mutation: if revision == 1 {
+            Mutation::CreateIntegration {
+                registration: None,
+                community_host: "acme.communities.example.org".into(),
+                provider: Provider::Github,
+                config: IntegrationConfig::default(),
+            }
+        } else {
+            Mutation::ReplaceExpressions {
+                binding: None,
+                expressions: Default::default(),
+            }
         },
     }
 }
@@ -26,6 +32,7 @@ fn secret(integration_id: Uuid, revision: i64, grace_secs: i64) -> Operation {
         integration_id,
         revision,
         mutation: Mutation::PutSecret {
+            binding: None,
             key_id: "k1".into(),
             ciphertext: vec![revision as u8; 8],
             grace: Duration::seconds(grace_secs),
@@ -125,8 +132,7 @@ async fn claims_lease_due_rows_oldest_first_and_hide_them_until_the_lease_ends()
                 operation_id: Uuid::new_v4(),
                 integration_id,
                 revision: 1,
-                mutation: Mutation::PutIntegration {
-                    create: true,
+                mutation: Mutation::CreateIntegration {
                     registration: None,
                     community_host: "acme.communities.example.org".into(),
                     provider: Provider::Github,

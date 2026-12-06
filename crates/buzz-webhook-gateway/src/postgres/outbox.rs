@@ -303,8 +303,8 @@ mod postgres_tests {
     use crate::relay_client::{LookupResult, RelayClient, SubmitResult};
     use crate::signer::{GatewayKeySigner, Identity};
     use crate::store::{
-        DeliveryMode, DeliveryPage, GroupKeyAction, IntegrationConfig, Mutation, NewDelivery,
-        Operation, Provider, Store,
+        DeliveryMode, DeliveryPage, GroupKeyAction, IntegrationConfig, IntegrationExpressions,
+        Mutation, NewDelivery, Operation, Provider, Store,
     };
     use nostr::{Event, Keys, Url};
     use std::sync::{Arc, Mutex};
@@ -353,17 +353,22 @@ mod postgres_tests {
         let (integration_id, other_integration) = (Uuid::new_v4(), Uuid::new_v4());
         let configured = IntegrationConfig {
             delivery_mode: DeliveryMode::CallerSelectsChannel,
-            channel_expr: Some("payload.channel_id".to_owned()),
-            message_expr: Some("payload.title".to_owned()),
-            message_data_expr: Some("{\"status\": payload.action}".to_owned()),
-            group_key_expr: Some("string(payload.number)".to_owned()),
+            expressions: IntegrationExpressions {
+                channel_expr: Some("payload.channel_id".to_owned()),
+                message_expr: Some("payload.title".to_owned()),
+                message_data_expr: Some("{\"status\": payload.action}".to_owned()),
+                group_key_expr: Some("string(payload.number)".to_owned()),
+            },
             group_key_action: GroupKeyAction::UpdateMessage,
         };
         for (id, config) in [
             (
                 integration_id,
                 IntegrationConfig {
-                    message_data_expr: Some("{\"action\": payload.action}".to_owned()),
+                    expressions: IntegrationExpressions {
+                        message_data_expr: Some("{\"action\": payload.action}".to_owned()),
+                        ..Default::default()
+                    },
                     ..IntegrationConfig::default()
                 },
             ),
@@ -373,8 +378,7 @@ mod postgres_tests {
                 operation_id: Uuid::new_v4(),
                 integration_id: id,
                 revision: 1,
-                mutation: Mutation::PutIntegration {
-                    create: true,
+                mutation: Mutation::CreateIntegration {
                     registration: None,
                     community_host: "acme.communities.example.org".to_owned(),
                     provider: Provider::Github,

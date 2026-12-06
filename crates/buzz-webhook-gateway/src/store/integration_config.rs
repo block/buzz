@@ -13,7 +13,7 @@ pub enum DeliveryMode {
     /// delivery.
     #[default]
     ChannelSubscriptions,
-    /// [`IntegrationConfig::channel_expr`] resolves the payload to one
+    /// [`IntegrationExpressions::channel_expr`] resolves the payload to one
     /// destination channel.
     CallerSelectsChannel,
 }
@@ -56,6 +56,16 @@ pub enum GroupKeyAction {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IntegrationConfig {
     pub delivery_mode: DeliveryMode,
+    /// Action for a repeated key from `group_key_expr`.
+    pub group_key_action: GroupKeyAction,
+    /// CEL expressions replaced together by the management API.
+    #[serde(flatten)]
+    pub expressions: IntegrationExpressions,
+}
+
+/// The four CEL expressions evaluated for webhook deliveries.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IntegrationExpressions {
     /// Resolves the destination channel id. Required for
     /// [`DeliveryMode::CallerSelectsChannel`].
     pub channel_expr: Option<String>,
@@ -65,13 +75,11 @@ pub struct IntegrationConfig {
     pub message_data_expr: Option<String>,
     /// Extracts the key that groups related deliveries, such as an incident.
     pub group_key_expr: Option<String>,
-    /// Action for a repeated key from `group_key_expr`.
-    pub group_key_action: GroupKeyAction,
 }
 
-impl IntegrationConfig {
+impl IntegrationExpressions {
     /// The expressions in a fixed order, named by their request field.
-    pub fn expressions(&self) -> [(&'static str, Option<&str>); 4] {
+    pub(crate) fn fields(&self) -> [(&'static str, Option<&str>); 4] {
         [
             ("channel_expr", self.channel_expr.as_deref()),
             ("message_expr", self.message_expr.as_deref()),
@@ -80,13 +88,8 @@ impl IntegrationConfig {
         ]
     }
 
-    /// Feed every field into an operation fingerprint. Each expression is
-    /// length-prefixed so no expression collides with another request's, and
-    /// absent differs from every expression.
     pub(super) fn fingerprint(&self, hasher: &mut Sha256) {
-        hasher.update(self.delivery_mode.as_str().as_bytes());
-        hasher.update(b"\0");
-        for (_, expression) in self.expressions() {
+        for (_, expression) in self.fields() {
             match expression {
                 None => hasher.update(b"\0"),
                 Some(source) => {
@@ -100,6 +103,17 @@ impl IntegrationConfig {
                 }
             }
         }
+    }
+}
+
+impl IntegrationConfig {
+    /// Feed every field into an operation fingerprint. Each expression is
+    /// length-prefixed so no expression collides with another request's, and
+    /// absent differs from every expression.
+    pub(super) fn fingerprint(&self, hasher: &mut Sha256) {
+        hasher.update(self.delivery_mode.as_str().as_bytes());
+        hasher.update(b"\0");
+        self.expressions.fingerprint(hasher);
         hasher.update(match self.group_key_action {
             GroupKeyAction::ReplyInThread => b"reply_in_thread".as_slice(),
             GroupKeyAction::UpdateMessage => b"update_message",
@@ -127,19 +141,31 @@ mod tests {
                 ..base.clone()
             },
             IntegrationConfig {
-                channel_expr: some(),
+                expressions: IntegrationExpressions {
+                    channel_expr: some(),
+                    ..Default::default()
+                },
                 ..base.clone()
             },
             IntegrationConfig {
-                message_expr: some(),
+                expressions: IntegrationExpressions {
+                    message_expr: some(),
+                    ..Default::default()
+                },
                 ..base.clone()
             },
             IntegrationConfig {
-                message_data_expr: some(),
+                expressions: IntegrationExpressions {
+                    message_data_expr: some(),
+                    ..Default::default()
+                },
                 ..base.clone()
             },
             IntegrationConfig {
-                group_key_expr: some(),
+                expressions: IntegrationExpressions {
+                    group_key_expr: some(),
+                    ..Default::default()
+                },
                 ..base.clone()
             },
             IntegrationConfig {

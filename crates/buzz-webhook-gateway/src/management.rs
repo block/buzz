@@ -18,14 +18,14 @@
 mod cel_validator;
 pub mod user;
 
-use cel_validator::refuse_config;
+use cel_validator::{invalid_expression, refuse_expressions};
 
 use crate::config::RelayScheme;
 use crate::http::{error, AppState};
-use crate::secrets::MAX_SECRET_BYTES;
 use crate::store::{
     ApplyOutcome, DeliveryCursor, DeliveryMode, DeliveryPage, DeliveryState, GroupKeyAction,
-    IntegrationConfig, IntegrationView, Mutation, Operation, Provider, StoreError,
+    IntegrationConfig, IntegrationExpressions, IntegrationView, Mutation, Operation, Provider,
+    StoreError, VerifiedOwner,
 };
 use axum::{
     body::Bytes,
@@ -171,6 +171,9 @@ enum Reject {
     Invalid,
     NotFound,
     ProofReused,
+    OwnershipUnavailable,
+    NotIntegrationOwner,
+    InvalidSourceProfile,
     Store(StoreError),
 }
 
@@ -181,6 +184,11 @@ impl IntoResponse for Reject {
             Reject::Invalid => invalid(),
             Reject::NotFound => error(StatusCode::NOT_FOUND, "not_found"),
             Reject::ProofReused => error(StatusCode::UNAUTHORIZED, "proof_reused"),
+            Reject::OwnershipUnavailable => {
+                error(StatusCode::SERVICE_UNAVAILABLE, "ownership_unavailable")
+            }
+            Reject::NotIntegrationOwner => error(StatusCode::FORBIDDEN, "not_integration_owner"),
+            Reject::InvalidSourceProfile => error(StatusCode::CONFLICT, "invalid_source_profile"),
             Reject::Store(e) => store_error(e),
         }
     }
@@ -219,23 +227,26 @@ struct OperationEnvelope {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct PutIntegrationBody {
+struct CreateIntegrationBody {
     operation_id: Uuid,
     revision: i64,
     community_host: String,
     provider: Provider,
     #[serde(default)]
     delivery_mode: DeliveryMode,
-    #[serde(default)]
-    channel_expr: Option<String>,
-    #[serde(default)]
-    message_expr: Option<String>,
-    #[serde(default)]
-    message_data_expr: Option<String>,
-    #[serde(default)]
-    group_key_expr: Option<String>,
+    #[serde(flatten)]
+    expressions: IntegrationExpressions,
     #[serde(default)]
     group_key_action: GroupKeyAction,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReplaceExpressionsBody {
+    operation_id: Uuid,
+    revision: i64,
+    #[serde(flatten)]
+    expressions: IntegrationExpressions,
 }
 
 #[derive(Deserialize)]
@@ -244,6 +255,13 @@ struct PutSecretBody {
     operation_id: Uuid,
     revision: i64,
     secret: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RelaySecretBody {
+    #[serde(flatten)]
+    update: PutSecretBody,
     grace_seconds: u64,
 }
 
@@ -289,8 +307,13 @@ async fn apply(state: &AppState, operation: Operation) -> Response {
     if operation.revision <= 0 || (operation.creates_integration() && operation.revision != 1) {
         return invalid();
     }
-    if let Mutation::PutIntegration { config, .. } = &operation.mutation {
-        if let Some(refusal) = refuse_config(config).await {
+    let expressions = match &operation.mutation {
+        Mutation::CreateIntegration { config, .. } => Some(&config.expressions),
+        Mutation::ReplaceExpressions { expressions, .. } => Some(expressions),
+        _ => None,
+    };
+    if let Some(expressions) = expressions {
+        if let Some(refusal) = refuse_expressions(expressions).await {
             return refusal;
         }
     }
@@ -309,56 +332,34 @@ async fn apply(state: &AppState, operation: Operation) -> Response {
             .into_response(),
         Ok(ApplyOutcome::NotFound) => error(StatusCode::NOT_FOUND, "not_found"),
         Ok(ApplyOutcome::BindingConflict) => error(StatusCode::CONFLICT, "registration_conflict"),
-        Ok(ApplyOutcome::DeliveryModeChanged) => {
-            error(StatusCode::CONFLICT, "delivery_mode_immutable")
-        }
+        Ok(ApplyOutcome::MissingChannelExpression) => invalid_expression(
+            "channel_expr",
+            "required when delivery_mode is caller_selects_channel",
+        ),
         Ok(ApplyOutcome::MissingSecret) => error(StatusCode::BAD_REQUEST, "secret_required"),
-        Ok(ApplyOutcome::CommunityChanged) => {
-            error(StatusCode::CONFLICT, "community_host_immutable")
-        }
         Err(e) => store_error(e),
     }
 }
 
 async fn create_integration(
     State(state): State<AppState>,
-    RelayJson(request): RelayJson<PutIntegrationBody>,
-) -> Response {
-    save_integration(&state, None, request).await
-}
-
-async fn put_integration(
-    State(state): State<AppState>,
-    Path(id): Path<Uuid>,
-    RelayJson(request): RelayJson<PutIntegrationBody>,
-) -> Response {
-    save_integration(&state, Some(id), request).await
-}
-
-async fn save_integration(
-    state: &AppState,
-    id: Option<Uuid>,
-    request: PutIntegrationBody,
+    RelayJson(request): RelayJson<CreateIntegrationBody>,
 ) -> Response {
     if !valid_community_host(&request.community_host) {
         return invalid();
     }
     let config = IntegrationConfig {
         delivery_mode: request.delivery_mode,
-        channel_expr: request.channel_expr,
-        message_expr: request.message_expr,
-        message_data_expr: request.message_data_expr,
-        group_key_expr: request.group_key_expr,
+        expressions: request.expressions,
         group_key_action: request.group_key_action,
     };
     apply(
-        state,
+        &state,
         Operation {
             operation_id: request.operation_id,
-            integration_id: id.unwrap_or_else(Uuid::new_v4),
+            integration_id: Uuid::new_v4(),
             revision: request.revision,
-            mutation: Mutation::PutIntegration {
-                create: id.is_none(),
+            mutation: Mutation::CreateIntegration {
                 registration: None,
                 community_host: request.community_host,
                 provider: request.provider,
@@ -369,31 +370,68 @@ async fn save_integration(
     .await
 }
 
+async fn put_integration(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    RelayJson(request): RelayJson<ReplaceExpressionsBody>,
+) -> Response {
+    apply(&state, request.operation(id, None)).await
+}
+
+impl ReplaceExpressionsBody {
+    fn operation(self, id: Uuid, binding: Option<VerifiedOwner>) -> Operation {
+        Operation {
+            operation_id: self.operation_id,
+            integration_id: id,
+            revision: self.revision,
+            mutation: Mutation::ReplaceExpressions {
+                binding,
+                expressions: self.expressions,
+            },
+        }
+    }
+}
+
 async fn put_secret(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
-    RelayJson(request): RelayJson<PutSecretBody>,
+    RelayJson(request): RelayJson<RelaySecretBody>,
 ) -> Response {
-    if request.secret.is_empty()
-        || request.secret.len() > MAX_SECRET_BYTES
-        || request.grace_seconds > MAX_GRACE_SECONDS
-    {
+    if request.grace_seconds > MAX_GRACE_SECONDS {
         return invalid();
     }
+    apply_secret(
+        &state,
+        id,
+        request.update,
+        Duration::seconds(request.grace_seconds as i64),
+        None,
+    )
+    .await
+}
+
+async fn apply_secret(
+    state: &AppState,
+    id: Uuid,
+    request: PutSecretBody,
+    grace: Duration,
+    binding: Option<VerifiedOwner>,
+) -> Response {
     let ciphertext = match state.secrets.seal(request.secret.as_bytes()) {
         Ok(ciphertext) => ciphertext,
         Err(_) => return invalid(),
     };
     apply(
-        &state,
+        state,
         Operation {
             operation_id: request.operation_id,
             integration_id: id,
             revision: request.revision,
             mutation: Mutation::PutSecret {
+                binding,
                 key_id: state.secrets.current_id().to_owned(),
                 ciphertext,
-                grace: Duration::seconds(request.grace_seconds as i64),
+                grace,
             },
         },
     )
