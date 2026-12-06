@@ -1010,3 +1010,101 @@ async fn concurrent_http_joins_need_only_one_pool_connection_each() {
         }
     }
 }
+
+/// Mint is a raise: it must judge relay membership and restrictions from one
+/// snapshot. Removing a timed-out member and then lifting their timeout must
+/// never mint a microphone, because no committed state allowed one.
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn http_mint_reads_relay_membership_and_restrictions_from_one_snapshot() {
+    let mut f = Fixture::new().await;
+    f.role(f.parent, &f.actor, Some("member")).await;
+    f.role(f.child, &f.actor, Some("member")).await;
+    Arc::make_mut(&mut Arc::make_mut(&mut f.state).config).require_relay_membership = true;
+    let actor_hex = f.actor.public_key().to_hex();
+    let _ = f
+        .state
+        .db
+        .add_relay_member(
+            buzz_db::Scope::Home(f.community),
+            &actor_hex,
+            "member",
+            None,
+            &f.creator,
+        )
+        .await
+        .unwrap();
+    f.state
+        .db
+        .timeout_community_member(
+            buzz_db::Scope::Home(f.community),
+            &f.actor.public_key().to_bytes(),
+            &f.creator.public_key().to_bytes(),
+            chrono::Utc::now() + chrono::Duration::minutes(5),
+            None,
+        )
+        .await
+        .unwrap();
+    let can_publish = |response: &Value| {
+        jsonwebtoken::decode::<Value>(
+            response["grant"]["token"].as_str().unwrap(),
+            &jsonwebtoken::DecodingKey::from_secret(b"test-secret"),
+            &jsonwebtoken::Validation::default(),
+        )
+        .unwrap()
+        .claims["video"]["canPublish"]
+            .clone()
+    };
+    // Pre-control: the timed-out member is admitted listen-only.
+    let (status, response) = f.join(f.child, Some(f.parent), &f.actor, None).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(can_publish(&response), false);
+
+    let (arrived, release) = crate::nip_fi_test_hooks::huddle_mint_authority_hook::arm(f.community);
+    let joining = {
+        let (state, host, child, parent, actor) = (
+            f.state.clone(),
+            f.host.clone(),
+            f.child,
+            f.parent,
+            f.actor.clone(),
+        );
+        tokio::spawn(async move {
+            let path = format!("/huddle/{child}");
+            let body =
+                serde_json::to_vec(&json!({"op":"join", "parent_channel_id":parent})).unwrap();
+            let signed = proof(&actor, &host, &path, &body);
+            request_with_tag(state, &host, &path, &signed, &body, None).await
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(10), arrived)
+        .await
+        .unwrap()
+        .unwrap();
+    // Two production writes land between the mint's reads: the member is
+    // removed, then their timeout is lifted. At no instant was the actor both
+    // a relay member and free to publish.
+    let _ = f
+        .state
+        .db
+        .remove_relay_member(buzz_db::Scope::Home(f.community), &actor_hex, &f.creator)
+        .await
+        .unwrap();
+    assert!(f
+        .state
+        .db
+        .untimeout_community_member(
+            buzz_db::Scope::Home(f.community),
+            &f.actor.public_key().to_bytes(),
+            &f.creator.public_key().to_bytes(),
+        )
+        .await
+        .unwrap());
+    release.notify_one();
+    let (status, response) = joining.await.unwrap();
+    assert!(
+        status == StatusCode::FORBIDDEN
+            || (status == StatusCode::OK && can_publish(&response) == false),
+        "mint granted a microphone no committed state allowed: {status} {response}"
+    );
+}

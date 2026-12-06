@@ -717,6 +717,69 @@ pub(crate) async fn restriction_state_on(
     })
 }
 
+/// Each key's direct relay membership and effective restriction, in `keys`
+/// order, from one statement and therefore one snapshot. A permission raise
+/// must not combine one key's membership with another moment's restriction.
+/// An agent is also restricted by its owner's row (`users.agent_owner_pubkey`).
+pub(crate) async fn membership_and_restrictions_on(
+    connection: &mut sqlx::PgConnection,
+    community: CommunityId,
+    keys: &[&[u8]],
+) -> Result<Vec<(bool, RestrictionState)>> {
+    let rows = sqlx::query(
+        r#"
+        SELECT
+            EXISTS (SELECT 1 FROM relay_members m
+                    WHERE m.community_id = $1 AND m.pubkey = encode(k.key, 'hex')) AS member,
+            r.banned, r.own_banned, r.muted_until
+        FROM unnest($2::bytea[]) WITH ORDINALITY AS k(key, ord)
+        CROSS JOIN LATERAL (
+            SELECT
+                COALESCE(bool_or(banned AND (ban_expires_at IS NULL OR ban_expires_at > now())), false)
+                    AS banned,
+                COALESCE(bool_or(pubkey = k.key AND banned
+                                 AND (ban_expires_at IS NULL OR ban_expires_at > now())), false)
+                    AS own_banned,
+                max(CASE WHEN muted_until > now() THEN muted_until END) AS muted_until
+            FROM community_bans
+            WHERE community_id = $1
+              AND pubkey IN (
+                  SELECT k.key
+                  UNION ALL
+                  SELECT agent_owner_pubkey FROM users
+                  WHERE community_id = $1 AND pubkey = k.key AND agent_owner_pubkey IS NOT NULL
+              )
+        ) r
+        ORDER BY k.ord
+        "#,
+    )
+    .bind(community.as_uuid())
+    .bind(keys)
+    .fetch_all(connection)
+    .await?;
+    rows.iter()
+        .map(|row| {
+            Ok((
+                row.try_get("member")?,
+                RestrictionState {
+                    banned: row.try_get("banned")?,
+                    own_banned: row.try_get("own_banned")?,
+                    muted_until: row.try_get("muted_until")?,
+                },
+            ))
+        })
+        .collect()
+}
+
+/// [`membership_and_restrictions_on`] on an admitted transaction.
+pub async fn membership_and_restrictions_in_transaction(
+    tx: &mut crate::CommunityTx,
+    keys: &[&[u8]],
+) -> Result<Vec<(bool, RestrictionState)>> {
+    let community = tx.community();
+    membership_and_restrictions_on(tx.conn(), community, keys).await
+}
+
 /// Fetch the full ban/timeout row (moderation queue / audit views).
 pub async fn get_ban(
     pool: &PgPool,

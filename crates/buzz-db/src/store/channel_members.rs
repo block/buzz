@@ -507,14 +507,11 @@ async fn read_huddle_channel_authority(
         huddle_read_hook::after_channel(community_id).await;
     }
     // Last, so a pause after the channels shows restrictions share their snapshot.
-    let mut restrictions = Vec::with_capacity(keys.len());
-    let mut relay_members = Vec::with_capacity(keys.len());
-    for key in keys {
-        restrictions.push(crate::moderation::restriction_state_on(conn, community_id, key).await?);
-        relay_members.push(
-            crate::relay_members::is_relay_member_on(conn, community_id, &hex::encode(key)).await?,
-        );
-    }
+    let (relay_members, restrictions) =
+        crate::moderation::membership_and_restrictions_on(conn, community_id, keys)
+            .await?
+            .into_iter()
+            .unzip();
     let agent_owner = match keys.first() {
         Some(agent) => sqlx::query_scalar(
             "SELECT agent_owner_pubkey FROM users WHERE community_id = $1 AND pubkey = $2",

@@ -195,33 +195,29 @@ pub(crate) async fn handle(
     .await?;
     // Commit-time authority reads share the admitted transaction. Acquiring
     // from the pool here deadlocks a burst once every connection holds a tx.
-    let delegated_owner = principal
-        .token_owner
-        .or_else(|| state.config.allow_nip_oa_auth.then_some(owner).flatten());
-    for key in std::iter::once(principal.actor).chain(owner) {
-        if state.config.require_relay_membership {
-            let mut member =
-                buzz_db::relay_members::is_relay_member_in_transaction(&mut tx, &key.to_hex())
-                    .await
-                    .map_err(|_| Error::unavailable())?;
-            if !member && key == principal.actor {
-                if let Some(owner) = delegated_owner {
-                    member = buzz_db::relay_members::is_relay_member_in_transaction(
-                        &mut tx,
-                        &owner.to_hex(),
-                    )
-                    .await
-                    .map_err(|_| Error::unavailable())?;
-                }
-            }
-            if !member {
-                return Err(denied());
-            }
+    // Membership and restrictions decide a raise: read every key's in one
+    // statement so no answer mixes two moments.
+    let delegated = principal.token_owner.is_some() || state.config.allow_nip_oa_auth;
+    let keys: Vec<[u8; 32]> = std::iter::once(principal.actor)
+        .chain(owner)
+        .map(|key| key.to_bytes())
+        .collect();
+    #[cfg(test)]
+    crate::nip_fi_test_hooks::before_huddle_mint_authority_read(principal.tenant.community()).await;
+    let reads = buzz_db::moderation::membership_and_restrictions_in_transaction(
+        &mut tx,
+        &keys.iter().map(|key| key.as_slice()).collect::<Vec<_>>(),
+    )
+    .await
+    .map_err(|_| Error::unavailable())?;
+    let owner_member = reads.get(1).is_some_and(|(member, _)| *member);
+    for (i, (member, restriction)) in reads.iter().enumerate() {
+        if state.config.require_relay_membership
+            && !member
+            && !(i == 0 && delegated && owner_member)
+        {
+            return Err(denied());
         }
-        let restriction =
-            buzz_db::moderation::restriction_state_in_transaction(&mut tx, &key.to_bytes())
-                .await
-                .map_err(|_| Error::unavailable())?;
         if restriction.banned {
             return Err(denied());
         }

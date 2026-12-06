@@ -105,6 +105,12 @@ make_hook!(write_ban_check_hook, before_write_ban_check);
 make_hook!(command_ban_check_hook, before_command_ban_check);
 make_hook!(huddle_membership_lock_hook, before_membership_lock);
 make_hook!(huddle_participant_commit_hook, before_participant_commit);
+// `before_huddle_mint_authority_read`: fires in a huddle mint immediately
+// before its one-statement relay-membership and restriction read.
+make_hook!(
+    huddle_mint_authority_hook,
+    before_huddle_mint_authority_read
+);
 // `before_huddle_presence_read`: fires in a seat's presence check after its
 // relay-membership reads, immediately before the channel snapshot.
 make_hook!(huddle_presence_read_hook, before_huddle_presence_read);
