@@ -8,6 +8,7 @@
 // Response is the natural error type for axum handlers.
 #![allow(clippy::result_large_err)]
 
+use buzz_db::Scope;
 use std::sync::Arc;
 
 use axum::{
@@ -290,7 +291,7 @@ async fn authorize_management(
     let community = auth.tenant.community();
     let bound = state
         .db
-        .get_channel(community, channel)
+        .get_channel(Scope::Channel(community, channel))
         .await
         .map_err(backend)?;
     if bound.archived_at.is_some() {
@@ -314,7 +315,11 @@ async fn authorize_management(
     if named_manager(&auth.caller)
         || state
             .db
-            .is_agent_owner(community, repo.pubkey.as_bytes(), auth.caller.as_bytes())
+            .is_agent_owner(
+                Scope::Home(community),
+                repo.pubkey.as_bytes(),
+                auth.caller.as_bytes(),
+            )
             .await
             .map_err(backend)?
     {
@@ -323,14 +328,18 @@ async fn authorize_management(
     if let Some(principal) = &auth.delegated_owner {
         let role = state
             .db
-            .get_member_role(community, channel, principal.as_bytes())
+            .get_member_role(Scope::Channel(community, channel), principal.as_bytes())
             .await
             .map_err(backend)?;
         if role.is_some_and(|r| r.parse::<buzz_core::channel::MemberRole>().is_ok())
             && (named_manager(principal)
                 || state
                     .db
-                    .is_agent_owner(community, repo.pubkey.as_bytes(), principal.as_bytes())
+                    .is_agent_owner(
+                        Scope::Home(community),
+                        repo.pubkey.as_bytes(),
+                        principal.as_bytes(),
+                    )
                     .await
                     .map_err(backend)?)
         {
@@ -432,7 +441,11 @@ async fn set_default_branch(
             .map_err(backend)?;
             let (stored, inserted) = state
                 .db
-                .insert_event_with_serving_write_guard(serving_write.lease(), &event, None)
+                .insert_event_with_serving_write_guard(
+                    buzz_db::Scope::Home(serving_write.lease().community_id),
+                    serving_write.lease(),
+                    &event,
+                )
                 .await
                 .map_err(backend)?;
             if inserted {

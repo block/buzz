@@ -4,7 +4,7 @@
 //!
 //! nextest runs each test in its own process, so [`search_outbox::enable`]
 //! does not leak between tests.
-use crate::{event, search_outbox, Db, DbConfig};
+use crate::{event, search_outbox, Db, DbConfig, Scope};
 use buzz_core::CommunityId;
 use chrono::DateTime;
 use nostr::{Event, EventBuilder, Keys, Kind, Tag};
@@ -86,7 +86,7 @@ async fn claim_reads_the_current_state_of_queued_events() {
         .expect("register agent");
 
     let root = signed(&agent, 9, "root message", vec![]);
-    db.insert_event(community, &root, Some(channel))
+    db.insert_event(Scope::Channel(community, channel), &root)
         .await
         .expect("insert root");
     let reply = signed(
@@ -98,9 +98,8 @@ async fn claim_reads_the_current_state_of_queued_events() {
     let root_created = DateTime::from_timestamp(root.created_at.as_secs() as i64, 0).unwrap();
     let reply_created = DateTime::from_timestamp(reply.created_at.as_secs() as i64, 0).unwrap();
     db.insert_event_with_thread_metadata(
-        community,
+        Scope::Channel(community, channel),
         &reply,
-        Some(channel),
         Some(event::ThreadMetadataParams {
             event_id: reply.id.as_bytes(),
             event_created_at: reply_created,
@@ -163,7 +162,7 @@ async fn linking_an_owner_queues_the_authors_messages() {
         ("authentication", |db, community, agent, owner| {
             Box::pin(async move {
                 db.set_agent_owner_for_authorization(
-                    community,
+                    Scope::Home(community),
                     &agent.public_key().to_bytes(),
                     &owner.public_key().to_bytes(),
                 )
@@ -176,7 +175,7 @@ async fn linking_an_owner_queues_the_authors_messages() {
                 // The membership snapshot it returns is not under test.
                 drop(
                     db.claim_relay_membership_with_owner(
-                        community,
+                        Scope::Home(community),
                         &agent.public_key().to_hex(),
                         "member",
                         None,
@@ -197,7 +196,7 @@ async fn linking_an_owner_queues_the_authors_messages() {
         let agent = Keys::generate();
         let owner = Keys::generate();
         for keys in [&agent, &owner] {
-            db.ensure_user(community, &keys.public_key().to_bytes())
+            db.ensure_user(Scope::Home(community), &keys.public_key().to_bytes())
                 .await
                 .expect("ensure user");
         }
@@ -206,7 +205,7 @@ async fn linking_an_owner_queues_the_authors_messages() {
         let deleted = signed(&agent, 9, "deleted before the link", vec![]);
         let reaction = signed(&agent, 7, "+", vec![]);
         for event in [&live, &deleted, &reaction] {
-            db.insert_event(community, event, Some(channel))
+            db.insert_event(Scope::Channel(community, channel), event)
                 .await
                 .expect("insert event");
         }
@@ -253,7 +252,7 @@ async fn claim_reports_deleted_events_as_removed() {
     search_outbox::enable(pool).await.expect("enable outbox");
     let community = create_community(pool).await;
     let message = signed(&Keys::generate(), 9, "soon deleted", vec![]);
-    db.insert_event(community, &message, None)
+    db.insert_event(Scope::Home(community), &message)
         .await
         .expect("insert");
     sqlx::query("UPDATE events SET deleted_at = now() WHERE community_id = $1 AND id = $2")
@@ -282,13 +281,13 @@ async fn only_committed_searchable_events_queue() {
     search_outbox::enable(pool).await.expect("enable outbox");
     let community = create_community(pool).await;
     let keys = Keys::generate();
-    db.insert_event(community, &signed(&keys, 7, "+", vec![]), None)
+    db.insert_event(Scope::Home(community), &signed(&keys, 7, "+", vec![]))
         .await
         .expect("insert reaction");
     assert_eq!(queued(pool, community).await, 0, "kind 7 is not searchable");
 
     let mut tx = db
-        .begin_event_write_transaction(community)
+        .begin_event_write_transaction(crate::WriteScope::Community(community))
         .await
         .expect("begin");
     event::insert_event_in_transaction(&mut tx, &signed(&keys, 9, "rolled back", vec![]), None)
@@ -301,7 +300,7 @@ async fn only_committed_searchable_events_queue() {
         "a rollback queues nothing"
     );
 
-    db.insert_event(community, &signed(&keys, 9, "kept", vec![]), None)
+    db.insert_event(Scope::Home(community), &signed(&keys, 9, "kept", vec![]))
         .await
         .expect("insert message");
     let batch = search_outbox::claim_batch(pool, 10, &[])
@@ -324,9 +323,8 @@ async fn disabled_outbox_queues_nothing() {
     let pool = db.pool();
     let community = create_community(pool).await;
     db.insert_event(
-        community,
+        Scope::Home(community),
         &signed(&Keys::generate(), 9, "hello", vec![]),
-        None,
     )
     .await
     .expect("insert");
@@ -374,9 +372,8 @@ async fn enable_requires_the_table() {
         .expect_err("enable refuses a database without the table");
     let community = create_community(pool).await;
     db.insert_event(
-        community,
+        Scope::Home(community),
         &signed(&Keys::generate(), 9, "still stored", vec![]),
-        None,
     )
     .await
     .expect("admission works with the outbox off");
@@ -394,7 +391,7 @@ async fn claim_passes_over_skipped_and_held_communities() {
     let second = create_community(pool).await;
     let keys = Keys::generate();
     for community in [first, second] {
-        db.insert_event(community, &signed(&keys, 9, "queued", vec![]), None)
+        db.insert_event(Scope::Home(community), &signed(&keys, 9, "queued", vec![]))
             .await
             .expect("insert");
     }
@@ -440,9 +437,8 @@ async fn concurrent_claims_of_one_community_never_share_an_event() {
     let keys = Keys::generate();
     for n in 0..200 {
         db.insert_event(
-            community,
+            Scope::Home(community),
             &signed(&keys, 9, &format!("message {n}"), vec![]),
-            None,
         )
         .await
         .expect("insert");
@@ -533,7 +529,7 @@ async fn a_claim_looks_past_a_held_queue_head() {
     for n in 0..4 {
         let event = signed(&keys, 9, &format!("head {n}"), vec![]);
         head.insert(partition(&event));
-        db.insert_event(community, &event, None)
+        db.insert_event(Scope::Home(community), &event)
             .await
             .expect("insert");
     }
@@ -541,7 +537,7 @@ async fn a_claim_looks_past_a_held_queue_head() {
         .map(|n| signed(&keys, 9, &format!("behind {n}"), vec![]))
         .find(|event| !head.contains(&partition(event)))
         .expect("an event outside the head's partitions");
-    db.insert_event(community, &behind, None)
+    db.insert_event(Scope::Home(community), &behind)
         .await
         .expect("insert");
 
@@ -581,9 +577,8 @@ async fn a_claim_reports_the_session_idle_limit() {
         search_outbox::enable(pool).await.expect("enable outbox");
         let community = create_community(pool).await;
         db.insert_event(
-            community,
+            Scope::Home(community),
             &signed(&Keys::generate(), 9, "hello", vec![]),
-            None,
         )
         .await
         .expect("insert");

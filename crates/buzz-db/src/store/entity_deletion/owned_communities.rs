@@ -62,6 +62,7 @@ impl EntityDeletionStore {
     /// On explicit rerun restore the final checkpoint, preserving all earlier work.
     pub async fn resume_delegated_review(&self, id: Uuid) -> Result<()> {
         let mut tx = self.pool.begin().await?;
+        // scope-lint: manual: entity_deletion_* are not tenant tables; {} is a column list
         let request: Option<EntityRequest> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT {REQUEST_COLUMNS} FROM entity_deletion_requests
              WHERE id = $1 AND entity_type = 'user' AND status IN ('running','completed')

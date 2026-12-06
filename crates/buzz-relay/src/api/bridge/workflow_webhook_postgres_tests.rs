@@ -1,3 +1,4 @@
+use buzz_db::Scope;
 use std::sync::Arc;
 
 use axum::{
@@ -268,7 +269,7 @@ async fn webhook_admission_enforces_owner_ban_tenant_scope_and_lookup_failure() 
     assert_eq!(workflow_run_count(&pool, community_a, workflow_id).await, 1);
 
     db.ban_community_member(
-        buzz_core::CommunityId::from_uuid(community_a),
+        Scope::Home(buzz_core::CommunityId::from_uuid(community_a)),
         &owner_pubkey,
         &actor_pubkey,
         None,
@@ -299,7 +300,7 @@ async fn webhook_admission_enforces_owner_ban_tenant_scope_and_lookup_failure() 
 
     assert!(db
         .unban_community_member(
-            buzz_core::CommunityId::from_uuid(community_a),
+            Scope::Home(buzz_core::CommunityId::from_uuid(community_a)),
             &owner_pubkey,
             &actor_pubkey,
         )

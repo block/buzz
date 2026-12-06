@@ -1,6 +1,6 @@
 //! PostgreSQL regression tests for the production artifact transaction/query seams.
 use super::artifact::ArtifactOutcome;
-use crate::Db;
+use crate::{Db, Scope};
 use buzz_core::{artifact, CommunityId};
 use nostr::{Event, EventBuilder, Keys, Kind, Tag};
 use sqlx::PgPool;
@@ -97,7 +97,13 @@ impl Fixture {
     async fn accept(&self, e: &Event, source: Option<Uuid>) -> ArtifactOutcome {
         let env = artifact::validate(e).unwrap();
         self.db
-            .accept_artifact(self.community, e, &env, source, &self.relay)
+            .accept_artifact(
+                Scope::Channel(self.community, env.home),
+                e,
+                &env,
+                source,
+                &self.relay,
+            )
             .await
             .unwrap()
     }
@@ -112,7 +118,7 @@ impl Fixture {
     ) -> (Vec<buzz_core::StoredEvent>, i64) {
         self.db
             .query_artifacts(
-                self.community,
+                Scope::Community(self.community),
                 key.public_key().as_bytes(),
                 &artifact::parse_query(&value).unwrap(),
                 count,
@@ -209,7 +215,12 @@ async fn lifecycle_cas_queries_move_redaction_and_retention() {
     // everywhere and may then be purged.
     assert!(f
         .db
-        .soft_delete_event_and_update_thread(f.community, moved.id.as_bytes(), None, None)
+        .soft_delete_event_and_update_thread(
+            Scope::Community(f.community),
+            moved.id.as_bytes(),
+            None,
+            None
+        )
         .await
         .unwrap());
     assert_eq!(f.count(&f.owner, all.clone()).await, 0);
@@ -224,7 +235,12 @@ async fn lifecycle_cas_queries_move_redaction_and_retention() {
     );
     assert!(f
         .db
-        .soft_delete_event_and_update_thread(f.community, removal.event.id.as_bytes(), None, None)
+        .soft_delete_event_and_update_thread(
+            Scope::Community(f.community),
+            removal.event.id.as_bytes(),
+            None,
+            None
+        )
         .await
         .is_err());
 
@@ -470,7 +486,7 @@ async fn root_anchor_and_tenant_boundaries() {
         .tags([Tag::parse(["h", &f.a.to_string()]).unwrap()])
         .sign_with_keys(&f.owner)
         .unwrap();
-    f.db.insert_event(f.community, &anchor, Some(f.a))
+    f.db.insert_event(Scope::Channel(f.community, f.a), &anchor)
         .await
         .unwrap();
     let root = || vec![vec!["root".to_string(), anchor.id.to_hex()]];
@@ -499,7 +515,7 @@ async fn root_anchor_and_tenant_boundaries() {
     let other = Fixture::new().await;
     assert!(!other
         .db
-        .artifact_accepted(other.community, create.id.as_bytes())
+        .artifact_accepted(Scope::Community(other.community), create.id.as_bytes())
         .await
         .unwrap());
     let same_id = other.revision(d, "create", other.a, None, &other.owner, vec![]);
@@ -563,7 +579,13 @@ async fn quiescing_community_rejects_artifact_at_admission_before_coordinate_loc
         .unwrap();
     let error = tokio::time::timeout(
         std::time::Duration::from_secs(5),
-        f.db.accept_artifact(f.community, &create, &env, None, &f.relay),
+        f.db.accept_artifact(
+            Scope::Channel(f.community, env.home),
+            &create,
+            &env,
+            None,
+            &f.relay,
+        ),
     )
     .await
     .expect("admission must reject before waiting on the coordinate lock")
@@ -719,7 +741,7 @@ async fn sync_snapshot_pages_are_one_cut_and_head_includes_deletions() {
     ));
     let reader = f.owner.public_key();
     let mut snapshot =
-        f.db.open_artifact_snapshot(f.community, reader.as_bytes(), &[f.a])
+        f.db.open_artifact_snapshot(Scope::Channels(f.community, vec![f.a]), reader.as_bytes())
             .await
             .unwrap()
             .unwrap();
@@ -750,7 +772,7 @@ async fn sync_snapshot_pages_are_one_cut_and_head_includes_deletions() {
 
     // Predicates apply inside the snapshot.
     let mut filtered =
-        f.db.open_artifact_snapshot(f.community, reader.as_bytes(), &[f.a])
+        f.db.open_artifact_snapshot(Scope::Channels(f.community, vec![f.a]), reader.as_bytes())
             .await
             .unwrap()
             .unwrap();
@@ -762,31 +784,47 @@ async fn sync_snapshot_pages_are_one_cut_and_head_includes_deletions() {
 
     // A private channel the reader cannot read refuses the whole sync.
     assert!(matches!(
-        f.db.open_artifact_snapshot(f.community, f.peer.public_key().as_bytes(), &[f.a, f.b])
-            .await
-            .unwrap(),
+        f.db.open_artifact_snapshot(
+            Scope::Channels(f.community, vec![f.a, f.b]),
+            f.peer.public_key().as_bytes()
+        )
+        .await
+        .unwrap(),
         Err(super::artifact_query::SnapshotDenied::Restricted)
     ));
     // So does a channel that does not exist.
     assert!(matches!(
-        f.db.open_artifact_snapshot(f.community, reader.as_bytes(), &[Uuid::new_v4()])
-            .await
-            .unwrap(),
+        f.db.open_artifact_snapshot(
+            Scope::Channels(f.community, vec![Uuid::new_v4()]),
+            reader.as_bytes()
+        )
+        .await
+        .unwrap(),
         Err(super::artifact_query::SnapshotDenied::Restricted)
     ));
 
     let (head, is_deletion) =
-        f.db.artifact_head(f.community, reader.as_bytes(), ids[4], &[])
-            .await
-            .unwrap()
-            .unwrap();
+        f.db.artifact_head(
+            Scope::Community(f.community),
+            reader.as_bytes(),
+            ids[4],
+            &[],
+        )
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(head.event.id, deleted.id);
     assert!(is_deletion);
     let (head, is_deletion) =
-        f.db.artifact_head(f.community, reader.as_bytes(), ids[0], &[])
-            .await
-            .unwrap()
-            .unwrap();
+        f.db.artifact_head(
+            Scope::Community(f.community),
+            reader.as_bytes(),
+            ids[0],
+            &[],
+        )
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(head.event.id, heads[0].id);
     assert!(!is_deletion);
     let (view, _) = f
@@ -818,7 +856,12 @@ async fn sync_snapshot_pages_are_one_cut_and_head_includes_deletions() {
     ));
     assert!(f
         .db
-        .artifact_head(f.community, f.peer.public_key().as_bytes(), private, &[])
+        .artifact_head(
+            Scope::Community(f.community),
+            f.peer.public_key().as_bytes(),
+            private,
+            &[]
+        )
         .await
         .unwrap()
         .is_none());

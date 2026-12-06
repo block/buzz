@@ -1,5 +1,6 @@
 //! Community lifecycle and host-map persistence.
 
+use crate::Scope;
 use buzz_core::CommunityId;
 use buzz_datastore_tracing::datastore_span;
 use chrono::{DateTime, Utc};
@@ -120,23 +121,31 @@ impl Db {
     ///
     /// The caller owns host normalization and turns `None` into the fail-closed
     /// request/connection error. buzz-db only reads the durable host map.
+    ///
+    /// Scope: [`Scope::Fleet`].
     pub async fn lookup_community_by_host(
         &self,
+        scope: Scope,
         normalized_host: &str,
     ) -> Result<Option<CommunityRecord>> {
+        scope.fleet_key()?;
         Ok(self
-            .lookup_community_by_host_read_at(normalized_host)
+            .lookup_community_by_host_read_at(Scope::Fleet, normalized_host)
             .await?
             .value)
     }
 
     /// [`Self::lookup_community_by_host`], with when its connection was
     /// checked out, for caches that bound staleness from the read.
+    ///
+    /// Scope: [`Scope::Fleet`].
     #[datastore_span(name = "lookup_community_by_host", system = "postgresql")]
     pub async fn lookup_community_by_host_read_at(
         &self,
+        scope: Scope,
         normalized_host: &str,
     ) -> Result<ReadAt<Option<CommunityRecord>>> {
+        scope.fleet_key()?;
         let mut connection = crate::observability::acquire_writer(
             &self.pool,
             crate::observability::WriterOperation::TenantResolution,
@@ -163,17 +172,23 @@ impl Db {
     }
 
     /// Returns whether a community id still exists in the active lifecycle state.
-    pub async fn is_community_active(&self, community_id: CommunityId) -> Result<bool> {
-        Ok(self.is_community_active_read_at(community_id).await?.value)
+    ///
+    /// Scope: [`Scope::Home`].
+    pub async fn is_community_active(&self, scope: Scope) -> Result<bool> {
+        let community_id = scope.home_key()?;
+        Ok(self
+            .is_community_active_read_at(Scope::Home(community_id))
+            .await?
+            .value)
     }
 
     /// [`Self::is_community_active`], with when its connection was checked
     /// out, for caches that bound staleness from the read.
+    ///
+    /// Scope: [`Scope::Home`].
     #[datastore_span(name = "is_community_active", system = "postgresql")]
-    pub async fn is_community_active_read_at(
-        &self,
-        community_id: CommunityId,
-    ) -> Result<ReadAt<bool>> {
+    pub async fn is_community_active_read_at(&self, scope: Scope) -> Result<ReadAt<bool>> {
+        let community_id = scope.home_key()?;
         let mut connection = crate::observability::acquire_writer(
             &self.pool,
             crate::observability::WriterOperation::Authorization,
@@ -200,13 +215,16 @@ impl Db {
     /// `archived_at` update, but not with the `FOR KEY SHARE` locks that child
     /// inserts referencing `communities(id)` take, so the fence never waits
     /// on ordinary community writes.
+    ///
+    /// Scope: [`Scope::Home`].
     #[datastore_span(name = "with_community_archive_fence", system = "postgresql")]
     pub async fn with_community_archive_fence<T>(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         archived_at: DateTime<Utc>,
         apply: impl FnOnce() -> T,
     ) -> Result<Option<T>> {
+        let community_id = scope.home_key()?;
         let (mut tx, transaction_timer) = crate::observability::begin_transaction(
             &self.pool,
             crate::observability::TransactionOperation::CommunityArchiveFence,
@@ -250,12 +268,15 @@ impl Db {
     /// Revalidation calls it for each bound community whose unlocked
     /// lifecycle read is not active, so it takes `FOR NO KEY UPDATE` for the
     /// same reason as [`Self::with_community_archive_fence`].
+    ///
+    /// Scope: [`Scope::Home`].
     #[datastore_span(name = "with_inactive_community_fence", system = "postgresql")]
     pub async fn with_inactive_community_fence<T>(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         apply: impl FnOnce(Option<DateTime<Utc>>) -> T,
     ) -> Result<Option<T>> {
+        let community_id = scope.home_key()?;
         let (mut tx, transaction_timer) = crate::observability::begin_transaction(
             &self.pool,
             crate::observability::TransactionOperation::InactiveCommunityFence,
@@ -291,14 +312,18 @@ impl Db {
     }
 
     /// Returns a community by host regardless of lifecycle state. Operator-plane only.
+    ///
+    /// Scope: [`Scope::Fleet`].
     #[datastore_span(
         name = "lookup_community_by_host_for_management",
         system = "postgresql"
     )]
     pub async fn lookup_community_by_host_for_management(
         &self,
+        scope: Scope,
         normalized_host: &str,
     ) -> Result<Option<CommunityRecord>> {
+        scope.fleet_key()?;
         let mut connection = crate::observability::acquire_writer(
             &self.pool,
             crate::observability::WriterOperation::Authorization,
@@ -319,8 +344,15 @@ impl Db {
 
     /// Active communities the identity has joined, regardless of role.
     /// Operator-plane callers must authenticate before exposing this cross-tenant read.
+    ///
+    /// Scope: [`Scope::Fleet`].
     #[datastore_span(name = "list_communities_joined_by", system = "postgresql")]
-    pub async fn list_communities_joined_by(&self, pubkey: &str) -> Result<Vec<CommunityRecord>> {
+    pub async fn list_communities_joined_by(
+        &self,
+        scope: Scope,
+        pubkey: &str,
+    ) -> Result<Vec<CommunityRecord>> {
+        scope.fleet_key()?;
         let mut connection = crate::observability::acquire_writer(
             &self.pool,
             crate::observability::WriterOperation::Authorization,
@@ -355,11 +387,15 @@ impl Db {
     ///
     /// This is an operator-plane helper, not a tenant-scoped data-plane read:
     /// callers must gate it on deployment-level operator auth before exposing it.
+    ///
+    /// Scope: [`Scope::Fleet`].
     #[datastore_span(name = "list_communities_owned_by", system = "postgresql")]
     pub async fn list_communities_owned_by(
         &self,
+        scope: Scope,
         owner_pubkey: &str,
     ) -> Result<OwnedCommunitiesPage> {
+        scope.fleet_key()?;
         let owner_pubkey = owner_pubkey.to_ascii_lowercase();
         let connection = crate::observability::acquire_writer(
             &self.pool,
@@ -422,8 +458,15 @@ impl Db {
     /// fan out under *that* community rather than the deployment default. The
     /// community is authoritative; the host is read back for labelling only and
     /// is never used to re-derive the community.
+    ///
+    /// Scope: [`Scope::Fleet`].
     #[datastore_span(name = "lookup_community_host", system = "postgresql")]
-    pub async fn lookup_community_host(&self, community_id: CommunityId) -> Result<Option<String>> {
+    pub async fn lookup_community_host(
+        &self,
+        scope: Scope,
+        community_id: CommunityId,
+    ) -> Result<Option<String>> {
+        scope.fleet_key()?;
         let mut connection = crate::observability::acquire_writer(
             &self.pool,
             crate::observability::WriterOperation::TenantResolution,
@@ -454,8 +497,11 @@ impl Db {
     ///
     /// Set by relay admins/owners via the kind:9033 command; the value is
     /// validated and size-capped at that write path.
+    ///
+    /// Scope: [`Scope::Home`].
     #[datastore_span(name = "get_community_icon", system = "postgresql")]
-    pub async fn get_community_icon(&self, community_id: CommunityId) -> Result<Option<String>> {
+    pub async fn get_community_icon(&self, scope: Scope) -> Result<Option<String>> {
+        let community_id = scope.home_key()?;
         let row = sqlx::query(
             r#"
             SELECT icon
@@ -475,12 +521,11 @@ impl Db {
     }
 
     /// Sets or clears (`None`) the community's workspace icon.
+    ///
+    /// Scope: [`Scope::Home`].
     #[datastore_span(name = "set_community_icon", system = "postgresql")]
-    pub async fn set_community_icon(
-        &self,
-        community_id: CommunityId,
-        icon: Option<&str>,
-    ) -> Result<()> {
+    pub async fn set_community_icon(&self, scope: Scope, icon: Option<&str>) -> Result<()> {
+        let community_id = scope.home_key()?;
         let mut connection = crate::observability::acquire_writer(
             &self.pool,
             crate::observability::WriterOperation::EventWrite,
@@ -512,11 +557,15 @@ impl Db {
     /// for missing hosts and rejects tombstones. No row or issuer is inserted.
     /// Release this short transaction before calling `provision_owner`, which
     /// acquires its own lifecycle locks in the established order.
+    ///
+    /// Scope: [`Scope::Fleet`].
     #[datastore_span(name = "existing_configured_community", system = "postgresql")]
     pub async fn existing_configured_community(
         &self,
+        scope: Scope,
         normalized_host: &str,
     ) -> Result<Option<EnsuredCommunityRecord>> {
+        scope.fleet_key()?;
         let connection = crate::observability::acquire_writer(
             &self.pool,
             crate::observability::WriterOperation::Authorization,
@@ -555,27 +604,35 @@ impl Db {
     /// This is the startup/config seeding path for N=1 deployments. Migrations
     /// create the schema only; deployment-specific hosts are not hardcoded into
     /// schema history.
+    ///
+    /// Scope: [`Scope::Fleet`].
     #[datastore_span(name = "ensure_configured_community", system = "postgresql")]
     pub async fn ensure_configured_community(
         &self,
+        scope: Scope,
         normalized_host: &str,
     ) -> Result<EnsuredCommunityRecord> {
-        self.ensure_configured_community_with_nip_fi_issuers(normalized_host, &[])
+        scope.fleet_key()?;
+        self.ensure_configured_community_with_nip_fi_issuers(Scope::Fleet, normalized_host, &[])
             .await
     }
 
     /// Like [`Db::ensure_configured_community`], binding `nip_fi_issuers` to
     /// the community in the same transaction when this call creates its row.
     /// An existing row keeps its bindings unchanged.
+    ///
+    /// Scope: [`Scope::Fleet`].
     #[datastore_span(
         name = "ensure_configured_community_with_nip_fi_issuers",
         system = "postgresql"
     )]
     pub async fn ensure_configured_community_with_nip_fi_issuers(
         &self,
+        scope: Scope,
         normalized_host: &str,
         nip_fi_issuers: &[String],
     ) -> Result<EnsuredCommunityRecord> {
+        scope.fleet_key()?;
         self.ensure_configured_community_with_operation(
             normalized_host,
             nip_fi_issuers,
@@ -586,15 +643,19 @@ impl Db {
 
     /// Ensure the deployment-configured community during process bootstrap,
     /// binding `nip_fi_issuers` when this call creates its row.
+    ///
+    /// Scope: [`Scope::Fleet`].
     #[datastore_span(
         name = "ensure_configured_community_for_bootstrap",
         system = "postgresql"
     )]
     pub async fn ensure_configured_community_for_bootstrap(
         &self,
+        scope: Scope,
         normalized_host: &str,
         nip_fi_issuers: &[String],
     ) -> Result<EnsuredCommunityRecord> {
+        scope.fleet_key()?;
         self.ensure_configured_community_with_operation(
             normalized_host,
             nip_fi_issuers,
@@ -647,14 +708,19 @@ impl Db {
     /// Holds a per-owner advisory lock while enforcing the ownership limit.
     /// Identical create retries return the original record; host collisions and
     /// limit failures remain distinguishable to the operator API.
+    ///
+    /// Scope: [`Scope::Fleet`].
     #[datastore_span(name = "create_community_with_owner", system = "postgresql")]
     pub async fn create_community_with_owner(
         &self,
+        scope: Scope,
         normalized_host: &str,
         owner_pubkey: &str,
         relay_keypair: &nostr::Keys,
     ) -> Result<relay_members::MembershipWrite<CreateCommunityWithOwnerResult>> {
+        scope.fleet_key()?;
         self.create_community_with_owner_and_nip_fi_issuers(
+            Scope::Fleet,
             normalized_host,
             owner_pubkey,
             &[],
@@ -668,18 +734,23 @@ impl Db {
     /// original record without touching its bindings. Operator tenant creation
     /// must use [`Db::create_community_with_owner_and_nip_fi_policy`] to apply
     /// the configured creation requirement.
+    ///
+    /// Scope: [`Scope::Fleet`].
     #[datastore_span(
         name = "create_community_with_owner_and_nip_fi_issuers",
         system = "postgresql"
     )]
     pub async fn create_community_with_owner_and_nip_fi_issuers(
         &self,
+        scope: Scope,
         normalized_host: &str,
         owner_pubkey: &str,
         nip_fi_issuers: &[String],
         relay_keypair: &nostr::Keys,
     ) -> Result<relay_members::MembershipWrite<CreateCommunityWithOwnerResult>> {
+        scope.fleet_key()?;
         self.create_community_with_owner_and_nip_fi_policy(
+            Scope::Fleet,
             normalized_host,
             owner_pubkey,
             nip_fi_issuers,
@@ -692,18 +763,22 @@ impl Db {
     /// Atomically create a community, owner, issuer bindings and initial NIP-FI
     /// policy (generation 1 when required, otherwise 0). Identical retries keep
     /// the original policy and bindings. Required creation needs issuers.
+    ///
+    /// Scope: [`Scope::Fleet`].
     #[datastore_span(
         name = "create_community_with_owner_and_nip_fi_policy",
         system = "postgresql"
     )]
     pub async fn create_community_with_owner_and_nip_fi_policy(
         &self,
+        scope: Scope,
         normalized_host: &str,
         owner_pubkey: &str,
         nip_fi_issuers: &[String],
         requires_nip_fi: bool,
         relay_keypair: &nostr::Keys,
     ) -> Result<relay_members::MembershipWrite<CreateCommunityWithOwnerResult>> {
+        scope.fleet_key()?;
         use relay_members::MembershipWrite;
         let owner_pubkey = owner_pubkey.to_ascii_lowercase();
         let connection = crate::observability::acquire_writer(
@@ -773,9 +848,12 @@ impl Db {
                 nip_fi_issuers,
             )
             .await?;
-            let tx =
-                crate::AdmittedTx::admit(tx, &self.deletion_store(), CommunityId::from_uuid(id))
-                    .await?;
+            let tx = crate::CommunityTx::admit(
+                tx,
+                &self.deletion_store(),
+                crate::WriteScope::Home(CommunityId::from_uuid(id)),
+            )
+            .await?;
             let record = CreateCommunityWithOwnerResult::Created(CreatedCommunityRecord {
                 id: CommunityId::from_uuid(id),
                 host,
@@ -827,13 +905,17 @@ impl Db {
     /// `UPDATE ... FROM relay_members` would keep its pre-lock ownership
     /// snapshot after waiting and could archive the new owner's community on
     /// the old owner's assertion.
+    ///
+    /// Scope: [`Scope::Fleet`].
     #[datastore_span(name = "archive_community_owned_by", system = "postgresql")]
     pub async fn archive_community_owned_by(
         &self,
+        scope: Scope,
         normalized_host: &str,
         owner_pubkey: &str,
         protected_deployment_host: &str,
     ) -> Result<Option<ArchivedCommunityRecord>> {
+        scope.fleet_key()?;
         let connection = crate::observability::acquire_writer(
             &self.pool,
             crate::observability::WriterOperation::Authorization,
@@ -887,12 +969,16 @@ impl Db {
     /// Locks the community row so owner-deletion admission and restoration have
     /// one serial order. A non-aborted deletion request returns
     /// [`UnarchiveCommunityResult::DeletionPending`] without clearing archive state.
+    ///
+    /// Scope: [`Scope::Fleet`].
     #[datastore_span(name = "unarchive_community_owned_by", system = "postgresql")]
     pub async fn unarchive_community_owned_by(
         &self,
+        scope: Scope,
         normalized_host: &str,
         owner_pubkey: &str,
     ) -> Result<UnarchiveCommunityResult> {
+        scope.fleet_key()?;
         let connection = crate::observability::acquire_writer(
             &self.pool,
             crate::observability::WriterOperation::Authorization,
@@ -954,8 +1040,15 @@ impl Db {
     ///
     /// Internal relay producers use this to derive tenant context from the row
     /// they are acting on, rather than falling back to an implicit default.
+    ///
+    /// Scope: [`Scope::Fleet`].
     #[datastore_span(name = "community_of_channel", system = "postgresql")]
-    pub async fn community_of_channel(&self, channel_id: Uuid) -> Result<Option<CommunityId>> {
+    pub async fn community_of_channel(
+        &self,
+        scope: Scope,
+        channel_id: Uuid,
+    ) -> Result<Option<CommunityId>> {
+        scope.fleet_key()?;
         let mut connection = crate::observability::acquire_writer(
             &self.pool,
             crate::observability::WriterOperation::TenantResolution,
@@ -998,11 +1091,15 @@ impl Db {
     /// are intentionally not present rather than mapped to a default —
     /// callers MUST treat "channel-id not in map" as a coverage breach,
     /// never as "use the resolved community".
+    ///
+    /// Scope: [`Scope::Fleet`].
     #[datastore_span(name = "communities_of_channels", system = "postgresql")]
     pub async fn communities_of_channels(
         &self,
+        scope: Scope,
         channel_ids: &[Uuid],
     ) -> Result<std::collections::HashMap<Uuid, CommunityId>> {
+        scope.fleet_key()?;
         if channel_ids.is_empty() {
             return Ok(std::collections::HashMap::new());
         }
@@ -1183,7 +1280,7 @@ mod postgres_tests {
             .expect("insert mixed-case community host");
 
         let found = db
-            .lookup_community_by_host(&lower_host)
+            .lookup_community_by_host(Scope::Fleet, &lower_host)
             .await
             .expect("lookup lower-case host")
             .expect("community found by lower-case host");
@@ -1191,7 +1288,7 @@ mod postgres_tests {
         assert_eq!(found.host, stored_host);
 
         let found = db
-            .lookup_community_by_host(&stored_host)
+            .lookup_community_by_host(Scope::Fleet, &stored_host)
             .await
             .expect("lookup stored-case host")
             .expect("community found by stored-case host");
@@ -1208,7 +1305,7 @@ mod postgres_tests {
 
         let keys = nostr::Keys::generate();
         let write = db
-            .create_community_with_owner(&host, owner, &keys)
+            .create_community_with_owner(Scope::Fleet, &host, owner, &keys)
             .await
             .expect("create community");
         let CreateCommunityWithOwnerResult::Created(created) = write.outcome else {
@@ -1234,6 +1331,7 @@ mod postgres_tests {
 
         let retry = db
             .create_community_with_owner(
+                Scope::Fleet,
                 &host.to_ascii_uppercase(),
                 owner,
                 &nostr::Keys::generate(),
@@ -1251,7 +1349,7 @@ mod postgres_tests {
         );
 
         let collision = db
-            .create_community_with_owner(&host, other, &nostr::Keys::generate())
+            .create_community_with_owner(Scope::Fleet, &host, other, &nostr::Keys::generate())
             .await
             .map(|write| write.outcome)
             .expect("collision result");
@@ -1265,12 +1363,12 @@ mod postgres_tests {
         .expect("community roles");
         assert_eq!(roles, vec![(owner.to_string(), "owner".to_string())]);
 
-        db.bootstrap_owner(created.id, other, &nostr::Keys::generate())
+        db.bootstrap_owner(Scope::Home(created.id), other, &nostr::Keys::generate())
             .await
             .map(|write| write.outcome)
             .expect("rotate owner");
         let post_rotation_retry = db
-            .create_community_with_owner(&host, owner, &nostr::Keys::generate())
+            .create_community_with_owner(Scope::Fleet, &host, owner, &nostr::Keys::generate())
             .await
             .map(|write| write.outcome)
             .expect("post-rotation retry");
@@ -1288,7 +1386,7 @@ mod postgres_tests {
         let owner = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
         let outsider = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
         let created = db
-            .create_community_with_owner(&host, &owner, &nostr::Keys::generate())
+            .create_community_with_owner(Scope::Fleet, &host, &owner, &nostr::Keys::generate())
             .await
             .map(|write| write.outcome)
             .expect("create community");
@@ -1297,33 +1395,33 @@ mod postgres_tests {
         };
 
         let archived = db
-            .archive_community_owned_by(&host, &owner, "protected.example")
+            .archive_community_owned_by(Scope::Fleet, &host, &owner, "protected.example")
             .await
             .expect("archive community")
             .expect("owned community");
         assert_eq!(archived.id, created.id);
         assert!(
-            db.lookup_community_by_host(&host)
+            db.lookup_community_by_host(Scope::Fleet, &host)
                 .await
                 .expect("active lookup")
                 .is_none(),
             "archived communities must fail admission"
         );
         assert_eq!(
-            db.unarchive_community_owned_by(&host, &outsider)
+            db.unarchive_community_owned_by(Scope::Fleet, &host, &outsider)
                 .await
                 .expect("wrong-owner unarchive"),
             UnarchiveCommunityResult::NotFound
         );
         assert_eq!(
-            db.unarchive_community_owned_by("missing.example", &owner)
+            db.unarchive_community_owned_by(Scope::Fleet, "missing.example", &owner)
                 .await
                 .expect("unknown-host unarchive"),
             UnarchiveCommunityResult::NotFound
         );
 
         let restored = db
-            .unarchive_community_owned_by(&host.to_ascii_uppercase(), &owner)
+            .unarchive_community_owned_by(Scope::Fleet, &host.to_ascii_uppercase(), &owner)
             .await
             .expect("unarchive community");
         let UnarchiveCommunityResult::Unarchived(restored) = restored else {
@@ -1332,7 +1430,7 @@ mod postgres_tests {
         assert_eq!(restored.id, created.id);
         assert_eq!(restored.host, host);
         assert_eq!(
-            db.lookup_community_by_host(&host)
+            db.lookup_community_by_host(Scope::Fleet, &host)
                 .await
                 .expect("restored lookup")
                 .expect("active community")
@@ -1340,7 +1438,7 @@ mod postgres_tests {
             created.id
         );
         assert_eq!(
-            db.get_relay_member(created.id, &owner)
+            db.get_relay_member(Scope::Home(created.id), &owner)
                 .await
                 .expect("owner lookup")
                 .expect("owner remains")
@@ -1349,7 +1447,7 @@ mod postgres_tests {
         );
 
         let retry = db
-            .unarchive_community_owned_by(&host, &owner)
+            .unarchive_community_owned_by(Scope::Fleet, &host, &owner)
             .await
             .expect("idempotent retry");
         assert_eq!(retry, UnarchiveCommunityResult::Unarchived(restored));
@@ -1362,7 +1460,7 @@ mod postgres_tests {
         let host = format!("archive-fence-{}.example", Uuid::new_v4().simple());
         let owner = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
         let created = db
-            .create_community_with_owner(&host, &owner, &nostr::Keys::generate())
+            .create_community_with_owner(Scope::Fleet, &host, &owner, &nostr::Keys::generate())
             .await
             .map(|write| write.outcome)
             .expect("create community");
@@ -1370,27 +1468,35 @@ mod postgres_tests {
             panic!("expected new community");
         };
         let first_archive = db
-            .archive_community_owned_by(&host, &owner, "protected.example")
+            .archive_community_owned_by(Scope::Fleet, &host, &owner, "protected.example")
             .await
             .expect("archive community")
             .expect("owned community");
 
         assert_eq!(
-            db.with_community_archive_fence(created.id, first_archive.archived_at, || "applied")
-                .await
-                .expect("matching archive fence"),
+            db.with_community_archive_fence(
+                Scope::Home(created.id),
+                first_archive.archived_at,
+                || "applied"
+            )
+            .await
+            .expect("matching archive fence"),
             Some("applied")
         );
         assert!(matches!(
-            db.unarchive_community_owned_by(&host, &owner)
+            db.unarchive_community_owned_by(Scope::Fleet, &host, &owner)
                 .await
                 .expect("unarchive community"),
             UnarchiveCommunityResult::Unarchived(_)
         ));
         assert_eq!(
-            db.with_community_archive_fence(created.id, first_archive.archived_at, || "stale")
-                .await
-                .expect("unarchived fence"),
+            db.with_community_archive_fence(
+                Scope::Home(created.id),
+                first_archive.archived_at,
+                || "stale"
+            )
+            .await
+            .expect("unarchived fence"),
             None
         );
 
@@ -1402,15 +1508,23 @@ mod postgres_tests {
             .await
             .expect("replace archive transition");
         assert_eq!(
-            db.with_community_archive_fence(created.id, first_archive.archived_at, || "stale")
-                .await
-                .expect("stale archive fence"),
+            db.with_community_archive_fence(
+                Scope::Home(created.id),
+                first_archive.archived_at,
+                || "stale"
+            )
+            .await
+            .expect("stale archive fence"),
             None
         );
         assert_eq!(
-            db.with_community_archive_fence(created.id, replacement_archived_at, || "replacement")
-                .await
-                .expect("replacement archive fence"),
+            db.with_community_archive_fence(
+                Scope::Home(created.id),
+                replacement_archived_at,
+                || "replacement"
+            )
+            .await
+            .expect("replacement archive fence"),
             Some("replacement")
         );
     }
@@ -1430,7 +1544,12 @@ mod postgres_tests {
         let previous_owner = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
         let new_owner = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
         let CreateCommunityWithOwnerResult::Created(created) = db
-            .create_community_with_owner(&host, &previous_owner, &nostr::Keys::generate())
+            .create_community_with_owner(
+                Scope::Fleet,
+                &host,
+                &previous_owner,
+                &nostr::Keys::generate(),
+            )
             .await
             .map(|write| write.outcome)
             .expect("create community")
@@ -1458,7 +1577,7 @@ mod postgres_tests {
             async move {
                 transfer_db
                     .transfer_ownership(
-                        community,
+                        Scope::Home(community),
                         &new_owner,
                         &previous_owner,
                         &nostr::Keys::generate(),
@@ -1476,7 +1595,12 @@ mod postgres_tests {
             let previous_owner = previous_owner.clone();
             async move {
                 archive_db
-                    .archive_community_owned_by(&host, &previous_owner, "protected.example")
+                    .archive_community_owned_by(
+                        Scope::Fleet,
+                        &host,
+                        &previous_owner,
+                        "protected.example",
+                    )
                     .await
             }
         });
@@ -1506,11 +1630,11 @@ mod postgres_tests {
             "the previous owner's archive must be refused"
         );
         assert!(db
-            .is_community_active(created.id)
+            .is_community_active(Scope::Home(created.id))
             .await
             .expect("community state"));
         assert!(db
-            .archive_community_owned_by(&host, &new_owner, "protected.example")
+            .archive_community_owned_by(Scope::Fleet, &host, &new_owner, "protected.example")
             .await
             .expect("new-owner archive")
             .is_some());
@@ -1526,7 +1650,7 @@ mod postgres_tests {
         );
         let owner = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
         let created = db
-            .create_community_with_owner(&host, &owner, &nostr::Keys::generate())
+            .create_community_with_owner(Scope::Fleet, &host, &owner, &nostr::Keys::generate())
             .await
             .map(|write| write.outcome)
             .expect("create community");
@@ -1534,7 +1658,7 @@ mod postgres_tests {
             panic!("expected new community");
         };
         let archived = db
-            .archive_community_owned_by(&host, &owner, "protected.example")
+            .archive_community_owned_by(Scope::Fleet, &host, &owner, "protected.example")
             .await
             .expect("archive community")
             .expect("owned community");
@@ -1546,7 +1670,7 @@ mod postgres_tests {
         let runtime = tokio::runtime::Handle::current();
         let fence = tokio::task::spawn_blocking(move || {
             runtime.block_on(fenced_db.with_inactive_community_fence(
-                community_id,
+                Scope::Home(community_id),
                 move |archived_at| {
                     assert_eq!(archived_at, Some(archived.archived_at));
                     entered_tx.send(()).expect("report entered fence");
@@ -1590,13 +1714,13 @@ mod postgres_tests {
             Some("disconnected")
         );
         assert!(matches!(
-            db.unarchive_community_owned_by(&host, &owner)
+            db.unarchive_community_owned_by(Scope::Fleet, &host, &owner)
                 .await
                 .expect("unarchive community"),
             UnarchiveCommunityResult::Unarchived(_)
         ));
         assert!(db
-            .is_community_active(created.id)
+            .is_community_active(Scope::Home(created.id))
             .await
             .expect("restored community state"));
     }
@@ -1613,7 +1737,7 @@ mod postgres_tests {
         let host = format!("fence-key-share-{}.example", Uuid::new_v4().simple());
         let owner = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
         let CreateCommunityWithOwnerResult::Created(created) = db
-            .create_community_with_owner(&host, &owner, &nostr::Keys::generate())
+            .create_community_with_owner(Scope::Fleet, &host, &owner, &nostr::Keys::generate())
             .await
             .map(|write| write.outcome)
             .expect("create community")
@@ -1630,7 +1754,7 @@ mod postgres_tests {
         let wait = std::time::Duration::from_secs(5);
         let archived = tokio::time::timeout(
             wait,
-            db.archive_community_owned_by(&host, &owner, "protected.example"),
+            db.archive_community_owned_by(Scope::Fleet, &host, &owner, "protected.example"),
         )
         .await
         .expect("archive must not wait on FOR KEY SHARE")
@@ -1639,7 +1763,7 @@ mod postgres_tests {
         assert_eq!(
             tokio::time::timeout(
                 wait,
-                db.with_inactive_community_fence(created.id, |_| "inactive")
+                db.with_inactive_community_fence(Scope::Home(created.id), |_| "inactive")
             )
             .await
             .expect("inactive fence must not wait on FOR KEY SHARE")
@@ -1649,7 +1773,11 @@ mod postgres_tests {
         assert_eq!(
             tokio::time::timeout(
                 wait,
-                db.with_community_archive_fence(created.id, archived.archived_at, || "archived")
+                db.with_community_archive_fence(
+                    Scope::Home(created.id),
+                    archived.archived_at,
+                    || "archived"
+                )
             )
             .await
             .expect("archive fence must not wait on FOR KEY SHARE")
@@ -1669,16 +1797,21 @@ mod postgres_tests {
         for i in 0..crate::relay_members::MAX_COMMUNITIES_PER_OWNER {
             let host = format!("limit-test-{}-{}.example", i, Uuid::new_v4().simple());
             assert!(matches!(
-                db.create_community_with_owner(&host, &owner, &nostr::Keys::generate())
-                    .await
-                    .map(|write| write.outcome)
-                    .expect("create community"),
+                db.create_community_with_owner(
+                    Scope::Fleet,
+                    &host,
+                    &owner,
+                    &nostr::Keys::generate()
+                )
+                .await
+                .map(|write| write.outcome)
+                .expect("create community"),
                 CreateCommunityWithOwnerResult::Created(_)
             ));
         }
 
         let page = db
-            .list_communities_owned_by(&owner)
+            .list_communities_owned_by(Scope::Fleet, &owner)
             .await
             .expect("owner quota at fifty");
         assert_eq!(
@@ -1689,14 +1822,14 @@ mod postgres_tests {
 
         let host = format!("limit-test-overflow-{}.example", Uuid::new_v4().simple());
         assert_eq!(
-            db.create_community_with_owner(&host, &owner, &nostr::Keys::generate())
+            db.create_community_with_owner(Scope::Fleet, &host, &owner, &nostr::Keys::generate())
                 .await
                 .map(|write| write.outcome)
                 .expect("create community call"),
             CreateCommunityWithOwnerResult::LimitReached
         );
         assert!(
-            db.lookup_community_by_host(&host)
+            db.lookup_community_by_host(Scope::Fleet, &host)
                 .await
                 .expect("look up rolled-back fresh host")
                 .is_none(),
@@ -1713,8 +1846,8 @@ mod postgres_tests {
 
         let keys = nostr::Keys::generate();
         let (first, second) = tokio::join!(
-            db.create_community_with_owner(&host, owner, &keys),
-            db.create_community_with_owner(&host, owner, &keys),
+            db.create_community_with_owner(Scope::Fleet, &host, owner, &keys),
+            db.create_community_with_owner(Scope::Fleet, &host, owner, &keys),
         );
         let (first, second) = (
             first.map(|write| write.outcome),
@@ -1749,14 +1882,14 @@ mod postgres_tests {
         let host = format!("ensure-community-{}.example", Uuid::new_v4().simple());
 
         let first = db
-            .ensure_configured_community(&host)
+            .ensure_configured_community(Scope::Fleet, &host)
             .await
             .expect("first ensure");
         assert!(first.created, "first ensure should report created");
         assert_eq!(first.host, host);
 
         let second = db
-            .ensure_configured_community(&host)
+            .ensure_configured_community(Scope::Fleet, &host)
             .await
             .expect("second ensure");
         assert!(!second.created, "second ensure should report existed");
@@ -1779,21 +1912,27 @@ mod postgres_tests {
         let other = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
         let other = other.as_str();
 
-        db.bootstrap_owner(community_a, owner, &nostr::Keys::generate())
+        db.bootstrap_owner(Scope::Home(community_a), owner, &nostr::Keys::generate())
             .await
             .map(|write| write.outcome)
             .expect("owner A");
-        db.bootstrap_owner(community_b, other, &nostr::Keys::generate())
+        db.bootstrap_owner(Scope::Home(community_b), other, &nostr::Keys::generate())
             .await
             .map(|write| write.outcome)
             .expect("other owner B");
-        db.add_relay_member(community_c, owner, "admin", None, &nostr::Keys::generate())
-            .await
-            .map(|write| write.outcome)
-            .expect("admin C");
+        db.add_relay_member(
+            Scope::Home(community_c),
+            owner,
+            "admin",
+            None,
+            &nostr::Keys::generate(),
+        )
+        .await
+        .map(|write| write.outcome)
+        .expect("admin C");
 
         let owned = db
-            .list_communities_owned_by(owner)
+            .list_communities_owned_by(Scope::Fleet, owner)
             .await
             .expect("list owned communities");
 
@@ -1808,12 +1947,18 @@ mod postgres_tests {
 
         // Discovery includes every membership role, while management remains owner-only.
         let community_d = CommunityId::from_uuid(make_community(&db.pool).await);
-        db.add_relay_member(community_d, owner, "member", None, &nostr::Keys::generate())
-            .await
-            .map(|write| write.outcome)
-            .expect("member D");
+        db.add_relay_member(
+            Scope::Home(community_d),
+            owner,
+            "member",
+            None,
+            &nostr::Keys::generate(),
+        )
+        .await
+        .map(|write| write.outcome)
+        .expect("member D");
         let joined = db
-            .list_communities_joined_by(&owner.to_uppercase())
+            .list_communities_joined_by(Scope::Fleet, &owner.to_uppercase())
             .await
             .expect("joined");
         let ids: Vec<_> = joined.iter().map(|row| row.id).collect();
@@ -1827,7 +1972,13 @@ mod postgres_tests {
             .execute(&db.pool)
             .await
             .unwrap();
-        assert_eq!(db.list_communities_joined_by(owner).await.unwrap().len(), 2);
+        assert_eq!(
+            db.list_communities_joined_by(Scope::Fleet, owner)
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
     }
 
     #[tokio::test]
@@ -1840,16 +1991,26 @@ mod postgres_tests {
         for index in 0..(crate::relay_members::MAX_COMMUNITIES_PER_OWNER - 2) {
             let host = format!("quota-live-{index}-{}.example", Uuid::new_v4().simple());
             assert!(matches!(
-                db.create_community_with_owner(&host, &recipient, &nostr::Keys::generate())
-                    .await
-                    .map(|write| write.outcome)
-                    .expect("create live quota fixture"),
+                db.create_community_with_owner(
+                    Scope::Fleet,
+                    &host,
+                    &recipient,
+                    &nostr::Keys::generate()
+                )
+                .await
+                .map(|write| write.outcome)
+                .expect("create live quota fixture"),
                 CreateCommunityWithOwnerResult::Created(_)
             ));
         }
         let reserved_host = format!("quota-held-{}.example", Uuid::new_v4().simple());
         let reserved = db
-            .create_community_with_owner(&reserved_host, &recipient, &nostr::Keys::generate())
+            .create_community_with_owner(
+                Scope::Fleet,
+                &reserved_host,
+                &recipient,
+                &nostr::Keys::generate(),
+            )
             .await
             .map(|write| write.outcome)
             .expect("create reservation fixture");
@@ -1878,7 +2039,12 @@ mod postgres_tests {
 
         let transfer_host = format!("quota-transfer-{}.example", Uuid::new_v4().simple());
         let transfer_target = db
-            .create_community_with_owner(&transfer_host, &source_owner, &nostr::Keys::generate())
+            .create_community_with_owner(
+                Scope::Fleet,
+                &transfer_host,
+                &source_owner,
+                &nostr::Keys::generate(),
+            )
             .await
             .map(|write| write.outcome)
             .expect("create transfer target");
@@ -1889,8 +2055,13 @@ mod postgres_tests {
 
         let keys = nostr::Keys::generate();
         let (create, transfer) = tokio::join!(
-            db.create_community_with_owner(&create_host, &recipient, &keys),
-            db.transfer_ownership(transfer_target.id, &recipient, &source_owner, &keys),
+            db.create_community_with_owner(Scope::Fleet, &create_host, &recipient, &keys),
+            db.transfer_ownership(
+                Scope::Home(transfer_target.id),
+                &recipient,
+                &source_owner,
+                &keys
+            ),
         );
         let create = create
             .map(|write| write.outcome)
@@ -1913,7 +2084,7 @@ mod postgres_tests {
             "transfer loser must observe the quota"
         );
         assert_eq!(
-            db.list_communities_owned_by(&recipient)
+            db.list_communities_owned_by(Scope::Fleet, &recipient)
                 .await
                 .expect("post-race quota")
                 .quota_used,
@@ -1934,7 +2105,7 @@ mod postgres_tests {
         for i in 0..crate::relay_members::MAX_LIFETIME_COMMUNITIES_PER_OWNER {
             let host = format!("lifetime-{i}-{}.example", Uuid::new_v4().simple());
             let CreateCommunityWithOwnerResult::Created(record) = db
-                .create_community_with_owner(&host, &owner, &nostr::Keys::generate())
+                .create_community_with_owner(Scope::Fleet, &host, &owner, &nostr::Keys::generate())
                 .await
                 .map(|write| write.outcome)
                 .expect("create under lifetime cap")
@@ -1963,7 +2134,7 @@ mod postgres_tests {
         }
 
         let page = db
-            .list_communities_owned_by(&owner)
+            .list_communities_owned_by(Scope::Fleet, &owner)
             .await
             .expect("owner list at lifetime cap");
         assert_eq!(page.quota_used, 0, "completed deletions free active slots");
@@ -1976,7 +2147,7 @@ mod postgres_tests {
 
         let host = format!("lifetime-overflow-{}.example", Uuid::new_v4().simple());
         assert_eq!(
-            db.create_community_with_owner(&host, &owner, &nostr::Keys::generate())
+            db.create_community_with_owner(Scope::Fleet, &host, &owner, &nostr::Keys::generate())
                 .await
                 .map(|write| write.outcome)
                 .expect("create past lifetime cap"),
@@ -1985,7 +2156,12 @@ mod postgres_tests {
 
         let transfer_host = format!("lifetime-transfer-{}.example", Uuid::new_v4().simple());
         let CreateCommunityWithOwnerResult::Created(target) = db
-            .create_community_with_owner(&transfer_host, &other_owner, &nostr::Keys::generate())
+            .create_community_with_owner(
+                Scope::Fleet,
+                &transfer_host,
+                &other_owner,
+                &nostr::Keys::generate(),
+            )
             .await
             .map(|write| write.outcome)
             .expect("create transfer target")
@@ -1993,10 +2169,15 @@ mod postgres_tests {
             panic!("expected transfer target")
         };
         assert_eq!(
-            db.transfer_ownership(target.id, &owner, &other_owner, &nostr::Keys::generate())
-                .await
-                .map(|write| write.outcome)
-                .expect("transfer past lifetime cap"),
+            db.transfer_ownership(
+                Scope::Home(target.id),
+                &owner,
+                &other_owner,
+                &nostr::Keys::generate()
+            )
+            .await
+            .map(|write| write.outcome)
+            .expect("transfer past lifetime cap"),
             crate::relay_members::TransferResult::LimitReached
         );
     }
@@ -2013,7 +2194,7 @@ mod postgres_tests {
         let missing = Uuid::new_v4();
 
         let result = db
-            .communities_of_channels(&[existing, missing])
+            .communities_of_channels(Scope::Fleet, &[existing, missing])
             .await
             .expect("communities_of_channels");
 

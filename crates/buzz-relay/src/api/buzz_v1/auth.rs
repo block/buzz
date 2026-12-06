@@ -9,6 +9,7 @@ use axum::{
 };
 use buzz_auth::DenialClass;
 use buzz_core::TenantContext;
+use buzz_db::Scope;
 use serde_json::{json, Value};
 use std::sync::Arc;
 
@@ -194,7 +195,10 @@ async fn admission_checks(
     crate::nip_fi_test_hooks::before_http_ban_recheck(principal.tenant.community()).await;
     let restrictions = state
         .db
-        .moderation_restriction_state(principal.tenant.community(), &principal.actor.to_bytes())
+        .moderation_restriction_state(
+            Scope::Home(principal.tenant.community()),
+            &principal.actor.to_bytes(),
+        )
         .await
         .map_err(|_| {
             crate::nip_fi_http::owner_refused(

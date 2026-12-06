@@ -1,5 +1,6 @@
 use super::*;
 use crate::CreateCommunityWithOwnerResult;
+use crate::Scope;
 use nostr::Keys;
 
 const ISSUER: &str = "https://identity.example/api/goose";
@@ -14,7 +15,13 @@ async fn fixture() -> (Db, UpgradeRequest, Keys) {
     let owner = Keys::generate().public_key().to_hex();
     let host = format!("auth-{}.example", Uuid::new_v4().simple());
     let write = db
-        .create_community_with_owner_and_nip_fi_issuers(&host, &owner, &[ISSUER.to_owned()], &keys)
+        .create_community_with_owner_and_nip_fi_issuers(
+            Scope::Fleet,
+            &host,
+            &owner,
+            &[ISSUER.to_owned()],
+            &keys,
+        )
         .await
         .unwrap();
     let CreateCommunityWithOwnerResult::Created(record) = write.outcome else {
@@ -43,7 +50,11 @@ fn initial_enable(tuple: &UpgradeRequest) -> PolicyRequest {
 
 async fn accepted(db: &Db, request: &UpgradeRequest) -> UpgradeRecord {
     let PolicyOutcome::Accepted(record) = db
-        .set_community_nip_fi_policy(&initial_enable(request), Ok(()))
+        .set_community_nip_fi_policy(
+            Scope::Home(CommunityId::from_uuid(request.community_id)),
+            &initial_enable(request),
+            Ok(()),
+        )
         .await
         .unwrap()
     else {
@@ -53,7 +64,7 @@ async fn accepted(db: &Db, request: &UpgradeRequest) -> UpgradeRecord {
 }
 
 async fn policy(db: &Db, request: &UpgradeRequest) -> CommunityAuthPolicy {
-    db.community_auth_policy(CommunityId::from_uuid(request.community_id))
+    db.community_auth_policy(Scope::Home(CommunityId::from_uuid(request.community_id)))
         .await
         .unwrap()
         .unwrap()
@@ -69,15 +80,19 @@ async fn response_loss_recovery_and_payload_binding() {
     assert_eq!(first.policy_generation, 1);
     // Discard the POST result and recover by original operator/UUID.
     assert_eq!(
-        db.community_auth_policy_status(request.operation_id, &request.operator_pubkey)
-            .await
-            .unwrap()
-            .map(|record| record.acceptance),
+        db.community_auth_policy_status(
+            Scope::Fleet,
+            request.operation_id,
+            &request.operator_pubkey
+        )
+        .await
+        .unwrap()
+        .map(|record| record.acceptance),
         Some(first.clone())
     );
     assert_eq!(accepted(&db, &request).await, first);
     assert!(db
-        .community_auth_policy_status(request.operation_id, "another operator")
+        .community_auth_policy_status(Scope::Fleet, request.operation_id, "another operator")
         .await
         .unwrap()
         .map(|record| record.acceptance)
@@ -93,9 +108,13 @@ async fn response_loss_recovery_and_payload_binding() {
             _ => changed.operator_pubkey = "d".repeat(64),
         }
         assert_eq!(
-            db.set_community_nip_fi_policy(&initial_enable(&changed), Ok(()))
-                .await
-                .unwrap(),
+            db.set_community_nip_fi_policy(
+                Scope::Home(CommunityId::from_uuid(changed.community_id)),
+                &initial_enable(&changed),
+                Ok(())
+            )
+            .await
+            .unwrap(),
             PolicyOutcome::Refused("idempotency_conflict")
         );
     }
@@ -103,7 +122,7 @@ async fn response_loss_recovery_and_payload_binding() {
     let community = CommunityId::from_uuid(request.community_id);
     for allow_last in [true, false] {
         assert_eq!(
-            db.unbind_nip_fi_issuer(community, ISSUER, allow_last)
+            db.unbind_nip_fi_issuer(Scope::Home(community), ISSUER, allow_last)
                 .await
                 .unwrap(),
             crate::NipFiUnbind::RequiredIssuer
@@ -111,18 +130,21 @@ async fn response_loss_recovery_and_payload_binding() {
     }
     assert_eq!(accepted(&db, &request).await, first);
     // Rotation can remove the accepted issuer only after a replacement is bound.
-    db.bind_nip_fi_issuers(community, &["https://replacement.example".to_owned()])
-        .await
-        .unwrap();
+    db.bind_nip_fi_issuers(
+        Scope::Home(community),
+        &["https://replacement.example".to_owned()],
+    )
+    .await
+    .unwrap();
     assert_eq!(
-        db.unbind_nip_fi_issuer(community, ISSUER, true)
+        db.unbind_nip_fi_issuer(Scope::Home(community), ISSUER, true)
             .await
             .unwrap(),
         crate::NipFiUnbind::Removed
     );
     assert_eq!(accepted(&db, &request).await.state, "unavailable");
     assert_eq!(
-        db.unbind_nip_fi_issuer(community, "https://replacement.example", true)
+        db.unbind_nip_fi_issuer(Scope::Home(community), "https://replacement.example", true)
             .await
             .unwrap(),
         crate::NipFiUnbind::RequiredIssuer
@@ -135,13 +157,13 @@ async fn response_loss_recovery_and_payload_binding() {
         .await
         .unwrap();
     assert_eq!(
-        db.bind_nip_fi_issuers_to_active(&[community], &[ISSUER.to_owned()])
+        db.bind_nip_fi_issuers_to_active(Scope::Fleet, &[community], &[ISSUER.to_owned()])
             .await
             .unwrap(),
         0
     );
     assert_eq!(accepted(&db, &request).await.state, "unavailable");
-    db.bind_nip_fi_issuers(community, &[ISSUER.to_owned()])
+    db.bind_nip_fi_issuers(Scope::Home(community), &[ISSUER.to_owned()])
         .await
         .unwrap();
     assert_eq!(accepted(&db, &request).await, first);
@@ -154,8 +176,16 @@ async fn concurrent_ids_and_duplicate_requests_converge() {
     let first = initial_enable(&request);
     let second = intent(&request, true, 0, false);
     let (a, b) = tokio::join!(
-        db.set_community_nip_fi_policy(&first, Ok(())),
-        db.set_community_nip_fi_policy(&second, Ok(()))
+        db.set_community_nip_fi_policy(
+            Scope::Home(CommunityId::from_uuid(first.tuple.community_id)),
+            &first,
+            Ok(())
+        ),
+        db.set_community_nip_fi_policy(
+            Scope::Home(CommunityId::from_uuid(second.tuple.community_id)),
+            &second,
+            Ok(())
+        )
     );
     let (winner, loser) = match (a.unwrap(), b.unwrap()) {
         (PolicyOutcome::Accepted(record), other) => (&first, (record, other)),
@@ -170,9 +200,13 @@ async fn concurrent_ids_and_duplicate_requests_converge() {
     let (_, mut other, _) = fixture().await;
     other.operation_id = winner.tuple.operation_id;
     assert_eq!(
-        db.set_community_nip_fi_policy(&initial_enable(&other), Ok(()))
-            .await
-            .unwrap(),
+        db.set_community_nip_fi_policy(
+            Scope::Home(CommunityId::from_uuid(other.community_id)),
+            &initial_enable(&other),
+            Ok(())
+        )
+        .await
+        .unwrap(),
         PolicyOutcome::Refused("idempotency_conflict")
     );
 }
@@ -194,25 +228,41 @@ async fn failed_preconditions_leave_free_policy_and_no_receipt() {
             _ => changed.community_id = Uuid::new_v4(),
         }
         assert_eq!(
-            db.set_community_nip_fi_policy(&initial_enable(&changed), Ok(()))
-                .await
-                .unwrap(),
+            db.set_community_nip_fi_policy(
+                Scope::Home(CommunityId::from_uuid(changed.community_id)),
+                &initial_enable(&changed),
+                Ok(())
+            )
+            .await
+            .unwrap(),
             PolicyOutcome::Refused(code)
         );
     }
     assert_eq!(
-        db.set_community_nip_fi_policy(&initial_enable(&request), Err("authorization_unavailable"))
-            .await
-            .unwrap(),
+        db.set_community_nip_fi_policy(
+            Scope::Home(CommunityId::from_uuid(request.community_id)),
+            &initial_enable(&request),
+            Err("authorization_unavailable")
+        )
+        .await
+        .unwrap(),
         PolicyOutcome::Refused("authorization_unavailable")
     );
-    db.unbind_nip_fi_issuer(CommunityId::from_uuid(request.community_id), ISSUER, true)
-        .await
-        .unwrap();
+    db.unbind_nip_fi_issuer(
+        Scope::Home(CommunityId::from_uuid(request.community_id)),
+        ISSUER,
+        true,
+    )
+    .await
+    .unwrap();
     assert_eq!(
-        db.set_community_nip_fi_policy(&initial_enable(&request), Ok(()))
-            .await
-            .unwrap(),
+        db.set_community_nip_fi_policy(
+            Scope::Home(CommunityId::from_uuid(request.community_id)),
+            &initial_enable(&request),
+            Ok(())
+        )
+        .await
+        .unwrap(),
         PolicyOutcome::Refused("issuer_conflict")
     );
     assert_eq!(
@@ -224,7 +274,7 @@ async fn failed_preconditions_leave_free_policy_and_no_receipt() {
         }
     );
     assert!(db
-        .community_auth_policy_status(request.operation_id, &request.operator_pubkey)
+        .community_auth_policy_status(Scope::Fleet, request.operation_id, &request.operator_pubkey)
         .await
         .unwrap()
         .map(|record| record.acceptance)
@@ -254,7 +304,11 @@ async fn blocked_upgrade(
     let request = request.clone();
     let task = tokio::spawn(async move {
         upgrade_db
-            .set_community_nip_fi_policy(&initial_enable(&request), Ok(()))
+            .set_community_nip_fi_policy(
+                Scope::Home(CommunityId::from_uuid(request.community_id)),
+                &initial_enable(&request),
+                Ok(()),
+            )
             .await
     });
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
@@ -297,7 +351,7 @@ async fn assert_refused_without_mutation(
 ) {
     assert_eq!(task.await.unwrap().unwrap(), PolicyOutcome::Refused(code));
     assert!(db
-        .community_auth_policy_status(request.operation_id, &request.operator_pubkey)
+        .community_auth_policy_status(Scope::Fleet, request.operation_id, &request.operator_pubkey)
         .await
         .unwrap()
         .map(|record| record.acceptance)
@@ -384,7 +438,7 @@ async fn accepted_receipt_survives_transfer_without_granting_fresh_owner_authori
     let new_owner = Keys::generate().public_key().to_hex();
     let _ = db
         .transfer_ownership(
-            CommunityId::from_uuid(request.community_id),
+            Scope::Home(CommunityId::from_uuid(request.community_id)),
             &new_owner,
             &request.expected_owner_pubkey,
             &keys,
@@ -396,6 +450,7 @@ async fn accepted_receipt_survives_transfer_without_granting_fresh_owner_authori
     fresh.operation_id = Uuid::new_v4();
     assert_eq!(
         db.set_community_nip_fi_policy(
+            Scope::Home(CommunityId::from_uuid(fresh.community_id)),
             &PolicyRequest {
                 tuple: fresh.clone(),
                 requires_nip_fi: true,
@@ -421,11 +476,15 @@ async fn authoritative_lookup_failure_is_error_not_fabricated_acceptance() {
     );
     let (_, request, _) = fixture().await;
     assert!(db
-        .set_community_nip_fi_policy(&initial_enable(&request), Ok(()))
+        .set_community_nip_fi_policy(
+            Scope::Home(CommunityId::from_uuid(request.community_id)),
+            &initial_enable(&request),
+            Ok(())
+        )
         .await
         .is_err());
     assert!(db
-        .community_auth_policy_status(request.operation_id, &request.operator_pubkey)
+        .community_auth_policy_status(Scope::Fleet, request.operation_id, &request.operator_pubkey)
         .await
         .is_err());
 }
@@ -444,14 +503,18 @@ async fn deletion_intent_refuses_enable_before_quiescing() {
         .await
         .unwrap();
     assert_eq!(
-        db.set_community_nip_fi_policy(&initial_enable(&request), Ok(()))
-            .await
-            .unwrap(),
+        db.set_community_nip_fi_policy(
+            Scope::Home(CommunityId::from_uuid(request.community_id)),
+            &initial_enable(&request),
+            Ok(())
+        )
+        .await
+        .unwrap(),
         PolicyOutcome::Refused("lifecycle_conflict")
     );
     assert!(!policy(&db, &request).await.requires_nip_fi);
     assert!(db
-        .community_auth_policy_status(request.operation_id, &request.operator_pubkey)
+        .community_auth_policy_status(Scope::Fleet, request.operation_id, &request.operator_pubkey)
         .await
         .unwrap()
         .map(|record| record.acceptance)
@@ -469,12 +532,13 @@ async fn migration_schema_expansion_preserves_existing_optional_rows_with_and_wi
         .unwrap();
     let db = Db::from_pool(pool.clone());
     let free = db
-        .ensure_configured_community("free-before.example")
+        .ensure_configured_community(Scope::Fleet, "free-before.example")
         .await
         .unwrap()
         .id;
     let bound = db
         .ensure_configured_community_with_nip_fi_issuers(
+            Scope::Fleet,
             "bound-before.example",
             &[ISSUER.to_owned()],
         )
@@ -484,7 +548,9 @@ async fn migration_schema_expansion_preserves_existing_optional_rows_with_and_wi
     crate::migration::run_migrations(&pool).await.unwrap();
     for community in [free, bound] {
         assert_eq!(
-            db.community_auth_policy(community).await.unwrap(),
+            db.community_auth_policy(Scope::Home(community))
+                .await
+                .unwrap(),
             Some(CommunityAuthPolicy {
                 community_id: *community.as_uuid(),
                 requires_nip_fi: false,
@@ -493,7 +559,7 @@ async fn migration_schema_expansion_preserves_existing_optional_rows_with_and_wi
         );
     }
     assert_eq!(
-        db.lookup_nip_fi_binding_by_host("bound-before.example")
+        db.lookup_nip_fi_binding_by_host(Scope::Fleet, "bound-before.example")
             .await
             .unwrap()
             .unwrap()
@@ -569,7 +635,9 @@ async fn host_policy_tracks_primary_requirement_and_serving_lifecycle() {
     let (db, request, _) = fixture().await;
     let host = &request.expected_host;
     assert_eq!(
-        db.community_auth_policy_for_host(host).await.unwrap(),
+        db.community_auth_policy_for_host(Scope::Fleet, host)
+            .await
+            .unwrap(),
         Some(CommunityAuthPolicy {
             community_id: request.community_id,
             requires_nip_fi: false,
@@ -578,7 +646,9 @@ async fn host_policy_tracks_primary_requirement_and_serving_lifecycle() {
     );
     let upgraded = accepted(&db, &request).await;
     assert_eq!(
-        db.community_auth_policy_for_host(host).await.unwrap(),
+        db.community_auth_policy_for_host(Scope::Fleet, host)
+            .await
+            .unwrap(),
         Some(CommunityAuthPolicy {
             community_id: request.community_id,
             requires_nip_fi: true,
@@ -586,7 +656,7 @@ async fn host_policy_tracks_primary_requirement_and_serving_lifecycle() {
         })
     );
     assert!(db
-        .community_auth_policy_for_host("unknown.example")
+        .community_auth_policy_for_host(Scope::Fleet, "unknown.example")
         .await
         .unwrap()
         .is_none());
@@ -599,9 +669,13 @@ async fn host_policy_tracks_primary_requirement_and_serving_lifecycle() {
             .execute(db.pool())
             .await
             .unwrap();
-        assert!(db.lookup_community_by_host(host).await.unwrap().is_some());
+        assert!(db
+            .lookup_community_by_host(Scope::Fleet, host)
+            .await
+            .unwrap()
+            .is_some());
         assert!(
-            db.community_auth_policy_for_host(host)
+            db.community_auth_policy_for_host(Scope::Fleet, host)
                 .await
                 .unwrap()
                 .unwrap()
@@ -615,7 +689,7 @@ async fn host_policy_tracks_primary_requirement_and_serving_lifecycle() {
         .await
         .unwrap();
     assert!(db
-        .community_auth_policy_for_host(host)
+        .community_auth_policy_for_host(Scope::Fleet, host)
         .await
         .unwrap()
         .is_none());
@@ -637,7 +711,11 @@ fn intent(tuple: &UpgradeRequest, desired: bool, generation: i64, required: bool
 
 async fn apply(db: &Db, request: &PolicyRequest) -> PolicyRecord {
     let PolicyOutcome::Accepted(record) = db
-        .set_community_nip_fi_policy(request, Ok(()))
+        .set_community_nip_fi_policy(
+            Scope::Home(CommunityId::from_uuid(request.tuple.community_id)),
+            request,
+            Ok(()),
+        )
         .await
         .unwrap()
     else {
@@ -659,7 +737,11 @@ async fn policy_enable_disable_reenable_history_and_identity() {
     assert_eq!(second.acceptance.policy_generation, 2);
     assert_eq!(second.acceptance.state, "applied");
     let old = db
-        .community_auth_policy_status(enable.tuple.operation_id, &tuple.operator_pubkey)
+        .community_auth_policy_status(
+            Scope::Fleet,
+            enable.tuple.operation_id,
+            &tuple.operator_pubkey,
+        )
         .await
         .unwrap()
         .unwrap();
@@ -668,9 +750,13 @@ async fn policy_enable_disable_reenable_history_and_identity() {
     assert_eq!(old.current_requires_nip_fi, Some(false));
     // A committed retry is history even with the mutation gate disabled.
     assert_eq!(
-        db.set_community_nip_fi_policy(&enable, Err("upgrades_disabled"))
-            .await
-            .unwrap(),
+        db.set_community_nip_fi_policy(
+            Scope::Home(CommunityId::from_uuid(enable.tuple.community_id)),
+            &enable,
+            Err("upgrades_disabled")
+        )
+        .await
+        .unwrap(),
         PolicyOutcome::Accepted(Box::new(old))
     );
     let reenable = intent(&tuple, true, 2, false);
@@ -679,7 +765,11 @@ async fn policy_enable_disable_reenable_history_and_identity() {
     assert_eq!(third.current_requires_nip_fi, Some(true));
     for request in [&enable, &disable, &reenable] {
         let record = db
-            .community_auth_policy_status(request.tuple.operation_id, &tuple.operator_pubkey)
+            .community_auth_policy_status(
+                Scope::Fleet,
+                request.tuple.operation_id,
+                &tuple.operator_pubkey,
+            )
             .await
             .unwrap()
             .unwrap();
@@ -703,9 +793,13 @@ async fn policy_enable_disable_reenable_history_and_identity() {
             _ => changed.tuple.expected_issuer = "https://different.example".into(),
         }
         assert_eq!(
-            db.set_community_nip_fi_policy(&changed, Ok(()))
-                .await
-                .unwrap(),
+            db.set_community_nip_fi_policy(
+                Scope::Home(CommunityId::from_uuid(changed.tuple.community_id)),
+                &changed,
+                Ok(())
+            )
+            .await
+            .unwrap(),
             PolicyOutcome::Refused("idempotency_conflict")
         );
     }
@@ -715,9 +809,13 @@ async fn policy_enable_disable_reenable_history_and_identity() {
     let reassert = intent(&tuple, true, 3, true);
     assert_eq!(apply(&db, &reassert).await.acceptance.policy_generation, 4);
     assert_eq!(
-        db.set_community_nip_fi_policy(&stale_disable, Ok(()))
-            .await
-            .unwrap(),
+        db.set_community_nip_fi_policy(
+            Scope::Home(CommunityId::from_uuid(stale_disable.tuple.community_id)),
+            &stale_disable,
+            Ok(())
+        )
+        .await
+        .unwrap(),
         PolicyOutcome::Refused("policy_conflict")
     );
     assert!(policy(&db, &tuple).await.requires_nip_fi);
@@ -733,16 +831,24 @@ async fn policy_same_state_barrier_and_retained_legacy_receipt_identity() {
     assert_eq!(record.acceptance.policy_generation, 1);
     assert!(!record.acceptance.requires_nip_fi);
     assert_eq!(
-        db.set_community_nip_fi_policy(&stale, Ok(()))
-            .await
-            .unwrap(),
+        db.set_community_nip_fi_policy(
+            Scope::Home(CommunityId::from_uuid(stale.tuple.community_id)),
+            &stale,
+            Ok(())
+        )
+        .await
+        .unwrap(),
         PolicyOutcome::Refused("policy_conflict")
     );
     let wrong_state = intent(&tuple, true, 1, true);
     assert_eq!(
-        db.set_community_nip_fi_policy(&wrong_state, Ok(()))
-            .await
-            .unwrap(),
+        db.set_community_nip_fi_policy(
+            Scope::Home(CommunityId::from_uuid(wrong_state.tuple.community_id)),
+            &wrong_state,
+            Ok(())
+        )
+        .await
+        .unwrap(),
         PolicyOutcome::Refused("policy_conflict")
     );
     assert_eq!(apply(&db, &barrier).await, record);
@@ -766,7 +872,7 @@ async fn policy_same_state_barrier_and_retained_legacy_receipt_identity() {
     .await
     .unwrap();
     let retained = db
-        .community_auth_policy_status(legacy_id, &tuple.operator_pubkey)
+        .community_auth_policy_status(Scope::Fleet, legacy_id, &tuple.operator_pubkey)
         .await
         .unwrap()
         .unwrap();
@@ -776,14 +882,18 @@ async fn policy_same_state_barrier_and_retained_legacy_receipt_identity() {
     let mut reuse = intent(&tuple, true, 2, true);
     reuse.tuple.operation_id = legacy_id;
     assert_eq!(
-        db.set_community_nip_fi_policy(&reuse, Ok(()))
-            .await
-            .unwrap(),
+        db.set_community_nip_fi_policy(
+            Scope::Home(CommunityId::from_uuid(reuse.tuple.community_id)),
+            &reuse,
+            Ok(())
+        )
+        .await
+        .unwrap(),
         PolicyOutcome::Refused("idempotency_conflict")
     );
     apply(&db, &intent(&tuple, false, 2, true)).await;
     let retained = db
-        .community_auth_policy_status(legacy_id, &tuple.operator_pubkey)
+        .community_auth_policy_status(Scope::Fleet, legacy_id, &tuple.operator_pubkey)
         .await
         .unwrap()
         .unwrap();
@@ -818,31 +928,43 @@ async fn policy_disable_guards_and_issuer_removal_then_reenable() {
             }
         };
         assert_eq!(
-            db.set_community_nip_fi_policy(&changed, Ok(()))
-                .await
-                .unwrap(),
+            db.set_community_nip_fi_policy(
+                Scope::Home(CommunityId::from_uuid(changed.tuple.community_id)),
+                &changed,
+                Ok(())
+            )
+            .await
+            .unwrap(),
             PolicyOutcome::Refused(code)
         );
     }
     assert_eq!(
-        db.set_community_nip_fi_policy(&disable, Err("upgrades_disabled"))
-            .await
-            .unwrap(),
+        db.set_community_nip_fi_policy(
+            Scope::Home(CommunityId::from_uuid(disable.tuple.community_id)),
+            &disable,
+            Err("upgrades_disabled")
+        )
+        .await
+        .unwrap(),
         PolicyOutcome::Refused("upgrades_disabled")
     );
     apply(&db, &disable).await;
     let community = CommunityId::from_uuid(tuple.community_id);
     assert_eq!(
-        db.unbind_nip_fi_issuer(community, ISSUER, true)
+        db.unbind_nip_fi_issuer(Scope::Home(community), ISSUER, true)
             .await
             .unwrap(),
         crate::NipFiUnbind::Removed
     );
     let enable = intent(&tuple, true, 2, false);
     assert_eq!(
-        db.set_community_nip_fi_policy(&enable, Ok(()))
-            .await
-            .unwrap(),
+        db.set_community_nip_fi_policy(
+            Scope::Home(CommunityId::from_uuid(enable.tuple.community_id)),
+            &enable,
+            Ok(())
+        )
+        .await
+        .unwrap(),
         PolicyOutcome::Refused("issuer_conflict")
     );
     // Disable works without a trusted/bound issuer and still advances its barrier.
@@ -854,9 +976,13 @@ async fn policy_disable_guards_and_issuer_removal_then_reenable() {
         .await
         .unwrap();
     assert_eq!(
-        db.set_community_nip_fi_policy(&intent(&tuple, false, 3, false), Ok(()))
-            .await
-            .unwrap(),
+        db.set_community_nip_fi_policy(
+            Scope::Home(CommunityId::from_uuid(tuple.community_id)),
+            &intent(&tuple, false, 3, false),
+            Ok(())
+        )
+        .await
+        .unwrap(),
         PolicyOutcome::Refused("lifecycle_conflict")
     );
 }
@@ -892,9 +1018,13 @@ async fn policy_disable_serializes_behind_enable_drain() {
     }).await.unwrap();
     let disable = intent(&tuple, false, 0, false);
     assert_eq!(
-        db.set_community_nip_fi_policy(&disable, Ok(()))
-            .await
-            .unwrap(),
+        db.set_community_nip_fi_policy(
+            Scope::Home(CommunityId::from_uuid(disable.tuple.community_id)),
+            &disable,
+            Ok(())
+        )
+        .await
+        .unwrap(),
         PolicyOutcome::Refused("policy_conflict")
     );
     assert_eq!(task.await.unwrap().acceptance.policy_generation, 1);

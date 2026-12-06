@@ -50,10 +50,10 @@ impl UserDeletionStore {
         }
         ownership::recheck(&mut raw, options, true).await?;
         // Admission precedes the member row lock, matching membership writers.
-        let mut tx = crate::AdmittedTx::admit(
+        let mut tx = crate::CommunityTx::admit(
             raw,
             &crate::deletion::DeletionStore::new(self.pool.clone()),
-            CommunityId::from_uuid(community),
+            crate::WriteScope::Home(CommunityId::from_uuid(community)),
         )
         .await?;
         let keys = select(tx.conn(), options, op, None, true, summary).await?;

@@ -50,6 +50,7 @@ pub(super) async fn generate_inventory_on(
     conn: &mut sqlx::PgConnection,
     pubkey: &str,
 ) -> Result<Value> {
+    // scope-lint: fleet: operator inventory of one pubkey's memberships in every community
     let pubkey = normalize_user_deletion_pubkey(pubkey)?;
     sqlx::query("SET LOCAL statement_timeout = '30s'")
         .execute(&mut *conn)

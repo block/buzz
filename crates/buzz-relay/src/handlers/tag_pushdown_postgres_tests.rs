@@ -1,6 +1,7 @@
 //! Postgres-backed tests for generic tag filters the relay matches in SQL
 //! before `LIMIT`.
 
+use buzz_db::Scope;
 use std::sync::Arc;
 
 use buzz_core::TenantContext;
@@ -75,7 +76,7 @@ async fn address_reaction_reqs_are_not_starved_by_limit() {
         expected.push(event.id.to_hex());
         state
             .db
-            .insert_event(tenant.community(), &event, None)
+            .insert_event(Scope::Home(tenant.community()), &event)
             .await
             .expect("insert needle reaction");
     }
@@ -84,9 +85,8 @@ async fn address_reaction_reqs_are_not_starved_by_limit() {
         state
             .db
             .insert_event(
-                tenant.community(),
+                Scope::Home(tenant.community()),
                 &reaction(&reactor, &hay, now - 50 + i, None),
-                None,
             )
             .await
             .expect("insert hay reaction");
@@ -131,16 +131,15 @@ async fn address_reaction_reqs_over_several_channels() {
     let expected = vec![event.id.to_hex()];
     state
         .db
-        .insert_event(tenant.community(), &event, Some(first))
+        .insert_event(Scope::Channel(tenant.community(), first), &event)
         .await
         .expect("insert needle reaction");
     for (i, channel) in [first, second, first, second].into_iter().enumerate() {
         state
             .db
             .insert_event(
-                tenant.community(),
+                Scope::Channel(tenant.community(), channel),
                 &reaction(&member, &hay, now - 50 + i as u64, Some(channel)),
-                Some(channel),
             )
             .await
             .expect("insert hay reaction");
@@ -214,7 +213,7 @@ async fn empty_sets_beside_an_address_match_nothing() {
         .unwrap();
     state
         .db
-        .insert_event(tenant.community(), &event, None)
+        .insert_event(Scope::Home(tenant.community()), &event)
         .await
         .expect("insert reaction");
 

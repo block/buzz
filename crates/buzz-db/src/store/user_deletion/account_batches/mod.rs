@@ -310,6 +310,7 @@ async fn select(
     let limit = u32::from(batch_size).min(options.max_items.saturating_sub(summary.items).max(1));
     let lock = if lock { " FOR UPDATE" } else { "" };
     let (order, after) = op.pagination();
+    // scope-lint: manual: OPERATIONS run with community_id=$1; GLOBAL_OPERATIONS are not tenant tables
     let sql = format!("SELECT {} FROM {} WHERE {} AND ({}) AND ($3::jsonb IS NULL OR {after}) ORDER BY {order} LIMIT $4{lock}", op.key, op.table, options.scope_sql(), op.selector);
     // All interpolated fragments come exclusively from OPERATIONS.
     Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
@@ -354,6 +355,7 @@ async fn mutate(
     }
     let verb = match op.update {
         Some(update) => update.to_owned(),
+        // scope-lint: manual: OPERATIONS run with community_id=$1; GLOBAL_OPERATIONS are not tenant tables
         None => format!("DELETE FROM {}", op.table),
     };
     let sql = format!(

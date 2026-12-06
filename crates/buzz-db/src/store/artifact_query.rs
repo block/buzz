@@ -1,15 +1,37 @@
 //! Permission-scoped NIP-AR queries. Predicates precede pagination and counts.
-use crate::{Db, Result};
+use crate::{Db, Result, Scope};
 use buzz_core::{
     artifact::{ArtifactQuery, ArtifactView},
     CommunityId, StoredEvent,
 };
-use sqlx::{pool::PoolConnection, Postgres, QueryBuilder, Transaction};
+use chrono::{DateTime, Utc};
+use serde::Serialize;
+use sqlx::{pool::PoolConnection, Postgres, QueryBuilder, Row, Transaction};
 use uuid::Uuid;
 
+// scope-lint: manual: a prefix; every caller pushes predicates(), which filter on community_id
 const EVENT_COLUMNS: &str =
     "SELECT e.id,e.pubkey,e.created_at,e.kind,e.tags,e.content,e.sig,e.received_at,e.channel_id FROM events e ";
 
+/// A relay-asserted summary of one accepted revision.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArtifactSummary {
+    artifact_id: Uuid,
+    channel_id: Uuid,
+    artifact_type: String,
+    revision: String,
+    editor: String,
+    created_at: i64,
+    deleted: bool,
+    title: Option<String>,
+    preview: Option<String>,
+    previous_revision: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cursor: Option<String>,
+}
+
+// scope-lint: manual: appends artifact_heads JOINs on a.community_id = e.community_id; push_scope binds e.community_id
 /// Own the visibility and tag rules for artifact queries and current-ID
 /// reads: the `query.view` join, then `push_scope` with the channels `#h`
 /// names.
@@ -49,6 +71,7 @@ pub(super) fn predicates(
     }
 }
 
+// scope-lint: manual: pushes WHERE e.community_id = <bound community>; channels and channel_members join on community_id
 /// Append the reader's permission scope and the exact tag predicates. A
 /// system channel, or an unlisted open channel the reader is not a member
 /// of, is readable only when `named_channels` names it (NIP-CL). This is the
@@ -73,6 +96,7 @@ fn push_scope(
     tag_predicates(qb, tags);
 }
 
+// scope-lint: manual: pushes tag tests on e.tags only; reads no table
 /// Apply exact artifact tag predicates after access is resolved.
 fn tag_predicates(qb: &mut QueryBuilder<Postgres>, tags: &[(String, Vec<String>)]) {
     for (name, values) in tags {
@@ -93,6 +117,13 @@ fn tag_predicates(qb: &mut QueryBuilder<Postgres>, tags: &[(String, Vec<String>)
             .push_bind(values)
             .push("))");
     }
+}
+
+// scope-lint: manual: pushes a jsonb_array_elements subquery on e.tags; reads no table
+fn push_artifact_tag_value(qb: &mut QueryBuilder<Postgres>, name: &'static str) {
+    qb.push("(SELECT tag->>1 FROM jsonb_array_elements(e.tags) tag WHERE tag->>0=")
+        .push_bind(name)
+        .push(" LIMIT 1)");
 }
 
 /// Channel UUIDs named by `#h`; malformed values name no channel.
@@ -155,6 +186,7 @@ impl ArtifactSnapshot {
         if self.done {
             return Ok(vec![]);
         }
+        // scope-lint: manual: push_scope() starts WHERE e.community_id = bind; join on community_id
         let mut qb = QueryBuilder::<Postgres>::new(
             "SELECT e.id,e.pubkey,e.created_at,e.kind,e.tags,e.content,e.sig,e.received_at,e.channel_id,a.artifact_id FROM events e ",
         );
@@ -186,21 +218,117 @@ impl ArtifactSnapshot {
 }
 
 impl Db {
-    /// Execute a bounded query against current artifacts, current heads
-    /// including deletions, or revision history. Permission is resolved in
-    /// the query snapshot.
-    pub async fn query_artifacts(
+    /// Read compact revisions using the same channel and tag predicates as
+    /// event reads. The optional body match is scoped to named artifacts.
+    pub async fn query_artifact_summaries(
         &self,
         community: CommunityId,
         reader: &[u8],
         query: &ArtifactQuery,
-        count: bool,
-    ) -> Result<(Vec<StoredEvent>, i64)> {
+        body_contains: Option<&str>,
+        before: Option<(DateTime<Utc>, Vec<u8>)>,
+    ) -> Result<Vec<ArtifactSummary>> {
         let connection = read_connection(self).await?;
         let mut tx = sqlx::Transaction::begin(connection, None).await?;
         sqlx::query("SET LOCAL statement_timeout='2s'")
             .execute(&mut *tx)
             .await?;
+        let history = query.view == ArtifactView::History;
+        // scope-lint: manual: predicates() -> push_scope() starts WHERE e.community_id = bind
+        let mut qb = QueryBuilder::<Postgres>::new("SELECT ");
+        if history {
+            push_artifact_tag_value(&mut qb, "d");
+            qb.push("::uuid AS artifact_id, e.channel_id, ");
+            push_artifact_tag_value(&mut qb, "type");
+            // Match the ordered envelope tag. JSONB containment ignores array order.
+            qb.push(" AS artifact_type, \
+                     EXISTS (SELECT 1 FROM jsonb_array_elements(e.tags) tag WHERE tag = '[\"op\", \"delete\"]'::jsonb) AS deleted, \
+                     NULL::text AS preview, ");
+        } else {
+            // A carried-forward preview still names the earlier revision's prev.
+            qb.push("a.artifact_id, a.channel_id, a.artifact_type, a.deleted, \
+                     (SELECT CASE WHEN count(*)=1 THEN max( \
+                         CASE WHEN jsonb_array_length(tag)=3 AND octet_length(tag->>1) BETWEEN 1 AND 512 \
+                         AND tag->>2=COALESCE(");
+            push_artifact_tag_value(&mut qb, "prev");
+            qb.push(
+                ", '') THEN tag->>1 END) END \
+                     FROM jsonb_array_elements(e.tags) tag WHERE tag->>0='preview') AS preview, ",
+            );
+        }
+        qb.push("e.received_at, e.id, e.pubkey, floor(EXTRACT(EPOCH FROM e.created_at))::bigint AS created_at, ");
+        push_artifact_tag_value(&mut qb, "title");
+        qb.push(" AS title, ");
+        push_artifact_tag_value(&mut qb, "prev");
+        qb.push(" AS previous_revision FROM events e ");
+        predicates(&mut qb, community, reader, query);
+        if let Some(term) = body_contains {
+            qb.push(" AND NOT a.deleted AND strpos(lower(e.content), lower(")
+                .push_bind(term)
+                .push(")) > 0");
+        }
+        if let Some((received_at, id)) = before {
+            qb.push(" AND (e.received_at < ")
+                .push_bind(received_at)
+                .push(" OR (e.received_at = ")
+                .push_bind(received_at)
+                .push(" AND e.id > ")
+                .push_bind(id)
+                .push("))");
+        }
+        qb.push(" ORDER BY e.received_at DESC,e.id ASC LIMIT ")
+            .push_bind(query.limit)
+            .push(" OFFSET ")
+            .push_bind(query.offset);
+        let rows = qb.build().fetch_all(&mut *tx).await?;
+        tx.commit().await?;
+        rows.into_iter()
+            .map(|row| {
+                let revision = hex::encode(row.try_get::<Vec<u8>, _>("id")?);
+                let deleted = row.try_get("deleted")?;
+                let cursor = if history {
+                    let received_at: DateTime<Utc> = row.try_get("received_at")?;
+                    Some(format!("{}:{revision}", received_at.timestamp_micros()))
+                } else {
+                    None
+                };
+                Ok(ArtifactSummary {
+                    artifact_id: row.try_get("artifact_id")?,
+                    channel_id: row.try_get("channel_id")?,
+                    artifact_type: row.try_get("artifact_type")?,
+                    revision,
+                    editor: hex::encode(row.try_get::<Vec<u8>, _>("pubkey")?),
+                    created_at: row.try_get("created_at")?,
+                    deleted,
+                    title: row.try_get("title")?,
+                    preview: row.try_get("preview")?,
+                    previous_revision: row.try_get("previous_revision")?,
+                    cursor,
+                })
+            })
+            .collect()
+    }
+
+    /// Execute a bounded query against current artifacts, current heads
+    /// including deletions, or revision history. Permission is resolved in
+    /// the query snapshot.
+    ///
+    /// Scope: any community scope. A query with `h` channels passes
+    /// [`Scope::Channels`]; one without passes [`Scope::Community`].
+    pub async fn query_artifacts(
+        &self,
+        scope: Scope,
+        reader: &[u8],
+        query: &ArtifactQuery,
+        count: bool,
+    ) -> Result<(Vec<StoredEvent>, i64)> {
+        let community = scope.community_key()?;
+        let connection = read_connection(self).await?;
+        let mut tx = sqlx::Transaction::begin(connection, None).await?;
+        sqlx::query("SET LOCAL statement_timeout='2s'")
+            .execute(&mut *tx)
+            .await?;
+        // scope-lint: manual: predicates() -> push_scope() starts WHERE e.community_id = bind
         let mut qb = QueryBuilder::<Postgres>::new(if count {
             "SELECT count(*) AS count FROM events e "
         } else {
@@ -224,14 +352,19 @@ impl Db {
     /// The current head of one artifact, including a deletion, when the
     /// reader can read the head's channel, with whether it is a deletion.
     /// `named_channels` are the system channels the caller's request names.
+    ///
+    /// Scope: any community scope (lookup by artifact id). The caller passes
+    /// the most specific scope it knows; this is a remaining cross-scope read.
     pub async fn artifact_head(
         &self,
-        community: CommunityId,
+        scope: Scope,
         reader: &[u8],
         artifact: Uuid,
         named_channels: &[Uuid],
     ) -> Result<Option<(StoredEvent, bool)>> {
+        let community = scope.community_key()?;
         let mut connection = read_connection(self).await?;
+        // scope-lint: manual: push_scope() starts WHERE e.community_id = bind; join on community_id
         let mut qb = QueryBuilder::<Postgres>::new(
             "SELECT e.id,e.pubkey,e.created_at,e.kind,e.tags,e.content,e.sig,e.received_at,e.channel_id,a.deleted FROM events e ",
         );
@@ -252,12 +385,14 @@ impl Db {
     /// Open a sync snapshot over `channels`, after confirming in the same
     /// snapshot that the reader can read every one of them.
     /// `statement_timeout` bounds each page read.
+    ///
+    /// Scope: [`Scope::Channels`] listing the channels to snapshot.
     pub async fn open_artifact_snapshot(
         &self,
-        community: CommunityId,
+        scope: Scope,
         reader: &[u8],
-        channels: &[Uuid],
     ) -> Result<std::result::Result<ArtifactSnapshot, SnapshotDenied>> {
+        let (community, channels) = scope.channels_key()?;
         let connection = read_connection(self).await?;
         let mut tx = sqlx::Transaction::begin(connection, None).await?;
         sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")

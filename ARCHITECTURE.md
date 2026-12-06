@@ -656,7 +656,7 @@ Note: Both `TriggerDef` and `ActionDef` use serde internally-tagged enums. Trigg
 | `send_dm` | Direct message to a user (pubkey hex or `{{trigger.author}}`) |
 | `set_channel_topic` | Update channel topic |
 | `add_reaction` | React to the trigger message |
-| `call_webhook` | HTTP POST to external URL (SSRF-protected, redirects disabled, 1 MiB response cap) |
+| `call_webhook` | Request to a public URL (POST by default). HTTPS is required unless the operator enables plain HTTP. The URL supplies the destination host. Workflow-supplied `Host` and `:authority` are rejected. Redirects are disabled and responses are capped at 1 MiB. |
 | `request_approval` | Suspend execution; fields: `from`, `message`, `timeout` (default 24h) |
 | `delay` | Pause execution (max 300 seconds) |
 
@@ -923,7 +923,7 @@ HTTP permits key substitution and issuer impersonation.
 ### Webhook Security
 
 - Workflow webhooks: constant-time XOR comparison of stored UUID secret (not HMAC — compares the secret directly, not a body MAC)
-- Outbound webhooks (CallWebhook): SSRF protection + redirects disabled + 1 MiB response cap
+- Outbound `call_webhook` actions require HTTPS by default. Operators can allow HTTP with `BUZZ_WORKFLOW_ALLOW_HTTP_WEBHOOKS=true`. Both modes reject workflow-supplied `Host` and `:authority` headers. The sender checks for private addresses, disables redirects, and limits responses to 1 MiB.
 
 ---
 

@@ -1,4 +1,5 @@
 use super::{postgres_tests::fixture, *};
+use crate::Scope;
 use serde_json::json;
 
 #[tokio::test]
@@ -34,8 +35,7 @@ async fn sidebar_sql_eligibility_follows_kind_author_deletion_and_horizon() {
                         .bind(deleted).bind(created as f64).bind(&tags).execute(&pool).await.unwrap();
                     let page = db
                         .personal_read_sidebar(
-                            community,
-                            &actor.public_key(),
+                            Scope::User(community, actor.public_key()),
                             DEFAULT_RETENTION_SECONDS,
                             20,
                             None,
@@ -88,8 +88,7 @@ async fn sidebar_compacted_tags_preserve_directed_and_corruption_rules() {
             .unwrap();
         let page = db
             .personal_read_sidebar(
-                community,
-                &actor.public_key(),
+                Scope::User(community, actor.public_key()),
                 DEFAULT_RETENTION_SECONDS,
                 20,
                 None,
@@ -148,8 +147,7 @@ async fn sidebar_ancestry_fact_matches_shared_nip10_parser() {
             .unwrap();
         let page = db
             .personal_read_sidebar(
-                community,
-                &actor.public_key(),
+                Scope::User(community, actor.public_key()),
                 DEFAULT_RETENTION_SECONDS,
                 20,
                 None,
@@ -212,8 +210,7 @@ async fn sidebar_directed_fact_follows_dm_mention_and_broadcast_rules() {
                 .unwrap();
             let page = db
                 .personal_read_sidebar(
-                    community,
-                    &actor.public_key(),
+                    Scope::User(community, actor.public_key()),
                     DEFAULT_RETENTION_SECONDS,
                     20,
                     None,

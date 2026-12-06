@@ -75,6 +75,6 @@ path; they carry their own soundness notes at their definitions in
 
 The **writer** row is the only write-influencing entry; every other caller is a
 display or count surface that tolerates bounded staleness. Client canvas reads
-that gate a write set `consistency: strong` (Desktop
-`desktop/src-tauri/src/commands/canvas.rs`, CLI
+that gate a write set `consistency: strong` (the desktop app in
+[block/buzz-app](https://github.com/block/buzz-app), CLI
 `crates/buzz-cli/src/commands/channels.rs`) so they land on the writer row.

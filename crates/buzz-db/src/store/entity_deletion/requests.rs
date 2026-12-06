@@ -66,6 +66,7 @@ impl EntityDeletionStore {
         sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
             .execute(&mut *tx)
             .await?;
+        // scope-lint: manual: entity_deletion_requests is not a tenant table; no community data read
         let request = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT {REQUEST_COLUMNS}
              FROM entity_deletion_requests WHERE id = $1",
@@ -103,6 +104,7 @@ impl EntityDeletionStore {
 
     /// Load a request from the authoritative writer database.
     pub async fn get(&self, id: Uuid) -> Result<EntityRequest> {
+        // scope-lint: manual: entity_deletion_requests is not a tenant table; no community data read
         sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT {REQUEST_COLUMNS}
              FROM entity_deletion_requests WHERE id = $1",
@@ -115,6 +117,7 @@ impl EntityDeletionStore {
 
     /// List up to 1,000 requests, newest first.
     pub async fn list(&self, limit: u16) -> Result<Vec<EntityRequest>> {
+        // scope-lint: manual: entity_deletion_requests is not a tenant table; no community data read
         Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT {REQUEST_COLUMNS}
              FROM entity_deletion_requests ORDER BY created_at DESC, id LIMIT $1",

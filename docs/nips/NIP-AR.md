@@ -93,7 +93,7 @@ Relays MUST reject kind-5 deletion requests targeting artifact revisions with an
 
 ## Current state and queries
 
-An artifact's current state is its latest accepted revision, as determined by the `prev` rules above. Current-state queries MUST return only that revision and omit deleted artifacts. For example, a task whose current revision belongs to Project B no longer appears in Project A's list, even if an earlier revision belonged there. Revision history is queried separately. This NIP does not define a public acceptance order or history pagination. Relays record the order in which they accept revisions; clients observe the resulting current state through sync (see Sync), not through timestamps or `prev` chains.
+An artifact's current state is its latest accepted revision, as determined by the `prev` rules above. Current-state queries MUST return only that revision and omit deleted artifacts. For example, a task whose current revision belongs to Project B no longer appears in Project A's list, even if an earlier revision belonged there. Revision history is queried separately. [Summary reads](#summary-reads) define cursor pagination for revision summaries. Relays record acceptance order internally, and clients observe the resulting current state through [Sync](#sync).
 
 Relays MUST support querying current artifacts across channels the reader can access using exact tag-name/value matches, including multi-character tag names. Conditions on different tag names are combined with AND; requested values for one name are combined with OR. A match compares the tag name and its first value in the same tag. Access checks and tag matching apply before pagination and any counts. Older revisions do not contribute matches.
 
@@ -233,9 +233,36 @@ Relays advertise `sync` and `head` only when every backend that can serve the co
 
 ## Client behavior
 
-Clients validate content before interpreting it as a known type. Unknown types or malformed content render a safe fallback using the title, type, and home link. Editors MUST preserve unfamiliar fields and annotation tags or decline the edit. References may be unavailable or cyclic; clients must handle them safely without assuming relay validation.
+Clients validate content before interpreting it as a known type. Unknown types or malformed content render a safe fallback using the title, type, and home link. Editors MUST preserve unfamiliar fields and annotation tags or decline the edit. The `preview` annotation follows the content update rule in [Summary reads](#summary-reads). References may be unavailable or cyclic; clients must handle them safely without assuming relay validation.
 
 Artifact text is untrusted. A type name, relationship tag, or payload cannot authorize a privileged action. Moving, deleting, or revoking access cannot erase copies already downloaded.
+
+Clients can use the `bodyContains` field in [Summary reads](#summary-reads) to search within a bounded collection they have already loaded.
+
+## Summary reads
+
+Relays advertise this optional signed HTTP read as `"artifacts": {"summary": {"version": 1}}` in NIP-11. Send one filter to `POST /query`:
+
+```json
+[{"artifact":"summary","query":{"artifact":"current","#type":["buzz.task"],"limit":100}}]
+```
+
+The wrapped filter has the ordinary current, head, or history query's predicates, access rules and ordering, with a maximum limit of 100. A head query still requires `#d`. History summaries require one canonical channel UUID in `#h` and one canonical artifact UUID in `#d`. `/count` does not accept summary mode.
+
+The response is `{"summaries":[...]}`. Each row has `artifactId`, `channelId`, `artifactType`, `revision` (event ID), `editor` (event pubkey), `createdAt` (event Unix seconds), `deleted`, `title`, `preview` and `previousRevision`. The last three fields are nullable. A row is a relay-asserted view of a revision. Fetch the original event through an ordinary read scoped to its channel and revision ID.
+
+Only history queries accept `cursor` and only history rows include it. After a full page, pass the last row's opaque `cursor` string as the outer filter's `cursor` field with the same query. The cursor continues from that position even if the original row is removed. History summaries return `"preview": null` and do not accept a nonzero `offset` or `bodyContains`. The relay checks access again on each page.
+
+An artifact writer may include one `["preview", "<plain text>", "<prev>"]` annotation
+with 1 to 512 UTF-8 bytes of text. The third element MUST match this revision's
+`prev` tag value, or be the empty string on creation. When a writer changes
+`content`, it MUST supply a preview for the new content or omit the annotation,
+even when it preserves other unfamiliar annotations. A missing, empty,
+ambiguous, oversized, malformed or mismatched annotation produces a null preview.
+A deletion has null title and preview. The relay uses the same permission checks
+for summaries as for full bodies.
+
+Current and head summary queries accept a `bodyContains` field in the outer filter to match a case-insensitive literal substring in current bodies. The wrapped filter requires `#h` and 1 to 100 values in `#d`. The literal must be nonempty, contain no NUL bytes and take at most 32 KiB of UTF-8. Deleted heads never match. Results still contain summary rows.
 
 ## Incremental reads
 

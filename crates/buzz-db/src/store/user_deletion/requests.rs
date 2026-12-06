@@ -51,6 +51,7 @@ impl UserDeletionStore {
         .bind(reason)
         .execute(&mut *tx)
         .await?;
+        // scope-lint: manual: only entity_deletion_requests, not a tenant table; {} is columns
         let mut request: EntityRequest = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT {REQUEST_COLUMNS}
              FROM entity_deletion_requests WHERE entity_type = 'user' AND target = $1 FOR UPDATE",
@@ -67,6 +68,7 @@ impl UserDeletionStore {
         if request.status == "submitted" {
             let inventory = super::discovery::generate_inventory_on(&mut tx, &subject).await?;
             let digest = inventory_digest(&inventory)?;
+            // scope-lint: manual: updates entity_deletion_requests by id, which is not a tenant table; {} is columns
             request = sqlx::query_as(sqlx::AssertSqlSafe(format!(
                 "UPDATE entity_deletion_requests
                  SET status = 'inventoried', inventory_manifest = $2, inventory_digest = $3,
@@ -93,6 +95,7 @@ impl UserDeletionStore {
         // Targets are unique per entity type. Include both request IDs in the
         // preview target so repeated previews retain their own stage history.
         let mut tx = self.pool.begin().await?;
+        // scope-lint: manual: only entity_deletion_requests, not a tenant table; {} is columns
         let preview: EntityRequest = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "INSERT INTO entity_deletion_requests
                  (id, target, requested_by, reason, status, inventory_manifest, inventory_digest)

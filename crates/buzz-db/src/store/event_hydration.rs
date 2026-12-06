@@ -5,7 +5,7 @@ use buzz_datastore_tracing::datastore_span;
 use chrono::{DateTime, Utc};
 use sqlx::{PgConnection, QueryBuilder};
 
-use crate::{Db, DbError, Result, RouteDecision, RoutePredicate};
+use crate::{Db, DbError, Result, RouteDecision, RoutePredicate, Scope};
 
 const MAX_BATCH: usize = 500;
 
@@ -31,6 +31,7 @@ fn validate(hits: &[([u8; 32], i64)]) -> Result<Vec<Lookup>> {
 }
 
 fn lookup_sql(community: CommunityId, keys: &[Lookup]) -> QueryBuilder<sqlx::Postgres> {
+    // scope-lint: manual: events WHERE community_id = bound first; other predicates only AND
     let mut query = QueryBuilder::new(
         "SELECT id, pubkey, created_at, kind, tags, content, sig, received_at, channel_id \
          FROM events WHERE community_id = ",
@@ -88,13 +89,17 @@ impl Db {
     /// pruning, not a completeness proof. A missing row degrades to a skipped
     /// search hit downstream. The caller must use a classified search-hydration
     /// path (see [`Db::query_events_routed`] for the classification contract).
+    ///
+    /// Scope: any community scope (hydration by event id). The caller passes
+    /// the most specific scope it knows; this is a remaining cross-scope query.
     #[datastore_span(name = "get_events_by_ids_at_routed", system = "postgresql")]
     pub async fn get_events_by_ids_at_routed(
         &self,
+        scope: Scope,
         path: &'static str,
-        community: CommunityId,
         hits: &[([u8; 32], i64)],
     ) -> Result<Vec<StoredEvent>> {
+        let community = scope.community_key()?;
         let keys = validate(hits)?;
         if keys.is_empty() {
             return Ok(Vec::new());

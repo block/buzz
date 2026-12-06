@@ -28,7 +28,7 @@ async fn seed_lists(f: &Fixture) {
     for (community, channel) in channels {
         let mut tx = crate::begin_community_event_write_transaction(
             &f.pool,
-            CommunityId::from_uuid(community),
+            crate::WriteScope::Community(CommunityId::from_uuid(community)),
             crate::observability::WriterOperation::EventWrite,
         )
         .await

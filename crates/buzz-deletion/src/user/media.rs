@@ -1,6 +1,7 @@
 //! User media cleanup. Both modes use the same upload-only inventory.
 use super::row_ids::RowIds;
 use anyhow::{bail, Context, Result};
+use buzz_db::Scope;
 use buzz_db::{user_deletion::UserDeletionTargets, Db, DbConfig};
 use buzz_media::{
     classify_key, KeyClass, MediaStorage, ObjectVersionEntry, ObjectVersionKind, ObjectVersionRef,
@@ -94,7 +95,7 @@ trait Database {
 }
 impl Database for Db {
     async fn targets(&self, pubkey: &str) -> Result<UserDeletionTargets> {
-        Ok(self.user_media_targets(pubkey).await?)
+        Ok(self.user_media_targets(Scope::Fleet, pubkey).await?)
     }
     async fn candidates(
         &self,
@@ -102,7 +103,7 @@ impl Database for Db {
         after: &str,
     ) -> Result<Vec<(String, bool)>> {
         Ok(self
-            .user_media_candidates(pubkeys, after, PAGE_SIZE)
+            .user_media_candidates(Scope::Fleet, pubkeys, after, PAGE_SIZE)
             .await?)
     }
     async fn shared(
@@ -110,10 +111,14 @@ impl Database for Db {
         pubkeys: &UserDeletionTargets,
         hashes: &[String],
     ) -> Result<Vec<String>> {
-        Ok(self.user_media_shared_hashes(pubkeys, hashes).await?)
+        Ok(self
+            .user_media_shared_hashes(Scope::Fleet, pubkeys, hashes)
+            .await?)
     }
     async fn remove(&self, pubkeys: &UserDeletionTargets, hash: &str) -> Result<u64> {
-        Ok(self.remove_user_media_uploader(pubkeys, hash).await?)
+        Ok(self
+            .remove_user_media_uploader(Scope::Fleet, pubkeys, hash)
+            .await?)
     }
 }
 trait Storage {

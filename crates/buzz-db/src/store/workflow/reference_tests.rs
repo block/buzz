@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::user::ensure_user;
+use crate::Scope;
 
 async fn setup() -> (Db, CommunityId) {
     let pool = PgPool::connect(&crate::test_support::database_url())
@@ -15,10 +16,13 @@ async fn setup() -> (Db, CommunityId) {
 }
 
 async fn new_community(db: &Db) -> CommunityId {
-    db.ensure_configured_community(&format!("workflow-ref-{}.example", Uuid::new_v4()))
-        .await
-        .expect("create community")
-        .id
+    db.ensure_configured_community(
+        Scope::Fleet,
+        &format!("workflow-ref-{}.example", Uuid::new_v4()),
+    )
+    .await
+    .expect("create community")
+    .id
 }
 
 async fn new_channel(db: &Db, community: CommunityId, owner: &[u8]) -> Uuid {
@@ -288,8 +292,8 @@ async fn create_approval_rejects_missing_workflow_or_run_without_foreign_keys() 
         async move {
             create_approval(
                 &pool,
+                community,
                 CreateApprovalParams {
-                    community_id: community,
                     token,
                     workflow_id,
                     run_id,

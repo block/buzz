@@ -81,12 +81,13 @@ feed the same durable intake path. Do not widen webhook freshness as recovery.
 
 ## Rollout and validation
 
-Migration 0087 is an **expand**: one tenant-owned table/index set and one nullable
-outbox metadata column; no trigger, function, foreign key or data backfill. Apply
-schema through the deployment's reviewed workflow before new code. The older
-relay ignores the new table/column, but its exact-set community-deletion catalog
-will refuse deletion until all new code is deployed. Avoid community deletion
-during that short expand/deploy gap. Auto-migration rollback to an older binary
+Migration 0114 adds one tenant-owned table, its indexes, and a nullable outbox
+metadata column. Apply it before or with the release that lists the table. Before
+enabling writers, upgrade every community deletion executor, including pinned
+drain jobs, or suspend the executors and wait for in-flight work to finish.
+Verify that deletion removes a row written by the new release. If rolling back
+while rows exist, use an executor release that purges this table.
+Auto-migration rollback to an older binary
 requires `BUZZ_AUTO_MIGRATE=false`, as for any unknown newer migration.
 
 Deploy support on all delivery workers and the compatible consumer **before**

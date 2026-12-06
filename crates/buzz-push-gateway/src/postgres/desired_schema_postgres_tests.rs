@@ -1,6 +1,7 @@
 //! `schema/` is the gateway's desired-state schema in the one-table-per-file
 //! shape SchemaBot reads; `migrations/` is the incremental path the binary
-//! applies at startup. These tests keep the two from drifting apart.
+//! applies at startup. These tests keep the two from drifting apart. The
+//! layout of `schema/` is a static rule: `just migration-lint` checks it.
 use super::*;
 use sqlx::postgres::PgConnectOptions;
 use sqlx::ConnectOptions;
@@ -9,106 +10,6 @@ use std::path::{Path, PathBuf};
 
 fn schema_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("schema")
-}
-
-fn strip_comments(text: &str) -> String {
-    text.lines()
-        .map(|line| line.split_once("--").map_or(line, |(code, _)| code))
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-/// `schema/schema.sql` includes every file under `schema/` exactly once and
-/// holds nothing but `\i` lines. `schema/tables/public/<table>.sql` declares
-/// exactly that table plus plain `CREATE [UNIQUE] INDEX ... ON <table>`
-/// statements (SchemaBot refuses `IF NOT EXISTS` and `CONCURRENTLY`).
-#[test]
-fn desired_state_schema_layout_is_complete_and_schemabot_shaped() {
-    fn sql_files(dir: &Path, root: &Path, out: &mut BTreeSet<String>) {
-        for entry in std::fs::read_dir(dir).expect("read schema directory") {
-            let path = entry.expect("schema directory entry").path();
-            if path.is_dir() {
-                sql_files(&path, root, out);
-            } else {
-                let relative = path.strip_prefix(root).expect("schema-relative path");
-                out.insert(relative.to_str().expect("utf-8 path").replace('\\', "/"));
-            }
-        }
-    }
-
-    let dir = schema_dir();
-    let manifest = std::fs::read_to_string(dir.join("schema.sql")).expect("read schema.sql");
-    let mut included = Vec::new();
-    for line in strip_comments(&manifest).lines().map(str::trim) {
-        if line.is_empty() {
-            continue;
-        }
-        let include = line.strip_prefix("\\i ").unwrap_or_else(|| {
-            panic!(
-                "schema/schema.sql may only hold \\i includes; \
-                 put table DDL in tables/public/<table>.sql: {line:.80}"
-            )
-        });
-        included.push(include.trim().to_owned());
-    }
-    let included_set: BTreeSet<_> = included.iter().cloned().collect();
-    assert_eq!(
-        included.len(),
-        included_set.len(),
-        "schema.sql includes a file twice"
-    );
-
-    let mut on_disk = BTreeSet::new();
-    sql_files(&dir, &dir, &mut on_disk);
-    on_disk.remove("schema.sql");
-    assert_eq!(
-        on_disk, included_set,
-        "every schema/ file must be included by schema/schema.sql exactly once"
-    );
-
-    for file in &included {
-        let table = file
-            .strip_prefix("tables/public/")
-            .and_then(|name| name.strip_suffix(".sql"))
-            .unwrap_or_else(|| {
-                panic!("{file}: the gateway schema holds only tables/public/<table>.sql")
-            });
-        let text = std::fs::read_to_string(dir.join(file)).expect("read table file");
-        let mut creates = 0;
-        for statement in strip_comments(&text)
-            .split(';')
-            .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
-            .filter(|s| !s.is_empty())
-        {
-            if let Some(rest) = statement.strip_prefix("CREATE TABLE ") {
-                assert!(
-                    rest.starts_with(&format!("{table} (")),
-                    "{file} may only create table {table}: {statement:.80}"
-                );
-                creates += 1;
-                continue;
-            }
-            let index = statement
-                .strip_prefix("CREATE INDEX ")
-                .or_else(|| statement.strip_prefix("CREATE UNIQUE INDEX "))
-                .unwrap_or_else(|| {
-                    panic!("{file} may only hold CREATE TABLE/INDEX: {statement:.80}")
-                });
-            assert!(
-                !index.starts_with("IF NOT EXISTS ") && !index.starts_with("CONCURRENTLY "),
-                "{file} must use a plain CREATE INDEX: {statement:.80}"
-            );
-            assert!(
-                index.contains(&format!(" ON {table} ")),
-                "{file} may only index {table}: {statement:.80}"
-            );
-        }
-        assert_eq!(creates, 1, "{file} must create exactly one table");
-    }
-    assert!(
-        !included.is_empty(),
-        "schema/tables/public declares no tables"
-    );
 }
 
 /// The password SQLx resolved for `options`, which has no public getter.

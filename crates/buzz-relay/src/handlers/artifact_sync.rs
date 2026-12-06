@@ -342,6 +342,35 @@ async fn publish_once(
     }
 }
 
+/// The most specific scope for the channels a request names: the channel
+/// when there is one, the list when there are several, the whole community
+/// when there are none.
+pub(crate) fn channels_scope(
+    community: buzz_core::CommunityId,
+    channels: &[Uuid],
+) -> buzz_db::Scope {
+    match channels {
+        [] => buzz_db::Scope::Community(community),
+        [channel] => buzz_db::Scope::Channel(community, *channel),
+        _ => buzz_db::Scope::Channels(community, channels.to_vec()),
+    }
+}
+
+/// [`channels_scope`] for the channels an artifact query names with `#h`.
+/// Malformed values name no channel.
+pub(crate) fn query_scope(
+    community: buzz_core::CommunityId,
+    query: &buzz_core::artifact::ArtifactQuery,
+) -> buzz_db::Scope {
+    let channels: Vec<Uuid> = query
+        .tags
+        .iter()
+        .filter(|(name, _)| name == "h")
+        .flat_map(|(_, values)| values.iter().filter_map(|value| value.parse().ok()))
+        .collect();
+    channels_scope(community, &channels)
+}
+
 /// The fan-out filter a sync registers: every change signal in its channels.
 pub(crate) fn live_filter(channels: &[Uuid]) -> Filter {
     Filter::new()
@@ -609,7 +638,10 @@ async fn send_initial_set(
 ) -> Result<HashSet<Uuid>, Stop> {
     let mut snapshot = match state
         .db
-        .open_artifact_snapshot(conn.tenant.community(), reader, &filter.channels)
+        .open_artifact_snapshot(
+            buzz_db::Scope::Channels(conn.tenant.community(), filter.channels.to_vec()),
+            reader,
+        )
         .await
     {
         Ok(Ok(snapshot)) => snapshot,
@@ -771,7 +803,12 @@ async fn run_live(
             }
             let head = match state
                 .db
-                .artifact_head(conn.tenant.community(), reader, d, &filter.channels)
+                .artifact_head(
+                    channels_scope(conn.tenant.community(), &filter.channels),
+                    reader,
+                    d,
+                    &filter.channels,
+                )
                 .await
             {
                 Ok(head) => head.filter(|(head, _)| {
@@ -867,6 +904,52 @@ mod tests {
             .sign_with_keys(&Keys::generate())
             .unwrap();
         StoredEvent::new(event, Some(Uuid::new_v4()))
+    }
+
+    #[test]
+    fn requests_use_the_narrowest_scope_for_their_channels() {
+        use buzz_core::artifact::{ArtifactQuery, ArtifactView};
+        let community = buzz_core::CommunityId::from_uuid(Uuid::new_v4());
+        let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+        let query = |h: &[String]| ArtifactQuery {
+            view: ArtifactView::Current,
+            tags: vec![("h".into(), h.to_vec()), ("type".into(), vec!["t".into()])],
+            limit: 10,
+            offset: 0,
+        };
+
+        assert_eq!(
+            channels_scope(community, &[]),
+            buzz_db::Scope::Community(community)
+        );
+        assert_eq!(
+            channels_scope(community, &[a]),
+            buzz_db::Scope::Channel(community, a)
+        );
+        assert_eq!(
+            channels_scope(community, &[a, b]),
+            buzz_db::Scope::Channels(community, vec![a, b])
+        );
+        assert_eq!(
+            query_scope(community, &query(&[a.to_string()])),
+            buzz_db::Scope::Channel(community, a)
+        );
+        assert_eq!(
+            query_scope(community, &query(&[a.to_string(), b.to_string()])),
+            buzz_db::Scope::Channels(community, vec![a, b])
+        );
+        assert_eq!(
+            query_scope(community, &query(&["not-a-uuid".into()])),
+            buzz_db::Scope::Community(community)
+        );
+        let no_h = ArtifactQuery {
+            tags: vec![],
+            ..query(&[])
+        };
+        assert_eq!(
+            query_scope(community, &no_h),
+            buzz_db::Scope::Community(community)
+        );
     }
 
     #[test]

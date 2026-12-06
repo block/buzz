@@ -2030,6 +2030,7 @@ mod tests {
 
     mod postgres_tests {
         use super::*;
+        use buzz_db::Scope;
 
         // Shadow judges an admitted agent assertion by its token owner, as
         // `enforce_relay_membership` does after admission: a banned token owner
@@ -2064,7 +2065,10 @@ mod tests {
                     .await;
                     let community = state
                         .db
-                        .ensure_configured_community(crate::nip_fi_core::test_support::TEST_HOST)
+                        .ensure_configured_community(
+                            Scope::Fleet,
+                            crate::nip_fi_core::test_support::TEST_HOST,
+                        )
                         .await
                         .expect("ensure community")
                         .id;
@@ -2073,7 +2077,7 @@ mod tests {
                         Case::BannedOwner => state
                             .db
                             .ban_community_member(
-                                community,
+                                Scope::Home(community),
                                 &owner.to_bytes(),
                                 &owner.to_bytes(),
                                 None,
@@ -2086,13 +2090,17 @@ mod tests {
                             for key in [agent, prior] {
                                 state
                                     .db
-                                    .ensure_user(community, key.as_bytes())
+                                    .ensure_user(Scope::Home(community), key.as_bytes())
                                     .await
                                     .expect("ensure user");
                             }
                             assert!(state
                                 .db
-                                .set_agent_owner(community, agent.as_bytes(), prior.as_bytes())
+                                .set_agent_owner(
+                                    Scope::Home(community),
+                                    agent.as_bytes(),
+                                    prior.as_bytes()
+                                )
                                 .await
                                 .expect("seed stored owner"));
                         }

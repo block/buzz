@@ -4,6 +4,7 @@ use axum::{
     http::{header, Request},
 };
 use base64::Engine;
+use buzz_db::Scope;
 use nostr::{EventBuilder, JsonUtil, Keys, Kind, Tag};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
@@ -72,6 +73,7 @@ async fn optional_leases_on_another_pod_expire_before_acceptance_with_or_without
         let created = base
             .db
             .create_community_with_owner_and_nip_fi_issuers(
+                Scope::Fleet,
                 &host,
                 &owner,
                 &[issuer.into()],
@@ -126,6 +128,7 @@ async fn optional_leases_on_another_pod_expire_before_acceptance_with_or_without
             pod_a
                 .db
                 .set_community_nip_fi_policy(
+                    Scope::Home(buzz_core::CommunityId::from_uuid(wrong_host.community_id)),
                     &PolicyRequest {
                         tuple: wrong_host.clone(),
                         requires_nip_fi: true,
@@ -179,6 +182,7 @@ async fn optional_leases_on_another_pod_expire_before_acceptance_with_or_without
             let request = request.clone();
             tokio::spawn(async move {
                 db.set_community_nip_fi_policy(
+                    Scope::Home(buzz_core::CommunityId::from_uuid(request.community_id)),
                     &PolicyRequest {
                         tuple: request.clone(),
                         requires_nip_fi: true,
@@ -222,7 +226,7 @@ async fn optional_leases_on_another_pod_expire_before_acceptance_with_or_without
         assert_eq!(host_lock_pid(&base.db, &host, true).await, acceptance_pid);
         assert!(pod_b
             .db
-            .community_auth_policy_lease_for_host(&host.to_uppercase())
+            .community_auth_policy_lease_for_host(Scope::Fleet, &host.to_uppercase())
             .await
             .is_err());
         assert_eq!(
@@ -313,7 +317,7 @@ impl PolicySource for PausedPolicyRead {
         async move {
             let result = self
                 .db
-                .community_auth_policy_for_host(host)
+                .community_auth_policy_for_host(Scope::Fleet, host)
                 .await
                 .map_err(|_| ())?;
             assert!(
@@ -345,7 +349,11 @@ async fn bound_row_policy_wins_when_required_host_becomes_serving_after_initial_
         "unarchive-required-{}.example",
         uuid::Uuid::new_v4().simple()
     );
-    let community = base.db.ensure_configured_community(&host).await.unwrap();
+    let community = base
+        .db
+        .ensure_configured_community(Scope::Fleet, &host)
+        .await
+        .unwrap();
     sqlx::query(
         "UPDATE communities SET requires_nip_fi = true, policy_generation = 1 WHERE id = $1",
     )
@@ -460,7 +468,11 @@ async fn real_required_root_audio_upgrades_retain_policy_during_pending_deletion
         .await
         .unwrap();
     let host = format!("ws-required-{}.example", uuid::Uuid::new_v4().simple());
-    let community = base.db.ensure_configured_community(&host).await.unwrap();
+    let community = base
+        .db
+        .ensure_configured_community(Scope::Fleet, &host)
+        .await
+        .unwrap();
     sqlx::query(
         "UPDATE communities SET requires_nip_fi = true, policy_generation = 1 WHERE id = $1",
     )
@@ -570,7 +582,11 @@ async fn signed_unsigned_free_controls_and_required_discovery_use_real_host_rows
     let free = format!("free-{}.example", uuid::Uuid::new_v4().simple());
     let required = format!("required-{}.example", uuid::Uuid::new_v4().simple());
     for host in [&free, &required] {
-        state.db.ensure_configured_community(host).await.unwrap();
+        state
+            .db
+            .ensure_configured_community(Scope::Fleet, host)
+            .await
+            .unwrap();
     }
     sqlx::query(
         "UPDATE communities SET requires_nip_fi = true, policy_generation = 1 WHERE host = $1",
@@ -695,7 +711,7 @@ async fn signed_unsigned_free_controls_and_required_discovery_use_real_host_rows
         assert!(
             state
                 .db
-                .community_auth_policy_for_host(&required)
+                .community_auth_policy_for_host(Scope::Fleet, &required)
                 .await
                 .unwrap()
                 .unwrap()
@@ -715,7 +731,11 @@ async fn remapped_host_uses_one_policy_tenant_for_query_and_discovery() {
         .expect("isolated Postgres and local Redis");
     let host = format!("policy-remap-{}.example", uuid::Uuid::new_v4().simple());
     let old_host = format!("old-{host}");
-    let old = base.db.ensure_configured_community(&host).await.unwrap();
+    let old = base
+        .db
+        .ensure_configured_community(Scope::Fleet, &host)
+        .await
+        .unwrap();
     sqlx::query(
         "UPDATE communities SET requires_nip_fi = true, policy_generation = 1 WHERE id = $1",
     )
@@ -727,7 +747,7 @@ async fn remapped_host_uses_one_policy_tenant_for_query_and_discovery() {
     let _ = base
         .db
         .add_relay_member(
-            old.id,
+            Scope::Home(old.id),
             &caller.public_key().to_hex(),
             "member",
             None,
@@ -738,7 +758,10 @@ async fn remapped_host_uses_one_policy_tenant_for_query_and_discovery() {
     let secret = EventBuilder::new(Kind::TextNote, "old required community data")
         .sign_with_keys(&caller)
         .unwrap();
-    base.db.insert_event(old.id, &secret, None).await.unwrap();
+    base.db
+        .insert_event(Scope::Home(old.id), &secret)
+        .await
+        .unwrap();
     // Prime the actual trunk cache before the operator remaps the same host.
     let bound = crate::tenant::bind_community(&*base, &host).await.unwrap();
     assert_eq!(bound.community(), old.id);
@@ -750,7 +773,11 @@ async fn remapped_host_uses_one_policy_tenant_for_query_and_discovery() {
         .await
         .unwrap();
     tx.commit().await.unwrap();
-    let new = base.db.ensure_configured_community(&host).await.unwrap();
+    let new = base
+        .db
+        .ensure_configured_community(Scope::Fleet, &host)
+        .await
+        .unwrap();
     assert_ne!(old.id, new.id);
     // Refresh only the witness's cache age: this models an unexpired entry
     // deterministically, without requiring database setup to finish inside 1s.
@@ -772,7 +799,7 @@ async fn remapped_host_uses_one_policy_tenant_for_query_and_discovery() {
             let _ = state
                 .db
                 .add_relay_member(
-                    new.id,
+                    Scope::Home(new.id),
                     &caller.public_key().to_hex(),
                     "member",
                     None,

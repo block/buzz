@@ -536,7 +536,7 @@ pub(crate) async fn wait_for_lock_wait(pool: &sqlx::PgPool, application_name: &s
 
 /// Monthly `events` partitions (not their indexes) this backend holds a
 /// relation lock on right now.
-pub(crate) async fn locked_event_partitions(tx: &mut crate::AdmittedTx) -> Vec<String> {
+pub(crate) async fn locked_event_partitions(tx: &mut crate::CommunityTx) -> Vec<String> {
     sqlx::query_scalar(
         "SELECT DISTINCT c.relname::text FROM pg_locks l \
          JOIN pg_class c ON c.oid = l.relation \
@@ -699,3 +699,23 @@ impl PausingProxy {
 
 mod recent_pass_tests;
 pub(crate) use recent_pass_tests::replace_between_passes;
+
+/// Mint an invite as `created_by`, first seating them as an admin unless they
+/// already hold a role, since claims refuse invites from non-admin issuers.
+pub(crate) async fn mint_issued_invite(
+    pool: &sqlx::PgPool,
+    community: crate::CommunityId,
+    created_by: &str,
+    expiry: crate::relay_invite::InviteExpiry,
+    max_uses: Option<i32>,
+) -> crate::error::Result<crate::relay_invite::MintedInvite> {
+    sqlx::query(
+        "INSERT INTO relay_members (community_id, pubkey, role, added_by) \
+         VALUES ($1, $2, 'admin', NULL) ON CONFLICT (community_id, pubkey) DO NOTHING",
+    )
+    .bind(community.as_uuid())
+    .bind(created_by)
+    .execute(pool)
+    .await?;
+    crate::relay_invite::mint_relay_invite(pool, community, created_by, expiry, max_uses).await
+}

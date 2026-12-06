@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 use crate::{
     error::{DbError, Result},
-    AdmittedTx,
+    CommunityTx,
 };
 
 /// SQL predicate over an `events` row for a conforming NIP-RS read-state
@@ -82,6 +82,7 @@ pub(crate) async fn is_nip_rs_event(
     d_tag: &str,
     tags: &serde_json::Value,
 ) -> Result<bool> {
+    // scope-lint: manual: reads no table; evaluates the predicate on one bound row of values
     if kind != 30078 {
         return Ok(false);
     }
@@ -140,7 +141,7 @@ pub async fn soft_delete_by_coordinate(
         .ok_or(DbError::InvalidTimestamp(deletion_created_at_secs))?;
     let mut tx = crate::begin_community_event_write_transaction(
         pool,
-        community_id,
+        crate::WriteScope::Community(community_id),
         crate::observability::WriterOperation::EventWrite,
     )
     .await?;
@@ -177,13 +178,14 @@ pub(crate) enum CoordinateRemoval {
 ///
 /// Returns `true` if any row was removed.
 pub(crate) async fn remove_coordinate_versions_in_tx(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     kind: i32,
     pubkey: &[u8],
     d_tag: &str,
     created_at_or_before: DateTime<Utc>,
     removal: CoordinateRemoval,
 ) -> Result<bool> {
+    // scope-lint: manual: both statements bind community_id = $1; mention rows too
     let community_id = tx.community();
     let purged = if may_be_retention_free(kind) {
         purge_retention_free_events(
@@ -223,6 +225,7 @@ pub(crate) async fn remove_coordinate_versions_in_tx(
         .await?
         .rows_affected() as i64,
         CoordinateRemoval::Supersede => {
+            // scope-lint: manual: the UPDATE and the mention DELETE both bind community_id = $1; the macro tests the row only
             sqlx::query_scalar(concat!(
                 "WITH superseded AS ( \
                      UPDATE events SET deleted_at = NOW() \
@@ -249,6 +252,7 @@ pub(crate) async fn remove_coordinate_versions_in_tx(
     Ok(purged > 0 || soft_deleted > 0)
 }
 
+// scope-lint: manual: DELETE events and event_mentions both bind community_id = $1
 /// Purge live retention-free rows matching `$target`, plus their mention rows,
 /// and return the number of events removed.
 macro_rules! purge_retention_free_sql {
@@ -279,6 +283,7 @@ macro_rules! purge_retention_free_sql {
 // partition selected by `created_at` is locked.
 const SELECT_KNOWN_EVENT_SQL: &str = "SELECT kind, channel_id, created_at FROM events \
      WHERE community_id = $1 AND id = $2 AND created_at = $3";
+// scope-lint: manual: UPDATE events WHERE community_id = $1; predicate reads only that row
 const SOFT_DELETE_KNOWN_EVENT_SQL: &str = concat!(
     "UPDATE events SET deleted_at = NOW() \
      WHERE community_id = $1 AND id = $2 AND created_at = $3 \
@@ -308,7 +313,7 @@ enum RetentionFreeTarget<'a> {
 /// purged here or left live, never soft-deleted. Returns the number of events
 /// removed.
 async fn purge_retention_free_events(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     target: RetentionFreeTarget<'_>,
 ) -> Result<u64> {
     let community_id = tx.community();
@@ -317,6 +322,7 @@ async fn purge_retention_free_events(
             event_id,
             created_at,
         } => {
+            // scope-lint: manual: purge_retention_free_sql! deletes events and event_mentions WHERE community_id = $1
             sqlx::query_scalar(PURGE_KNOWN_EVENT_SQL)
                 .persistent(false)
                 .bind(community_id.as_uuid())
@@ -331,6 +337,7 @@ async fn purge_retention_free_events(
             d_tag,
             created_at_or_before,
         } => {
+            // scope-lint: manual: purge_retention_free_sql! deletes events and event_mentions WHERE community_id = $1
             sqlx::query_scalar(purge_retention_free_sql!(
                 "kind = $2 AND pubkey = $3 AND d_tag = $4 AND created_at <= $5"
             ))
@@ -383,7 +390,7 @@ pub async fn soft_delete_event_and_update_thread(
 ) -> Result<bool> {
     let mut tx = crate::begin_community_event_write_transaction(
         pool,
-        community_id,
+        crate::WriteScope::Community(community_id),
         crate::observability::WriterOperation::EventWrite,
     )
     .await?;
@@ -410,7 +417,7 @@ pub async fn soft_delete_event_and_update_thread(
 /// caller passes it to [`crate::pins::unpin_deleted_messages`] once it has
 /// deleted every target.
 pub(crate) async fn soft_delete_event_and_update_thread_in_tx(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     event_id: &[u8],
     created_at: Option<DateTime<Utc>>,
     parent_event_id: Option<&[u8]>,

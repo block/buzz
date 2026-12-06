@@ -87,10 +87,10 @@ impl UserDeletionStore {
                 .as_ref()
                 .ok_or_else(|| invalid("missing relay signing key"))?;
             let relay = signer.public_key().to_bytes();
-            let mut tx = crate::AdmittedTx::admit(
+            let mut tx = crate::CommunityTx::admit(
                 raw,
                 &crate::deletion::DeletionStore::new(self.pool.clone()),
-                community,
+                crate::WriteScope::Channel(community, channel),
             )
             .await?;
             for kind in [39000, 39001, 39002] {
@@ -130,7 +130,7 @@ impl UserDeletionStore {
 }
 
 pub(super) async fn rebuild(
-    tx: &mut crate::AdmittedTx,
+    tx: &mut crate::CommunityTx,
     channel_id: Uuid,
     signer: &nostr::Keys,
 ) -> Result<u8> {
@@ -140,6 +140,7 @@ pub(super) async fn rebuild(
         Err(DbError::ChannelNotFound(_)) => {
             // Deleted channels can retain membership rows. Never resurrect their
             // discovery heads; retire any remaining heads with the removal.
+            // scope-lint: manual: the UPDATE events and the event_mentions DELETE both pin community_id = $1
             sqlx::query(superseded_with_mentions_sql!(
                 "UPDATE events SET deleted_at=NOW() WHERE community_id=$1 AND channel_id=$2 AND kind IN (39000,39001,39002) AND deleted_at IS NULL"
             )).bind(community.as_uuid()).bind(channel_id).execute(tx.conn()).await?;

@@ -6,6 +6,7 @@ members = [
     "crates/buzz-conformance",
     "crates/buzz-push-gateway",
     "crates/buzz-db",
+    "crates/buzz-migration-lint",
     "crates/buzz-pubsub",
     "crates/buzz-auth",
     "crates/buzz-search",
@@ -34,6 +35,7 @@ members = [
     "crates/buzz-audio-client",
     "crates/buzz-backend-kubernetes",
     "crates/buzz-datastore-tracing",
+    "crates/buzz-scope-lint",
     "examples/countdown-bot",
 ]
 exclude = ["desktop/src-tauri"]
@@ -149,6 +151,7 @@ schemars = { version = "1", default-features = false }
 buzz-core = { path = "crates/buzz-core" }
 buzz-conformance = { path = "crates/buzz-conformance" }
 buzz-db = { path = "crates/buzz-db" }
+buzz-migration-lint = { path = "crates/buzz-migration-lint" }
 buzz-deletion = { path = "crates/buzz-deletion" }
 buzz-feature-flags = { path = "crates/buzz-feature-flags" }
 buzz-auth = { path = "crates/buzz-auth" }

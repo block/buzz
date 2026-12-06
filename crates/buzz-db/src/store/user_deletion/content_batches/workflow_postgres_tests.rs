@@ -1,6 +1,6 @@
 use super::scrub_postgres_tests::{options, setup, PauseAfterPlan};
 use super::*;
-use crate::{user_deletion::ExecutionMode, CommunityId, Db};
+use crate::{user_deletion::ExecutionMode, CommunityId, Db, Scope};
 use nostr::{EventBuilder, Keys, Kind, Tag};
 
 pub(super) async fn definition(db: &Db, c: CommunityId, id: Uuid, owner: &Keys) {
@@ -49,7 +49,7 @@ async fn state(db: &Db, c: CommunityId, table: &str) -> Vec<Value> {
 async fn personal_workflow_cleanup_preserves_history_and_other_subjects_on_retry() {
     let (db, c, _, alice, bob) = setup().await;
     let agent = Keys::generate();
-    db.ensure_user(c, agent.public_key().as_bytes())
+    db.ensure_user(Scope::Home(c), agent.public_key().as_bytes())
         .await
         .unwrap();
     sqlx::query("UPDATE users SET agent_owner_pubkey=$2 WHERE community_id=$1 AND pubkey=$3")
@@ -60,7 +60,10 @@ async fn personal_workflow_cleanup_preserves_history_and_other_subjects_on_retry
         .await
         .unwrap();
     let other = db
-        .ensure_configured_community(&format!("workflow-other-{}.example", Uuid::new_v4()))
+        .ensure_configured_community(
+            Scope::Fleet,
+            &format!("workflow-other-{}.example", Uuid::new_v4()),
+        )
         .await
         .unwrap()
         .id;
@@ -72,7 +75,7 @@ async fn personal_workflow_cleanup_preserves_history_and_other_subjects_on_retry
     let mut scrub_notes = HashSet::new();
     for community in [c, other] {
         for author in [&alice, &bob, &agent] {
-            db.ensure_user(community, author.public_key().as_bytes())
+            db.ensure_user(Scope::Home(community), author.public_key().as_bytes())
                 .await
                 .unwrap();
         }
@@ -125,7 +128,9 @@ async fn personal_workflow_cleanup_preserves_history_and_other_subjects_on_retry
                 .tags([Tag::parse(["d", &workflow.to_string()]).unwrap()])
                 .sign_with_keys(&alice)
                 .unwrap();
-            db.insert_event(community, &event, None).await.unwrap();
+            db.insert_event(Scope::Home(community), &event)
+                .await
+                .unwrap();
         }
         sqlx::query("UPDATE workflow_runs SET status='waiting_approval' WHERE community_id=$1 AND cause_source='manual'")
             .bind(community.as_uuid()).execute(db.pool()).await.unwrap();

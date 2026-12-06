@@ -78,6 +78,7 @@ impl EntityDeletionStore {
         validate_operator(owner)?;
         let millis = duration_millis(lease_duration)?;
         let mut tx = self.pool.begin().await?;
+        // scope-lint: manual: entity_deletion_requests is not a tenant table; no tenant table read
         let request: Option<EntityRequest> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT {REQUEST_COLUMNS}
              FROM entity_deletion_requests
@@ -185,6 +186,7 @@ pub(in crate::store) async fn lock_owned(
 ) -> Result<EntityRequest> {
     // Lock by id first, then check expiry after any wait for that lock. An old
     // snapshot/transaction start time must not extend a worker's authority.
+    // scope-lint: manual: entity_deletion_requests is not a tenant table; no tenant table read
     let request: EntityRequest = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {REQUEST_COLUMNS}
          FROM entity_deletion_requests WHERE id = $1 FOR UPDATE",

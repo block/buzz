@@ -7,6 +7,7 @@
 use crate::channel::ChannelUpdate;
 use crate::error::DbError;
 use crate::Db;
+use crate::Scope;
 use buzz_core::channel::{ChannelType, ChannelVisibility};
 use buzz_core::CommunityId;
 use nostr::Keys;
@@ -55,7 +56,7 @@ impl Fixture {
     ) -> crate::error::Result<Uuid> {
         self.db
             .create_channel(
-                community,
+                Scope::Home(community),
                 name,
                 channel_type,
                 visibility,
@@ -76,8 +77,7 @@ impl Fixture {
     async fn update(&self, channel: Uuid, update: ChannelUpdate) -> crate::error::Result<()> {
         self.db
             .update_channel(
-                self.community,
-                channel,
+                Scope::Channel(self.community, channel),
                 update,
                 &self.owner.public_key().to_bytes(),
             )
@@ -88,7 +88,7 @@ impl Fixture {
     async fn listing_state(&self, channel: Uuid) -> (String, String, bool) {
         let channel = self
             .db
-            .get_channel(self.community, channel)
+            .get_channel(Scope::Channel(self.community, channel))
             .await
             .expect("reload channel");
         (channel.name, channel.visibility, channel.unlisted)
@@ -207,7 +207,7 @@ async fn a_change_that_would_list_a_taken_name_changes_nothing() {
     for (channel, update) in cases {
         let before = f.listing_state(channel).await;
         let description =
-            f.db.get_channel(f.community, channel)
+            f.db.get_channel(Scope::Channel(f.community, channel))
                 .await
                 .expect("reload")
                 .description;
@@ -215,7 +215,7 @@ async fn a_change_that_would_list_a_taken_name_changes_nothing() {
         assert_taken(f.update(channel, update).await, &attempted);
         assert_eq!(f.listing_state(channel).await, before);
         assert_eq!(
-            f.db.get_channel(f.community, channel)
+            f.db.get_channel(Scope::Channel(f.community, channel))
                 .await
                 .expect("reload")
                 .description,
@@ -250,7 +250,7 @@ async fn a_change_that_would_list_a_taken_name_changes_nothing() {
 async fn an_archived_channel_keeps_its_name_until_it_is_deleted() {
     let f = Fixture::new().await;
     let archived = f.open("square-ios").await;
-    f.db.archive_channel(f.community, archived)
+    f.db.archive_channel(Scope::Channel(f.community, archived))
         .await
         .expect("archive");
 
@@ -259,16 +259,16 @@ async fn an_archived_channel_keeps_its_name_until_it_is_deleted() {
             .await,
         "square-ios",
     );
-    f.db.unarchive_channel(f.community, archived)
+    f.db.unarchive_channel(Scope::Channel(f.community, archived))
         .await
         .expect("unarchive never collides");
-    f.db.archive_channel(f.community, archived)
+    f.db.archive_channel(Scope::Channel(f.community, archived))
         .await
         .expect("archive again");
 
     assert!(f
         .db
-        .soft_delete_channel(f.community, archived)
+        .soft_delete_channel(Scope::Channel(f.community, archived))
         .await
         .expect("delete"));
     f.open("square-ios").await;

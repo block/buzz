@@ -2,7 +2,7 @@
 use super::{postgres_tests::fixture, *};
 use crate::{
     channel::{ChannelType, ChannelVisibility},
-    Db,
+    Db, Scope,
 };
 use buzz_core::CommunityId;
 use nostr::{EventBuilder, Keys, Kind, Tag};
@@ -82,8 +82,7 @@ async fn join(
 
 async fn sidebar(db: &Db, community: CommunityId, actor: &Keys) -> ChannelReadSummary {
     db.personal_read_sidebar(
-        community,
-        &actor.public_key(),
+        Scope::User(community, actor.public_key()),
         DEFAULT_RETENTION_SECONDS,
         20,
         None,
@@ -95,7 +94,7 @@ async fn sidebar(db: &Db, community: CommunityId, actor: &Keys) -> ChannelReadSu
 }
 
 async fn apply(db: &Db, community: CommunityId, actor: &Keys, intent: ReadIntent) -> IntentOutcome {
-    db.apply_personal_read_intent(community, &actor.public_key(), &intent)
+    db.apply_personal_read_intent(Scope::User(community, actor.public_key()), &intent)
         .await
         .unwrap()
 }
@@ -127,16 +126,15 @@ async fn mark_through_rejects_unresolved_missing_auxiliary_and_malformed_anchors
     .await;
     assert!(db
         .apply_personal_read_intent(
-            community,
-            &actor.public_key(),
-            &channel_mark(channel, orphan.id.to_hex()),
+            Scope::User(community, actor.public_key()),
+            &channel_mark(channel, orphan.id.to_hex())
         )
         .await
         .is_err());
     let reaction = EventBuilder::new(Kind::Custom(7), "+")
         .sign_with_keys(&Keys::generate())
         .unwrap();
-    db.insert_event(community, &reaction, Some(channel))
+    db.insert_event(Scope::Channel(community, channel), &reaction)
         .await
         .unwrap();
     for (anchor, outcome) in [
@@ -178,7 +176,12 @@ async fn channel_frontier_never_covers_an_epoch_zero_reply() {
     // Widen the horizon to reach the epoch, so that only a misread absent
     // frontier could hide this reply.
     let row = db
-        .personal_read_sidebar(community, &actor.public_key(), u32::MAX, 20, None)
+        .personal_read_sidebar(
+            Scope::User(community, actor.public_key()),
+            u32::MAX,
+            20,
+            None,
+        )
         .await
         .unwrap()
         .channels
@@ -312,7 +315,7 @@ async fn thread_on_a_never_unread_root_is_selectable_and_readable_by_itself() {
         .custom_created_at(nostr::Timestamp::from(base + 1))
         .sign_with_keys(&Keys::generate())
         .unwrap();
-    db.insert_event(community, &diff, Some(channel))
+    db.insert_event(Scope::Channel(community, channel), &diff)
         .await
         .unwrap();
     let on_diff = reply(&db, &pool, community, channel, &diff, base + 10, mention()).await;
@@ -357,7 +360,7 @@ async fn targeted_sidebar_returns_only_requested_joined_channels_in_one_snapshot
         let db = db.clone();
         async move {
             db.create_channel(
-                community,
+                Scope::Home(community),
                 name,
                 ChannelType::Stream,
                 ChannelVisibility::Open,
@@ -375,10 +378,9 @@ async fn targeted_sidebar_returns_only_requested_joined_channels_in_one_snapshot
     let _unrequested = create("unrequested", actor.clone()).await;
     let page = db
         .personal_read_sidebar_channels(
-            community,
+            Scope::Channels(community, [joined, foreign, channel].to_vec()),
             &actor.public_key(),
             DEFAULT_RETENTION_SECONDS,
-            &[joined, foreign, channel],
         )
         .await
         .unwrap();
@@ -394,10 +396,9 @@ async fn targeted_sidebar_returns_only_requested_joined_channels_in_one_snapshot
     ] {
         assert!(db
             .personal_read_sidebar_channels(
-                community,
+                Scope::Channels(community, bad.to_vec()),
                 &actor.public_key(),
-                DEFAULT_RETENTION_SECONDS,
-                &bad
+                DEFAULT_RETENTION_SECONDS
             )
             .await
             .is_err());

@@ -1,5 +1,6 @@
 use super::*;
 
+// scope-lint: fleet: the push sweep lists communities with due wakes; each EXISTS matches its community by o.community_id = c.id
 // Use the existing due/recovery indexes. Filtering before LIMIT prevents
 // invalid jobs from starving live work.
 const DUE_COMMUNITIES_SQL: &str = r#"

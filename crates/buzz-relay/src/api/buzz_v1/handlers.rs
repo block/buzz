@@ -9,6 +9,7 @@ use axum::{
 use buzz_db::personal_read::{
     ChannelReadSummary, ReadIntent, SidebarPage, MAX_CHANNELS, MAX_INTENTS,
 };
+use buzz_db::Scope;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
@@ -58,15 +59,18 @@ pub(super) async fn sidebar(
                     .ok_or_else(Error::invalid)?;
                 state
                     .db
-                    .personal_read_sidebar_channels(community, &principal.actor, retention, &ids)
+                    .personal_read_sidebar_channels(
+                        Scope::Channels(community, ids.to_vec()),
+                        &principal.actor,
+                        retention,
+                    )
                     .await
             }
             None => {
                 state
                     .db
                     .personal_read_sidebar(
-                        community,
-                        &principal.actor,
+                        Scope::User(community, principal.actor),
                         retention,
                         query.limit.unwrap_or(MAX_CHANNELS),
                         query.cursor,
@@ -94,8 +98,7 @@ async fn release(
     let memberships = state
         .db
         .membership_pairs(
-            principal.tenant.community(),
-            &channels,
+            Scope::Channels(principal.tenant.community(), channels.to_vec()),
             &[principal.actor.to_bytes().to_vec()],
         )
         .await
@@ -120,10 +123,9 @@ async fn refreshed(
         let page = state
             .db
             .personal_read_sidebar_channels(
-                principal.tenant.community(),
+                Scope::Channels(principal.tenant.community(), chunk.to_vec()),
                 &principal.actor,
                 state.config.buzz_v1_retention_seconds,
-                chunk,
             )
             .await
             .map_err(|_| Error::unavailable())?;
@@ -203,7 +205,10 @@ pub(super) async fn write_intent(
     }
     match state
         .db
-        .apply_personal_read_intent(principal.tenant.community(), &principal.actor, intent)
+        .apply_personal_read_intent(
+            Scope::User(principal.tenant.community(), principal.actor),
+            intent,
+        )
         .await
     {
         Ok(outcome) => json!(outcome),

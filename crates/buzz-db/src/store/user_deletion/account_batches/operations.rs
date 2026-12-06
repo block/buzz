@@ -94,6 +94,7 @@ macro_rules! personal_event_copy {
 
 // Children before parents. Memberships include removed rows; credentials include
 // expired/revoked rows. Nullable provenance updates never remove another owner.
+// scope-lint: manual: fragments; OPERATIONS always run with scope_sql() = community_id=$1
 pub(super) const OPERATIONS: &[Operation] = &[
     delete("product_feedback", "submitter_pubkey=decode($2,'hex')", ID_KEY, ID_MATCH),
     delete("api_tokens", "owner_pubkey=decode($2,'hex')", ID_KEY, ID_MATCH),
