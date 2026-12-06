@@ -513,7 +513,10 @@ impl Control {
         {
             return Ok(None);
         }
-        presence::authorize(state, Uuid::from_u128(*huddle), info, &mut seat).await?;
+        // The side owner can regain a microphone only if the holder and
+        // the exact agent admission pass their database checks together.
+        let peer = presence::timeout_suspended(info).then_some(agent);
+        presence::authorize(state, Uuid::from_u128(*huddle), info, &mut seat, peer).await?;
         let room = Room::Side {
             community: *community,
             huddle: *huddle,
@@ -545,7 +548,7 @@ pub(super) async fn main_seat(
     ) else {
         return Ok(None);
     };
-    presence::authorize(state, Uuid::from_u128(huddle), info, &mut seat).await?;
+    presence::authorize(state, Uuid::from_u128(huddle), info, &mut seat, None).await?;
     Ok(
         presence::permission_ceiling(&seat.party, &Room::Main { community, huddle })
             .is_some_and(|grant| presence::permissions_match(info.permission.as_ref(), grant))
