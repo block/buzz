@@ -1562,7 +1562,13 @@ mod external_infra {
                 std::env::var("BUZZ_TEST_S3_BUCKET").unwrap_or_else(|_| "buzz-git".into());
             config.media.s3_access_key = "buzz_dev".into();
             config.media.s3_secret_key = "buzz_dev_secret".into();
-            let pool = sqlx::PgPool::connect(&config.database_url).await.unwrap();
+            let host = format!("settings-{}.example", uuid::Uuid::new_v4().simple());
+            let options = config
+                .database_url
+                .parse::<sqlx::postgres::PgConnectOptions>()
+                .unwrap()
+                .application_name(&host);
+            let pool = sqlx::PgPool::connect_with(options).await.unwrap();
             let db = buzz_db::Db::from_pool(pool.clone());
             // CI provisions schema/schema.sql with pgschema before this suite.
             // Only migration-backed local fixtures own the migration lifecycle.
@@ -1597,7 +1603,6 @@ mod external_infra {
                 media,
             );
             let state = Arc::new(state);
-            let host = format!("settings-{}.example", uuid::Uuid::new_v4().simple());
             let community = state
                 .db
                 .ensure_configured_community(Scope::Fleet, &host)
@@ -3419,13 +3424,13 @@ mod external_infra {
                 .await
                 .expect("the read reached its decision in time")
                 .unwrap();
-            // The parked read: the one open transaction holding a share of
-            // the repository table, idle at the hook.
+            // Only this fixture's connections can belong to its parked read.
             let readers: Vec<i32> = sqlx::query_scalar(
                 "SELECT DISTINCT l.pid FROM pg_locks l JOIN pg_stat_activity a USING (pid) \
                  WHERE l.locktype = 'relation' AND l.relation = 'git_repo_names'::regclass \
                    AND l.mode = 'RowShareLock' AND l.granted \
-                   AND a.state = 'idle in transaction' AND a.datname = current_database()",
+                   AND a.state = 'idle in transaction' AND a.datname = current_database() \
+                   AND a.application_name = current_setting('application_name')",
             )
             .fetch_all(&f.pool)
             .await
