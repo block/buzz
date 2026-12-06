@@ -16,56 +16,59 @@ impl Control {
         let main = room_name(&self.config.prefix, Name::Main { community, huddle });
         let request = hex::encode(request);
         let cause = Cause::Leave(request.clone());
-        let listed = self.rooms.list_rooms(vec![]).await;
-        let rooms = listed.as_ref().ok().map(|rooms| rooms.iter().filter(|room| matches!(
-            parse_room(&self.config.prefix, &room.name),
-            Parsed::Ours(Name::Side { community: c, huddle: h, .. }) if c == community && h == huddle
-        )).map(|room| room.name.clone()).collect::<Vec<_>>());
+        // This huddle's side rooms, parsed once: (name, agent, agent admission).
+        let sides = self.rooms.list_rooms(vec![]).await.map(|rooms| {
+            rooms
+                .into_iter()
+                .filter_map(|room| match parse_room(&self.config.prefix, &room.name) {
+                    Parsed::Ours(Name::Side {
+                        community: c,
+                        huddle: h,
+                        agent,
+                        admission,
+                    }) if c == community && h == huddle => Some((room.name, agent, admission)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        });
         self.emit(HuddleAction::Leave {
             request: request.clone(),
             room: main.clone(),
             identity: who.clone(),
-            rooms,
+            rooms: sides
+                .as_ref()
+                .ok()
+                .map(|sides| sides.iter().map(|(name, ..)| name.clone()).collect()),
         });
         // A listing failure must not prevent tombstoning an absent/in-flight main.
         let mut failed = self.remove(&cause, &main, &who).await.is_err();
-        let rooms = listed.map_err(|_| ControlError::Unavailable)?;
-        for room in rooms {
-            let Parsed::Ours(Name::Side {
-                community: c,
-                huddle: h,
-                agent,
-                admission: a,
-            }) = parse_room(&self.config.prefix, &room.name)
-            else {
-                continue;
-            };
-            if c != community || h != huddle {
-                continue;
-            }
-            if agent == actor && a == admission {
+        let sides = sides.map_err(|_| ControlError::Unavailable)?;
+        for (room, agent, agent_admission) in sides {
+            if agent == actor && agent_admission == admission {
                 // Every seat here depends on this agent's exact main admission.
-                match self.rooms.list_participants(&room.name).await {
+                match self.rooms.list_participants(&room).await {
                     Ok(participants) => {
-                        self.trace_listing(&cause, &room.name, Some(&participants));
+                        self.trace_listing(&cause, &room, Some(&participants));
                         for participant in participants {
                             if participant.identity == who {
                                 continue;
                             }
                             failed |= self
-                                .remove(&cause, &room.name, &participant.identity)
+                                .remove(&cause, &room, &participant.identity)
                                 .await
                                 .is_err();
                         }
                     }
                     Err(_) => {
-                        self.trace_listing(&cause, &room.name, None);
+                        self.trace_listing(&cause, &room, None);
                         failed = true;
                     }
                 }
             }
-            // Also tombstone our identity when it hasn't registered yet.
-            failed |= self.remove(&cause, &room.name, &who).await.is_err();
+            // Tombstone our identity in every side room of the huddle, not only
+            // those we were listed in: a side grant still in flight has not
+            // registered yet, and the listing cannot say which grants exist.
+            failed |= self.remove(&cause, &room, &who).await.is_err();
         }
         if failed {
             Err(ControlError::Unavailable)
