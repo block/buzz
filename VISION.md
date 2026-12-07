@@ -241,7 +241,7 @@ Greenfield. Agent swarms build in parallel, integrating at the event store bound
 
 ## Contributing
 
-See [README.md](README.md) for setup and [AGENTS.md](AGENTS.md) for connecting AI agents. Licensed under Apache-2.0.
+See [README.md](README.md) for setup and [AGENTS.md](AGENTS.md) for connecting AI agents.
 
 ---
 

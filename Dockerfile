@@ -142,8 +142,7 @@ LABEL org.opencontainers.image.title="Buzz" \
       org.opencontainers.image.description="WebSocket relay server for the Buzz communications platform" \
       org.opencontainers.image.source="https://github.com/block/buzz" \
       org.opencontainers.image.url="https://github.com/block/buzz" \
-      org.opencontainers.image.documentation="https://github.com/block/buzz#readme" \
-      org.opencontainers.image.licenses="Apache-2.0"
+      org.opencontainers.image.documentation="https://github.com/block/buzz#readme"
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \

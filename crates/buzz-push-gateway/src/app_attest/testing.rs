@@ -1,4 +1,4 @@
-//! Synthetic signed fixtures. Adapted from appattest 0.1.1; see LICENSE.
+//! Synthetic signed fixtures. Adapted from appattest 0.1.1.
 use aws_lc_rs::digest::{digest, Context as DigestContext, SHA256};
 use base64::{engine::general_purpose, Engine};
 use ciborium::{cbor, Value};

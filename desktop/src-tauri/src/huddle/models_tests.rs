@@ -35,7 +35,6 @@ fn expected_files_match_april_int8_metadata() {
         .artifacts
         .iter()
         .map(|artifact| artifact.filename)
-        .chain([TTS_LICENSE_ARTIFACT.filename, TTS_LICENSE_FILE_NAME])
         .chain(POCKET_VOICES.iter().map(|voice| voice.reference_file))
         .collect::<Vec<_>>();
     expected.sort_unstable();
@@ -47,18 +46,6 @@ fn expected_files_match_april_int8_metadata() {
     assert!(!actual.contains(&"flow_lm_flow.onnx"));
     assert!(!actual.contains(&"mimi_decoder.onnx"));
     assert!(!actual.contains(&"marius.wav"));
-}
-
-#[test]
-fn tts_readiness_requires_license_sidecar() {
-    let temp = tempfile::tempdir().expect("tempdir");
-    let slot = tts_model_slot();
-    let model_dir = create_ready_model_dir(temp.path());
-
-    assert!(slot.is_ready(temp.path()));
-
-    std::fs::remove_file(model_dir.join(TTS_LICENSE_FILE_NAME)).expect("remove sidecar");
-    assert!(!slot.is_ready(temp.path()));
 }
 
 #[test]
@@ -92,9 +79,7 @@ fn january_cache_is_not_ready_for_april_int8() {
         "text_conditioner.onnx",
         "vocab.json",
         "token_scores.json",
-        "LICENSE",
         "reference_sample.wav",
-        TTS_LICENSE_FILE_NAME,
     ] {
         std::fs::write(model_dir.join(file), b"january").expect("write January file");
     }

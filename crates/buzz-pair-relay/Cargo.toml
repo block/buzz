@@ -4,7 +4,6 @@ description = "Ephemeral sidecar relay for NIP-AB device pairing handshakes"
 version.workspace     = true
 edition.workspace     = true
 rust-version.workspace = true
-license.workspace     = true
 repository.workspace  = true
 
 [lib]

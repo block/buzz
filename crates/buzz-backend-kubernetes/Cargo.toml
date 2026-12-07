@@ -3,7 +3,6 @@ name = "buzz-backend-kubernetes"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
 description = "Kubernetes backend provider for Buzz remote agents (docs/remote-agents.md)"
 
 [[bin]]

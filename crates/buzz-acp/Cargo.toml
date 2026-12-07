@@ -3,7 +3,6 @@ name = "buzz-acp"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
 repository.workspace = true
 description = "ACP harness that bridges Buzz events to AI agents"
 

@@ -5,14 +5,6 @@
 //! Buzz selects the upstream three-graph INT8 variant while retaining the
 //! full-precision Mimi encoder and text conditioner specified by that variant.
 //!
-//! ## Attribution
-//!
-//! - Pocket TTS and Mimi: Kyutai, CC-BY-4.0.
-//! - ONNX export: KevinAHM/pocket-tts-onnx, CC-BY-4.0.
-//! - Reference voice: Kyutai's Mary preset (VCTK p333), CC-BY-4.0.
-//!
-//! `huddle::models` writes the complete attribution beside the cached bytes.
-
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 

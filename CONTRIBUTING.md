@@ -25,7 +25,6 @@ report instead.
 9. [How to Add a New Event Kind](#how-to-add-a-new-event-kind)
 10. [How to Add a New MCP Tool](#how-to-add-a-new-mcp-tool)
 11. [How to Add a New API Endpoint](#how-to-add-a-new-api-endpoint)
-12. [License and CLA](#license-and-cla)
 
 ---
 
@@ -625,19 +624,6 @@ If an HTTP endpoint is still necessary:
    relevant success path.
 
 6. **Document** any public endpoint in `ARCHITECTURE.md` and user-facing docs.
-
----
-
-## License and CLA
-
-Buzz is licensed under the **Apache License, Version 2.0**. See
-[LICENSE](LICENSE) for the full text.
-
-By submitting a pull request, you agree that your contribution is licensed
-under the Apache 2.0 license and that you have the right to submit it.
-
-If your employer has rights to intellectual property you create, you may need
-their sign-off. When in doubt, check with your legal team.
 
 ---
 

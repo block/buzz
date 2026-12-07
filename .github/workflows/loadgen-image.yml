@@ -101,7 +101,6 @@ jobs:
           labels: |
             org.opencontainers.image.title=Buzz Loadgen
             org.opencontainers.image.description=Scenario-driven Buzz relay load generator
-            org.opencontainers.image.licenses=Apache-2.0
 
       - name: Build and push by digest
         id: build

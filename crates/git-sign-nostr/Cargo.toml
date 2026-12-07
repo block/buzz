@@ -3,7 +3,6 @@ name = "git-sign-nostr"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
 repository.workspace = true
 description = "NIP-GS git commit/tag signing program using Nostr secp256k1 keys"
 readme = "README.md"

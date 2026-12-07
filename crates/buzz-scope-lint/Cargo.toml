@@ -3,7 +3,6 @@ name = "buzz-scope-lint"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
 repository.workspace = true
 publish = false
 description = "Lint: every buzz-db tenant statement filters on its community key"

@@ -3,7 +3,6 @@ name = "buzz-admin"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
 repository.workspace = true
 description = "Operator CLI for Buzz relay administration"
 
