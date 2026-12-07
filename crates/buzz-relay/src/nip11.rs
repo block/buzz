@@ -290,6 +290,7 @@ impl RelayInfo {
             "buzz-dm-agents".to_string(),
             // kind:9034 community grants (NOSTR.md, Community maintainers).
             "buzz-community-maintainers".to_string(),
+            "buzz-community-moderation".to_string(),
         ];
         let gif = gif_provider.map(|provider| {
             supported_extensions.push("buzz-gif".to_string());
@@ -901,6 +902,7 @@ mod tests {
         assert!(extensions.contains(&"buzz-unlisted-channels".to_string()));
         assert!(extensions.contains(&"buzz-solo-member-role".to_string()));
         assert!(extensions.contains(&"buzz-dm-agents".to_string()));
+        assert!(extensions.contains(&"buzz-community-moderation".to_string()));
     }
 
     /// NIP-WP → NIP-11 mirror: a set workspace icon is served in the standard
