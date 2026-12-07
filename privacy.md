@@ -4,7 +4,7 @@ title: "Buzz Privacy Notice"
 
 # Buzz Privacy Notice
 
-*Last Updated: August 18, 2026*
+*Last Updated: December 3, 2026*
 
 [Home](index.html) · [Terms of service](terms.html) · [Support](support.html)
 
@@ -12,7 +12,7 @@ This Privacy Notice describes how Block, Inc. (“**we**”, “**us**”, “**
 
 Please read this Privacy Notice carefully. By using any of the Services, you agree to the collection, use and disclosure of your information as described in this Privacy Notice. If you do not understand or agree to this Privacy Notice, please do not use or access the Services. Additionally, users who access the Services by joining a Block-hosted Nostr relay (a “**Workspace**”) through the Buzz platform also agree to this Privacy Notice. If you do not agree, please do not continue or otherwise access the Workspace.
 
-For the purpose of applicable data protection laws, we are the data controller. Our representative in the European Economic Area (“EEA”) is [name of representative], and can be contacted at [address, email address]. Our representative in the United Kingdom (“UK”) is [name of representative], and can be contacted at [address, email address].] We have also appointed a Data Protection Officer whom you can contact at [address, email address].
+For the purpose of applicable data protection laws, we are the data controller. Our representative in the European Economic Area (“EEA”) is Squareup International Ltd., and can be contacted at FAO: Privacy Team, Block, Inc. One Park Place, Hatch Street Upper, Block C, 5th Floor, Saint Kevin's, Dublin 2 D02E762 and [privacy-eu@squareup.com](mailto:privacy-eu@squareup.com). Our representative in the United Kingdom (“UK”) is Squareup Europe Ltd, and can be contacted at FAO: Privacy Team, 101 New Cavendish St., 4th Floor, London, W1W 6XH United Kingdom, and [privacy-eu@squareup.com](mailto:privacy-eu@squareup.com).
 
 ## CHANGES TO THIS PRIVACY NOTICE
 
@@ -48,7 +48,7 @@ We and third parties also automatically collect certain information about your i
 
 * **Search and indexing information**, such as your search queries, search history and interactions with search results. We use machine learning models to improve search functionality and help you find relevant content, channels and users. These models are designed to identify relevant results based on patterns and context without learning, memorizing or reproducing the underlying content of your messages or files.
 
-For further information on the use of AnalyticsTechnologies and your choices, see the section below, *Cookies and Similar Technologies.* 
+For further information on the use of Analytics Technologies and your choices, see the section below, *Cookies and Similar Technologies.*
 
 *Information Collected from Other Sources*
 
@@ -112,7 +112,7 @@ We will keep your personal information only for the period necessary to fulfill 
 
 * your account data for as long as you keep your account open or as needed to provide you with our Services;
 
-* messages, media files and attachments, and other user content are retained for up to 365 days by default, or for a shorter period if you delete them;
+* messages, media files and attachments, and other user content are retained while the relevant account, workspace, or Block-hosted community remains active, or until deleted by you or a community administrator, subject to applicable storage and plan limits;
 
 * if you contact our support team (for example, at [help@buzz.xyz](mailto:help@buzz.xyz)), we retain data related to your request for as long as needed to respond to and resolve it; and
 
@@ -146,7 +146,7 @@ When you submit a request or launch an appeal, we will limit our collection of y
 
 ## DATA TRANSFERS
 
-As described in Section 4 of this Privacy Notice, we disclose your personal information both internally with our affiliates and group companies, as well externally with our processors and other third parties. Some of these recipients are located in countries outside of your jurisdiction, including outside of the EEA, the UK and Switzerland. Your personal information may be transferred to the United States and eventually globally, including to such countries, whose laws may not provide an equivalent level of protection for your personal information as is the level of protection guaranteed in the EEA, the UK, Switzerland, or other jurisdictions. These transfers are necessary and essential for us to provide our Services to you. Prior to your personal information being shared with third parties, we will take contractual or other steps reasonably necessary to ensure that your personal information is treated securely by such third parties.
+As described in Section 4 of this Privacy Notice, we disclose your personal information both internally with our affiliates and group companies, as well as externally with our processors and other third parties. Some of these recipients are located in countries outside of your jurisdiction, including outside of the EEA, the UK and Switzerland. Your personal information may be transferred to the United States and eventually globally, including to such countries, whose laws may not provide an equivalent level of protection for your personal information as is the level of protection guaranteed in the EEA, the UK, Switzerland, or other jurisdictions. These transfers are necessary and essential for us to provide our Services to you. Prior to your personal information being shared with third parties, we will take contractual or other steps reasonably necessary to ensure that your personal information is treated securely by such third parties.
 
 To transfer personal information subject to the EU and UK General Data Protection Regulation (GDPR) and the Swiss Federal Act on Data Protection (FADP), we rely on adequacy decisions issued by the European Commission, the UK competent authority and the Swiss Federal Data Protection and Information Commissioner (FDPIC) respectively. Where we transfer your personal information to jurisdictions that do not benefit from adequacy decisions, such as the United States, we rely on the  EU Standard Contractual Clauses that have been adopted by the European Commission (specifically, module one (controller to controller transfer) and module two (controller to processor transfer), as relevant) and the UK International Data Transfer Addendum and Swiss Addendum. For more information, including how to obtain a copy of these documents please contact us through our contact points provided in Section 11. You can also access the Standard Contractual Clauses approved by the European Commission [here](https://commission.europa.eu/law/law-topic/data-protection/international-dimension-data-protection/standard-contractual-clauses-scc_en).
 
@@ -167,7 +167,7 @@ In the preceding 12 months, we collected and disclosed to service providers (as 
 
 The categories of sources from which we collect your personal information and the specific purposes for which we collect and disclose your personal information, are described in the sections above, *Collection of Your Information*, *Use of Your Information* and *Disclosure of Your Information*, respectively. 
 
-We only use and disclose sensitive personal information for purposes specified in the CCPA or otherwise in line with your consent, and we do not use or disclose sensitive personal information for purposes of inferring characteristics about you. The criteria we use to determine how long to retain your personal information is described in the section above, *Retention of Your Information*.
+We only use and disclose sensitive personal information for purposes specified in the CCPA or otherwise in line with your consent, and we do not use or disclose sensitive personal information for purposes of inferring characteristics about you. The criteria we use to determine how long to retain your personal information are described in the section above, *Retention of Your Information*.
 
 ## HOW TO CONTACT US
 
