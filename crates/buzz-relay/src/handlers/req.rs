@@ -4010,7 +4010,7 @@ mod tests {
     }
 
     #[test]
-    fn push_lease_requires_self_author_filter_and_count_fallback() {
+    fn push_lease_requires_self_author_filter() {
         let (owner, other, _) = three_pubkeys();
         let owner_key = nostr::PublicKey::from_hex(&owner).unwrap();
         let other_key = nostr::PublicKey::from_hex(&other).unwrap();
