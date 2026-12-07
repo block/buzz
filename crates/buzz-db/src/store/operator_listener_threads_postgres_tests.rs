@@ -158,6 +158,59 @@ impl Fixture {
 
 #[tokio::test]
 #[ignore = "requires Postgres"]
+async fn thread_watch_allows_channel_members_without_a_user_record() {
+    let fixture = Fixture::new().await;
+    sqlx::query("DELETE FROM users WHERE community_id=$1 AND pubkey=$2")
+        .bind(fixture.community.as_uuid())
+        .bind(fixture.target.public_key().as_bytes().as_slice())
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    assert!(fixture.register().await);
+    let reply = fixture
+        .reply(
+            "agent without profile",
+            &fixture.root,
+            fixture.channel,
+            false,
+        )
+        .await;
+    assert_eq!(fixture.count(&reply).await, 1);
+    let deliveries = claim_deliveries(&fixture.pool, 1000, Utc::now() + TimeDelta::seconds(30))
+        .await
+        .unwrap();
+    let delivery = deliveries
+        .iter()
+        .find(|delivery| delivery.event_id == reply.id.as_bytes())
+        .unwrap();
+    let admission = DeliveryAdmission {
+        require_membership: false,
+        allow_owner_membership: false,
+        require_allowlist: false,
+    };
+    assert!(load_deliverable_event(&fixture.pool, delivery, admission)
+        .await
+        .unwrap()
+        .is_some());
+    sqlx::query("INSERT INTO users(community_id,pubkey,deactivated_at) VALUES($1,$2,now())")
+        .bind(fixture.community.as_uuid())
+        .bind(fixture.target.public_key().as_bytes().as_slice())
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    assert!(!fixture.register().await);
+    assert!(load_deliverable_event(&fixture.pool, delivery, admission)
+        .await
+        .unwrap()
+        .is_none());
+    let blocked = fixture
+        .reply("deactivated agent", &fixture.root, fixture.channel, false)
+        .await;
+    assert_eq!(fixture.count(&blocked).await, 0);
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
 async fn thread_watch_matches_only_registered_root_channel_and_member_and_deduplicates_mentions() {
     let f = Fixture::new().await;
     assert!(f.register().await);

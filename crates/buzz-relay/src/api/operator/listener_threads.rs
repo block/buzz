@@ -17,7 +17,6 @@ use crate::{access::AccessSlot, state::AppState};
 use buzz_core::CommunityId;
 
 const PATH: &str = "/operator/listener/threads";
-const MAX_REGISTRATIONS: usize = 1;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -30,7 +29,7 @@ struct ThreadBinding {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Registration {
-    registrations: Vec<nostr::Event>,
+    registration: nostr::Event,
 }
 
 #[derive(Deserialize)]
@@ -59,6 +58,14 @@ fn event_id(value: &str) -> Result<Vec<u8>, (StatusCode, Json<Value>)> {
 }
 
 type ParsedRegistration = (ThreadBinding, Vec<u8>, Vec<u8>);
+
+fn database_error(error: buzz_db::error::DbError) -> (StatusCode, Json<Value>) {
+    if matches!(error, buzz_db::error::DbError::AccessDenied(_)) {
+        return api_error(StatusCode::FORBIDDEN, "community is unavailable");
+    }
+    tracing::error!(%error, "operator-listener thread request failed");
+    internal_error("operator-listener thread request failed")
+}
 
 fn parse_registration(
     proof: &nostr::Event,
@@ -102,46 +109,30 @@ pub async fn register_listener_threads(
         authorize_operator_listener_request(&state, &slot, &headers, "POST", PATH, &body).await?;
     let request: Registration = serde_json::from_slice(&body)
         .map_err(|_| api_error(StatusCode::BAD_REQUEST, "invalid thread registration JSON"))?;
-    if request.registrations.is_empty() || request.registrations.len() > MAX_REGISTRATIONS {
-        return Err(api_error(
-            StatusCode::BAD_REQUEST,
-            "registrations must contain exactly one proof",
-        ));
-    }
     let origin = state
         .config
         .relay_operator_api_origin
         .as_deref()
         .ok_or_else(|| internal_error("operator API origin is not configured"))?;
-    let parsed = request
-        .registrations
-        .iter()
-        .map(|proof| {
-            parse_registration(
-                proof,
-                &listener,
-                &format!("{origin}{PATH}"),
-                nostr::Timestamp::now().as_secs(),
-            )
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    // One binding per request makes registration atomic. Retry an unknown
-    // result with a fresh proof for the same tuple.
-    for (binding, target, root) in parsed {
-        let accepted = state
-            .db
-            .register_operator_listener_thread(
-                CommunityId::from_uuid(binding.community_id),
-                listener.as_bytes(),
-                &target,
-                binding.channel_id,
-                &root,
-            )
-            .await
-            .map_err(|_| internal_error("register operator-listener thread failed"))?;
-        if !accepted {
-            return Err(api_error(StatusCode::FORBIDDEN, "thread registration unavailable: verify target registration, membership, root and capacity"));
-        }
+    let (binding, target, root) = parse_registration(
+        &request.registration,
+        &listener,
+        &format!("{origin}{PATH}"),
+        nostr::Timestamp::now().as_secs(),
+    )?;
+    let accepted = state
+        .db
+        .register_operator_listener_thread(
+            CommunityId::from_uuid(binding.community_id),
+            listener.as_bytes(),
+            &target,
+            binding.channel_id,
+            &root,
+        )
+        .await
+        .map_err(database_error)?;
+    if !accepted {
+        return Err(api_error(StatusCode::FORBIDDEN, "thread registration unavailable: verify target registration, membership, root and capacity"));
     }
     Ok(Json(
         serde_json::json!({"expires_after_seconds":buzz_db::operator_listener_threads::THREAD_WATCH_RETENTION.num_seconds()}),
@@ -160,6 +151,12 @@ pub async fn remove_listener_threads(
         authorize_operator_listener_request(&state, &slot, &headers, "DELETE", PATH, &body).await?;
     let request: Removal = serde_json::from_slice(&body)
         .map_err(|_| api_error(StatusCode::BAD_REQUEST, "invalid thread removal JSON"))?;
+    if request.community_id.is_nil() || request.channel_id.is_nil() {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "thread scope UUIDs must not be nil",
+        ));
+    }
     state
         .db
         .remove_operator_listener_thread(
@@ -170,7 +167,7 @@ pub async fn remove_listener_threads(
             &event_id(&request.root_event_id)?,
         )
         .await
-        .map_err(|_| internal_error("remove operator-listener thread failed"))?;
+        .map_err(database_error)?;
     Ok(Json(serde_json::json!({})))
 }
 

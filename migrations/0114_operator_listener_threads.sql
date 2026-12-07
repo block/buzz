@@ -13,6 +13,7 @@ CREATE TABLE operator_listener_threads (
 CREATE INDEX operator_listener_threads_match
     ON operator_listener_threads (community_id, channel_id, root_event_id, expires_at);
 
-ALTER TABLE operator_listener_outbox ADD COLUMN thread_root_event_id BYTEA;
+ALTER TABLE operator_listener_outbox ADD COLUMN thread_root_event_id BYTEA
+    CHECK (thread_root_event_id IS NULL OR length(thread_root_event_id) = 32);
 
 CREATE INDEX operator_listener_threads_expiry ON operator_listener_threads (expires_at, community_id);

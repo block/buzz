@@ -45,16 +45,18 @@ impl Db {
         }
         let authorized = sqlx::query(
             "SELECT 1 FROM channels c \
-             JOIN users u ON u.community_id = c.community_id AND u.pubkey = $3 AND u.deactivated_at IS NULL \
              JOIN channel_members m ON m.community_id = c.community_id AND m.channel_id = c.id \
              JOIN events e ON e.community_id = c.community_id AND e.channel_id = c.id AND e.id = $4 \
              WHERE c.community_id = $1 AND c.id = $2 AND c.deleted_at IS NULL AND c.archived_at IS NULL \
                AND m.pubkey = $3 AND m.removed_at IS NULL AND e.deleted_at IS NULL \
-               AND e.kind IN (9, 40002, 45001, 45003) \
+               AND e.kind = ANY($5) \
+               AND NOT EXISTS (SELECT 1 FROM users u WHERE u.community_id = $1 \
+                 AND u.pubkey = $3 AND u.deactivated_at IS NOT NULL) \
                AND NOT EXISTS (SELECT 1 FROM thread_metadata tm \
                  WHERE tm.community_id = $1 AND tm.event_id = e.id AND tm.parent_event_id IS NOT NULL) \
-             FOR SHARE OF c, m, e",
+             FOR SHARE",
         ).bind(community.as_uuid()).bind(channel).bind(target).bind(root)
+            .bind(super::operator_listener::OPERATOR_LISTENER_MENTION_KINDS.map(|kind| kind as i32).as_slice())
             .fetch_optional(tx.conn()).await?.is_some();
         if !authorized {
             return Ok(false);
@@ -135,41 +137,49 @@ impl Db {
         Ok(())
     }
 
-    /// Reuse the existing outbox-reap cadence to remove bounded batches of expired
+    /// Reuse registration cleanup to remove bounded batches of expired
     /// watches through community admission. Deleting communities own their purge.
     pub async fn reap_operator_listener_threads(&self) -> Result<u64> {
+        // scope-lint: fleet: discover expired watches; mutations require per-community admission below
         let communities: Vec<Uuid> = sqlx::query_scalar(
             "SELECT w.community_id FROM operator_listener_threads w \
              JOIN communities c ON c.id = w.community_id AND c.deletion_state = 'active' AND c.deleted_at IS NULL AND c.archived_at IS NULL \
              WHERE w.expires_at <= now() ORDER BY w.expires_at LIMIT 100",
         ).fetch_all(&self.pool).await?;
-        let mut seen = std::collections::HashSet::new();
-        let mut removed = 0;
-        for id in communities {
-            if !seen.insert(id) {
-                continue;
-            }
-            let mut tx = crate::begin_community_write_transaction(
-                &self.pool,
-                CommunityId::from_uuid(id),
-                crate::observability::WriterOperation::Maintenance,
-            )
-            .await?;
-            removed += sqlx::query(
+        let communities: std::collections::HashSet<_> = communities.into_iter().collect();
+        let removed = crate::sweep_admitted_communities(
+            &self.pool,
+            communities,
+            crate::observability::WriterOperation::Maintenance,
+            "operator_listener_thread_reap",
+            |community, mut tx| async move {
+            let removed = sqlx::query(
                 "DELETE FROM operator_listener_threads WHERE community_id = $1 \
                  AND (listener_pubkey,target_pubkey,channel_id,root_event_id) IN ( \
                    SELECT listener_pubkey,target_pubkey,channel_id,root_event_id FROM operator_listener_threads \
                    WHERE community_id = $1 AND expires_at <= now() ORDER BY expires_at LIMIT 1024 FOR UPDATE SKIP LOCKED)",
-            ).bind(id).execute(tx.conn()).await?.rows_affected();
+            ).bind(community).execute(tx.conn()).await?.rows_affected();
             tx.commit().await?;
-        }
-        Ok(removed)
+            Ok(removed)
+        }).await;
+        Ok(removed.into_iter().sum())
     }
 }
 
 /// Enqueue only committed canonical replies, never root events or channel chatter.
 /// Called after thread metadata is persisted, in the event's admitted transaction.
-pub(crate) async fn enqueue_thread_replies(tx: &mut CommunityTx, event: &Event) -> Result<u64> {
+pub(crate) async fn enqueue_thread_replies(
+    tx: &mut CommunityTx,
+    event: &Event,
+    metadata: &crate::event::ThreadMetadataParams<'_>,
+) -> Result<u64> {
+    let Some(parent) = metadata.parent_event_id else {
+        return Ok(0);
+    };
+    let root = metadata.root_event_id.unwrap_or(parent);
+    let root_created_at = metadata
+        .root_event_created_at
+        .or(metadata.parent_event_created_at);
     let community = tx.community();
     let created = chrono::DateTime::from_timestamp(event.created_at.as_secs() as i64, 0).ok_or(
         crate::error::DbError::InvalidTimestamp(event.created_at.as_secs() as i64),
@@ -178,23 +188,23 @@ pub(crate) async fn enqueue_thread_replies(tx: &mut CommunityTx, event: &Event) 
         "INSERT INTO operator_listener_outbox \
          (listener_pubkey, target_pubkey, community_id, event_id, event_kind, event_created_at, thread_root_event_id) \
          SELECT w.listener_pubkey, w.target_pubkey, w.community_id, $2, $3, $4, w.root_event_id \
-         FROM thread_metadata tm \
-         JOIN operator_listener_threads w ON w.community_id = tm.community_id AND w.channel_id = tm.channel_id \
-           AND w.root_event_id = COALESCE(tm.root_event_id, tm.parent_event_id) \
+         FROM operator_listener_threads w \
          JOIN operator_listener_pubkeys r ON r.listener_pubkey = w.listener_pubkey AND r.target_pubkey = w.target_pubkey \
            AND r.created_at >= $5 \
-         JOIN users u ON u.community_id = w.community_id AND u.pubkey = w.target_pubkey AND u.deactivated_at IS NULL \
          JOIN channel_members m ON m.community_id = w.community_id AND m.channel_id = w.channel_id \
            AND m.pubkey = w.target_pubkey AND m.removed_at IS NULL \
          JOIN channels c ON c.community_id = w.community_id AND c.id = w.channel_id AND c.deleted_at IS NULL AND c.archived_at IS NULL \
          JOIN events root ON root.community_id = w.community_id AND root.channel_id = w.channel_id \
-           AND root.id = w.root_event_id AND root.deleted_at IS NULL \
-         WHERE tm.community_id = $1 AND tm.event_id = $2 AND tm.event_created_at = $4 \
-           AND tm.parent_event_id IS NOT NULL AND tm.event_id <> w.root_event_id AND w.expires_at > now() AND w.target_pubkey <> $6 \
+           AND root.id = w.root_event_id AND root.created_at = $9 AND root.deleted_at IS NULL \
+         WHERE w.community_id = $1 AND w.channel_id = $7 AND w.root_event_id = $8 \
+           AND w.root_event_id <> $2 AND w.expires_at > now() AND w.target_pubkey <> $6 \
+           AND NOT EXISTS (SELECT 1 FROM users u WHERE u.community_id = $1 \
+             AND u.pubkey = w.target_pubkey AND u.deactivated_at IS NOT NULL) \
          ON CONFLICT DO NOTHING",
     ).bind(community.as_uuid()).bind(event.id.as_bytes().as_slice()).bind(i32::from(event.kind.as_u16()))
         .bind(created).bind(Utc::now() - super::operator_listener::PUBKEY_RETENTION)
         .bind(event.pubkey.as_bytes().as_slice())
+        .bind(metadata.channel_id).bind(root).bind(root_created_at)
         .execute(tx.conn()).await?;
     Ok(rows.rows_affected())
 }

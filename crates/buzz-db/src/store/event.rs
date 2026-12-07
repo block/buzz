@@ -2231,6 +2231,12 @@ pub(crate) async fn insert_event_with_thread_metadata_tx(
         }
 
         crate::operator_listener::enqueue_mentions_in_transaction(tx, event).await?;
+        if crate::operator_listener::is_listener_mention_kind(kind_u32) {
+            if let Some(metadata) = &thread_meta {
+                crate::operator_listener_threads::enqueue_thread_replies(tx, event, metadata)
+                    .await?;
+            }
+        }
     }
 
     Ok((

@@ -84,17 +84,18 @@ async fn listener_thread_route_requires_both_listener_auth_and_target_scoped_con
         .unwrap()
     };
     let path = "/operator/listener/threads";
-    let body =
-        serde_json::json!({"registrations":[proof(&format!("http://{INGRESS_HOST}{path}"))]})
-            .to_string();
+    let body = serde_json::json!({"registration":proof(&format!("http://{INGRESS_HOST}{path}"))})
+        .to_string();
     let denied =
         signed_operator_request(state.clone(), &outsider, "POST", path, Some(body.clone())).await;
     assert_eq!(denied.status(), StatusCode::FORBIDDEN);
-    let wrong=serde_json::json!({"registrations":[proof("http://wrong.example/operator/listener/threads")]}).to_string();
+    let wrong =
+        serde_json::json!({"registration":proof("http://wrong.example/operator/listener/threads")})
+            .to_string();
     let denied = signed_operator_request(state.clone(), &listener, "POST", path, Some(wrong)).await;
     assert_eq!(denied.status(), StatusCode::BAD_REQUEST);
     let response =
-        signed_operator_request(state.clone(), &listener, "POST", path, Some(body)).await;
+        signed_operator_request(state.clone(), &listener, "POST", path, Some(body.clone())).await;
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(read_json(response).await["expires_after_seconds"], 2592000);
     let count: i64 =
@@ -115,4 +116,41 @@ async fn listener_thread_route_requires_both_listener_auth_and_target_scoped_con
             .await
             .unwrap();
     assert_eq!(count, 0);
+    for (invalid_community, invalid_channel) in [(Uuid::nil(), channel), (community, Uuid::nil())] {
+        let invalid = serde_json::json!({"community_id":invalid_community,"channel_id":invalid_channel,"root_event_id":root.id.to_hex(),"pubkey":target.public_key().to_hex()}).to_string();
+        let response =
+            signed_operator_request(state.clone(), &listener, "DELETE", path, Some(invalid)).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+    let mut transaction = pool.begin().await.unwrap();
+    sqlx::query("SELECT set_config('buzz.deletion_executor_community', $1, true), set_config('buzz.deletion_fence_generation', '0', true)")
+        .bind(community.to_string())
+        .execute(&mut *transaction)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE communities SET deletion_state='quiescing' WHERE id=$1")
+        .bind(community)
+        .execute(&mut *transaction)
+        .await
+        .unwrap();
+    transaction.commit().await.unwrap();
+    let response = signed_operator_request(
+        state.clone(),
+        &listener,
+        "POST",
+        path,
+        Some(format!("{body}\n")),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let removal=serde_json::json!({"community_id":community,"channel_id":channel,"root_event_id":root.id.to_hex(),"pubkey":target.public_key().to_hex()}).to_string();
+    let response = signed_operator_request(
+        state.clone(),
+        &listener,
+        "DELETE",
+        path,
+        Some(format!("{removal}\n")),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
 }

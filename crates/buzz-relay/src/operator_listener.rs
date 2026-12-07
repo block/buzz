@@ -55,6 +55,9 @@ pub async fn run_reaper(state: Arc<AppState>) {
                 {
                     warn!(%error, "operator-listener registration cleanup failed");
                 }
+                if let Err(error) = state.db.reap_operator_listener_threads().await {
+                    warn!(%error, "operator-listener thread cleanup failed");
+                }
                 tokio::time::sleep(REGISTRATION_REAP_INTERVAL).await;
             }
         },
@@ -66,9 +69,6 @@ pub async fn run_reaper(state: Arc<AppState>) {
                     .await
                 {
                     warn!(%error, "operator-listener outbox reap failed");
-                }
-                if let Err(error) = state.db.reap_operator_listener_threads().await {
-                    warn!(%error, "operator-listener thread cleanup failed");
                 }
                 tokio::time::sleep(OUTBOX_REAP_INTERVAL).await;
             }
