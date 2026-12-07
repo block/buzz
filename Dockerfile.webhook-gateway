@@ -17,5 +17,5 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=builder /build/target/release/buzz-webhook-gateway /usr/local/bin/buzz-webhook-gateway
 USER 65532:65532
-EXPOSE 8080
+EXPOSE 8080 8081
 ENTRYPOINT ["/usr/local/bin/buzz-webhook-gateway"]
