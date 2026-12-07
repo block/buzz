@@ -1203,7 +1203,7 @@ pub async fn create_approval(
 
     let channel_id =
         reference_check::require_workflow(tx.conn(), community_id, workflow_id).await?;
-    reference_check::require_workflow_run(tx.conn(), community_id, run_id).await?;
+    reference_check::require_workflow_run(tx.conn(), community_id, workflow_id, run_id).await?;
     sqlx::query(
         r#"
         INSERT INTO workflow_approvals
@@ -3172,12 +3172,6 @@ mod postgres_tests {
         );
     }
 
-    // -- SEC-006: disable-on-membership-loss primitive -------------------------
-
-    /// `disable_workflows_for_owner_in_channel` must disable exactly the
-    /// departing owner's enabled workflows in that channel — not other owners'
-    /// workflows, not the same owner's workflows in other channels — and be
-    /// idempotent. Disabled workflows must drop out of the trigger-path list.
     /// Runs, approvals and scheduled fires store their workflow's channel,
     /// or the home channel for a workflow with none. A workflow row that
     /// stores the home channel reads back as having no channel.
@@ -3283,6 +3277,12 @@ mod postgres_tests {
         assert_eq!(record.scope(), Scope::Home(community));
     }
 
+    // -- SEC-006: disable-on-membership-loss primitive -------------------------
+
+    /// `disable_workflows_for_owner_in_channel` must disable exactly the
+    /// departing owner's enabled workflows in that channel — not other owners'
+    /// workflows, not the same owner's workflows in other channels — and be
+    /// idempotent. Disabled workflows must drop out of the trigger-path list.
     #[tokio::test]
     #[ignore = "requires Postgres"]
     async fn disable_for_owner_scopes_to_owner_and_channel() {

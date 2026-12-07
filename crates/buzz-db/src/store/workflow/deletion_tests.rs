@@ -553,9 +553,12 @@ async fn workflow_deletion_waits_for_and_removes_concurrent_cross_workflow_appro
     crate::store::reference_check::require_workflow(&mut inserter, community, other)
         .await
         .expect("lock workflow as the approval writer does");
-    crate::store::reference_check::require_workflow_run(&mut inserter, community, run_id)
+    // The approval writer now refuses a run of another workflow. A row like
+    // this can still exist from before that check, so lock the run the way
+    // that older writer did.
+    crate::store::reference_check::require_workflow_run(&mut inserter, community, id, run_id)
         .await
-        .expect("lock run as the approval writer does");
+        .expect("lock run as the older approval writer did");
     sqlx::query(
         "INSERT INTO workflow_approvals (community_id, token, workflow_id, run_id, step_id, \
          step_index, approver_spec, status, expires_at) \

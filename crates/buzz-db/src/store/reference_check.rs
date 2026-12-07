@@ -127,19 +127,23 @@ pub(crate) async fn require_workflow(
     .ok_or_else(|| DbError::NotFound(format!("workflow {workflow_id}")))
 }
 
-/// Lock `workflow_runs (community_id, id)` `FOR KEY SHARE`, or fail with `NotFound`.
+/// Lock `workflow_runs (community_id, id)` `FOR KEY SHARE`, or fail with
+/// `NotFound` when the run is missing or belongs to another workflow.
 pub(crate) async fn require_workflow_run(
     conn: &mut PgConnection,
     community_id: CommunityId,
+    workflow_id: Uuid,
     run_id: Uuid,
 ) -> Result<()> {
     sqlx::query_scalar::<_, i32>(
-        "SELECT 1 FROM workflow_runs WHERE community_id = $1 AND id = $2 FOR KEY SHARE",
+        "SELECT 1 FROM workflow_runs WHERE community_id = $1 AND id = $2 AND workflow_id = $3 \
+         FOR KEY SHARE",
     )
     .bind(community_id.as_uuid())
     .bind(run_id)
+    .bind(workflow_id)
     .fetch_optional(conn)
     .await?
     .map(|_| ())
-    .ok_or_else(|| DbError::NotFound(format!("workflow_run {run_id}")))
+    .ok_or_else(|| DbError::NotFound(format!("workflow_run {run_id} of workflow {workflow_id}")))
 }
