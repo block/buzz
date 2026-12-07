@@ -334,16 +334,13 @@ freshness window to prevent replay of captured events.
 
 These rules apply on every transport that accepts events. A relay that accepts
 events over HTTP (`POST /events`) applies them there too, with the HTTP caller
-required to be `event.pubkey`; an agent that publishes only over HTTP can then send
-telemetry such as `control_result`.
+required to be `event.pubkey`.
 
 A REQ filter that can match kind 24200 is admitted only when every `#p` value is
 the subscriber's own pubkey, or, for a filter whose only `#p`-gated kind is 24200,
-an agent the subscriber owns. The second case lets an owner's connection receive the
-control frames sent to its agents, so the device that runs an agent needs no
-connection as that agent. Ownership is the same relationship that authorizes
-publishing, confirmed by the relay; a relay SHOULD cap the `#p` values in such a
-filter (this relay: 64). One unauthorized filter closes the whole REQ with a
+an agent the subscriber owns. Ownership is the same relationship that authorizes
+publishing, confirmed by the relay. A relay MAY cap the agents named in such a
+filter, at no fewer than 64. One unauthorized filter closes the whole REQ with a
 `restricted:` reason. A filter that also names another `#p`-gated kind keeps the
 own-pubkey rule.
 
@@ -352,7 +349,14 @@ own-pubkey rule.
 Clients subscribe with:
 
 ```json
-{"kinds": [24200], "#p": ["<own_pubkey>"], "since": <now>}
+{"kinds": [24200], "#p": ["<own_pubkey>"], "since": <now - 300>}
+```
+
+An owner that also receives the control frames sent to its agents adds filters
+that name those agents, at most 64 per filter:
+
+```json
+{"kinds": [24200], "#p": ["<agent_pubkey>", "..."], "since": <now - 300>}
 ```
 
 On receiving an event, a client MUST:
@@ -366,8 +370,8 @@ Clients SHOULD verify that the `agent` tag matches a known/trusted agent pubkey
 before decrypting.
 
 Clients SHOULD buffer events in a bounded ring buffer (RECOMMENDED maximum: 800 events).
-Clients MUST NOT request historical kind 24200 events (no `since` in the past, no
-`until`, no `ids` queries).
+Clients MUST NOT request historical kind 24200 events (no `since` earlier than the
+freshness window, no `until`, no `ids` queries).
 
 ## Security Considerations
 
