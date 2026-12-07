@@ -837,6 +837,165 @@ async fn release_denies_removed_relay_member_owner_and_non_allowlisted_author() 
         Some("failed:not_permitted".to_string())
     );
     assert!(stored(&b3, &[&msg3]).await.is_empty());
+
+    // Case 4: per-community `communities.require_relay_membership = true`
+    // while deployment-wide `config.require_relay_membership = false` (#10170).
+    let b4 = bench_with(|state, _| {
+        let mut config = (*state.config).clone();
+        config.require_relay_membership = false;
+        config.allow_nip_oa_auth = false;
+        state.config = Arc::new(config);
+    })
+    .await;
+    let community4 = b4.f.tenant.community();
+    sqlx::query("UPDATE communities SET require_relay_membership = true WHERE id = $1")
+        .bind(community4.as_uuid())
+        .execute(b4.f.state.db.pool())
+        .await
+        .expect("enable per-community require_relay_membership");
+    let author4_hex = b4.author.public_key().to_hex();
+    let relay_keys4 = b4.f.state.relay_keypair.clone();
+    let _ =
+        b4.f.state
+            .db
+            .add_relay_member(
+                buzz_db::Scope::Home(community4),
+                &author4_hex,
+                "member",
+                None,
+                &relay_keys4,
+            )
+            .await
+            .expect("add member for per-community gate");
+    let due4 = b4.now + 3600;
+    let msg4 = note(
+        &b4,
+        b4.channel,
+        due4,
+        "per-community membership revoked",
+        &[],
+    );
+    let addr4 = schedule(&b4, &msg4).await;
+    let _ =
+        b4.f.state
+            .db
+            .remove_relay_member(buzz_db::Scope::Home(community4), &author4_hex, &relay_keys4)
+            .await
+            .expect("remove member for per-community gate");
+    pass(&b4.f.state, due4).await;
+    assert_eq!(
+        outcome(&b4, &addr4).await,
+        Some("failed:not_permitted".to_string()),
+        "per-community require_relay_membership must be enforced at release even when global floor is false"
+    );
+    assert!(stored(&b4, &[&msg4]).await.is_empty());
+
+    // Case 5: NIP-FI-admitted send (`issuer` set) with stored linked owner but
+    // `owner_from_nip_fi_token = false` and `allow_nip_oa_auth = false` must
+    // NOT inherit owner membership once the agent loses direct membership,
+    // whereas `owner_from_nip_fi_token = true` releases via `ViaOwner`.
+    let owner4 = Keys::generate();
+    let owner4_hex = owner4.public_key().to_hex();
+    let agent4 = b4.author.public_key().to_bytes();
+    b4.f.state
+        .db
+        .ensure_user(
+            buzz_db::Scope::Home(community4),
+            owner4.public_key().as_bytes(),
+        )
+        .await
+        .expect("ensure owner4");
+    b4.f.state
+        .db
+        .ensure_user(buzz_db::Scope::Home(community4), &agent4)
+        .await
+        .expect("ensure agent4");
+    b4.f.state
+        .db
+        .set_agent_owner(
+            buzz_db::Scope::Home(community4),
+            &agent4,
+            &owner4.public_key().to_bytes(),
+        )
+        .await
+        .expect("link owner4");
+    let _ =
+        b4.f.state
+            .db
+            .add_relay_member(
+                buzz_db::Scope::Home(community4),
+                &owner4_hex,
+                "member",
+                None,
+                &relay_keys4,
+            )
+            .await
+            .expect("add owner4 relay member");
+    let _ =
+        b4.f.state
+            .db
+            .add_relay_member(
+                buzz_db::Scope::Home(community4),
+                &author4_hex,
+                "member",
+                None,
+                &relay_keys4,
+            )
+            .await
+            .expect("re-add agent4 direct member");
+    let msg5_linked = note(
+        &b4,
+        b4.channel,
+        due4 + 30,
+        "linked owner not from token",
+        &[],
+    );
+    let addr5_linked = schedule(&b4, &msg5_linked).await;
+    let msg5_token = note(&b4, b4.channel, due4 + 45, "owner from nip-fi token", &[]);
+    let addr5_token = schedule(&b4, &msg5_token).await;
+    // Mark both rows as NIP-FI-admitted (`issuer` set), with only `addr5_token`
+    // having `owner_from_nip_fi_token = true`.
+    sqlx::query(
+        "UPDATE scheduled_sends \
+         SET issuer = 'https://idp.example', iat_secs = $3, iat_nanos = 0, \
+             admitted_at_secs = $3, admitted_at_nanos = 0, owner_from_nip_fi_token = false \
+         WHERE community_id = $1 AND schedule_id = $2",
+    )
+    .bind(community4.as_uuid())
+    .bind(&addr5_linked)
+    .bind(b4.now)
+    .execute(b4.f.state.db.pool())
+    .await
+    .expect("mark addr5_linked issuer");
+    sqlx::query(
+        "UPDATE scheduled_sends \
+         SET issuer = 'https://idp.example', iat_secs = $3, iat_nanos = 0, \
+             admitted_at_secs = $3, admitted_at_nanos = 0, owner_from_nip_fi_token = true \
+         WHERE community_id = $1 AND schedule_id = $2",
+    )
+    .bind(community4.as_uuid())
+    .bind(&addr5_token)
+    .bind(b4.now)
+    .execute(b4.f.state.db.pool())
+    .await
+    .expect("mark addr5_token issuer + token owner");
+    let _ =
+        b4.f.state
+            .db
+            .remove_relay_member(buzz_db::Scope::Home(community4), &author4_hex, &relay_keys4)
+            .await
+            .expect("remove agent4 direct member");
+    pass(&b4.f.state, due4 + 60).await;
+    assert_eq!(
+        outcome(&b4, &addr5_linked).await,
+        Some("failed:not_permitted".to_string()),
+        "issuer-set send with non-token owner must not bypass allow_nip_oa_auth=false"
+    );
+    assert_eq!(
+        outcome(&b4, &addr5_token).await,
+        sent(&msg5_token),
+        "NIP-FI token owner must still honor ViaOwner membership"
+    );
 }
 
 /// When `relay_private_key` is unset, `is_enabled()` is false and `release()`
@@ -1078,4 +1237,218 @@ async fn leader_poll_wakes_on_nudge_and_fails_over_to_standby() {
         .await
         .expect("standby must resign promptly on begin_shutdown()")
         .expect("standby task must exit cleanly");
+}
+
+/// Regression coverage for:
+/// 1. Bounded `release_due_pass_bounded` carrying `next_release_cursor` past
+///    disabled-community rows so they neither hot-loop nor starve enabled
+///    communities sorted after them.
+/// 2. `PolicyOrData` (`DenyProtected`) deferral NOT setting `had_unclaimed_error`
+///    while a dependency failure (unavailable rate limiter) DOES set it.
+/// 3. Ephemeral-channel TTL lock order: `flush_channel_ttl_refreshes` acquires
+///    the `channels` row lock BEFORE `mark_schedule_sent_in_transaction` locks
+///    `scheduled_sends`, matching `soft_delete_channel_capturing_members`.
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn release_page_cap_cursor_deferrals_and_ttl_lock_order() {
+    use std::time::Duration;
+
+    use buzz_auth::NipFiMode;
+    use buzz_core::CommunityId;
+    use buzz_feature_flags::{BooleanFlag, EvaluationContext, FlagEvaluator, IntegerFlag};
+    use buzz_pubsub::rate_limiter::RedisRateLimiter;
+
+    use super::scheduled_release::release_due_pass_bounded;
+    use super::scheduled_send::ENABLED_FLAG;
+
+    // 1. Page cap + cursor continuation across a disabled community.
+    let disabled = bench().await;
+    let enabled = bench().await;
+    let enabled_community = enabled.f.tenant.community();
+    let due = disabled.now.max(enabled.now) + 10_000;
+
+    // Place 4 due rows in `disabled` strictly earlier than 2 due rows in `enabled`.
+    for i in 0..4 {
+        let m = note(
+            &disabled,
+            disabled.channel,
+            due + i,
+            &format!("skip-{i}"),
+            &[],
+        );
+        schedule(&disabled, &m).await;
+    }
+    let m_en1 = note(&enabled, enabled.channel, due + 10, "after-disabled-1", &[]);
+    let m_en2 = note(&enabled, enabled.channel, due + 11, "after-disabled-2", &[]);
+    let addr_en1 = schedule(&enabled, &m_en1).await;
+    let addr_en2 = schedule(&enabled, &m_en2).await;
+
+    struct OnlyCommunityEnabled(CommunityId);
+    impl FlagEvaluator for OnlyCommunityEnabled {
+        fn evaluate_bool(&self, flag: BooleanFlag, ctx: &EvaluationContext) -> bool {
+            (flag.key() == ENABLED_FLAG.key() || flag.key() == ACCEPTING_FLAG.key())
+                && ctx.community() == Some(self.0)
+        }
+        fn evaluate_int(&self, flag: IntegerFlag, _: &EvaluationContext) -> i64 {
+            flag.default()
+        }
+    }
+
+    let mut runner_state = (*enabled.f.state).clone();
+    runner_state.feature_flags = Arc::new(crate::feature_flags::FeatureFlags::from_evaluator(
+        "test-cursor",
+        Arc::new(OnlyCommunityEnabled(enabled_community)),
+    ));
+    let runner_state = Arc::new(runner_state);
+    let check_at = due + 20;
+
+    // Pass 1 (page_size=2, max_pages=2): hits the page cap before draining
+    // past `disabled`'s 4 skipped rows and yields a continuation cursor.
+    let pass1 = release_due_pass_bounded(&runner_state, &move || check_at, None, 2, 2)
+        .await
+        .expect("pass 1");
+    assert!(
+        pass1.next_release_cursor.is_some(),
+        "4 disabled rows across 2x2 pages must hit page cap and yield a cursor"
+    );
+    assert!(!pass1.had_unclaimed_error);
+    assert_eq!(outcome(&enabled, &addr_en1).await, None);
+
+    // Subsequent continuation passes resume strictly after the previous cursor,
+    // reach `enabled`, send both rows, and terminate cleanly (a spin loop that
+    // dropped the cursor would never terminate or reach `enabled`).
+    let mut next_cursor = pass1.next_release_cursor;
+    let mut continuation_passes = 0usize;
+    while let Some(cursor) = next_cursor {
+        continuation_passes += 1;
+        assert!(
+            continuation_passes <= 10,
+            "cursor continuation must terminate without spinning on skipped rows"
+        );
+        let next = release_due_pass_bounded(&runner_state, &move || check_at, Some(cursor), 2, 2)
+            .await
+            .expect("continuation pass");
+        assert!(!next.had_unclaimed_error);
+        next_cursor = next.next_release_cursor;
+    }
+    assert_eq!(outcome(&enabled, &addr_en1).await, sent(&m_en1));
+    assert_eq!(outcome(&enabled, &addr_en2).await, sent(&m_en2));
+
+    // 2. PolicyOrData (`DenyProtected`) vs dependency failure (unavailable Redis).
+    let due_def = enabled.now + 300;
+    let m_policy = note(&enabled, enabled.channel, due_def, "deny-protected", &[]);
+    let addr_policy = schedule(&enabled, &m_policy).await;
+    let state_deny_protected = with_config(&enabled.f.state, |cfg| {
+        cfg.nip_fi.mode = NipFiMode::DenyProtected;
+    });
+    let policy_outcome = run_pass(&state_deny_protected, &move || due_def, false)
+        .await
+        .expect("deny_protected pass");
+    assert!(
+        !policy_outcome.had_unclaimed_error,
+        "PolicyOrData deferral (deny_protected) must not count toward leader step-down"
+    );
+    assert_eq!(outcome(&enabled, &addr_policy).await, None);
+
+    let m_dep = note(&enabled, enabled.channel, due_def + 5, "redis-down", &[]);
+    let addr_dep = schedule(&enabled, &m_dep).await;
+    let dead_redis =
+        buzz_pubsub::redis_connection("redis://127.0.0.1:1").expect("build dead redis pool");
+    let mut state_dep_down = (*enabled.f.state).clone();
+    state_dep_down.admission_rate_limiter = Arc::new(RedisRateLimiter::new(dead_redis));
+    let state_dep_down = Arc::new(state_dep_down);
+    let dep_outcome = run_pass(&state_dep_down, &move || due_def + 5, false)
+        .await
+        .expect("dependency-down pass");
+    assert!(
+        dep_outcome.had_unclaimed_error,
+        "dependency deferral (unavailable rate limiter) must count toward leader step-down"
+    );
+    assert_eq!(outcome(&enabled, &addr_dep).await, None);
+
+    // 3. Ephemeral-channel TTL lock order: `channels` row lock before
+    //    `scheduled_sends` row lock.
+    let ttl_b = bench().await;
+    let ttl_community = ttl_b.f.tenant.community();
+    sqlx::query(
+        "UPDATE channels SET ttl_seconds = 3600, ttl_deadline = NOW() + interval '1 hour' \
+         WHERE community_id = $1 AND id = $2",
+    )
+    .bind(ttl_community.as_uuid())
+    .bind(ttl_b.channel)
+    .execute(ttl_b.f.state.db.pool())
+    .await
+    .expect("make channel ephemeral");
+
+    let due_ttl = ttl_b.now + 600;
+    let m_ttl = note(&ttl_b, ttl_b.channel, due_ttl, "ephemeral lock order", &[]);
+    let addr_ttl = schedule(&ttl_b, &m_ttl).await;
+    let row_ttl = due_row(&ttl_b, &addr_ttl, due_ttl).await;
+
+    // Hold `channels FOR UPDATE` like `soft_delete_channel_capturing_members` does.
+    let mut tx_a = ttl_b.f.state.db.pool().begin().await.expect("begin tx_a");
+    let _: i32 =
+        sqlx::query_scalar("SELECT 1 FROM channels WHERE community_id = $1 AND id = $2 FOR UPDATE")
+            .bind(ttl_community.as_uuid())
+            .bind(ttl_b.channel)
+            .fetch_one(&mut *tx_a)
+            .await
+            .expect("lock channel row");
+
+    let rel_state = Arc::clone(&ttl_b.f.state);
+    let rel_handle = tokio::spawn(async move { release(&rel_state, &row_ttl, due_ttl).await });
+
+    // Wait until `release` blocks on Tx A's `channels` row lock during
+    // `flush_channel_ttl_refreshes`.
+    let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let waiting: bool = sqlx::query_scalar(
+            "SELECT EXISTS ( \
+                SELECT 1 \
+                FROM pg_locks mine \
+                JOIN pg_locks waiter \
+                  ON waiter.locktype = 'transactionid' \
+                 AND waiter.transactionid = mine.transactionid \
+                 AND NOT waiter.granted \
+                WHERE mine.pid = pg_backend_pid() \
+                  AND mine.locktype = 'transactionid' \
+                  AND mine.granted \
+            )",
+        )
+        .fetch_one(&mut *tx_a)
+        .await
+        .expect("check pg_locks waiter");
+        if waiting {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < wait_deadline,
+            "release must block on channels row lock during flush_channel_ttl_refreshes"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    // Because `flush_channel_ttl_refreshes` runs BEFORE
+    // `mark_schedule_sent_in_transaction`, `scheduled_sends` MUST still be
+    // unlocked here (reversing the order would fail NOWAIT with 55P03).
+    let locked_schedule: i32 = sqlx::query_scalar(
+        "SELECT 1 FROM scheduled_sends \
+         WHERE community_id = $1 AND author = $2 AND schedule_id = $3 \
+         FOR UPDATE NOWAIT",
+    )
+    .bind(ttl_community.as_uuid())
+    .bind(ttl_b.author.public_key().to_bytes().as_slice())
+    .bind(&addr_ttl)
+    .fetch_one(&mut *tx_a)
+    .await
+    .expect("scheduled_sends must not be locked before channels TTL refresh completes");
+    assert_eq!(locked_schedule, 1);
+
+    tx_a.rollback().await.expect("rollback tx_a");
+    tokio::time::timeout(Duration::from_secs(5), rel_handle)
+        .await
+        .expect("release finishes after channel lock released")
+        .expect("release task")
+        .expect("release succeeds");
+    assert_eq!(outcome(&ttl_b, &addr_ttl).await, sent(&m_ttl));
 }

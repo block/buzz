@@ -612,10 +612,14 @@ pub(crate) async fn accept(
             super::ingest::check_scheduled_message(state, tracer, tenant, message, auth.clone())
                 .await
                 .map_err(scheduled_message_refusal)?;
+            let owner_from_nip_fi_token = deferred
+                .and_then(|d| d.nip_fi.as_ref())
+                .is_some_and(|fi| fi.owner.is_some() && fi.owner == stored_owner);
             Some(ActiveSchedule {
                 not_before,
                 channel_id: channel,
                 owner: stored_owner,
+                owner_from_nip_fi_token,
             })
         }
     };

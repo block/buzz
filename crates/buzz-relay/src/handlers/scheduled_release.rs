@@ -333,6 +333,7 @@ pub(crate) async fn run_leader_loop(
     let mut leader: Option<SessionLeader> = None;
     let mut next_retention: Option<Instant> = None;
     let mut disconnect_watermark = DisconnectSweepWatermark::default();
+    let mut release_cursor: Option<DueSchedule> = None;
     let mut consecutive_failures: u32 = 0;
     record_leader_gauge(false);
 
@@ -341,6 +342,7 @@ pub(crate) async fn run_leader_loop(
             if !guard.is_live().await {
                 warn!("scheduled send leader lock session lost; re-electing");
                 leader = None;
+                release_cursor = None;
                 record_leader_gauge(false);
             }
         }
@@ -350,6 +352,7 @@ pub(crate) async fn run_leader_loop(
                     info!("acquired scheduled send release leader lock");
                     leader = Some(acquired);
                     disconnect_watermark.reset();
+                    release_cursor = None;
                     consecutive_failures = 0;
                     record_leader_gauge(true);
                 }
@@ -392,7 +395,13 @@ pub(crate) async fn run_leader_loop(
         }
         match tokio::time::timeout(
             PASS_WATCHDOG_TIMEOUT,
-            run_pass_with_watermark(&state, &clock, retention, &mut disconnect_watermark),
+            run_pass_with_watermark(
+                &state,
+                &clock,
+                retention,
+                &mut disconnect_watermark,
+                release_cursor.take(),
+            ),
         )
         .await
         {
@@ -427,7 +436,8 @@ pub(crate) async fn run_leader_loop(
                     }
                 } else {
                     consecutive_failures = 0;
-                    if outcome.has_more {
+                    if let Some(next_cursor) = outcome.next_release_cursor {
+                        release_cursor = Some(next_cursor);
                         continue;
                     }
                     leader_poll
@@ -489,10 +499,12 @@ pub(crate) async fn run_leader_loop(
 pub(crate) struct PassOutcome {
     /// Whether a pod/dependency failure occurred on this pass (counts toward
     /// leader step-down).
-    had_unclaimed_error: bool,
-    /// Whether the bounded due-schedule pass hit `MAX_RELEASE_PAGES_PER_PASS`
-    /// and should loop back through `is_live()` immediately without sleeping.
-    has_more: bool,
+    pub(crate) had_unclaimed_error: bool,
+    /// When the bounded due-schedule pass hit `MAX_RELEASE_PAGES_PER_PASS`,
+    /// carries the last seen row so the next loop iteration checks `is_live()`
+    /// and resumes strictly after it (preventing disabled-community rows from
+    /// spinning a hot loop or starving later enabled communities).
+    pub(crate) next_release_cursor: Option<DueSchedule>,
     /// `Some(true)` if retention ran and succeeded, `Some(false)` if it failed
     /// (isolated from release backoff), or `None` if retention did not run.
     retention_succeeded: Option<bool>,
@@ -556,7 +568,7 @@ pub(crate) async fn run_pass(
     retention: bool,
 ) -> Result<PassOutcome, DbError> {
     let mut watermark = DisconnectSweepWatermark::default();
-    run_pass_with_watermark(state, clock, retention, &mut watermark).await
+    run_pass_with_watermark(state, clock, retention, &mut watermark, None).await
 }
 
 pub(crate) async fn run_pass_with_watermark(
@@ -564,6 +576,7 @@ pub(crate) async fn run_pass_with_watermark(
     clock: &(dyn Fn() -> i64 + Sync),
     retention: bool,
     disconnect_watermark: &mut DisconnectSweepWatermark,
+    release_after: Option<DueSchedule>,
 ) -> Result<PassOutcome, DbError> {
     // Cancel pending sends fenced by durable NIP-FI disconnect records first
     // (one community per admitted transaction) so their cancellation statuses
@@ -584,10 +597,10 @@ pub(crate) async fn run_pass_with_watermark(
         ReleasePassResult {
             had_work: false,
             had_unclaimed_error: false,
-            has_more: false,
+            next_release_cursor: None,
         }
     } else {
-        release_due_pass(state, clock).await?
+        release_due_pass(state, clock, release_after).await?
     };
     let mut had_unclaimed_error = cancel_before_err || release_pass.had_unclaimed_error;
     if release_pass.had_work && !state.scheduled_release_cancel.is_cancelled() {
@@ -621,24 +634,26 @@ pub(crate) async fn run_pass_with_watermark(
     };
     Ok(PassOutcome {
         had_unclaimed_error,
-        has_more: release_pass.has_more,
+        next_release_cursor: release_pass.next_release_cursor,
         retention_succeeded,
     })
 }
 
-struct ReleasePassResult {
-    had_work: bool,
-    had_unclaimed_error: bool,
-    has_more: bool,
+pub(crate) struct ReleasePassResult {
+    pub(crate) had_work: bool,
+    pub(crate) had_unclaimed_error: bool,
+    pub(crate) next_release_cursor: Option<DueSchedule>,
 }
 
 /// Outcome of attempting one due schedule release.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ReleaseOutcome {
     /// Completed (sent, failed, missed, cancelled, or skipped as already ended).
     Done,
-    /// Author hit their per-minute message rate limit and `claimed_until` was
-    /// written. Normal user throttling; never triggers leader step-down.
-    DeferredRateLimited,
+    /// Deferred for a non-dependency reason (author rate limit, fleet policy
+    /// such as `deny_protected`, or per-schedule instruction state) and
+    /// `claimed_until` was written; never triggers leader step-down.
+    DeferredNonDependency,
     /// Deferred due to a pod/dependency error (e.g., broken Redis limiter or
     /// transient DB/storage failure) even though `claimed_until` was written.
     /// Counts toward `FAILED_PASS_STEP_DOWN_THRESHOLD` so a pod with a broken
@@ -647,6 +662,22 @@ enum ReleaseOutcome {
     /// Hit a transient error without setting `claimed_until`; leader backs off
     /// and counts toward step-down.
     UnclaimedError,
+}
+
+fn classify_claimed_deferral(deferral: &ReleaseDeferral) -> ReleaseOutcome {
+    match deferral {
+        ReleaseDeferral::RateLimited(_) | ReleaseDeferral::PolicyOrData(_) => {
+            ReleaseOutcome::DeferredNonDependency
+        }
+        ReleaseDeferral::Other(_) => ReleaseOutcome::DeferredDependencyError,
+    }
+}
+
+fn counts_toward_step_down(outcome: ReleaseOutcome) -> bool {
+    matches!(
+        outcome,
+        ReleaseOutcome::DeferredDependencyError | ReleaseOutcome::UnclaimedError
+    )
 }
 
 /// Bounded sweep cancelling pending schedules fenced by durable NIP-FI
@@ -689,21 +720,31 @@ async fn cancel_disconnected_pass(
 async fn release_due_pass(
     state: &Arc<AppState>,
     clock: &(dyn Fn() -> i64 + Sync),
+    after: Option<DueSchedule>,
 ) -> Result<ReleasePassResult, DbError> {
-    let mut after = None;
+    release_due_pass_bounded(state, clock, after, PAGE, MAX_RELEASE_PAGES_PER_PASS).await
+}
+
+pub(crate) async fn release_due_pass_bounded(
+    state: &Arc<AppState>,
+    clock: &(dyn Fn() -> i64 + Sync),
+    mut after: Option<DueSchedule>,
+    page_size: i64,
+    max_pages: usize,
+) -> Result<ReleasePassResult, DbError> {
     let mut had_work = false;
     let had_unclaimed_error = AtomicBool::new(false);
-    for _ in 0..MAX_RELEASE_PAGES_PER_PASS {
+    for _ in 0..max_pages {
         if state.scheduled_release_cancel.is_cancelled() {
             return Ok(ReleasePassResult {
                 had_work,
                 had_unclaimed_error: had_unclaimed_error.load(Ordering::Relaxed),
-                has_more: false,
+                next_release_cursor: None,
             });
         }
         let page = state
             .db
-            .due_schedules(clock(), after.as_ref(), PAGE)
+            .due_schedules(clock(), after.as_ref(), page_size)
             .await?;
         if !page.is_empty() {
             had_work = true;
@@ -720,19 +761,16 @@ async fn release_due_pass(
                 {
                     return;
                 }
-                match release_one(state, due, clock).await {
-                    ReleaseOutcome::Done | ReleaseOutcome::DeferredRateLimited => {}
-                    ReleaseOutcome::DeferredDependencyError | ReleaseOutcome::UnclaimedError => {
-                        unclaimed_err_ref.store(true, Ordering::Relaxed);
-                    }
+                if counts_toward_step_down(release_one(state, due, clock).await) {
+                    unclaimed_err_ref.store(true, Ordering::Relaxed);
                 }
             })
             .await;
-        if (page.len() as i64) < PAGE {
+        if (page.len() as i64) < page_size {
             return Ok(ReleasePassResult {
                 had_work,
                 had_unclaimed_error: had_unclaimed_error.load(Ordering::Relaxed),
-                has_more: false,
+                next_release_cursor: None,
             });
         }
         after = page.into_iter().last();
@@ -740,7 +778,7 @@ async fn release_due_pass(
     Ok(ReleasePassResult {
         had_work,
         had_unclaimed_error: had_unclaimed_error.load(Ordering::Relaxed),
-        has_more: true,
+        next_release_cursor: after,
     })
 }
 
@@ -955,30 +993,30 @@ async fn release_one(
                 .claim_schedule(due.community_id, &schedule, now, held_until)
                 .await
             {
-                Ok(_) => match deferral {
-                    ReleaseDeferral::RateLimited(reset_in_secs) => {
-                        debug!(
-                            community = %due.community_id,
-                            reset_in_secs,
-                            "scheduled send rate-limited; deferred until {held_until}"
-                        );
-                        ReleaseOutcome::DeferredRateLimited
+                Ok(_) => {
+                    match &deferral {
+                        ReleaseDeferral::RateLimited(reset_in_secs) => {
+                            debug!(
+                                community = %due.community_id,
+                                reset_in_secs,
+                                "scheduled send rate-limited; deferred until {held_until}"
+                            );
+                        }
+                        ReleaseDeferral::PolicyOrData(reason) => {
+                            warn!(
+                                community = %due.community_id,
+                                "scheduled send deferred (policy/data) until {held_until}: {reason}"
+                            );
+                        }
+                        ReleaseDeferral::Other(reason) => {
+                            warn!(
+                                community = %due.community_id,
+                                "scheduled send deferred until {held_until}: {reason}"
+                            );
+                        }
                     }
-                    ReleaseDeferral::PolicyOrData(reason) => {
-                        warn!(
-                            community = %due.community_id,
-                            "scheduled send deferred (policy/data) until {held_until}: {reason}"
-                        );
-                        ReleaseOutcome::DeferredRateLimited
-                    }
-                    ReleaseDeferral::Other(reason) => {
-                        warn!(
-                            community = %due.community_id,
-                            "scheduled send deferred until {held_until}: {reason}"
-                        );
-                        ReleaseOutcome::DeferredDependencyError
-                    }
-                },
+                    classify_claimed_deferral(&deferral)
+                }
                 Err(claim_err) => {
                     warn!(
                         community = %due.community_id,
@@ -1114,11 +1152,10 @@ async fn release_with_clock(
     // Always run the authoritative relay-membership check so both the
     // deployment-wide `require_relay_membership` floor and per-community
     // `communities.require_relay_membership` (#10170) are enforced at release.
-    // Honor owner membership fallback for NIP-FI-admitted sends (where
-    // `due.owner` carries the verified agent owner or linked owner under
-    // NIP-FI) or when `allow_nip_oa_auth` is enabled; issuer-less sends
-    // with `allow_nip_oa_auth` off require direct author membership.
-    let membership_owner = if due.issuer.is_some() || state.config.allow_nip_oa_auth {
+    // Honor owner membership fallback only when the admitting NIP-FI token
+    // itself supplied `owner` (`due.owner_from_nip_fi_token`) or when
+    // `allow_nip_oa_auth` is enabled, matching live-post enforcement.
+    let membership_owner = if due.owner_from_nip_fi_token || state.config.allow_nip_oa_auth {
         due_owner_pk
     } else {
         None
@@ -1488,5 +1525,25 @@ mod tests {
             deferral_held_until(t, t + 30, &ReleaseDeferral::Other("blip".into())),
             t + 60
         );
+    }
+
+    #[test]
+    fn deferral_classification_and_step_down_policy() {
+        let rate = classify_claimed_deferral(&ReleaseDeferral::RateLimited(15));
+        assert_eq!(rate, ReleaseOutcome::DeferredNonDependency);
+        assert!(!counts_toward_step_down(rate));
+
+        let policy = classify_claimed_deferral(&ReleaseDeferral::PolicyOrData(
+            "nip-fi deny_protected mode active".into(),
+        ));
+        assert_eq!(policy, ReleaseOutcome::DeferredNonDependency);
+        assert!(!counts_toward_step_down(policy));
+
+        let dep = classify_claimed_deferral(&ReleaseDeferral::Other("redis down".into()));
+        assert_eq!(dep, ReleaseOutcome::DeferredDependencyError);
+        assert!(counts_toward_step_down(dep));
+
+        assert!(!counts_toward_step_down(ReleaseOutcome::Done));
+        assert!(counts_toward_step_down(ReleaseOutcome::UnclaimedError));
     }
 }

@@ -239,6 +239,9 @@ pub struct ActiveSchedule {
     pub channel_id: Uuid,
     /// The owner verified for an agent author at acceptance, if any.
     pub owner: Option<[u8; 32]>,
+    /// Whether `owner` was supplied directly by the admitting NIP-FI assertion
+    /// (as opposed to `x-auth-tag` / NIP-OA or `users.agent_owner_pubkey`).
+    pub owner_from_nip_fi_token: bool,
 }
 
 /// What became of an instruction offered to [`Db::store_schedule_instruction`].
@@ -332,6 +335,10 @@ pub struct DueSchedule {
     pub instruction_created_at: i64,
     /// Verified owner recorded at acceptance for an agent author, if any.
     pub owner: Option<Vec<u8>>,
+    /// Whether `owner` was supplied directly by the admitting NIP-FI assertion
+    /// (so release-time membership may honor `ViaOwner` even when
+    /// `allow_nip_oa_auth` is off, matching live-post enforcement).
+    pub owner_from_nip_fi_token: bool,
     /// Admitting NIP-FI issuer, if accepted under NIP-FI.
     pub issuer: Option<String>,
     /// Verified NIP-FI assertion `iat` (seconds), if any.
@@ -756,11 +763,14 @@ async fn write_instruction(
         if pending >= i64::from(instruction.max_pending) {
             return Ok((InstructionOutcome::QuotaExceeded, false));
         }
+        let owner_from_nip_fi_token =
+            active.owner_from_nip_fi_token && issuer.is_some() && active.owner.is_some();
         sqlx::query(
             "INSERT INTO scheduled_sends (community_id, author, schedule_id, generation, state, \
                  not_before, instruction_id, instruction_created_at, instruction_stored, \
-                 channel_id, issuer, iat_secs, iat_nanos, admitted_at_secs, admitted_at_nanos, owner) \
-             VALUES ($1, $2, $3, 1, 'pending', $4, $5, $6, true, $7, $8, $9, $10, $11, $12, $13)",
+                 channel_id, issuer, iat_secs, iat_nanos, admitted_at_secs, admitted_at_nanos, \
+                 owner, owner_from_nip_fi_token) \
+             VALUES ($1, $2, $3, 1, 'pending', $4, $5, $6, true, $7, $8, $9, $10, $11, $12, $13, $14)",
         )
         .bind(community.as_uuid())
         .bind(author.as_slice())
@@ -775,6 +785,7 @@ async fn write_instruction(
         .bind(admitted_at_secs)
         .bind(admitted_at_nanos)
         .bind(active.owner.as_ref().map(<[u8; 32]>::as_slice))
+        .bind(owner_from_nip_fi_token)
         .execute(tx.conn())
         .await?;
         insert_schedule_event(tx, event).await?;
@@ -783,29 +794,34 @@ async fn write_instruction(
 
     // Row is locked FOR UPDATE and verified pending at `head.generation`.
     let replaced = match instruction.active {
-        Some(active) => sqlx::query(
-            "UPDATE scheduled_sends SET generation = $5, not_before = $6, instruction_id = $7, \
-                 instruction_created_at = $8, channel_id = $9, issuer = $10, iat_secs = $11, \
-                 iat_nanos = $12, admitted_at_secs = $13, admitted_at_nanos = $14, \
-                 owner = $15, claimed_until = NULL \
-             WHERE community_id = $1 AND author = $2 AND schedule_id = $3 \
-               AND state = 'pending' AND generation = $4",
-        )
-        .bind(community.as_uuid())
-        .bind(author.as_slice())
-        .bind(instruction.schedule_id)
-        .bind(head.generation)
-        .bind(instruction.generation)
-        .bind(active.not_before)
-        .bind(id)
-        .bind(created_at)
-        .bind(active.channel_id)
-        .bind(issuer)
-        .bind(iat_secs)
-        .bind(iat_nanos)
-        .bind(admitted_at_secs)
-        .bind(admitted_at_nanos)
-        .bind(active.owner.as_ref().map(<[u8; 32]>::as_slice)),
+        Some(active) => {
+            let owner_from_nip_fi_token =
+                active.owner_from_nip_fi_token && issuer.is_some() && active.owner.is_some();
+            sqlx::query(
+                "UPDATE scheduled_sends SET generation = $5, not_before = $6, instruction_id = $7, \
+                     instruction_created_at = $8, channel_id = $9, issuer = $10, iat_secs = $11, \
+                     iat_nanos = $12, admitted_at_secs = $13, admitted_at_nanos = $14, \
+                     owner = $15, owner_from_nip_fi_token = $16, claimed_until = NULL \
+                 WHERE community_id = $1 AND author = $2 AND schedule_id = $3 \
+                   AND state = 'pending' AND generation = $4",
+            )
+            .bind(community.as_uuid())
+            .bind(author.as_slice())
+            .bind(instruction.schedule_id)
+            .bind(head.generation)
+            .bind(instruction.generation)
+            .bind(active.not_before)
+            .bind(id)
+            .bind(created_at)
+            .bind(active.channel_id)
+            .bind(issuer)
+            .bind(iat_secs)
+            .bind(iat_nanos)
+            .bind(admitted_at_secs)
+            .bind(admitted_at_nanos)
+            .bind(active.owner.as_ref().map(<[u8; 32]>::as_slice))
+            .bind(owner_from_nip_fi_token)
+        }
         None => sqlx::query(
             "UPDATE scheduled_sends SET generation = $5, state = 'author_cancelled', \
                  instruction_id = $6, instruction_created_at = $7, channel_id = NULL, \
@@ -1278,8 +1294,8 @@ impl Db {
         let rows = sqlx::query(
             "SELECT s.community_id, c.host, c.requires_nip_fi, s.author, s.schedule_id, \
                     s.generation, s.not_before, s.instruction_id, s.instruction_created_at, \
-                    s.owner, s.issuer, s.iat_secs, s.iat_nanos, s.admitted_at_secs, \
-                    s.admitted_at_nanos \
+                    s.owner, s.owner_from_nip_fi_token, s.issuer, s.iat_secs, s.iat_nanos, \
+                    s.admitted_at_secs, s.admitted_at_nanos \
              FROM scheduled_sends s JOIN communities c ON c.id = s.community_id \
              WHERE c.deleted_at IS NULL AND c.deletion_state = 'active' \
                AND s.state = 'pending' AND s.not_before <= $1 \
@@ -1308,6 +1324,7 @@ impl Db {
                     instruction_id: row.try_get("instruction_id")?,
                     instruction_created_at: row.try_get("instruction_created_at")?,
                     owner: row.try_get("owner")?,
+                    owner_from_nip_fi_token: row.try_get("owner_from_nip_fi_token")?,
                     issuer: row.try_get("issuer")?,
                     iat_secs: row.try_get("iat_secs")?,
                     iat_nanos: row.try_get("iat_nanos")?,

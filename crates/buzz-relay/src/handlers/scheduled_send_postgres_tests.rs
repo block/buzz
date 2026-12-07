@@ -299,6 +299,7 @@ async fn an_address_is_scheduled_replaced_and_cancelled() {
                         not_before: due,
                         channel_id: b.channel,
                         owner: None,
+                        owner_from_nip_fi_token: false,
                     }),
                     nip_fi: None,
                     disconnect_modes: &[buzz_db::NipFiDisconnectMode::Enforce],

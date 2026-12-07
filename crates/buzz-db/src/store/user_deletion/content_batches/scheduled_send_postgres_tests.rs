@@ -26,6 +26,7 @@ async fn schedule(db: &Db, community: CommunityId, author: &Keys, relay: Option<
             not_before: NOT_BEFORE,
             channel_id: Uuid::nil(),
             owner: None,
+            owner_from_nip_fi_token: false,
         }),
         nip_fi: None,
         disconnect_modes: &[crate::NipFiDisconnectMode::Enforce],

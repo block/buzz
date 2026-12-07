@@ -10647,6 +10647,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
                     not_before: 1_900_000_000,
                     channel_id: Uuid::nil(),
                     owner: None,
+                    owner_from_nip_fi_token: false,
                 }),
                 nip_fi: None,
                 disconnect_modes: &[crate::NipFiDisconnectMode::Enforce],
