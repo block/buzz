@@ -79,7 +79,7 @@ feed the same durable intake path. Do not widen webhook freshness as recovery.
 
 ## Deployment compatibility
 
-Migration 0114 adds one tenant-owned table, its indexes, and a nullable outbox
+Migration 0117 adds one tenant-owned table, its indexes, and a nullable outbox
 metadata column. Apply it before or with the release that lists the table.
 Older community deletion executors skip unknown tables, so use an executor
 release that includes this table before enabling writers and while rows exist.

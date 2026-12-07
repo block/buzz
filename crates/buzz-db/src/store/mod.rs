@@ -33,6 +33,8 @@ pub(crate) mod event_follow_up;
 mod event_hydration;
 /// Per-community NIP-FI issuer bindings.
 pub mod nip_fi_binding;
+/// Operator-global NIP-FI command replay seen-set and durable disconnect store.
+pub mod nip_fi_disconnect;
 /// Recent-first passes for newest-first `events` page reads.
 pub(crate) mod recent_pass;
 /// In-transaction parent checks for channel, user and relay-member references.
@@ -126,6 +128,9 @@ mod legacy_channel_types_postgres_tests;
 
 #[cfg(test)]
 mod unlisted_channels_postgres_tests;
+
+#[cfg(test)]
+mod admin_adds_postgres_tests;
 
 #[cfg(test)]
 mod named_only_channels_postgres_tests;

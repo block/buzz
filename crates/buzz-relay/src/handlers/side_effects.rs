@@ -785,15 +785,16 @@ pub async fn validate_admin_event(
                 .any(|t| is_metadata_tag(&t.kind().to_string()));
             if !has_recognized {
                 return Err(anyhow::anyhow!(
-                    "kind:9002 must include at least one metadata tag (name, about, archived, topic, purpose, visibility, ttl, t, join_role, unlisted, auto_join)"
+                    "kind:9002 must include at least one metadata tag (name, about, archived, topic, purpose, visibility, ttl, t, join_role, unlisted, admin_adds, auto_join)"
                 ));
             }
 
-            // Validate archived and unlisted values before storage. Both are
-            // partial updates, so turning one off must be explicit.
+            // Validate archived, unlisted and admin_adds values before
+            // storage. All are partial updates, so turning one off must be
+            // explicit.
             for t in event.tags.iter() {
                 let name = t.kind().to_string();
-                if name == "archived" || name == "unlisted" {
+                if name == "archived" || name == "unlisted" || name == "admin_adds" {
                     match t.content() {
                         Some("true") | Some("false") => {}
                         Some(v) => {
@@ -932,8 +933,8 @@ pub async fn validate_admin_event(
                 labels.map_err(|e| anyhow::anyhow!("{e}"))?;
             }
 
-            // name/about/archived/visibility/ttl/labels/join_role/unlisted
-            // require owner/admin; topic/purpose allow any member who may
+            // name/about/archived/visibility/ttl/labels/join_role/unlisted/
+            // admin_adds require owner/admin; topic/purpose allow any member who may
             // post; auto_join was decided above by relay role, so an event
             // carrying only that tag needs neither.
             let has_member_tag = event
@@ -960,7 +961,7 @@ pub async fn validate_admin_event(
                     return Ok(());
                 }
                 Err(anyhow::anyhow!(
-                    "actor not authorized for name/about/archived/visibility/ttl/label/join_role/unlisted changes"
+                    "actor not authorized for name/about/archived/visibility/ttl/label/join_role/unlisted/admin_adds changes"
                 ))
             } else if has_member_tag {
                 // topic/purpose: any member whose role may post (never a
@@ -1541,6 +1542,7 @@ const PRIVILEGED_METADATA_TAGS: &[&str] = &[
     "t",
     "join_role",
     "unlisted",
+    "admin_adds",
 ];
 
 /// kind:9002 tags that any member who may post may change.
@@ -1992,6 +1994,7 @@ pub(crate) async fn validate_put_user(
         .get_members(Scope::Channel(tenant.community(), channel_id))
         .await?;
     let join_role = buzz_db::channel::ChannelJoinRole::parse_fail_closed(&channel.join_role);
+    let admin_adds = channel.admin_adds;
 
     // A third-party add also checks the target's channel_add_policy. Read
     // every third party's policy in one query, before deciding anyone.
@@ -2021,6 +2024,7 @@ pub(crate) async fn validate_put_user(
         let decision = channel_authz::decide_put_user(
             &channel.visibility,
             join_role,
+            admin_adds,
             actor_role,
             target.role,
             &members,
@@ -2446,6 +2450,15 @@ pub(crate) async fn persist_edit_metadata(
                     _ => return Err(anyhow::anyhow!("invalid unlisted value: {val}")),
                 });
             }
+            "admin_adds" => {
+                // Validated during authorization; fail closed so a bad value
+                // can never reach the column.
+                edit.columns.admin_adds = Some(match val {
+                    "true" => true,
+                    "false" => false,
+                    _ => return Err(anyhow::anyhow!("invalid admin_adds value: {val}")),
+                });
+            }
             _ => {}
         }
     }
@@ -2489,6 +2502,11 @@ pub(crate) async fn persist_edit_metadata(
     if let Some(unlisted) = edit.columns.unlisted {
         notices.push(serde_json::json!({
             "type": "unlisted_changed", "actor": actor_hex, "unlisted": unlisted
+        }));
+    }
+    if let Some(admin_adds) = edit.columns.admin_adds {
+        notices.push(serde_json::json!({
+            "type": "admin_adds_changed", "actor": actor_hex, "admin_adds": admin_adds
         }));
     }
     if let Some(auto_join) = edit.columns.auto_join {
@@ -2646,25 +2664,26 @@ pub(crate) fn channel_labels_from_tags(
     }
 }
 
-/// The kind:9007 `["unlisted", "true"|"false"]` setting: whether a new
-/// channel starts out of channel listings for non-members. A missing tag means
-/// listed. Any other value is refused, as kind:9002 refuses it; the last tag
-/// wins, as in kind:9002.
-pub(crate) fn create_unlisted_from_tags(event: &Event) -> anyhow::Result<bool> {
-    let mut unlisted = false;
+/// A kind:9007 `["<name>", "true"|"false"]` setting, such as `unlisted`
+/// (whether a new channel starts out of channel listings for non-members) or
+/// `admin_adds` (whether only owners and admins may add people). A missing
+/// tag means `false`. Any other value is refused, as kind:9002 refuses it;
+/// the last tag wins, as in kind:9002.
+pub(crate) fn create_flag_from_tags(event: &Event, name: &str) -> anyhow::Result<bool> {
+    let mut value = false;
     for tag in event
         .tags
         .iter()
-        .filter(|tag| tag.kind().to_string() == "unlisted")
+        .filter(|tag| tag.kind().to_string() == name)
     {
-        unlisted = match tag.content() {
+        value = match tag.content() {
             Some("true") => true,
             Some("false") => false,
-            Some(v) => anyhow::bail!("invalid unlisted value: {v} (must be \"true\" or \"false\")"),
-            None => anyhow::bail!("unlisted tag must have a value"),
+            Some(v) => anyhow::bail!("invalid {name} value: {v} (must be \"true\" or \"false\")"),
+            None => anyhow::bail!("{name} tag must have a value"),
         };
     }
-    Ok(unlisted)
+    Ok(value)
 }
 
 /// The kind 9005 target, when it exists. Ingest has already checked authority
@@ -2780,7 +2799,8 @@ async fn handle_create_group(
         .transpose()
         .map_err(|e| anyhow::anyhow!("{e}"))?
         .unwrap_or_default();
-    let unlisted = create_unlisted_from_tags(event)?;
+    let unlisted = create_flag_from_tags(event, "unlisted")?;
+    let admin_adds = create_flag_from_tags(event, "admin_adds")?;
 
     // Ingest already created the channel named by the h tag, in the same
     // commit as this event. Fetch it rather than creating a duplicate.
@@ -2800,7 +2820,12 @@ async fn handle_create_group(
             Ok(ch) => (ch, true),
             Err(_) => {
                 // Channel not found — shouldn't happen (ingest_event pre-created it),
-                // but fall back to creation to stay resilient.
+                // but fall back to creation to stay resilient. This path
+                // cannot store `admin_adds`, and a channel created without it
+                // would admit people the creator meant to keep out.
+                if admin_adds {
+                    anyhow::bail!("channel not found");
+                }
                 let ch = state
                     .db
                     .create_labeled_channel(
@@ -3031,11 +3056,18 @@ pub(crate) async fn join_channel_as_self(
 
     // Skip if already an active member — prevents duplicate join notifications.
     // Fail closed on DB errors rather than falling through to add_member.
+    // This runs before the `admin_adds` refusal, so an active member's join
+    // changes nothing and succeeds whatever the setting.
     if state
         .is_member_cached(tenant.community(), channel_id, pubkey)
         .await?
     {
         return Ok(SelfJoinOutcome::AlreadyMember);
+    }
+    if channel.admin_adds {
+        return Err(anyhow::anyhow!(
+            "only owners and admins can add people to this channel"
+        ));
     }
 
     // A self-join gets the channel's `join_role`, read by `put_member` under

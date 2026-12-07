@@ -759,7 +759,7 @@ pub async fn handle_auth(event: nostr::Event, conn: Arc<ConnectionState>, state:
             // Relay membership gate — uses the shared helper with NIP-OA fallback.
             let membership = crate::api::relay_members::check_relay_membership(
                 &state,
-                conn.tenant.community(),
+                &conn.tenant,
                 pubkey.as_bytes(),
                 auth_tag_json.as_deref(),
                 Some(signed_auth_created_at),
@@ -897,6 +897,9 @@ pub async fn handle_auth(event: nostr::Event, conn: Arc<ConnectionState>, state:
                 state
                     .conn_manager
                     .set_admitted_owner(conn_id, owner.to_bytes());
+                if token_owner.is_none() {
+                    conn.community_control.bind_nip_oa_owner(owner.to_bytes());
+                }
             }
             // The bind carries the admitting NIP-FI issuer and agent owner, so
             // a concurrent `disconnect_nip_fi` scan that sees the pubkey also
@@ -1021,7 +1024,10 @@ pub async fn handle_auth(event: nostr::Event, conn: Arc<ConnectionState>, state:
             // join default channels at, so a person is joined on admission to
             // the ones they have never been in, under this socket's effect
             // permits. Agents are not.
-            let auto_join = !state.config.require_relay_membership && !admitted_agent;
+            let auto_join = !admitted_agent
+                && !crate::members_only::for_tenant(&state, &conn.tenant)
+                    .await
+                    .unwrap_or(true);
             {
                 let state = Arc::clone(&state);
                 let tenant = conn.tenant.clone();

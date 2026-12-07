@@ -163,6 +163,42 @@ async fn list_relay_members_with_operation(
         .map_err(crate::error::DbError::from)
 }
 
+/// Returns up to `limit` members of `community` whose pubkey sorts after
+/// `after`, ordered by pubkey: a keyset page that stays stable while members
+/// join and leave.
+pub async fn list_relay_members_page(
+    pool: &PgPool,
+    community: CommunityId,
+    after: Option<&str>,
+    limit: i64,
+) -> Result<Vec<RelayMember>> {
+    let mut connection =
+        observability::acquire_writer(pool, observability::WriterOperation::Authorization).await?;
+    let rows = sqlx::query(
+        "SELECT pubkey, role, added_by, created_at, updated_at \
+         FROM relay_members WHERE community_id = $1 AND ($2::text IS NULL OR pubkey > $2) \
+         ORDER BY pubkey LIMIT $3",
+    )
+    .bind(community.as_uuid())
+    .bind(after)
+    .bind(limit)
+    .fetch_all(&mut *connection)
+    .await?;
+
+    rows.into_iter()
+        .map(|r| -> std::result::Result<RelayMember, sqlx::Error> {
+            Ok(RelayMember {
+                pubkey: r.try_get("pubkey")?,
+                role: r.try_get("role")?,
+                added_by: r.try_get("added_by")?,
+                created_at: r.try_get("created_at")?,
+                updated_at: r.try_get("updated_at")?,
+            })
+        })
+        .collect::<std::result::Result<Vec<_>, sqlx::Error>>()
+        .map_err(crate::error::DbError::from)
+}
+
 /// Adds a new relay member to `community`.
 ///
 /// Returns `true` if the row was actually inserted, `false` if the pubkey
@@ -1426,6 +1462,33 @@ impl Db {
         }
     }
 
+    /// The subset of `pubkeys` (hex) with a roster row in `community`, read
+    /// from the writer in one query.
+    ///
+    /// Scope: [`Scope::Home`].
+    #[datastore_span(name = "relay_members_among_writer", system = "postgresql")]
+    pub async fn relay_members_among_writer(
+        &self,
+        scope: Scope,
+        pubkeys: &[String],
+    ) -> Result<std::collections::HashSet<String>> {
+        let community = scope.home_key()?;
+        let mut conn = observability::acquire_writer(
+            &self.pool,
+            observability::WriterOperation::Authorization,
+        )
+        .await?;
+        Ok(sqlx::query_scalar(
+            "SELECT pubkey FROM relay_members WHERE community_id = $1 AND pubkey = ANY($2)",
+        )
+        .bind(community.as_uuid())
+        .bind(pubkeys)
+        .fetch_all(&mut *conn)
+        .await?
+        .into_iter()
+        .collect())
+    }
+
     /// Writer-authoritative [`Db::is_relay_member`]: never replica-routed.
     /// For admission fences that run after a removal's disconnect may already
     /// have passed, where a stale replica answer would grant lasting access.
@@ -1448,6 +1511,20 @@ impl Db {
     ) -> Result<Option<RelayMember>> {
         let community = scope.home_key()?;
         get_relay_member(&self.pool, community, pubkey).await
+    }
+
+    /// Returns a keyset page of the community's members ordered by pubkey.
+    ///
+    /// Scope: [`Scope::Home`].
+    #[datastore_span(name = "list_relay_members_page", system = "postgresql")]
+    pub async fn list_relay_members_page(
+        &self,
+        scope: Scope,
+        after: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<RelayMember>> {
+        let community = scope.home_key()?;
+        list_relay_members_page(&self.pool, community, after, limit).await
     }
 
     /// Returns all relay members of `community` ordered by `created_at` ascending.

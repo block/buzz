@@ -40,3 +40,54 @@ async fn agent_claims_in_other_communities_protect_blobs_and_are_not_selected() 
         vec![hashes[0].clone(), hashes[2].clone(), hashes[3].clone()]
     );
 }
+
+#[tokio::test]
+async fn relay_lookup_checks_shared_versions_without_listing_unrelated_uploads() {
+    let hash = "a".repeat(64);
+    let db = FakeDb {
+        candidates: vec![hash.clone()],
+        ..Default::default()
+    };
+    let mut storage = FakeStorage::default();
+    storage.upload(&hash, ALICE, 1);
+    storage.upload(&hash, BOB, 2);
+    storage.upload(&"b".repeat(64), BOB, 1);
+    let summary = run_handler_with_inventory(
+        &db,
+        &storage,
+        ALICE,
+        true,
+        &mut Vec::new(),
+        Inventory::new().await.unwrap(),
+        DiscoveryOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(summary["selected_files"], 1);
+    assert_eq!(summary["kept_files"], 1);
+    assert!(storage.deleted.borrow().is_empty());
+    assert!(storage
+        .passes
+        .borrow()
+        .iter()
+        .all(|prefix| prefix.contains(&hash)));
+}
+
+#[tokio::test]
+async fn empty_relay_candidates_skip_storage_by_default() {
+    let db = FakeDb::default();
+    let storage = FakeStorage::default();
+    let summary = run_handler_with_inventory(
+        &db,
+        &storage,
+        ALICE,
+        false,
+        &mut Vec::new(),
+        Inventory::new().await.unwrap(),
+        DiscoveryOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(summary["selected_files"], 0);
+    assert!(storage.passes.borrow().is_empty());
+}

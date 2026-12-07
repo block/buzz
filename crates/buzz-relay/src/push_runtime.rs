@@ -427,22 +427,13 @@ fn push_filter_reads_channel(
     filter_channel_scope(filter, &[], named_only).contains(&channel)
 }
 
-/// Send-time counterpart of the matcher's channel rule: the lease author is a
-/// member, or the event mentions them, the channel is still listed and they
-/// still pass the connection gate.
-async fn channel_authorizes_wake(
+/// Send-time authorization for every wake class: the lease author still
+/// passes the connection gate, and a channel wake still passes the channel
+/// rule.
+async fn wake_authorized(
     state: &AppState,
     wake: &buzz_db::push::ClaimedWake,
-    channel: uuid::Uuid,
 ) -> buzz_db::Result<bool> {
-    if state
-        .db
-        .is_member(Scope::Channel(wake.community, channel), &wake.author)
-        .await?
-    {
-        return Ok(true);
-    }
-    // A non-member reads the channel only through REQ, so apply its gate.
     let admission = buzz_db::operator_listener::DeliveryAdmission {
         require_membership: state.config.require_relay_membership,
         allow_owner_membership: state.config.allow_nip_oa_auth,
@@ -454,6 +445,26 @@ async fn channel_authorizes_wake(
         .await?
     {
         return Ok(false);
+    }
+    match wake.channel_id {
+        Some(channel) => channel_authorizes_wake(state, wake, channel).await,
+        None => Ok(true),
+    }
+}
+
+/// Send-time counterpart of the matcher's channel rule: the lease author is a
+/// member, or the event mentions them and the channel is still listed.
+async fn channel_authorizes_wake(
+    state: &AppState,
+    wake: &buzz_db::push::ClaimedWake,
+    channel: uuid::Uuid,
+) -> buzz_db::Result<bool> {
+    if state
+        .db
+        .is_member(Scope::Channel(wake.community, channel), &wake.author)
+        .await?
+    {
+        return Ok(true);
     }
     if state
         .db
@@ -607,35 +618,33 @@ async fn deliver_one(
             / 1_000.0;
         metrics::histogram!("buzz_push_wake_queue_seconds").record(wake_queue_seconds);
     }
-    if let Some(channel) = outcome.channel_id {
-        match channel_authorizes_wake(state, &outcome, channel).await {
-            Ok(true) => {}
-            Ok(false) => {
-                let _ = state
-                    .db
-                    .fail_push_wake(
-                        Scope::Community(outcome.community),
-                        outcome.id,
-                        outcome.claim_id,
-                    )
-                    .await;
-                record_delivery("suppressed");
-                return;
-            }
-            Err(e) => {
-                warn!(wake=%outcome.id, "push membership revalidation failed: {e}");
-                let _ = state
-                    .db
-                    .retry_push_wake(
-                        Scope::Community(outcome.community),
-                        outcome.id,
-                        outcome.claim_id,
-                        Utc::now() + TimeDelta::seconds(2),
-                    )
-                    .await;
-                record_delivery("retry");
-                return;
-            }
+    match wake_authorized(state, &outcome).await {
+        Ok(true) => {}
+        Ok(false) => {
+            let _ = state
+                .db
+                .fail_push_wake(
+                    Scope::Community(outcome.community),
+                    outcome.id,
+                    outcome.claim_id,
+                )
+                .await;
+            record_delivery("suppressed");
+            return;
+        }
+        Err(e) => {
+            warn!(wake=%outcome.id, "push membership revalidation failed: {e}");
+            let _ = state
+                .db
+                .retry_push_wake(
+                    Scope::Community(outcome.community),
+                    outcome.id,
+                    outcome.claim_id,
+                    Utc::now() + TimeDelta::seconds(2),
+                )
+                .await;
+            record_delivery("retry");
+            return;
         }
     }
     // Membership I/O above can race lease replacement. Re-run the generation

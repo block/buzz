@@ -940,7 +940,8 @@ pub(crate) enum ChannelWrite {
     /// Content or channel state (messages, reactions, artifacts, canvas,
     /// forum, pins, huddles, topic, edits, deletes). Members whose role may
     /// post ([`buzz_db::channel::MemberRole::can_post`]), never guests; and
-    /// non-members only in an open channel with `join_role = member`.
+    /// non-members only in an open channel with `join_role = member` and
+    /// `admin_adds` off.
     Post,
     /// Membership changes (put-user, remove-user, leave, Solo member role).
     /// Members, or anyone in an open channel. The role table does not apply
@@ -1023,8 +1024,8 @@ pub(crate) async fn check_channel_membership(
 /// Roles mean the same thing in every channel: an active member may write
 /// when its role may post ([`buzz_db::channel::MemberRole::can_post`]), so a
 /// guest never may. A non-member may write only where joining would give a
-/// role that can write: an open channel with `join_role = member`. An unknown
-/// stored `join_role` fails closed to `guest`.
+/// role that can write: an open channel with `join_role = member` and
+/// `admin_adds` off. An unknown stored `join_role` fails closed to `guest`.
 pub(crate) async fn may_post(
     state: &AppState,
     community_id: CommunityId,
@@ -1034,7 +1035,11 @@ pub(crate) async fn may_post(
     is_member: bool,
 ) -> Result<bool, buzz_db::DbError> {
     if !is_member {
-        return Ok(non_member_may_post(&channel.visibility, &channel.join_role));
+        return Ok(non_member_may_post(
+            &channel.visibility,
+            &channel.join_role,
+            channel.admin_adds,
+        ));
     }
     let role = state
         .db
@@ -1051,10 +1056,13 @@ pub(crate) fn role_may_post(role: Option<&str>) -> bool {
 }
 
 /// [`may_post`] for a non-member: only an open channel whose `join_role`
-/// (failing closed to `guest`) is `member`.
-pub(crate) fn non_member_may_post(visibility: &str, join_role: &str) -> bool {
+/// (failing closed to `guest`) is `member`, and that a non-member may join:
+/// not one with `admin_adds` on.
+pub(crate) fn non_member_may_post(visibility: &str, join_role: &str, admin_adds: bool) -> bool {
     use buzz_db::channel::ChannelJoinRole;
-    visibility == "open" && ChannelJoinRole::parse_fail_closed(join_role) == ChannelJoinRole::Member
+    visibility == "open"
+        && !admin_adds
+        && ChannelJoinRole::parse_fail_closed(join_role) == ChannelJoinRole::Member
 }
 
 /// The kind-9 channel write gates (token scope, membership or open channel,
@@ -1499,6 +1507,14 @@ pub(crate) fn effective_message_author(event: &Event, relay_pubkey: &nostr::Publ
 /// sender, so the error never reveals whether, or where, the target exists.
 const EDIT_TARGET_DENIED: &str = "edit target not found or not editable by you";
 
+/// Resolve the sole valid target for a newly admitted edit.
+fn single_edit_target(event: &Event) -> Result<Vec<u8>, String> {
+    if count_e_tags(event) != 1 {
+        return Err(EDIT_TARGET_DENIED.to_string());
+    }
+    buzz_core::media::first_edit_target(event).ok_or_else(|| EDIT_TARGET_DENIED.to_string())
+}
+
 /// Validate kind:40003 edit ownership — event.pubkey must match target's effective author,
 /// or the actor must be the owning human of the agent that authored the target message.
 async fn validate_edit_ownership(
@@ -1506,8 +1522,7 @@ async fn validate_edit_ownership(
     event: &Event,
     state: &AppState,
 ) -> Result<(), String> {
-    let target_bytes = buzz_core::media::first_edit_target(event)
-        .ok_or_else(|| "missing e tag for edit target".to_string())?;
+    let target_bytes = single_edit_target(event)?;
     // Kind 40003 skips the generic membership gate, so this validator is the
     // only authority: a target outside the edit's `h` channel, unreadable, or
     // not the actor's to edit is denied exactly like a missing one.
@@ -2601,6 +2616,7 @@ struct ChannelCreateRequest {
     ttl_seconds: Option<i32>,
     labels: Vec<String>,
     unlisted: bool,
+    admin_adds: bool,
     members: Vec<Vec<u8>>,
 }
 
@@ -3058,7 +3074,10 @@ async fn ingest_event_inner(
 
     // Handled directly — removes the sender from relay_members. NOT stored.
     if kind_u32 == KIND_NIP43_LEAVE_REQUEST {
-        if !state.config.require_relay_membership {
+        if !crate::members_only::for_tenant(state, tenant)
+            .await
+            .map_err(IngestError::Internal)?
+        {
             return Err(IngestError::Rejected(
                 "invalid: relay membership is not enabled".into(),
             ));
@@ -3404,7 +3423,9 @@ async fn ingest_event_inner(
             .transpose()
             .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?
             .unwrap_or_default();
-        let unlisted = super::side_effects::create_unlisted_from_tags(&event)
+        let unlisted = super::side_effects::create_flag_from_tags(&event, "unlisted")
+            .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
+        let admin_adds = super::side_effects::create_flag_from_tags(&event, "admin_adds")
             .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
 
         if let Some(client_uuid) = channel_id {
@@ -3425,6 +3446,7 @@ async fn ingest_event_inner(
                 ttl_seconds: super::resolve_ttl(&event, state.config.ephemeral_ttl_override),
                 labels,
                 unlisted,
+                admin_adds,
                 members,
             });
         } else {
@@ -3454,6 +3476,20 @@ async fn ingest_event_inner(
                     return Err(IngestError::Rejected("invalid: channel not found".into()));
                 }
                 _ => {} // open — OK
+            }
+        }
+        // With `admin_adds` on, only a non-member's join is refused: an
+        // active member's join changes nothing and succeeds.
+        if let (Some(ch_id), Some(ch)) = (channel_id, channel_row.as_ref()) {
+            if ch.admin_adds
+                && !state
+                    .is_member_cached(tenant.community(), ch_id, &event.pubkey.to_bytes())
+                    .await
+                    .map_err(|e| IngestError::Internal(format!("error: {}", e.kind())))?
+            {
+                return Err(IngestError::Rejected(
+                    "restricted: only owners and admins can add people to this channel".into(),
+                ));
             }
         }
     }
@@ -3706,6 +3742,7 @@ async fn ingest_event_inner(
             ttl_seconds: create.ttl_seconds,
             labels: &create.labels,
             unlisted: create.unlisted,
+            admin_adds: create.admin_adds,
             members: &create.members,
         };
         match state
@@ -3719,6 +3756,11 @@ async fn ingest_event_inner(
             .map_err(|e| match e {
                 buzz_db::DbError::ChannelNameTaken(_) => {
                     IngestError::Rejected(format!("invalid: {e}"))
+                }
+                // A setting the create may not have (for example
+                // `admin_adds` on a starter channel) is the client's error.
+                buzz_db::DbError::AccessDenied(reason) => {
+                    IngestError::Rejected(format!("invalid: {reason}"))
                 }
                 _ => IngestError::Internal(format!("error: {}", e.kind())),
             })? {
@@ -5439,6 +5481,44 @@ mod postgres_tests {
     fn count_e_tags_single_valid() {
         let event = make_event_with_tags(5, "", &[&["e", "a".repeat(64).as_str()]]);
         assert_eq!(count_e_tags(&event), 1);
+    }
+
+    #[test]
+    fn edit_admission_requires_exactly_one_valid_target() {
+        let target = "ab".repeat(32);
+        let other = "cd".repeat(32);
+        let short = "a".repeat(63);
+        let long = "a".repeat(65);
+        let non_hex = "g".repeat(64);
+        let cases: &[&[&[&str]]] = &[
+            &[],
+            &[&["h", "channel"]],
+            &[&["e"]],
+            &[&["e", ""]],
+            &[&["e", &short]],
+            &[&["e", &long]],
+            &[&["e", &non_hex]],
+            &[&["e", &target], &["e", &other]],
+            &[&["e", &target], &["e", &target]],
+            &[&["e", "invalid"], &["e", &target]],
+            &[&["e", &target], &["e", "invalid"]],
+        ];
+        for tags in cases {
+            let event = make_event_with_tags(KIND_STREAM_MESSAGE_EDIT, "edit", tags);
+            assert_eq!(
+                single_edit_target(&event),
+                Err(EDIT_TARGET_DENIED.into()),
+                "{tags:?}"
+            );
+        }
+        for value in [&target, &target.to_ascii_uppercase()] {
+            let event = make_event_with_tags(
+                KIND_STREAM_MESSAGE_EDIT,
+                "edit",
+                &[&["h", "channel"], &["e", value, "", "reply"]],
+            );
+            assert_eq!(single_edit_target(&event), Ok(vec![0xab; 32]));
+        }
     }
 
     fn make_engram(tags: &[&[&str]], content: &str) -> Event {

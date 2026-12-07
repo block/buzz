@@ -130,6 +130,15 @@ pub struct CommunityAuthPolicy {
     pub requires_nip_fi: bool,
     /// Zero before the first operation; increases with every accepted CAS intent.
     pub policy_generation: i64,
+    /// Stored members-only admission. The global env flag remains a floor.
+    pub require_relay_membership: bool,
+}
+
+impl CommunityAuthPolicy {
+    /// Members-only admission for this community, given the deployment floor.
+    pub fn members_only(&self, global: bool) -> bool {
+        global || self.require_relay_membership
+    }
 }
 
 // scope-lint: manual: one upgrade row by operation_id; issuers match its target community by i.community_id = c.id
@@ -238,6 +247,7 @@ impl Db {
                     community_id: row.try_get("id")?,
                     requires_nip_fi: row.try_get("requires_nip_fi")?,
                     policy_generation: row.try_get("policy_generation")?,
+                    require_relay_membership: row.try_get("require_relay_membership")?,
                 },
             ))
         })
@@ -265,6 +275,28 @@ impl Db {
             .await?)
     }
 
+    /// Whether a community admits only relay members, read from the writer.
+    /// An inactive community counts as closed; a missing row counts as open.
+    ///
+    /// Scope: [`Scope::Home`].
+    #[datastore_span(name = "community_requires_relay_membership", system = "postgresql")]
+    pub async fn community_requires_relay_membership(&self, scope: Scope) -> Result<bool> {
+        let community = scope.home_key()?;
+        let mut connection = crate::observability::acquire_writer(
+            &self.pool,
+            crate::observability::WriterOperation::Authorization,
+        )
+        .await?;
+        Ok(sqlx::query_scalar(
+            "SELECT require_relay_membership OR archived_at IS NOT NULL
+            OR deleted_at IS NOT NULL OR deletion_state <> 'active' FROM communities WHERE id = $1",
+        )
+        .bind(community.as_uuid())
+        .fetch_optional(&mut *connection)
+        .await?
+        .unwrap_or(false))
+    }
+
     /// Read current active-community policy from the writer, never a replica.
     ///
     /// Scope: [`Scope::Home`].
@@ -276,7 +308,7 @@ impl Db {
             crate::observability::WriterOperation::Authorization,
         )
         .await?;
-        Ok(sqlx::query_as("SELECT id, requires_nip_fi, policy_generation FROM communities
+        Ok(sqlx::query_as("SELECT id, requires_nip_fi, policy_generation, require_relay_membership FROM communities
             WHERE id = $1 AND archived_at IS NULL AND deleted_at IS NULL AND deletion_state = 'active'")
             .bind(community.as_uuid()).fetch_optional(&mut *connection).await?)
     }
@@ -476,6 +508,9 @@ impl Db {
         Ok(PolicyOutcome::Accepted(Box::new(record)))
     }
 }
+
+mod membership_policy;
+pub use membership_policy::MembershipPolicyOutcome;
 
 #[cfg(test)]
 mod postgres_tests;

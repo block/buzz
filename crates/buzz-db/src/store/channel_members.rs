@@ -355,17 +355,28 @@ pub async fn lock_channel_ttl_shared_in_transaction(
     Ok(())
 }
 
-/// The live channel's `(visibility, join_role)` on a caller-owned transaction,
-/// or `None` when the channel is missing or deleted. Both settings change only
-/// under the channel's membership lock, so a caller holding that lock reads
-/// the value that stays in force until it commits.
+/// The channel settings that decide whether a non-member may write.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct ChannelWriteSettings {
+    /// `"open"` or `"private"`.
+    pub visibility: String,
+    /// The stored `join_role`.
+    pub join_role: String,
+    /// Whether only owners and admins may add people.
+    pub admin_adds: bool,
+}
+
+/// The live channel's [`ChannelWriteSettings`] on a caller-owned
+/// transaction, or `None` when the channel is missing or deleted. These
+/// settings change only under the channel's membership lock, so a caller
+/// holding that lock reads the value that stays in force until it commits.
 pub async fn channel_write_settings_in_transaction(
     tx: &mut CommunityTx,
     channel_id: Uuid,
-) -> Result<Option<(String, String)>> {
+) -> Result<Option<ChannelWriteSettings>> {
     let community_id = tx.community();
-    let settings: Option<(String, String)> = sqlx::query_as(
-        "SELECT visibility::text, join_role FROM channels \
+    let settings = sqlx::query_as::<_, ChannelWriteSettings>(
+        "SELECT visibility::text AS visibility, join_role, admin_adds FROM channels \
          WHERE community_id = $1 AND id = $2 AND deleted_at IS NULL",
     )
     .bind(community_id.as_uuid())
@@ -659,10 +670,10 @@ pub async fn add_member(
 /// This is the authority for every admission rule
 /// ([`buzz_core::channel::decide_member_put`]), and for the last-owner rule.
 /// The relay validator applies the same rules earlier only to give the client
-/// a real error. Everything the decision reads — the channel's visibility and
-/// `join_role`, and the actor's and target's active roles — is read in one
-/// transaction after the channel's membership lock. A change to visibility or
-/// `join_role` takes the same lock ([`crate::channel::update_channel`]), so
+/// a real error. Everything the decision reads — the channel's visibility,
+/// `join_role` and `admin_adds`, and the actor's and target's active roles —
+/// is read in one transaction after the channel's membership lock. A change
+/// to any of those settings takes the same lock ([`crate::channel::update_channel`]), so
 /// neither a membership write nor a setting change can slip between the
 /// decision and the write.
 ///
@@ -955,6 +966,7 @@ async fn put_members_on(
     let archived = channel.archived_at.is_some();
     let private = channel.visibility == "private";
     let join_role = buzz_core::channel::ChannelJoinRole::parse_fail_closed(&channel.join_role);
+    let admin_adds = channel.admin_adds;
 
     // Active roles of everyone the decisions read: the targets and the actor.
     let mut involved: Vec<Vec<u8>> = targets.iter().map(|t| t.pubkey.to_vec()).collect();
@@ -1008,6 +1020,7 @@ async fn put_members_on(
             match buzz_core::channel::decide_member_put(buzz_core::channel::MemberPut {
                 private,
                 join_role,
+                admin_adds,
                 actor_role,
                 target_is_actor: actor == target.pubkey,
                 target_role: current_role.as_deref(),
@@ -1120,6 +1133,7 @@ fn member_put_denial_message(denial: buzz_core::channel::MemberPutDenial) -> &'s
             "joining this channel gives the guest role; ask a member to make you a member"
         }
         D::RoleChange => "only owners/admins may change an active member's role",
+        D::AdminOnlyAdds => "only owners and admins can add people to this channel",
     }
 }
 
@@ -2175,7 +2189,7 @@ async fn get_channel_tx(
                nip29_group_id, topic_required, max_members,
                topic, topic_set_by, topic_set_at,
                purpose, purpose_set_by, purpose_set_at,
-               ttl_seconds, ttl_deadline, labels, join_role, unlisted, auto_join
+               ttl_seconds, ttl_deadline, labels, join_role, unlisted, auto_join, admin_adds
         FROM channels WHERE community_id = $1 AND id = $2 AND deleted_at IS NULL
         "#,
     )
@@ -2275,6 +2289,7 @@ pub async fn get_accessible_channels(
                c.topic, c.topic_set_by, c.topic_set_at,
                c.purpose, c.purpose_set_by, c.purpose_set_at,
                c.ttl_seconds, c.ttl_deadline, c.labels, c.join_role, c.unlisted, c.auto_join,
+               c.admin_adds,
                (cm.channel_id IS NOT NULL) AS is_member
         FROM channels c
         LEFT JOIN channel_members cm

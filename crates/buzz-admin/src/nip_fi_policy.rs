@@ -109,7 +109,7 @@ impl Request {
     }
 }
 
-fn read_bounded(path: &Path, limit: usize) -> Result<Vec<u8>> {
+pub(crate) fn read_bounded(path: &Path, limit: usize) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     std::fs::File::open(path)
         .with_context(|| format!("cannot open {}", path.display()))?
@@ -120,7 +120,7 @@ fn read_bounded(path: &Path, limit: usize) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn endpoint(origin: &str) -> Result<Url> {
+pub(crate) fn endpoint(origin: &str, path: &str) -> Result<Url> {
     let base = Url::parse(origin).context("invalid operator origin")?;
     ensure!(
         matches!(base.scheme(), "http" | "https")
@@ -132,7 +132,7 @@ fn endpoint(origin: &str) -> Result<Url> {
             && base.fragment().is_none(),
         "operator origin must be an HTTP(S) origin without credentials, path, query or fragment"
     );
-    Ok(base.join(PATH)?)
+    Ok(base.join(path)?)
 }
 
 fn authorization(keys: &Keys, method: &Method, url: &Url, body: Option<&[u8]>) -> Result<String> {
@@ -151,7 +151,7 @@ fn authorization(keys: &Keys, method: &Method, url: &Url, body: Option<&[u8]>) -
 }
 
 /// Bounded, signed single call shared by the operator policy commands.
-async fn signed_call(keys: &Keys, url: Url, body: Option<Vec<u8>>) -> Result<Value> {
+pub(crate) async fn signed_call(keys: &Keys, url: Url, body: Option<Vec<u8>>) -> Result<Value> {
     let method = if body.is_some() {
         Method::POST
     } else {
@@ -200,6 +200,8 @@ async fn signed_call(keys: &Keys, url: Url, body: Option<Vec<u8>>) -> Result<Val
                 | "lifecycle_conflict"
                 | "issuer_conflict"
                 | "upgrades_disabled"
+                | "owner_required"
+                | "relay_key_required"
                 | "authorization_unavailable"),
             ) => code,
             _ if error.is_none() => "non-JSON error response",
@@ -264,7 +266,7 @@ pub async fn run(args: Args) -> Result<i32> {
         }
         Command::Status { .. } => None,
     };
-    let mut url = endpoint(&args.origin)?;
+    let mut url = endpoint(&args.origin, PATH)?;
     if let Command::Status {
         operation_id,
         community_id,
@@ -659,7 +661,7 @@ mod tests {
             "https://example.org/#fragment",
             "file:///tmp/key",
         ] {
-            assert!(endpoint(origin).is_err(), "accepted {origin}");
+            assert!(endpoint(origin, PATH).is_err(), "accepted {origin}");
         }
     }
 }

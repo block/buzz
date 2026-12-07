@@ -1,6 +1,8 @@
 # Preview, verify and run a user deletion
 
-**Use steps 1–3 on live data. Use steps 4–6 only with a disposable database and versioned test bucket.** The user write gate is unimplemented. The user and their agents can still write during cleanup. Keep the relay online throughout.
+**Use steps 1–3 on live data. Use steps 4–6 only with a disposable database and versioned test bucket.** Keep the relay online throughout. Configure the identity adapter base URL when testing with an external provider.
+
+**Phase 2 warning.** Even after the provider blocks login and revokes access, relays without write enforcement can still accept writes and uploads from the user and their agents during cleanup. After deletion, an old key can reconnect wherever relay admission rules allow it. Relay-side write and upload blocking is planned for Phase 3.
 
 ## What changed in submit and run
 
@@ -189,7 +191,7 @@ run_approved_deletion() {
         any(.approvals[]; .approved_by == $who and .inventory_digest == $digest)
     ' "$OUT/delete-before.json" || { echo "Independent approval check failed. Stop here."; return 1; }
     delete_rc=0
-    ud run "$DELETE_ID" --delete --write-row-ids "$ROW_DIR/$DELETE_REPORT" > "$OUT/delete-run.json" || delete_rc=$?
+    ud run "$DELETE_ID" --delete "$@" --write-row-ids "$ROW_DIR/$DELETE_REPORT" > "$OUT/delete-run.json" || delete_rc=$?
     printf 'Deletion exit code %s. Inspect this request in step 5.\n' "$delete_rc"
 }
 run_approved_deletion
@@ -204,7 +206,13 @@ jq '{status, execution, stages: [.stage_history[] | {stage, target_community_id,
 echo "Deletion exit code: $delete_rc"
 ```
 
-Inspect even on a nonzero exit. A pending owned community can leave the user request `running` with exit 3. Under the `global_cleanup` stage, `metadata_json.waiting.summary.remaining` gives each outstanding observation, its reason and next operator action. Use the child request ID when one is present. Use the [community deletion runbook](operator-community-deletion.md) to configure the community worker (including `REDIS_URL`), have a different person review and approve an operator-origin child, then run it. Once the community reaches `tombstone`, repeat `run_approved_deletion` and the **inspect** command for the same `DELETE_ID` and report path. For a stage limit or failure, inspect the current stage and retry time as in step 2. Keep the same deletion request and report when resuming. If its row file is incomplete or lost, keep any evidence you have, set `DELETE_REPORT` to a fresh filename and record the gap in the case. The new file covers subsequent work only.
+To clean up Buzz data while keeping the external login, add `--skip-account` to `user-deletions submit` before approval. The saved inventory records this choice. Both external stages then record a successful skip, including on resume. The final account stage advances without waiting for `--cleanup-verified`. The login can remain active during cleanup. Buzz still checks the media drain and completes its local cleanup and final review.
+
+Without that option, a matching provider `404 account_not_found` at either stage records the external account as absent. If the account was absent at the block step, the final step requires cleanup verification and skips the delete call. Other errors require inspection.
+
+When `delete_account` reports `awaiting_verified_buzz_cleanup`, check the saved Buzz cleanup results for this request. Once verified, run `run_approved_deletion --cleanup-verified` and inspect again. The configured provider confirms deletion of the login and account in one response. With no provider configured, the same `--cleanup-verified` step records a skip and continues local deletion.
+
+Inspect even on a nonzero exit. A pending owned community can leave the user request `running` with exit 3. Under the `wait_for_completion` stage, `metadata_json.waiting.summary.remaining` gives each outstanding observation, its reason and next operator action. Use the child request ID when one is present. Use the [community deletion runbook](operator-community-deletion.md) to configure the community worker (including `REDIS_URL`), have a different person review and approve an operator-origin child, then run it. Once the community reaches `tombstone`, repeat `run_approved_deletion` and the **inspect** command for the same `DELETE_ID` and report path. For a stage limit or failure, inspect the current stage and retry time as in step 2. Keep the same deletion request and report when resuming. If its row file is incomplete or lost, keep any evidence you have, set `DELETE_REPORT` to a fresh filename and record the gap in the case. The new file covers subsequent work only.
 
 ## 6. Verify what finished and tell the user what remains
 
@@ -212,7 +220,7 @@ For a disposable Kubernetes deployment, retrieve `delete.ndjson` with `copy_repo
 
 ```bash
 counts "$OUT/$DELETE_REPORT"
-jq '.stage_history[] | select(.stage == "global_cleanup") |
+jq '.stage_history[] | select(.stage == "wait_for_completion" or .stage == "global_cleanup") |
     (.metadata_json.waiting.summary // .metadata_json.result.summary)' "$OUT/delete.json"
 ```
 
@@ -220,6 +228,6 @@ Compare the selected records with the preview. Row files record selections befor
 
 Share the final inspection (`$OUT/delete.json`) and saved row report (`$OUT/$DELETE_REPORT`) with the authorized requester through the restricted case record. Include the results of the source checks and identify any gaps across attempts.
 
-Give the user a plain-language summary of verified removals, retained records and why, skipped work, and anything pending with its next action. A completed request can still list `gate_user` and `global_cleanup` under `skipped_unimplemented`. Global operator roles, listener registrations and feedback can remain. Check the [retention rules](operator-user-account-retention.md) and any separate community retention obligations.
+Give the user a plain-language summary of verified removals, retained records and why, skipped work, and anything pending with its next action. A legacy request can still list `gate_user` and `global_cleanup` under `skipped_unimplemented`. Global operator roles, listener registrations and feedback can remain. Check the [retention rules](operator-user-account-retention.md) and any separate community retention obligations.
 
 For example, after verifying a partial run: “We removed your membership and the selected messages from Studio. Studio and its shared file remain because other people use them. Garden is waiting for separate community-deletion approval. Global account cleanup is still outstanding.”

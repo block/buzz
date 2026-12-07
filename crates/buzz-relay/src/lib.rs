@@ -57,6 +57,7 @@ pub mod invite_token;
 pub mod lifecycle;
 /// Fences cache refills against invalidation.
 mod load_fence;
+mod members_only;
 mod membership_cache;
 /// Inter-relay mesh startup wiring (`BUZZ_MESH` seam).
 pub mod mesh_boot;
@@ -72,6 +73,8 @@ pub mod nip_fi_config;
 pub(crate) mod nip_fi_http;
 pub(crate) mod nip_fi_policy;
 pub mod nip_fi_resolver;
+/// PostgreSQL-backed NIP-FI command replay guard, disconnect store, and pruner.
+pub mod nip_fi_store;
 /// Deployment-global operator-listener mention delivery worker.
 pub mod operator_listener;
 /// NIP-01 client/relay message parsing.

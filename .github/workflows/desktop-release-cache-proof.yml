@@ -28,7 +28,10 @@ jobs:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
           persist-credentials: false
-      - uses: cashapp/activate-hermit@cea9af7913204a965fd488637a8d1811bba2e616 # v1
+      # cashapp/activate-hermit's step, inlined: it nests an unpinned actions/cache.
+      - name: Activate Hermit
+        shell: bash
+        run: ./bin/hermit env --raw >> "$GITHUB_ENV"
       - name: Patch proof dependency graph
         run: |
           cd desktop && node scripts/set-version-from-tag.mjs "0.0.0-cache-proof"
@@ -82,7 +85,10 @@ jobs:
         with:
           persist-credentials: false
       - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
-      - uses: cashapp/activate-hermit@cea9af7913204a965fd488637a8d1811bba2e616 # v1
+      # cashapp/activate-hermit's step, inlined: it nests an unpinned actions/cache.
+      - name: Activate Hermit
+        shell: bash
+        run: ./bin/hermit env --raw >> "$GITHUB_ENV"
       - name: Patch proof dependency graph
         run: |
           cd desktop && node scripts/set-version-from-tag.mjs "0.0.0-cache-proof"

@@ -43,6 +43,9 @@ pub struct ProvisionCommunityRequest {
     /// Initial policy for an atomic create only; absent/null preserves legacy behavior.
     #[serde(default)]
     pub initial_requires_nip_fi: Option<bool>,
+    /// Initial members-only admission for an atomic create only.
+    #[serde(default)]
+    pub initial_require_relay_membership: Option<bool>,
 }
 
 /// JSON response from `POST /operator/communities`.
@@ -61,6 +64,9 @@ pub struct ProvisionCommunityResponse {
     /// Current stored policy, present for the create-only writer.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub requires_nip_fi: Option<bool>,
+    /// Current members-only admission, present for the create-only writer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub require_relay_membership: Option<bool>,
 }
 
 pub(crate) fn validate_pubkey_hex(value: &str) -> Option<String> {
@@ -244,6 +250,17 @@ pub(crate) async fn provision_community(
                 .to_owned(),
         );
     }
+    if request.initial_require_relay_membership.is_some() && !request.create_only {
+        return Err("initial_policy_requires_create_only: \
+            initial_require_relay_membership requires create_only"
+            .to_owned());
+    }
+    let require_relay_membership = request.initial_require_relay_membership.unwrap_or(false);
+    if require_relay_membership && state.config.relay_private_key.is_none() {
+        return Err(
+            "relay_key_required: members-only communities need a stable relay key".to_owned(),
+        );
+    }
     validate_host(&request.host)?;
     if !crate::single_community::serves_host(&state.config, &request.host) {
         return Err("community_creation_disabled".to_owned());
@@ -281,6 +298,7 @@ pub(crate) async fn provision_community(
                 owner_hex,
                 nip_fi_issuers,
                 request.initial_requires_nip_fi.unwrap_or(false),
+                require_relay_membership,
                 &state.relay_keypair,
             )
             .await
@@ -320,6 +338,7 @@ pub(crate) async fn provision_community(
             status: if record.created { "created" } else { "existed" },
             owner_pubkey: initial_owner,
             requires_nip_fi: Some(record.requires_nip_fi),
+            require_relay_membership: Some(record.require_relay_membership),
         });
     }
 
@@ -390,6 +409,7 @@ pub(crate) async fn provision_community(
         status: if record.created { "created" } else { "existed" },
         owner_pubkey: initial_owner,
         requires_nip_fi: None,
+        require_relay_membership: None,
     })
 }
 

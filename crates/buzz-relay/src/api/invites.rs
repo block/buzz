@@ -473,8 +473,10 @@ async fn mint_invite_inner(
 
     let (expiry, max_uses) = validate_mint_request(&request)?;
     if matches!(expiry, InviteExpiry::Never)
-        && state.config.require_relay_membership
         && !request.confirm_never_expires
+        && crate::members_only::for_tenant(state, &tenant)
+            .await
+            .map_err(|e| internal_error(&e))?
     {
         return Err(api_error(StatusCode::FORBIDDEN, NEVER_EXPIRES_REFUSAL));
     }

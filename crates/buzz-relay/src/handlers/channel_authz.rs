@@ -65,6 +65,10 @@ pub enum ChannelAuthzError {
     /// `join_role`.
     #[error("joining this channel gives the guest role; ask a member to make you a member")]
     SelfJoinAboveJoinRole,
+    /// The channel has `admin_adds` on and the actor is not an owner or
+    /// admin.
+    #[error("only owners and admins can add people to this channel")]
+    AdminOnlyAdds,
 }
 
 impl From<MemberPutDenial> for ChannelAuthzError {
@@ -76,6 +80,7 @@ impl From<MemberPutDenial> for ChannelAuthzError {
             MemberPutDenial::GuestCannotAdd => Self::GuestCannotAdd,
             MemberPutDenial::SelfJoinAboveJoinRole => Self::SelfJoinAboveJoinRole,
             MemberPutDenial::RoleChange => Self::RoleChangeDenied,
+            MemberPutDenial::AdminOnlyAdds => Self::AdminOnlyAdds,
         }
     }
 }
@@ -135,9 +140,11 @@ pub enum PutUserDecision {
 /// caller: this returns [`PutUserDecision::CheckAddPolicy`] when that read is
 /// still required. It also returns the role the target would hold, so a
 /// caller deciding several people in order can apply each to its roster.
+#[allow(clippy::too_many_arguments)]
 pub fn decide_put_user(
     visibility: &str,
     join_role: ChannelJoinRole,
+    admin_adds: bool,
     actor_role: Option<MemberRole>,
     requested_role: Option<MemberRole>,
     members: &[MemberRecord],
@@ -156,6 +163,7 @@ pub fn decide_put_user(
     let role = decide_member_put(MemberPut {
         private: visibility == "private",
         join_role,
+        admin_adds,
         actor_role,
         target_is_actor: target == actor,
         target_role: existing.map(|m| m.role.as_str()),
@@ -669,6 +677,7 @@ mod tests {
                 decide_put_user(
                     visibility,
                     ChannelJoinRole::Member,
+                    false,
                     *actor_role,
                     *requested_role,
                     &members,
@@ -770,6 +779,7 @@ mod tests {
                 decide_put_user(
                     "open",
                     *join_role,
+                    false,
                     *actor_role,
                     *requested,
                     &members,

@@ -5,6 +5,7 @@ members = [
     "crates/ifc-core",
     "crates/buzz-conformance",
     "crates/buzz-push-gateway",
+    "crates/buzz-webhook-gateway",
     "crates/buzz-db",
     "crates/buzz-migration-lint",
     "crates/buzz-pubsub",

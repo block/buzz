@@ -165,6 +165,7 @@ mod tests {
             community_id: uuid::Uuid::new_v4(),
             requires_nip_fi: false,
             policy_generation: 0,
+            require_relay_membership: false,
         };
         let epoch = cache.epoch();
         assert_eq!(

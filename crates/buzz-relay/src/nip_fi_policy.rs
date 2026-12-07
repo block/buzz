@@ -300,6 +300,30 @@ impl PolicySource for OptionalPolicy {
                 community_id: uuid::Uuid::nil(),
                 requires_nip_fi: false,
                 policy_generation: 0,
+                require_relay_membership: false,
+            }))
+        }
+        .boxed()
+    }
+}
+
+/// An open, NIP-FI-optional policy for one community, so admission skips
+/// the members-only database read.
+#[cfg(test)]
+pub(crate) struct OpenPolicy(pub uuid::Uuid);
+#[cfg(test)]
+impl PolicySource for OpenPolicy {
+    fn lookup<'a>(
+        &'a self,
+        _host: &'a str,
+    ) -> BoxFuture<'a, Result<Option<CommunityAuthPolicy>, ()>> {
+        let community_id = self.0;
+        async move {
+            Ok(Some(CommunityAuthPolicy {
+                community_id,
+                requires_nip_fi: false,
+                policy_generation: 0,
+                require_relay_membership: false,
             }))
         }
         .boxed()

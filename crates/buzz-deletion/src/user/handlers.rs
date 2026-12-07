@@ -21,6 +21,20 @@ pub(super) async fn dispatch(
     row: &EntityStage,
     options: &HandlerOptions<'_>,
 ) -> Result<HandlerProgress> {
+    // Identity handlers journal uncertainty before sending and own their retry state.
+    if options.delete {
+        match row.stage.as_str() {
+            "gate_user" => {
+                let request = store.get(lease.request_id).await?;
+                super::gate::handle(store, lease, row, &request, options).await?;
+                return Ok(HandlerProgress::Advance);
+            }
+            "delete_account" => {
+                return super::delete_account::handle(store, lease, row, options).await
+            }
+            _ => {}
+        }
+    }
     let row = store.start_stage(lease, row.id).await?;
     let outcome = execute_and_save(store, lease, &row, options).await;
     if let Err(error) = outcome {
@@ -78,7 +92,7 @@ async fn execute_and_save(
         store.save_stage_waiting(lease, row.id, result).await?;
         return Ok(HandlerProgress::Waiting);
     }
-    if row.stage == "global_cleanup" {
+    if matches!(row.stage.as_str(), "wait_for_completion" | "global_cleanup") {
         let summary = super::summary::final_review(store, lease, row, options, &result).await?;
         let waiting = !summary.remaining.is_empty();
         for item in &summary.remaining {
@@ -161,7 +175,12 @@ async fn execute(
     }
     if matches!(
         row.stage.as_str(),
-        "delete_owned_community" | "gate_user" | "global_cleanup" | "purge_profile"
+        "delete_owned_community"
+            | "gate_user"
+            | "delete_account"
+            | "wait_for_completion"
+            | "global_cleanup"
+            | "purge_profile"
     ) {
         return handle_remaining_stage(store, lease, row, options, subject).await;
     }
@@ -243,7 +262,11 @@ async fn handle_remaining_stage(
     subject: &str,
 ) -> Result<serde_json::Value> {
     match row.stage.as_str() {
-        "gate_user" | "global_cleanup" => {
+        "gate_user" | "delete_account" if !options.delete => {
+            Ok(serde_json::json!({"execution_mode":"read-only", "skipped":true}))
+        }
+        "wait_for_completion" => Ok(serde_json::json!({})),
+        "global_cleanup" => {
             let mode = if options.delete {
                 "delete"
             } else {

@@ -35,7 +35,10 @@ runs:
         path: ${{ runner.os == 'macOS' && '~/Library/Caches/hermit/pkg' || '~/.cache/hermit/pkg' }}
         key: hermit-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ inputs.cache-key }}-${{ steps.pins.outputs.hermit }}
         restore-keys: hermit-${{ runner.os }}-${{ runner.arch }}-
-    - uses: cashapp/activate-hermit@cea9af7913204a965fd488637a8d1811bba2e616 # v1
+    # cashapp/activate-hermit's step, inlined: it nests an unpinned actions/cache.
+    - name: Activate Hermit
+      shell: bash
+      run: ./bin/hermit env --raw >> "$GITHUB_ENV" # zizmor: ignore[github-env] the same write activate-hermit made; the output comes from the checked-in bin/hermit
     - name: Fetch Node and pnpm
       if: inputs.pnpm == 'true'
       shell: bash
