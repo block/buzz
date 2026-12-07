@@ -2050,6 +2050,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "buzz-webhook-gateway"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "serde_json",
+ "sqlx",
+ "tokio",
+ "tokio-util",
+ "tower 0.5.3",
+]
+
+[[package]]
 name = "buzz-workflow"
 version = "0.1.0"
 dependencies = [
