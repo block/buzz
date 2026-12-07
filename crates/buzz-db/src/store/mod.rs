@@ -58,6 +58,7 @@ pub mod git_repo;
 pub mod group_discovery;
 /// Deployment-wide leader election over session advisory locks.
 pub mod leader_lock;
+pub mod media_backfill;
 /// Compact viewer membership projections.
 pub mod membership_snapshot;
 /// Community moderation: reports, bans/timeouts, audit actions.

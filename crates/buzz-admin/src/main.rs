@@ -24,6 +24,7 @@
 
 mod communities;
 mod deletions;
+mod media_backfill;
 mod membership_policy;
 mod nip_fi;
 mod nip_fi_policy;
@@ -143,6 +144,11 @@ enum Command {
         #[command(subcommand)]
         command: search_index::SearchIndexCommand,
     },
+    /// Import retained S3 upload records for deletion lookups across all communities.
+    MediaBackfill {
+        #[command(subcommand)]
+        command: media_backfill::Command,
+    },
     /// Preview real user memberships or manage synthetic user-deletion requests.
     UserDeletions {
         #[command(subcommand)]
@@ -249,6 +255,7 @@ async fn run(cli: Cli) -> Result<i32> {
         } => cmd_list_product_feedback(limit).await,
         Command::Communities { command } => communities::run(command).await,
         Command::Deletions { command } => deletions::run(command).await,
+        Command::MediaBackfill { command } => media_backfill::run(command).await,
         Command::UserDeletions { command } => user_deletions::run(command).await,
         Command::SearchIndex { command } => search_index::run(command).await,
         Command::NipFi { command } => nip_fi::run(command).await,

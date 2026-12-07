@@ -278,3 +278,33 @@ readable reference and rejects inaccessible carried attachments. Thus historical
 empty edits change shadow observations immediately, and deny their superseded
 original reference in enforce. Storage and tenant admission still apply in all
 modes. The lookup and new CLI behavior apply independently of read mode.
+
+## Import historical uploader records
+
+For uploads made before uploader tracking was enabled, the operator can import
+retained S3 upload records into `media_uploaders`. Configure `DATABASE_URL`
+and the relay's `BUZZ_S3_*` settings, then run:
+
+```sh
+buzz-admin media-backfill submit
+buzz-admin media-backfill run <request-id>
+buzz-admin media-backfill inspect <request-id>
+```
+
+Submission fixes the bucket, endpoint, and exclusive cutoff at the start of the
+submission second. Use `--max-batches N` to pause after N S3 pages or
+`--batch-size N` to set the listing size (1–250). Uploader rows and progress
+commit together for each community in a page. Resume the same request after
+an interruption. Inspect reports examined entries, inserted rows, completed
+pages, and the last recorded processing error. Delete markers, repeat claims
+and uploads at or after the cutoff can increase the examined count without
+adding rows. Each run lists live S3 data. Older records added behind a committed
+cursor require a fresh request.
+
+A verified historical claim gives the uploader the same attachment and preview
+rights as an ordinary uploader row. A missing profile alone permits import.
+A known publication remains a publication. Where all evidence of an old post
+has been removed, an uploader can preview the file. The importer checks
+community write eligibility, deletion fences, destructive user requests and
+recorded profile purges. It can only recognize an erased agent when evidence
+of the agent's deletion or affected ownership survives.

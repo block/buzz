@@ -57,6 +57,8 @@ pub struct ObjectVersionRef {
 pub struct ObjectVersionsPage {
     /// Object versions and delete markers returned by this page.
     pub entries: Vec<ObjectVersionEntry>,
+    /// ETags pin the bytes of mutable null versions between listing and reading.
+    pub null_version_etags: HashMap<String, String>,
     /// Next key marker for truncated listings.
     pub next_key_marker: Option<String>,
     /// Next version-id marker for truncated listings.
@@ -851,6 +853,19 @@ impl MediaStorage {
         version_id: &str,
         max_bytes: usize,
     ) -> Result<Vec<u8>, MediaError> {
+        self.get_small_version_matching(key, version_id, max_bytes, None)
+            .await
+    }
+
+    /// Read a bounded version and verify its returned ETag when a listing
+    /// identified a mutable null version.
+    pub async fn get_small_version_matching(
+        &self,
+        key: &str,
+        version_id: &str,
+        max_bytes: usize,
+        etag: Option<&str>,
+    ) -> Result<Vec<u8>, MediaError> {
         let bucket = self
             .bucket
             .with_extra_query(HashMap::from([(
@@ -872,6 +887,13 @@ impl MediaStorage {
             return Err(MediaError::StorageError(
                 "upload record exceeds size bound".into(),
             ));
+        }
+        if let Some(expected) = etag {
+            if response.headers().get("etag").map(String::as_str) != Some(expected) {
+                return Err(MediaError::StorageError(
+                    "listed upload record ETag changed".into(),
+                ));
+            }
         }
         Ok(response.to_vec())
     }
