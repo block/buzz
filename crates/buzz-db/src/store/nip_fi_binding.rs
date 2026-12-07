@@ -666,6 +666,7 @@ mod postgres_tests {
                     &owner,
                     &issuers(),
                     required,
+                    false,
                     &keys,
                 )
                 .await
@@ -698,6 +699,7 @@ mod postgres_tests {
                         &owner,
                         bindings,
                         !required,
+                        false,
                         &keys,
                     )
                     .await
@@ -731,6 +733,7 @@ mod postgres_tests {
                     &owner,
                     &[],
                     true,
+                    false,
                     &keys,
                 )
                 .await
@@ -755,6 +758,7 @@ mod postgres_tests {
                     &nostr::Keys::generate().public_key().to_hex(),
                     &[],
                     true,
+                    false,
                     &keys,
                 )
                 .await
@@ -770,6 +774,7 @@ mod postgres_tests {
                     OWNER,
                     &bindings,
                     true,
+                    false,
                     &keys,
                 )
                 .await;

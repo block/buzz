@@ -3027,6 +3027,7 @@ mod route_integration_tests {
                     community_id: uuid::Uuid::nil(),
                     requires_nip_fi: true,
                     policy_generation: 1,
+                    require_relay_membership: false,
                 }))
             })
         }
