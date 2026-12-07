@@ -998,19 +998,19 @@ impl SearchIndex {
                 page,
             })
         };
-        let Some(text) = normalized_search_text(&query.q)
-            .and_then(|text| relevance::text_query(&text, query.sort == SearchSort::Relevance))
-        else {
+        let Some(text) = normalized_search_text(&query.q).and_then(|text| {
+            relevance::text_query(&text, query.mode, query.sort == SearchSort::Relevance)
+        }) else {
             return empty();
         };
         if offset + i64::from(per_page) > MAX_RESULT_WINDOW {
             return empty();
         }
-        let rescored = query.sort == SearchSort::Relevance;
-        // Relevance results end at the rescore window: hits past it keep Q
-        // without the age factor, so a page reaching past it would mix them
-        // with the window's and repeat or skip hits of other pages.
-        let size = if rescored {
+        let relevance = query.sort == SearchSort::Relevance;
+        let age_rescored = relevance && query.since.is_none() && query.until.is_none();
+        // Relevance results end at the rescore window so pages tile one order
+        // when rescore (phrase and/or age) reorders the top hits.
+        let size = if relevance {
             (relevance::RESCORE_WINDOW - offset).min(i64::from(per_page))
         } else {
             i64::from(per_page)
@@ -1046,9 +1046,9 @@ impl SearchIndex {
             .flatten()
             .map(|hit| {
                 let hit = parse_hit(hit)?;
-                // Every relevance hit is in the rescore window, so its rank
-                // carries the age factor; a hit sorted by time has none.
-                let parts = if rescored {
+                // Only undated relevance hits carry the age factor; date-filtered
+                // queries and newest sort omit the age rescore.
+                let parts = if age_rescored {
                     let age = relevance::age_factor(hit.created_at, now);
                     ScoreParts {
                         query_match: (f64::from(hit.rank) / age) as f32,
@@ -1254,8 +1254,9 @@ fn document_source(community: CommunityId, document: &SearchDocument) -> Value {
 
 /// The request body of a search: filters on the community first, then on
 /// scope, kinds, authors and time; `text` decides what matches and its Q.
-/// Relevance order is Q times the age factor at `now`; newest order is by
-/// time alone. `timeout` bounds the search on the cluster.
+/// Relevance order is Q times the age factor at `now` (skipping the age
+/// factor when `since` or `until` is set); newest order is by time alone.
+/// `timeout` bounds the search on the cluster.
 fn search_body(
     query: &SearchQuery,
     text: relevance::TextQuery,
@@ -1313,9 +1314,21 @@ fn search_body(
         "query": { "bool": { "filter": filter, "must": [text.matched.clone()] } },
     });
     match query.sort {
-        // A rescore cannot follow a sort, so ties keep the engine's order;
-        // the age factor already puts the newer of two equal matches first.
-        SearchSort::Relevance => body["rescore"] = relevance::rescore(&text, now),
+        SearchSort::Relevance => {
+            let age_at = (query.since.is_none() && query.until.is_none()).then_some(now);
+            if let Some(rescore) = relevance::rescore(&text, age_at) {
+                // A rescore cannot follow a sort, so ties keep the engine's order;
+                // without a date filter the age factor already puts the newer of
+                // two equal matches first.
+                body["rescore"] = rescore;
+            } else {
+                body["sort"] = json!([
+                    { "_score": "desc" },
+                    { "created_at": "desc" },
+                    { "event_id": "asc" }
+                ]);
+            }
+        }
         // No scores: computing them made a common word's search six times
         // slower on a million messages, and time alone orders the hits.
         SearchSort::Newest => {
