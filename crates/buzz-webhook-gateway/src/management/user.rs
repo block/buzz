@@ -423,18 +423,11 @@ async fn configure(
     State(state): State<AppState>,
     edit: OwnedEdit<ReplaceExpressionsBody>,
 ) -> Response {
-    apply(&state, edit.body.operation(edit.id, Some(edit.binding))).await
+    apply(&state, edit.body.operation(edit.id, edit.binding)).await
 }
 
 async fn put_secret(State(state): State<AppState>, edit: OwnedEdit<PutSecretBody>) -> Response {
-    apply_secret(
-        &state,
-        edit.id,
-        edit.body,
-        chrono::Duration::zero(),
-        Some(edit.binding),
-    )
-    .await
+    apply_secret(&state, edit.id, edit.body, edit.binding).await
 }
 
 #[cfg(test)]

@@ -1,6 +1,6 @@
 //! Process configuration, read from `BUZZ_WEBHOOK_*` environment variables.
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use nostr::{Keys, PublicKey};
+use nostr::Keys;
 use std::{collections::HashMap, net::SocketAddr, num::NonZeroU16};
 use thiserror::Error;
 
@@ -21,9 +21,9 @@ pub struct KeyConfig {
 
 #[derive(Debug, Clone)]
 pub struct Config {
-    /// Public listener for provider webhook deliveries.
+    /// Public listener for deliveries, owner requests and metrics.
     pub listen_addr: SocketAddr,
-    /// Private listener for the relay-facing management API, health, and metrics.
+    /// Private listener for Kubernetes probes.
     pub private_addr: SocketAddr,
     pub database_url: String,
     /// Nostr key the gateway signs webhook-call events with.
@@ -34,8 +34,6 @@ pub struct Config {
     pub signer_assertions: bool,
     /// Keys that seal provider secrets at rest; the first entry seals new secrets.
     pub secret_keyring: Vec<KeyConfig>,
-    /// Relay pubkeys allowed to call the management API.
-    pub relay_pubkeys: Vec<PublicKey>,
     /// `https` in production; `http` only for local development.
     pub relay_scheme: RelayScheme,
     /// External management HTTPS origins mapped to trusted community relay hosts.
@@ -141,17 +139,6 @@ impl Config {
             req(env, "BUZZ_WEBHOOK_SECRET_KEYRING")?,
             "BUZZ_WEBHOOK_SECRET_KEYRING",
         )?;
-        let relay_pubkeys = req(env, "BUZZ_WEBHOOK_RELAY_PUBKEYS")?
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| {
-                PublicKey::parse(s).map_err(|_| ConfigError::Invalid("BUZZ_WEBHOOK_RELAY_PUBKEYS"))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        if relay_pubkeys.is_empty() {
-            return Err(ConfigError::Invalid("BUZZ_WEBHOOK_RELAY_PUBKEYS"));
-        }
         let relay_scheme = scheme(env, "BUZZ_WEBHOOK_RELAY_SCHEME")?;
         let relay_scheme = match (relay_scheme, env.get("BUZZ_WEBHOOK_RELAY_PORT")) {
             (RelayScheme::Http, Some(port)) => RelayScheme::HttpOnPort(
@@ -173,7 +160,7 @@ impl Config {
                 .map_err(|_| ConfigError::Invalid("BUZZ_WEBHOOK_MANAGEMENT_ORIGINS"))?;
             if parsed.scheme() != "https"
                 || parsed.origin().ascii_serialization() != *origin
-                || !crate::management::valid_community_host(host)
+                || !valid_community_host(host)
             {
                 return Err(ConfigError::Invalid("BUZZ_WEBHOOK_MANAGEMENT_ORIGINS"));
             }
@@ -187,7 +174,6 @@ impl Config {
             signer_url,
             signer_assertions,
             secret_keyring,
-            relay_pubkeys,
             relay_scheme,
             public_scheme,
             max_body_bytes: bounded_positive(env, "BUZZ_WEBHOOK_MAX_BODY_BYTES", 1 << 20, 16 << 20)?
@@ -219,6 +205,19 @@ impl Config {
             )? as u32,
         })
     }
+}
+
+const MAX_COMMUNITY_HOST_BYTES: usize = 253;
+
+fn valid_community_host(host: &str) -> bool {
+    !host.is_empty()
+        && host.len() <= MAX_COMMUNITY_HOST_BYTES
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-'))
+        && !host.starts_with(['.', '-'])
+        && !host.ends_with(['.', '-'])
+        && !host.contains("..")
 }
 
 fn req<'a>(env: &'a HashMap<String, String>, key: &'static str) -> Result<&'a str, ConfigError> {
@@ -289,7 +288,6 @@ mod tests {
     use super::*;
 
     const SIGNING_KEY: &str = "0000000000000000000000000000000000000000000000000000000000000001";
-    const RELAY_PUBKEY: &str = "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
 
     fn base() -> HashMap<String, String> {
         let key = STANDARD.encode([7u8; 32]);
@@ -305,10 +303,6 @@ mod tests {
             (
                 "BUZZ_WEBHOOK_SECRET_KEYRING".to_owned(),
                 format!("k1:{key}"),
-            ),
-            (
-                "BUZZ_WEBHOOK_RELAY_PUBKEYS".to_owned(),
-                RELAY_PUBKEY.to_owned(),
             ),
         ])
     }
@@ -327,7 +321,6 @@ mod tests {
         assert_eq!(c.retention_days, 14);
         assert_eq!(c.rate_limit_per_minute, 600);
         assert_eq!(c.secret_keyring.len(), 1);
-        assert_eq!(c.relay_pubkeys.len(), 1);
     }
 
     #[test]
@@ -336,7 +329,6 @@ mod tests {
             "DATABASE_URL",
             "BUZZ_WEBHOOK_SIGNING_KEY",
             "BUZZ_WEBHOOK_SECRET_KEYRING",
-            "BUZZ_WEBHOOK_RELAY_PUBKEYS",
         ] {
             let mut env = base();
             env.remove(key);
@@ -353,7 +345,6 @@ mod tests {
             ("BUZZ_WEBHOOK_LISTEN_ADDR", "not-an-addr"),
             ("BUZZ_WEBHOOK_SIGNING_KEY", "zz"),
             ("BUZZ_WEBHOOK_SECRET_KEYRING", "k1:short"),
-            ("BUZZ_WEBHOOK_RELAY_PUBKEYS", "nothex"),
             ("BUZZ_WEBHOOK_RELAY_SCHEME", "ftp"),
             ("BUZZ_WEBHOOK_MAX_BODY_BYTES", "0"),
             ("BUZZ_WEBHOOK_RETENTION_DAYS", "9999"),
@@ -383,5 +374,29 @@ mod tests {
             parse_keyring(&format!("a:{a},a:{b}"), "K"),
             Err(ConfigError::Invalid("K"))
         );
+    }
+
+    #[test]
+    fn community_hosts_are_lowercase_dns_names() {
+        for ok in [
+            "a.example.org",
+            "acme-1.communities.example.org",
+            "localhost",
+        ] {
+            assert!(valid_community_host(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "Acme.example.org",
+            "-a.example.org",
+            "a..b",
+            "a.example.org/",
+            "a b",
+        ] {
+            assert!(!valid_community_host(bad), "{bad}");
+        }
+        assert!(!valid_community_host(
+            &"a".repeat(MAX_COMMUNITY_HOST_BYTES + 1)
+        ));
     }
 }
