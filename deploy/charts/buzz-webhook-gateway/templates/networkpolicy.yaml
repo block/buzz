@@ -11,9 +11,4 @@ spec:
   ingress:
     - ports:
         - { protocol: TCP, port: 8080 }
-    {{- with .Values.networkPolicy.privateFrom }}
-    - from: {{- toYaml . | nindent 8 }}
-      ports:
-        - { protocol: TCP, port: 8081 }
-    {{- end }}
 {{- end }}

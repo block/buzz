@@ -17,13 +17,11 @@ provider ──POST /v1/webhooks/{integration}──▶ intake: Host check, HMAC
                                            forwarder: sign and publish the message, reply or edit to the community relay
 ```
 
-Trusted relays manage integrations and secrets through the
-management API on the private listener. Callers sign each request with NIP-98
-using a key listed in `BUZZ_WEBHOOK_RELAY_PUBKEYS`. In production the relay
-makes these calls; locally you make them yourself.
+The gateway serves webhook deliveries, owner configuration, Kubernetes probes
+(`/_liveness` and `/_readiness`), and Prometheus scrapes (`/metrics`) on port 8080 by default.
 
-On both the private relay and public owner listeners, `PUT /v1/integrations/{id}`
-replaces the complete set of CEL expressions. Send a new `operation_id`, a higher `revision`, and the desired
+On the owner API, `PUT /v1/integrations/{id}` replaces the complete set of CEL
+expressions. Send a new `operation_id`, a higher `revision`, and the desired
 `channel_expr`, `message_expr`, `message_data_expr`, and `group_key_expr`.
 Omitting an expression or sending `null` clears it. Caller-selected delivery
 requires `channel_expr`. Other settings, including `provider`, `community_host`,
@@ -76,7 +74,7 @@ The gateway generates an integration UUID and returns it as `id` alongside
 `delivery_url`, the saved settings, revision and `has_secret`. During the
 gateway's operation retention window, repeat the same signed operation with a
 fresh proof to recover the original response. If the integration was deleted,
-that retry returns `404`. On the owner listener, the gateway resolves the source
+that retry returns `404`. On the owner API, the gateway resolves the source
 agent from the integration ID and the community selected by the signed URL.
 Send only the operation ID, revision, and desired CEL expressions to
 `PUT /v1/integrations/{id}`.
@@ -127,6 +125,7 @@ Run every command below from the repository root with Hermit active.
 
 ```bash
 cargo build -p buzz-relay -p buzz-cli -p buzz-webhook-gateway --bins --examples
+cargo build -p buzz-sdk --example compute_auth_tag
 export GW=/tmp/buzz-gw && mkdir -p $GW
 NIP98=./target/debug/examples/dev_nip98 BUZZ=./target/debug/buzz
 ```
@@ -147,13 +146,12 @@ curl -s -H 'Accept: application/nostr+json' http://localhost/ | jq -c '{name, se
 
 ### 3. Create keys
 
-Three throwaway keys: the gateway's own key, which signs the messages; a key
-that stands in for the relay on the management API; and a user who owns the
-channel.
+Create throwaway keys for the source agent and its owner. The local gateway signs
+messages with the source agent’s key.
 
 ```bash
 umask 077
-for name in gateway relaymgmt owner; do
+for name in gateway owner; do
   $NIP98 keygen > $GW/$name.keys
   sed -n 's/^secret_key=//p' $GW/$name.keys > $GW/$name.sk
   sed -n 's/^public_key=//p' $GW/$name.keys > $GW/$name.pk
@@ -179,17 +177,16 @@ DATABASE_URL=$ADMIN_URL BUZZ_WEBHOOK_RUNTIME_DATABASE_ROLE=gateway_runtime \
   ./target/debug/buzz-webhook-gateway --migrate-only
 
 DATABASE_URL=$RUNTIME_URL \
-BUZZ_WEBHOOK_LISTEN_ADDR=127.0.0.1:8480 BUZZ_WEBHOOK_PRIVATE_ADDR=127.0.0.1:8481 \
+BUZZ_WEBHOOK_LISTEN_ADDR=127.0.0.1:8480 \
 BUZZ_WEBHOOK_SIGNING_KEY=$(cat $GW/gateway.sk) \
 BUZZ_WEBHOOK_SECRET_KEYRING="k1:$(cat $GW/keyring)" \
-BUZZ_WEBHOOK_RELAY_PUBKEYS=$(cat $GW/relaymgmt.pk) \
+BUZZ_WEBHOOK_MANAGEMENT_ORIGINS='{"https://gateway.example.org":"localhost"}' \
 BUZZ_WEBHOOK_RELAY_SCHEME=http BUZZ_WEBHOOK_PUBLIC_SCHEME=http RUST_LOG=info \
   nohup ./target/debug/buzz-webhook-gateway > $GW/gateway.log 2>&1 &
-sleep 2 && curl -s http://127.0.0.1:8481/_readiness
+sleep 2 && curl -s http://127.0.0.1:8480/_readiness
 ```
 
-Port 8480 takes webhooks. Port 8481 serves the management API and health
-checks; keep it private.
+The local example uses port 8480 for all gateway requests.
 
 ### 5. Create a channel
 
@@ -210,26 +207,25 @@ BUZZ_PRIVATE_KEY="$OWNER" "$BUZZ" channels add-member --channel "$CHANNEL" --pub
 
 ### 6. Create an integration, its secret and a subscription
 
-`mgmt` signs one management call with the relay-management key:
+Publish the source agent’s profile with its owner’s attestation. Then sign
+the integration request as the owner. For this local test, send the external
+HTTPS origin’s Host header directly to the loopback listener.
 
 ```bash
-mgmt() { # METHOD PATH [JSON]
-  local url=http://127.0.0.1:8481$2 body=$GW/body.json
-  if [ -n "$3" ]; then
-    printf '%s' "$3" > $body
-    curl -s -X $1 -H 'Content-Type: application/json' \
-      -H "Authorization: $($NIP98 sign $(cat $GW/relaymgmt.sk) $1 $url $body)" --data-binary @$body $url
-  else
-    curl -s -X $1 -H "Authorization: $($NIP98 sign $(cat $GW/relaymgmt.sk) $1 $url)" $url
-  fi; echo
-}
+BUZZ_AUTH_TAG=$(./target/debug/examples/compute_auth_tag "$OWNER" "$AGENT" kind=0) \
+  BUZZ_PRIVATE_KEY=$(cat "$GW/gateway.sk") "$BUZZ" raw publish --kind 0 \
+  --content '{}' --tag '["t","buzz:integration-source"]'
 
-openssl rand -hex 20 > $GW/github.secret
-INTEGRATION=$(mgmt POST /v1/integrations "$(jq -nc --arg op $(uuidgen | tr A-Z a-z) '{
-  operation_id: $op, revision: 1, community_host: "localhost", provider: "github",
-  message_expr: "\"PR #\" + string(payload.number) + \" opened: \" + payload.pull_request.title"}')" | jq -er .id)
-mgmt PUT /v1/integrations/$INTEGRATION/secret \
-  "{\"operation_id\":\"$(uuidgen | tr A-Z a-z)\",\"revision\":2,\"secret\":\"$(cat $GW/github.secret)\",\"grace_seconds\":0}"
+openssl rand -hex 20 > "$GW/github.secret"
+jq -nc --arg op "$(uuidgen)" --arg agent "$AGENT" --arg secret "$(cat "$GW/github.secret")" '{
+  operation_id: $op, revision: 1, source_agent: $agent, provider: "github",
+  secret: $secret, delivery_mode: "channel_subscriptions",
+  message_expr: "\"PR #\" + string(payload.number) + \" opened: \" + payload.pull_request.title"
+}' > "$GW/body.json"
+PROOF=$("$NIP98" sign "$OWNER" POST https://gateway.example.org/v1/integrations "$GW/body.json")
+INTEGRATION=$(curl -fsS http://127.0.0.1:8480/v1/integrations \
+  -H 'Host: gateway.example.org' -H 'Content-Type: application/json' \
+  -H "Authorization: $PROOF" --data-binary @"$GW/body.json" | jq -er .id)
 BUZZ_PRIVATE_KEY="$OWNER" ./target/debug/examples/webhook_subscription \
   "$BUZZ_RELAY_URL" "$CHANNEL" "$AGENT" create 'event.type == "pull_request.opened"'
 ```
@@ -333,11 +329,9 @@ answers `duplicate`; a bad signature answers `401`.
 
 ```bash
 BUZZ_PRIVATE_KEY=$(cat $GW/owner.sk) $BUZZ --format compact messages get --channel $CHANNEL --limit 5
-mgmt GET /v1/integrations/$INTEGRATION/deliveries | jq '.deliveries[0] | {state, messages}'
 ```
 
-The channel shows `PR #42 opened: Fix the build`. The delivery reports
-`messages: {queued, accepted, failed}`. A message the relay refused, or whose
+The channel shows `PR #42 opened: Fix the build`. A message the relay refused, or whose
 message expression failed, is counted as failed; its error is in
 `webhook_gateway_messages.last_error`:
 
@@ -392,13 +386,20 @@ its record, including other community members in an open channel.
        --data-binary "$body"
    }
    delivery() {
-     mgmt GET "/v1/integrations/$INTEGRATION/deliveries" |
-       jq --arg id "$1" '.deliveries[] | select(.delivery_id == $id) | {state, messages}'
+     docker exec -i buzz-postgres psql -U buzz -d buzz_gateway \
+       -v integration="$INTEGRATION" -v delivery="$1" <<'SQL'
+   SELECT d.state, count(*) FILTER (WHERE m.state = 'queued') AS queued,
+          count(*) FILTER (WHERE m.state = 'accepted') AS accepted
+   FROM webhook_gateway_deliveries d LEFT JOIN webhook_gateway_messages m
+     USING (integration_id, delivery_id)
+   WHERE d.integration_id = :'integration' AND d.delivery_id = :'delivery'
+   GROUP BY d.state;
+   SQL
    }
    ```
 
 2. Send each webhook and poll `delivery <label>` until its state is
-   `accepted` and `messages.queued` is zero. The accepted message counts
+   `accepted` and `queued` is zero. The accepted message counts
    should be 0 before creation, 1 for the matching request and 0 for the
    nonmatching request. Verify the signed kind-9 messages with
    `BUZZ_PRIVATE_KEY="$OWNER" "$BUZZ" messages get --channel "$CHANNEL"`.

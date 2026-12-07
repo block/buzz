@@ -30,10 +30,18 @@ docker run --rm --read-only --network "$network" \
 BUZZ_WEBHOOK_SIGNING_KEY=$(openssl rand -hex 32)
 BUZZ_WEBHOOK_SECRET_KEYRING="smoke:$(openssl rand -base64 32)"
 export BUZZ_WEBHOOK_SIGNING_KEY BUZZ_WEBHOOK_SECRET_KEYRING
-gateway=$(docker run -d --read-only --network "$network" -p 127.0.0.1::8081 \
+gateway=$(docker run -d --read-only --network "$network" -p 127.0.0.1::8080 \
   -e DATABASE_URL=postgres://gateway_runtime:smoke@db/gateway \
-  -e BUZZ_WEBHOOK_SIGNING_KEY -e BUZZ_WEBHOOK_SECRET_KEYRING \
-  -e BUZZ_WEBHOOK_RELAY_PUBKEYS=79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798 "$image")
-address=$(docker port "$gateway" 8081/tcp)
+  -e BUZZ_WEBHOOK_SIGNING_KEY -e BUZZ_WEBHOOK_SECRET_KEYRING "$image")
+address=$(docker port "$gateway" 8080/tcp)
 curl --fail --silent --show-error --retry 15 --retry-all-errors --retry-delay 1 --max-time 3 \
   "http://$address/_readiness" || { docker logs "$gateway"; exit 1; }
+curl --fail --silent --show-error --max-time 3 "http://$address/_liveness"
+curl --fail --silent --show-error --max-time 3 --output /dev/null "http://$address/metrics"
+for path in /v1/integrations /v1/operations/00000000-0000-0000-0000-000000000001; do
+  status=$(curl --silent --show-error --max-time 3 --output /dev/null --write-out '%{http_code}' "http://$address$path")
+  if [[ "$status" != 404 ]]; then
+    echo "Expected 404 for $path, got $status" >&2
+    exit 1
+  fi
+done

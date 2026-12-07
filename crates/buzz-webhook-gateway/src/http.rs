@@ -1,5 +1,4 @@
-//! HTTP surface: the public webhook listener and the private router that
-//! serves the management API, health probes, and metrics.
+//! HTTP routes for webhook intake, owner management, Kubernetes probes and Prometheus metrics.
 use crate::config::RelayScheme;
 use crate::intake::RateLimiter;
 use crate::secrets::SecretKeyring;
@@ -12,7 +11,7 @@ use axum::{
     Router,
 };
 use chrono::{DateTime, Utc};
-use nostr::PublicKey;
+use metrics_exporter_prometheus::PrometheusHandle;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
@@ -26,15 +25,13 @@ pub struct AppState {
     pub secrets: Arc<SecretKeyring>,
     /// Optional direct management for verified individual agent owners.
     pub user_management: Option<Arc<crate::management::user::UserManagement>>,
-    /// Relays allowed to call the private management API.
-    pub relay_pubkeys: Arc<Vec<PublicKey>>,
     /// Public intake bounds from configuration.
     pub intake: IntakeLimits,
     /// Per-integration intake rate limiter.
     pub rate_limiter: Arc<RateLimiter>,
     /// Injectable clock so tests can drive secret grace windows.
     pub now: fn() -> DateTime<Utc>,
-    /// Cleared on shutdown so readiness fails before listeners drain.
+    /// Cleared on shutdown so readiness fails before the listener drains.
     pub accepting: Arc<AtomicBool>,
     /// Scheme used when reporting an integration's `delivery_url`.
     pub public_scheme: RelayScheme,
@@ -69,51 +66,30 @@ async fn ready(State(s): State<AppState>) -> Response {
     Json(serde_json::json!({ "status": "ready" })).into_response()
 }
 
-pub fn router(state: AppState) -> (Router, Router) {
-    router_with_metrics(state, None)
+/// Build the gateway router for the public listener.
+pub fn router(state: AppState) -> Router {
+    let mut app =
+        crate::intake::routes().layer(RequestBodyLimitLayer::new(state.intake.max_body_bytes));
+    if state.user_management.is_some() {
+        app = app.merge(crate::management::user::routes());
+    }
+    app.route("/_liveness", get(live))
+        .route("/_readiness", get(ready))
+        .with_state(state)
 }
 
-/// Build the public and private routers. When `metrics_handle` is provided,
-/// the private router additionally serves `GET /metrics`. Metrics live only on
-/// the private router, never on the public port.
-pub fn router_with_metrics(
-    state: AppState,
-    metrics_handle: Option<metrics_exporter_prometheus::PrometheusHandle>,
-) -> (Router, Router) {
-    let public = Router::new()
-        .merge(crate::intake::routes())
-        .layer(RequestBodyLimitLayer::new(state.intake.max_body_bytes));
-    let public = if state.user_management.is_some() {
-        public.merge(crate::management::user::routes())
-    } else {
-        public
-    };
-    let public = public.with_state(state.clone());
-    let mut private = Router::new()
-        .merge(crate::management::routes())
-        .layer(RequestBodyLimitLayer::new(
-            crate::management::MAX_MANAGEMENT_BODY_BYTES,
-        ))
-        .route("/_liveness", get(live))
-        .route("/_readiness", get(ready))
-        .with_state(state);
-    if let Some(handle) = metrics_handle {
-        private = private.route(
-            "/metrics",
-            get(move || {
-                let handle = handle.clone();
-                async move {
-                    handle.run_upkeep();
-                    (
-                        [(
-                            axum::http::header::CONTENT_TYPE,
-                            "text/plain; version=0.0.4",
-                        )],
-                        handle.render(),
-                    )
-                }
-            }),
-        );
-    }
-    (public, private)
+/// Serve the gateway routes and Prometheus scrapes on a single listener.
+pub fn router_with_metrics(state: AppState, handle: PrometheusHandle) -> Router {
+    router(state).route("/metrics", get(scrape_metrics).with_state(handle))
+}
+
+async fn scrape_metrics(State(handle): State<PrometheusHandle>) -> impl IntoResponse {
+    handle.run_upkeep();
+    (
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "text/plain; version=0.0.4",
+        )],
+        handle.render(),
+    )
 }

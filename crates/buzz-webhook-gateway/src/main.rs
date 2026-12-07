@@ -13,6 +13,7 @@ use buzz_webhook_gateway::{
     store::Store,
     AppState,
 };
+use std::future::IntoFuture;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
@@ -119,12 +120,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             signer,
         )?))
     };
-    let (public, private) = router_with_metrics(
+    let app = router_with_metrics(
         AppState {
             store,
             user_management,
             secrets,
-            relay_pubkeys: Arc::new(c.relay_pubkeys.clone()),
             intake: IntakeLimits {
                 max_body_bytes: c.max_body_bytes,
                 timestamp_tolerance_seconds: c.timestamp_tolerance_seconds,
@@ -134,34 +134,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             accepting: accepting.clone(),
             public_scheme: c.public_scheme,
         },
-        Some(metrics_handle),
+        metrics_handle,
     );
-    let public_listener = tokio::net::TcpListener::bind(c.listen_addr).await?;
-    let private_listener = tokio::net::TcpListener::bind(c.private_addr).await?;
-    let (ptx, prx) = tokio::sync::watch::channel(false);
-    let (htx, hrx) = tokio::sync::watch::channel(false);
-    let p = tokio::spawn(async move {
-        axum::serve(public_listener, public)
-            .with_graceful_shutdown(async move {
-                let mut rx = prx;
-                let _ = rx.changed().await;
-            })
-            .await
+    let listener = tokio::net::TcpListener::bind(c.listen_addr).await?;
+    let (shutdown, draining) = tokio::sync::oneshot::channel();
+    let server = axum::serve(listener, app).with_graceful_shutdown(async move {
+        let _ = draining.await;
     });
-    let h = tokio::spawn(async move {
-        axum::serve(private_listener, private)
-            .with_graceful_shutdown(async move {
-                let mut rx = hrx;
-                let _ = rx.changed().await;
-            })
-            .await
-    });
-    shutdown_signal().await?;
-    accepting.store(false, Ordering::SeqCst);
-    let _ = ptx.send(true);
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(30), p).await;
-    let _ = htx.send(true);
-    let _ = h.await;
+    let mut server = std::pin::pin!(server.into_future());
+    tokio::select! {
+        result = &mut server => result?,
+        signal = shutdown_signal() => {
+            signal?;
+            accepting.store(false, Ordering::SeqCst);
+            let _ = shutdown.send(());
+            match tokio::time::timeout(std::time::Duration::from_secs(30), server).await {
+                Ok(result) => result?,
+                Err(_) => tracing::warn!("gateway requests still draining at shutdown deadline"),
+            }
+        }
+    }
     fanout.abort();
     forwarder.abort();
     reaper.abort();

@@ -8,14 +8,3 @@ spec:
   selector: {{- include "webhook.runtimeLabels" . | nindent 4 }}
   ports:
     - { name: http-intake, port: 8080, targetPort: intake }
----
-apiVersion: v1
-kind: Service
-metadata:
-  name: {{ .Release.Name }}-private
-  labels: {{- include "webhook.runtimeLabels" . | nindent 4 }}
-spec:
-  type: ClusterIP
-  selector: {{- include "webhook.runtimeLabels" . | nindent 4 }}
-  ports:
-    - { name: http-private, port: 8081, targetPort: private }

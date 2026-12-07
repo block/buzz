@@ -281,7 +281,6 @@ mod tests {
             store: store.clone(),
             secrets,
             user_management: None,
-            relay_pubkeys: Arc::new(Vec::new()),
             intake: IntakeLimits {
                 max_body_bytes: 1024,
                 timestamp_tolerance_seconds: 300,
@@ -291,7 +290,7 @@ mod tests {
             accepting: Arc::new(AtomicBool::new(true)),
             public_scheme: crate::config::RelayScheme::Https,
         };
-        let (public, _) = crate::http::router(state);
+        let public = crate::http::router(state);
         Fixture { public, store, id }
     }
 
