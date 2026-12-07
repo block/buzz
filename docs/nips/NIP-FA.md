@@ -298,6 +298,8 @@ for the user and for every agent grant the user authorized. It MUST disconnect
 the user's key and each affected agent key using the
 [NIP-FI issuer-to-relay Admin disconnect API](NIP-FI.md#admin-disconnect-api).
 
+When a lookup succeeds and finds no adapter account for the key, either route may return HTTP 404 with exactly `{"error":"account_not_found","request_id":"…","pubkey":"…"}`. The ID and key must match the request. This response describes the adapter account only. Identity conflicts and dependency failures must return a different error.
+
 A timeout, partial deletion, or response that fails to confirm the requested
 operation requires inspection before another attempt. A deployment without
 an identity provider can skip both operations and complete local cleanup.

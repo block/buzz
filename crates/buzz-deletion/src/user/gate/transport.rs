@@ -87,14 +87,24 @@ impl IdentityGateConfig {
             .context("could not prepare identity request")
     }
 
-    pub(in crate::user) async fn send(&self, request: reqwest::Request) -> Result<Value> {
+    /// None means the provider confirmed that this specific account is absent.
+    pub(in crate::user) async fn send(
+        &self,
+        request: reqwest::Request,
+        id: uuid::Uuid,
+        pubkey: &str,
+    ) -> Result<Option<Value>> {
         let mut response = self
             .client
             .execute(request)
             .await
             .map_err(|_| anyhow::anyhow!("identity request failed; outcome unconfirmed"))?;
+        let status = response.status();
         ensure!(
-            response.status() == reqwest::StatusCode::OK,
+            matches!(
+                status,
+                reqwest::StatusCode::OK | reqwest::StatusCode::NOT_FOUND
+            ),
             "identity service returned HTTP {}",
             response.status().as_u16()
         );
@@ -110,8 +120,16 @@ impl IdentityGateConfig {
             );
             bytes.extend_from_slice(&chunk);
         }
-        serde_json::from_slice(&bytes)
-            .map_err(|_| anyhow::anyhow!("invalid identity JSON response"))
+        let body: Value = serde_json::from_slice(&bytes)
+            .map_err(|_| anyhow::anyhow!("invalid identity JSON response"))?;
+        if status == reqwest::StatusCode::NOT_FOUND {
+            ensure!(
+                body == serde_json::json!({"error":"account_not_found","request_id":id,"pubkey":pubkey}),
+                "unconfirmed identity service 404"
+            );
+            return Ok(None);
+        }
+        Ok(Some(body))
     }
 }
 

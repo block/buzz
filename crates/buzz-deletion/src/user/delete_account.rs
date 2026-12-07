@@ -13,14 +13,14 @@ pub(super) async fn handle(
 ) -> Result<HandlerProgress> {
     let inspection = store.inspect(lease.request_id).await?;
     let request = inspection.request;
+    let inventory = UserDeletionInventory::read(&request)?;
     ensure!(
         options.delete
             && !request.is_user_preview()
             && row.stage == "delete_account"
             && row.request_id == request.id
             && row.target_community_id.is_none()
-            && row.metadata_json["inputs"]
-                == UserDeletionInventory::read(&request)?.inputs(&request.target, None)?,
+            && row.metadata_json["inputs"] == inventory.inputs(&request.target, None)?,
         "finalization differs from approved request"
     );
     // A prior process may have sent a destructive request before losing its
@@ -42,23 +42,30 @@ pub(super) async fn handle(
         .iter()
         .find(|stage| stage.stage == "gate_user")
         .context("missing access block stage")?;
-    let skipped = gate.metadata_json["result"] == super::gate::skipped();
+    let gate_result = &gate.metadata_json["result"];
     ensure!(
-        skipped == options.identity.is_none(),
-        "identity provider configuration changed since the block stage"
+        inventory.skip_account == (*gate_result == super::gate::operator_skip()),
+        "account choice differs from approved request"
     );
-    if let Some(provider) = &options.identity {
-        let endpoint = gate.metadata_json["result"]["provider_endpoint"]
-            .as_str()
-            .context(
-                "inspect the original provider: the block receipt predates endpoint recording",
-            )?;
+    let identity = if inventory.skip_account || *gate_result == super::gate::account_absent() {
+        None
+    } else {
+        ensure!(
+            (*gate_result == super::gate::skipped()) == options.identity.is_none(),
+            "identity provider configuration changed since the block stage"
+        );
+        options.identity.as_ref()
+    };
+    if let Some(provider) = identity {
+        let endpoint = gate_result["provider_endpoint"].as_str().context(
+            "inspect the original provider: the block receipt predates endpoint recording",
+        )?;
         ensure!(
             endpoint == provider.provider_endpoint(),
             "identity provider endpoint changed since the block stage"
         );
     }
-    if !options.cleanup_verified {
+    if !inventory.skip_account && !options.cleanup_verified {
         store
             .start_stage_with_waiting(
                 lease,
@@ -68,7 +75,7 @@ pub(super) async fn handle(
             .await?;
         return Ok(HandlerProgress::Waiting);
     }
-    let result = if let Some(identity) = &options.identity {
+    let result = if let Some(identity) = identity {
         let body = json!({"request_id":request.id,"pubkey":request.target});
         let outbound = identity.prepare_delete_account(&body)?;
         store
@@ -78,12 +85,16 @@ pub(super) async fn handle(
                 Some(json!({"reason":"inspect_account_deletion_outcome"})),
             )
             .await?;
-        let receipt = identity.send(outbound).await?;
-        ensure!(
-            matches_receipt(&receipt, request.id, &request.target),
-            "account deletion unconfirmed; inspect the original account"
-        );
-        json!({"deletion_receipt":{"request_id":request.id,"pubkey":request.target,"account_deleted":true}})
+        match identity.send(outbound, request.id, &request.target).await? {
+            None => super::gate::account_absent(),
+            Some(receipt) => {
+                ensure!(
+                    matches_receipt(&receipt, request.id, &request.target),
+                    "account deletion unconfirmed; inspect the original account"
+                );
+                json!({"deletion_receipt":{"request_id":request.id,"pubkey":request.target,"account_deleted":true}})
+            }
+        }
     } else {
         store
             .start_stage_with_waiting(
@@ -92,14 +103,14 @@ pub(super) async fn handle(
                 Some(json!({"reason":"awaiting_verified_buzz_cleanup"})),
             )
             .await?;
-        super::gate::skipped()
+        gate_result.clone()
     };
     store.save_stage_success(lease, row.id, result).await?;
     Ok(HandlerProgress::Advance)
 }
 
 pub(super) fn confirmed(receipt: &Value, id: uuid::Uuid, target: &str) -> bool {
-    receipt == &super::gate::skipped() || matches_receipt(&receipt["deletion_receipt"], id, target)
+    super::gate::skips_account(receipt) || matches_receipt(&receipt["deletion_receipt"], id, target)
 }
 
 fn matches_receipt(receipt: &Value, id: uuid::Uuid, target: &str) -> bool {

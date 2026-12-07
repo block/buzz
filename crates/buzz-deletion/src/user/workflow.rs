@@ -187,7 +187,7 @@ impl Progress {
                 row.stage == INITIAL_STAGE
                     && row.metadata_json.get("result").is_some_and(|result| {
                         result.get("identity_receipt").is_none()
-                            && *result != super::gate::skipped()
+                            && !super::gate::skips_account(result)
                             && !(request.is_user_preview() && result["skipped"] == true)
                     })
             }),

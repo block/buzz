@@ -44,6 +44,18 @@ pub(super) fn skipped() -> Value {
     json!({"skipped":true,"reason":"no_identity_provider"})
 }
 
+pub(super) fn account_absent() -> Value {
+    json!({"skipped":true,"reason":"account_not_found"})
+}
+
+pub(super) fn operator_skip() -> Value {
+    json!({"skipped":true,"reason":"skip_account"})
+}
+
+pub(super) fn skips_account(result: &Value) -> bool {
+    *result == skipped() || *result == account_absent() || *result == operator_skip()
+}
+
 pub(super) async fn handle(
     store: &EntityDeletionStore,
     lease: &EntityLease,
@@ -60,13 +72,18 @@ pub(super) async fn handle(
             && row.metadata_json["inputs"] == inventory.inputs(&request.target, None)?,
         "identity gate differs from approved request-wide inventory"
     );
+    let local_skip = if inventory.skip_account {
+        operator_skip()
+    } else {
+        skipped()
+    };
     if let Some(saved) = row.metadata_json.get("waiting") {
-        if *saved == skipped() {
+        if *saved == local_skip {
             ensure!(
-                options.identity.is_none(),
+                inventory.skip_account || options.identity.is_none(),
                 "identity provider configuration changed during the block stage"
             );
-            return Ok(store.save_stage_success(lease, row.id, skipped()).await?);
+            return Ok(store.save_stage_success(lease, row.id, local_skip).await?);
         }
         ensure!(
             saved["reason"] != "inspect_block_outcome",
@@ -85,11 +102,15 @@ pub(super) async fn handle(
         row.status == "pending",
         "inspect the previous block outcome before proceeding"
     );
-    let Some(config) = &options.identity else {
+    let Some(config) = options
+        .identity
+        .as_ref()
+        .filter(|_| !inventory.skip_account)
+    else {
         store
-            .start_stage_with_waiting(lease, row.id, Some(skipped()))
+            .start_stage_with_waiting(lease, row.id, Some(local_skip.clone()))
             .await?;
-        store.save_stage_success(lease, row.id, skipped()).await?;
+        store.save_stage_success(lease, row.id, local_skip).await?;
         return Ok(());
     };
     let outbound =
@@ -101,14 +122,13 @@ pub(super) async fn handle(
             Some(json!({"reason":"inspect_block_outcome"})),
         )
         .await?;
-    let revoked = receipt(&config.send(outbound).await?, request.id, &request.target)?;
-    store
-        .save_stage_success(
-            lease,
-            row.id,
-            json!({"identity_receipt":revoked,"provider_endpoint":config.provider_endpoint()}),
-        )
-        .await?;
+    let result = match config.send(outbound, request.id, &request.target).await? {
+        Some(body) => {
+            json!({"identity_receipt":receipt(&body, request.id, &request.target)?,"provider_endpoint":config.provider_endpoint()})
+        }
+        None => account_absent(),
+    };
+    store.save_stage_success(lease, row.id, result).await?;
     Ok(())
 }
 

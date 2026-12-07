@@ -25,6 +25,10 @@ struct Fixture {
 
 impl Fixture {
     async fn new() -> Self {
+        Self::with_skip_account(false).await
+    }
+
+    async fn with_skip_account(skip_account: bool) -> Self {
         let url = std::env::var("BUZZ_TEST_DATABASE_URL")
             .or_else(|_| std::env::var("DATABASE_URL"))
             .unwrap();
@@ -36,7 +40,13 @@ impl Fixture {
         let subject = nostr::Keys::generate().public_key();
         let request = db
             .user_deletion_store()
-            .submit(&subject.to_bech32().unwrap(), "submitter", None)
+            .submit_with_account_option(
+                &subject.to_bech32().unwrap(),
+                "submitter",
+                None,
+                false,
+                skip_account,
+            )
             .await
             .unwrap();
         db.user_deletion_store()
@@ -335,9 +345,23 @@ async fn unconfirmed_revocation_stays_on_the_gate_without_saving_a_receipt() {
 }
 
 async fn at_final_stage() -> Fixture {
+    let f = Fixture::new().await;
+    let mut options = f.options();
+    options.next_step = true;
+    let (result, ()) = tokio::join!(f.run("block", &options), async {
+        let stream = f
+            .accept_post("/adapter/v1/identity/block-access", &f.subject())
+            .await;
+        respond(stream, &receipt(&f.subject())).await;
+    });
+    assert_eq!(result.unwrap(), 0);
+    advance_cleanup_fixture(&f).await;
+    f
+}
+
+async fn advance_cleanup_fixture(f: &Fixture) {
     use crate::user::transition::UserDeletionTransition;
     use buzz_db::entity_deletion::NextStage;
-    let f = Fixture::new().await;
     // Supply completed predecessors to isolate the final stage from unfinished cleanup handlers.
     let lease = f
         .store
@@ -347,7 +371,7 @@ async fn at_final_stage() -> Fixture {
         .unwrap();
     let transitions = UserDeletionTransition::new(&f.store);
     let mut previous = None;
-    for name in ["gate_user", "wait_for_draining", "purge_media"] {
+    for name in ["wait_for_draining", "purge_media"] {
         let NextStage::Stage(row) = transitions.get_next_stage(&lease, previous).await.unwrap()
         else {
             panic!("missing {name}")
@@ -355,15 +379,7 @@ async fn at_final_stage() -> Fixture {
         assert_eq!(row.stage, name);
         f.store.start_stage(&lease, row.id).await.unwrap();
         f.store
-            .save_stage_success(
-                &lease,
-                row.id,
-                if name == "gate_user" {
-                    json!({"identity_receipt":receipt(&f.subject()), "provider_endpoint":f.options().identity.unwrap().provider_endpoint()})
-                } else {
-                    json!({"drained":true})
-                },
-            )
+            .save_stage_success(&lease, row.id, json!({"drained":true}))
             .await
             .unwrap();
         previous = Some(row.id);
@@ -374,7 +390,6 @@ async fn at_final_stage() -> Fixture {
     assert_eq!(row.stage, "delete_account");
     assert_eq!(row.target_community_id, None);
     assert!(f.store.release(&lease).await.unwrap());
-    f
 }
 
 #[tokio::test]
@@ -387,6 +402,9 @@ async fn final_deletion_requires_one_matching_confirmation() {
         "wrong_request",
         "unconfirmed",
         "success",
+        "absent",
+        "route_404",
+        "wrong_404_target",
     ] {
         let f = at_final_stage().await;
         let mut options = f.options();
@@ -405,7 +423,7 @@ async fn final_deletion_requires_one_matching_confirmation() {
             .contains("endpoint changed"));
         other_provider.assert_no_more_http().await;
         options.identity = f.options().identity;
-        options.next_step = case == "success";
+        options.next_step = matches!(case, "success" | "absent");
         let (result, ()) = tokio::join!(f.run("delete", &options), async {
             let stream = f
                 .accept_post("/adapter/v1/identity/delete-account", &f.subject())
@@ -413,6 +431,17 @@ async fn final_deletion_requires_one_matching_confirmation() {
             let mut reply = f.subject();
             reply["account_deleted"] = json!(true);
             match case {
+                "absent" | "route_404" | "wrong_404_target" => {
+                    let mut body = f.subject();
+                    body["error"] = json!("account_not_found");
+                    if case == "wrong_404_target" {
+                        body["pubkey"] = json!("wrong");
+                    }
+                    if case == "route_404" {
+                        body = json!({"error":"not_found"});
+                    }
+                    return respond_with_status(stream, "404 Not Found", &body).await;
+                }
                 "lost" => return drop(stream),
                 "conflict" => return respond_with_status(stream, "409 Conflict", &json!({})).await,
                 "wrong_target" => reply["pubkey"] = json!("wrong"),
@@ -422,9 +451,17 @@ async fn final_deletion_requires_one_matching_confirmation() {
             }
             respond(stream, &reply).await;
         });
-        if case == "success" {
+        if options.next_step {
             assert_eq!(result.unwrap(), 0);
             let saved = f.inspect().await;
+            if case == "absent" {
+                let final_stage = saved
+                    .stage_history
+                    .iter()
+                    .find(|row| row.stage == "delete_account")
+                    .unwrap();
+                assert_eq!(final_stage.metadata_json["result"], super::account_absent());
+            }
             assert!(saved
                 .stage_history
                 .iter()
@@ -519,5 +556,55 @@ fn cleartext_remote_endpoints_require_a_cluster_service_address() {
     ] {
         let config = IdentityGateConfig::new(&format!("http://{host}"), HTTP_TIMEOUT);
         assert_eq!(config.is_ok(), valid, "{host}");
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn operator_skip_and_missing_account_survive_restart_without_a_delete_call() {
+    for skip in [true, false] {
+        let f = Fixture::with_skip_account(skip).await;
+        let mut options = f.options();
+        options.next_step = true;
+        let expected = if skip {
+            assert!(f
+                .db
+                .user_deletion_store()
+                .submit(&f.pubkey, "submitter", None)
+                .await
+                .is_err());
+            assert_eq!(f.run("skip", &options).await.unwrap(), 0);
+            super::operator_skip()
+        } else {
+            let (result, ()) = tokio::join!(f.run("block", &options), async {
+                let stream = f
+                    .accept_post("/adapter/v1/identity/block-access", &f.subject())
+                    .await;
+                let mut body = f.subject();
+                body["error"] = json!("account_not_found");
+                respond_with_status(stream, "404 Not Found", &body).await;
+            });
+            assert_eq!(result.unwrap(), 0);
+            super::account_absent()
+        };
+        let saved = f.inspect().await;
+        assert_eq!(saved.stage_history[0].metadata_json["result"], expected);
+        assert_eq!(saved.stage_history[1].stage, "wait_for_draining");
+        advance_cleanup_fixture(&f).await;
+        if !skip {
+            assert_eq!(f.run("verify", &options).await.unwrap(), 3);
+            options.cleanup_verified = true;
+        }
+        assert_eq!(f.run("resume", &options).await.unwrap(), 0);
+        let saved = f.inspect().await;
+        let final_stage = saved
+            .stage_history
+            .iter()
+            .find(|row| row.stage == "delete_account")
+            .unwrap();
+        assert_eq!(final_stage.metadata_json["result"], expected);
+        assert_eq!(f.run("complete", &options).await.unwrap(), 0);
+        assert_eq!(f.inspect().await.request.status, "completed");
+        f.assert_no_more_http().await;
     }
 }

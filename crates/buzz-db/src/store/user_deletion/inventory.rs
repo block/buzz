@@ -11,6 +11,8 @@ fn invalid(message: &str) -> DbError {
 }
 /// Validated user-deletion inventory, shared by preparation and workflow policy.
 pub struct UserDeletionInventory {
+    /// The operator explicitly excluded external account operations.
+    pub skip_account: bool,
     /// Communities in approved processing order, with their saved attributes.
     pub communities: Vec<(Uuid, Value)>,
 }
@@ -25,7 +27,9 @@ impl UserDeletionInventory {
             .inventory_manifest
             .as_ref()
             .ok_or_else(|| invalid("missing inventory"))?;
-        if value["workflow_version"] != 2 {
+        let skip_account = value["workflow_version"] == 3 && value["skip_account"] == true;
+        if !skip_account && (value["workflow_version"] != 2 || value.get("skip_account").is_some())
+        {
             return Err(invalid("unsupported user deletion workflow version; inspect the saved request before proceeding"));
         }
         let rows = value["communities"]
@@ -54,7 +58,10 @@ impl UserDeletionInventory {
             }
             communities.push((id, row.clone()));
         }
-        Ok(Self { communities })
+        Ok(Self {
+            communities,
+            skip_account,
+        })
     }
 
     /// Build handler inputs for a request-wide or community-scoped stage.
