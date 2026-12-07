@@ -27,6 +27,7 @@ buzz-ws-client = { workspace = true }
 buzz-sdk = { workspace = true }
 cel = { version = "0.16", default-features = false, features = ["json", "regex"] }
 chrono = { workspace = true }
+futures-util = { workspace = true }
 hex = { workspace = true }
 hmac = { workspace = true }
 metrics = { workspace = true }
@@ -49,6 +50,5 @@ uuid = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
-futures-util = { workspace = true }
 tokio-tungstenite = { workspace = true }
 tower = { workspace = true }

@@ -49,7 +49,8 @@ establish individual ownership.
 The signed-in owner can list their configurations in this community with
 `GET /v1/integrations`. It returns `integrations` with `id`, `source_agent`,
 `provider`, and `delivery_url`, plus a `next` UUID or `null`. Pass the UUID as `?after=…` on the next
-request and include it in the signed URL. To delete one, sign an empty-body
+request and include it in the signed URL. Both listing and deletion verify current ownership with the relay.
+To delete one, sign an empty-body
 `POST /v1/integrations/{id}/delete`. The gateway removes the configuration and
 its verification secrets and returns `{"deleted":true}`. A repeat delete returns
 `404`. Previously published messages and relay agent profiles are retained.

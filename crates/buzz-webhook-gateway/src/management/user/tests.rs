@@ -519,6 +519,29 @@ async fn exercise(store: Arc<dyn Store>) {
     let host = "gateway.example.org";
     let list_path = "/v1/integrations";
     let delete_path = format!("{path}/delete");
+    let (status, revoked) = management(first.clone(), &owner, host, "GET", list_path).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(revoked["integrations"], serde_json::json!([]));
+    assert_eq!(
+        management(first.clone(), &owner, host, "POST", &delete_path)
+            .await
+            .0,
+        StatusCode::NOT_FOUND,
+    );
+    assert!(store.integration(id).await.unwrap().is_some());
+    let restored = self::profile(&owner, &agent, "");
+    // An ambiguous relay response is an availability error, never an empty page or a delete.
+    *profile.write().unwrap() = vec![restored.clone(), restored.clone()];
+    for (method, target) in [("GET", list_path), ("POST", delete_path.as_str())] {
+        assert_eq!(
+            management(first.clone(), &owner, host, method, target)
+                .await
+                .0,
+            StatusCode::SERVICE_UNAVAILABLE,
+        );
+    }
+    assert!(store.integration(id).await.unwrap().is_some());
+    *profile.write().unwrap() = vec![restored];
     let (status, list) = management(first.clone(), &owner, host, "GET", list_path).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
@@ -583,10 +606,6 @@ async fn exercise(store: Arc<dyn Store>) {
             .1["integrations"],
         serde_json::json!([])
     );
-    profile
-        .write()
-        .unwrap()
-        .push(super::tests::profile(&owner, &agent, ""));
     assert_eq!(
         send(
             second.clone(),

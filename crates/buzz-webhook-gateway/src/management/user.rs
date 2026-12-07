@@ -23,6 +23,7 @@ use axum::{
 };
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use chrono::{DateTime, Utc};
+use futures_util::{stream, StreamExt, TryStreamExt};
 use nostr::{
     nips::nip98::{verify_auth_header, HttpMethod},
     Event, JsonUtil, PublicKey, Timestamp,
@@ -230,7 +231,6 @@ async fn list(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    const PAGE_SIZE: usize = 100;
     if !body.is_empty() {
         return invalid();
     }
@@ -238,29 +238,62 @@ async fn list(
         Ok(request) => request,
         Err(rejection) => return rejection.into_response(),
     };
-    match state
-        .store
-        .owned_integrations(request.community, request.owner, query.after, PAGE_SIZE + 1)
-        .await
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        list_current(&state, &request, query.after),
+    )
+    .await
     {
-        Ok(mut integrations) => {
-            let more = integrations.len() > PAGE_SIZE;
-            integrations.truncate(PAGE_SIZE);
-            let next = integrations.last().filter(|_| more).map(|entry| entry.id);
-            let integrations: Vec<_> = integrations
-                .into_iter()
-                .map(|entry| {
-                    serde_json::json!({
-                        "id": entry.id,
-                        "source_agent": entry.source_agent,
-                        "provider": entry.provider,
-                        "delivery_url": delivery_url(state.public_scheme, request.community, entry.id),
-                    })
-                })
-                .collect();
-            Json(serde_json::json!({ "integrations": integrations, "next": next })).into_response()
+        Ok(Ok(page)) => Json(page).into_response(),
+        Ok(Err(err)) => err.into_response(),
+        Err(_) => Reject::OwnershipUnavailable.into_response(),
+    }
+}
+
+async fn list_current(
+    state: &AppState,
+    request: &UserRequest<'_>,
+    mut after: Option<Uuid>,
+) -> Result<serde_json::Value, Reject> {
+    const PAGE_SIZE: usize = 100;
+    loop {
+        let mut candidates = state
+            .store
+            .owned_integrations(request.community, request.owner, after, PAGE_SIZE + 1)
+            .await
+            .map_err(Reject::Store)?;
+        let more = candidates.len() > PAGE_SIZE;
+        candidates.truncate(PAGE_SIZE);
+        after = candidates.last().map(|entry| entry.id);
+        let verified = stream::iter(candidates)
+            .map(|entry| async move {
+                match verify_source(request, entry.source_agent).await {
+                    Ok(_) => Ok(Some(entry)),
+                    Err(Reject::NotIntegrationOwner | Reject::InvalidSourceProfile) => Ok(None),
+                    Err(err) => Err(err),
+                }
+            })
+            .buffered(4)
+            .try_filter_map(|entry| async move { Ok(entry) })
+            .try_collect::<Vec<_>>()
+            .await?;
+        // A revoked entry's UUID would disclose its delivery URL even as a cursor.
+        if verified.is_empty() && more {
+            continue;
         }
-        Err(e) => store_error(e),
+        let next = verified.last().filter(|_| more).map(|entry| entry.id);
+        let integrations: Vec<_> = verified
+            .into_iter()
+            .map(|entry| {
+                serde_json::json!({
+                    "id": entry.id,
+                    "source_agent": entry.source_agent,
+                    "provider": entry.provider,
+                    "delivery_url": delivery_url(state.public_scheme, request.community, entry.id),
+                })
+            })
+            .collect();
+        return Ok(serde_json::json!({ "integrations": integrations, "next": next }));
     }
 }
 
@@ -278,6 +311,13 @@ async fn delete(
         Ok(request) => request,
         Err(rejection) => return rejection.into_response(),
     };
+    match verify_bound_source(&state, id, &request).await {
+        Ok(_) => {}
+        Err(Reject::NotIntegrationOwner | Reject::InvalidSourceProfile) => {
+            return Reject::NotFound.into_response();
+        }
+        Err(err) => return err.into_response(),
+    }
     match state
         .store
         .delete_owned_integration(id, request.community, request.owner, request.now)
@@ -381,6 +421,20 @@ async fn verify_source(user: &UserRequest<'_>, agent: PublicKey) -> Result<Verif
     })
 }
 
+async fn verify_bound_source(
+    state: &AppState,
+    id: Uuid,
+    user: &UserRequest<'_>,
+) -> Result<VerifiedOwner, Reject> {
+    let agent = state
+        .store
+        .individual_source_agent(id, user.community)
+        .await
+        .map_err(Reject::Store)?
+        .ok_or(Reject::NotFound)?;
+    verify_source(user, agent).await
+}
+
 /// An owner edit resolves the source agent from the community-scoped binding and
 /// verifies its current profile even when the operation is an idempotent retry.
 struct OwnedEdit<T> {
@@ -406,13 +460,7 @@ impl<T: DeserializeOwned + Send> FromRequest<AppState> for OwnedEdit<T> {
             .await
             .map_err(IntoResponse::into_response)?;
         let body = parse_body(&bytes).map_err(IntoResponse::into_response)?;
-        let agent = state
-            .store
-            .individual_source_agent(id, user.community)
-            .await
-            .map_err(store_error)?
-            .ok_or_else(|| Reject::NotFound.into_response())?;
-        let binding = verify_source(&user, agent)
+        let binding = verify_bound_source(state, id, &user)
             .await
             .map_err(IntoResponse::into_response)?;
         Ok(Self { id, binding, body })
