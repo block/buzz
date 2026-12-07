@@ -1128,11 +1128,14 @@ async fn cas_publish_inner(
     // Fresh bare repositories can inherit Git's environment-dependent
     // `master` symref even when the first push creates `main`. Publish a real
     // branch whenever one exists so HEAD never advertises a phantom branch.
-    let head = resolve_published_head(
-        &refs_after,
-        workspace.head.clone(),
-        &parent_state.parent.head,
-    );
+    let head =
+        super::plugin_store::published_head(repo, &parent_state.parent.head).unwrap_or_else(|| {
+            resolve_published_head(
+                &refs_after,
+                workspace.head.clone(),
+                &parent_state.parent.head,
+            )
+        });
 
     let packs_before = parent_state.parent.packs.len();
     let mut compaction_failure = None;

@@ -44,10 +44,32 @@ const PLUGIN_STORE_DESCRIPTION: &str = "Plugins for this community. Members prop
      pushing a branch and opening a pull request; the community owner approves it by moving \
      the default branch.";
 
+/// The branch holding the store's approved content until its owner picks another.
+const PLUGIN_STORE_DEFAULT_BRANCH: &str = "refs/heads/main";
+
+/// The `HEAD` a push to `repo` publishes when `repo` is the plugin store:
+/// the one it already had. `None` for any other repository.
+///
+/// Other repositories move `HEAD` to a branch that exists. Here the default
+/// branch is the approved content, so it never follows a push: while only
+/// members' submission branches exist it names a branch that is not there
+/// yet, instead of publishing an unapproved plugin as approved. Only the
+/// owner's default-branch setting changes it. `repo` is the name as
+/// requested, with or without `.git`.
+pub(crate) fn published_head(repo: &str, parent_head: &str) -> Option<String> {
+    (repo.strip_suffix(".git").unwrap_or(repo) == PLUGIN_STORE_REPO_ID).then(|| {
+        if parent_head.is_empty() {
+            PLUGIN_STORE_DEFAULT_BRANCH.to_owned()
+        } else {
+            parent_head.to_owned()
+        }
+    })
+}
+
 /// The announcement's `buzz-protect` rule.
 const PLUGIN_STORE_PROTECTION: [&str; 5] = [
     "buzz-protect",
-    "refs/heads/main",
+    PLUGIN_STORE_DEFAULT_BRANCH,
     "push:owner",
     "no-force-push",
     "no-delete",

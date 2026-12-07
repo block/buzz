@@ -111,6 +111,27 @@ fn client_announcements_cannot_claim_the_reserved_name() {
     );
 }
 
+/// A member's first submission to an empty store must not become the default
+/// branch: the default branch is what the owner approved.
+#[test]
+fn a_push_never_moves_the_default_branch() {
+    let head = |repo, parent| published_head(repo, parent);
+    assert_eq!(
+        head("plugin-store", "refs/heads/main").as_deref(),
+        Some("refs/heads/main")
+    );
+    assert_eq!(
+        head("plugin-store.git", "refs/heads/approved").as_deref(),
+        Some("refs/heads/approved")
+    );
+    assert_eq!(
+        head("plugin-store.git", "").as_deref(),
+        Some("refs/heads/main")
+    );
+    // Every other repository keeps following its branches.
+    assert_eq!(head("my-plugin", "refs/heads/main"), None);
+}
+
 #[test]
 fn community_roles_map_to_push_roles() {
     assert_eq!(role_for_community_role("owner"), MemberRole::Owner);
