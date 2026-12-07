@@ -1,4 +1,5 @@
-//! NIP-43 relay membership admin command handler (kinds 9030–9032).
+//! NIP-43 relay membership and Buzz community admin command handler (kinds
+//! 9030–9034).
 //!
 //! These events are processed directly — they mutate the `relay_members` table
 //! and return without being stored as regular Nostr events.
@@ -11,6 +12,7 @@
 //! | 9031 | Remove member   | admin or owner       |
 //! | 9032 | Change role     | owner only           |
 //! | 9033 | Set workspace profile (icon) | admin or owner; on an open relay whose community has no admin/owner row at all, any authenticated sender (see [`may_set_workspace_profile`]) |
+//! | 9034 | Set grant (such as maintainer) | owner for an admin or member target; admin for a member target |
 
 use buzz_db::Scope;
 use std::sync::Arc;
@@ -18,12 +20,13 @@ use std::sync::Arc;
 use nostr::Event;
 use tracing::{info, warn};
 
+use buzz_core::community::CommunityGrant;
 use buzz_core::kind::{
     RELAY_ADMIN_ADD_MEMBER, RELAY_ADMIN_CHANGE_ROLE, RELAY_ADMIN_REMOVE_MEMBER,
-    RELAY_ADMIN_SET_WORKSPACE_PROFILE,
+    RELAY_ADMIN_SET_GRANT, RELAY_ADMIN_SET_WORKSPACE_PROFILE,
 };
 use buzz_core::tenant::TenantContext;
-use buzz_db::relay_members::RemoveResult;
+use buzz_db::relay_members::{GrantResult, RemoveResult};
 
 use crate::handlers::side_effects::{
     auto_join_default_channels, fan_out_nip43_membership_list, publish_nip43_member_added,
@@ -45,6 +48,33 @@ fn extract_p_tag_hex(event: &Event) -> Option<String> {
         }
     }
     None
+}
+
+/// The `["grant", <name>, "true"|"false"]` tag of a kind:9034.
+fn extract_grant_change(event: &Event) -> Result<(CommunityGrant, bool), String> {
+    let mut tags = event
+        .tags
+        .iter()
+        .filter(|tag| tag.as_slice().first().map(String::as_str) == Some("grant"));
+    let (Some(tag), None) = (tags.next(), tags.next()) else {
+        return Err("kind:9034 requires exactly one grant tag".to_string());
+    };
+    match tag.as_slice() {
+        [_, name, value] => {
+            let grant = name.parse::<CommunityGrant>()?;
+            let enabled = match value.as_str() {
+                "true" => true,
+                "false" => false,
+                other => {
+                    return Err(format!(
+                        "invalid grant value: {other} (must be \"true\" or \"false\")"
+                    ))
+                }
+            };
+            Ok((grant, enabled))
+        }
+        _ => Err("grant tag must be [\"grant\", <name>, \"true\"|\"false\"]".to_string()),
+    }
 }
 
 /// Extract the value of the first tag with the given name.
@@ -138,16 +168,20 @@ pub(super) enum RelayAdminError {
     /// Sender is under a durable community ban — `blocked:` / HTTP 403. The
     /// source says whether its own row or its owner's decided it.
     Banned(crate::handlers::auth::BanSource),
-    /// Legacy command rejection — `invalid:` / HTTP 400. This is whatever
-    /// [`execute_relay_admin_command`] returned as a `String`, which is mostly
-    /// validation and authorization but also still includes that function's own
-    /// DB failures. Categorizing those is deliberately out of scope for the ban
-    /// fix, so this arm claims no stronger invariant than "the command body said
-    /// no".
+    /// Legacy command rejection — `invalid:` / HTTP 400. Includes validation,
+    /// authorization and legacy database errors.
     Rejected(String),
     /// Admission could not be decided because the restriction lookup failed —
     /// `error:` / HTTP 500.
     Internal(String),
+    /// Grant persistence failed — `error:` / HTTP 500.
+    GrantWriteFailed,
+}
+
+impl From<String> for RelayAdminError {
+    fn from(reason: String) -> Self {
+        Self::Rejected(reason)
+    }
 }
 
 /// Decide whether a durable restriction state admits a relay-admin command.
@@ -209,9 +243,7 @@ pub(super) async fn handle_relay_admin_event(
         })?;
     admits_relay_admin_command(&restriction)?;
 
-    execute_relay_admin_command(tenant, state, event)
-        .await
-        .map_err(RelayAdminError::Rejected)
+    execute_relay_admin_command(tenant, state, event).await
 }
 
 /// Execute an already-admitted relay admin command.
@@ -223,15 +255,12 @@ pub(super) async fn handle_relay_admin_event(
 /// 4. Enforces the permission matrix.
 /// 5. Applies the change via the DB.
 ///
-/// Returns `Ok(())` on success.  Returns `Err(msg)` — where `msg` is the
-/// legacy rejection reason — on any failure. This body does not distinguish
-/// validation failures from execution DB failures; both surface as `Err(msg)`
-/// and are categorised by the caller as [`RelayAdminError::Rejected`].
+/// String errors retain the legacy rejection response.
 async fn execute_relay_admin_command(
     tenant: &TenantContext,
     state: &Arc<AppState>,
     event: &Event,
-) -> Result<(), String> {
+) -> Result<(), RelayAdminError> {
     let kind = event.kind.as_u16() as u32;
     let sender_hex = event.pubkey.to_hex();
 
@@ -245,10 +274,10 @@ async fn execute_relay_admin_command(
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0);
         if (event_ts - now).abs() > 120 {
-            return Err(format!(
+            return Err(RelayAdminError::Rejected(format!(
                 "event timestamp out of range: created_at={event_ts}, now={now}, delta={}s (max ±120s)",
                 event_ts - now
-            ));
+            )));
         }
     }
 
@@ -282,7 +311,9 @@ async fn execute_relay_admin_command(
             state.config.require_relay_membership,
             community_has_steward,
         ) {
-            return Err("actor not authorized: must be admin or owner".to_string());
+            return Err("actor not authorized: must be admin or owner"
+                .to_string()
+                .into());
         }
         if sender_role != "admin" && sender_role != "owner" {
             // Rosterless-open-relay admit: 9033 writes no audit row and
@@ -320,7 +351,9 @@ async fn execute_relay_admin_command(
         k if k == RELAY_ADMIN_ADD_MEMBER => {
             // Sender must be admin or owner.
             if sender_role != "admin" && sender_role != "owner" {
-                return Err("actor not authorized: must be admin or owner".to_string());
+                return Err("actor not authorized: must be admin or owner"
+                    .to_string()
+                    .into());
             }
 
             // Default role is "member" when no role tag is present.
@@ -328,13 +361,17 @@ async fn execute_relay_admin_command(
 
             // Owners can add admins or members; admins can only add members.
             if role == "owner" {
-                return Err("invalid role: use kind:9032 to promote to owner".to_string());
+                return Err("invalid role: use kind:9032 to promote to owner"
+                    .to_string()
+                    .into());
             }
             if role == "admin" && sender_role != "owner" {
-                return Err("actor not authorized: only owner can grant admin role".to_string());
+                return Err("actor not authorized: only owner can grant admin role"
+                    .to_string()
+                    .into());
             }
             if role != "admin" && role != "member" {
-                return Err(format!("invalid role: {role}"));
+                return Err(format!("invalid role: {role}").into());
             }
 
             // Note: idempotent — if target already exists at any role, this is a
@@ -377,12 +414,14 @@ async fn execute_relay_admin_command(
         k if k == RELAY_ADMIN_REMOVE_MEMBER => {
             // Sender must be admin or owner.
             if sender_role != "admin" && sender_role != "owner" {
-                return Err("actor not authorized: must be admin or owner".to_string());
+                return Err("actor not authorized: must be admin or owner"
+                    .to_string()
+                    .into());
             }
 
             // Cannot remove yourself.
             if target_hex == sender_hex {
-                return Err("cannot remove yourself".to_string());
+                return Err("cannot remove yourself".to_string().into());
             }
 
             // Dispatch removal by sender role:
@@ -417,13 +456,15 @@ async fn execute_relay_admin_command(
             match write.outcome {
                 RemoveResult::Removed => {}
                 RemoveResult::IsOwner => {
-                    return Err("cannot remove the relay owner".to_string());
+                    return Err("cannot remove the relay owner".to_string().into());
                 }
                 RemoveResult::NotFound => {
-                    return Err(format!("member not found: {target_hex}"));
+                    return Err(format!("member not found: {target_hex}").into());
                 }
                 RemoveResult::RoleMismatch => {
-                    return Err("actor not authorized: admins can only remove members".to_string());
+                    return Err("actor not authorized: admins can only remove members"
+                        .to_string()
+                        .into());
                 }
             }
 
@@ -460,12 +501,12 @@ async fn execute_relay_admin_command(
         k if k == RELAY_ADMIN_CHANGE_ROLE => {
             // Only owners may change roles.
             if sender_role != "owner" {
-                return Err("actor not authorized: must be owner".to_string());
+                return Err("actor not authorized: must be owner".to_string().into());
             }
 
             // Cannot change your own role.
             if target_hex == sender_hex {
-                return Err("cannot change your own role".to_string());
+                return Err("cannot change your own role".to_string().into());
             }
 
             let new_role =
@@ -475,10 +516,10 @@ async fn execute_relay_admin_command(
             // Transferring ownership is a high-risk operation that could permanently
             // lock out the current owner. Use RELAY_OWNER_PUBKEY config to change ownership.
             if new_role == "owner" {
-                return Err("cannot set role to owner".to_string());
+                return Err("cannot set role to owner".to_string().into());
             }
             if new_role != "admin" && new_role != "member" {
-                return Err(format!("invalid role: {new_role}"));
+                return Err(format!("invalid role: {new_role}").into());
             }
 
             let write = state
@@ -499,11 +540,11 @@ async fn execute_relay_admin_command(
                     .get_relay_member(Scope::Home(tenant.community()), &target_hex)
                     .await
                     .map_err(|e| format!("database error: {e}"))?;
-                return Err(if exists.is_some() {
+                return Err(RelayAdminError::Rejected(if exists.is_some() {
                     "cannot change the relay owner's role".to_string()
                 } else {
                     format!("member not found: {target_hex}")
-                });
+                }));
             }
 
             info!(
@@ -516,8 +557,59 @@ async fn execute_relay_admin_command(
             fan_out_nip43_membership_list(tenant, state, write.snapshot).await;
         }
 
+        // kind:9034 — Grant or revoke a community grant on an existing member.
+        k if k == RELAY_ADMIN_SET_GRANT => {
+            let (grant, enabled) = extract_grant_change(event)?;
+            if sender_role != "admin" && sender_role != "owner" {
+                return Err("actor not authorized: must be admin or owner"
+                    .to_string()
+                    .into());
+            }
+            let write = state
+                .db
+                .set_relay_member_grant(
+                    tenant.community(),
+                    &sender_hex,
+                    &target_hex,
+                    grant,
+                    enabled,
+                    &state.relay_keypair,
+                )
+                .await
+                .map_err(|error| {
+                    warn!(%error, "failed to set community grant");
+                    RelayAdminError::GrantWriteFailed
+                })?;
+            match write.outcome {
+                GrantResult::Changed | GrantResult::Unchanged => {}
+                GrantResult::ActorNotAllowed => {
+                    return Err("actor not authorized: must be admin or owner"
+                        .to_string()
+                        .into());
+                }
+                GrantResult::NotFound => {
+                    return Err("target is not a member of this community"
+                        .to_string()
+                        .into());
+                }
+                GrantResult::RoleNotAllowed => {
+                    return Err(RelayAdminError::Rejected(
+                        "actor not authorized: cannot change this member's grants".to_string(),
+                    ));
+                }
+            }
+            info!(
+                sender = %sender_hex,
+                target_pubkey = %target_hex,
+                grant = grant.as_str(),
+                enabled,
+                "community grant changed"
+            );
+            fan_out_nip43_membership_list(tenant, state, write.snapshot).await;
+        }
+
         other => {
-            return Err(format!("unexpected relay admin kind: {other}"));
+            return Err(format!("unexpected relay admin kind: {other}").into());
         }
     }
 

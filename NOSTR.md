@@ -258,6 +258,25 @@ with a NIP-OA owner, a NIP-FI agent token, or a stored agent owner joins
 nothing. A membership write that fails leaves no row, so the next admission
 tries that channel again.
 
+### Community maintainers
+
+A community member has one role (`owner`, `admin` or `member`) and any number
+of **grants**. Grants are independent of community and channel roles.
+
+- `maintainer` — identifies a community channel curator. Individual channel
+  operations document when they consult this grant.
+
+Owners and admins appoint them with **kind:9034**, `["p", <member>]` and
+`["grant", "maintainer", "true"|"false"]`. The target must already
+be a member of the community. An owner may change the grants of admins and
+members; an admin only of members; nobody changes an owner's. The relay
+decides the sender's and the target's roles with both roster rows locked, so
+a demotion or removal racing the change either refuses it or waits for it. The kind:13534 roster
+lists each grant as `["grant", <pubkey>, <grant>]` after every `member` tag.
+A relay older than this feature that rebuilds the roster leaves the `grant`
+tags out until the next change. The relay records grant changes in its
+membership table and publishes them in the roster.
+
 ### Group Discovery
 
 The relay emits NIP-29 group state events when channels are created, updated, or membership changes.
@@ -542,6 +561,7 @@ the sender to be authenticated (NIP-42) as the relay owner or an admin.
 | 9031 | Remove member | `["p", "<hex-pubkey>"]`, optional `["role", "member\|admin"]` |
 | 9032 | Change role | `["p", "<hex-pubkey>"]`, `["role", "member\|admin"]` |
 | 9033 | Set workspace profile (icon) | `["icon", "<https-url or data:image/* URL>"]` (empty clears) |
+| 9034 | Set grant | `["p", "<hex-pubkey>"]`, `["grant", "maintainer", "true\|false"]` (see [Community maintainers](#community-maintainers)) |
 
 Example using `nak`:
 

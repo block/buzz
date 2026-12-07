@@ -23,12 +23,21 @@ pub struct RelayMember {
     pub pubkey: String,
     /// Role: `"owner"`, `"admin"`, or `"member"`.
     pub role: String,
+    /// Community grants (such as `"maintainer"`) appointed with kind:9034.
+    pub grants: Vec<String>,
     /// Hex pubkey of who added this member, or `None` for bootstrap entries.
     pub added_by: Option<String>,
     /// When the member was added.
     pub created_at: DateTime<Utc>,
     /// When the record was last updated.
     pub updated_at: DateTime<Utc>,
+}
+
+impl RelayMember {
+    /// The member's community authority: role and grants.
+    pub fn authority(&self) -> buzz_core::community::CommunityAuthority {
+        buzz_core::community::CommunityAuthority::new(Some(&self.role), &self.grants)
+    }
 }
 
 /// Returns `true` if `pubkey` (64-char hex) is a member of `community`.
@@ -104,7 +113,7 @@ pub async fn get_relay_member(
     let mut connection =
         observability::acquire_writer(pool, observability::WriterOperation::Authorization).await?;
     let row = sqlx::query(
-        "SELECT pubkey, role, added_by, created_at, updated_at \
+        "SELECT pubkey, role, grants, added_by, created_at, updated_at \
          FROM relay_members WHERE community_id = $1 AND pubkey = $2",
     )
     .bind(community.as_uuid())
@@ -116,6 +125,7 @@ pub async fn get_relay_member(
         Ok(RelayMember {
             pubkey: r.try_get("pubkey")?,
             role: r.try_get("role")?,
+            grants: r.try_get("grants")?,
             added_by: r.try_get("added_by")?,
             created_at: r.try_get("created_at")?,
             updated_at: r.try_get("updated_at")?,
@@ -142,7 +152,7 @@ async fn list_relay_members_with_operation(
 ) -> Result<Vec<RelayMember>> {
     let mut connection = observability::acquire_writer(pool, operation).await?;
     let rows = sqlx::query(
-        "SELECT pubkey, role, added_by, created_at, updated_at \
+        "SELECT pubkey, role, grants, added_by, created_at, updated_at \
          FROM relay_members WHERE community_id = $1 ORDER BY created_at ASC",
     )
     .bind(community.as_uuid())
@@ -154,6 +164,7 @@ async fn list_relay_members_with_operation(
             Ok(RelayMember {
                 pubkey: r.try_get("pubkey")?,
                 role: r.try_get("role")?,
+                grants: r.try_get("grants")?,
                 added_by: r.try_get("added_by")?,
                 created_at: r.try_get("created_at")?,
                 updated_at: r.try_get("updated_at")?,
@@ -476,6 +487,114 @@ pub async fn update_relay_member_role(
         .await?;
     }
     commit_membership_write(tx, updated, updated, relay_keypair).await
+}
+
+/// The outcome of [`set_relay_member_grant`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GrantResult {
+    /// The grant was added or removed.
+    Changed,
+    /// The member already had the requested state.
+    Unchanged,
+    /// `pubkey` is not a member of the community.
+    NotFound,
+    /// The member's role is not one the actor may change grants for.
+    RoleNotAllowed,
+    /// The actor has no grant authority, or is banned in the community.
+    ActorNotAllowed,
+}
+
+/// The member roles whose grants a member with `actor_role` may change: an
+/// owner changes admins' and members', an admin only members'. Nobody changes
+/// an owner's.
+fn grant_target_roles(actor_role: Option<&str>) -> &'static [&'static str] {
+    match actor_role {
+        Some("owner") => &["admin", "member"],
+        Some("admin") => &["member"],
+        _ => &[],
+    }
+}
+
+/// `actor` (hex pubkey) grants (`enabled`) or revokes `grant` for `pubkey`,
+/// an existing member of `community`.
+///
+/// Both roster rows are locked in pubkey order, and the actor's right to
+/// change the target's grants is decided from the locked roles, so a
+/// concurrent demotion, removal or promotion of either is seen or waits.
+pub async fn set_relay_member_grant(
+    pool: &PgPool,
+    community: CommunityId,
+    actor: &str,
+    pubkey: &str,
+    grant: buzz_core::community::CommunityGrant,
+    enabled: bool,
+    relay_keypair: &nostr::Keys,
+) -> Result<MembershipWrite<GrantResult>> {
+    let mut tx = crate::begin_community_write_transaction(
+        pool,
+        community,
+        observability::WriterOperation::Authorization,
+    )
+    .await?;
+    crate::relay_invite::lock_admission(tx.conn(), community).await?;
+    let rows = sqlx::query(
+        "SELECT pubkey, role, grants FROM relay_members \
+         WHERE community_id = $1 AND pubkey = ANY($2) ORDER BY pubkey FOR UPDATE",
+    )
+    .bind(community.as_uuid())
+    .bind(vec![actor.to_owned(), pubkey.to_owned()])
+    .fetch_all(tx.conn())
+    .await?;
+    let mut actor_role = None;
+    let mut target = None;
+    for row in rows {
+        let row_pubkey: String = row.try_get("pubkey")?;
+        let role: String = row.try_get("role")?;
+        if row_pubkey == actor {
+            actor_role = Some(role.clone());
+        }
+        if row_pubkey == pubkey {
+            target = Some((role, row.try_get::<Vec<String>, _>("grants")?));
+        }
+    }
+    let target_roles = grant_target_roles(actor_role.as_deref());
+    if target_roles.is_empty() {
+        return commit_membership_write(tx, GrantResult::ActorNotAllowed, false, relay_keypair)
+            .await;
+    }
+    let actor_pubkey = hex::decode(actor)
+        .map_err(|_| DbError::InvalidData("invalid grant actor pubkey".to_string()))?;
+    if crate::moderation::restriction_state_on(tx.conn(), community, &actor_pubkey)
+        .await?
+        .banned
+    {
+        return commit_membership_write(tx, GrantResult::ActorNotAllowed, false, relay_keypair)
+            .await;
+    }
+    let Some((role, grants)) = target else {
+        return commit_membership_write(tx, GrantResult::NotFound, false, relay_keypair).await;
+    };
+    if !target_roles.contains(&role.as_str()) {
+        return commit_membership_write(tx, GrantResult::RoleNotAllowed, false, relay_keypair)
+            .await;
+    }
+    if grants.iter().any(|g| g == grant.as_str()) == enabled {
+        return commit_membership_write(tx, GrantResult::Unchanged, false, relay_keypair).await;
+    }
+    let sql = if enabled {
+        "UPDATE relay_members SET grants = array_append(grants, $3), updated_at = now() \
+         WHERE community_id = $1 AND pubkey = $2"
+    } else {
+        "UPDATE relay_members SET grants = array_remove(grants, $3), updated_at = now() \
+         WHERE community_id = $1 AND pubkey = $2"
+    };
+    sqlx::query(sql)
+        .bind(community.as_uuid())
+        .bind(pubkey)
+        .bind(grant.as_str())
+        .execute(tx.conn())
+        .await?;
+    commit_membership_write(tx, GrantResult::Changed, true, relay_keypair).await
 }
 
 /// Ensures the configured owner pubkey holds the `"owner"` role *in
@@ -976,7 +1095,7 @@ pub async fn transfer_ownership(
 
     // 6. Demote all other owners to member (not admin), revoking their invites.
     let demoted: Vec<String> = sqlx::query_scalar(
-        "UPDATE relay_members SET role = 'member', updated_at = now() \
+        "UPDATE relay_members SET role = 'member', grants = '{}', updated_at = now() \
          WHERE community_id = $1 AND role = 'owner' AND pubkey <> $2 RETURNING pubkey",
     )
     .bind(community.as_uuid())
@@ -1145,7 +1264,7 @@ pub(crate) async fn write_nip43_membership_snapshot(
     .await?;
 
     let rows = sqlx::query(
-        "SELECT pubkey, role FROM relay_members \
+        "SELECT pubkey, role, grants FROM relay_members \
          WHERE community_id = $1 ORDER BY created_at ASC",
     )
     .bind(community_id.as_uuid())
@@ -1177,6 +1296,19 @@ pub(crate) async fn write_nip43_membership_snapshot(
             Tag::parse(["member", &pubkey, &role])
                 .map_err(|e| DbError::InvalidData(format!("failed to build member tag: {e}")))?,
         );
+    }
+    // Grant tags follow every member tag, so a reader that stops at the
+    // first unknown tag still sees the whole roster.
+    for row in &rows {
+        let pubkey: String = row.try_get("pubkey")?;
+        let grants: Vec<String> = row.try_get("grants")?;
+        for grant in buzz_core::community::CommunityGrant::ALL {
+            if grants.iter().any(|g| g == grant.as_str()) {
+                tags.push(Tag::parse(["grant", &pubkey, grant.as_str()]).map_err(|e| {
+                    DbError::InvalidData(format!("failed to build grant tag: {e}"))
+                })?);
+            }
+        }
     }
     let now = Timestamp::now().as_secs();
     let created_at_secs = newest_created_at
@@ -1619,6 +1751,30 @@ impl Db {
         update_relay_member_role(&self.pool, community, pubkey, new_role, relay_keypair).await
     }
 
+    /// `actor` grants or revokes `grant` for an existing member. See
+    /// [`set_relay_member_grant`].
+    #[datastore_span(name = "set_relay_member_grant", system = "postgresql")]
+    pub async fn set_relay_member_grant(
+        &self,
+        community: CommunityId,
+        actor: &str,
+        pubkey: &str,
+        grant: buzz_core::community::CommunityGrant,
+        enabled: bool,
+        relay_keypair: &nostr::Keys,
+    ) -> Result<MembershipWrite<GrantResult>> {
+        set_relay_member_grant(
+            &self.pool,
+            community,
+            actor,
+            pubkey,
+            grant,
+            enabled,
+            relay_keypair,
+        )
+        .await
+    }
+
     /// Ensures the owner pubkey exists with role `"owner"` in `community`. Called at startup.
     ///
     /// Scope: [`Scope::Home`].
@@ -1992,6 +2148,105 @@ mod postgres_tests {
             RemoveResult::Removed
         );
         assert_eq!(acceptances(&pool, community, &admin).await, 0);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn grant_writer_waits_for_invite_admission_before_locking_roster_rows() {
+        let pool = setup_pool().await;
+        let (community, owner) = owned_community(&pool).await;
+        let target = test_pubkey();
+        let keys = nostr::Keys::generate();
+        claim_relay_membership(&pool, community, &target, "member", None, &keys)
+            .await
+            .map(|write| write.outcome)
+            .expect("claim membership");
+
+        let mut admission = pool.begin().await.expect("begin admission");
+        crate::relay_invite::lock_admission(&mut admission, community)
+            .await
+            .expect("hold invite-admission lock");
+
+        let name = format!("grant-admission-{}", Uuid::new_v4().simple());
+        let writer_pool = crate::test_support::named_pool(&name).await;
+        let members = vec![owner.clone(), target.clone()];
+        let writer = tokio::spawn(async move {
+            set_relay_member_grant(
+                &writer_pool,
+                community,
+                &owner,
+                &target,
+                buzz_core::community::CommunityGrant::Maintainer,
+                true,
+                &keys,
+            )
+            .await
+            .map(|write| write.outcome)
+        });
+        crate::test_support::wait_for_lock_wait(&pool, &name).await;
+        let locked: Vec<String> = sqlx::query_scalar(
+            "SELECT pubkey FROM relay_members WHERE community_id = $1 AND pubkey = ANY($2) \
+             FOR UPDATE NOWAIT",
+        )
+        .bind(community.as_uuid())
+        .bind(&members)
+        .fetch_all(&mut *admission)
+        .await
+        .expect("grant writer has not locked either roster row");
+        assert_eq!(locked.len(), members.len());
+        admission.commit().await.expect("release admission");
+
+        assert_eq!(
+            writer
+                .await
+                .expect("join grant writer")
+                .expect("write grant"),
+            GrantResult::Changed
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn grant_writer_rejects_a_banned_admin() {
+        let pool = setup_pool().await;
+        let (community, owner) = owned_community(&pool).await;
+        let admin = test_pubkey();
+        let target = test_pubkey();
+        let keys = nostr::Keys::generate();
+        for (member, role) in [(&admin, "admin"), (&target, "member")] {
+            let _ = add_relay_member(&pool, community, member, role, None, &keys)
+                .await
+                .expect("add member");
+        }
+        crate::moderation::ban_member(
+            &pool,
+            community,
+            &hex::decode(&admin).expect("admin pubkey"),
+            &hex::decode(&owner).expect("owner pubkey"),
+            None,
+            None,
+        )
+        .await
+        .expect("ban admin");
+
+        let write = set_relay_member_grant(
+            &pool,
+            community,
+            &admin,
+            &target,
+            buzz_core::community::CommunityGrant::Maintainer,
+            true,
+            &keys,
+        )
+        .await
+        .expect("decide grant");
+        assert_eq!(write.outcome, GrantResult::ActorNotAllowed);
+        assert!(get_relay_member(&pool, community, &target)
+            .await
+            .expect("read target")
+            .expect("target remains a member")
+            .grants
+            .is_empty());
     }
 
     /// An acceptance inserted concurrently with the removal holds the member
@@ -2637,6 +2892,20 @@ mod postgres_tests {
         .map(|write| write.outcome)
         .expect("add member");
 
+        let keys = nostr::Keys::generate();
+        let grant = set_relay_member_grant(
+            &pool,
+            community,
+            &old_owner,
+            &existing_member,
+            buzz_core::community::CommunityGrant::Maintainer,
+            true,
+            &keys,
+        )
+        .await
+        .expect("grant maintainer");
+        assert_eq!(grant.outcome, GrantResult::Changed);
+
         let result = transfer_ownership(
             &pool,
             community,
@@ -2650,14 +2919,12 @@ mod postgres_tests {
 
         assert!(matches!(result, TransferResult::Transferred { .. }));
 
-        assert_eq!(
-            get_relay_member(&pool, community, &existing_member)
-                .await
-                .expect("get new owner")
-                .expect("exists")
-                .role,
-            "owner"
-        );
+        let new_owner = get_relay_member(&pool, community, &existing_member)
+            .await
+            .expect("read new owner")
+            .expect("new owner remains a member");
+        assert_eq!(new_owner.role, "owner");
+        assert_eq!(new_owner.grants, ["maintainer"]);
         assert_eq!(
             get_relay_member(&pool, community, &old_owner)
                 .await
@@ -2666,6 +2933,21 @@ mod postgres_tests {
                 .role,
             "member"
         );
+
+        let transfer_back =
+            transfer_ownership(&pool, community, &old_owner, &existing_member, &keys)
+                .await
+                .expect("transfer back to the original owner");
+        assert!(matches!(
+            transfer_back.outcome,
+            TransferResult::Transferred { .. }
+        ));
+        let former_owner = get_relay_member(&pool, community, &existing_member)
+            .await
+            .expect("read former owner")
+            .expect("former owner remains a member");
+        assert_eq!(former_owner.role, "member");
+        assert!(former_owner.grants.is_empty());
     }
 
     /// Transfer returns `OwnerConflict` when `expected_owner_pubkey` doesn't

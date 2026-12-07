@@ -393,11 +393,36 @@ fn p0_pool_acquisitions_use_typed_operation_pairs_without_other() {
         .split_once("/// Fetch the full ban/timeout row")
         .expect("restriction state must precede full ban reads")
         .0;
-    assert!(restriction_state.contains("WriterOperation::Authorization"));
-    // The single aggregate row is read on the attributed writer connection,
-    // never directly on the pool.
-    assert!(restriction_state.contains("fetch_one(&mut *connection)"));
+    let (wrapper, query) = restriction_state
+        .split_once("pub(crate) async fn restriction_state_on(")
+        .expect("restriction state must reuse the connection-scoped query");
+    assert!(wrapper.contains("WriterOperation::Authorization"));
+    assert!(wrapper.contains("restriction_state_on(&mut connection, community, pubkey)"));
+    assert!(query.contains("connection: &mut sqlx::PgConnection"));
+    assert!(query.contains("fetch_one(connection)"));
     assert!(!restriction_state.contains("(pool)"));
+
+    let relay_members = include_str!("../src/store/relay_members.rs");
+    let grant_write = relay_members
+        .split_once("pub async fn set_relay_member_grant(")
+        .expect("relay members store must expose the grant write")
+        .1
+        .split_once("/// Ensures the configured owner pubkey")
+        .expect("grant writes must precede owner bootstrap")
+        .0;
+    let admission_lock = grant_write
+        .find("lock_admission(tx.conn(), community).await?")
+        .expect("grant write must hold the admission lock");
+    let restriction_check = grant_write
+        .find("restriction_state_on(tx.conn(), community, &actor_pubkey)")
+        .expect("grant write must reuse the restriction query on its transaction");
+    let grant_update = grant_write
+        .find("UPDATE relay_members SET grants")
+        .expect("grant write must update the grant list");
+    assert!(
+        admission_lock < restriction_check && restriction_check < grant_update,
+        "grant writes must check the restriction after taking the admission lock and before updating grants"
+    );
 
     let community_store = include_str!("../src/store/community.rs");
     let ensure_community = community_store
