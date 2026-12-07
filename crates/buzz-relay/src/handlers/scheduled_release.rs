@@ -1111,28 +1111,29 @@ async fn release_with_clock(
             return Ok(end_unsent(state, &tenant, &schedule, Some("not_permitted"), now).await?);
         }
     }
-    if state.config.require_relay_membership {
-        // Honor owner membership fallback for NIP-FI-admitted sends (where
-        // `due.owner` carries the verified agent owner or linked owner under
-        // NIP-FI) or when `allow_nip_oa_auth` is enabled; issuer-less sends
-        // with `allow_nip_oa_auth` off require direct author membership.
-        let membership_owner = if due.issuer.is_some() || state.config.allow_nip_oa_auth {
-            due_owner_pk
-        } else {
-            None
-        };
-        let decision = crate::api::relay_members::check_relay_membership_authoritative(
-            state,
-            community,
-            &due.author,
-            None,
-            None,
-            membership_owner,
-        )
-        .await?;
-        if decision == crate::api::relay_members::MembershipDecision::Denied {
-            return Ok(end_unsent(state, &tenant, &schedule, Some("not_permitted"), now).await?);
-        }
+    // Always run the authoritative relay-membership check so both the
+    // deployment-wide `require_relay_membership` floor and per-community
+    // `communities.require_relay_membership` (#10170) are enforced at release.
+    // Honor owner membership fallback for NIP-FI-admitted sends (where
+    // `due.owner` carries the verified agent owner or linked owner under
+    // NIP-FI) or when `allow_nip_oa_auth` is enabled; issuer-less sends
+    // with `allow_nip_oa_auth` off require direct author membership.
+    let membership_owner = if due.issuer.is_some() || state.config.allow_nip_oa_auth {
+        due_owner_pk
+    } else {
+        None
+    };
+    let decision = crate::api::relay_members::check_relay_membership_authoritative(
+        state,
+        community,
+        &due.author,
+        None,
+        None,
+        membership_owner,
+    )
+    .await?;
+    if decision == crate::api::relay_members::MembershipDecision::Denied {
+        return Ok(end_unsent(state, &tenant, &schedule, Some("not_permitted"), now).await?);
     }
 
     // Re-check the community's current NIP-FI policy at release time so a send

@@ -489,11 +489,11 @@ the upgrade.
 
 1. Ensure community-deletion skip support for unlisted `community_id` tables
    (PR #10074) is deployed on every deletion executor before applying migration
-   `0115_scheduled_sends.sql`.
+   `0116_scheduled_sends.sql`.
 2. Deploy the PostgreSQL NIP-FI disconnect store release (migration
    `0114_nip_fi_disconnects.sql`) fleet-wide so every pod answering
    `POST /api/nip-fi/disconnect` writes durable records to `nip_fi_disconnects`.
-3. Apply `0115_scheduled_sends.sql` and deploy the NIP-SL relay build to every
+3. Apply `0116_scheduled_sends.sql` and deploy the NIP-SL relay build to every
    pod before enabling either Send Later feature flag.
 4. Enable `buzz.relay.scheduled-sends.accepting` (or `enabled`) per community.
 
