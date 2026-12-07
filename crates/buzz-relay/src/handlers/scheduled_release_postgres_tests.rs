@@ -1304,9 +1304,16 @@ async fn release_page_cap_cursor_deferrals_and_ttl_lock_order() {
 
     // Pass 1 (page_size=2, max_pages=2): hits the page cap before draining
     // past `disabled`'s 4 skipped rows and yields a continuation cursor.
-    let pass1 = release_due_pass_bounded(&runner_state, &move || check_at, None, 2, 2)
-        .await
-        .expect("pass 1");
+    let pass1 = release_due_pass_bounded(
+        &runner_state,
+        &move || check_at,
+        None,
+        2,
+        2,
+        &runner_state.scheduled_release_cancel,
+    )
+    .await
+    .expect("pass 1");
     assert!(
         pass1.next_release_cursor.is_some(),
         "4 disabled rows across 2x2 pages must hit page cap and yield a cursor"
@@ -1325,9 +1332,16 @@ async fn release_page_cap_cursor_deferrals_and_ttl_lock_order() {
             continuation_passes <= 10,
             "cursor continuation must terminate without spinning on skipped rows"
         );
-        let next = release_due_pass_bounded(&runner_state, &move || check_at, Some(cursor), 2, 2)
-            .await
-            .expect("continuation pass");
+        let next = release_due_pass_bounded(
+            &runner_state,
+            &move || check_at,
+            Some(cursor),
+            2,
+            2,
+            &runner_state.scheduled_release_cancel,
+        )
+        .await
+        .expect("continuation pass");
         assert!(!next.had_unclaimed_error);
         next_cursor = next.next_release_cursor;
     }
@@ -1451,4 +1465,117 @@ async fn release_page_cap_cursor_deferrals_and_ttl_lock_order() {
         .expect("release task")
         .expect("release succeeds");
     assert_eq!(outcome(&ttl_b, &addr_ttl).await, sent(&m_ttl));
+
+    // 4. Sparse-work dependency failure: a single due send on a leader with
+    //    broken Redis must NOT reset its failure streak on empty intermediate
+    //    passes while `claimed_until` holds the row; the degraded leader steps
+    //    down and the healthy standby delivers well before `T + RELEASE_WINDOW`.
+    use super::scheduled_release::run_leader_loop_with_clock_and_backoff;
+    use std::sync::atomic::{AtomicI64, Ordering};
+
+    let fail_b = bench().await;
+    fail_b.switches.set(ENABLED_FLAG, true);
+    let due_sparse = fail_b.now + 7200;
+    let m_sparse = note(
+        &fail_b,
+        fail_b.channel,
+        due_sparse,
+        "sparse failover delivery",
+        &[],
+    );
+    let addr_sparse = schedule(&fail_b, &m_sparse).await;
+
+    let lock_key = i64::from_le_bytes(
+        fail_b.f.tenant.community().as_uuid().as_bytes()[..8]
+            .try_into()
+            .expect("8 bytes"),
+    );
+    let virtual_now = Arc::new(AtomicI64::new(due_sparse));
+    let clock: Arc<dyn Fn() -> i64 + Send + Sync> = {
+        let now = Arc::clone(&virtual_now);
+        Arc::new(move || now.load(Ordering::Relaxed))
+    };
+
+    let dead_redis2 =
+        buzz_pubsub::redis_connection("redis://127.0.0.1:1").expect("build dead redis pool");
+    let mut degraded_state = (*fail_b.f.state).clone();
+    degraded_state.scheduled_release_cancel = tokio_util::sync::CancellationToken::new();
+    degraded_state.admission_rate_limiter = Arc::new(RedisRateLimiter::new(dead_redis2));
+    let degraded_state = Arc::new(degraded_state);
+
+    let mut healthy_state = (*fail_b.f.state).clone();
+    healthy_state.scheduled_release_cancel = tokio_util::sync::CancellationToken::new();
+    let healthy_state = Arc::new(healthy_state);
+
+    let degraded = tokio::spawn(run_leader_loop_with_clock_and_backoff(
+        Arc::clone(&degraded_state),
+        lock_key,
+        Duration::from_millis(20),
+        Duration::from_millis(600),
+        Duration::from_millis(20),
+        Arc::clone(&clock),
+    ));
+
+    // Wait until the degraded pod holds the session leader lock.
+    let acquire_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if fail_b
+            .f
+            .state
+            .db
+            .try_lock_session_leader(lock_key)
+            .await
+            .expect("probe lock")
+            .is_none()
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < acquire_deadline,
+            "degraded leader must acquire lock first"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let healthy = tokio::spawn(run_leader_loop_with_clock_and_backoff(
+        Arc::clone(&healthy_state),
+        lock_key,
+        Duration::from_millis(20),
+        Duration::from_millis(25),
+        Duration::from_millis(20),
+        Arc::clone(&clock),
+    ));
+
+    // Advance the virtual clock in +121s steps (each exceeding max 120s
+    // `RETRY_SECS` backoff while staying well inside the 900s window), with
+    // 250ms real pauses (exceeding `failed_pass_pause_with_base(20ms, 4)` <= 160ms)
+    // so every tick triggers one fresh attempt plus empty intermediate passes.
+    let deliver_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while outcome(&fail_b, &addr_sparse).await != sent(&m_sparse) {
+        assert!(
+            tokio::time::Instant::now() < deliver_deadline,
+            "degraded leader must step down on sparse dependency failures so standby delivers; outcome={:?}",
+            outcome(&fail_b, &addr_sparse).await
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let current = virtual_now.load(Ordering::Relaxed);
+        if current + 121 <= due_sparse + RELEASE_WINDOW {
+            virtual_now.store(current + 121, Ordering::Relaxed);
+        }
+    }
+    assert!(
+        virtual_now.load(Ordering::Relaxed) <= due_sparse + RELEASE_WINDOW,
+        "healthy standby must deliver before T + RELEASE_WINDOW"
+    );
+
+    degraded_state.begin_shutdown();
+    healthy_state.begin_shutdown();
+    tokio::time::timeout(Duration::from_secs(2), degraded)
+        .await
+        .expect("degraded loop exits")
+        .expect("degraded task");
+    tokio::time::timeout(Duration::from_secs(2), healthy)
+        .await
+        .expect("healthy loop exits")
+        .expect("healthy task");
 }

@@ -173,11 +173,35 @@ pub(crate) async fn store(
     };
     tx.flush_channel_ttl_refreshes().await.map_err(internal)?;
 
+    // Record `media_publications` BEFORE `mark_schedule_sent_in_transaction`
+    // samples `commit_now` and checks the window: `INSERT ... ON CONFLICT DO
+    // NOTHING` can wait on a concurrent uncommitted insert of the same hash,
+    // and moving it before the window decision prevents a lock wait from
+    // committing `sent` after `not_before + RELEASE_WINDOW`. If mark-sent
+    // returns `WindowExpired`, `AlreadyEnded`, or `Disconnected`, dropping `tx`
+    // rolls this insert back along with the message.
+    let media_mode = state.config.media_read_mode;
+    let pub_hashes = super::media_access::publication_hashes_for_release(tenant, state, message);
+    if media_mode == MediaReadMode::Enforce && !pub_hashes.is_empty() {
+        if let Err(e) =
+            buzz_db::media::record_media_publications_in_transaction(&mut tx, &pub_hashes).await
+        {
+            metrics::counter!(
+                "buzz_media_publication_access_total",
+                "mode" => media_mode.label(),
+                "reason" => "record_error"
+            )
+            .increment(1);
+            return Err(internal(e));
+        }
+    }
+
     // Sample `commit_now` and sign the `sent` status INSIDE
-    // `mark_schedule_sent_in_transaction`, after every blocking lock (message
-    // insert, channel TTL/row lock, NIP-FI shared locks, and schedule row lock)
-    // has been acquired. That ensures lock waits cannot commit past
-    // `not_before + RELEASE_WINDOW` and `status.created_at == ended_at`.
+    // `mark_schedule_sent_in_transaction`, after every blocking write and lock
+    // (message insert, channel TTL/row lock, media publications, NIP-FI shared
+    // locks, and schedule row lock) has been acquired. That ensures lock waits
+    // cannot commit past `not_before + RELEASE_WINDOW` and
+    // `status.created_at == ended_at`.
     match buzz_db::scheduled_send::mark_schedule_sent_in_transaction(
         &mut tx,
         &release.schedule,
@@ -199,23 +223,6 @@ pub(crate) async fn store(
     .map_err(internal)?
     {
         MarkSentOutcome::Sent(sent) => {
-            let media_mode = state.config.media_read_mode;
-            let pub_hashes =
-                super::media_access::publication_hashes_for_release(tenant, state, message);
-            if media_mode == MediaReadMode::Enforce && !pub_hashes.is_empty() {
-                if let Err(e) =
-                    buzz_db::media::record_media_publications_in_transaction(&mut tx, &pub_hashes)
-                        .await
-                {
-                    metrics::counter!(
-                        "buzz_media_publication_access_total",
-                        "mode" => media_mode.label(),
-                        "reason" => "record_error"
-                    )
-                    .increment(1);
-                    return Err(internal(e));
-                }
-            }
             tx.commit().await.map_err(internal)?;
             *release
                 .committed_status
@@ -256,19 +263,28 @@ fn jittered_duration(base: Duration, jitter_unit: f64) -> Duration {
 /// Capped exponential backoff after consecutive failed passes or lock attempts,
 /// jittered down by up to 20% so pods recovering from a shared DB outage do not
 /// retry in lockstep.
-fn failed_pass_pause(consecutive_failures: u32, jitter_unit: f64) -> Duration {
+fn failed_pass_pause_with_base(
+    min_pause: Duration,
+    consecutive_failures: u32,
+    jitter_unit: f64,
+) -> Duration {
     let n = consecutive_failures.max(1);
-    let base = FAILED_PASS_MIN_PAUSE
+    let base = min_pause
         .saturating_mul(1u32 << (n - 1).min(16))
         .min(FAILED_PASS_MAX_PAUSE);
     jittered_duration(base, jitter_unit)
+}
+
+#[cfg(test)]
+fn failed_pass_pause(consecutive_failures: u32, jitter_unit: f64) -> Duration {
+    failed_pass_pause_with_base(FAILED_PASS_MIN_PAUSE, consecutive_failures, jitter_unit)
 }
 
 /// Pause between leader election attempts on standby pods.
 fn follower_pause(base: Duration, consecutive_failures: u32, jitter_unit: f64) -> Duration {
     match consecutive_failures {
         0 => jittered_duration(base, jitter_unit),
-        n => failed_pass_pause(n, jitter_unit),
+        n => failed_pass_pause_with_base(FAILED_PASS_MIN_PAUSE, n, jitter_unit),
     }
 }
 
@@ -327,7 +343,25 @@ pub(crate) async fn run_leader_loop(
     leader_poll: Duration,
     follower_poll: Duration,
 ) {
-    let clock = || chrono::Utc::now().timestamp();
+    run_leader_loop_with_clock_and_backoff(
+        state,
+        lock_key,
+        leader_poll,
+        follower_poll,
+        FAILED_PASS_MIN_PAUSE,
+        Arc::new(|| chrono::Utc::now().timestamp()),
+    )
+    .await;
+}
+
+pub(crate) async fn run_leader_loop_with_clock_and_backoff(
+    state: Arc<AppState>,
+    lock_key: i64,
+    leader_poll: Duration,
+    follower_poll: Duration,
+    failed_min_pause: Duration,
+    clock: Arc<dyn Fn() -> i64 + Send + Sync>,
+) {
     let cancel = state.scheduled_release_cancel.clone();
     let wake = Arc::clone(&state.scheduled_release_wake);
     let mut leader: Option<SessionLeader> = None;
@@ -393,19 +427,31 @@ pub(crate) async fn run_leader_loop(
         if retention {
             disconnect_watermark.reset();
         }
-        match tokio::time::timeout(
-            PASS_WATCHDOG_TIMEOUT,
-            run_pass_with_watermark(
-                &state,
-                &clock,
+        // Spawn the pass on its own task with a child cancellation token so
+        // `PASS_WATCHDOG_TIMEOUT` can stop new pages/releases and drop the
+        // leader lock without aborting an already-committed release mid-audit
+        // or mid-fan-out dispatch.
+        let pass_cancel = cancel.child_token();
+        let pass_state = Arc::clone(&state);
+        let pass_clock = Arc::clone(&clock);
+        let pass_cancel_task = pass_cancel.clone();
+        let pass_cursor = release_cursor.take();
+        let mut pass_watermark = disconnect_watermark;
+        let mut pass_handle = tokio::spawn(async move {
+            let outcome = run_pass_with_watermark(
+                &pass_state,
+                pass_clock.as_ref(),
                 retention,
-                &mut disconnect_watermark,
-                release_cursor.take(),
-            ),
-        )
-        .await
-        {
-            Ok(Ok(outcome)) => {
+                &mut pass_watermark,
+                pass_cursor,
+                &pass_cancel_task,
+            )
+            .await;
+            (outcome, pass_watermark)
+        });
+        match tokio::time::timeout(PASS_WATCHDOG_TIMEOUT, &mut pass_handle).await {
+            Ok(Ok((Ok(outcome), wm))) => {
+                disconnect_watermark = wm;
                 if let Some(succeeded) = outcome.retention_succeeded {
                     let delay = if succeeded {
                         RETENTION_EVERY
@@ -432,10 +478,20 @@ pub(crate) async fn run_leader_loop(
                         stepped_down = true;
                         follower_poll
                     } else {
-                        failed_pass_pause(consecutive_failures, rand::random::<f64>())
+                        failed_pass_pause_with_base(
+                            failed_min_pause,
+                            consecutive_failures,
+                            rand::random::<f64>(),
+                        )
                     }
                 } else {
-                    consecutive_failures = 0;
+                    // Only clear a dependency-failure streak after a pass that
+                    // actually succeeded on a release or checked dependencies
+                    // cleanly; empty passes while a deferred row is still
+                    // claimed must not reset the streak to 0.
+                    if outcome.had_healthy_release {
+                        consecutive_failures = 0;
+                    }
                     if let Some(next_cursor) = outcome.next_release_cursor {
                         release_cursor = Some(next_cursor);
                         continue;
@@ -454,7 +510,8 @@ pub(crate) async fn run_leader_loop(
                     }
                 }
             }
-            Ok(Err(e)) => {
+            Ok(Ok((Err(e), wm))) => {
+                disconnect_watermark = wm;
                 consecutive_failures = consecutive_failures.saturating_add(1);
                 error!(consecutive_failures, "scheduled send pass failed: {e}");
                 if consecutive_failures >= FAILED_PASS_STEP_DOWN_THRESHOLD {
@@ -470,11 +527,31 @@ pub(crate) async fn run_leader_loop(
                         break;
                     }
                 } else {
-                    let pause = failed_pass_pause(consecutive_failures, rand::random::<f64>());
+                    let pause = failed_pass_pause_with_base(
+                        failed_min_pause,
+                        consecutive_failures,
+                        rand::random::<f64>(),
+                    );
                     wait_or_wake(pause, &wake, &cancel).await;
                 }
             }
+            Ok(Err(join_err)) => {
+                disconnect_watermark = DisconnectSweepWatermark::default();
+                if leader.take().is_some() {
+                    record_leader_gauge(false);
+                    error!("scheduled send pass task terminated abnormally: {join_err}");
+                }
+                consecutive_failures = 0;
+                if sleep_or_cancel(follower_poll, &cancel).await {
+                    break;
+                }
+            }
             Err(_elapsed) => {
+                // Cancel the pass token so no new pages or releases begin,
+                // resign leadership immediately, and detach `pass_handle` so
+                // any already-committed release finishes post-commit dispatch.
+                pass_cancel.cancel();
+                disconnect_watermark = DisconnectSweepWatermark::default();
                 if leader.take().is_some() {
                     record_leader_gauge(false);
                     error!(
@@ -500,6 +577,10 @@ pub(crate) struct PassOutcome {
     /// Whether a pod/dependency failure occurred on this pass (counts toward
     /// leader step-down).
     pub(crate) had_unclaimed_error: bool,
+    /// Whether at least one release in this pass passed dependency checks
+    /// (completed or returned a non-dependency rate-limit decision from Redis),
+    /// justifying resetting a prior dependency-failure streak.
+    pub(crate) had_healthy_release: bool,
     /// When the bounded due-schedule pass hit `MAX_RELEASE_PAGES_PER_PASS`,
     /// carries the last seen row so the next loop iteration checks `is_live()`
     /// and resumes strictly after it (preventing disabled-community rows from
@@ -568,7 +649,15 @@ pub(crate) async fn run_pass(
     retention: bool,
 ) -> Result<PassOutcome, DbError> {
     let mut watermark = DisconnectSweepWatermark::default();
-    run_pass_with_watermark(state, clock, retention, &mut watermark, None).await
+    run_pass_with_watermark(
+        state,
+        clock,
+        retention,
+        &mut watermark,
+        None,
+        &state.scheduled_release_cancel,
+    )
+    .await
 }
 
 pub(crate) async fn run_pass_with_watermark(
@@ -577,14 +666,16 @@ pub(crate) async fn run_pass_with_watermark(
     retention: bool,
     disconnect_watermark: &mut DisconnectSweepWatermark,
     release_after: Option<DueSchedule>,
+    cancel: &CancellationToken,
 ) -> Result<PassOutcome, DbError> {
     // Cancel pending sends fenced by durable NIP-FI disconnect records first
     // (one community per admitted transaction) so their cancellation statuses
     // publish in the same tick ahead of due releases. Isolated from release
     // cadence: the sweep is an accelerator, and release-time checks still
     // enforce the durable disconnect fence even if a sweep query fails.
-    if state.config.nip_fi.mode.evaluates() && !state.scheduled_release_cancel.is_cancelled() {
-        if let Err(e) = cancel_disconnected_pass(state, clock(), disconnect_watermark).await {
+    if state.config.nip_fi.mode.evaluates() && !cancel.is_cancelled() {
+        if let Err(e) = cancel_disconnected_pass(state, clock(), disconnect_watermark, cancel).await
+        {
             warn!("scheduled send disconnect sweep failed (isolated from release cadence): {e}");
         }
     }
@@ -592,24 +683,25 @@ pub(crate) async fn run_pass_with_watermark(
     // cancellations do not wait behind a large burst of releases. If any
     // releases ran, sweep once more so newly discovered cancellations (e.g.
     // ban or channel deletion found at release) publish on the same tick.
-    let cancel_before_err = publish_cancellations_pass(state, clock()).await?;
-    let release_pass = if state.scheduled_release_cancel.is_cancelled() {
+    let cancel_before_err = publish_cancellations_pass(state, clock(), cancel).await?;
+    let release_pass = if cancel.is_cancelled() {
         ReleasePassResult {
             had_work: false,
             had_unclaimed_error: false,
+            had_healthy_release: false,
             next_release_cursor: None,
         }
     } else {
-        release_due_pass(state, clock, release_after).await?
+        release_due_pass(state, clock, release_after, cancel).await?
     };
     let mut had_unclaimed_error = cancel_before_err || release_pass.had_unclaimed_error;
-    if release_pass.had_work && !state.scheduled_release_cancel.is_cancelled() {
-        match publish_cancellations_pass(state, clock()).await {
+    if release_pass.had_work && !cancel.is_cancelled() {
+        match publish_cancellations_pass(state, clock(), cancel).await {
             Ok(cancel_after_err) => had_unclaimed_error |= cancel_after_err,
             Err(_) => had_unclaimed_error = true,
         }
     }
-    let retention_succeeded = if retention && !state.scheduled_release_cancel.is_cancelled() {
+    let retention_succeeded = if retention && !cancel.is_cancelled() {
         let now = clock();
         if state.config.nip_fi.mode.evaluates() {
             if let Err(e) = state.db.prune_expired_nip_fi_disconnects(1_000).await {
@@ -634,6 +726,7 @@ pub(crate) async fn run_pass_with_watermark(
     };
     Ok(PassOutcome {
         had_unclaimed_error,
+        had_healthy_release: release_pass.had_healthy_release,
         next_release_cursor: release_pass.next_release_cursor,
         retention_succeeded,
     })
@@ -642,6 +735,7 @@ pub(crate) async fn run_pass_with_watermark(
 pub(crate) struct ReleasePassResult {
     pub(crate) had_work: bool,
     pub(crate) had_unclaimed_error: bool,
+    pub(crate) had_healthy_release: bool,
     pub(crate) next_release_cursor: Option<DueSchedule>,
 }
 
@@ -653,7 +747,9 @@ enum ReleaseOutcome {
     /// Deferred for a non-dependency reason (author rate limit, fleet policy
     /// such as `deny_protected`, or per-schedule instruction state) and
     /// `claimed_until` was written; never triggers leader step-down.
-    DeferredNonDependency,
+    /// `dependency_checked` is `true` only when the pod's external dependency
+    /// (e.g. Redis rate limiter) answered cleanly on this attempt.
+    DeferredNonDependency { dependency_checked: bool },
     /// Deferred due to a pod/dependency error (e.g., broken Redis limiter or
     /// transient DB/storage failure) even though `claimed_until` was written.
     /// Counts toward `FAILED_PASS_STEP_DOWN_THRESHOLD` so a pod with a broken
@@ -666,9 +762,12 @@ enum ReleaseOutcome {
 
 fn classify_claimed_deferral(deferral: &ReleaseDeferral) -> ReleaseOutcome {
     match deferral {
-        ReleaseDeferral::RateLimited(_) | ReleaseDeferral::PolicyOrData(_) => {
-            ReleaseOutcome::DeferredNonDependency
-        }
+        ReleaseDeferral::RateLimited(_) => ReleaseOutcome::DeferredNonDependency {
+            dependency_checked: true,
+        },
+        ReleaseDeferral::PolicyOrData(_) => ReleaseOutcome::DeferredNonDependency {
+            dependency_checked: false,
+        },
         ReleaseDeferral::Other(_) => ReleaseOutcome::DeferredDependencyError,
     }
 }
@@ -680,6 +779,16 @@ fn counts_toward_step_down(outcome: ReleaseOutcome) -> bool {
     )
 }
 
+fn proves_dependencies_healthy(outcome: ReleaseOutcome) -> bool {
+    matches!(
+        outcome,
+        ReleaseOutcome::Done
+            | ReleaseOutcome::DeferredNonDependency {
+                dependency_checked: true
+            }
+    )
+}
+
 /// Bounded sweep cancelling pending schedules fenced by durable NIP-FI
 /// disconnect records newer than `watermark.after_recorded()`, one active
 /// community per admitted transaction.
@@ -687,6 +796,7 @@ async fn cancel_disconnected_pass(
     state: &Arc<AppState>,
     now: i64,
     watermark: &mut DisconnectSweepWatermark,
+    cancel: &CancellationToken,
 ) -> Result<(), DbError> {
     const MAX_DISCONNECT_SWEEP_BATCHES: usize = 20;
     let modes = super::scheduled_send::deferred_disconnect_modes(state);
@@ -694,7 +804,7 @@ async fn cancel_disconnected_pass(
     let mut observed_max: Option<(i64, i32)> = None;
     let mut drained = false;
     for _ in 0..MAX_DISCONNECT_SWEEP_BATCHES {
-        if state.scheduled_release_cancel.is_cancelled() {
+        if cancel.is_cancelled() {
             return Ok(());
         }
         let outcome = state
@@ -721,8 +831,17 @@ async fn release_due_pass(
     state: &Arc<AppState>,
     clock: &(dyn Fn() -> i64 + Sync),
     after: Option<DueSchedule>,
+    cancel: &CancellationToken,
 ) -> Result<ReleasePassResult, DbError> {
-    release_due_pass_bounded(state, clock, after, PAGE, MAX_RELEASE_PAGES_PER_PASS).await
+    release_due_pass_bounded(
+        state,
+        clock,
+        after,
+        PAGE,
+        MAX_RELEASE_PAGES_PER_PASS,
+        cancel,
+    )
+    .await
 }
 
 pub(crate) async fn release_due_pass_bounded(
@@ -731,14 +850,17 @@ pub(crate) async fn release_due_pass_bounded(
     mut after: Option<DueSchedule>,
     page_size: i64,
     max_pages: usize,
+    cancel: &CancellationToken,
 ) -> Result<ReleasePassResult, DbError> {
     let mut had_work = false;
     let had_unclaimed_error = AtomicBool::new(false);
+    let had_healthy_release = AtomicBool::new(false);
     for _ in 0..max_pages {
-        if state.scheduled_release_cancel.is_cancelled() {
+        if cancel.is_cancelled() {
             return Ok(ReleasePassResult {
                 had_work,
                 had_unclaimed_error: had_unclaimed_error.load(Ordering::Relaxed),
+                had_healthy_release: had_healthy_release.load(Ordering::Relaxed),
                 next_release_cursor: None,
             });
         }
@@ -750,9 +872,10 @@ pub(crate) async fn release_due_pass_bounded(
             had_work = true;
         }
         let unclaimed_err_ref = &had_unclaimed_error;
+        let healthy_ref = &had_healthy_release;
         futures_util::stream::iter(&page)
             .for_each_concurrent(RELEASE_CONCURRENCY, |due| async move {
-                if state.scheduled_release_cancel.is_cancelled() {
+                if cancel.is_cancelled() {
                     return;
                 }
                 let now = clock();
@@ -761,8 +884,11 @@ pub(crate) async fn release_due_pass_bounded(
                 {
                     return;
                 }
-                if counts_toward_step_down(release_one(state, due, clock).await) {
+                let outcome = release_one(state, due, clock).await;
+                if counts_toward_step_down(outcome) {
                     unclaimed_err_ref.store(true, Ordering::Relaxed);
+                } else if proves_dependencies_healthy(outcome) {
+                    healthy_ref.store(true, Ordering::Relaxed);
                 }
             })
             .await;
@@ -770,6 +896,7 @@ pub(crate) async fn release_due_pass_bounded(
             return Ok(ReleasePassResult {
                 had_work,
                 had_unclaimed_error: had_unclaimed_error.load(Ordering::Relaxed),
+                had_healthy_release: had_healthy_release.load(Ordering::Relaxed),
                 next_release_cursor: None,
             });
         }
@@ -778,6 +905,7 @@ pub(crate) async fn release_due_pass_bounded(
     Ok(ReleasePassResult {
         had_work,
         had_unclaimed_error: had_unclaimed_error.load(Ordering::Relaxed),
+        had_healthy_release: had_healthy_release.load(Ordering::Relaxed),
         next_release_cursor: after,
     })
 }
@@ -785,8 +913,12 @@ pub(crate) async fn release_due_pass_bounded(
 /// Store the status of each schedule the relay cancelled, up to one page.
 /// Uses direct single-tx CAS under the single leader and writes `claimed_until`
 /// only on failure/deferral. Returns whether any backoff claim failed.
-async fn publish_cancellations_pass(state: &Arc<AppState>, now: i64) -> Result<bool, DbError> {
-    if state.config.relay_private_key.is_none() || state.scheduled_release_cancel.is_cancelled() {
+async fn publish_cancellations_pass(
+    state: &Arc<AppState>,
+    now: i64,
+    cancel: &CancellationToken,
+) -> Result<bool, DbError> {
+    if state.config.relay_private_key.is_none() || cancel.is_cancelled() {
         return Ok(false);
     }
     let rows = state.db.schedules_awaiting_status(now, PAGE).await?;
@@ -794,7 +926,7 @@ async fn publish_cancellations_pass(state: &Arc<AppState>, now: i64) -> Result<b
     let claim_err_ref = &had_claim_error;
     futures_util::stream::iter(rows)
         .for_each_concurrent(RELEASE_CONCURRENCY, |cancelled| async move {
-            if state.scheduled_release_cancel.is_cancelled() {
+            if cancel.is_cancelled() {
                 return;
             }
             let schedule = PendingSchedule {
@@ -1530,20 +1662,35 @@ mod tests {
     #[test]
     fn deferral_classification_and_step_down_policy() {
         let rate = classify_claimed_deferral(&ReleaseDeferral::RateLimited(15));
-        assert_eq!(rate, ReleaseOutcome::DeferredNonDependency);
+        assert_eq!(
+            rate,
+            ReleaseOutcome::DeferredNonDependency {
+                dependency_checked: true
+            }
+        );
         assert!(!counts_toward_step_down(rate));
+        assert!(proves_dependencies_healthy(rate));
 
         let policy = classify_claimed_deferral(&ReleaseDeferral::PolicyOrData(
             "nip-fi deny_protected mode active".into(),
         ));
-        assert_eq!(policy, ReleaseOutcome::DeferredNonDependency);
+        assert_eq!(
+            policy,
+            ReleaseOutcome::DeferredNonDependency {
+                dependency_checked: false
+            }
+        );
         assert!(!counts_toward_step_down(policy));
+        assert!(!proves_dependencies_healthy(policy));
 
         let dep = classify_claimed_deferral(&ReleaseDeferral::Other("redis down".into()));
         assert_eq!(dep, ReleaseOutcome::DeferredDependencyError);
         assert!(counts_toward_step_down(dep));
+        assert!(!proves_dependencies_healthy(dep));
 
         assert!(!counts_toward_step_down(ReleaseOutcome::Done));
+        assert!(proves_dependencies_healthy(ReleaseOutcome::Done));
         assert!(counts_toward_step_down(ReleaseOutcome::UnclaimedError));
+        assert!(!proves_dependencies_healthy(ReleaseOutcome::UnclaimedError));
     }
 }

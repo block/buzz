@@ -504,7 +504,8 @@ the upgrade.
   to `false` (or a feature-flag service outage) stops new schedules and pauses
   releases while keeping `nip_fi_disconnects` enforcement and author cancels
   working. Sends whose `[T, T + release_window]` elapses while Send Later is off
-  end as `missed` once Send Later is re-enabled and processes them.
+  are not released and end as `missed` once `T + release_window` has passed
+  (without waiting for Send Later to be re-enabled).
 - **Binary rollback below the NIP-FI Postgres disconnect / NIP-SL floor is NOT
   safe while sends are pending:** processes that do not enforce NIP-FI deferred
   actions MUST NOT run against storage holding pending rows in
