@@ -14,6 +14,23 @@ use crate::{DbError, Result};
 /// tenant row has a full community and channel key.
 pub const HOME_CHANNEL_ID: Uuid = Uuid::nil();
 
+/// A stored `channel_id` as the rest of the code sees it: `None` for a row
+/// with no channel.
+///
+/// Channel-less rows in `events`, `event_mentions` and the moderation tables
+/// store either NULL (older rows) or [`HOME_CHANNEL_ID`]. Both read as `None`,
+/// so callers keep one representation while the stored one changes.
+pub fn channel_from_db(channel_id: Option<Uuid>) -> Option<Uuid> {
+    channel_id.filter(|id| *id != HOME_CHANNEL_ID)
+}
+
+/// SQL that matches a channel-less row on `{column}`: NULL or
+/// [`HOME_CHANNEL_ID`]. For `QueryBuilder` callers; static queries spell the
+/// same test inline.
+pub(crate) fn channel_less_sql(column: &str) -> String {
+    format!("({column} IS NULL OR {column} = '00000000-0000-0000-0000-000000000000'::uuid)")
+}
+
 /// The data a store call touches.
 ///
 /// A store call names one scope, so the caller states which rows it reads or
@@ -313,5 +330,19 @@ mod tests {
     #[test]
     fn home_channel_id_is_the_all_zero_uuid() {
         assert_eq!(HOME_CHANNEL_ID.as_bytes(), &[0u8; 16]);
+    }
+
+    #[test]
+    fn channel_from_db_reads_null_and_home_as_no_channel() {
+        let channel = Uuid::new_v4();
+        assert_eq!(channel_from_db(None), None);
+        assert_eq!(channel_from_db(Some(HOME_CHANNEL_ID)), None);
+        assert_eq!(channel_from_db(Some(channel)), Some(channel));
+    }
+
+    #[test]
+    fn channel_sql_spells_the_home_channel_id() {
+        let home = HOME_CHANNEL_ID.hyphenated().to_string();
+        assert!(channel_less_sql("e.channel_id").contains(&home));
     }
 }

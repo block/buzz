@@ -81,7 +81,7 @@ pub async fn query_due_reminders(
             tags: row.get("tags"),
             content: row.get("content"),
             sig: row.get("sig"),
-            channel_id: row.get("channel_id"),
+            channel_id: crate::channel_from_db(row.get("channel_id")),
         })
         .collect();
 

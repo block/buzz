@@ -70,10 +70,11 @@ pub mod datastore_span;
 mod test_support;
 
 pub use runtime::{
-    migration, replica_fence, ColdStartError, CommunityTx, Db, DbConfig, DbConnectionOutcome,
-    DbConnectionStep, DbPoolRole, DbPoolStats, DbReadinessOutcome, ReadSession, Scope,
-    SessionIdentity, WriteScope, HOME_CHANNEL_ID,
+    channel_from_db, migration, replica_fence, ColdStartError, CommunityTx, Db, DbConfig,
+    DbConnectionOutcome, DbConnectionStep, DbPoolRole, DbPoolStats, DbReadinessOutcome,
+    ReadSession, Scope, SessionIdentity, WriteScope, HOME_CHANNEL_ID,
 };
+pub(crate) use runtime::channel_less_sql;
 
 /// Valid low-cardinality `(pool_role, operation)` pairs for pool-acquisition telemetry.
 pub const DB_POOL_ACQUIRE_VALID_PAIRS: [(&str, &str); 12] =
