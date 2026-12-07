@@ -1,7 +1,7 @@
 image:
   repository: ghcr.io/block/buzz-webhook-gateway
-  # Replace with a published image tag or set image.digest before installation.
-  tag: "REPLACE_WITH_IMAGE_TAG"
+  # Charts published with an image use its tag by default. A digest takes precedence.
+  tag: ""
   digest: ""
   pullSecrets: []
 

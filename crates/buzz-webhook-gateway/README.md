@@ -24,7 +24,9 @@ docker build -f Dockerfile.webhook-gateway -t buzz-webhook-gateway:local .
 scripts/smoke-webhook-gateway-image.sh buzz-webhook-gateway:local
 ```
 
-The Webhook gateway image workflow builds and tests Linux amd64 and arm64 images.
+The Webhook gateway image and chart workflow builds and tests Linux amd64 and arm64 images.
 On relevant pushes to `main`, it publishes them together as
 `ghcr.io/block/buzz-webhook-gateway:sha-<full-commit>`. The workflow summary
 includes the multi-architecture digest for pinning a deployment.
+
+The workflow also publishes a [Helm chart](../../deploy/charts/buzz-webhook-gateway/README.md) configured to use the image from the same commit.

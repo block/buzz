@@ -11,21 +11,20 @@ Create the runtime login first and set `migration.runtimeDatabaseRole` to its na
 
 ## Install
 
-The image workflow publishes Linux amd64/arm64 images on relevant pushes to `main`, tagged `sha-<full-commit>`. Choose an image containing the gateway implementation and its migration, and copy its digest from the image workflow summary. The skeleton image does not support this chart.
+On relevant pushes to `main`, the image workflow publishes a tested Linux amd64/arm64 image tagged `sha-<full-commit>` and a matching chart versioned `<chart-version>-sha.g<full-commit>`. Copy the chart version from the workflow summary. Both the gateway and migration Job use that image by default.
 
 ```sh
 helm upgrade --install webhook oci://ghcr.io/block/buzz/charts/buzz-webhook-gateway \
   --version "$CHART_VERSION" --namespace "$NAMESPACE" \
-  --set-string migration.runtimeDatabaseRole="$RUNTIME_ROLE" \
-  --set-string image.digest="$IMAGE_DIGEST" --wait
+  --set-string migration.runtimeDatabaseRole="$RUNTIME_ROLE" --wait
 ```
 
-The default image tag is a placeholder: supply `image.digest` or a published `image.tag` before installing. Set `image.repository` to use a mirror. Use `extraEnv` for optional gateway settings and `serviceAccountName` to select an existing workload identity.
+To pin the image by digest, set `image.digest` to the multi-architecture digest in the workflow summary. For installations from source or from a `webhook-chart-vX.Y.Z` release, supply `image.digest` or a published `image.tag` for a gateway that supports `--migrate-only` and health probes on port 8080. Set `image.repository` to use a mirror. Use `extraEnv` for optional gateway settings and `serviceAccountName` to select an existing workload identity.
 
 ## Connect
 
 The `<release>` ClusterIP Service serves webhook intake and configured owner management routes on port 8080. Preserve the Host header when routing HTTPS requests. Kubernetes uses the same port for `/_liveness` (startup and liveness) and `/_readiness`. Prometheus can scrape `GET /metrics` on port 8080.
 
-## Chart release
+## Tagged chart releases
 
-Set `version` in `Chart.yaml`, then create a `webhook-chart-vX.Y.Z` tag on the release commit. The chart workflow validates the chart and publishes it to `oci://ghcr.io/block/buzz/charts`. For a manual retry, run the workflow with that tag and version. Chart releases are independent of image releases; select a compatible image explicitly.
+Set `version` in `Chart.yaml`, then create a `webhook-chart-vX.Y.Z` tag on the release commit. The chart workflow validates the chart and publishes it to `oci://ghcr.io/block/buzz/charts`. For a manual retry, run the workflow with that tag and version. These tagged releases require an explicit image selection.

@@ -35,10 +35,10 @@ jobs:
         run: |
           set -euo pipefail
           chart=deploy/charts/buzz-webhook-gateway
-          helm lint "$chart"
-          helm template webhook "$chart" > /tmp/webhook-gateway.yaml
-          helm lint "$chart" --set-string migration.runtimeDatabaseRole=example_runtime
-          helm template webhook "$chart" --set-string migration.runtimeDatabaseRole=example_runtime > /tmp/webhook-gateway-migration.yaml
+          helm lint "$chart" --set-string image.tag=ci
+          helm template webhook "$chart" --set-string image.tag=ci > /tmp/webhook-gateway.yaml
+          helm lint "$chart" --set-string image.tag=ci --set-string migration.runtimeDatabaseRole=example_runtime
+          helm template webhook "$chart" --set-string image.tag=ci --set-string migration.runtimeDatabaseRole=example_runtime > /tmp/webhook-gateway-migration.yaml
           grep -q 'helm.sh/hook: pre-install,pre-upgrade' /tmp/webhook-gateway-migration.yaml
           grep -q -- '--migrate-only' /tmp/webhook-gateway-migration.yaml
   publish:
