@@ -583,8 +583,9 @@ async fn lock_owner_mutation_admission(
 ) -> Result<OwnerMutationAdmission> {
     crate::deletion::lock_community_deletion_shared(tx, community).await?;
     crate::relay_invite::lock_admission(tx, community).await?;
-    // `FOR NO KEY UPDATE` still serializes with archive (`FOR NO KEY UPDATE`),
-    // unarchive and deletion admission (`FOR UPDATE`), but not with the
+    // `FOR NO KEY UPDATE` still serializes with archive and user-deletion
+    // owner removal (`FOR NO KEY UPDATE`), unarchive and deletion admission
+    // (`FOR UPDATE`), but not with the
     // `FOR KEY SHARE` that reference checks take. A membership
     // writer holding a member row or the list lock inserts its kind:13534
     // list into `events` last, so `FOR UPDATE` here would deadlock with it.
