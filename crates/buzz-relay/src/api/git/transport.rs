@@ -749,6 +749,18 @@ pub(super) fn hydrate_error_to_response(owner: &str, repo: &str, err: HydrateErr
         .into_response()
 }
 
+/// Whether `tenant`'s community admits non-members to Git
+/// ([`crate::members_only::for_tenant`]); an unreadable setting is a 503.
+pub(super) async fn community_open(
+    state: &AppState,
+    tenant: &TenantContext,
+) -> Result<bool, Response> {
+    crate::members_only::for_tenant(state, tenant)
+        .await
+        .map(|members_only| !members_only)
+        .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "authorization unavailable").into_response())
+}
+
 /// SEC-005: authorize a repository *read* (ref advertisement, upload-pack).
 ///
 /// The authorization invariant is the authenticated git caller's **current
@@ -1151,13 +1163,14 @@ pub async fn info_refs(
     // SEC-005: channel-membership gate before any manifest load, hydration,
     // or subprocess work. Both services — the receive-pack advertisement
     // leaks the ref list just like the upload-pack one.
+    let open = community_open(&state, &auth.tenant).await?;
     authorize_git_read(
         &state.db,
         auth.tenant.community(),
         &auth.pubkey,
         &params.owner,
         repo_name,
-        !state.config.require_relay_membership,
+        open,
     )
     .await?;
 
@@ -1170,7 +1183,7 @@ pub async fn info_refs(
         auth.tenant.community(),
         &repo,
         &auth.pubkey,
-        !state.config.require_relay_membership,
+        open,
         super::reads::Door::Fetch,
         || super::land::committed_for_read(&state, &auth.tenant, &repo),
     )
@@ -1407,13 +1420,14 @@ pub async fn upload_pack(
     // authorization cannot stand in for POST-time membership — gate this
     // door independently, before body decode work is driven or hydration
     // starts.
+    let open = community_open(&state, &auth.tenant).await?;
     authorize_git_read(
         &state.db,
         auth.tenant.community(),
         &auth.pubkey,
         &params.owner,
         repo_name,
-        !state.config.require_relay_membership,
+        open,
     )
     .await?;
 
@@ -1426,7 +1440,7 @@ pub async fn upload_pack(
         auth.tenant.community(),
         &repo,
         &auth.pubkey,
-        !state.config.require_relay_membership,
+        open,
         super::reads::Door::Fetch,
         || super::land::committed_for_read(state.as_ref(), &auth.tenant, &repo),
     )
@@ -2416,7 +2430,6 @@ async fn finalize_push_inner(
                 &updates,
                 brought.as_deref(),
                 scan,
-                !state.config.require_relay_membership,
                 // A verified assertion admitted the push only in Enforce.
                 ctx.issuer_until.is_some(),
             )

@@ -75,6 +75,8 @@ pub(super) struct Authority {
     pub grant: Option<MemberRole>,
     /// When the authority relied on lapses with no write, if it does.
     pub valid_until: Option<chrono::DateTime<chrono::Utc>>,
+    /// Whether the community admitted non-members when this was read.
+    pub open: bool,
     /// Every way the actor may act, weakest first; the last is the one above.
     routes: Vec<Route>,
 }
@@ -408,7 +410,10 @@ async fn judge(
             .map_err(unavailable)?,
         None => Vec::new(),
     };
-    let routes = routes(&facts, !state.config.require_relay_membership, &grants);
+    let open = !crate::members_only::in_tx(state, tx)
+        .await
+        .map_err(unavailable)?;
+    let routes = routes(&facts, open, &grants);
     let last = routes.last().expect("a direct route").clone();
     Ok(Judged::Held(
         Authority {
@@ -418,6 +423,7 @@ async fn judge(
             facts,
             grant: last.grant,
             valid_until: last.valid_until,
+            open,
             routes,
         },
         held.version,

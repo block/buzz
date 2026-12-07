@@ -1899,7 +1899,6 @@ mod external_infra {
                         &updates,
                         brought.as_deref(),
                         scan,
-                        !self.state.config.require_relay_membership,
                         issuer_until.is_some(),
                     )
                     .await
@@ -4633,6 +4632,165 @@ mod external_infra {
     /// commits only its receipt, the object-store cache one land behind is
     /// advanced, a pointer written outside the land stops writes, and a
     /// re-announcement cannot move the repository to another channel.
+    /// A community closed on its own (#10170), on a deployment that is not,
+    /// admits only its roster to Git: the land reads the community's setting,
+    /// not just the deployment flag. Mutation: judge with
+    /// `!config.require_relay_membership` → the off-roster push lands → RED.
+    #[tokio::test]
+    #[ignore = "requires isolated Postgres, Redis and MinIO"]
+    async fn a_members_only_community_lands_only_its_roster() {
+        use super::super::super::land::Verdict;
+        let f = Fixture::new().await;
+        let community = f.tenant.community();
+        assert!(!f.state.config.require_relay_membership);
+        sqlx::query("UPDATE communities SET require_relay_membership = true WHERE id = $1")
+            .bind(community.as_uuid())
+            .execute(&f.pool)
+            .await
+            .unwrap();
+        // Adopt the seeded pointer, so the land's CAS has a version.
+        let _ = f.snapshot().await;
+        let push_as = async |key: &Keys| {
+            let (push, parent) = super::super::super::hydrate::hydrate_for_write(
+                &f.state.git_store,
+                &f.tenant,
+                &f.owner.public_key().to_hex(),
+                &f.repo,
+                super::super::super::hydrate::HydrationOptions {
+                    pack_cache: &f.state.git_pack_cache,
+                    scratch_dir: f.scratch.path(),
+                    max_pack_bytes: 1024 * 1024,
+                    max_repo_bytes: 2 * 1024 * 1024,
+                },
+            )
+            .await
+            .unwrap();
+            git(
+                push.path(),
+                &["update-ref", "refs/heads/closed", "refs/heads/main"],
+            )
+            .await;
+            f.land_push_as(key, &push, &parent).await
+        };
+        assert!(
+            matches!(push_as(&f.member).await, Verdict::Refused(_)),
+            "a channel admin off the roster lands nothing"
+        );
+        sqlx::query(
+            "INSERT INTO relay_members (community_id, pubkey, role) VALUES ($1,$2,'member')",
+        )
+        .bind(community.as_uuid())
+        .bind(f.member.public_key().to_hex())
+        .execute(&f.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            push_as(&f.member).await,
+            Verdict::Landed,
+            "on the roster, the same push lands"
+        );
+    }
+
+    /// Closing a community is serialized with Git lands. A land holding its
+    /// decision makes the close wait, and finishes under the open setting it
+    /// read; a land that arrives while a close drains waits for it and is
+    /// judged closed. Mutation: drop the close's Git fence → the close
+    /// returns under a held land, and a land judged open lands mid-close → RED.
+    #[tokio::test]
+    #[ignore = "requires isolated Postgres, Redis and MinIO"]
+    async fn closing_a_community_is_serialized_with_its_lands() {
+        use super::super::super::land::Verdict;
+        use buzz_db::community_auth::MembershipPolicyOutcome;
+        let f = Fixture::new().await;
+        let community = f.tenant.community();
+        let _ = f.snapshot().await;
+        sqlx::query(
+            "INSERT INTO relay_members (community_id, pubkey, role) VALUES ($1,$2,'owner')",
+        )
+        .bind(community.as_uuid())
+        .bind(f.owner.public_key().to_hex())
+        .execute(&f.pool)
+        .await
+        .unwrap();
+        let push_as = async |key: &Keys, branch: &str| {
+            let (push, parent) = super::super::super::hydrate::hydrate_for_write(
+                &f.state.git_store,
+                &f.tenant,
+                &f.owner.public_key().to_hex(),
+                &f.repo,
+                super::super::super::hydrate::HydrationOptions {
+                    pack_cache: &f.state.git_pack_cache,
+                    scratch_dir: f.scratch.path(),
+                    max_pack_bytes: 1024 * 1024,
+                    max_repo_bytes: 2 * 1024 * 1024,
+                },
+            )
+            .await
+            .unwrap();
+            git(push.path(), &["update-ref", branch, "refs/heads/main"]).await;
+            f.land_push_as(key, &push, &parent).await
+        };
+        let set = |closed: bool| {
+            f.state.db.set_community_require_relay_membership(
+                Scope::Home(community),
+                f.tenant.host(),
+                closed,
+            )
+        };
+        let applied = |outcome| matches!(outcome, MembershipPolicyOutcome::Applied { .. });
+
+        // A land holding its decision: the close waits for it.
+        let (arrived, release) = crate::nip_fi_test_hooks::git_swap_hook::arm(community);
+        let land = push_as(&f.member, "refs/heads/before-close");
+        let close = async {
+            arrived.await.unwrap();
+            let close = set(true);
+            tokio::pin!(close);
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_secs(3), &mut close)
+                    .await
+                    .is_err(),
+                "the close waits for a land that read the community open"
+            );
+            release.notify_one();
+            close.await.unwrap()
+        };
+        let (landed, closed) = tokio::join!(land, close);
+        assert_eq!(landed, Verdict::Landed, "a land decided open finishes");
+        assert!(applied(closed));
+
+        // A close holding the fence: the next land waits, then reads it closed.
+        assert!(applied(set(false).await.unwrap()));
+        let fence = format!("buzz_git_authority:{}", community.as_uuid());
+        let close = set(true);
+        let land = async {
+            let held = async {
+                while !sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS(SELECT 1 FROM pg_locks WHERE locktype = 'advisory' \
+                     AND granted AND mode = 'ExclusiveLock' AND objsubid = 1 \
+                     AND ((classid::bigint << 32) | objid::bigint) = hashtextextended($1, 0))",
+                )
+                .bind(&fence)
+                .fetch_one(&f.pool)
+                .await
+                .unwrap()
+                {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(1), held)
+                .await
+                .expect("the close holds the Git community fence");
+            push_as(&f.member, "refs/heads/during-close").await
+        };
+        let (closed, refused) = tokio::join!(close, land);
+        assert!(applied(closed.unwrap()));
+        assert!(
+            matches!(refused, Verdict::Refused(_)),
+            "a land behind the close is judged closed: {refused:?}"
+        );
+    }
+
     #[tokio::test]
     #[ignore = "requires isolated Postgres, Redis and MinIO"]
     async fn the_land_decides_records_and_owns_the_commit_point() {

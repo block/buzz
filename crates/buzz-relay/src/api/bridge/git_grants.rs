@@ -38,8 +38,7 @@ pub(super) async fn query(
         return Err(invalid());
     }
     let repo: RepoCoordinate = request.repo.parse().map_err(|_| invalid())?;
-    let open = !state.config.require_relay_membership;
-    let grants = super::governance::read_state(state, tenant, &repo, actor, async |tx| {
+    let grants = super::governance::read_state(state, tenant, &repo, actor, async |tx, open| {
         buzz_db::git_grants::list(tx, &repo, actor.as_bytes(), open)
             .await
             .map_err(|error| match error {

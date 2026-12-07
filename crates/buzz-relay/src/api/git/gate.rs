@@ -165,7 +165,6 @@ pub(super) async fn push(
     updates: &[RefUpdate],
     brought: Option<&[Vec<String>]>,
     scan: gate::Scan,
-    open: bool,
     attested: bool,
 ) -> Result<Decision, axum::response::Response> {
     let legacy = match authority.role {
@@ -179,7 +178,15 @@ pub(super) async fn push(
             .collect()),
     };
     let governed = decide(
-        tx, authority, repo, actor, updates, brought, scan, open, attested,
+        tx,
+        authority,
+        repo,
+        actor,
+        updates,
+        brought,
+        scan,
+        authority.open,
+        attested,
     )
     .await
     .map_err(|e| {

@@ -42,20 +42,30 @@ pub(super) async fn query(
             )
         }
     };
-    let open = !state.config.require_relay_membership;
     let head = match id.repo() {
         Some(repo) => {
-            read_state(state, tenant, repo, actor, async |tx| {
+            read_state(state, tenant, repo, actor, async |tx, open| {
                 let head = buzz_db::governance::read_head(tx, &id, actor.as_bytes(), open);
                 head.await.map_err(denied)
             })
             .await?
         }
-        None => state
-            .db
-            .governance_head(tenant.community(), &id, actor.as_bytes(), open)
-            .await
-            .map_err(denied)?,
+        None => {
+            let open = !crate::members_only::authoritative(state, tenant.community())
+                .await
+                .map_err(|error| {
+                    tracing::error!(%error, "governance read failed");
+                    api_error(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "governance head unavailable",
+                    )
+                })?;
+            state
+                .db
+                .governance_head(tenant.community(), &id, actor.as_bytes(), open)
+                .await
+                .map_err(denied)?
+        }
     };
     Ok(Json(
         json!({"governance_head": 1, "community_id": tenant.community().as_uuid(), "document": id.to_string(), "head": head}),
@@ -73,7 +83,7 @@ pub(super) async fn read_state<T>(
     tenant: &TenantContext,
     repo: &buzz_core::governance::RepoCoordinate,
     actor: &nostr::PublicKey,
-    select: impl AsyncFnOnce(&mut buzz_db::CommunityTx) -> Result<T, (StatusCode, Json<Value>)>,
+    select: impl AsyncFnOnce(&mut buzz_db::CommunityTx, bool) -> Result<T, (StatusCode, Json<Value>)>,
 ) -> Result<T, (StatusCode, Json<Value>)> {
     use crate::api::git::reads;
     let unavailable = |error: &dyn std::fmt::Display| {
@@ -88,7 +98,9 @@ pub(super) async fn read_state<T>(
         .begin_event_write_transaction(buzz_db::WriteScope::Community(tenant.community()))
         .await
         .map_err(|e| unavailable(&e))?;
-    let open = !state.config.require_relay_membership;
+    let open = !crate::members_only::in_tx(state, &mut tx)
+        .await
+        .map_err(|e| unavailable(&e))?;
     let decided = reads::decide_in(&mut tx, repo, actor.as_bytes(), open, None)
         .await
         .map_err(|e| unavailable(&e))?;
@@ -98,7 +110,7 @@ pub(super) async fn read_state<T>(
             "restricted: repository read denied",
         ));
     }
-    let shown = select(&mut tx).await?;
+    let shown = select(&mut tx, open).await?;
     #[cfg(test)]
     crate::nip_fi_test_hooks::after_git_read_picked(tenant.community()).await;
     reads::record_in(&mut tx, repo, actor.as_bytes(), reads::Door::State, None)

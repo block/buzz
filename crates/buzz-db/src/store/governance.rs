@@ -46,7 +46,7 @@ pub struct Prepared {
 // Lock order: community authority, repo row, announcement, admission,
 // channel membership and rows in UUID order, then the community roster rows.
 
-fn community_fence_key(community: CommunityId) -> String {
+pub(crate) fn community_fence_key(community: CommunityId) -> String {
     format!("buzz_git_authority:{}", community.as_uuid())
 }
 

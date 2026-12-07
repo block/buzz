@@ -38,8 +38,8 @@ pub(super) async fn query(
     if filters != [json!({"git_effective":1,"repo":repo.to_string()})] {
         return Err(invalid());
     }
-    let effective = super::governance::read_state(state, tenant, &repo, actor, async |tx| {
-        resolve(state, tx, actor, &repo)
+    let effective = super::governance::read_state(state, tenant, &repo, actor, async |tx, open| {
+        resolve(tx, actor, &repo, open)
             .await
             .map_err(|error| match error {
                 DbError::AccessDenied(_) => {
@@ -61,16 +61,16 @@ pub(super) async fn query(
 /// The policy inputs, in the read's transaction, under the locks a land
 /// takes ([`super::governance::read_state`]).
 async fn resolve(
-    state: &AppState,
     tx: &mut buzz_db::CommunityTx,
     actor: &nostr::PublicKey,
     repo: &RepoCoordinate,
+    open: bool,
 ) -> buzz_db::Result<Value> {
     buzz_db::governance::authorize_read(
         tx,
         &DocumentId::Rules(repo.clone()),
         actor.as_bytes(),
-        !state.config.require_relay_membership,
+        open,
     )
     .await?;
     let channel = buzz_db::governance::repo_channel(tx, repo).await?;

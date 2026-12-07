@@ -46,8 +46,7 @@ pub(super) async fn query(
         return Err(invalid());
     }
     let repo: RepoCoordinate = request.repo.parse().map_err(|_| invalid())?;
-    let open = !state.config.require_relay_membership;
-    let page = super::governance::read_state(state, tenant, &repo, actor, async |tx| {
+    let page = super::governance::read_state(state, tenant, &repo, actor, async |tx, open| {
         let (before, limit) = (request.before, request.limit);
         let page = git_receipts::read_page(tx, &repo, actor.as_bytes(), before, limit, open);
         page.await.map_err(|error| match error {

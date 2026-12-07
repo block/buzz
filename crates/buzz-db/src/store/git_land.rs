@@ -387,6 +387,27 @@ pub async fn channel_closed(tx: &mut CommunityTx, channel: Uuid) -> Result<bool>
     Ok(open != Some(true))
 }
 
+/// Whether the community admits only roster members, read in the caller's
+/// transaction so a Git decision applies the setting it read with its other
+/// authority ([`Db::community_requires_relay_membership`]). An inactive
+/// community fails closed; a missing row stays open.
+///
+/// Holds the community fence shared until commit: closing the community
+/// takes it alone, so a close and a decision that read the community open
+/// are serialized. A caller that needs the fence alone takes it first.
+pub async fn members_only(tx: &mut CommunityTx) -> Result<bool> {
+    let community = tx.community();
+    crate::governance::fence_community_shared(tx, community).await?;
+    Ok(sqlx::query_scalar(
+        "SELECT require_relay_membership OR archived_at IS NOT NULL \
+         OR deleted_at IS NOT NULL OR deletion_state <> 'active' FROM communities WHERE id = $1",
+    )
+    .bind(community.as_uuid())
+    .fetch_optional(tx.conn())
+    .await?
+    .unwrap_or(false))
+}
+
 /// The tags of the repository's current announcement, read in the land.
 pub async fn announcement_tags(
     tx: &mut CommunityTx,

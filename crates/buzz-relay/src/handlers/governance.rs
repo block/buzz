@@ -65,14 +65,12 @@ pub(super) async fn apply(
     buzz_db::governance::fence_authority_write(&mut tx, &command.document)
         .await
         .map_err(db_error)?;
+    let open = !crate::members_only::in_tx(state, &mut tx)
+        .await
+        .map_err(db_error)?;
     let prepared = state
         .db
-        .prepare_governance_command(
-            &mut tx,
-            event,
-            &state.relay_keypair,
-            !state.config.require_relay_membership,
-        )
+        .prepare_governance_command(&mut tx, event, &state.relay_keypair, open)
         .await
         .map_err(db_error)?;
     if !prepared.replay {
@@ -113,13 +111,18 @@ pub(super) async fn grant_command(
         .begin_event_write_transaction(buzz_db::WriteScope::Community(tenant.community()))
         .await
         .map_err(db_error)?;
-    let outcome = buzz_db::git_grants::prepare_command(
-        &mut tx,
-        event,
-        !state.config.require_relay_membership,
-    )
-    .await
-    .map_err(db_error)?;
+    // A community grant holds the fence alone; take it before `open` shares it.
+    if command.scope == buzz_core::governance::GrantScope::Community {
+        buzz_db::governance::fence_community_exclusive(&mut tx, tenant.community())
+            .await
+            .map_err(db_error)?;
+    }
+    let open = !crate::members_only::in_tx(state, &mut tx)
+        .await
+        .map_err(db_error)?;
+    let outcome = buzz_db::git_grants::prepare_command(&mut tx, event, open)
+        .await
+        .map_err(db_error)?;
     match outcome {
         buzz_db::git_grants::GrantOutcome::Granted { replay: true, .. }
         | buzz_db::git_grants::GrantOutcome::Revoked { replay: true, .. } => {
@@ -210,10 +213,12 @@ pub(super) async fn evidence(
         .begin_event_write_transaction(buzz_db::WriteScope::Community(tenant.community()))
         .await
         .map_err(db_error)?;
-    let (evidence, replay) =
-        buzz_db::git_evidence::prepare(&mut tx, event, !state.config.require_relay_membership)
-            .await
-            .map_err(db_error)?;
+    let open = !crate::members_only::in_tx(state, &mut tx)
+        .await
+        .map_err(db_error)?;
+    let (evidence, replay) = buzz_db::git_evidence::prepare(&mut tx, event, open)
+        .await
+        .map_err(db_error)?;
     if replay {
         tx.rollback().await.map_err(db_error)?;
         return Ok(());

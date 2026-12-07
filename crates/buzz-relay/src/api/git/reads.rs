@@ -107,6 +107,9 @@ pub(crate) async fn decide_in(
     if manifest.is_some() && held.is_some() && held.as_deref() != manifest {
         return Ok(Decision::Moved);
     }
+    // The door's `open` is a cached pre-check; the decision rereads the
+    // community's setting under its fence, so a close is serialized with it.
+    let open = open && !git_land::members_only(tx).await?;
     let facts = git_land::key_facts(tx, channel, reader).await?;
     let credited = super::authority::credited(tx, &facts, repo, reader, open).await?;
     Ok(match credited {

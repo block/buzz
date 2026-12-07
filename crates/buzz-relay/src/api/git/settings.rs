@@ -110,7 +110,7 @@ impl DefaultBranchSnapshot {
             tenant.community(),
             &repo,
             reader,
-            !state.config.require_relay_membership,
+            super::transport::community_open(state, tenant).await?,
             super::reads::Door::State,
             || async {
                 let snapshot = Self::load(state, tenant, repo.clone()).await?;
@@ -390,13 +390,14 @@ async fn get_default_branch(
     let path = format!("/git/{owner}/{repo}/default-branch");
     let repo_name = validate_repo_id(&owner, &repo)?;
     let auth = authenticate(&state, &slot, &headers, &path, None).await?;
+    let open = super::transport::community_open(&state, &auth.tenant).await?;
     authorize_git_read(
         &state.db,
         auth.tenant.community(),
         &auth.caller,
         &owner,
         repo_name,
-        !state.config.require_relay_membership,
+        open,
     )
     .await?;
     let repo = super::land::coordinate(&owner, repo_name);
@@ -415,13 +416,14 @@ async fn set_default_branch(
     let repo_name = validate_repo_id(&owner, &repo)?;
     let auth = authenticate(&state, &slot, &headers, &path, Some(&body)).await?;
     // Readers may ask; only the land decides, so every refusal is receipted.
+    let open = super::transport::community_open(&state, &auth.tenant).await?;
     authorize_git_read(
         &state.db,
         auth.tenant.community(),
         &auth.caller,
         &owner,
         repo_name,
-        !state.config.require_relay_membership,
+        open,
     )
     .await?;
     let request: SetDefaultBranch = serde_json::from_slice(&body).map_err(|_| {

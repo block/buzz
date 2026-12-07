@@ -91,6 +91,9 @@
 (*     with no read door yet.                                              *)
 (*   - Nothing here admits or unbans.  Adding authority cannot make an     *)
 (*     accepted push illegal, so the relay does not fence it.              *)
+(*   - Closing a community withdraws Git authority that depended on open   *)
+(*     admission; the relay serializes the close with those decisions, as  *)
+(*     it fences Ban.                                                      *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets
 
