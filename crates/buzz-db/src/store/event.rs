@@ -5056,9 +5056,14 @@ mod postgres_tests {
                 (None, profile.id),
                 (Some(&victim), event.id),
             ];
-            for (as_reader, expected) in readers {
+            // Kindless filters must apply the clause too.
+            let kind_sets = [Some(vec![0, kind as i32]), None];
+            for ((as_reader, expected), kinds) in readers
+                .into_iter()
+                .flat_map(|r| kind_sets.clone().map(|ks| (r, ks)))
+            {
                 let mut q = EventQuery::for_community(community);
-                q.kinds = Some(vec![0, kind as i32]);
+                q.kinds = kinds;
                 q.pubkey = Some(victim.public_key().to_bytes().to_vec());
                 q.until = DateTime::from_timestamp((now - i as u64) as i64, 0);
                 q.reader = as_reader.map(|k| k.public_key().to_bytes().to_vec());
