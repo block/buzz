@@ -52,9 +52,17 @@ async fn indexed_lookup_checks_shared_versions_without_listing_unrelated_uploads
     storage.upload(&hash, ALICE, 1);
     storage.upload(&hash, BOB, 2);
     storage.upload(&"b".repeat(64), BOB, 1);
-    let summary = run_handler(&db, &storage, ALICE, true, &mut Vec::new())
-        .await
-        .unwrap();
+    let summary = run_handler_with_inventory(
+        &db,
+        &storage,
+        ALICE,
+        true,
+        &mut Vec::new(),
+        Inventory::new().await.unwrap(),
+        DiscoveryOptions::default(),
+    )
+    .await
+    .unwrap();
     assert_eq!(summary["selected_files"], 1);
     assert_eq!(summary["kept_files"], 1);
     assert!(storage.deleted.borrow().is_empty());
@@ -66,15 +74,20 @@ async fn indexed_lookup_checks_shared_versions_without_listing_unrelated_uploads
 }
 
 #[tokio::test]
-async fn empty_index_and_relay_candidates_skip_storage() {
-    let db = FakeDb {
-        indexed: Some(Vec::new()),
-        ..Default::default()
-    };
+async fn empty_relay_candidates_without_index_skip_storage_by_default() {
+    let db = FakeDb::default();
     let storage = FakeStorage::default();
-    let summary = run_handler(&db, &storage, ALICE, false, &mut Vec::new())
-        .await
-        .unwrap();
+    let summary = run_handler_with_inventory(
+        &db,
+        &storage,
+        ALICE,
+        false,
+        &mut Vec::new(),
+        Inventory::new().await.unwrap(),
+        DiscoveryOptions::default(),
+    )
+    .await
+    .unwrap();
     assert_eq!(summary["selected_files"], 0);
     assert!(storage.passes.borrow().is_empty());
 }

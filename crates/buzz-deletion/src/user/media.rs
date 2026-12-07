@@ -73,6 +73,13 @@ pub(super) async fn handle_with_storage(
     ids: Option<&RowIds<'_>>,
 ) -> Result<Value> {
     let pubkey = buzz_db::user_deletion::normalize_user_deletion_pubkey(pubkey)?;
+    let full_s3_scan = match std::env::var("BUZZ_MEDIA_FULL_S3_SCAN") {
+        Ok(value) => value
+            .parse::<bool>()
+            .context("BUZZ_MEDIA_FULL_S3_SCAN must be true or false")?,
+        Err(std::env::VarError::NotPresent) => false,
+        Err(error) => return Err(error.into()),
+    };
     let index = match std::env::var("BUZZ_MEDIA_SCAN_DATABASE_URL") {
         Ok(database_url) => Some((
             Db::connect_cold_start(
@@ -97,7 +104,7 @@ pub(super) async fn handle_with_storage(
         delete,
         output,
         Inventory::new().await?,
-        ids,
+        DiscoveryOptions { full_s3_scan, ids },
     )
     .await
 }
@@ -256,9 +263,18 @@ async fn run_handler(
         delete,
         output,
         Inventory::new().await?,
-        None,
+        DiscoveryOptions {
+            full_s3_scan: true,
+            ids: None,
+        },
     )
     .await
+}
+
+#[derive(Default)]
+struct DiscoveryOptions<'a> {
+    full_s3_scan: bool,
+    ids: Option<&'a RowIds<'a>>,
 }
 
 async fn run_handler_with_inventory(
@@ -268,7 +284,7 @@ async fn run_handler_with_inventory(
     delete: bool,
     output: &mut impl Write,
     mut inventory: Inventory,
-    ids: Option<&RowIds<'_>>,
+    options: DiscoveryOptions<'_>,
 ) -> Result<Value> {
     let keys = db.targets(pubkey).await?;
     let keys_set: HashSet<_> = keys.agents.iter().cloned().collect();
@@ -287,7 +303,7 @@ async fn run_handler_with_inventory(
     // Finish discovery before classifying storage-only candidates. Historical
     // upload claims may precede the target's claim in the listing.
     let indexed = db.indexed_candidates(&keys, &mut inventory).await?;
-    if !indexed {
+    if options.full_s3_scan {
         scan_storage(
             media,
             &keys.human,
@@ -320,7 +336,7 @@ async fn run_handler_with_inventory(
     }
     if !inventory.candidates("").await?.is_empty() {
         for namespace in ["_uploads/", "_meta/"] {
-            if indexed {
+            if !options.full_s3_scan {
                 scan_candidate_prefixes(media, &keys.human, &keys_set, &mut inventory, namespace)
                     .await?;
             } else {
@@ -358,7 +374,16 @@ async fn run_handler_with_inventory(
         }
     }
     inventory.require_immutable_versions().await?;
-    let result = report::execute(db, media, &keys, delete, &mut inventory, output, ids).await?;
+    let result = report::execute(
+        db,
+        media,
+        &keys,
+        delete,
+        &mut inventory,
+        output,
+        options.ids,
+    )
+    .await?;
     inventory.close().await?;
     Ok(result)
 }

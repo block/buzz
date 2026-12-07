@@ -355,16 +355,17 @@ where that human currently owns it. A missing profile or a different owner in
 another community does not authorize cleanup there. Ownership rows must remain
 until media and other dependent handlers finish.
 
-Set `BUZZ_MEDIA_SCAN_DATABASE_URL` on the deletion worker to discover candidate
-files from the relay tables and an external PostgreSQL upload index. Grant the
+The worker always queries the relay uploader and audit tables. Set
+`BUZZ_MEDIA_SCAN_DATABASE_URL` to also query an external PostgreSQL upload index. Grant the
 index reader SELECT on `public.scans`, a table or view with text columns
 `bucket`, `community_id`, `uploader_id` (hex public key), and `content_hash`
 (lowercase SHA-256). Index uploader ID and content hash for fast lookups.
 Both preview and deletion filter by `BUZZ_S3_BUCKET`. They check historical
 storage claims for each selected hash, including in removed communities.
 A zero-match result means the configured sources have no known uploads for
-the target. Uploads missing from all three database sources require separate
-reconciliation. Leaving the URL unset uses historical S3 discovery.
+the target. Uploads missing from all configured database sources require separate
+reconciliation. Set `BUZZ_MEDIA_FULL_S3_SCAN=true` to additionally search all historical S3
+upload records for candidates. It defaults to false independently of the index URL.
 
 With historical S3 discovery, candidate hashes come from `media_uploaders`, `media_uploaded` audit entries,
 and storage upload claims. A bounded database query combines candidate discovery
