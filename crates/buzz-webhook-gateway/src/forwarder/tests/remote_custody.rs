@@ -63,7 +63,7 @@ async fn lost_ack_resends_the_journaled_event_with_fresh_admission() {
     let registration = Registration {
         agent: author,
         owner: Keys::generate().public_key(),
-        secret: Some(("fixture".into(), vec![1])),
+        secret: Some(vec![1]),
     };
     let (store, key) = seed_message("localhost", Some(registration), Some(CARD)).await;
     let (custody, relay) = tokio::try_join!(
@@ -217,7 +217,7 @@ async fn custody_refusal_never_falls_back_to_the_local_key() {
     let registration = Registration {
         agent: keys.public_key(),
         owner: Keys::generate().public_key(),
-        secret: Some(("test".into(), vec![1])),
+        secret: Some(vec![1]),
     };
     let (store, key) = seed_message("localhost", Some(registration), None).await;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

@@ -417,8 +417,6 @@ mod tests {
                 integration_id,
                 delivery_id: id.to_owned(),
                 event_type: "pull_request.opened".to_owned(),
-                provider_timestamp: None,
-                headers: serde_json::json!({}),
                 body: body.to_vec(),
                 received_at: t0(),
             })

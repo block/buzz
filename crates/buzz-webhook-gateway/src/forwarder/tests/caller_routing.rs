@@ -22,9 +22,9 @@ mod postgres_tests {
         let pool = sqlx::PgPool::connect(&url).await.unwrap();
         PostgresStore::migrate_scratch(&pool).await.unwrap();
         verify_schema(&pool).await;
-        let store: Arc<dyn Store> = Arc::new(PostgresStore::new(pool.clone()));
+        let store: Arc<dyn Store> = Arc::new(PostgresStore::new(pool));
         exercise(store.clone()).await;
-        super::super::registered_subscriptions::exercise(store, Some(&pool)).await;
+        super::super::registered_subscriptions::exercise(store).await;
     }
 }
 
@@ -39,7 +39,7 @@ async fn exercise(store: Arc<dyn Store>) {
             registration: Some(Registration {
                 agent: agent.public_key(),
                 owner: Keys::generate().public_key(),
-                secret: Some(("test".into(), vec![1])),
+                secret: Some(vec![1]),
             }),
             community_host: "relay.example.org".into(),
             provider: Provider::Github,
@@ -82,8 +82,6 @@ async fn exercise(store: Arc<dyn Store>) {
         integration_id,
         delivery_id: id.into(),
         event_type: "push".into(),
-        provider_timestamp: None,
-        headers: json!({}),
         body: serde_json::to_vec(&payload).unwrap(),
         received_at: t0(),
     };
@@ -210,15 +208,20 @@ async fn verify_schema(pool: &sqlx::PgPool) {
         .await
         .unwrap();
     for ddl in [
+        include_str!("../../../schema/tables/public/webhook_gateway_integrations.sql"),
+        include_str!("../../../schema/tables/public/webhook_gateway_integration_secrets.sql"),
+        include_str!("../../../schema/tables/public/webhook_gateway_applied_operations.sql"),
         include_str!("../../../schema/tables/public/webhook_gateway_deliveries.sql"),
         include_str!("../../../schema/tables/public/webhook_gateway_messages.sql"),
+        include_str!("../../../schema/tables/public/webhook_gateway_message_groups.sql"),
+        include_str!("../../../schema/tables/public/webhook_gateway_user_proofs.sql"),
         include_str!("../../../schema/tables/public/webhook_gateway_agent_bindings.sql"),
     ] {
         sqlx::raw_sql(ddl).execute(&mut *tx).await.unwrap();
     }
     let catalog = "WITH tables AS (
         SELECT c.oid, c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-        WHERE n.nspname = $1 AND c.relname IN ('webhook_gateway_deliveries','webhook_gateway_messages','webhook_gateway_agent_bindings')
+        WHERE n.nspname = $1 AND c.relkind = 'r' AND starts_with(c.relname, 'webhook_gateway_')
     )
     SELECT t.relname || ':' || a.attname || ':' || format_type(a.atttypid,a.atttypmod) || ':' || a.attnotnull
         FROM tables t JOIN pg_attribute a ON a.attrelid = t.oid WHERE a.attnum > 0 AND NOT a.attisdropped

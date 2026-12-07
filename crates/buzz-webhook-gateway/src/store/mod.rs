@@ -61,33 +61,25 @@ pub struct Integration {
     pub provider: Provider,
     pub config: IntegrationConfig,
     pub revision: i64,
-    pub enabled: bool,
     pub disabled_at: Option<DateTime<Utc>>,
-    pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
 
 /// A sealed provider secret. A retired secret keeps verifying deliveries until
-/// `grace_until`, so a provider-side rotation never drops in-flight deliveries.
+/// `expires_at`, so a provider-side rotation never drops in-flight deliveries.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IntegrationSecret {
     pub id: Uuid,
     pub integration_id: Uuid,
-    pub key_id: String,
     pub ciphertext: Vec<u8>,
     pub created_at: DateTime<Utc>,
-    pub retired_at: Option<DateTime<Utc>>,
-    pub grace_until: Option<DateTime<Utc>>,
+    pub expires_at: Option<DateTime<Utc>>,
 }
 
 impl IntegrationSecret {
     /// Whether deliveries signed with this secret are still accepted at `now`.
     pub fn verifies_at(&self, now: DateTime<Utc>) -> bool {
-        match (self.retired_at, self.grace_until) {
-            (None, _) => true,
-            (Some(_), Some(grace_until)) => now < grace_until,
-            (Some(_), None) => false,
-        }
+        self.expires_at.is_none_or(|expires_at| now < expires_at)
     }
 }
 
@@ -96,7 +88,7 @@ impl IntegrationSecret {
 pub struct Registration {
     pub agent: nostr::PublicKey,
     pub owner: nostr::PublicKey,
-    pub secret: Option<(String, Vec<u8>)>,
+    pub secret: Option<Vec<u8>>,
 }
 
 /// The source agent and its individual owner, verified against the current profile.
@@ -124,7 +116,6 @@ pub enum Mutation {
     },
     PutSecret {
         binding: Option<VerifiedOwner>,
-        key_id: String,
         ciphertext: Vec<u8>,
         grace: Duration,
     },
@@ -231,7 +222,6 @@ impl Operation {
 pub struct AppliedOperation {
     pub operation_id: Uuid,
     pub integration_id: Uuid,
-    pub revision: i64,
     pub fingerprint: String,
     pub response: serde_json::Value,
     pub applied_at: DateTime<Utc>,
@@ -305,8 +295,6 @@ pub struct NewDelivery {
     pub integration_id: Uuid,
     pub delivery_id: String,
     pub event_type: String,
-    pub provider_timestamp: Option<DateTime<Utc>>,
-    pub headers: serde_json::Value,
     pub body: Vec<u8>,
     pub received_at: DateTime<Utc>,
 }
@@ -426,11 +414,11 @@ impl IntegrationView {
         secrets: &[IntegrationSecret],
         now: DateTime<Utc>,
     ) -> Self {
-        let has_secret = secrets.iter().any(|s| s.retired_at.is_none());
+        let has_secret = secrets.iter().any(|s| s.expires_at.is_none());
         let rotating_until = secrets
             .iter()
-            .filter(|s| s.retired_at.is_some() && s.verifies_at(now))
-            .filter_map(|s| s.grace_until)
+            .filter_map(|s| s.expires_at)
+            .filter(|expiry| *expiry > now)
             .max();
         Self {
             id: integration.id,
@@ -438,7 +426,7 @@ impl IntegrationView {
             provider: integration.provider,
             config: integration.config.clone(),
             revision: integration.revision,
-            enabled: integration.enabled,
+            enabled: integration.disabled_at.is_none(),
             has_secret,
             rotating_until,
             updated_at: integration.updated_at,
@@ -561,14 +549,11 @@ pub fn transition(
             registration
                 .secret
                 .as_ref()
-                .map(|(key, bytes)| (key, bytes, Duration::zero()))
+                .map(|bytes| (bytes, Duration::zero()))
         }
         Mutation::PutSecret {
-            key_id,
-            ciphertext,
-            grace,
-            ..
-        } => Some((key_id, ciphertext, *grace)),
+            ciphertext, grace, ..
+        } => Some((ciphertext, *grace)),
         _ => None,
     };
     let mut next = match (&operation.mutation, integration) {
@@ -586,9 +571,7 @@ pub fn transition(
             provider: *provider,
             config: config.clone(),
             revision: operation.revision,
-            enabled: true,
             disabled_at: None,
-            created_at: now,
             updated_at: now,
         },
         (Mutation::CreateIntegration { .. }, Some(_)) => return Err(ApplyOutcome::Conflict),
@@ -599,12 +582,10 @@ pub fn transition(
         }
         (Mutation::PutSecret { .. }, Some(existing)) => existing,
         (Mutation::Disable, Some(mut existing)) => {
-            existing.enabled = false;
             existing.disabled_at = Some(now);
             existing
         }
         (Mutation::Enable, Some(mut existing)) => {
-            existing.enabled = true;
             existing.disabled_at = None;
             existing
         }
@@ -617,21 +598,18 @@ pub fn transition(
     {
         return Err(ApplyOutcome::MissingChannelExpression);
     }
-    if let Some((key_id, ciphertext, grace)) = replacement {
-        for secret in secrets.iter_mut().filter(|s| s.retired_at.is_none()) {
-            secret.retired_at = Some(now);
-            secret.grace_until = Some(now + grace);
+    if let Some((ciphertext, grace)) = replacement {
+        for secret in secrets.iter_mut().filter(|s| s.expires_at.is_none()) {
+            secret.expires_at = Some(now + grace);
         }
         secrets.insert(
             0,
             IntegrationSecret {
                 id: Uuid::new_v4(),
                 integration_id: next.id,
-                key_id: key_id.clone(),
                 ciphertext: ciphertext.clone(),
                 created_at: now,
-                retired_at: None,
-                grace_until: None,
+                expires_at: None,
             },
         );
     }

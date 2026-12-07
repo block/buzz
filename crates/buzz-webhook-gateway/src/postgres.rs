@@ -120,7 +120,7 @@ impl PostgresStore {
                 .rows_affected();
         let secrets = sqlx::query(
             "DELETE FROM webhook_gateway_integration_secrets
-             WHERE retired_at IS NOT NULL AND (grace_until IS NULL OR grace_until < $1)",
+             WHERE expires_at < $1",
         )
         .bind(cutoff)
         .execute(&self.pool)
@@ -179,9 +179,7 @@ fn integration_from_row_ref(row: &PgRow) -> Result<Integration, StoreError> {
         ))?,
         config: config_from_row(row)?,
         revision: row.try_get("revision")?,
-        enabled: row.try_get("enabled")?,
         disabled_at: row.try_get("disabled_at")?,
-        created_at: row.try_get("created_at")?,
         updated_at: row.try_get("updated_at")?,
     })
 }
@@ -190,11 +188,9 @@ fn secret_from_row(row: PgRow) -> Result<IntegrationSecret, StoreError> {
     Ok(IntegrationSecret {
         id: row.try_get("id")?,
         integration_id: row.try_get("integration_id")?,
-        key_id: row.try_get("key_id")?,
         ciphertext: row.try_get("secret_ciphertext")?,
         created_at: row.try_get("created_at")?,
-        retired_at: row.try_get("retired_at")?,
-        grace_until: row.try_get("grace_until")?,
+        expires_at: row.try_get("expires_at")?,
     })
 }
 
@@ -202,7 +198,6 @@ fn operation_from_row(row: PgRow) -> Result<AppliedOperation, StoreError> {
     Ok(AppliedOperation {
         operation_id: row.try_get("operation_id")?,
         integration_id: row.try_get("integration_id")?,
-        revision: row.try_get("revision")?,
         fingerprint: row.try_get("request_fingerprint")?,
         response: row.try_get("response")?,
         applied_at: row.try_get("applied_at")?,
@@ -210,10 +205,10 @@ fn operation_from_row(row: PgRow) -> Result<AppliedOperation, StoreError> {
 }
 
 const VERIFYING_SECRETS_SQL: &str =
-    "SELECT id, integration_id, key_id, secret_ciphertext, created_at, retired_at, grace_until
+    "SELECT id, integration_id, secret_ciphertext, created_at, expires_at
      FROM webhook_gateway_integration_secrets
      WHERE integration_id = $1
-       AND (retired_at IS NULL OR grace_until > $2)
+       AND (expires_at IS NULL OR expires_at > $2)
      ORDER BY created_at DESC, id DESC";
 
 async fn load_verifying_secrets(
@@ -264,8 +259,7 @@ impl Store for PostgresStore {
     async fn integration(&self, id: Uuid) -> Result<Option<Integration>, StoreError> {
         sqlx::query(
             "SELECT id, community_host, provider, delivery_mode, channel_expr, message_expr,
-                    message_data_expr, group_key_expr, group_key_action, revision, enabled, disabled_at,
-                    created_at, updated_at
+                    message_data_expr, group_key_expr, group_key_action, revision, disabled_at, updated_at
              FROM webhook_gateway_integrations WHERE id = $1",
         )
         .bind(id)
@@ -283,7 +277,7 @@ impl Store for PostgresStore {
         let row = sqlx::query(
             "SELECT b.agent_pubkey FROM webhook_gateway_agent_bindings b
              JOIN webhook_gateway_integrations i ON i.id = b.integration_id
-             WHERE i.id = $1 AND i.community_host = $2 AND b.owner_channel_id IS NULL",
+             WHERE i.id = $1 AND i.community_host = $2",
         )
         .bind(id)
         .bind(community)
@@ -306,7 +300,7 @@ impl Store for PostgresStore {
             "SELECT i.id, i.provider, b.agent_pubkey
              FROM webhook_gateway_integrations i
              JOIN webhook_gateway_agent_bindings b ON b.integration_id = i.id
-             WHERE i.community_host = $1 AND b.owner_pubkey = $2 AND b.owner_channel_id IS NULL
+             WHERE i.community_host = $1 AND b.owner_pubkey = $2
                AND ($3::uuid IS NULL OR i.id > $3)
              ORDER BY i.id LIMIT $4",
         )
@@ -343,7 +337,7 @@ impl Store for PostgresStore {
         let removed = sqlx::query(
             "DELETE FROM webhook_gateway_integrations i USING webhook_gateway_agent_bindings b
              WHERE i.id = $1 AND i.community_host = $2 AND b.integration_id = i.id
-               AND b.owner_pubkey = $3 AND b.owner_channel_id IS NULL",
+               AND b.owner_pubkey = $3",
         )
         .bind(id)
         .bind(community)
@@ -378,13 +372,13 @@ impl Store for PostgresStore {
         let rows = sqlx::query(
             "SELECT i.id, i.community_host, i.provider, i.delivery_mode, i.channel_expr,
                     i.message_expr, i.message_data_expr, i.group_key_expr, i.group_key_action, i.revision,
-                    i.enabled, i.disabled_at, i.created_at, i.updated_at,
-                    s.id AS secret_id, s.key_id, s.secret_ciphertext,
-                    s.created_at AS secret_created_at, s.retired_at, s.grace_until
+                    i.disabled_at, i.updated_at,
+                    s.id AS secret_id, s.secret_ciphertext,
+                    s.created_at AS secret_created_at, s.expires_at
              FROM webhook_gateway_integrations i
              LEFT JOIN webhook_gateway_integration_secrets s
                ON s.integration_id = i.id
-              AND (s.retired_at IS NULL OR s.grace_until > $2)
+              AND (s.expires_at IS NULL OR s.expires_at > $2)
              WHERE i.id = $1
              ORDER BY s.created_at DESC, s.id DESC",
         )
@@ -403,11 +397,9 @@ impl Store for PostgresStore {
                 secrets.push(IntegrationSecret {
                     id: secret_id,
                     integration_id: id,
-                    key_id: row.try_get("key_id")?,
                     ciphertext: row.try_get("secret_ciphertext")?,
                     created_at: row.try_get("secret_created_at")?,
-                    retired_at: row.try_get("retired_at")?,
-                    grace_until: row.try_get("grace_until")?,
+                    expires_at: row.try_get("expires_at")?,
                 });
             }
         }
@@ -433,7 +425,7 @@ impl Store for PostgresStore {
         &self,
         operation_id: Uuid,
     ) -> Result<Option<AppliedOperation>, StoreError> {
-        sqlx::query("SELECT operation_id, integration_id, revision, request_fingerprint, response, applied_at FROM webhook_gateway_applied_operations
+        sqlx::query("SELECT operation_id, integration_id, request_fingerprint, response, applied_at FROM webhook_gateway_applied_operations
              WHERE operation_id = $1 AND EXISTS (
                  SELECT 1 FROM webhook_gateway_integrations WHERE id = webhook_gateway_applied_operations.integration_id
              )")
@@ -458,7 +450,7 @@ impl Store for PostgresStore {
         .bind(operation.operation_id)
         .execute(&mut *tx)
         .await?;
-        if let Some(row) = sqlx::query("SELECT operation_id, integration_id, revision, request_fingerprint, response, applied_at FROM webhook_gateway_applied_operations
+        if let Some(row) = sqlx::query("SELECT operation_id, integration_id, request_fingerprint, response, applied_at FROM webhook_gateway_applied_operations
              WHERE operation_id = $1")
         .bind(operation.operation_id)
         .fetch_optional(&mut *tx)
@@ -484,8 +476,7 @@ impl Store for PostgresStore {
         lock_integration(&mut tx, operation.integration_id).await?;
         let integration = sqlx::query(
             "SELECT id, community_host, provider, delivery_mode, channel_expr, message_expr,
-                    message_data_expr, group_key_expr, group_key_action, revision, enabled, disabled_at,
-                    created_at, updated_at
+                    message_data_expr, group_key_expr, group_key_action, revision, disabled_at, updated_at
              FROM webhook_gateway_integrations WHERE id = $1 FOR UPDATE",
         )
         .bind(operation.integration_id)
@@ -500,7 +491,7 @@ impl Store for PostgresStore {
             // The integration advisory lock covers unbound rows too. The unique agent key
             // arbitrates concurrent creates for the same agent at different URLs.
             let bound = if integration.is_some() {
-                sqlx::query("UPDATE webhook_gateway_agent_bindings SET owner_pubkey = $3 WHERE integration_id = $1 AND agent_pubkey = $2 AND owner_channel_id IS NULL")
+                sqlx::query("UPDATE webhook_gateway_agent_bindings SET owner_pubkey = $3 WHERE integration_id = $1 AND agent_pubkey = $2")
             } else {
                 sqlx::query("INSERT INTO webhook_gateway_agent_bindings (integration_id, agent_pubkey, owner_pubkey) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING")
             }.bind(operation.integration_id).bind(r.agent.to_hex()).bind(r.owner.to_hex())
@@ -521,16 +512,15 @@ impl Store for PostgresStore {
         };
         sqlx::query(
             "INSERT INTO webhook_gateway_integrations
-                 (id, community_host, provider, revision, enabled, disabled_at, created_at, updated_at,
+                 (id, community_host, provider, revision, disabled_at, updated_at,
                   delivery_mode, channel_expr, message_expr, message_data_expr, group_key_expr, group_key_action)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
              ON CONFLICT (id) DO UPDATE SET
                  channel_expr = EXCLUDED.channel_expr,
                  message_expr = EXCLUDED.message_expr,
                  message_data_expr = EXCLUDED.message_data_expr,
                  group_key_expr = EXCLUDED.group_key_expr,
                  revision = EXCLUDED.revision,
-                 enabled = EXCLUDED.enabled,
                  disabled_at = EXCLUDED.disabled_at,
                  updated_at = EXCLUDED.updated_at",
         )
@@ -538,9 +528,7 @@ impl Store for PostgresStore {
         .bind(&next.community_host)
         .bind(next.provider.as_str())
         .bind(next.revision)
-        .bind(next.enabled)
         .bind(next.disabled_at)
-        .bind(next.created_at)
         .bind(next.updated_at)
         .bind(next.config.delivery_mode.as_str())
         .bind(&next.config.expressions.channel_expr)
@@ -557,22 +545,20 @@ impl Store for PostgresStore {
             };
             sqlx::query(
                 "UPDATE webhook_gateway_integration_secrets
-                 SET retired_at = $2, grace_until = $3
-                 WHERE integration_id = $1 AND retired_at IS NULL",
+                 SET expires_at = $2
+                 WHERE integration_id = $1 AND expires_at IS NULL",
             )
             .bind(operation.integration_id)
-            .bind(now)
             .bind(now + grace)
             .execute(&mut *tx)
             .await?;
             sqlx::query(
                 "INSERT INTO webhook_gateway_integration_secrets
-                         (id, integration_id, key_id, secret_ciphertext, created_at)
-                     VALUES ($1, $2, $3, $4, $5)",
+                         (id, integration_id, secret_ciphertext, created_at)
+                     VALUES ($1, $2, $3, $4)",
             )
             .bind(secret.id)
             .bind(secret.integration_id)
-            .bind(&secret.key_id)
             .bind(&secret.ciphertext)
             .bind(secret.created_at)
             .execute(&mut *tx)
@@ -588,7 +574,6 @@ impl Store for PostgresStore {
         let applied = AppliedOperation {
             operation_id: operation.operation_id,
             integration_id: operation.integration_id,
-            revision: operation.revision,
             fingerprint: operation.fingerprint(),
             response,
             applied_at: now,
@@ -598,12 +583,11 @@ impl Store for PostgresStore {
         // can race past the replay check and lose here on the primary key.
         let inserted = sqlx::query(
             "INSERT INTO webhook_gateway_applied_operations
-                 (operation_id, integration_id, revision, request_fingerprint, response, applied_at)
-             VALUES ($1, $2, $3, $4, $5, $6)",
+                 (operation_id, integration_id, request_fingerprint, response, applied_at)
+             VALUES ($1, $2, $3, $4, $5)",
         )
         .bind(applied.operation_id)
         .bind(applied.integration_id)
-        .bind(applied.revision)
         .bind(&applied.fingerprint)
         .bind(&applied.response)
         .bind(applied.applied_at)
@@ -627,17 +611,15 @@ impl Store for PostgresStore {
                  SELECT id FROM webhook_gateway_integrations WHERE id = $1 FOR KEY SHARE
              ), inserted AS (
                  INSERT INTO webhook_gateway_deliveries
-                     (integration_id, delivery_id, event_type, provider_timestamp, headers, body,
+                     (integration_id, delivery_id, event_type, body,
                       state, next_attempt_at, received_at)
-                 SELECT id, $2, $3, $4, $5, $6, 'queued', $7, $7 FROM integration
+                 SELECT id, $2, $3, $4, 'queued', $5, $5 FROM integration
                  ON CONFLICT (integration_id, delivery_id) DO NOTHING RETURNING 1
              ) SELECT EXISTS (SELECT 1 FROM integration), EXISTS (SELECT 1 FROM inserted)",
         )
         .bind(delivery.integration_id)
         .bind(&delivery.delivery_id)
         .bind(&delivery.event_type)
-        .bind(delivery.provider_timestamp)
-        .bind(&delivery.headers)
         .bind(&delivery.body)
         .bind(delivery.received_at)
         .fetch_one(&self.pool)

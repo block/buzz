@@ -80,11 +80,6 @@ impl SecretKeyring {
         )
     }
 
-    /// Identifier of the key new ciphertexts are sealed with.
-    pub fn current_id(&self) -> &str {
-        &self.current.id
-    }
-
     pub fn seal(&self, secret: &[u8]) -> Result<Vec<u8>, SecretError> {
         if secret.is_empty() || secret.len() > MAX_SECRET_BYTES {
             return Err(SecretError::Invalid);

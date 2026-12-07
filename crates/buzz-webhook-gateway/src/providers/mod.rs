@@ -20,7 +20,6 @@ pub const MAX_EVENT_TYPE_BYTES: usize = 128;
 pub struct Verified {
     pub delivery_id: String,
     pub event_type: String,
-    pub provider_timestamp: Option<DateTime<Utc>>,
 }
 
 /// Why a delivery was not accepted. Mapped to 400 or 401 by the intake
@@ -49,9 +48,6 @@ pub trait ProviderAdapter: Send + Sync {
     fn provider(&self) -> Provider;
     /// Whether creating an integration for this provider requires a secret.
     fn secret_policy(&self) -> SecretPolicy;
-    /// Header names (lowercase) worth persisting with the delivery for the
-    /// forwarder and the admin timeline. Everything else is dropped.
-    fn retained_headers(&self) -> &'static [&'static str];
     /// Verify `body` against `headers` with any of the plaintext `secrets`.
     /// `secrets` are ordered newest first and include retired secrets still
     /// inside their grace window.

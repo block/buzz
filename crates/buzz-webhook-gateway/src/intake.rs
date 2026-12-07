@@ -110,7 +110,7 @@ async fn receive(
     if request_host(&headers).as_deref() != Some(integration.community_host.as_str()) {
         return reply(IntakeOutcome::NotFound, StatusCode::NOT_FOUND, "not_found");
     }
-    if !integration.enabled {
+    if integration.disabled_at.is_some() {
         return reply(
             IntakeOutcome::Disabled,
             StatusCode::GONE,
@@ -179,17 +179,6 @@ async fn receive(
             "rate_limited",
         );
     }
-    let retained: serde_json::Map<String, serde_json::Value> = adapter
-        .retained_headers()
-        .iter()
-        .filter_map(|name| {
-            let value = headers.get(*name)?.to_str().ok()?;
-            Some((
-                (*name).to_owned(),
-                serde_json::Value::String(value.to_owned()),
-            ))
-        })
-        .collect();
     let delivery_id = verified.delivery_id.clone();
     let outcome = state
         .store
@@ -197,8 +186,6 @@ async fn receive(
             integration_id,
             delivery_id: delivery_id.clone(),
             event_type: verified.event_type,
-            provider_timestamp: verified.provider_timestamp,
-            headers: serde_json::Value::Object(retained),
             body: body.to_vec(),
             received_at: now,
         })
@@ -304,7 +291,6 @@ mod tests {
                     revision,
                     mutation: Mutation::PutSecret {
                         binding: None,
-                        key_id: "test".into(),
                         ciphertext: keyring.seal(secret).unwrap(),
                         grace: Duration::seconds(grace_secs),
                     },
@@ -333,7 +319,6 @@ mod tests {
             .header("content-type", "application/json")
             .header("x-github-delivery", delivery_id)
             .header("x-github-event", "pull_request")
-            .header("x-github-hook-id", "12345")
             .header("x-hub-signature-256", sign(secret, body))
             .body(Body::from(body.to_vec()))
             .unwrap();
@@ -369,9 +354,6 @@ mod tests {
         assert_eq!(stored.state, DeliveryState::Queued);
         assert_eq!(stored.delivery.body, body.to_vec());
         assert_eq!(stored.delivery.event_type, "pull_request.opened");
-        assert_eq!(stored.delivery.headers["x-github-event"], "pull_request");
-        assert_eq!(stored.delivery.headers["x-github-hook-id"], "12345");
-        assert!(stored.delivery.headers.get("x-hub-signature-256").is_none());
         assert_eq!(stored.next_attempt_at, Some(stored.delivery.received_at));
     }
 
@@ -472,7 +454,6 @@ mod tests {
                     revision: 2,
                     mutation: Mutation::PutSecret {
                         binding: None,
-                        key_id: "other".into(),
                         ciphertext: other.seal(b"whsec").unwrap(),
                         grace: Duration::zero(),
                     },

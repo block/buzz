@@ -314,7 +314,6 @@ impl Store for MemoryStore {
         let applied = AppliedOperation {
             operation_id: operation.operation_id,
             integration_id: operation.integration_id,
-            revision: operation.revision,
             fingerprint: operation.fingerprint(),
             response,
             applied_at: now,

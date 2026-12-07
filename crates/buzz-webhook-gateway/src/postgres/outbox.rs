@@ -415,8 +415,6 @@ mod postgres_tests {
                 integration_id,
                 delivery_id: delivery_id.to_owned(),
                 event_type: "pull_request.opened".to_owned(),
-                provider_timestamp: None,
-                headers: serde_json::json!({}),
                 body: br#"{"action":"opened"}"#.to_vec(),
                 received_at: received,
             };
@@ -516,8 +514,6 @@ mod postgres_tests {
             integration_id,
             delivery_id: "d-3".to_owned(),
             event_type: "pull_request.opened".to_owned(),
-            provider_timestamp: None,
-            headers: serde_json::json!({}),
             body: br#"{"action":"opened"}"#.to_vec(),
             received_at: now,
         };
