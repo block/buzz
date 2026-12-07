@@ -226,8 +226,9 @@ rollout; a malformed or out-of-range value refuses startup.
   closes open connections only in `enforce`; in `shadow` an open connection
   stays until its deadline. Stored-Required communities already behave this
   way.
-- Denies are stored in Redis and restored on restart, but a healthy pod
-  learns of new ones through best-effort pub/sub and can miss one. See
+- Denies are stored in PostgreSQL (`nip_fi_disconnects`) and restored on
+  restart, while healthy pods learn of new ones through best-effort Redis
+  pub/sub and can miss one until their next restore. See
   [Revocation during a deploy](#revocation-during-a-deploy).
 
 Raise the percentage in steps, holding each one for normal traffic.
@@ -315,107 +316,117 @@ Ways out, in order:
 
 ## Revocation during a deploy
 
-An accepted `POST /api/nip-fi/disconnect` is written to Redis before the relay
-answers 200, and each entry expires at its `until`. A pod that starts, or that
-loses its Redis subscription, restores every active entry before it admits a
-NIP-FI assertion again. Until then it refuses every assertion-bearing
-connection, so a key revoked just before a deploy can't come back in on a
-fresh pod.
+An accepted `POST /api/nip-fi/disconnect` is written to PostgreSQL
+(`nip_fi_command_replays` and `nip_fi_disconnects`) before the relay answers
+200, while Redis carries cross-pod pub/sub broadcasts only. A pod that starts,
+or that loses its Redis subscription, restores every active entry from
+PostgreSQL before it admits a NIP-FI assertion again. Until then it refuses
+every assertion-bearing connection, so a key revoked just before a deploy
+can't come back in on a fresh pod.
 
 What this covers, and what it does not:
 
-- **Covered:** pod restarts, and a pod that loses its Redis subscription or
-  falls behind on it.
+- **Upgrading from Redis-backed deny storage:** older relay builds stored active
+  denies in Redis (`buzz:nip-fi:deny*`) rather than PostgreSQL. Before rolling
+  out this release on an `enforce` or `shadow` fleet, check whether any live
+  denies exist in Redis (`ZCOUNT buzz:nip-fi:deny:<sha256(iss)> (<now_ms> +inf`,
+  plus `shadow-deny`). Repeat that `ZCOUNT` check after the last old pod
+  terminates to catch any disconnect accepted by an old pod during the rolling
+  update. If either check is non-zero, either copy those active entries into
+  `nip_fi_disconnects` (`is_active = true`) or have the issuer re-push active
+  disconnects once all pods are on the new build. Rolling back to a previous
+  Redis-backed build drops denies recorded only in PostgreSQL; re-push active
+  disconnects after any such rollback.
+- **Covered:** pod restarts, Redis restarts, and a pod that loses its Redis
+  subscription or falls behind on it. During a Redis outage, protected
+  admission stays closed because pods cannot hear cross-pod broadcasts, while
+  `POST /api/nip-fi/disconnect` still commits to PostgreSQL, closes local
+  sessions, and returns `200`; remote pods restore and close their matching
+  sessions once pub/sub reconnects.
 - **Not covered:** a pod that stays healthy still learns of a disconnect only
   through live pub/sub, which is best effort. If a publication never reaches
   it, that pod neither closes the target's open sessions nor refuses the
   target at its own admission check until its next restore.
-- **Not covered:** losing Redis data. Run Redis with a non-evicting
-  `maxmemory-policy` of `noeviction`, with persistence if you need
-  revocations to survive a Redis restart. Every deny key carries an expiry,
-  so any `volatile-*` policy can evict it.
-- **Redis down at startup:** if Redis is completely unreachable at boot, the
-  relay exits before it binds, and the process supervisor restarts it. If
-  Redis is reachable but the restore fails, the pod runs and refuses
+- **Redis or PostgreSQL down at startup:** if Redis is completely unreachable
+  at boot, the relay exits before it binds, and the process supervisor restarts
+  it. If the restore query from PostgreSQL fails, the pod runs and refuses
   assertion-bearing connections with `503` (authorization unavailable) until
   it has restored. Watch `buzz_nip_fi_deny_restore_failures_total{reason}`.
-- **Unreadable deny record:** `reason="unreadable"` means Redis answered but
-  a stored deny record could not be decoded: its field is not a hex pubkey,
-  or its value is not exactly `secs:nanos`. The pod still applies the
-  issuer's other records and closes their sessions, but stays closed until the
-  record is removed. The warning log names the record. Find it in the
-  issuer's deny hash, `buzz:nip-fi:deny-until:<sha256(issuer) hex>`
-  (`buzz:nip-fi:shadow-deny-until:…` in shadow mode), with `HGETALL`, then
-  `HDEL` that field. The pod retries on its own. Removing the record drops
-  that revocation, so send the disconnect again if it is still needed.
-  A disconnect with `revoke_through` stores its cutoff in a second hash,
-  `buzz:nip-fi:deny-revoke-through:<sha256(issuer) hex>`, under the same
-  field (`buzz:nip-fi:shadow-deny-revoke-through:…` in shadow mode). A
-  cutoff is also unreadable when it is not an integer, or when its field has
-  no entry in the deny hash. Recover with `HDEL` on the cutoff hash, but the
-  two cases differ:
-  - The cutoff is malformed and its field is also in the deny hash: after
-    the `HDEL`, that entry still refuses every token for the key until its
-    `until`.
-  - The cutoff is orphaned (its field is not in the deny hash): there is no
-    deny underneath it, so after the `HDEL` that key is not revoked at all.
-    Send the disconnect again if the revocation is still needed.
-  A new disconnect for a key whose stored cutoff is unreadable also fails
-  with `503` and records nothing until that `HDEL`; then send it again.
+- **Unreadable deny record:** `reason="unreadable"` means PostgreSQL answered
+  but an active row could not be decoded (for example, an out-of-range
+  `until_secs` or `revoke_through` timestamp written outside the relay). The
+  pod still applies the issuer's other records and closes their sessions, but
+  stays closed until the bad row in `nip_fi_disconnects` is corrected or
+  removed. The warning log names the record; the pod retries restore on its
+  own. A new active disconnect merging over an unreadable stored cutoff also
+  fails with `503` until that row is repaired.
 - **Deny set over capacity on a pod:** if a revocation this pod receives does
   not fit its `deny_set_capacity`, the pod closes admission the same way and
   restores until its active entries fit.
 
 ### Disconnect responses
 
-- `403` is a replay: this command's `jti` was already used.
-- `503 deny set full` means the issuer's shared deny set is full. Nothing was
-  recorded, so the same command can be retried.
-- `503 authorization unavailable` after a Redis error means the outcome is
-  unknown. If Redis applied the command before the reply was lost, the deny is
+- `403` is a replay: this command's `jti` was already used (stored in
+  `nip_fi_command_replays`).
+- `503 deny set full` means the issuer's active deny set (`deny_set_capacity`)
+  is full. Nothing was recorded, so the same command can be retried.
+- `503 authorization unavailable` after a PostgreSQL error means the outcome
+  is unknown. If PostgreSQL committed before the reply was lost, the deny is
   already stored and its `jti` is used up, so a retry returns `403`. Send a
   freshly signed command to get a `200`.
 
 ### Capacity
 
-`deny_set_capacity` applies to each issuer across all pods, not per pod. If a
-restore doesn't fit a pod's map, the pod stays closed and
+`deny_set_capacity` applies to each issuer's active rows across all pods, not
+per pod. Expired active rows are demoted to historical (`is_active = false`) in
+place without overwriting them, and past-`until` disconnects record only their
+replay claim without touching active rows or `deny_set_capacity`. A
+single-leader background pruner removes expired replays and expired historical
+rows once `retain_until_secs` elapses.
+
+If a restore doesn't fit a pod's map, the pod stays closed and
 `buzz_nip_fi_deny_restore_failures_total{reason="capacity"}` increases. This
 can happen during the shadow → enforce switch below, when an enforce pod
-restores both stores. To recover, either:
+restores both namespaces. To recover, either:
 
 - raise `deny_set_capacity` to at least the sum of the issuer's live entries
   and roll out; or
 - wait for entries to expire (at most one assertion lifetime). The pod retries
   the restore on its own.
 
-Count live entries for an issuer with
-`ZCOUNT buzz:nip-fi:deny:<sha256(iss)> (<now_ms> +inf` and
-`ZCOUNT buzz:nip-fi:shadow-deny:<sha256(iss)> (<now_ms> +inf`, where
-`<sha256(iss)>` is the lowercase hex SHA-256 of the exact issuer URI.
+Count live active entries per `(mode, issuer)` in PostgreSQL with:
+
+```sql
+SELECT mode, issuer, COUNT(*)
+FROM nip_fi_disconnects
+WHERE is_active
+  AND (until_secs, until_nanos) > (FLOOR(EXTRACT(EPOCH FROM clock_timestamp()))::bigint, 0)
+GROUP BY mode, issuer;
+```
 
 ### Switching shadow → enforce
 
-Shadow pods write their accepts under `buzz:nip-fi:shadow-deny:*`, and enforce
-pods normally never read them. For the deploy that switches modes, the bridge
+Shadow pods write their accepts under `mode = 'shadow'` in
+`nip_fi_command_replays` and `nip_fi_disconnects`, and enforce pods normally
+read only `mode = 'enforce'`. For the deploy that switches modes, the bridge
 setting `BUZZ_NIP_FI_ACCEPT_SHADOW_DISCONNECTS=true` makes enforce pods also
-subscribe to and restore shadow accepts. It gives disconnects accepted by
-shadow pods real effect on enforce pods, so keep the issuer configuration
-identical across the switch.
+subscribe to the shadow pub/sub channel and restore `mode = 'shadow'` rows.
+It gives disconnects accepted by shadow pods real effect on enforce pods, so
+keep the issuer configuration identical across the switch.
 
 Let `L` be the largest `maximum_assertion_age_seconds + skew_seconds` across
 configured issuers.
 
 1. Deploy this relay version while still in `shadow`.
 2. Wait until the last pod of the previous version has been gone for at least
-   `L`. Older versions keep accepts only in memory, so this wait lets those
-   expire before anything relies on the store.
+   `L`. Older versions stored accepts in Redis (or memory), so this wait lets
+   those expire before anything relies on PostgreSQL alone.
 3. Deploy `BUZZ_NIP_FI_MODE=enforce` with
    `BUZZ_NIP_FI_ACCEPT_SHADOW_DISCONNECTS=true`.
 4. Keep the setting until both hold:
    - the last shadow pod has been gone for at least `L`;
-   - `ZCOUNT buzz:nip-fi:shadow-deny:<sha256(iss)> (<now_ms> +inf` is `0` for
-     every configured issuer.
+   - active `mode = 'shadow'` count in `nip_fi_disconnects` is `0` for every
+     configured issuer.
 5. Deploy without the setting.
 
 ## Assertion policy ID change

@@ -1761,9 +1761,9 @@ pub struct AppState {
     /// atomic jti-reservation + deny-entry insertion happens inside `verify()`.
     pub nip_fi_command_verifier:
         Option<Arc<buzz_auth::CommandVerifier<Arc<buzz_auth::ProductionJwksSource>>>>,
-    /// Shared NIP-FI command `(iss, jti)` replay claim — the cross-pod fence
-    /// on top of the verifier's per-pod reservation.  Redis `SET NX EX`, like
-    /// `nip98_replay`; callers fail closed on error.
+    /// Shared NIP-FI command `(mode, iss, jti)` replay claim and durable deny
+    /// store backed by PostgreSQL (`nip_fi_command_replays` and
+    /// `nip_fi_disconnects`); callers fail closed on error.
     pub nip_fi_command_replay: Arc<dyn CommandReplayGuard>,
     /// Detached cross-pod NIP-FI disconnect publishes.  Spawning through it
     /// lets tests wait for every publish to finish; nothing waits on it in
@@ -1874,8 +1874,11 @@ impl AppState {
         );
         let nip98_replay: Arc<dyn Nip98ReplayGuard> =
             Arc::new(RedisNip98ReplayGuard::new(redis_pool.clone()));
-        let nip_fi_command_replay =
-            crate::api::nip_fi::command_replay_guard(redis_pool.clone(), config.nip_fi.mode);
+        let nip_fi_command_replay = crate::api::nip_fi::command_replay_guard(
+            db.clone(),
+            config.nip_fi.mode,
+            config.nip_fi.max_connection_lifetime_secs,
+        );
         let gif_http_client = crate::api::gifs::build_gif_http_client();
         let admission_rate_limiter = Arc::new(RedisRateLimiter::new(redis_pool.clone()));
         let audit_enabled = audit_arc.is_some();
