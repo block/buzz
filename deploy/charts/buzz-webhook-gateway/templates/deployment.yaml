@@ -35,13 +35,12 @@ spec:
           {{- end }}
           ports:
             - { name: intake, containerPort: 8080 }
-            - { name: private, containerPort: 8081 }
           readinessProbe:
-            httpGet: { path: /_readiness, port: private }
+            httpGet: { path: /_readiness, port: intake }
           livenessProbe:
-            httpGet: { path: /_liveness, port: private }
+            httpGet: { path: /_liveness, port: intake }
           startupProbe:
-            httpGet: { path: /_liveness, port: private }
+            httpGet: { path: /_liveness, port: intake }
             periodSeconds: 2
             failureThreshold: 60
           resources: {{- toYaml .Values.resources | nindent 12 }}
