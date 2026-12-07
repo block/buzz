@@ -1769,7 +1769,7 @@ mod postgres_tests {
         ] {
             let workflow_id = state
                 .db
-                .find_workflow_by_owner_and_name(community, &author_bytes, name)
+                .find_workflow_by_owner_and_name(Scope::Community(community), &author_bytes, name)
                 .await
                 .expect("query workflow")
                 .expect("stored workflow")
@@ -1908,7 +1908,7 @@ mod postgres_tests {
 
         let root = state
             .db
-            .get_event_by_id_for_event_write(community, &root_bytes)
+            .get_event_by_id_for_event_write(Scope::Channel(community, channel.id), &root_bytes)
             .await
             .expect("query root")
             .expect("root persisted");

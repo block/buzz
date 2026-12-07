@@ -89,7 +89,7 @@ async fn saved(
 ) -> Saved {
     let workflow = state
         .db
-        .get_workflow(tenant.community(), workflow_id)
+        .get_workflow(buzz_db::Scope::Community(tenant.community()), workflow_id)
         .await
         .expect("read workflow row");
     Saved {
@@ -142,7 +142,7 @@ async fn failed_save_changes_no_representation() {
     let alias = definition(&owner, channel_id, &alias_d, "alias", now - 10);
     state
         .db
-        .insert_event(tenant.community(), &alias, Some(channel_id))
+        .insert_event(buzz_db::Scope::Channel(tenant.community(), channel_id), &alias)
         .await
         .expect("store alias definition");
 
@@ -218,7 +218,11 @@ async fn runs_after_channel_event(
         .expect("trigger lookup");
     state
         .db
-        .list_workflow_runs(tenant.community(), workflow_id, 100)
+        .list_workflow_runs(
+            buzz_db::Scope::Channel(tenant.community(), channel_id),
+            workflow_id,
+            100,
+        )
         .await
         .expect("list runs")
         .len()

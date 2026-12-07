@@ -243,7 +243,7 @@ fn definition_at(community: CommunityId, owner: &[u8], d_tag: &str) -> EventQuer
 }
 
 async fn live_definitions(db: &Db, query: &EventQuery) -> usize {
-    db.query_events(query)
+    db.query_events(query.scope(), query)
         .await
         .expect("definition query")
         .len()
@@ -285,7 +285,12 @@ async fn workflow_deletion_through_any_spelling_removes_every_stored_spelling() 
         // The newest stored spelling is the live head for every coordinate
         // spelling: a deletion older than it is a no-op.
         let stale = db
-            .delete_workflow_by_coordinate(community, &owner, &spellings[via], now as i64 - 7)
+            .delete_workflow_by_coordinate(
+                Scope::Community(community),
+                &owner,
+                &spellings[via],
+                now as i64 - 7,
+            )
             .await
             .expect("stale deletion");
         assert!(
@@ -299,7 +304,12 @@ async fn workflow_deletion_through_any_spelling_removes_every_stored_spelling() 
         }
 
         let outcome = db
-            .delete_workflow_by_coordinate(community, &owner, &spellings[via], now as i64)
+            .delete_workflow_by_coordinate(
+                Scope::Community(community),
+                &owner,
+                &spellings[via],
+                now as i64,
+            )
             .await
             .expect("deletion");
         assert!(outcome.changed);
@@ -339,13 +349,13 @@ async fn canonical_save_retires_other_stored_spellings_in_the_callers_transactio
         .tags([Tag::parse(["d", spellings[1].as_str()]).expect("d tag")])
         .sign_with_keys(&stranger)
         .expect("sign definition");
-    db.replace_parameterized_event(community, &strangers_event, &spellings[1], None)
+    db.replace_parameterized_event(Scope::Home(community), &strangers_event, &spellings[1])
         .await
         .expect("seed stranger's definition");
     let strangers = definition_at(community, &stranger.public_key().to_bytes(), &spellings[1]);
 
     let mut tx = db
-        .begin_event_write_transaction(community)
+        .begin_event_write_transaction(crate::WriteScope::Home(community))
         .await
         .expect("begin");
     let retired = db
@@ -364,7 +374,7 @@ async fn canonical_save_retires_other_stored_spellings_in_the_callers_transactio
     }
 
     let mut tx = db
-        .begin_event_write_transaction(community)
+        .begin_event_write_transaction(crate::WriteScope::Home(community))
         .await
         .expect("begin");
     db.retire_other_workflow_definition_spellings(&mut tx, &owner, id)

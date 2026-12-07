@@ -444,7 +444,7 @@ pub async fn upsert_workflow(
 /// [`upsert_workflow`] in the caller's transaction, in that transaction's
 /// community. The row is written only if the caller commits.
 pub(crate) async fn upsert_workflow_in_transaction(
-    tx: &mut crate::AdmittedTx,
+    tx: &mut crate::CommunityTx,
     id: Uuid,
     channel_id: Option<Uuid>,
     owner_pubkey: &[u8],
@@ -1760,7 +1760,7 @@ impl Db {
     #[datastore_span(name = "upsert_workflow", system = "postgresql")]
     pub async fn upsert_workflow_in_transaction(
         &self,
-        tx: &mut crate::AdmittedTx,
+        tx: &mut crate::CommunityTx,
         id: Uuid,
         owner_pubkey: &[u8],
         name: &str,
