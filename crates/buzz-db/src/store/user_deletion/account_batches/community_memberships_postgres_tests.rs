@@ -257,10 +257,12 @@ async fn home_id_roster_pins_the_signing_key() {
     assert_eq!(rosters(&f.pool).await, old_rosters);
 }
 
-/// Owner changes take admission, the invite-admission lock, then the
-/// community row. Owner removal takes the same locks from before its "another
-/// owner remains" check until it commits, so a concurrent demotion of the
-/// other owner cannot leave the community with no owner.
+/// Every owner-set change locks the community row. Owner removal holds that
+/// lock from before its "another owner remains" check until it commits, so a
+/// concurrent demotion of the other owner cannot leave the community with no
+/// owner. The holder skips the invite-admission lock, so the removal waits on
+/// the row itself; `membership_removal_blocks_a_first_agent_link_until_commit`
+/// covers the invite-admission lock.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn owner_removal_waits_for_a_concurrent_owner_change() {
@@ -274,18 +276,14 @@ async fn owner_removal_waits_for_a_concurrent_owner_change() {
         .await
         .unwrap();
 
-    // An owner change in flight: it takes the locks production owner changes
-    // take (`lock_owner_mutation_admission`) and demotes the only other
-    // owner, but has not committed yet.
+    // An owner change in flight: it takes shared admission and the community
+    // row, and demotes the only other owner, but has not committed yet.
     let mut holder = f.pool.begin().await.unwrap();
     let holder_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
         .fetch_one(&mut *holder)
         .await
         .unwrap();
     crate::deletion::lock_community_deletion_shared(&mut holder, CommunityId::from_uuid(community))
-        .await
-        .unwrap();
-    crate::relay_invite::lock_admission(&mut holder, CommunityId::from_uuid(community))
         .await
         .unwrap();
     sqlx::query("SELECT 1 FROM communities WHERE id=$1 FOR NO KEY UPDATE")
@@ -312,12 +310,12 @@ async fn owner_removal_waits_for_a_concurrent_owner_change() {
             .run_account_batches(&options, ExecutionMode::Delete, &mut Vec::new(), None)
             .await
     });
-    // The membership batch waits on the invite-admission lock, before it
-    // checks the other owners.
+    // The membership batch waits on the community row, before it checks the
+    // other owners.
     wait_blocked_by(
         &f.pool,
         holder_pid,
-        "invite-admission:",
+        "FROM communities WHERE id=$1 FOR NO KEY UPDATE",
         "owner removal waits on the owner change",
     )
     .await;

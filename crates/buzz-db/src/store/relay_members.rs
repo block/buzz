@@ -1184,8 +1184,12 @@ pub(crate) async fn lock_membership_list(
 /// tool with a stale configured key, say) still waits for the serving relay's
 /// writer and then sees its committed list. The per-key lock follows. Older
 /// relays take only that one, so an older and a newer writer with the same key
-/// still exclude each other during a rolling deploy. `created_at` is at least
-/// one second
+/// still exclude each other during a rolling deploy. Older relays do not take
+/// the community-wide lock, so the different-key protection holds only once
+/// every roster writer runs this version: until then, a writer with a stale
+/// key can still race an older relay's first list for a community. During a
+/// rollout or rollback, run user deletion cleanup only with the serving
+/// relay's key. `created_at` is at least one second
 /// past every earlier list's, so the id is new and a client replacing by
 /// timestamp never keeps an older list from the same second. A burst of
 /// changes runs the timestamp ahead of the clock by up to one second per
