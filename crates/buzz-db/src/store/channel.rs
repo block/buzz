@@ -93,6 +93,10 @@ pub struct ChannelRecord {
     /// effective while the channel is open and unarchived; see
     /// [`group_metadata_tags`] and [`list_auto_join_channels`].
     pub auto_join: bool,
+    /// Whether only owners and admins may add people. While it is on, nobody
+    /// joins on their own, so `auto_join` has no effect. See
+    /// [`buzz_core::channel::decide_member_put`].
+    pub admin_adds: bool,
 }
 
 impl ChannelRecord {
@@ -188,7 +192,7 @@ pub async fn create_channel(
                nip29_group_id, topic_required, max_members,
                topic, topic_set_by, topic_set_at,
                purpose, purpose_set_by, purpose_set_at,
-               ttl_seconds, ttl_deadline, labels, join_role, unlisted, auto_join
+               ttl_seconds, ttl_deadline, labels, join_role, unlisted, auto_join, admin_adds
         FROM channels WHERE community_id = $1 AND id = $2
         "#,
     )
@@ -238,6 +242,7 @@ pub async fn create_channel_with_id(
             ttl_seconds,
             labels,
             unlisted: false,
+            admin_adds: false,
             members: &[],
         },
     )
@@ -251,7 +256,7 @@ pub async fn create_channel_with_id(
                nip29_group_id, topic_required, max_members,
                topic, topic_set_by, topic_set_at,
                purpose, purpose_set_by, purpose_set_at,
-               ttl_seconds, ttl_deadline, labels, join_role, unlisted, auto_join
+               ttl_seconds, ttl_deadline, labels, join_role, unlisted, auto_join, admin_adds
         FROM channels WHERE community_id = $1 AND id = $2
         "#,
     )
@@ -283,6 +288,8 @@ pub struct NewChannel<'a> {
     pub labels: &'a [String],
     /// Leave the channel out of listings for non-members from the start.
     pub unlisted: bool,
+    /// Let only owners and admins add people from the start.
+    pub admin_adds: bool,
     /// 32-byte pubkeys added as ordinary members invited by the creator. The
     /// caller has authorized each addition.
     pub members: &'a [Vec<u8>],
@@ -365,6 +372,7 @@ async fn insert_channel_rows(
         ttl_seconds,
         labels,
         unlisted,
+        admin_adds,
         members,
     } = channel;
     let community_id = tx.community();
@@ -385,12 +393,21 @@ async fn insert_channel_rows(
     if name.trim().is_empty() {
         return Err(DbError::InvalidData("channel name is required".into()));
     }
+    if let Some(refusal) = admin_adds_refusal(
+        admin_adds,
+        name,
+        channel_type.as_str(),
+        visibility.as_str(),
+        false,
+    ) {
+        return Err(DbError::AccessDenied(refusal.into()));
+    }
 
     let rows_affected = sqlx::query(
         r#"
-        INSERT INTO channels (id, community_id, name, channel_type, visibility, description, created_by, ttl_seconds, ttl_deadline, labels, unlisted)
+        INSERT INTO channels (id, community_id, name, channel_type, visibility, description, created_by, ttl_seconds, ttl_deadline, labels, unlisted, admin_adds)
         VALUES ($1, $2, $3, $4::channel_type, $5::channel_visibility, $6, $7, $8,
-                CASE WHEN $8 IS NOT NULL THEN NOW() + ($8 || ' seconds')::interval ELSE NULL END, $9, $10)
+                CASE WHEN $8 IS NOT NULL THEN NOW() + ($8 || ' seconds')::interval ELSE NULL END, $9, $10, $11)
         ON CONFLICT (community_id, id) DO NOTHING
         "#,
     )
@@ -404,6 +421,7 @@ async fn insert_channel_rows(
     .bind(ttl_seconds)
     .bind(labels)
     .bind(unlisted)
+    .bind(admin_adds)
     .execute(tx.conn())
     .await
     .map_err(|e| listed_name_taken(e, Some(name)))?
@@ -476,6 +494,71 @@ pub(crate) const LISTED_CHANNEL_SQL: &str =
     "visibility = 'open' AND NOT unlisted AND channel_type IN ('stream', 'forum') \
      AND deleted_at IS NULL";
 
+/// Names of the starter channels that released desktop and mobile apps join
+/// every invitee into by kind:9021, matching by name.
+const STARTER_CHANNEL_NAMES: [&str; 2] = ["general", "welcome-everyone"];
+
+/// The channel types that may turn `admin_adds` on. Other types admit people
+/// on paths that never read it: a DM grows by kind:41011, for one.
+const ADMIN_ADDS_CHANNEL_TYPES: [ChannelType; 2] = [ChannelType::Stream, ChannelType::Forum];
+
+/// The refusal for [`admin_adds_strands_starter`].
+const ADMIN_ADDS_STARTER_REFUSAL: &str =
+    "admin_adds is not available on the general and welcome-everyone channels";
+
+/// The refusal for a channel type outside [`ADMIN_ADDS_CHANNEL_TYPES`].
+const ADMIN_ADDS_TYPE_REFUSAL: &str = "admin_adds is only available on stream and forum channels";
+
+/// Whether a channel of `channel_type` may carry an `admin_adds` setting.
+fn admin_adds_type_allowed(channel_type: &str) -> bool {
+    ADMIN_ADDS_CHANNEL_TYPES
+        .iter()
+        .any(|allowed| allowed.as_str() == channel_type)
+}
+
+/// Why a channel left in this state may not have `admin_adds` on, if it may
+/// not: its type is not in [`ADMIN_ADDS_CHANNEL_TYPES`], or it is a starter
+/// (see [`admin_adds_strands_starter`]).
+fn admin_adds_refusal(
+    admin_adds: bool,
+    name: &str,
+    channel_type: &str,
+    visibility: &str,
+    archived: bool,
+) -> Option<&'static str> {
+    if !admin_adds {
+        None
+    } else if !admin_adds_type_allowed(channel_type) {
+        Some(ADMIN_ADDS_TYPE_REFUSAL)
+    } else if admin_adds_strands_starter(admin_adds, name, channel_type, visibility, archived) {
+        Some(ADMIN_ADDS_STARTER_REFUSAL)
+    } else {
+        None
+    }
+}
+
+/// Whether `admin_adds` would leave a channel that released apps treat as a
+/// starter (an open, unarchived stream named `general` or
+/// `welcome-everyone`, matched as they match it: trimmed, ignoring case)
+/// refusing their kind:9021. They retry a refused starter join forever, so
+/// every invitee would be stuck in setup.
+fn admin_adds_strands_starter(
+    admin_adds: bool,
+    name: &str,
+    channel_type: &str,
+    visibility: &str,
+    archived: bool,
+) -> bool {
+    let name = buzz_core::channel::canonical_channel_name(name)
+        .trim()
+        .to_lowercase();
+    admin_adds
+        && !archived
+        && visibility == ChannelVisibility::Open.as_str()
+        && channel_type == ChannelType::Stream.as_str()
+        && STARTER_CHANNEL_NAMES.contains(&name.as_str())
+}
+
 /// Reports a channel write that [`LISTED_NAME_INDEX`] refused as
 /// [`DbError::ChannelNameTaken`] for `name`, the name the channel would have
 /// had.
@@ -541,7 +624,7 @@ pub(crate) async fn select_channel(
                nip29_group_id, topic_required, max_members,
                topic, topic_set_by, topic_set_at,
                purpose, purpose_set_by, purpose_set_at,
-               ttl_seconds, ttl_deadline, labels, join_role, unlisted, auto_join
+               ttl_seconds, ttl_deadline, labels, join_role, unlisted, auto_join, admin_adds
         FROM channels WHERE community_id = $1 AND id = $2 AND deleted_at IS NULL
         "#,
     )
@@ -630,7 +713,7 @@ async fn list_channels_with_operation(
                    nip29_group_id, topic_required, max_members,
                    topic, topic_set_by, topic_set_at,
                    purpose, purpose_set_by, purpose_set_at,
-                   ttl_seconds, ttl_deadline, labels, join_role, unlisted, auto_join
+                   ttl_seconds, ttl_deadline, labels, join_role, unlisted, auto_join, admin_adds
             FROM channels
             WHERE community_id = $1 AND deleted_at IS NULL AND visibility::text = $2
             ORDER BY created_at DESC
@@ -650,7 +733,7 @@ async fn list_channels_with_operation(
                    nip29_group_id, topic_required, max_members,
                    topic, topic_set_by, topic_set_at,
                    purpose, purpose_set_by, purpose_set_at,
-                   ttl_seconds, ttl_deadline, labels, join_role, unlisted, auto_join
+                   ttl_seconds, ttl_deadline, labels, join_role, unlisted, auto_join, admin_adds
             FROM channels
             WHERE community_id = $1 AND deleted_at IS NULL
             ORDER BY created_at DESC
@@ -691,9 +774,9 @@ pub async fn list_auto_join_channels(
                nip29_group_id, topic_required, max_members,
                topic, topic_set_by, topic_set_at,
                purpose, purpose_set_by, purpose_set_at,
-               ttl_seconds, ttl_deadline, labels, join_role, unlisted, auto_join
+               ttl_seconds, ttl_deadline, labels, join_role, unlisted, auto_join, admin_adds
         FROM channels
-        WHERE community_id = $1 AND auto_join AND channel_type = 'stream'
+        WHERE community_id = $1 AND auto_join AND NOT admin_adds AND channel_type = 'stream'
           AND visibility = 'open' AND archived_at IS NULL AND deleted_at IS NULL
         ORDER BY created_at ASC
         "#,
@@ -725,7 +808,8 @@ pub async fn list_never_joined_auto_join_channels(
         r#"
         SELECT c.id
         FROM channels c
-        WHERE c.community_id = $1 AND c.auto_join AND c.channel_type = 'stream'
+        WHERE c.community_id = $1 AND c.auto_join AND NOT c.admin_adds
+          AND c.channel_type = 'stream'
           AND c.visibility = 'open' AND c.archived_at IS NULL AND c.deleted_at IS NULL
           AND NOT EXISTS (
               SELECT 1 FROM channel_members m
@@ -798,6 +882,7 @@ pub(crate) fn row_to_channel_record(row: sqlx::postgres::PgRow) -> Result<Channe
         // Selected by every channel-record query, like `join_role`.
         unlisted: row.try_get("unlisted")?,
         auto_join: row.try_get("auto_join")?,
+        admin_adds: row.try_get("admin_adds")?,
     })
 }
 
@@ -918,19 +1003,20 @@ fn group_list_identity_tags(
 /// - `restricted` (only a writing role may write) for private channels and
 ///   for open channels with `join_role = guest`; an unknown `join_role` fails
 ///   closed to `guest`;
-/// - `closed` (join requests ignored) only when kind:9021 cannot self-join,
-///   which is every non-open channel.
+/// - `closed` (join requests ignored) only when kind:9021 cannot self-join:
+///   every non-open channel, and every channel with `admin_adds` on.
 ///
 /// Buzz also publishes the explicit `["join_role", ...]` value, so clients
 /// can tell what joining gives (show Join or Follow) without inferring it
 /// from the flags, a bare `["unlisted"]` flag when the channel is
-/// unlisted, and a bare `auto_join` tag while the relay joins new
+/// unlisted, a bare `admin_adds` flag while only owners and admins may add
+/// people, and a bare `auto_join` tag while the relay joins new
 /// community members into the channel. The `unlisted` flag is published as
 /// stored, whatever the visibility, so clients see the setting; it only
 /// changes listings while the channel is open. `auto_join` is published only
-/// while the column is set and the channel is open and unarchived: a stale
-/// `true` on a private or archived channel is not published, so what
-/// kind:39000 says is what the relay does.
+/// while the column is set and the channel is open, unarchived and without
+/// `admin_adds`: a stale `true` on any other channel is not published, so
+/// what kind:39000 says is what the relay does.
 pub fn group_metadata_tags(channel: &ChannelRecord, members: &[MemberRecord]) -> Vec<Vec<String>> {
     let tag = |parts: &[&str]| parts.iter().map(|p| (*p).to_owned()).collect::<Vec<_>>();
     let mut tags = vec![
@@ -951,8 +1037,13 @@ pub fn group_metadata_tags(channel: &ChannelRecord, members: &[MemberRecord]) ->
     if channel.unlisted {
         tags.push(tag(&["unlisted"]));
     }
+    if channel.admin_adds {
+        tags.push(tag(&["admin_adds"]));
+    }
     let join_role = ChannelJoinRole::parse_fail_closed(&channel.join_role);
-    if !open || join_role == ChannelJoinRole::Guest {
+    // `restricted`: a non-member cannot write here, because joining would
+    // give a guest or, with `admin_adds`, is not possible at all.
+    if !open || join_role == ChannelJoinRole::Guest || channel.admin_adds {
         tags.push(tag(&["restricted"]));
     }
     // NIP-29 hidden tag: hide metadata from non-members. Set for DMs and
@@ -969,7 +1060,7 @@ pub fn group_metadata_tags(channel: &ChannelRecord, members: &[MemberRecord]) ->
             tags.push(tag(&["p", &hex::encode(&m.pubkey)]));
         }
     }
-    if !open {
+    if !open || channel.admin_adds {
         tags.push(tag(&["closed"]));
     }
     // Channel type tag so clients can distinguish stream/forum/dm without
@@ -987,7 +1078,7 @@ pub fn group_metadata_tags(channel: &ChannelRecord, members: &[MemberRecord]) ->
         &channel.created_at.timestamp().to_string(),
     ]));
     tags.push(tag(&["join_role", join_role.as_str()]));
-    if channel.auto_join && open && channel.archived_at.is_none() {
+    if channel.auto_join && open && channel.archived_at.is_none() && !channel.admin_adds {
         tags.push(tag(&["auto_join"]));
     }
     // Optional topic / purpose for richer client UX
@@ -1170,6 +1261,9 @@ pub struct ChannelUpdate {
     /// `None` to leave unchanged. `Some(true)` needs an open, unarchived
     /// channel; `apply_channel_metadata_event` refuses it otherwise.
     pub auto_join: Option<bool>,
+    /// Whether only owners and admins may add people, or `None` to leave
+    /// unchanged. It decides admission, so it takes the membership lock.
+    pub admin_adds: Option<bool>,
 }
 
 impl ChannelUpdate {
@@ -1183,12 +1277,13 @@ impl ChannelUpdate {
             && self.join_role.is_none()
             && self.unlisted.is_none()
             && self.auto_join.is_none()
+            && self.admin_adds.is_none()
     }
 
     /// True when the update changes a setting that decides admission:
-    /// visibility or `join_role`.
+    /// visibility, `join_role` or `admin_adds`.
     pub fn changes_admission(&self) -> bool {
-        self.visibility.is_some() || self.join_role.is_some()
+        self.visibility.is_some() || self.join_role.is_some() || self.admin_adds.is_some()
     }
 }
 
@@ -1268,6 +1363,9 @@ pub(crate) struct ChannelSettingsWriter<'tx> {
     previous_visibility: String,
     archived: bool,
     listed: bool,
+    admin_adds: bool,
+    name: String,
+    channel_type: String,
 }
 
 impl ChannelSettingsWriter<'_> {
@@ -1286,6 +1384,18 @@ impl ChannelSettingsWriter<'_> {
     /// was taken. The row lock keeps this current until the transaction ends.
     pub(crate) fn listed(&self) -> bool {
         self.listed
+    }
+
+    /// Whether the channel had `admin_adds` on when the lock was taken. The
+    /// row lock keeps this current until the transaction ends.
+    pub(crate) fn admin_adds(&self) -> bool {
+        self.admin_adds
+    }
+
+    /// The channel's name and type when the lock was taken. The row lock
+    /// keeps them current until the transaction ends.
+    pub(crate) fn name_and_type(&self) -> (&str, &str) {
+        (&self.name, &self.channel_type)
     }
 
     /// The locked transaction, for writes that are not channel settings
@@ -1313,8 +1423,8 @@ impl ChannelSettingsWriter<'_> {
 /// Takes, on `tx`, every lock a write to `channel_id`'s settings needs, in
 /// the one order that all channel writers use:
 ///
-/// 1. the channel's membership lock, when `updates` changes visibility or
-///    `join_role`. Those two settings decide admission, and `put_member` and
+/// 1. the channel's membership lock, when `updates` changes visibility,
+///    `join_role` or `admin_adds`. Those settings decide admission, and `put_member` and
 ///    a huddle join decide admission under this lock. So an admission either
 ///    sees the old setting and commits first, or sees the new one.
 /// 2. the channel's TTL lock: EXCLUSIVE for a TTL change, SHARED otherwise.
@@ -1378,16 +1488,25 @@ async fn lock_channel_row(
     // every other settings write and a huddle join, but not against a
     // `KEY SHARE` lock on the channel (`insert_auto_membership`'s channel
     // check).
-    let (previous_visibility, archived, listed): (String, bool, bool) =
-        sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "SELECT visibility::text, archived_at IS NOT NULL, {LISTED_CHANNEL_SQL} FROM channels \
+    #[allow(clippy::type_complexity)]
+    let (previous_visibility, archived, listed, admin_adds, name, channel_type): (
+        String,
+        bool,
+        bool,
+        bool,
+        String,
+        String,
+    ) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT visibility::text, archived_at IS NOT NULL, {LISTED_CHANNEL_SQL}, admin_adds, \
+             name, channel_type::text \
+             FROM channels \
              WHERE community_id = $1 AND id = $2 AND deleted_at IS NULL FOR NO KEY UPDATE"
-        )))
-        .bind(community_id.as_uuid())
-        .bind(channel_id)
-        .fetch_optional(tx.conn())
-        .await?
-        .ok_or(DbError::ChannelNotFound(channel_id))?;
+    )))
+    .bind(community_id.as_uuid())
+    .bind(channel_id)
+    .fetch_optional(tx.conn())
+    .await?
+    .ok_or(DbError::ChannelNotFound(channel_id))?;
     Ok(ChannelSettingsWriter {
         tx,
         channel_id,
@@ -1396,6 +1515,9 @@ async fn lock_channel_row(
         previous_visibility,
         archived,
         listed,
+        admin_adds,
+        name,
+        channel_type,
     })
 }
 
@@ -1459,6 +1581,10 @@ async fn update_channel_on(
         set_parts.push(format!("auto_join = ${param_idx}"));
         param_idx += 1;
     }
+    if updates.admin_adds.is_some() {
+        set_parts.push(format!("admin_adds = ${param_idx}"));
+        param_idx += 1;
+    }
     if let Some(ref ttl) = updates.ttl_seconds {
         // Set ttl_seconds, then reset the deadline from now (or clear both).
         set_parts.push(format!("ttl_seconds = ${param_idx}"));
@@ -1499,6 +1625,9 @@ async fn update_channel_on(
     }
     if let Some(auto_join) = updates.auto_join {
         q = q.bind(auto_join);
+    }
+    if let Some(admin_adds) = updates.admin_adds {
+        q = q.bind(admin_adds);
     }
     if let Some(ref ttl) = updates.ttl_seconds {
         q = q.bind(*ttl);
@@ -1859,6 +1988,36 @@ pub(crate) async fn apply_channel_metadata_event(
                 "auto_join requires an open, unarchived channel".to_string(),
             ));
         }
+        // Nobody joins a channel with `admin_adds` on by themselves, so it
+        // cannot be a default channel either.
+        let admin_adds = edit.columns.admin_adds.unwrap_or(locked.admin_adds());
+        if auto_join && admin_adds {
+            return Err(DbError::AccessDenied(
+                "auto_join is not available while only owners and admins can add people"
+                    .to_string(),
+            ));
+        }
+    }
+    let (locked_name, channel_type) = locked.name_and_type();
+    // Any `admin_adds` tag, `false` too, is refused on a type that can never
+    // have the setting, as `auto_join` is: a no-op write would still post an
+    // `admin_adds_changed` notice there.
+    if edit.columns.admin_adds.is_some() && !admin_adds_type_allowed(channel_type) {
+        return Err(DbError::AccessDenied(ADMIN_ADDS_TYPE_REFUSAL.into()));
+    }
+    // Decided on the state this event leaves behind, so renaming, opening or
+    // unarchiving a starter with `admin_adds` on is refused too.
+    if let Some(refusal) = admin_adds_refusal(
+        edit.columns.admin_adds.unwrap_or(locked.admin_adds()),
+        edit.columns.name.as_deref().unwrap_or(locked_name),
+        channel_type,
+        edit.columns
+            .visibility
+            .as_deref()
+            .unwrap_or(locked.previous_visibility()),
+        edit.archived.unwrap_or(locked.archived()),
+    ) {
+        return Err(DbError::AccessDenied(refusal.into()));
     }
     crate::insert_mentions_in_transaction(locked.tx(), event, Some(channel_id)).await?;
 
@@ -2583,6 +2742,7 @@ mod group_metadata_tag_tests {
             labels: Vec::new(),
             join_role: join_role.into(),
             unlisted: false,
+            admin_adds: false,
             auto_join: false,
         }
     }
@@ -2702,6 +2862,32 @@ mod group_metadata_tag_tests {
             assert!(tags.contains(&unlisted), "{visibility}");
             assert!(!tags.contains(&hidden), "{visibility}");
         }
+    }
+
+    /// `admin_adds` is a bare flag that also adds NIP-29 `closed` and
+    /// `restricted` to an open channel, since nobody joins or writes there on
+    /// their own, and withholds `auto_join`.
+    #[test]
+    fn publishes_admin_adds_as_closed_and_not_auto_join() {
+        let flag = |name: &str| vec![name.to_string()];
+        let mut open = channel("open", "member");
+        open.auto_join = true;
+        let tags = group_metadata_tags(&open, &[]);
+        assert!(!tags.contains(&flag("admin_adds")));
+        assert!(!tags.contains(&flag("closed")));
+        assert!(!tags.contains(&flag("restricted")));
+        open.admin_adds = true;
+        let tags = group_metadata_tags(&open, &[]);
+        assert!(tags.contains(&flag("admin_adds")));
+        assert!(tags.contains(&flag("closed")));
+        assert!(tags.contains(&flag("restricted")));
+        assert!(!tags.contains(&flag("auto_join")));
+        let mut private = channel("private", "member");
+        private.admin_adds = true;
+        let tags = group_metadata_tags(&private, &[]);
+        assert!(tags.contains(&flag("admin_adds")));
+        assert_eq!(tags.iter().filter(|t| t[0] == "closed").count(), 1);
+        assert_eq!(tags.iter().filter(|t| t[0] == "restricted").count(), 1);
     }
 
     /// Private system channels are hidden, like DMs; open ones are not.
@@ -3235,6 +3421,7 @@ mod postgres_tests {
             ttl_seconds: None,
             labels: &[],
             unlisted: false,
+            admin_adds: false,
             members,
         }
     }
@@ -3940,7 +4127,7 @@ mod scope_tests {
     #[tokio::test]
     async fn channel_and_membership_calls_reject_a_scope_of_the_wrong_kind() {
         let pool = sqlx::postgres::PgPoolOptions::new()
-            .connect_lazy("postgres://scope:scope@127.0.0.1:1/scope")
+            .connect_lazy("postgres://scope:scope@127.0.0.1:1/scope") // sadscan:disable np.postgres.1 -- unreachable test fixture
             .expect("lazy pool");
         pool.close().await;
         let db = Db::from_pool(pool);
