@@ -39,7 +39,9 @@ impl Fixture {
             .await
             .expect("Postgres and Redis");
         let mut state = (*base).clone();
-        Arc::make_mut(&mut state.config).require_relay_membership = true;
+        let config = Arc::make_mut(&mut state.config);
+        config.require_relay_membership = true;
+        config.allow_nip_oa_auth = true;
         let state = Arc::new(state);
         let host = format!("observer-{}.local", Uuid::new_v4().simple());
         let community = state
@@ -61,15 +63,25 @@ impl Fixture {
         .await
         .map(|write| write.outcome)
         .expect("owner joins the relay");
-        state
-            .db
-            .set_agent_owner(
-                Scope::Home(community),
-                agent.public_key().as_bytes(),
-                owner.public_key().as_bytes(),
-            )
-            .await
-            .expect("link the agent to its owner");
+        for keys in [&owner, &agent] {
+            state
+                .db
+                .ensure_user(Scope::Home(community), keys.public_key().as_bytes())
+                .await
+                .expect("ensure user");
+        }
+        assert!(
+            state
+                .db
+                .set_agent_owner(
+                    Scope::Home(community),
+                    agent.public_key().as_bytes(),
+                    owner.public_key().as_bytes(),
+                )
+                .await
+                .expect("link the agent to its owner"),
+            "the agent is linked to its owner"
+        );
         Self {
             state,
             tenant,
