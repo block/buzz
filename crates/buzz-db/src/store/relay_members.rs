@@ -1145,6 +1145,30 @@ impl<T> MembershipWrite<T> {
     }
 }
 
+/// Take the community's membership list locks, in order: the community-wide
+/// lock, then the per-key lock. One statement, so one observed acquisition.
+pub(crate) async fn lock_membership_list(
+    conn: &mut sqlx::PgConnection,
+    community: CommunityId,
+    signer_pubkey: &[u8],
+) -> sqlx::Result<()> {
+    let per_key = replaceable::event_replacement_lock_key(
+        community,
+        buzz_core::kind::KIND_NIP43_MEMBERSHIP_LIST as i32,
+        signer_pubkey,
+        None,
+    );
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock(hashtextextended('nip43-roster:' || $1::text, 0)), \
+         pg_advisory_xact_lock($2)",
+    )
+    .bind(community.as_uuid())
+    .bind(per_key)
+    .execute(conn)
+    .await
+    .map(|_| ())
+}
+
 /// Write the relay-signed NIP-43 membership list (kind:13534) for the
 /// transaction's community, replacing the live one.
 ///
@@ -1172,28 +1196,10 @@ pub(crate) async fn write_nip43_membership_snapshot(
     let community_id = tx.community();
     let kind_i32 = buzz_core::kind::KIND_NIP43_MEMBERSHIP_LIST as i32;
     let pubkey_bytes = relay_keypair.public_key().to_bytes();
-    let lock_key = replaceable::event_replacement_lock_key(
-        community_id,
-        kind_i32,
-        pubkey_bytes.as_slice(),
-        None,
-    );
     observability::observe_event_lock(
         observability::LockType::Membership,
         kind_i32,
-        sqlx::query(
-            "SELECT pg_advisory_xact_lock(hashtextextended('nip43-roster:' || $1::text, 0))",
-        )
-        .bind(community_id.as_uuid())
-        .execute(tx.conn()),
-    )
-    .await?;
-    observability::observe_event_lock(
-        observability::LockType::Membership,
-        kind_i32,
-        sqlx::query("SELECT pg_advisory_xact_lock($1)")
-            .bind(lock_key)
-            .execute(tx.conn()),
+        lock_membership_list(tx.conn(), community_id, pubkey_bytes.as_slice()),
     )
     .await?;
 
@@ -3112,18 +3118,14 @@ mod postgres_tests {
 
         // Hold the community's list lock, so the join blocks on its final
         // statement, then cancel that statement to fail the list write.
-        let lock_key = replaceable::event_replacement_lock_key(
-            community,
-            buzz_core::kind::KIND_NIP43_MEMBERSHIP_LIST as i32,
-            keys.public_key().to_bytes().as_slice(),
-            None,
-        );
         let mut holder = pool.begin().await.expect("begin lock holder");
-        sqlx::query("SELECT pg_advisory_xact_lock($1)")
-            .bind(lock_key)
-            .execute(&mut *holder)
-            .await
-            .expect("hold list lock");
+        lock_membership_list(
+            &mut holder,
+            community,
+            keys.public_key().to_bytes().as_slice(),
+        )
+        .await
+        .expect("hold list lock");
 
         let join = tokio::spawn({
             let pool = pool.clone();
@@ -3264,17 +3266,13 @@ mod postgres_tests {
             .fetch_one(repair.conn())
             .await
             .expect("repair pid");
-        let lock_key = replaceable::event_replacement_lock_key(
+        lock_membership_list(
+            repair.conn(),
             community,
-            buzz_core::kind::KIND_NIP43_MEMBERSHIP_LIST as i32,
             keys.public_key().to_bytes().as_slice(),
-            None,
-        );
-        sqlx::query("SELECT pg_advisory_xact_lock($1)")
-            .bind(lock_key)
-            .execute(repair.conn())
-            .await
-            .expect("hold list lock");
+        )
+        .await
+        .expect("hold list lock");
 
         // The transfer locks the community row, then waits on the list lock.
         let transfer = spawn_transfer(&pool, community, &new_owner, &owner, &keys);
