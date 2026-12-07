@@ -19,6 +19,7 @@ web/dist/
 .vscode/
 .idea/
 .scratch/
+.context/
 
 # Local environment / secrets — never want these in the build context
 .env
