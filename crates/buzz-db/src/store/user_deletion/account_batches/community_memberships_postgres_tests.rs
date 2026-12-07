@@ -2,9 +2,11 @@ use super::*;
 use buzz_core::CommunityId;
 use nostr::JsonUtil;
 
-async fn rosters(pool: &PgPool) -> Value {
-    sqlx::query_scalar("SELECT COALESCE(jsonb_agg(to_jsonb(e) ORDER BY community_id,created_at,id),'[]') FROM events e WHERE kind=13534")
-        .fetch_one(pool).await.unwrap()
+/// The fixture's two communities' rosters. Other tests may share the database.
+async fn rosters(f: &Fixture) -> Value {
+    sqlx::query_scalar("SELECT COALESCE(jsonb_agg(to_jsonb(e) ORDER BY community_id,created_at,id),'[]') FROM events e WHERE kind=13534 AND community_id IN ($1,$2)")
+        .bind(f.options.community).bind(f.other)
+        .fetch_one(&f.pool).await.unwrap()
 }
 
 #[tokio::test]
@@ -33,7 +35,7 @@ async fn community_only_membership_refresh_is_atomic_and_preserves_other_communi
         tx.commit().await.unwrap();
     }
     let before = f.snapshot().await;
-    let old_rosters = rosters(&f.pool).await;
+    let old_rosters = rosters(&f).await;
     let unsigned = Db::from_pool(f.pool.clone()).user_deletion_store();
     unsigned
         .run_account_batches(&f.options, ExecutionMode::ReadOnly, &mut Vec::new(), None)
@@ -50,7 +52,7 @@ async fn community_only_membership_refresh_is_atomic_and_preserves_other_communi
             .await
             .is_err());
         assert_eq!(f.snapshot().await, before);
-        assert_eq!(rosters(&f.pool).await, old_rosters);
+        assert_eq!(rosters(&f).await, old_rosters);
     }
     // Fail the replacement insert after the member DELETE and old-head retirement.
     sqlx::query("ALTER TABLE events ADD CONSTRAINT account_test_reject_community_roster CHECK (kind<>13534) NOT VALID")
@@ -63,7 +65,7 @@ async fn community_only_membership_refresh_is_atomic_and_preserves_other_communi
         .to_string()
         .contains("account_test_reject_community_roster"));
     assert_eq!(f.snapshot().await["relay_members"], before["relay_members"]);
-    assert_eq!(rosters(&f.pool).await, old_rosters);
+    assert_eq!(rosters(&f).await, old_rosters);
     sqlx::query("ALTER TABLE events DROP CONSTRAINT account_test_reject_community_roster")
         .execute(&f.pool)
         .await
@@ -106,7 +108,7 @@ async fn community_only_membership_refresh_is_atomic_and_preserves_other_communi
         .unwrap()
         .iter()
         .any(|tag| tag[1] == TARGET));
-    let after = rosters(&f.pool).await;
+    let after = rosters(&f).await;
     let other = |rows: &Value| {
         rows.as_array()
             .unwrap()
@@ -123,7 +125,7 @@ async fn community_only_membership_refresh_is_atomic_and_preserves_other_communi
             .items,
         0
     );
-    assert_eq!(rosters(&f.pool).await, after);
+    assert_eq!(rosters(&f).await, after);
 }
 
 #[tokio::test]
@@ -456,7 +458,7 @@ async fn membership_removal_blocks_a_first_agent_link_until_commit() {
 async fn membership_removal_rechecks_the_signer_under_the_roster_lock() {
     let f = Fixture::new().await;
     let community = f.options.community;
-    assert_eq!(rosters(&f.pool).await, json!([]));
+    assert_eq!(rosters(&f).await, json!([]));
 
     // A roster write with another key, not committed yet.
     let other_key = nostr::Keys::parse(&format!("{:064x}", 2)).unwrap();
