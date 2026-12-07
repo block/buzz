@@ -73,7 +73,13 @@ jobs:
       - name: Verify tag-bound release source
         run: scripts/verify-release-ref.sh desktop-v "$VERSION"
 
-      - uses: cashapp/activate-hermit@cea9af7913204a965fd488637a8d1811bba2e616 # v1
+      # cashapp/activate-hermit's step, inlined: it nests an unpinned actions/cache.
+
+      - name: Activate Hermit
+
+        shell: bash
+
+        run: ./bin/hermit env --raw >> "$GITHUB_ENV"
 
       - name: Install desktop dependencies
         run: just desktop-install-ci
@@ -287,7 +293,13 @@ jobs:
       - name: Verify tag-bound release source
         run: scripts/verify-release-ref.sh desktop-v "$VERSION"
 
-      - uses: cashapp/activate-hermit@cea9af7913204a965fd488637a8d1811bba2e616 # v1
+      # cashapp/activate-hermit's step, inlined: it nests an unpinned actions/cache.
+
+      - name: Activate Hermit
+
+        shell: bash
+
+        run: ./bin/hermit env --raw >> "$GITHUB_ENV"
 
       - name: Install desktop dependencies
         run: just desktop-install-ci
@@ -509,7 +521,13 @@ jobs:
           VERSION: ${{ needs.setup.outputs.version }}
         run: scripts/verify-release-ref.sh desktop-v "$VERSION"
 
-      - uses: cashapp/activate-hermit@cea9af7913204a965fd488637a8d1811bba2e616 # v1
+      # cashapp/activate-hermit's step, inlined: it nests an unpinned actions/cache.
+
+      - name: Activate Hermit
+
+        shell: bash
+
+        run: ./bin/hermit env --raw >> "$GITHUB_ENV"
 
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2.9.1
         with:

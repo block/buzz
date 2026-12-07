@@ -31,7 +31,13 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: cashapp/activate-hermit@cea9af7913204a965fd488637a8d1811bba2e616 # v1
+      # cashapp/activate-hermit's step, inlined: it nests an unpinned actions/cache.
+
+      - name: Activate Hermit
+
+        shell: bash
+
+        run: ./bin/hermit env --raw >> "$GITHUB_ENV"
 
       - name: Add Rust target
         run: rustup target add "$TARGET"
