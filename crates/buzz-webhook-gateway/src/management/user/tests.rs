@@ -148,6 +148,7 @@ async fn exercise(store: Arc<dyn Store>) {
         },
         rate_limiter: Arc::new(RateLimiter::new(100)),
         now: chrono::Utc::now,
+        draining: tokio_util::sync::CancellationToken::new(),
         public_scheme: RelayScheme::Https,
     };
     let first = crate::router(state.clone());
@@ -674,6 +675,7 @@ impl Harness {
             },
             rate_limiter: Arc::new(RateLimiter::new(100)),
             now: chrono::Utc::now,
+            draining: tokio_util::sync::CancellationToken::new(),
             public_scheme: RelayScheme::Https,
         };
         let app = crate::router(state);

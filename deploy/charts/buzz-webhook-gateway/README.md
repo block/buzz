@@ -24,4 +24,4 @@ A packaged chart defaults to its matching image tag. When installing from this d
 
 ## Connect
 
-The `<release>` ClusterIP Service serves webhook intake and configured owner management routes on port 8080. Preserve the Host header when routing HTTPS requests. Kubernetes uses private port 8081 for `/_liveness` (startup and liveness) and `/_readiness`. Prometheus can scrape `GET /metrics` on port 8080.
+The `<release>` ClusterIP Service serves webhook intake and configured owner management routes on port 8080. Preserve the Host header when routing HTTPS requests. Kubernetes uses the same port for `/_liveness` (startup and liveness) and `/_readiness`. Prometheus can scrape `GET /metrics` on port 8080.

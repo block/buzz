@@ -30,6 +30,8 @@ pub struct AppState {
     pub rate_limiter: Arc<RateLimiter>,
     /// Injectable clock so tests can drive secret grace windows.
     pub now: fn() -> DateTime<Utc>,
+    /// Signals shutdown to readiness checks.
+    pub draining: CancellationToken,
     /// Scheme used when reporting an integration's `delivery_url`.
     pub public_scheme: RelayScheme,
 }
@@ -51,12 +53,12 @@ async fn live() -> Json<serde_json::Value> {
     Json(serde_json::json!({ "status": "alive" }))
 }
 
-async fn ready(State((store, draining)): State<(Arc<dyn Store>, CancellationToken)>) -> Response {
+async fn ready(State(state): State<AppState>) -> Response {
     use crate::metrics::{record_readiness_failure, ReadinessFailure};
     let failure = tokio::select! {
         biased;
-        _ = draining.cancelled() => ReadinessFailure::NotAccepting,
-        result = tokio::time::timeout(Duration::from_secs(1), store.ready()) => {
+        _ = state.draining.cancelled() => ReadinessFailure::NotAccepting,
+        result = tokio::time::timeout(Duration::from_secs(1), state.store.ready()) => {
             if matches!(result, Ok(Ok(()))) {
                 return Json(serde_json::json!({ "status": "ready" })).into_response();
             }
@@ -67,14 +69,6 @@ async fn ready(State((store, draining)): State<(Arc<dyn Store>, CancellationToke
     error(StatusCode::SERVICE_UNAVAILABLE, "not_ready")
 }
 
-/// Build the private Kubernetes probe router.
-pub fn private_probes(store: Arc<dyn Store>, draining: CancellationToken) -> Router {
-    Router::new()
-        .route("/_liveness", get(live))
-        .route("/_readiness", get(ready))
-        .with_state((store, draining))
-}
-
 /// Build the gateway router for the public listener.
 pub fn router(state: AppState) -> Router {
     let mut app =
@@ -82,10 +76,12 @@ pub fn router(state: AppState) -> Router {
     if state.user_management.is_some() {
         app = app.merge(crate::management::user::routes());
     }
-    app.with_state(state)
+    app.route("/_liveness", get(live))
+        .route("/_readiness", get(ready))
+        .with_state(state)
 }
 
-/// Serve intake, owner management and Prometheus scrapes on the public listener.
+/// Serve gateway routes, health probes and Prometheus scrapes on the public listener.
 pub fn router_with_metrics(state: AppState, handle: PrometheusHandle) -> Router {
     router(state).route("/metrics", get(scrape_metrics).with_state(handle))
 }
@@ -122,22 +118,39 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn probes_are_private_and_only_readiness_requires_postgres() {
+    async fn public_probes_only_require_postgres_for_readiness() {
         let pool = PgPoolOptions::new().connect_lazy_with(PgConnectOptions::new());
         pool.close().await;
         let store = Arc::new(crate::postgres::PostgresStore::new(pool));
-        let private = private_probes(store, CancellationToken::new());
+        let public = router(AppState {
+            store,
+            secrets: Arc::new(
+                SecretKeyring::new(vec![
+                    crate::secrets::SecretKey::new("test", &[9; 32]).unwrap()
+                ])
+                .unwrap(),
+            ),
+            user_management: None,
+            intake: IntakeLimits {
+                max_body_bytes: 1024,
+                timestamp_tolerance_seconds: 30,
+            },
+            rate_limiter: Arc::new(RateLimiter::new(100)),
+            now: Utc::now,
+            draining: CancellationToken::new(),
+            public_scheme: RelayScheme::Https,
+        });
         assert_eq!(
-            get_response(private.clone(), "/").await.0,
+            get_response(public.clone(), "/").await.0,
             StatusCode::NOT_FOUND
         );
-        let (status, body) = get_response(private.clone(), "/_liveness").await;
+        let (status, body) = get_response(public.clone(), "/_liveness").await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(
             serde_json::from_slice::<Value>(&body).unwrap(),
             json!({"status":"alive"})
         );
-        let (status, body) = get_response(private, "/_readiness").await;
+        let (status, body) = get_response(public, "/_readiness").await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(
             serde_json::from_slice::<Value>(&body).unwrap(),

@@ -287,6 +287,7 @@ mod tests {
             },
             rate_limiter: Arc::new(RateLimiter::new(per_minute)),
             now: Utc::now,
+            draining: tokio_util::sync::CancellationToken::new(),
             public_scheme: crate::config::RelayScheme::Https,
         };
         let public = crate::http::router(state);
