@@ -3465,15 +3465,24 @@ async fn ingest_event_inner(
                         "restricted: channel is private".into(),
                     ));
                 }
-                Some(ch) if ch.admin_adds => {
-                    return Err(IngestError::Rejected(
-                        "restricted: only owners and admins can add people to this channel".into(),
-                    ));
-                }
                 None => {
                     return Err(IngestError::Rejected("invalid: channel not found".into()));
                 }
                 _ => {} // open — OK
+            }
+        }
+        // With `admin_adds` on, only a non-member's join is refused: an
+        // active member's join changes nothing and succeeds.
+        if let (Some(ch_id), Some(ch)) = (channel_id, channel_row.as_ref()) {
+            if ch.admin_adds
+                && !state
+                    .is_member_cached(tenant.community(), ch_id, &event.pubkey.to_bytes())
+                    .await
+                    .map_err(|e| IngestError::Internal(format!("error: {}", e.kind())))?
+            {
+                return Err(IngestError::Rejected(
+                    "restricted: only owners and admins can add people to this channel".into(),
+                ));
             }
         }
     }

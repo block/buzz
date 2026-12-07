@@ -3053,19 +3053,21 @@ pub(crate) async fn join_channel_as_self(
     if channel.archived_at.is_some() {
         return Err(anyhow::anyhow!("channel is archived"));
     }
-    if channel.admin_adds {
-        return Err(anyhow::anyhow!(
-            "only owners and admins can add people to this channel"
-        ));
-    }
 
     // Skip if already an active member — prevents duplicate join notifications.
     // Fail closed on DB errors rather than falling through to add_member.
+    // This runs before the `admin_adds` refusal, so an active member's join
+    // changes nothing and succeeds whatever the setting.
     if state
         .is_member_cached(tenant.community(), channel_id, pubkey)
         .await?
     {
         return Ok(SelfJoinOutcome::AlreadyMember);
+    }
+    if channel.admin_adds {
+        return Err(anyhow::anyhow!(
+            "only owners and admins can add people to this channel"
+        ));
     }
 
     // A self-join gets the channel's `join_role`, read by `put_member` under

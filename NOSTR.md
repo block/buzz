@@ -122,7 +122,7 @@ What each role can do:
 | Read, leave | Yes | Yes | Yes |
 | Post, reply, edit, delete own, react, artifacts, canvas, forum, pins, typing, workflow messages, huddles | No | Yes | Yes |
 | Topic, purpose (kind:9002) | No | Yes | Yes |
-| Add people (kind:9000) | No | Yes, as member, guest or bot | Yes; only owners can grant owner |
+| Add people (kind:9000) | No | Yes, as member, guest or bot, unless `admin_adds` is on | Yes; only owners can grant owner |
 | Push to the channel's git repositories | No | Yes | Yes |
 | Name, about, visibility, TTL, `join_role`, `unlisted`, `admin_adds` | No | No | Yes |
 
@@ -134,8 +134,8 @@ Other rules:
 
 - A non-member adding themselves with kind:9000 may ask for `join_role` or a
   lower role. A higher role is refused.
-- Any member who can write (member, bot, owner or admin) can make a guest a
-  member with kind:9000 (`role` `member`). This is the same for a person and
+- While `admin_adds` is off, any member who can write (member, bot, owner or
+  admin) can make a guest a member with kind:9000 (`role` `member`). This is the same for a person and
   an agent. Owners and admins can make other role changes, except that only
   owners may grant ownership or change an owner's role. Admins cannot promote
   themselves or anyone else to owner. Only owners may remove other owners;
@@ -214,9 +214,11 @@ setting is `admin_adds` on the channel, off by default.
   before the event is stored, as on kind:9002.
 - While it is on, a kind:9000 from anyone but an owner or admin is refused
   (`only owners and admins can add people to this channel`) if it would add
-  someone or change a role. One from a member that leaves an active
-  member's role as it is still succeeds, as before. kind:9021 is refused with `restricted:` and
-  the same message.
+  someone or change a role. A kind:9000 from a member who can post that
+  repeats an active member's current role, or from a guest naming
+  themselves, succeeds and changes nothing. A kind:9021 from a non-member is
+  refused with `restricted:` and the same message; one from an active member
+  succeeds and changes nothing.
 - It stacks on top of the other rules: `visibility`, `join_role` and each
   agent's `channel_add_policy` still apply to an owner's or admin's add.
 - A non-member cannot post or join a huddle in such a channel, since they
@@ -233,15 +235,13 @@ setting is `admin_adds` on the channel, off by default.
   setting that wins.
 - kind:39000 carries a bare `["admin_adds"]` flag while it is on, and NIP-29
   `restricted` and `closed`.
-- Only stream and forum channels take it. Other types, such as DMs, admit
-  people in ways that never read it, so a kind:9007 or kind:9002 that would
-  leave one with `admin_adds` on is refused: `admin_adds is only available
-  on stream and forum channels`.
+- Only stream and forum channels take it. On any other type, a kind:9007
+  that turns it on, or a kind:9002 with an `admin_adds` tag of either value,
+  is refused: `admin_adds is only available on stream and forum channels`.
 - It is refused on a starter channel: an open, unarchived stream named
-  `general` or `welcome-everyone` (trimmed, ignoring case). Released apps
-  join every invitee to those by kind:9021 and retry a refusal, so the
-  relay refuses a kind:9007 or kind:9002 that would leave such a channel with
-  `admin_adds` on, including a rename, opening or unarchiving:
+  `general` or `welcome-everyone` (trimmed, ignoring case). A kind:9007 or
+  kind:9002 that would leave such a channel with `admin_adds` on, including
+  a rename, opening or unarchiving, is refused:
   `admin_adds is not available on the general and welcome-everyone
   channels`.
 - Each change is announced by one kind:40099 `admin_adds_changed` system

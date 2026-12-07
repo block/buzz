@@ -12,6 +12,7 @@ use crate::handlers::group_state_postgres_tests::{
     community, create_channel, edit_channel, group_state_tags, http_auth, state,
 };
 use crate::handlers::ingest::ingest_event;
+use crate::handlers::side_effects::{join_channel_as_self, SelfJoinOutcome};
 use crate::state::AppState;
 
 /// Ingest a kind of `keys` in `channel_id` with `extra` tags after the `h`,
@@ -63,10 +64,10 @@ async fn role(
 /// Nobody joins or posts in it on their own, a member adds nobody and cannot
 /// change the setting, and a relay admin cannot make it a default channel. Turned
 /// off by its owner, the usual open-channel rules return.
-/// Mutation: drop `restricted` for `admin_adds`, the kind:9021 refusal, the
-/// `decide_member_put` rule or its non-member no-op guard, the
-/// non-member post rule, `admin_adds` from the privileged kind:9002 tags, or
-/// the `auto_join` refusal → RED.
+/// Mutation: drop `restricted` for `admin_adds`, the kind:9021 refusal or its
+/// active-member skip, the `decide_member_put` rule or its non-member no-op
+/// guard, the non-member post rule, `admin_adds` from the privileged kind:9002
+/// tags, or the `auto_join` refusal → RED.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn only_owners_and_admins_admit_in_an_admin_adds_channel() {
@@ -105,6 +106,32 @@ async fn only_owners_and_admins_admit_in_an_admin_adds_channel() {
     assert!(
         refused.contains("restricted: only owners and admins"),
         "{refused}"
+    );
+    // An active member's join changes nothing, so it still succeeds, and the
+    // join side effect skips them rather than refusing.
+    send(&state, &tenant, &member, 9021, channel_id, &[])
+        .await
+        .expect("an active member's join");
+    assert_eq!(
+        join_channel_as_self(&tenant, &state, channel_id, &member.public_key().to_bytes())
+            .await
+            .expect("an active member's self-join"),
+        SelfJoinOutcome::AlreadyMember
+    );
+    assert!(
+        join_channel_as_self(
+            &tenant,
+            &state,
+            channel_id,
+            &outsider.public_key().to_bytes()
+        )
+        .await
+        .is_err(),
+        "a non-member's self-join is refused"
+    );
+    assert_eq!(
+        role(&state, &tenant, channel_id, &member).await.as_deref(),
+        Some("member")
     );
     assert!(
         send(&state, &tenant, &outsider, 9, channel_id, &[])
@@ -268,10 +295,12 @@ async fn owners_and_admins_turn_admin_adds_on_with_an_edit() {
 /// streams named `general` and `welcome-everyone`, by kind:9021 and retry a
 /// refusal forever. So `admin_adds` is refused on one, at create and by any
 /// edit that would leave one with it on, and allowed once it is not a starter.
-/// It is refused the same way on any channel type but stream and forum.
+/// It is refused the same way on any channel type but stream and forum, where
+/// an edit may not carry the tag at all, `false` included.
 /// Mutation: drop the starter or type check from `admin_adds_refusal`, drop
-/// its call from `insert_channel_rows` or from `apply_channel_metadata_event`,
-/// or decide it on the stored state instead of the state the edit leaves → RED.
+/// the edit's any-tag type check, drop its call from `insert_channel_rows` or
+/// from `apply_channel_metadata_event`, or decide it on the stored state
+/// instead of the state the edit leaves → RED.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn admin_adds_is_refused_on_starters_and_non_stream_channels() {
@@ -405,6 +434,11 @@ async fn admin_adds_is_refused_on_starters_and_non_stream_channels() {
     type_refusal(
         edit_channel(&state, &tenant, &owner, dm, &[&["admin_adds", "true"]]).await,
         "turn admin_adds on in a DM",
+    );
+    // `false` too: a type that can never have it takes no `admin_adds` tag.
+    type_refusal(
+        edit_channel(&state, &tenant, &owner, dm, &[&["admin_adds", "false"]]).await,
+        "write admin_adds false in a DM",
     );
     let forum = Uuid::new_v4();
     send(

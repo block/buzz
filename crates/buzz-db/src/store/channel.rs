@@ -509,6 +509,13 @@ const ADMIN_ADDS_STARTER_REFUSAL: &str =
 /// The refusal for a channel type outside [`ADMIN_ADDS_CHANNEL_TYPES`].
 const ADMIN_ADDS_TYPE_REFUSAL: &str = "admin_adds is only available on stream and forum channels";
 
+/// Whether a channel of `channel_type` may carry an `admin_adds` setting.
+fn admin_adds_type_allowed(channel_type: &str) -> bool {
+    ADMIN_ADDS_CHANNEL_TYPES
+        .iter()
+        .any(|allowed| allowed.as_str() == channel_type)
+}
+
 /// Why a channel left in this state may not have `admin_adds` on, if it may
 /// not: its type is not in [`ADMIN_ADDS_CHANNEL_TYPES`], or it is a starter
 /// (see [`admin_adds_strands_starter`]).
@@ -521,10 +528,7 @@ fn admin_adds_refusal(
 ) -> Option<&'static str> {
     if !admin_adds {
         None
-    } else if !ADMIN_ADDS_CHANNEL_TYPES
-        .iter()
-        .any(|allowed| allowed.as_str() == channel_type)
-    {
+    } else if !admin_adds_type_allowed(channel_type) {
         Some(ADMIN_ADDS_TYPE_REFUSAL)
     } else if admin_adds_strands_starter(admin_adds, name, channel_type, visibility, archived) {
         Some(ADMIN_ADDS_STARTER_REFUSAL)
@@ -1994,9 +1998,15 @@ pub(crate) async fn apply_channel_metadata_event(
             ));
         }
     }
+    let (locked_name, channel_type) = locked.name_and_type();
+    // Any `admin_adds` tag, `false` too, is refused on a type that can never
+    // have the setting, as `auto_join` is: a no-op write would still post an
+    // `admin_adds_changed` notice there.
+    if edit.columns.admin_adds.is_some() && !admin_adds_type_allowed(channel_type) {
+        return Err(DbError::AccessDenied(ADMIN_ADDS_TYPE_REFUSAL.into()));
+    }
     // Decided on the state this event leaves behind, so renaming, opening or
     // unarchiving a starter with `admin_adds` on is refused too.
-    let (locked_name, channel_type) = locked.name_and_type();
     if let Some(refusal) = admin_adds_refusal(
         edit.columns.admin_adds.unwrap_or(locked.admin_adds()),
         edit.columns.name.as_deref().unwrap_or(locked_name),
@@ -4117,7 +4127,7 @@ mod scope_tests {
     #[tokio::test]
     async fn channel_and_membership_calls_reject_a_scope_of_the_wrong_kind() {
         let pool = sqlx::postgres::PgPoolOptions::new()
-            .connect_lazy("postgres://scope:scope@127.0.0.1:1/scope")
+            .connect_lazy("postgres://scope:scope@127.0.0.1:1/scope") // sadscan:disable np.postgres.1 -- unreachable test fixture
             .expect("lazy pool");
         pool.close().await;
         let db = Db::from_pool(pool);
