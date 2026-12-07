@@ -1537,22 +1537,24 @@ mod external_infra {
                 f.call_path(
                     &path,
                     &key,
-                    Some(json!({"branch": "main", "expected_manifest": digest})),
+                    Some(json!({"branch": "legacy", "expected_manifest": digest})),
                     None,
                 )
                 .await
             }
         };
 
+        // The store starts on `main` whatever branch the first push had
+        // checked out.
         let (status, body) = f.call_path(&path, &member, None, None).await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body["head"], "refs/heads/legacy");
+        assert_eq!(body["head"], "refs/heads/main");
         for key in [&member, &admin] {
             assert_eq!(set(key.clone()).await.0, StatusCode::FORBIDDEN);
         }
         let (status, body) = set(owner.clone()).await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body["head"], "refs/heads/main");
+        assert_eq!(body["head"], "refs/heads/legacy");
     }
 
     #[tokio::test]
