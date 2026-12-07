@@ -138,7 +138,9 @@ pub async fn write_community_member(
             .await
             .map_err(database)?,
         Action::Remove => {
-            let cause_id = Uuid::new_v4().to_string();
+            // No event caused this removal, so the close frame's OK carries
+            // the all-zero event ID, as other server-initiated disconnects do.
+            let cause_id = "0".repeat(64);
             match remove_member(
                 &tenant,
                 &state,
