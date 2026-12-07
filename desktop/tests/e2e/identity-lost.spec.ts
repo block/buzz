@@ -4,6 +4,7 @@ import { nsecEncode } from "nostr-tools/nip19";
 
 import { waitForAnimations } from "../helpers/animations";
 import { installMockBridge, TEST_IDENTITIES } from "../helpers/bridge";
+import { passThroughBackupStep } from "../helpers/onboarding";
 
 test("normal first launch uses the already-persisted identity", async ({
   page,
@@ -418,6 +419,210 @@ test("start-new-identity from lost mode persists the ephemeral key after confirm
     )
     .toBe(true);
 });
+
+for (const communityAlreadyConfigured of [true, false]) {
+  test(`starting a new identity still allows phone recovery after ${communityAlreadyConfigured ? "existing" : "first"} community membership denial`, async ({
+    page,
+  }, testInfo) => {
+    const relayUrl = "wss://community.example.org";
+    if (communityAlreadyConfigured) {
+      await page.addInitScript(
+        ({ originalPubkey, relayUrl }) => {
+          const communityId = "e2e-existing-community";
+          window.localStorage.setItem("buzz-active-community-id", communityId);
+          window.localStorage.setItem(
+            "buzz-communities",
+            JSON.stringify([
+              {
+                id: communityId,
+                name: "Example Community",
+                relayUrl,
+                pubkey: originalPubkey,
+                addedAt: new Date().toISOString(),
+              },
+              {
+                id: "e2e-second-community",
+                name: "Second Community",
+                relayUrl: "wss://second.example.org",
+                pubkey: originalPubkey,
+                addedAt: new Date().toISOString(),
+              },
+            ]),
+          );
+        },
+        { originalPubkey: TEST_IDENTITIES.alice.pubkey, relayUrl },
+      );
+    }
+    const bridgeOptions = {
+      relayWsUrl: relayUrl,
+      skipCommunitySeed: true,
+      skipOnboardingSeed: true,
+    };
+    await installMockBridge(page, { identityLost: true }, bridgeOptions);
+    await page.goto("/");
+    page.once("dialog", (dialog) => dialog.accept());
+    await page.getByRole("button", { name: "Start new identity" }).click();
+    await expect(page.getByTestId("relaunch-required")).toBeVisible();
+    await page.getByTestId("relaunch-app").click();
+    await expect
+      .poll(() =>
+        page.evaluate(() =>
+          window.__BUZZ_E2E_COMMAND_LOG__?.map(({ command }) => command),
+        ),
+      )
+      .toContain("plugin:process|restart");
+
+    // The native restart is a no-op in the bridge. Open a new page in the
+    // same context so app storage survives and the replacement key starts loaded.
+    const relaunched = await page.context().newPage();
+    await installMockBridge(
+      relaunched,
+      {
+        profileHasEvent: false,
+        profileUpdateError: "relay error 403: relay_membership_required",
+        relayRequiresMembership: false,
+        searchProfiles: [
+          { pubkey: TEST_IDENTITIES.alice.pubkey, displayName: "Alice" },
+        ],
+      },
+      bridgeOptions,
+    );
+    await relaunched.goto("/");
+
+    await relaunched
+      .getByRole("button", { name: "Create a new identity key" })
+      .click();
+    await relaunched
+      .getByRole("button", { name: "Create my private key" })
+      .click();
+    await passThroughBackupStep(relaunched);
+    await relaunched.getByTestId("onboarding-setup-skip").click();
+    if (communityAlreadyConfigured) {
+      await expect(
+        relaunched.getByRole("heading", { name: "What should we call you?" }),
+      ).toBeVisible();
+      await waitForAnimations(relaunched);
+      await relaunched
+        .getByTestId("onboarding-display-name")
+        .fill("Example User");
+      await relaunched.getByTestId("onboarding-next").click();
+    } else {
+      await relaunched.getByTestId("community-choice-join").click();
+      await relaunched.getByTestId("invite-redeem-input").fill(relayUrl);
+      await relaunched.getByTestId("invite-redeem-submit").click();
+      await relaunched
+        .getByTestId("community-profile-name-key")
+        .fill("Example User");
+      await relaunched.getByTestId("community-profile-next").click();
+    }
+
+    const denial = relaunched.getByTestId("membership-denied");
+    await expect(
+      denial.getByRole("heading", { name: "Not a member yet" }),
+    ).toBeVisible();
+    await waitForAnimations(relaunched);
+    await relaunched.screenshot({
+      path: testInfo.outputPath("membership-denial.png"),
+    });
+    const recover = denial.getByRole("button", {
+      name: "Recover an existing identity",
+    });
+    await expect(recover).toBeVisible();
+    await recover.click();
+    await expect(
+      denial.getByLabel("Private key", { exact: true }),
+    ).toBeVisible();
+    await denial.getByRole("button", { name: "Use a backup file" }).click();
+    await expect(
+      denial.getByTestId("nostr-import-backup-picker"),
+    ).toBeVisible();
+    await denial.getByRole("button", { name: "Back", exact: true }).click();
+
+    const recoverFromPhone = denial.getByRole("button", {
+      name: "Recover from your phone",
+    });
+    const qr = denial.getByTestId("identity-recovery-qr");
+    await relaunched.setViewportSize({ width: 900, height: 650 });
+    await recoverFromPhone.click();
+    await expect(qr).toBeVisible();
+    await waitForAnimations(relaunched);
+    await relaunched.screenshot({
+      path: testInfo.outputPath("phone-recovery.png"),
+    });
+    const back = denial.getByRole("button", { name: "Back", exact: true });
+    await expect(back).toBeInViewport({ ratio: 1 });
+    await back.click();
+    await expect(recoverFromPhone).toBeVisible();
+    await expect(qr).toHaveCount(0);
+
+    await recoverFromPhone.click();
+    await expect(qr).toBeVisible();
+    const originalIdentity = TEST_IDENTITIES.alice;
+    const machineCompletionKey = `buzz-machine-onboarding-complete.v2:${originalIdentity.pubkey}`;
+    expect(
+      await relaunched.evaluate(
+        (key) => localStorage.getItem(key),
+        machineCompletionKey,
+      ),
+    ).toBeNull();
+    await relaunched.evaluate(async () => {
+      await window.__TAURI_INTERNALS__?.invoke?.("plugin:event|emit", {
+        event: "pairing-sas-received",
+        payload: { sas: "123456" },
+      });
+    });
+    const confirmCode = denial.getByRole("button", { name: "Codes match" });
+    await expect(confirmCode).toBeInViewport({ ratio: 1 });
+    await confirmCode.click();
+    await expect(
+      denial.getByRole("button", { name: "Back", exact: true }),
+    ).toBeDisabled();
+    if (communityAlreadyConfigured) {
+      await relaunched.evaluate(() => {
+        // Let the recovered key's seeded relay profile be visible on lookup.
+        const mock = window.__BUZZ_E2E__?.mock;
+        if (mock) mock.profileHasEvent = undefined;
+      });
+    }
+    await relaunched.evaluate(async (identity) => {
+      await window.__TAURI_INTERNALS__?.invoke?.(
+        "complete_identity_recovery_pairing",
+        { identity },
+      );
+    }, originalIdentity);
+
+    await expect(denial).toHaveCount(0);
+    if (communityAlreadyConfigured) {
+      const newRelayUrl = "wss://third.example.org";
+      await relaunched.getByTestId("community-rail-add").click();
+      await relaunched.getByTestId("add-community-join").click();
+      await relaunched.getByTestId("invite-redeem-input").fill(newRelayUrl);
+      await relaunched.getByTestId("invite-redeem-submit").click();
+      await expect
+        .poll(() =>
+          relaunched.evaluate((url) => {
+            const communities = JSON.parse(
+              localStorage.getItem("buzz-communities") ?? "[]",
+            ) as Array<{ relayUrl: string; pubkey?: string }>;
+            return communities.find(({ relayUrl }) => relayUrl === url)?.pubkey;
+          }, newRelayUrl),
+        )
+        .toBe(originalIdentity.pubkey);
+    } else {
+      const recoveredName = relaunched.getByTestId(
+        "community-profile-name-key",
+      );
+      await expect(recoveredName).toBeVisible();
+      await expect(recoveredName).not.toHaveValue("Example User");
+    }
+    expect(
+      await relaunched.evaluate(
+        (key) => localStorage.getItem(key),
+        machineCompletionKey,
+      ),
+    ).toBe("true");
+  });
+}
 
 test("cancelling start-new-identity in lost mode stays on the import screen", async ({
   page,

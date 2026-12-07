@@ -70,6 +70,7 @@ import { hydrateChannelHeads } from "@/features/messages/lib/channelHeadCache";
 import { useIdentityQuery } from "@/shared/api/hooks";
 import { isSharedIdentity as isSharedIdentityCmd } from "@/shared/api/tauri";
 import { getProfile } from "@/shared/api/tauriProfiles";
+import type { Identity } from "@/shared/api/types";
 import {
   type AddCommunityDeepLinkPayload,
   listenForDeepLinks,
@@ -270,9 +271,8 @@ function CommunityQueryProvider({
 
 /**
  * Watches the community-scoped identity query and fires once the active
- * pubkey changes after mount — i.e. an in-app key import through the
- * relay-scoped onboarding flow, which writes the new identity to the
- * community query client only. The parent uses the signal to rebuild the
+ * pubkey changes after mount before the machine query sees the change.
+ * The parent uses the signal to rebuild the
  * entire community boundary (query client, AppReady subtree, module
  * singletons via useCommunityInit) so a replacement identity never inherits
  * the previous identity's cached queries or draft-store bucket.
@@ -305,10 +305,12 @@ function AppReady({
   continueOnboarding,
   isSharedIdentity,
   isCommunitySwitch,
+  onIdentityRecovered,
 }: {
   continueOnboarding: boolean;
   isSharedIdentity: boolean;
   isCommunitySwitch: boolean;
+  onIdentityRecovered: (identity: Identity) => void;
 }) {
   const onboarding = useAppOnboardingState(isSharedIdentity);
 
@@ -337,6 +339,7 @@ function AppReady({
           onboarding.flow.initialProfileDecisionSettled
         }
         key={onboarding.currentPubkey ?? "anonymous"}
+        onIdentityRecovered={onIdentityRecovered}
       />
     );
   }
@@ -365,11 +368,13 @@ function CommunityApp({
   continueOnboarding,
   currentPubkey,
   onBackToMachineConfig,
+  onIdentityRecovered,
   sharedIdentity,
 }: {
   continueOnboarding: boolean;
   currentPubkey: string | null;
   onBackToMachineConfig: () => void;
+  onIdentityRecovered: (identity: Identity) => void;
   sharedIdentity: boolean;
 }) {
   const {
@@ -411,10 +416,8 @@ function CommunityApp({
   // ahead of the first apply_workspace call.
   useNestNotifications();
 
-  // Increments when the community-scoped identity is replaced in-app (key
-  // import through the relay onboarding flow). Machine-level identity changes
-  // already reach this component through the currentPubkey prop; this covers
-  // imports that only the community query client observes.
+  // Machine-level identity changes reach this component through currentPubkey.
+  // The epoch also covers changes first observed by the community query client.
   const [signerEpoch, bumpSignerEpoch] = useReducer(
     (epoch: number) => epoch + 1,
     0,
@@ -671,6 +674,7 @@ function CommunityApp({
           isCommunitySwitch={isCommunitySwitch}
           key={communityKey}
           isSharedIdentity={sharedIdentity}
+          onIdentityRecovered={onIdentityRecovered}
         />
         {showBootSplashOverlay ? (
           <div
@@ -717,8 +721,18 @@ function CommunityApp({
           }
         >
           <CommunityOnboardingFlow
+            key={
+              transaction.source === "first-community"
+                ? currentPubkey
+                : undefined
+            }
             onCancel={handleCommunityOnboardingCancel}
             onConnect={handleCommunityOnboardingConnect}
+            onIdentityRecovered={
+              transaction.source === "first-community"
+                ? onIdentityRecovered
+                : undefined
+            }
           />
         </div>
       ) : null}
@@ -752,6 +766,16 @@ function MachineBootstrap({ sharedIdentity }: { sharedIdentity: boolean }) {
       machine.complete(pubkey);
     },
     [machine.complete],
+  );
+
+  const applyRecoveredIdentity = useCallback(
+    (identity: Identity) => {
+      // Community onboarding follows device setup. Carry that completion
+      // forward before changing the signer used by the machine gate.
+      machine.complete(identity.pubkey);
+      machine.queryClient.setQueryData(["identity"], identity);
+    },
+    [machine.complete, machine.queryClient],
   );
 
   const openAddCommunity = useCallback(
@@ -793,6 +817,7 @@ function MachineBootstrap({ sharedIdentity }: { sharedIdentity: boolean }) {
         continueOnboarding={continueOnboarding}
         currentPubkey={machine.currentPubkey}
         onBackToMachineConfig={reopenMachineConfig}
+        onIdentityRecovered={applyRecoveredIdentity}
         sharedIdentity={sharedIdentity}
       />
     );

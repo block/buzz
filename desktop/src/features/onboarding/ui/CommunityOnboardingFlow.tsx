@@ -16,6 +16,7 @@ import {
 import { useAvatarPresentation } from "@/features/profile/avatarPresentationStore";
 import { registerAvatarWhenReady } from "@/features/profile/avatarProfileSync";
 import { profileQueryKey } from "@/features/profile/hooks";
+import type { Identity } from "@/shared/api/types";
 import { ProfileAvatar } from "@/features/profile/ui/ProfileAvatar";
 import {
   parseEmojiAvatarDataUrl,
@@ -157,9 +158,11 @@ function LoadingDots({ label }: { label: string }) {
 export function CommunityOnboardingFlow({
   onCancel,
   onConnect,
+  onIdentityRecovered,
 }: {
   onCancel: () => void;
   onConnect: () => void;
+  onIdentityRecovered?: (identity: Identity) => void;
 }) {
   const { transaction, update, clear } = useCommunityOnboarding();
   const queryClient = useQueryClient();
@@ -193,6 +196,21 @@ export function CommunityOnboardingFlow({
   const [isMembershipDenied, setIsMembershipDenied] = React.useState(false);
   const [isCommunityChangeOpen, setIsCommunityChangeOpen] =
     React.useState(false);
+  const transactionId = transaction?.id;
+  const applyRecoveredIdentity = React.useCallback(
+    (identity: Identity) => {
+      relayClient.disconnect();
+      if (onIdentityRecovered) {
+        onIdentityRecovered(identity);
+      } else {
+        queryClient.setQueryData(["identity"], identity);
+      }
+      queryClient.removeQueries({ queryKey: profileQueryKey });
+      setIsMembershipDenied(false);
+      update({ stage: "connecting", error: undefined }, transactionId);
+    },
+    [onIdentityRecovered, queryClient, transactionId, update],
+  );
   const [isCurtainFading, setIsCurtainFading] = React.useState(false);
   const nameInputRef = React.useRef<HTMLInputElement | null>(null);
   const avatarTriggerRef = React.useRef<HTMLButtonElement | null>(null);
@@ -394,13 +412,11 @@ export function CommunityOnboardingFlow({
           activeRelayUrl={transaction.relayUrl}
           onBack={() => setIsMembershipDenied(false)}
           onChangeCommunity={() => setIsCommunityChangeOpen(true)}
-          onImportKey={async (nsec) => {
-            const identity = await importIdentity(nsec);
-            relayClient.disconnect();
-            queryClient.setQueryData(["identity"], identity);
-            queryClient.removeQueries({ queryKey: profileQueryKey });
-            setIsMembershipDenied(false);
-            update({ stage: "connecting", error: undefined });
+          onIdentityRecovered={
+            onIdentityRecovered ? applyRecoveredIdentity : undefined
+          }
+          onImportKey={async (nsec, password) => {
+            applyRecoveredIdentity(await importIdentity(nsec, password));
           }}
           onRetry={() => {
             setIsMembershipDenied(false);

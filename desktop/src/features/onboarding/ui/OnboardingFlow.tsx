@@ -13,6 +13,7 @@ import {
   importIdentity,
   persistCurrentIdentity,
 } from "@/shared/api/tauriIdentity";
+import type { Identity } from "@/shared/api/types";
 import { useSystemColorScheme } from "@/shared/theme/useSystemColorScheme";
 import { Button } from "@/shared/ui/button";
 import { AvatarStep } from "./AvatarStep";
@@ -87,6 +88,7 @@ type OnboardingFlowProps = {
   identityLost?: boolean;
   initialProfile: OnboardingProfileSeed;
   initialProfileDecisionSettled: boolean;
+  onIdentityRecovered: (identity: Identity) => void;
 };
 
 function isFallbackDisplayName(value?: string | null) {
@@ -156,14 +158,18 @@ export function OnboardingFlow({
   identityLost = false,
   initialProfile,
   initialProfileDecisionSettled,
+  onIdentityRecovered,
 }: OnboardingFlowProps) {
   const { complete, skipForNow } = actions;
   const { activeCommunity } = useCommunities();
   const queryClient = useQueryClient();
   const savedProfile = resolveSavedProfile(initialProfile);
   const profileUpdateMutation = useUpdateProfileMutation();
-  const { error: profileSaveError, isPending: isSavingProfile } =
-    profileUpdateMutation;
+  const {
+    error: profileSaveError,
+    isPending: isSavingProfile,
+    reset: resetProfileUpdate,
+  } = profileUpdateMutation;
   // When identity was lost (keyring cleared after migration), land the user
   // directly on the import step with a recovery notice rather than profile setup.
   const [currentPage, setCurrentPage] = React.useState<OnboardingPage>(
@@ -397,18 +403,23 @@ export function OnboardingFlow({
   // (keyed on pubkey in App.tsx) and re-runs the onboarding gate: the new
   // key's relay profile reseeds the steps, and a key that already finished
   // onboarding on this machine skips straight into the app.
-  const importExistingKey = React.useCallback(
-    async (nsec: string, password?: string) => {
-      const identity = await importIdentity(nsec, password);
+  const applyRecoveredIdentity = React.useCallback(
+    (identity: Identity) => {
       relayClient.disconnect();
-      queryClient.setQueryData(["identity"], identity);
+      onIdentityRecovered(identity);
       queryClient.removeQueries({ queryKey: profileQueryKey });
-      profileUpdateMutation.reset();
+      resetProfileUpdate();
       setDeniedPubkey("");
       setTransitionDirection("backward");
       setCurrentPage("profile");
     },
-    [profileUpdateMutation, queryClient],
+    [onIdentityRecovered, queryClient, resetProfileUpdate],
+  );
+  const importExistingKey = React.useCallback(
+    async (nsec: string, password?: string) => {
+      applyRecoveredIdentity(await importIdentity(nsec, password));
+    },
+    [applyRecoveredIdentity],
   );
 
   // Lost-mode "start new identity": confirm first (irreversible), then persist
@@ -485,6 +496,7 @@ export function OnboardingFlow({
             setCurrentPage(deniedFromPage);
           }}
           onChangeCommunity={() => setIsCommunityChangeOpen(true)}
+          onIdentityRecovered={applyRecoveredIdentity}
           onImportKey={importExistingKey}
           onRetry={() => {
             void saveProfileAndContinue(membershipRetryPage);

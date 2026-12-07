@@ -14969,10 +14969,14 @@ export function maybeInstallE2eTauriMocks() {
       case "cancel_pairing":
       case "confirm_pairing_sas":
         return null;
-      case "complete_identity_recovery_pairing":
+      case "complete_identity_recovery_pairing": {
         mockIdentityLostCleared = true;
+        const recovered = (payload as { identity?: TestIdentity } | null)
+          ?.identity;
+        if (recovered) writeStoredIdentityOverride(recovered);
         await emit("pairing-complete", {});
         return null;
+      }
       // ── NIP-IA identity archival ────────────────────────────────────────
       // These mocks drive the archive-button gate matrix in
       // tests/e2e/identity-archive.spec.ts. Defaults keep the button hidden
