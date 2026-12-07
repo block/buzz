@@ -7,7 +7,10 @@ use crate::{
     signer::SignerError,
     store::{ClaimedMessage, GroupKeyAction},
 };
-use buzz_ws_client::{HeaderMap, HeaderValue, NostrWsConnection, RelayMessage, WsClientError};
+use buzz_ws_client::{
+    connection::{AUTH_CHALLENGE_TIMEOUT_SECS, AUTH_OK_TIMEOUT_SECS},
+    HeaderMap, HeaderValue, NostrWsConnection, RelayMessage, WsClientError,
+};
 use nostr::{Event, JsonUtil, Kind, PublicKey, Url};
 use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::{json, Value};
@@ -221,9 +224,43 @@ impl RemoteSigner {
         }
         timeout(Duration::from_secs(30), async {
             let mut connection = NostrWsConnection::connect_with_headers(origin, headers).await?;
-            connection
-                .authenticate_with(|challenge| self.sign_challenge(origin, agent, challenge))
-                .await?;
+            // No subscriptions or publishes are active on this fresh socket.
+            let challenge_wait = Duration::from_secs(AUTH_CHALLENGE_TIMEOUT_SECS);
+            let challenge = timeout(challenge_wait, async {
+                loop {
+                    if let RelayMessage::Auth { challenge } =
+                        connection.next_event(challenge_wait).await?
+                    {
+                        if challenge.len() > 1024 {
+                            return Err(WsClientError::AuthFailed(
+                                "challenge exceeds 1024 bytes".into(),
+                            ));
+                        }
+                        return Ok(challenge);
+                    }
+                }
+            })
+            .await
+            .map_err(|_| WsClientError::NoAuthChallenge)??;
+            let auth = self.sign_challenge(origin, agent, challenge).await?;
+            let event_id = auth.id.to_hex();
+            let ack_wait = Duration::from_secs(AUTH_OK_TIMEOUT_SECS);
+            timeout(ack_wait, async {
+                connection.send_raw(&json!(["AUTH", auth])).await?;
+                loop {
+                    match connection.next_event(ack_wait).await? {
+                        RelayMessage::Ok(ok) if ok.event_id == event_id => {
+                            if !ok.accepted {
+                                return Err(WsClientError::AuthFailed(ok.message));
+                            }
+                            return Ok(());
+                        }
+                        _ => continue,
+                    }
+                }
+            })
+            .await
+            .map_err(|_| WsClientError::Timeout)??;
             Ok(connection)
         })
         .await

@@ -178,9 +178,6 @@ pub struct Config {
     pub relay_url: String,
     /// Public WebSocket URL of the dedicated device-pairing relay, when configured.
     pub pairing_relay_url: Option<String>,
-    /// HTTPS origin of the webhook gateway's user API, advertised in NIP-11.
-    /// Unset when `BUZZ_WEBHOOK_GATEWAY_API` is absent or empty.
-    pub webhook_gateway_api: Option<String>,
     /// Maximum number of concurrent WebSocket connections.
     pub max_connections: usize,
     /// Maximum number of concurrently executing message handlers.
@@ -618,27 +615,6 @@ fn parse_operator_api_origin(raw: &str) -> Result<String, ConfigError> {
     Ok(raw.trim_end_matches('/').to_string())
 }
 
-fn parse_webhook_gateway_api(raw: &str) -> Result<String, ConfigError> {
-    url::Url::parse(raw)
-        .ok()
-        .filter(|url| {
-            url.scheme() == "https"
-                && url.host().is_some()
-                && url.username().is_empty()
-                && url.password().is_none()
-                && url.path() == "/"
-                && url.query().is_none()
-                && url.fragment().is_none()
-        })
-        .map(|url| url.origin().ascii_serialization())
-        .ok_or_else(|| {
-            ConfigError::InvalidValue(
-                "BUZZ_WEBHOOK_GATEWAY_API must be an https origin with no credentials, path, query, or fragment"
-                    .to_string(),
-            )
-        })
-}
-
 /// The gateway's platform-neutral delivery route, and its APNs-named alias,
 /// which gateways keep serving until relays have moved to the neutral route.
 const PUSH_GATEWAY_DELIVERY_PATHS: [&str; 2] = ["/v1/deliveries", "/v1/deliveries/apns"];
@@ -921,12 +897,6 @@ impl Config {
                 }
                 Ok(value)
             })
-            .transpose()?;
-
-        let webhook_gateway_api = std::env::var("BUZZ_WEBHOOK_GATEWAY_API")
-            .ok()
-            .filter(|raw| !raw.trim().is_empty())
-            .map(|raw| parse_webhook_gateway_api(raw.trim()))
             .transpose()?;
 
         let max_connections = std::env::var("BUZZ_MAX_CONNECTIONS")
@@ -1673,7 +1643,6 @@ impl Config {
             db_max_lifetime_jitter_secs,
             relay_url,
             pairing_relay_url,
-            webhook_gateway_api,
             max_connections,
             max_concurrent_handlers,
             send_buffer_size,
@@ -2349,6 +2318,8 @@ mod tests {
     ) -> (Result<Config, ConfigError>, String) {
         use std::sync::{Arc, Mutex};
 
+        let _tracing = crate::test_support::tracing_dispatch_lock();
+
         #[derive(Clone)]
         struct CapturingMakeWriter {
             buf: Arc<Mutex<Vec<u8>>>,
@@ -2424,10 +2395,6 @@ mod tests {
 
     #[test]
     fn admin_token_set_is_ignored_and_warns_at_startup() {
-        // Tracing lock before the env locks: other tests hold the tracing lock
-        // while `Config::for_test()` takes `NIP_FI_ENV_LOCK`, so the reverse
-        // order here deadlocks the suite.
-        let _tracing = crate::test_support::tracing_dispatch_lock();
         let _guards = env_guards();
         // Token authentication was removed. A lingering BUZZ_ADMIN_TOKEN with a
         // host is ignored (logged as a warning) and never changes the resolved
@@ -2555,10 +2522,6 @@ mod tests {
 
     #[test]
     fn admin_token_without_a_host_is_ignored_and_warns() {
-        // Tracing lock before the env locks: other tests hold the tracing lock
-        // while `Config::for_test()` takes `NIP_FI_ENV_LOCK`, so the reverse
-        // order here deadlocks the suite.
-        let _tracing = crate::test_support::tracing_dispatch_lock();
         let _guards = env_guards();
         // Even without BUZZ_ADMIN_HOST, a lingering BUZZ_ADMIN_TOKEN is ignored
         // (logged as a warning) — token auth was removed and the admin surface
@@ -3638,58 +3601,6 @@ mod tests {
             result,
             Err(ConfigError::InvalidValue(ref msg)) if msg.contains("BUZZ_PAIRING_RELAY_URL")
         ));
-    }
-
-    #[test]
-    fn webhook_gateway_api_accepts_only_bare_https_origins() {
-        let _guards = env_guards();
-        for (input, expected) in [
-            ("https://gateway.example.org", "https://gateway.example.org"),
-            (
-                " https://gateway.example.org/ ",
-                "https://gateway.example.org",
-            ),
-            (
-                "https://Gateway.Example.org:8443",
-                "https://gateway.example.org:8443",
-            ),
-        ] {
-            std::env::set_var("BUZZ_WEBHOOK_GATEWAY_API", input);
-            let config = Config::from_env().expect("config");
-            assert_eq!(
-                config.webhook_gateway_api.as_deref(),
-                Some(expected),
-                "{input}"
-            );
-        }
-        for input in [
-            "http://gateway.example.org",
-            "https://gateway.example.org/v1",
-            "https://gateway.example.org/?x=1",
-            "https://gateway.example.org/#frag",
-            "https://user:pw@gateway.example.org",
-            "gateway.example.org",
-        ] {
-            std::env::set_var("BUZZ_WEBHOOK_GATEWAY_API", input);
-            let result = Config::from_env();
-            assert!(
-                matches!(
-                    result,
-                    Err(ConfigError::InvalidValue(ref msg)) if msg.contains("BUZZ_WEBHOOK_GATEWAY_API")
-                ),
-                "{input}"
-            );
-        }
-        std::env::set_var("BUZZ_WEBHOOK_GATEWAY_API", " ");
-        assert_eq!(
-            Config::from_env().expect("config").webhook_gateway_api,
-            None
-        );
-        std::env::remove_var("BUZZ_WEBHOOK_GATEWAY_API");
-        assert_eq!(
-            Config::from_env().expect("config").webhook_gateway_api,
-            None
-        );
     }
 
     #[test]
