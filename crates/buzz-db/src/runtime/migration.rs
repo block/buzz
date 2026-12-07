@@ -655,9 +655,6 @@ mod postgres_tests {
             let migrations = crates_dir.join(gateway).join("migrations");
             for entry in std::fs::read_dir(&migrations).expect("read gateway migrations") {
                 let path = entry.expect("read gateway migration entry").path();
-                if path.extension().and_then(|e| e.to_str()) != Some("sql") {
-                    continue;
-                }
                 let sql = std::fs::read_to_string(&path).expect("read gateway migration");
                 assert!(
                     !sql.to_ascii_lowercase().contains("community_id"),

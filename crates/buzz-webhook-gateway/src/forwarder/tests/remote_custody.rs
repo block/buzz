@@ -125,6 +125,12 @@ async fn lost_ack_resends_the_journaled_event_with_fresh_admission() {
                 .tags
                 .iter()
                 .any(|tag| tag.as_slice() == ["challenge", &challenge]));
+            // An acknowledgement for a different event cannot settle this AUTH.
+            ws.send(Message::text(
+                json!(["OK", "00".repeat(32), false, "unrelated"]).to_string(),
+            ))
+            .await
+            .unwrap();
             ws.send(Message::text(json!(["OK", proof.id, true, ""]).to_string()))
                 .await
                 .unwrap();

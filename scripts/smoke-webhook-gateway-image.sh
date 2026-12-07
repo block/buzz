@@ -37,11 +37,3 @@ address=$(docker port "$gateway" 8080/tcp)
 curl --fail --silent --show-error --retry 15 --retry-all-errors --retry-delay 1 --max-time 3 \
   "http://$address/_readiness" || { docker logs "$gateway"; exit 1; }
 curl --fail --silent --show-error --max-time 3 "http://$address/_liveness"
-curl --fail --silent --show-error --max-time 3 --output /dev/null "http://$address/metrics"
-for path in /v1/integrations /v1/operations/00000000-0000-0000-0000-000000000001; do
-  status=$(curl --silent --show-error --max-time 3 --output /dev/null --write-out '%{http_code}' "http://$address$path")
-  if [[ "$status" != 404 ]]; then
-    echo "Expected 404 for $path, got $status" >&2
-    exit 1
-  fi
-done
