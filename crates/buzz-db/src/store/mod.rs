@@ -72,6 +72,7 @@ pub mod personal_read;
 pub mod pins;
 /// Buzz product-feedback sidecar persistence.
 pub mod product_feedback;
+mod public_post;
 /// Community-scoped push lease and durable wake-outbox persistence.
 pub mod push;
 /// Reaction persistence.
