@@ -58,10 +58,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .payload(Sha256Hash::hash(body.as_bytes()))
         .to_authorization(&keys)
         .await?;
-    let client = reqwest::Client::builder()
+    let client = buzz_core::http::client_builder()
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(10))
-        .redirect(reqwest::redirect::Policy::none())
         .build()?;
     let response = client
         .post(url)

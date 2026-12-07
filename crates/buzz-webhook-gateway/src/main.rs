@@ -1,7 +1,4 @@
 use anyhow::Context;
-use std::time::Duration;
-use tokio::sync::oneshot;
-use tokio_util::sync::CancellationToken;
 use buzz_webhook_gateway::{
     channel_subscriptions::ChannelSubscriptions,
     config::Config,
@@ -17,10 +14,10 @@ use buzz_webhook_gateway::{
     store::Store,
     AppState,
 };
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc,
-};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::oneshot;
+use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
 
 /// Without `RUST_LOG`, keep the gateway's own warnings alongside `EnvFilter`'s
@@ -112,7 +109,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         .run(),
     );
-    let accepting = Arc::new(AtomicBool::new(true));
+    let draining = CancellationToken::new();
+    let private = buzz_webhook_gateway::http::private_probes(store.clone(), draining.clone());
     let user_management = if c.management_origins.is_empty() {
         None
     } else {
@@ -123,26 +121,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             signer,
         )?))
     };
-    let (public, private) = router_with_metrics(
+    let public = router_with_metrics(
         AppState {
             store,
             user_management,
             secrets,
-            relay_pubkeys: Arc::new(c.relay_pubkeys.clone()),
             intake: IntakeLimits {
                 max_body_bytes: c.max_body_bytes,
                 timestamp_tolerance_seconds: c.timestamp_tolerance_seconds,
             },
             rate_limiter: Arc::new(RateLimiter::new(c.rate_limit_per_minute)),
             now: chrono::Utc::now,
-            accepting: accepting.clone(),
             public_scheme: c.public_scheme,
         },
-        Some(metrics_handle),
+        metrics_handle,
     );
     let public_listener = tokio::net::TcpListener::bind(c.listen_addr).await?;
     let private_listener = tokio::net::TcpListener::bind(c.private_addr).await?;
-    let draining = CancellationToken::new();
     let (public_done, wait_for_public) = oneshot::channel();
     let serve_public = async {
         let result = axum::serve(public_listener, public)
@@ -160,7 +155,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         result = &mut servers => { result?; }
         signal = shutdown_signal() => {
             signal?;
-            accepting.store(false, Ordering::SeqCst);
             draining.cancel();
             tokio::time::timeout(Duration::from_secs(30), servers)
                 .await.context("timed out draining gateway listeners")??;

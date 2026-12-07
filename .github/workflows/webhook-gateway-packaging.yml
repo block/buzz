@@ -8,19 +8,23 @@ on:
       - ".github/workflows/webhook-gateway-packaging.yml"
       - "scripts/smoke-webhook-gateway-image.sh"
       - "crates/buzz-webhook-gateway/**"
+      - "crates/buzz-ws-client/**"
+      - "crates/buzz-sdk/**"
       - "deploy/charts/buzz-webhook-gateway/**"
       - ".cargo/config.toml"
       - "Cargo.toml"
       - "Cargo.lock"
       - "rust-toolchain.toml"
   push:
-    branches: [main]
+    branches: [main, wh-ingress-gw-spike]
     paths:
       - "Dockerfile.webhook-gateway"
       - ".dockerignore"
       - ".github/workflows/webhook-gateway-packaging.yml"
       - "scripts/smoke-webhook-gateway-image.sh"
       - "crates/buzz-webhook-gateway/**"
+      - "crates/buzz-ws-client/**"
+      - "crates/buzz-sdk/**"
       - "deploy/charts/buzz-webhook-gateway/**"
       - ".cargo/config.toml"
       - "Cargo.toml"
@@ -122,3 +126,17 @@ jobs:
           subject-name: ${{ env.IMAGE }}
           subject-digest: ${{ steps.image.outputs.digest }}
           push-to-registry: true
+      - uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4
+        if: github.ref == 'refs/heads/wh-ingress-gw-spike'
+        with: { version: v3.16.4 }
+      - name: Publish the matching spike chart
+        if: github.ref == 'refs/heads/wh-ingress-gw-spike'
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          version=$(helm show chart "$CHART" | awk '$1 == "version:" {print $2}')
+          version="$version-spike.g$GITHUB_SHA"
+          helm package "$CHART" --version "$version" --app-version "sha-$GITHUB_SHA" -d "$RUNNER_TEMP"
+          printf '%s' "$GHCR_TOKEN" | helm registry login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          helm push "$RUNNER_TEMP/buzz-webhook-gateway-$version.tgz" oci://ghcr.io/block/buzz/charts
+          echo "Chart: \`oci://ghcr.io/block/buzz/charts/buzz-webhook-gateway\` version \`$version\`" >> "$GITHUB_STEP_SUMMARY"

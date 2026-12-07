@@ -1,5 +1,4 @@
-//! HTTP surface: the public webhook listener and the private router that
-//! serves the management API, health probes, and metrics.
+//! HTTP routes for webhook intake, owner management, Kubernetes probes and Prometheus metrics.
 use crate::config::RelayScheme;
 use crate::intake::RateLimiter;
 use crate::secrets::SecretKeyring;
@@ -12,11 +11,10 @@ use axum::{
     Router,
 };
 use chrono::{DateTime, Utc};
-use nostr::PublicKey;
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc,
-};
+use metrics_exporter_prometheus::PrometheusHandle;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio_util::sync::CancellationToken;
 use tower_http::limit::RequestBodyLimitLayer;
 
 #[derive(Clone)]
@@ -26,16 +24,12 @@ pub struct AppState {
     pub secrets: Arc<SecretKeyring>,
     /// Optional direct management for verified individual agent owners.
     pub user_management: Option<Arc<crate::management::user::UserManagement>>,
-    /// Relays allowed to call the private management API.
-    pub relay_pubkeys: Arc<Vec<PublicKey>>,
     /// Public intake bounds from configuration.
     pub intake: IntakeLimits,
     /// Per-integration intake rate limiter.
     pub rate_limiter: Arc<RateLimiter>,
     /// Injectable clock so tests can drive secret grace windows.
     pub now: fn() -> DateTime<Utc>,
-    /// Cleared on shutdown so readiness fails before listeners drain.
-    pub accepting: Arc<AtomicBool>,
     /// Scheme used when reporting an integration's `delivery_url`.
     pub public_scheme: RelayScheme,
 }
@@ -57,63 +51,97 @@ async fn live() -> Json<serde_json::Value> {
     Json(serde_json::json!({ "status": "alive" }))
 }
 
-async fn ready(State(s): State<AppState>) -> Response {
-    if !s.accepting.load(Ordering::Relaxed) {
-        crate::metrics::record_readiness_failure(crate::metrics::ReadinessFailure::NotAccepting);
-        return error(StatusCode::SERVICE_UNAVAILABLE, "not_ready");
-    }
-    if !matches!(tokio::time::timeout(std::time::Duration::from_secs(1), s.store.ready()).await, Ok(Ok(()))) {
-        crate::metrics::record_readiness_failure(crate::metrics::ReadinessFailure::Store);
-        return error(StatusCode::SERVICE_UNAVAILABLE, "not_ready");
-    }
-    Json(serde_json::json!({ "status": "ready" })).into_response()
-}
-
-pub fn router(state: AppState) -> (Router, Router) {
-    router_with_metrics(state, None)
-}
-
-/// Build the public and private routers. When `metrics_handle` is provided,
-/// the private router additionally serves `GET /metrics`. Metrics live only on
-/// the private router, never on the public port.
-pub fn router_with_metrics(
-    state: AppState,
-    metrics_handle: Option<metrics_exporter_prometheus::PrometheusHandle>,
-) -> (Router, Router) {
-    let public = Router::new()
-        .merge(crate::intake::routes())
-        .layer(RequestBodyLimitLayer::new(state.intake.max_body_bytes));
-    let public = if state.user_management.is_some() {
-        public.merge(crate::management::user::routes())
-    } else {
-        public
+async fn ready(State((store, draining)): State<(Arc<dyn Store>, CancellationToken)>) -> Response {
+    use crate::metrics::{record_readiness_failure, ReadinessFailure};
+    let failure = tokio::select! {
+        biased;
+        _ = draining.cancelled() => ReadinessFailure::NotAccepting,
+        result = tokio::time::timeout(Duration::from_secs(1), store.ready()) => {
+            if matches!(result, Ok(Ok(()))) {
+                return Json(serde_json::json!({ "status": "ready" })).into_response();
+            }
+            ReadinessFailure::Store
+        }
     };
-    let public = public.with_state(state.clone());
-    let mut private = Router::new()
-        .merge(crate::management::routes())
-        .layer(RequestBodyLimitLayer::new(
-            crate::management::MAX_MANAGEMENT_BODY_BYTES,
-        ))
+    record_readiness_failure(failure);
+    error(StatusCode::SERVICE_UNAVAILABLE, "not_ready")
+}
+
+/// Build the private Kubernetes probe router.
+pub fn private_probes(store: Arc<dyn Store>, draining: CancellationToken) -> Router {
+    Router::new()
         .route("/_liveness", get(live))
         .route("/_readiness", get(ready))
-        .with_state(state);
-    if let Some(handle) = metrics_handle {
-        private = private.route(
-            "/metrics",
-            get(move || {
-                let handle = handle.clone();
-                async move {
-                    handle.run_upkeep();
-                    (
-                        [(
-                            axum::http::header::CONTENT_TYPE,
-                            "text/plain; version=0.0.4",
-                        )],
-                        handle.render(),
-                    )
-                }
-            }),
+        .with_state((store, draining))
+}
+
+/// Build the gateway router for the public listener.
+pub fn router(state: AppState) -> Router {
+    let mut app =
+        crate::intake::routes().layer(RequestBodyLimitLayer::new(state.intake.max_body_bytes));
+    if state.user_management.is_some() {
+        app = app.merge(crate::management::user::routes());
+    }
+    app.with_state(state)
+}
+
+/// Serve intake, owner management and Prometheus scrapes on the public listener.
+pub fn router_with_metrics(state: AppState, handle: PrometheusHandle) -> Router {
+    router(state).route("/metrics", get(scrape_metrics).with_state(handle))
+}
+
+async fn scrape_metrics(State(handle): State<PrometheusHandle>) -> impl IntoResponse {
+    handle.run_upkeep();
+    (
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "text/plain; version=0.0.4",
+        )],
+        handle.render(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{
+        body::{to_bytes, Body},
+        http::Request,
+    };
+    use serde_json::{json, Value};
+    use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+    use tower::ServiceExt;
+
+    async fn get_response(router: Router, path: &str) -> (StatusCode, Vec<u8>) {
+        let request = Request::get(path).body(Body::empty()).unwrap();
+        let response = router.oneshot(request).await.unwrap();
+        (
+            response.status(),
+            to_bytes(response.into_body(), 256).await.unwrap().to_vec(),
+        )
+    }
+
+    #[tokio::test]
+    async fn probes_are_private_and_only_readiness_requires_postgres() {
+        let pool = PgPoolOptions::new().connect_lazy_with(PgConnectOptions::new());
+        pool.close().await;
+        let store = Arc::new(crate::postgres::PostgresStore::new(pool));
+        let private = private_probes(store, CancellationToken::new());
+        assert_eq!(
+            get_response(private.clone(), "/").await.0,
+            StatusCode::NOT_FOUND
+        );
+        let (status, body) = get_response(private.clone(), "/_liveness").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap(),
+            json!({"status":"alive"})
+        );
+        let (status, body) = get_response(private, "/_readiness").await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap(),
+            json!({"error":"not_ready"})
         );
     }
-    (public, private)
 }

@@ -22,6 +22,7 @@ aes-gcm = "0.10"
 async-trait = "0.1"
 axum = { workspace = true }
 base64 = "0.22"
+buzz-core = { workspace = true, features = ["http-client"] }
 buzz-ws-client = { workspace = true }
 buzz-sdk = { workspace = true }
 cel = { version = "0.16", default-features = false, features = ["json", "regex"] }

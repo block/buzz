@@ -12,9 +12,26 @@ use axum::{
     http::Request,
 };
 use axum::{routing::post, Json};
-use nostr::{EventBuilder, Keys};
-use std::sync::{atomic::AtomicBool, RwLock};
+use nostr::{EventBuilder, Keys, Tag};
+use sha2::{Digest, Sha256};
+use std::sync::RwLock;
 use tower::ServiceExt;
+
+fn signed_header(keys: &Keys, method: &str, url: &str, body: Option<&[u8]>) -> String {
+    let mut tags = vec![
+        Tag::parse(["u", url]).unwrap(),
+        Tag::parse(["method", method]).unwrap(),
+        Tag::parse(["nonce", &Uuid::new_v4().to_string()]).unwrap(),
+    ];
+    if let Some(body) = body {
+        tags.push(Tag::parse(["payload", &hex::encode(Sha256::digest(body))]).unwrap());
+    }
+    let event = EventBuilder::new(Kind::HttpAuth, "")
+        .tags(tags)
+        .sign_with_keys(keys)
+        .unwrap();
+    format!("Nostr {}", STANDARD.encode(event.as_json()))
+}
 
 fn profile_builder(owner: &Keys, agent: &Keys, conditions: &str) -> EventBuilder {
     let json = buzz_sdk::nip_oa::compute_auth_tag(owner, &agent.public_key(), conditions).unwrap();
@@ -125,18 +142,16 @@ async fn exercise(store: Arc<dyn Store>) {
             )
             .unwrap(),
         )),
-        relay_pubkeys: Arc::new(vec![]),
         intake: IntakeLimits {
             max_body_bytes: 1024,
             timestamp_tolerance_seconds: 30,
         },
         rate_limiter: Arc::new(RateLimiter::new(100)),
         now: chrono::Utc::now,
-        accepting: Arc::new(AtomicBool::new(true)),
         public_scheme: RelayScheme::Https,
     };
-    let (first, _) = crate::router(state.clone());
-    let (second, _) = crate::router(state);
+    let first = crate::router(state.clone());
+    let second = crate::router(state);
     let create = "/v1/integrations";
     let mut config = serde_json::json!({"operation_id":Uuid::new_v4(),"revision":1,"source_agent":agent.public_key(),"delivery_mode":"channel_subscriptions","provider":"github","message_expr":"payload.message","secret":"example-test-secret"});
     let method = |path: &str| if path == create { "POST" } else { "PUT" };
@@ -162,12 +177,7 @@ async fn exercise(store: Arc<dyn Store>) {
     };
     let send = |app, route, header, body| send_to(app, route, "gateway.example.org", header, body);
     let auth = |key, path: &str, body: &[u8]| {
-        super::super::tests::signed_header(
-            key,
-            method(path),
-            &format!("{origin}{path}"),
-            Some(body),
-        )
+        signed_header(key, method(path), &format!("{origin}{path}"), Some(body))
     };
     let body = serde_json::to_vec(&config).unwrap();
     // A public owner cannot adopt a registration created by a trusted relay.
@@ -228,7 +238,7 @@ async fn exercise(store: Arc<dyn Store>) {
         .0,
         StatusCode::FORBIDDEN
     );
-    let wrong_origin = super::super::tests::signed_header(
+    let wrong_origin = signed_header(
         &owner,
         "POST",
         &format!("https://other.example.org{create}"),
@@ -364,7 +374,7 @@ async fn exercise(store: Arc<dyn Store>) {
             .0,
             StatusCode::FORBIDDEN
         );
-        let header = super::super::tests::signed_header(
+        let header = signed_header(
             &owner,
             "PUT",
             &format!("https://other.example.org{route}"),
@@ -487,12 +497,7 @@ async fn exercise(store: Arc<dyn Store>) {
     assert_eq!(store.integration(id).await.unwrap().unwrap().revision, 3);
 
     let management = |app: Router, key: &Keys, host: &str, method: &str, path: &str| {
-        let proof = super::super::tests::signed_header(
-            key,
-            method,
-            &format!("https://{host}{path}"),
-            Some(b""),
-        );
+        let proof = signed_header(key, method, &format!("https://{host}{path}"), Some(b""));
         let request = Request::builder()
             .method(method)
             .uri(path)
@@ -663,17 +668,15 @@ impl Harness {
                 )
                 .unwrap(),
             )),
-            relay_pubkeys: Arc::new(vec![]),
             intake: IntakeLimits {
                 max_body_bytes: 1024,
                 timestamp_tolerance_seconds: 30,
             },
             rate_limiter: Arc::new(RateLimiter::new(100)),
             now: chrono::Utc::now,
-            accepting: Arc::new(AtomicBool::new(true)),
             public_scheme: RelayScheme::Https,
         };
-        let (app, _) = crate::router(state);
+        let app = crate::router(state);
         Self {
             app,
             store,
@@ -690,12 +693,7 @@ impl Harness {
         body: &serde_json::Value,
     ) -> (StatusCode, serde_json::Value) {
         let body = serde_json::to_vec(body).unwrap();
-        let header = super::super::tests::signed_header(
-            &self.owner,
-            method,
-            &format!("{ORIGIN}{path}"),
-            Some(&body),
-        );
+        let header = signed_header(&self.owner, method, &format!("{ORIGIN}{path}"), Some(&body));
         let request = Request::builder()
             .method(method)
             .uri(path)
@@ -778,4 +776,40 @@ async fn provider_that_needs_its_secret_up_front_refuses_creation_without_one() 
     assert_eq!(body["error"], "secret_required");
     let op = Uuid::parse_str(config["operation_id"].as_str().unwrap()).unwrap();
     assert!(h.store.applied_operation(op).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn owner_edits_validate_expressions_and_keep_the_delivery_mode() {
+    let h = Harness::new().await;
+    let mut config = h.configure("pagerduty", 1);
+    config["delivery_mode"] = "caller_selects_channel".into();
+    config["channel_expr"] = "payload.channel".into();
+    let (status, created) = h.save("POST", "/v1/integrations", &config).await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    let path = format!("/v1/integrations/{}", created["id"].as_str().unwrap());
+    let edit = serde_json::json!({ "operation_id": Uuid::new_v4(), "revision": 2 });
+    let (status, refused) = h.save("PUT", &path, &edit).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(refused["field"], "channel_expr");
+
+    for (field, expression) in [
+        ("channel_expr", "1"),
+        ("message_expr", "true"),
+        ("message_data_expr", "payload.a =="),
+        ("group_key_expr", r#"["a"]"#),
+    ] {
+        let mut invalid = edit.clone();
+        invalid["channel_expr"] = "payload.channel".into();
+        invalid[field] = expression.into();
+        let (status, refused) = h.save("PUT", &path, &invalid).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+        assert_eq!(refused["error"], "invalid_expression");
+        assert_eq!(refused["field"], field);
+    }
+    let mut valid = edit;
+    valid["channel_expr"] = "payload.destination".into();
+    let (status, updated) = h.save("PUT", &path, &valid).await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(updated["channel_expr"], "payload.destination");
+    assert_eq!(updated["delivery_mode"], "caller_selects_channel");
 }

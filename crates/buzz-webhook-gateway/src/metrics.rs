@@ -3,13 +3,12 @@
 //! Every label value is a compile-time `&'static str` from a closed set. No
 //! integration id, delivery id, community host, or other request-scoped value
 //! is ever used as a label, so cardinality is bounded regardless of traffic.
-//! Rendering is served from the private health router, never the public port.
 
 use metrics_exporter_prometheus::{BuildError, Matcher, PrometheusBuilder, PrometheusHandle};
 
 /// Install the global metrics recorder and return the render handle.
 ///
-/// Installs no HTTP listener: the private health router serves `GET /metrics`.
+/// The public listener uses the handle to serve `GET /metrics`.
 /// Must be called at most once per process, from within a Tokio runtime.
 pub fn install() -> Result<PrometheusHandle, BuildError> {
     PrometheusBuilder::new()

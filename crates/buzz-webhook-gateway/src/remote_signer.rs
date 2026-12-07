@@ -58,10 +58,7 @@ impl RemoteSigner {
     /// Use a configured service directory. Redirects must never receive signing requests.
     pub fn new(base: Url, assertions: bool) -> Result<Self, reqwest::Error> {
         Ok(Self {
-            client: reqwest::Client::builder()
-                .timeout(TIMEOUT)
-                .redirect(reqwest::redirect::Policy::none())
-                .build()?,
+            client: buzz_core::http::client_builder().timeout(TIMEOUT).build()?,
             base,
             assertions,
             sockets: SharedSockets::default(),

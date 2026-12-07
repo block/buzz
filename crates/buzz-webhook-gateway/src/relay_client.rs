@@ -92,10 +92,8 @@ enum PostError {
 impl NetworkRelayClient {
     /// Build a client; each request brings its own identity.
     pub fn new() -> Result<Self, reqwest::Error> {
-        let client = reqwest::Client::builder()
+        let client = buzz_core::http::client_builder()
             .timeout(SUBMIT_TIMEOUT)
-            // A NIP-98 proof names one URL, so a redirect target would refuse it.
-            .redirect(reqwest::redirect::Policy::none())
             .build()?;
         Ok(Self { client })
     }

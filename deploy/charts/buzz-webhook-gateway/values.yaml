@@ -21,6 +21,3 @@ migration:
 
 networkPolicy:
   enabled: true
-  # By default, only pods in the release namespace can call the private port.
-  privateFrom:
-    - podSelector: {}

@@ -7,9 +7,7 @@
 //!
 //! `keygen` prints a new secret key and its public key, both hex. `sign`
 //! prints an `Authorization` header value: a NIP-98 event for the method and
-//! URL, with a `payload` tag hashing the body file when one is given. The
-//! management API accepts it when the key's public key is listed in
-//! `BUZZ_WEBHOOK_RELAY_PUBKEYS`.
+//! URL, with a `payload` tag hashing the body file when one is given.
 use nostr::hashes::{sha256::Hash as Sha256Hash, Hash};
 use nostr::nips::nip98::{HttpData, HttpMethod};
 use nostr::{Keys, Url};
