@@ -49,9 +49,10 @@ struct Bindings {
 }
 
 impl Bindings {
-    async fn new(owner: &Keys, members: &[&Keys]) -> Self {
+    async fn new(owner: &Keys, members: &[&Keys], enabled: bool) -> Self {
         let mut state = Arc::try_unwrap(state().await).unwrap_or_else(|_| panic!("sole state"));
         state.nip98_replay = Arc::new(SeenOnce::default());
+        Arc::make_mut(&mut state.config).agent_bindings = enabled;
         let state = Arc::new(state);
         let tenant = community(&state, "agent-bindings").await;
         let group = make_group(&state, &tenant, owner, members).await;
@@ -139,19 +140,24 @@ fn nip98(keys: &Keys, url: &str, payload: Option<&[u8]>) -> String {
     )
 }
 
-/// A group member binds a fresh key over HTTP: 201 with the relay-signed
+/// The route is 404 until `BUZZ_AGENT_BINDINGS` turns it on. Then a group
+/// member binds a fresh key over HTTP: 201 with the relay-signed
 /// receipt, then 200 with the same receipt on a retry. The proof must be the
 /// agent's, cover the body, be new, and name this host; the request must be
 /// recent and signed by a member. Community members read the receipt by `#d`
 /// and by `#a`, and nobody else may publish a kind:39010.
-/// Mutation: drop the `require_payload` flag from
+/// Mutation: drop the `agent_bindings` gate, the `require_payload` flag from
 /// `verify_nip98_exempt_agent_binding`, or the replay check from
 /// `authenticate` → RED.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn a_member_binds_a_fresh_key_over_http() {
     let (owner, member, agent) = (Keys::generate(), Keys::generate(), Keys::generate());
-    let bindings = Bindings::new(&owner, &[&member]).await;
+    let off = Bindings::new(&owner, &[&member], false).await;
+    let request = off.request(&member, &agent, 0);
+    assert_eq!(off.submit(&agent, &request).await.0, StatusCode::NOT_FOUND);
+
+    let bindings = Bindings::new(&owner, &[&member], true).await;
     let (state, tenant) = (&bindings.state, &bindings.tenant);
     let other = community(state, "agent-bindings-other").await;
     let request = bindings.request(&member, &agent, 0);

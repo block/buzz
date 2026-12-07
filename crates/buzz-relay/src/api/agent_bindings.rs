@@ -14,6 +14,7 @@ use axum::{
     response::Json,
 };
 use buzz_core::kind::{KIND_AGENT_BINDING_REQUEST, KIND_AGENT_OWNERSHIP};
+use buzz_core::TenantContext;
 use buzz_db::agent_binding::{
     group_address, AgentGroupBinding, BindOutcome, BindRefusal, BindRequest,
 };
@@ -55,6 +56,12 @@ pub async fn bind_agent(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Result<(StatusCode, Json<Value>), (StatusCode, Json<Value>)> {
+    if !state.config.agent_bindings {
+        return Err(api_error(
+            StatusCode::NOT_FOUND,
+            "agent bindings are not enabled on this relay",
+        ));
+    }
     let (tenant, agent, url) = authenticate(&state, &slot, &headers, &body).await?;
     let BindBody { request } = serde_json::from_slice(&body)
         .map_err(|e| api_error(StatusCode::BAD_REQUEST, &format!("invalid body: {e}")))?;
@@ -81,38 +88,44 @@ pub async fn bind_agent(
         )
         .await
         .map_err(|e| internal_error(&format!("agent binding: {e}")))?;
-    match outcome {
-        BindOutcome::Refused(refusal) => Err(api_error(refusal_status(refusal), refusal.code())),
+    answer(&state, &tenant, outcome).await
+}
+
+/// Answer a refusal with its status, or a binding with 201 when it is new and
+/// 200 when it existed, after fanning out a new receipt.
+async fn answer(
+    state: &Arc<AppState>,
+    tenant: &TenantContext,
+    outcome: BindOutcome,
+) -> Result<(StatusCode, Json<Value>), (StatusCode, Json<Value>)> {
+    let (binding, receipt, created) = match outcome {
+        BindOutcome::Refused(refusal) => {
+            return Err(api_error(refusal_status(refusal), refusal.code()))
+        }
         BindOutcome::Bound {
             binding,
             receipt,
             created,
-        } => {
-            if created {
-                crate::handlers::event::dispatch_persistent_event(
-                    &tenant,
-                    &state,
-                    &receipt,
-                    KIND_AGENT_OWNERSHIP,
-                    &state.relay_keypair.public_key().to_hex(),
-                    None,
-                )
-                .await;
-            }
-            let status = if created {
-                StatusCode::CREATED
-            } else {
-                StatusCode::OK
-            };
-            Ok((
-                status,
-                Json(json!({
-                    "binding": binding_json(&binding),
-                    "event": receipt.event,
-                })),
-            ))
-        }
+        } => (binding, receipt, created),
+    };
+    if created {
+        crate::handlers::event::dispatch_persistent_event(
+            tenant,
+            state,
+            &receipt,
+            KIND_AGENT_OWNERSHIP,
+            &state.relay_keypair.public_key().to_hex(),
+            None,
+        )
+        .await;
     }
+    let status = if created {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    };
+    let body = json!({ "binding": binding_json(&binding), "event": receipt.event });
+    Ok((status, Json(body)))
 }
 
 /// Verify the agent key's NIP-98 proof for this community and record its

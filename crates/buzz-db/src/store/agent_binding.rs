@@ -167,9 +167,10 @@ pub struct BindingChange {
 /// Bind `request.agent_pubkey` to `request.group_channel_id`.
 ///
 /// Lock order: admission, then the group's membership lock (shared), then the
-/// group row `FOR SHARE`, then the binding row. The admission lock orders it
-/// against every personal-owner writer, the membership lock against role
-/// changes, and the row lock against archive and delete.
+/// group row `FOR SHARE`, then the agent key lock, then the binding row. The
+/// admission lock orders it against every personal-owner writer, the
+/// membership lock against role changes, the row lock against archive and
+/// delete, and the key lock against roster writes in any group.
 pub async fn bind_agent_to_group(
     pool: &PgPool,
     community: CommunityId,
@@ -192,6 +193,7 @@ pub async fn bind_agent_to_group(
     if let Some(refusal) = check_group_and_creator(&mut tx, &request).await? {
         return Ok(BindOutcome::Refused(refusal));
     }
+    lock_agent_keys(tx.conn(), community, &[request.agent_pubkey]).await?;
     if let Some(existing) = lock_binding(&mut tx, request.agent_pubkey).await? {
         return existing_binding_outcome(tx, existing, &request, relay_keys).await;
     }
@@ -349,6 +351,51 @@ async fn insert_binding(
     row_to_binding(&row)
 }
 
+/// Refusal for a group-bound key put in a group in a role other than guest.
+pub const AGENT_GUEST_ONLY: &str = "an agent may be in a group only as a guest";
+
+/// Lock each key's binding slot, in key order. A bind and a group roster
+/// write for the same key take it after their channel locks, so they
+/// serialize even when they name different groups.
+pub(crate) async fn lock_agent_keys(
+    conn: &mut sqlx::PgConnection,
+    community: CommunityId,
+    keys: &[&[u8]],
+) -> Result<()> {
+    let mut keys = keys.to_vec();
+    keys.sort_unstable();
+    keys.dedup();
+    for key in keys {
+        sqlx::query(
+            "SELECT pg_advisory_xact_lock(\
+             hashtextextended('agent-binding:' || $1::text || ':' || encode($2, 'hex'), 0))",
+        )
+        .bind(community.as_uuid())
+        .bind(key)
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(())
+}
+
+/// The subset of `keys` with a group binding in any state, on the caller's
+/// transaction.
+pub(crate) async fn bound_keys_on(
+    conn: &mut sqlx::PgConnection,
+    community: CommunityId,
+    keys: &[Vec<u8>],
+) -> Result<std::collections::HashSet<Vec<u8>>> {
+    let bound: Vec<Vec<u8>> = sqlx::query_scalar(
+        "SELECT agent_pubkey FROM agent_group_bindings \
+         WHERE community_id = $1 AND agent_pubkey = ANY($2)",
+    )
+    .bind(community.as_uuid())
+    .bind(keys)
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(bound.into_iter().collect())
+}
+
 /// Whether the key has a group binding in any state. Personal-owner writers
 /// call it under the admission lock.
 pub(crate) async fn is_bound(
@@ -381,14 +428,8 @@ pub async fn bound_pubkeys(
         crate::observability::WriterOperation::Authorization,
     )
     .await?;
-    Ok(sqlx::query_scalar(
-        "SELECT agent_pubkey FROM agent_group_bindings \
-         WHERE community_id = $1 AND agent_pubkey = ANY($2)",
-    )
-    .bind(community.as_uuid())
-    .bind(pubkeys)
-    .fetch_all(&mut *connection)
-    .await?)
+    let bound = bound_keys_on(&mut connection, community, pubkeys).await?;
+    Ok(bound.into_iter().collect())
 }
 
 /// Apply `change` to every binding of `group_channel_id`, and write each

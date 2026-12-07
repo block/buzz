@@ -475,6 +475,11 @@ pub struct Config {
     /// recovery/status remain available (`BUZZ_NIP_FI_CHANGES`).
     pub nip_fi_changes: bool,
 
+    /// Serve `POST /agent-bindings` (`BUZZ_AGENT_BINDINGS`). Default off: turn
+    /// it on only after every relay and deletion executor that can run knows
+    /// the bindings table (see `docs/agent-group-binding-deployment.md`).
+    pub agent_bindings: bool,
+
     /// Database resolver bounds (`BUZZ_NIP_FI_RESOLVER_*`,
     /// `BUZZ_NIP_FI_SNAPSHOT_*`). Validated in every mode, so a bad value
     /// fails the deploy that sets it, not the later switch to shadow.
@@ -1755,6 +1760,7 @@ impl Config {
             serve_git_web_gui,
             nip_fi_provision_binding,
             nip_fi_changes: parse_bool("BUZZ_NIP_FI_CHANGES", false)?,
+            agent_bindings: parse_bool("BUZZ_AGENT_BINDINGS", false)?,
             nip_fi_resolver_bounds,
             nip_fi,
         })
@@ -1918,6 +1924,13 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let cfg = ENV_MUTEX.lock().unwrap();
         (fi, cfg)
+    }
+
+    #[test]
+    fn agent_bindings_are_default_off() {
+        let (_fi, _cfg) = env_guards();
+        std::env::remove_var("BUZZ_AGENT_BINDINGS");
+        assert!(!Config::from_env().unwrap().agent_bindings);
     }
 
     #[test]
