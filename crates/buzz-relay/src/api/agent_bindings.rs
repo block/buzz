@@ -42,6 +42,12 @@ struct BindBody {
     request: Event,
 }
 
+/// The agent key that signed the NIP-98 proof, and the endpoint URL it signed.
+struct Submitter {
+    agent: PublicKey,
+    url: String,
+}
+
 /// A request that passed every check that needs no database.
 #[derive(Debug, PartialEq, Eq)]
 struct CheckedRequest {
@@ -62,13 +68,12 @@ pub async fn bind_agent(
             "agent bindings are not enabled on this relay",
         ));
     }
-    let (tenant, agent, url) = authenticate(&state, &slot, &headers, &body).await?;
+    let (tenant, submitter) = authenticate(&state, &slot, &headers, &body).await?;
     let BindBody { request } = serde_json::from_slice(&body)
         .map_err(|e| api_error(StatusCode::BAD_REQUEST, &format!("invalid body: {e}")))?;
     let checked = check_request(
         &request,
-        &agent,
-        &url,
+        &submitter,
         &state.relay_keypair.public_key(),
         nostr::Timestamp::now().as_secs(),
     )
@@ -78,7 +83,7 @@ pub async fn bind_agent(
         .bind_agent_to_group(
             buzz_db::Scope::Home(tenant.community()),
             BindRequest {
-                agent_pubkey: &agent.to_bytes(),
+                agent_pubkey: &submitter.agent.to_bytes(),
                 group_channel_id: checked.group,
                 creator_pubkey: &request.pubkey.to_bytes(),
                 request_event_id: request.id.as_bytes(),
@@ -129,14 +134,14 @@ async fn answer(
 }
 
 /// Verify the agent key's NIP-98 proof for this community and record its
-/// event id in the shared replay set. Returns the community, the agent key
-/// and the URL the proof signed.
+/// event id in the shared replay set. Returns the community and the
+/// submitter.
 async fn authenticate(
     state: &Arc<AppState>,
     slot: &AccessSlot,
     headers: &HeaderMap,
     body: &[u8],
-) -> Result<(buzz_core::TenantContext, PublicKey, String), (StatusCode, Json<Value>)> {
+) -> Result<(buzz_core::TenantContext, Submitter), (StatusCode, Json<Value>)> {
     let raw_host = headers
         .get(axum::http::header::HOST)
         .and_then(|v| v.to_str().ok())
@@ -154,7 +159,7 @@ async fn authenticate(
         pubkey,
         event_id_bytes,
         ..
-    } = bridge::verify_nip98_exempt_agent_binding(slot, headers, "POST", &url, Some(body))?;
+    } = bridge::verify_nip98_exempt_agent_binding(slot, headers, &url, body)?;
     slot.attempt(crate::access::AuthMethod::Nip98, Some(pubkey), true);
     slot.in_community(tenant.community());
     slot.gate(
@@ -162,14 +167,13 @@ async fn authenticate(
         bridge::ReplayRejection::auth_result,
     )?;
     slot.finish(crate::access::AuthResult::Success);
-    Ok((tenant, pubkey, url))
+    Ok((tenant, Submitter { agent: pubkey, url }))
 }
 
 /// Check a kind:24246 request against the agent key that submitted it.
 fn check_request(
     request: &Event,
-    agent: &PublicKey,
-    url: &str,
+    submitter: &Submitter,
     relay: &PublicKey,
     now: u64,
 ) -> Result<CheckedRequest, String> {
@@ -185,10 +189,10 @@ fn check_request(
     if single_tag(request, "op")? != Some("bind") {
         return Err("request op must be bind".into());
     }
-    if single_tag(request, "u")? != Some(url) {
+    if single_tag(request, "u")? != Some(submitter.url.as_str()) {
         return Err("request u tag must name this endpoint".into());
     }
-    if single_tag(request, "p")? != Some(agent.to_hex().as_str()) {
+    if single_tag(request, "p")? != Some(submitter.agent.to_hex().as_str()) {
         return Err("request p tag must name the agent key that signs the HTTP request".into());
     }
     let address = single_tag(request, "a")?.ok_or("request needs an a tag")?;
@@ -280,9 +284,11 @@ mod tests {
         let long_ref = "x".repeat(MAX_REF_LEN + 1);
         let now = 1_000_000;
         let kind = KIND_AGENT_BINDING_REQUEST as u16;
-        let check = |event: &Event| {
-            check_request(event, &agent.public_key(), URL, &relay.public_key(), now)
+        let submitter = Submitter {
+            agent: agent.public_key(),
+            url: URL.to_owned(),
         };
+        let check = |event: &Event| check_request(event, &submitter, &relay.public_key(), now);
         let good = vec![
             ("op", "bind"),
             ("u", URL),

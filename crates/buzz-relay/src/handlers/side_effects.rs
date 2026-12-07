@@ -696,21 +696,22 @@ pub async fn validate_admin_event(
             return Ok(());
         }
         let actor_bytes = event.pubkey.to_bytes().to_vec();
+        // The creator becomes a group's owner, so they must be a person too.
+        let mut keys = members.clone();
+        keys.push(actor_bytes.clone());
+        let users = state
+            .db
+            .get_agent_channel_policies(Scope::Home(tenant.community()), &keys)
+            .await?;
         if group {
-            // The creator becomes the group's owner, so they must be a
-            // person too.
-            let mut people = members.clone();
-            people.push(actor_bytes.clone());
-            super::groups::require_people(state, tenant.community(), &people).await?;
+            super::groups::require_people(&users)?;
         }
-        for member in members {
-            if let Some((policy, owner)) = state
-                .db
-                .get_agent_channel_policy(Scope::Home(tenant.community()), &member)
-                .await?
-            {
-                channel_authz::decide_channel_add_policy(&policy, owner.as_deref(), &actor_bytes)?;
-            }
+        for user in members.iter().filter_map(|member| users.get(member)) {
+            channel_authz::decide_channel_add_policy(
+                &user.channel_add_policy,
+                user.agent_owner.as_deref(),
+                &actor_bytes,
+            )?;
         }
         return Ok(());
     }
@@ -2074,14 +2075,6 @@ pub(crate) async fn validate_put_user(
         .db
         .get_agent_channel_policies(Scope::Home(tenant.community()), &policy_keys)
         .await?;
-    let bound_agents = if group {
-        state
-            .db
-            .bound_agent_pubkeys(Scope::Home(tenant.community()), &policy_keys)
-            .await?
-    } else {
-        Vec::new()
-    };
 
     // Authorization policy — visibility gate, elevated-grant gate,
     // active-member role-change gate, and last-owner demotion — lives in
@@ -2092,12 +2085,10 @@ pub(crate) async fn validate_put_user(
     // elevated role.
     let mut checked = Vec::with_capacity(targets.len());
     for target in targets {
+        let policy = policies.get(&target.pubkey);
         if group {
-            let owner = policies
-                .get(&target.pubkey)
-                .and_then(|(_, owner)| owner.as_deref());
-            let bound = bound_agents.contains(&target.pubkey);
-            if let Some(error) = super::groups::put_error(target.role, owner, bound) {
+            let owner = policy.and_then(|user| user.agent_owner.as_deref());
+            if let Some(error) = super::groups::put_error(target.role, owner) {
                 checked.push((target, Some(error.to_owned())));
                 continue;
             }
@@ -2120,15 +2111,27 @@ pub(crate) async fn validate_put_user(
             Err(denied) => Err(denied.to_string()),
             // Self-add: always allowed regardless of policy.
             Ok((PutUserDecision::Allow, role)) => Ok(role),
-            Ok((PutUserDecision::CheckAddPolicy, role)) => match policies.get(&target.pubkey) {
-                Some((policy, owner)) => {
-                    channel_authz::decide_channel_add_policy(policy, owner.as_deref(), &actor_bytes)
-                        .map(|()| role)
-                        .map_err(|denied| denied.to_string())
-                }
+            Ok((PutUserDecision::CheckAddPolicy, role)) => match policy {
+                Some(user) => channel_authz::decide_channel_add_policy(
+                    &user.channel_add_policy,
+                    user.agent_owner.as_deref(),
+                    &actor_bytes,
+                )
+                .map(|()| role)
+                .map_err(|denied| denied.to_string()),
                 None => Ok(role),
             },
         };
+        // A group-owned key is checked on the decided role, so an omitted
+        // role that resolves to guest is allowed.
+        let group_bound = group && policy.is_some_and(|user| user.group_bound);
+        let outcome =
+            outcome.and_then(
+                |role| match super::groups::bound_role_error(group_bound, role) {
+                    Some(error) => Err(error.to_owned()),
+                    None => Ok(role),
+                },
+            );
         let refusal = match outcome {
             Ok(role) => {
                 match members.iter_mut().find(|m| m.pubkey == target.pubkey) {
@@ -2634,9 +2637,11 @@ pub(crate) async fn persist_edit_metadata(
         .db
         .apply_channel_metadata_event(
             Scope::Channel(tenant.community(), channel_id),
-            event,
-            edit,
-            &system_messages,
+            buzz_db::channel::ChannelMetadataEvent {
+                event,
+                edit,
+                system_messages: &system_messages,
+            },
             &state.relay_keypair,
         )
         .await?;

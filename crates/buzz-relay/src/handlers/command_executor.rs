@@ -556,7 +556,10 @@ async fn dm_agents(
         .map_err(|e| IngestError::Internal(format!("error: agent lookup: {e}")))?;
     Ok(policies
         .into_iter()
-        .filter_map(|(pubkey, (policy, owner))| owner.map(|owner| (pubkey, (policy, owner))))
+        .filter_map(|(pubkey, user)| {
+            let owner = user.agent_owner?;
+            Some((pubkey, (user.channel_add_policy, owner)))
+        })
         .collect())
 }
 

@@ -431,6 +431,7 @@ async fn insert_channel_rows(
     let was_created = rows_affected > 0;
 
     if was_created {
+        refuse_bound_founders(tx, channel_type, created_by, members).await?;
         // Bootstrap the creator as owner.
         sqlx::query(
             r#"
@@ -477,6 +478,33 @@ async fn insert_channel_rows(
     }
 
     Ok(was_created)
+}
+
+/// Refuses a new group whose creator or initial members include a group-bound
+/// key: they would become its owner and members, and a bound key may hold
+/// only the guest role. Reads under the keys' binding locks, so a concurrent
+/// bind commits first or waits. Other channel types read nothing.
+async fn refuse_bound_founders(
+    tx: &mut crate::CommunityTx,
+    channel_type: ChannelType,
+    created_by: &[u8],
+    members: &[Vec<u8>],
+) -> Result<()> {
+    if channel_type != ChannelType::Group {
+        return Ok(());
+    }
+    let community = tx.community();
+    let mut keys: Vec<&[u8]> = members.iter().map(Vec::as_slice).collect();
+    keys.push(created_by);
+    if crate::agent_binding::locked_bound_keys(tx.conn(), community, &keys)
+        .await?
+        .is_empty()
+    {
+        return Ok(());
+    }
+    Err(DbError::AccessDenied(
+        crate::agent_binding::AGENT_GUEST_ONLY.to_string(),
+    ))
 }
 
 /// The unique index (migration 0083) that keeps two channels the channel
@@ -1883,6 +1911,17 @@ pub struct ChannelMetadataEdit {
     pub channel_authority: bool,
 }
 
+/// One kind:9002 to apply: the event, its parsed edit, and the relay-signed
+/// system messages that announce it.
+pub struct ChannelMetadataEvent<'a> {
+    /// The kind:9002 event to store.
+    pub event: &'a nostr::Event,
+    /// The changes it names.
+    pub edit: ChannelMetadataEdit,
+    /// The system messages to store with it.
+    pub system_messages: &'a [nostr::Event],
+}
+
 /// The result of [`Db::apply_channel_metadata_event`].
 pub struct ChannelMetadataWrite {
     /// The stored kind:9002 event.
@@ -1925,17 +1964,19 @@ async fn has_member_besides_sender_and_agents(
     .await?)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn apply_channel_metadata_event(
     pool: &PgPool,
     push_enqueue: Option<crate::runtime::push_enqueue::PushEnqueue>,
     community_id: CommunityId,
     channel_id: Uuid,
-    event: &nostr::Event,
-    edit: ChannelMetadataEdit,
-    system_messages: &[nostr::Event],
+    write: ChannelMetadataEvent<'_>,
     relay_keys: &nostr::Keys,
 ) -> Result<ChannelMetadataWrite> {
+    let ChannelMetadataEvent {
+        event,
+        edit,
+        system_messages,
+    } = write;
     let mut tx = crate::begin_community_event_write_transaction(
         pool,
         crate::WriteScope::Community(community_id),
@@ -2359,9 +2400,10 @@ impl Db {
         .await
     }
 
-    /// Stores the kind:9002 `event` for `channel_id`, applies `edit`, and
-    /// stores the relay-signed `system_messages` that announce it, all in one
-    /// transaction. If any write fails, nothing is stored, so a client can
+    /// Stores `write`'s kind:9002 event for `channel_id`, applies its edit,
+    /// and stores the relay-signed system messages that announce it, all in
+    /// one transaction. `relay_keys` sign the kind:39010 of any agent binding
+    /// an archive or restore moves. If any write fails, nothing is stored, so a client can
     /// resend the same event. A resend of a stored event changes nothing and
     /// returns `inserted: false`.
     ///
@@ -2370,9 +2412,7 @@ impl Db {
     pub async fn apply_channel_metadata_event(
         &self,
         scope: Scope,
-        event: &nostr::Event,
-        edit: ChannelMetadataEdit,
-        system_messages: &[nostr::Event],
+        write: ChannelMetadataEvent<'_>,
         relay_keys: &nostr::Keys,
     ) -> Result<ChannelMetadataWrite> {
         let (community_id, channel_id) = scope.channel_key()?;
@@ -2381,9 +2421,7 @@ impl Db {
             self.push_enqueue.clone(),
             community_id,
             channel_id,
-            event,
-            edit,
-            system_messages,
+            write,
             relay_keys,
         )
         .await
@@ -3749,7 +3787,6 @@ mod postgres_tests {
         let community = CommunityId::from_uuid(community_id);
         let owner = random_pubkey();
         let early = random_pubkey();
-        let late = random_pubkey();
         let channel = create_test_channel(
             &pool,
             community_id,
@@ -3805,27 +3842,44 @@ mod postgres_tests {
             .expect("channel was live");
         assert_eq!(deleted.channel_type, "stream");
         assert_eq!(deleted.members, vec![owner, early]);
+    }
 
-        // A join after the delete is refused, so nobody is left un-notified.
+    /// A join after the delete is refused, so nobody is left un-notified, and
+    /// a second delete captures nothing.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn a_deleted_channel_refuses_joins_and_a_second_delete() {
+        let pool = setup_pool().await;
+        let community_id = make_test_community(&pool).await;
+        let community = CommunityId::from_uuid(community_id);
+        let channel = create_test_channel(
+            &pool,
+            community_id,
+            "deleted-refuses-joins",
+            ChannelType::Stream,
+            ChannelVisibility::Open,
+            None,
+            &random_pubkey(),
+            None,
+        )
+        .await
+        .expect("create channel");
+        let relay_keys = nostr::Keys::generate();
+        let delete =
+            || soft_delete_channel_capturing_members(&pool, community, channel.id, &relay_keys);
+        assert!(delete().await.expect("delete").is_some());
+
         assert!(crate::channel_members::add_member(
             &pool,
             community,
-            channel_id,
-            &late,
+            channel.id,
+            &random_pubkey(),
             MemberRole::Member,
             None,
         )
         .await
         .is_err());
-        assert!(soft_delete_channel_capturing_members(
-            &pool,
-            community,
-            channel_id,
-            &nostr::Keys::generate()
-        )
-        .await
-        .expect("second delete")
-        .is_none());
+        assert!(delete().await.expect("second delete").is_none());
     }
 
     #[tokio::test]

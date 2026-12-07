@@ -26,6 +26,7 @@
 //! person and stays in the group. The type of a channel never changes, so
 //! these checks run before storage without a lock.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use buzz_core::channel::{ChannelType, MemberRole};
@@ -35,8 +36,9 @@ use buzz_core::kind::{
     KIND_NIP29_EDIT_METADATA, KIND_NIP29_JOIN_REQUEST, KIND_NIP29_LEAVE_REQUEST,
     KIND_NIP29_PUT_USER, KIND_NIP29_REMOVE_USER,
 };
-use buzz_core::{CommunityId, TenantContext};
+use buzz_core::TenantContext;
 use buzz_db::agent_binding::{BindingChange, BindingState};
+use buzz_db::user::AgentChannelPolicy;
 use nostr::Event;
 
 use crate::state::AppState;
@@ -130,35 +132,28 @@ pub(crate) fn tag_error(event: &Event) -> Option<&'static str> {
     None
 }
 
-/// Why one pubkey named by a kind:9000 may not be put in a group: the event
-/// asks for the `bot` role, the pubkey is a personal agent (`agent_owner` is
-/// its recorded owner), or a group owns it and the role is not `guest`.
+/// Why one pubkey named by a kind:9000 may not be put in a group, before its
+/// role is decided: the event asks for the `bot` role, or the pubkey is a
+/// personal agent (`agent_owner` is its recorded owner).
 pub(crate) fn put_error(
     requested: Option<MemberRole>,
     agent_owner: Option<&[u8]>,
-    bound: bool,
 ) -> Option<&'static str> {
-    if requested == Some(MemberRole::Bot) || agent_owner.is_some() {
-        return Some(GROUP_PEOPLE_ONLY);
-    }
-    (bound && requested != Some(MemberRole::Guest)).then_some(GROUP_AGENT_GUEST_ONLY)
+    (requested == Some(MemberRole::Bot) || agent_owner.is_some()).then_some(GROUP_PEOPLE_ONLY)
 }
 
-/// Refuses a group create whose creator or initial members include an agent:
-/// a key with a recorded owner or a group binding.
-pub(crate) async fn require_people(
-    state: &Arc<AppState>,
-    community: CommunityId,
-    pubkeys: &[Vec<u8>],
-) -> anyhow::Result<()> {
-    let home = || buzz_db::Scope::Home(community);
-    let users = state.db.get_agent_channel_policies(home(), pubkeys).await?;
-    if users.values().any(|(_, owner)| owner.is_some())
-        || !state
-            .db
-            .bound_agent_pubkeys(home(), pubkeys)
-            .await?
-            .is_empty()
+/// Why a group-owned key may not take `role`, the role the put decided after
+/// resolving an omitted one: anything but `guest`.
+pub(crate) fn bound_role_error(group_bound: bool, role: MemberRole) -> Option<&'static str> {
+    (group_bound && role != MemberRole::Guest).then_some(GROUP_AGENT_GUEST_ONLY)
+}
+
+/// Refuses a group create whose creator or initial members, read into
+/// `users`, include an agent: a key with a recorded owner or a group binding.
+pub(crate) fn require_people(users: &HashMap<Vec<u8>, AgentChannelPolicy>) -> anyhow::Result<()> {
+    if users
+        .values()
+        .any(|user| user.agent_owner.is_some() || user.group_bound)
     {
         anyhow::bail!(GROUP_PEOPLE_ONLY);
     }
@@ -306,32 +301,30 @@ mod tests {
     #[test]
     fn only_people_and_group_owned_guests_may_be_put_in_a_group() {
         let owner = [7u8; 32];
-        for (requested, agent_owner, bound, expected) in [
-            (None, None, false, None),
-            (Some(MemberRole::Admin), None, false, None),
-            (Some(MemberRole::Bot), None, false, Some(GROUP_PEOPLE_ONLY)),
-            (None, Some(&owner[..]), false, Some(GROUP_PEOPLE_ONLY)),
+        for (requested, agent_owner, expected) in [
+            (None, None, None),
+            (Some(MemberRole::Admin), None, None),
+            (Some(MemberRole::Bot), None, Some(GROUP_PEOPLE_ONLY)),
+            (None, Some(&owner[..]), Some(GROUP_PEOPLE_ONLY)),
             (
                 Some(MemberRole::Guest),
                 Some(&owner[..]),
-                false,
                 Some(GROUP_PEOPLE_ONLY),
             ),
-            (Some(MemberRole::Guest), None, true, None),
-            (None, None, true, Some(GROUP_AGENT_GUEST_ONLY)),
-            (
-                Some(MemberRole::Owner),
-                None,
-                true,
-                Some(GROUP_AGENT_GUEST_ONLY),
-            ),
-            (Some(MemberRole::Bot), None, true, Some(GROUP_PEOPLE_ONLY)),
         ] {
             assert_eq!(
-                put_error(requested, agent_owner, bound),
+                put_error(requested, agent_owner),
                 expected,
-                "{requested:?} {agent_owner:?} {bound}"
+                "{requested:?} {agent_owner:?}"
             );
+        }
+        for (bound, role, expected) in [
+            (true, MemberRole::Guest, None),
+            (true, MemberRole::Member, Some(GROUP_AGENT_GUEST_ONLY)),
+            (true, MemberRole::Owner, Some(GROUP_AGENT_GUEST_ONLY)),
+            (false, MemberRole::Member, None),
+        ] {
+            assert_eq!(bound_role_error(bound, role), expected, "{bound} {role:?}");
         }
     }
 }
