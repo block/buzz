@@ -399,11 +399,19 @@ mod postgres_tests {
             .expect("pruner exits promptly on cancel")
             .expect("pruner task join");
 
-        // After exit, leadership is released cleanly.
-        let reacquired = db
-            .try_lock_session_leader(NIP_FI_PRUNE_LOCK_KEY)
-            .await
-            .unwrap();
+        // After exit, leadership is released cleanly once Postgres observes the
+        // dropped detached socket; poll briefly (matching `leader_lock.rs`).
+        let release_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let reacquired = loop {
+            let attempt = db
+                .try_lock_session_leader(NIP_FI_PRUNE_LOCK_KEY)
+                .await
+                .unwrap();
+            if attempt.is_some() || tokio::time::Instant::now() >= release_deadline {
+                break attempt;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
         assert!(reacquired.is_some(), "leader lock released after cancel");
         drop(reacquired);
 

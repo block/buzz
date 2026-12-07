@@ -45,6 +45,41 @@ async fn schedule(b: &Bench, message: &Event) -> String {
     address
 }
 
+/// Submit an instruction through `ingest_event_with_deferred_admission` with
+/// explicit deferred admission metadata (NIP-OA or NIP-FI).
+async fn submit_with_deferred(
+    b: &Bench,
+    event: &Event,
+    deferred: Option<crate::handlers::ingest::DeferredActionAdmission>,
+) {
+    let auth = crate::handlers::ingest::IngestAuth::Http {
+        pubkey: b.author.public_key(),
+        scopes: buzz_auth::Scope::all_non_admin(),
+        auth_method: crate::handlers::ingest::HttpAuthMethod::Nip98,
+    };
+    let result = crate::handlers::ingest::ingest_event_with_deferred_admission(
+        &b.f.state,
+        &b.f.tenant,
+        event.clone(),
+        auth,
+        deferred,
+    )
+    .await
+    .expect("deferred instruction accepted");
+    assert!(result.accepted, "not accepted: {}", result.message);
+}
+
+/// Schedule `message` at a new address using explicit deferred admission metadata.
+async fn schedule_with_deferred(
+    b: &Bench,
+    message: &Event,
+    deferred: Option<crate::handlers::ingest::DeferredActionAdmission>,
+) -> String {
+    let address = new_address();
+    submit_with_deferred(b, &instruction(b, &address, 1, message), deferred).await;
+    address
+}
+
 /// One pass of the release loop at `now`.
 async fn pass(state: &Arc<AppState>, now: i64) {
     let _ = run_pass(state, &move || now, false)
@@ -776,11 +811,19 @@ async fn release_denies_removed_relay_member_owner_and_non_allowlisted_author() 
     );
     assert!(stored(&b, &[&msg2a]).await.is_empty());
 
-    // Case 2b: `allow_nip_oa_auth = true` — non-member agent linked to member
-    // owner `O` releases while `O` is a member, and fails once `O` is removed.
+    // Case 2b: `allow_nip_oa_auth = true` — non-member agent with a proven
+    // NIP-OA `auth` tag for member owner `O` releases while `O` is a member,
+    // and fails once `O` is removed.
     let state_nip_oa = with_config(&b.f.state, |cfg| {
         cfg.allow_nip_oa_auth = true;
     });
+    let nip_oa_tag = buzz_sdk::nip_oa::compute_auth_tag(&owner, &b.author.public_key(), "")
+        .expect("compute nip-oa tag");
+    let nip_oa_deferred = crate::handlers::ingest::DeferredActionAdmission {
+        nip_fi: None,
+        nip_oa_auth_tag: Some(nip_oa_tag),
+        admitted_owner: Some(owner.public_key().to_bytes()),
+    };
     let msg2_ok = note(
         &b,
         b.channel,
@@ -788,13 +831,13 @@ async fn release_denies_removed_relay_member_owner_and_non_allowlisted_author() 
         "owner active under allow_nip_oa_auth",
         &[],
     );
-    let addr2_ok = schedule(&b, &msg2_ok).await;
+    let addr2_ok = schedule_with_deferred(&b, &msg2_ok, Some(nip_oa_deferred.clone())).await;
     pass(&state_nip_oa, due + 45).await;
     assert_eq!(outcome(&b, &addr2_ok).await, sent(&msg2_ok));
     assert_eq!(stored(&b, &[&msg2_ok]).await, vec![msg2_ok.id.to_hex()]);
 
     let msg2 = note(&b, b.channel, due + 60, "owner removed from relay", &[]);
-    let addr2 = schedule(&b, &msg2).await;
+    let addr2 = schedule_with_deferred(&b, &msg2, Some(nip_oa_deferred)).await;
     let _ =
         b.f.state
             .db
@@ -944,6 +987,35 @@ async fn release_denies_removed_relay_member_owner_and_non_allowlisted_author() 
             )
             .await
             .expect("re-add agent4 direct member");
+    let assertion_no_owner = buzz_auth::VerifiedAssertion::new_for_test(b4.author.public_key());
+    let nip_fi_no_owner = crate::handlers::ingest::DeferredActionAdmission {
+        nip_fi: Some(crate::handlers::ingest::DeferredNipFi::from_assertion(
+            &assertion_no_owner,
+            None,
+            Some((b4.now, 0)),
+        )),
+        nip_oa_auth_tag: None,
+        admitted_owner: None,
+    };
+    let assertion_with_owner = buzz_auth::VerifiedAssertion::new_for_test(b4.author.public_key())
+        .with_owner_for_test(owner4.public_key());
+    let nip_fi_with_owner = crate::handlers::ingest::DeferredActionAdmission {
+        nip_fi: Some(crate::handlers::ingest::DeferredNipFi::from_assertion(
+            &assertion_with_owner,
+            None,
+            Some((b4.now, 0)),
+        )),
+        nip_oa_auth_tag: None,
+        admitted_owner: Some(owner4.public_key().to_bytes()),
+    };
+    let nip_oa_tag4 = buzz_sdk::nip_oa::compute_auth_tag(&owner4, &b4.author.public_key(), "")
+        .expect("compute nip-oa tag4");
+    let nip_oa_deferred4 = crate::handlers::ingest::DeferredActionAdmission {
+        nip_fi: None,
+        nip_oa_auth_tag: Some(nip_oa_tag4),
+        admitted_owner: Some(owner4.public_key().to_bytes()),
+    };
+
     let msg5_linked_off = note(
         &b4,
         b4.channel,
@@ -951,7 +1023,8 @@ async fn release_denies_removed_relay_member_owner_and_non_allowlisted_author() 
         "linked owner with allow_nip_oa_auth=false",
         &[],
     );
-    let addr5_linked_off = schedule(&b4, &msg5_linked_off).await;
+    let addr5_linked_off =
+        schedule_with_deferred(&b4, &msg5_linked_off, Some(nip_fi_no_owner.clone())).await;
     let msg5_nip_oa_off = note(
         &b4,
         b4.channel,
@@ -959,9 +1032,27 @@ async fn release_denies_removed_relay_member_owner_and_non_allowlisted_author() 
         "nip-oa owner with allow_nip_oa_auth=false",
         &[],
     );
-    let addr5_nip_oa_off = schedule(&b4, &msg5_nip_oa_off).await;
+    let addr5_nip_oa_off =
+        schedule_with_deferred(&b4, &msg5_nip_oa_off, Some(nip_oa_deferred4.clone())).await;
+    // Schedule `addr5_token` first at generation 1 without token owner (`none`),
+    // then replace at generation 2 with a NIP-FI token carrying `owner4` so both
+    // INSERT and UPDATE (replace) paths exercise `owner_provenance` persistence.
+    let msg5_token_gen1 = note(
+        &b4,
+        b4.channel,
+        due4 + 44,
+        "initial gen1 without token owner",
+        &[],
+    );
+    let addr5_token =
+        schedule_with_deferred(&b4, &msg5_token_gen1, Some(nip_fi_no_owner.clone())).await;
     let msg5_token = note(&b4, b4.channel, due4 + 45, "owner from nip-fi token", &[]);
-    let addr5_token = schedule(&b4, &msg5_token).await;
+    submit_with_deferred(
+        &b4,
+        &instruction(&b4, &addr5_token, 2, &msg5_token),
+        Some(nip_fi_with_owner),
+    )
+    .await;
     let msg5_linked_on = note(
         &b4,
         b4.channel,
@@ -969,7 +1060,7 @@ async fn release_denies_removed_relay_member_owner_and_non_allowlisted_author() 
         "linked owner with allow_nip_oa_auth=true",
         &[],
     );
-    let addr5_linked_on = schedule(&b4, &msg5_linked_on).await;
+    let addr5_linked_on = schedule_with_deferred(&b4, &msg5_linked_on, Some(nip_fi_no_owner)).await;
     let msg5_nip_oa_on = note(
         &b4,
         b4.channel,
@@ -977,41 +1068,8 @@ async fn release_denies_removed_relay_member_owner_and_non_allowlisted_author() 
         "nip-oa owner with allow_nip_oa_auth=true",
         &[],
     );
-    let addr5_nip_oa_on = schedule(&b4, &msg5_nip_oa_on).await;
-
-    sqlx::query(
-        "UPDATE scheduled_sends \
-         SET issuer = 'https://idp.example', iat_secs = $3, iat_nanos = 0, \
-             admitted_at_secs = $3, admitted_at_nanos = 0, owner_provenance = 'none' \
-         WHERE community_id = $1 AND schedule_id = $2",
-    )
-    .bind(community4.as_uuid())
-    .bind(&addr5_linked_off)
-    .bind(b4.now)
-    .execute(b4.f.state.db.pool())
-    .await
-    .expect("mark addr5_linked_off issuer");
-    sqlx::query(
-        "UPDATE scheduled_sends SET owner_provenance = 'nip_oa' \
-         WHERE community_id = $1 AND schedule_id = ANY($2)",
-    )
-    .bind(community4.as_uuid())
-    .bind(vec![addr5_nip_oa_off.clone(), addr5_nip_oa_on.clone()])
-    .execute(b4.f.state.db.pool())
-    .await
-    .expect("mark nip_oa rows");
-    sqlx::query(
-        "UPDATE scheduled_sends \
-         SET issuer = 'https://idp.example', iat_secs = $3, iat_nanos = 0, \
-             admitted_at_secs = $3, admitted_at_nanos = 0, owner_provenance = 'nip_fi' \
-         WHERE community_id = $1 AND schedule_id = $2",
-    )
-    .bind(community4.as_uuid())
-    .bind(&addr5_token)
-    .bind(b4.now)
-    .execute(b4.f.state.db.pool())
-    .await
-    .expect("mark addr5_token issuer + token owner");
+    let addr5_nip_oa_on =
+        schedule_with_deferred(&b4, &msg5_nip_oa_on, Some(nip_oa_deferred4)).await;
     let _ =
         b4.f.state
             .db
