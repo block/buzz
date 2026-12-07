@@ -20,6 +20,11 @@ struct Bucket {
     listings: usize,
 }
 
+// S3-compatible services may include opaque cache state in continuation markers.
+fn page_marker(end: usize) -> String {
+    format!("page-{:020}", usize::MAX - end)
+}
+
 async fn s3(
     State(state): State<Arc<Mutex<Bucket>>>,
     uri: Uri,
@@ -32,12 +37,14 @@ async fn s3(
             .get("key-marker")
             .map(|key| {
                 if let Some(version) = query.get("version-id-marker") {
-                    bucket
+                    let end = bucket
                         .entries
                         .iter()
-                        .position(|(k, v, _)| k == key && v == version)
+                        .position(|(_, v, _)| v == version)
                         .unwrap()
-                        + 1
+                        + 1;
+                    assert_eq!(key, &page_marker(end));
+                    end
                 } else {
                     bucket.entries.partition_point(|(k, _, _)| k <= key)
                 }
@@ -51,7 +58,8 @@ async fn s3(
             xml += &format!("<Version><Key>{key}</Key><VersionId>{version}</VersionId><Size>500</Size></Version>");
         }
         if more {
-            let (key, version, _) = &bucket.entries[end - 1];
+            let (_, version, _) = &bucket.entries[end - 1];
+            let key = page_marker(end);
             xml += &format!("<NextKeyMarker>{key}</NextKeyMarker><NextVersionIdMarker>{version}</NextVersionIdMarker>");
         }
         return (StatusCode::OK, xml + "</ListVersionsResult>");
@@ -213,7 +221,7 @@ async fn resume_at_last_committed_community_and_relist_on_retry() {
     .unwrap();
     assert_eq!(partial["inserted"], 3);
     assert_eq!(partial["completed"], false);
-    let finished = stdout(invoke(&database, &endpoint, &["run", &id]).await);
+    let finished = stdout(invoke(&database, &endpoint, &["run", &id, "--batch-size", "1"]).await);
     let state: Value = serde_json::from_str(&finished).unwrap();
     assert_eq!(state["completed"], true);
     assert_eq!(state["inserted"], 4);

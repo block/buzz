@@ -131,12 +131,15 @@ async fn process_page(
             .next_version_id_marker
             .as_deref()
             .filter(|v| !v.is_empty());
+        // S3-compatible services may embed opaque cache tokens in key markers.
+        // Only the pair's equality identifies a repeated continuation.
         ensure!(
             !page.entries.is_empty()
-                && request.key_marker.as_deref().is_none_or(|old| key > old
-                    || (key == old
-                        && version.is_some()
-                        && version != request.version_marker.as_deref())),
+                && (Some(key), version)
+                    != (
+                        request.key_marker.as_deref(),
+                        request.version_marker.as_deref()
+                    ),
             "S3 cursor did not advance"
         );
         Some((key, version))
