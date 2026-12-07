@@ -165,47 +165,6 @@ jobs:
       - name: File size policy
         run: just file-size-check
 
-  # Block's DCO app reports only on pull requests, so it never passes in the
-  # merge queue. Commits are checked on their pull request, which must pass
-  # before it can enter the queue.
-  dco:
-    name: DCO Check
-    runs-on: ubuntu-26.04
-    timeout-minutes: 5
-    permissions:
-      contents: read
-    steps:
-      - name: Skip outside pull requests
-        if: github.event_name != 'pull_request'
-        run: echo "Commits were checked on their pull request."
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
-        if: github.event_name == 'pull_request'
-        with:
-          ref: ${{ github.event.pull_request.head.sha }}
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Check every commit is signed off by its author
-        if: github.event_name == 'pull_request'
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: |
-          # On its own line so a failed rev-list fails the step.
-          commits=$(git rev-list --no-merges "$BASE_SHA..$HEAD_SHA")
-          failed=0
-          for sha in $commits; do
-            email=$(git log -1 --format=%ae "$sha")
-            if ! git log -1 --format='%(trailers:key=Signed-off-by,valueonly)' "$sha" \
-              | grep -qiF -- "<$email>"; then
-              echo "::error::Commit $(git log -1 --format=%h "$sha") has no Signed-off-by for its author, $email."
-              failed=1
-            fi
-          done
-          if [ "$failed" -ne 0 ]; then
-            echo "Sign off each commit: git rebase --signoff $BASE_SHA && git push --force-with-lease"
-            exit 1
-          fi
-
   dead-token-guard:
     name: Dead Token Reference Guard
     runs-on: ubuntu-26.04
