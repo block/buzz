@@ -368,10 +368,31 @@ pub(crate) async fn run_leader_loop_with_clock_and_backoff(
     let mut next_retention: Option<Instant> = None;
     let mut disconnect_watermark = DisconnectSweepWatermark::default();
     let mut release_cursor: Option<DueSchedule> = None;
+    let mut draining_pass: Option<
+        tokio::task::JoinHandle<(Result<PassOutcome, DbError>, DisconnectSweepWatermark)>,
+    > = None;
     let mut consecutive_failures: u32 = 0;
     record_leader_gauge(false);
 
     while !cancel.is_cancelled() {
+        // Bound timed-out passes to at most one draining task per pod: wait
+        // for any detached pass to finish post-commit dispatch before trying
+        // to reacquire leadership or start a new pass.
+        if let Some(handle) = draining_pass.as_mut() {
+            if handle.is_finished() {
+                let _ = handle.await;
+                draining_pass = None;
+            } else {
+                tokio::select! {
+                    () = cancel.cancelled() => break,
+                    _ = handle => {
+                        draining_pass = None;
+                    }
+                    () = tokio::time::sleep(follower_poll) => {}
+                }
+                continue;
+            }
+        }
         if let Some(guard) = leader.as_mut() {
             if !guard.is_live().await {
                 warn!("scheduled send leader lock session lost; re-electing");
@@ -435,6 +456,7 @@ pub(crate) async fn run_leader_loop_with_clock_and_backoff(
         let pass_state = Arc::clone(&state);
         let pass_clock = Arc::clone(&clock);
         let pass_cancel_task = pass_cancel.clone();
+        let was_continuation = release_cursor.is_some();
         let pass_cursor = release_cursor.take();
         let mut pass_watermark = disconnect_watermark;
         let mut pass_handle = tokio::spawn(async move {
@@ -496,6 +518,13 @@ pub(crate) async fn run_leader_loop_with_clock_and_backoff(
                         release_cursor = Some(next_cursor);
                         continue;
                     }
+                    // After a continuation drains, run one immediate head scan
+                    // without idling `leader_poll` so any row that sorted
+                    // before the cursor (e.g. a claim expiring mid-scan near
+                    // `T + RELEASE_WINDOW`) is picked up promptly.
+                    if was_continuation {
+                        continue;
+                    }
                     leader_poll
                 };
                 if stepped_down {
@@ -548,9 +577,11 @@ pub(crate) async fn run_leader_loop_with_clock_and_backoff(
             }
             Err(_elapsed) => {
                 // Cancel the pass token so no new pages or releases begin,
-                // resign leadership immediately, and detach `pass_handle` so
-                // any already-committed release finishes post-commit dispatch.
+                // resign leadership immediately, and retain `pass_handle` so
+                // any already-committed release finishes post-commit dispatch
+                // before this pod attempts to reacquire leadership.
                 pass_cancel.cancel();
+                draining_pass = Some(pass_handle);
                 disconnect_watermark = DisconnectSweepWatermark::default();
                 if leader.take().is_some() {
                     record_leader_gauge(false);
@@ -743,7 +774,10 @@ pub(crate) struct ReleasePassResult {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ReleaseOutcome {
     /// Completed (sent, failed, missed, cancelled, or skipped as already ended).
-    Done,
+    /// `dependency_checked` is `true` only when `check_principal` (Redis rate
+    /// limiter) answered cleanly during this attempt, so early exits (`missed`,
+    /// banned, refused, disabled) cannot mask a broken local dependency.
+    Done { dependency_checked: bool },
     /// Deferred for a non-dependency reason (author rate limit, fleet policy
     /// such as `deny_protected`, or per-schedule instruction state) and
     /// `claimed_until` was written; never triggers leader step-down.
@@ -782,10 +816,11 @@ fn counts_toward_step_down(outcome: ReleaseOutcome) -> bool {
 fn proves_dependencies_healthy(outcome: ReleaseOutcome) -> bool {
     matches!(
         outcome,
-        ReleaseOutcome::Done
-            | ReleaseOutcome::DeferredNonDependency {
-                dependency_checked: true
-            }
+        ReleaseOutcome::Done {
+            dependency_checked: true
+        } | ReleaseOutcome::DeferredNonDependency {
+            dependency_checked: true
+        }
     )
 }
 
@@ -1107,7 +1142,7 @@ async fn release_one(
     clock: &(dyn Fn() -> i64 + Sync),
 ) -> ReleaseOutcome {
     match release_with_clock(state, due, clock).await {
-        Ok(()) => ReleaseOutcome::Done,
+        Ok(dependency_checked) => ReleaseOutcome::Done { dependency_checked },
         Err(deferral) => {
             count("deferred");
             let now = clock();
@@ -1169,18 +1204,23 @@ pub(super) async fn release(
     due: &DueSchedule,
     now: i64,
 ) -> Result<(), ReleaseDeferral> {
-    release_with_clock(state, due, &move || now).await
+    release_with_clock(state, due, &move || now)
+        .await
+        .map(|_| ())
 }
 
 /// Take up one due schedule: send its message, end it unsent, or return `Err`
-/// to defer for a later pass.
+/// to defer for a later pass. Returns `Ok(true)` only when the attempt passed
+/// the external rate-limiter check (proving pod dependencies are healthy), and
+/// `Ok(false)` for early exits before that check (`missed`, disabled, banned,
+/// refused).
 async fn release_with_clock(
     state: &Arc<AppState>,
     due: &DueSchedule,
     clock: &(dyn Fn() -> i64 + Sync),
-) -> Result<(), ReleaseDeferral> {
+) -> Result<bool, ReleaseDeferral> {
     if state.config.relay_private_key.is_none() {
-        return Ok(());
+        return Ok(false);
     }
     let now = clock();
     let community = due.community_id;
@@ -1194,10 +1234,11 @@ async fn release_with_clock(
     // is a conditional CAS (`state = 'pending' AND generation = $4`), so no
     // pre-claim write is needed on the happy path (`release_one` claims on error).
     if now > due.not_before + RELEASE_WINDOW {
-        return Ok(end_unsent(state, &tenant, &schedule, None, now).await?);
+        end_unsent(state, &tenant, &schedule, None, now).await?;
+        return Ok(false);
     }
     if !is_enabled(state, community) {
-        return Ok(());
+        return Ok(false);
     }
 
     // Partition-pruned lookup on `(community_id, created_at, id)` avoids
@@ -1237,7 +1278,8 @@ async fn release_with_clock(
         {
             Ok(opened) => opened,
             Err(OpenScheduledMessageError::OwnerAuth(_)) => {
-                return Ok(end_unsent(state, &tenant, &schedule, Some("rejected"), now).await?);
+                end_unsent(state, &tenant, &schedule, Some("rejected"), now).await?;
+                return Ok(false);
             }
             Err(OpenScheduledMessageError::Invalid(reason)) => {
                 return Err(ReleaseDeferral::PolicyOrData(format!(
@@ -1261,10 +1303,12 @@ async fn release_with_clock(
             .await
             .map_err(db_err)?;
         if restriction.banned {
-            return Ok(cancel(state, community, CancelTarget::Pubkey(key), "banned", now).await?);
+            cancel(state, community, CancelTarget::Pubkey(key), "banned", now).await?;
+            return Ok(false);
         }
         if restriction.muted_until.is_some_and(|until| until > now_dt) {
-            return Ok(end_unsent(state, &tenant, &schedule, Some("restricted"), now).await?);
+            end_unsent(state, &tenant, &schedule, Some("restricted"), now).await?;
+            return Ok(false);
         }
     }
 
@@ -1278,7 +1322,8 @@ async fn release_with_clock(
             .await
             .map_err(db_err)?;
         if !allowed {
-            return Ok(end_unsent(state, &tenant, &schedule, Some("not_permitted"), now).await?);
+            end_unsent(state, &tenant, &schedule, Some("not_permitted"), now).await?;
+            return Ok(false);
         }
     }
     // Always run the authoritative relay-membership check so both the
@@ -1302,7 +1347,8 @@ async fn release_with_clock(
     )
     .await?;
     if decision == crate::api::relay_members::MembershipDecision::Denied {
-        return Ok(end_unsent(state, &tenant, &schedule, Some("not_permitted"), now).await?);
+        end_unsent(state, &tenant, &schedule, Some("not_permitted"), now).await?;
+        return Ok(false);
     }
 
     // Re-check the community's current NIP-FI policy at release time so a send
@@ -1318,7 +1364,8 @@ async fn release_with_clock(
         ));
     }
     if effective_nip_fi_mode.enforces() && due.issuer.is_none() {
-        return Ok(end_unsent(state, &tenant, &schedule, Some("rejected"), now).await?);
+        end_unsent(state, &tenant, &schedule, Some("rejected"), now).await?;
+        return Ok(false);
     }
 
     // The author's message rate limit, as a live session meets it.
@@ -1376,7 +1423,8 @@ async fn release_with_clock(
     let max_release_at = due.not_before.saturating_add(RELEASE_WINDOW);
     let release_now = clock();
     if release_now > max_release_at {
-        return Ok(end_unsent(state, &tenant, &schedule, None, release_now).await?);
+        end_unsent(state, &tenant, &schedule, None, release_now).await?;
+        return Ok(true);
     }
 
     let release = Release {
@@ -1399,25 +1447,29 @@ async fn release_with_clock(
                 deliver(&tenant, state, &sent).await;
             }
             count("sent");
-            Ok(())
+            Ok(true)
         }
         Ok(_) if release.window_expired.load(Ordering::Relaxed) => {
-            Ok(end_unsent(state, &tenant, &schedule, None, clock()).await?)
+            end_unsent(state, &tenant, &schedule, None, clock()).await?;
+            Ok(true)
         }
         // A cancel or a replacement landed first.
-        Ok(_) => Ok(()),
-        Err(IngestError::NipFiDenied(_)) => Ok(cancel(
-            state,
-            community,
-            CancelTarget::Schedule {
-                author: &due.author,
-                schedule_id: &due.schedule_id,
-                generation: due.generation,
-            },
-            "disconnected",
-            now,
-        )
-        .await?),
+        Ok(_) => Ok(true),
+        Err(IngestError::NipFiDenied(_)) => {
+            cancel(
+                state,
+                community,
+                CancelTarget::Schedule {
+                    author: &due.author,
+                    schedule_id: &due.schedule_id,
+                    generation: due.generation,
+                },
+                "disconnected",
+                now,
+            )
+            .await?;
+            Ok(true)
+        }
         Err(ref err) if transient_ingest_error(err).is_some() => Err(ReleaseDeferral::Other(
             transient_ingest_error(err)
                 .unwrap_or("transient error")
@@ -1426,25 +1478,32 @@ async fn release_with_clock(
         Err(IngestError::Ban {
             refusal: BanRefusal::Banned(_),
             ..
-        }) => Ok(cancel(
-            state,
-            community,
-            CancelTarget::Pubkey(&due.author),
-            "banned",
-            now,
-        )
-        .await?),
-        Err(_) => match refusal(state, &tenant, &message, channel, due_owner).await? {
-            Refusal::ChannelDeleted => Ok(cancel(
+        }) => {
+            cancel(
                 state,
                 community,
-                CancelTarget::Channel(channel),
-                "channel_deleted",
+                CancelTarget::Pubkey(&due.author),
+                "banned",
                 now,
             )
-            .await?),
+            .await?;
+            Ok(true)
+        }
+        Err(_) => match refusal(state, &tenant, &message, channel, due_owner).await? {
+            Refusal::ChannelDeleted => {
+                cancel(
+                    state,
+                    community,
+                    CancelTarget::Channel(channel),
+                    "channel_deleted",
+                    now,
+                )
+                .await?;
+                Ok(true)
+            }
             Refusal::Failed(reason) => {
-                Ok(end_unsent(state, &tenant, &schedule, Some(reason), now).await?)
+                end_unsent(state, &tenant, &schedule, Some(reason), now).await?;
+                Ok(true)
             }
         },
     }
@@ -1688,8 +1747,18 @@ mod tests {
         assert!(counts_toward_step_down(dep));
         assert!(!proves_dependencies_healthy(dep));
 
-        assert!(!counts_toward_step_down(ReleaseOutcome::Done));
-        assert!(proves_dependencies_healthy(ReleaseOutcome::Done));
+        assert!(!counts_toward_step_down(ReleaseOutcome::Done {
+            dependency_checked: false
+        }));
+        assert!(!proves_dependencies_healthy(ReleaseOutcome::Done {
+            dependency_checked: false
+        }));
+        assert!(!counts_toward_step_down(ReleaseOutcome::Done {
+            dependency_checked: true
+        }));
+        assert!(proves_dependencies_healthy(ReleaseOutcome::Done {
+            dependency_checked: true
+        }));
         assert!(counts_toward_step_down(ReleaseOutcome::UnclaimedError));
         assert!(!proves_dependencies_healthy(ReleaseOutcome::UnclaimedError));
     }
