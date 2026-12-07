@@ -76,6 +76,16 @@ async fn s3(
     (StatusCode::OK, body.to_string())
 }
 
+async fn serve_bucket(bucket: Arc<Mutex<Bucket>>) -> (String, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let app = Router::new().fallback(s3).with_state(bucket);
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    (endpoint, server)
+}
+
 async fn invoke(database: &str, endpoint: &str, args: &[&str]) -> Output {
     let binary = std::env::var_os("NEXTEST_BIN_EXE_buzz_admin")
         .unwrap_or_else(|| env!("CARGO_BIN_EXE_buzz-admin").into());
@@ -176,12 +186,7 @@ async fn resume_at_last_committed_community_and_relist_on_retry() {
         unavailable: Some(record(communities[1], 5, &sha, &a, 1).0),
         listings: 0,
     }));
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let endpoint = format!("http://{}", listener.local_addr().unwrap());
-    let app = Router::new().fallback(s3).with_state(bucket.clone());
-    let server = tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    });
+    let (endpoint, server) = serve_bucket(bucket.clone()).await;
     let id = stdout(invoke(&database, &endpoint, &["submit"]).await);
     assert_eq!(bucket.lock().unwrap().listings, 0);
     let failure = invoke(&database, &endpoint, &["run", &id]).await;
@@ -242,5 +247,87 @@ async fn resume_at_last_committed_community_and_relist_on_retry() {
         stdout(invoke(&database, &endpoint, &["run", &id]).await),
         finished
     );
+    server.abort();
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn submit_saves_the_upload_window_for_every_run() {
+    let database = std::env::var("BUZZ_TEST_DATABASE_URL")
+        .or_else(|_| std::env::var("DATABASE_URL"))
+        .unwrap();
+    let pool = PgPool::connect(&database).await.unwrap();
+    let community = Uuid::new_v4();
+    sqlx::query("INSERT INTO communities(id,host) VALUES ($1,$2)")
+        .bind(community)
+        .bind(format!("{community}.example"))
+        .execute(&pool)
+        .await
+        .unwrap();
+    // Model running a request several days after submission.
+    let cutoff = 1_700_000_000_i64;
+    let start = cutoff - 2 * 86_400;
+    let actor = nostr::Keys::generate().public_key().to_hex();
+    let timestamps = [start - 1, start, cutoff - 1, cutoff, cutoff + 1];
+    let hashes: Vec<_> = (0..timestamps.len()).map(|i| format!("{i:064x}")).collect();
+    let entries = timestamps
+        .iter()
+        .enumerate()
+        .map(|(i, &at)| record(community, i as u8, &hashes[i], &actor, at))
+        .collect();
+    let (endpoint, server) = serve_bucket(Arc::new(Mutex::new(Bucket {
+        entries,
+        unavailable: None,
+        listings: 0,
+    })))
+    .await;
+    for days in ["0", "-1", "1.5", "2147483648"] {
+        let invalid = invoke(&database, &endpoint, &["submit", "--last-days", days]).await;
+        assert_eq!(invalid.status.code(), Some(2));
+    }
+    for (submit, days, expected_inserted, expected_rows) in [
+        (
+            vec!["submit", "--last-days", "2"],
+            Some(2),
+            2,
+            &hashes[1..3],
+        ),
+        (vec!["submit"], None, 1, &hashes[..3]),
+    ] {
+        let id = stdout(invoke(&database, &endpoint, &submit).await);
+        sqlx::query("UPDATE media_backfill_requests SET cutoff=to_timestamp($2) WHERE id=$1")
+            .bind(Uuid::parse_str(&id).unwrap())
+            .bind(cutoff as f64)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let partial: Value = serde_json::from_str(&stdout(
+            invoke(
+                &database,
+                &endpoint,
+                &["run", &id, "--batch-size", "1", "--max-batches", "1"],
+            )
+            .await,
+        ))
+        .unwrap();
+        assert_eq!(partial["completed"], false);
+        assert_eq!(partial["examined"], 1);
+        assert_eq!(partial["last_days"], json!(days));
+        let completed: Value =
+            serde_json::from_str(&stdout(invoke(&database, &endpoint, &["run", &id]).await))
+                .unwrap();
+        assert_eq!(completed["completed"], true);
+        assert_eq!(completed["inserted"], expected_inserted);
+        assert_eq!(completed["examined"], 5);
+        assert_eq!(completed["cutoff"], partial["cutoff"]);
+        let actual: Vec<String> = sqlx::query_scalar(
+            "SELECT sha256 FROM media_uploaders WHERE community_id=$1 ORDER BY sha256",
+        )
+        .bind(community)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(actual, expected_rows);
+    }
     server.abort();
 }

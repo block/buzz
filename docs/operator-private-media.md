@@ -282,8 +282,7 @@ modes. The lookup and new CLI behavior apply independently of read mode.
 ## Import historical uploader records
 
 For uploads made before uploader tracking was enabled, the operator can import
-retained S3 upload records into `media_uploaders`. Configure `DATABASE_URL`
-and the relay's `BUZZ_S3_*` settings, then run:
+retained S3 upload records into `media_uploaders`. In the configured admin environment, run
 
 ```sh
 buzz-admin media-backfill submit
@@ -292,7 +291,15 @@ buzz-admin media-backfill inspect <request-id>
 ```
 
 Submission fixes the bucket, endpoint, and exclusive cutoff at the start of the
-submission second. Use `--max-batches N` to pause after N S3 pages or
+submission second. Plain `submit` includes all retained receipts before that
+cutoff. To import only the preceding 30 days, use
+`buzz-admin media-backfill submit --last-days 30`. The request saves the day
+count and cutoff together. It includes a receipt exactly 30 days before the
+cutoff. Every resume uses the same window. S3 keys are grouped by community
+and file hash, so the runner still lists the full prefix and checks each
+receipt's upload timestamp.
+
+Use `--max-batches N` to pause after N S3 pages or
 `--batch-size N` to set the listing size (1–250). Uploader rows and progress
 commit together for each community in a page. Resume the same request after
 an interruption. Inspect reports examined entries, inserted rows, completed

@@ -15,7 +15,11 @@ const PREFIX: &str = "_uploads/";
 #[derive(Debug, Subcommand)]
 pub enum Command {
     /// Register a historical import and print its request ID.
-    Submit,
+    Submit {
+        /// Include uploads from the preceding N days. Omit to include all retained history.
+        #[arg(long, value_parser = clap::value_parser!(i32).range(1..))]
+        last_days: Option<i32>,
+    },
     /// Start or resume an import in the foreground.
     Run {
         id: Uuid,
@@ -53,9 +57,10 @@ pub async fn run(command: Command) -> Result<i32> {
     )
     .await?;
     match command {
-        Command::Submit => println!(
+        Command::Submit { last_days } => println!(
             "{}",
-            db.submit_media_backfill(Scope::Fleet, &source()?).await?
+            db.submit_media_backfill(Scope::Fleet, &source()?, last_days)
+                .await?
         ),
         Command::Inspect { id } => println!(
             "{}",
@@ -236,7 +241,11 @@ async fn read_claim(
         .with_context(|| format!("read upload record {}", entry.key))?;
     let (record, actor) = validated_upload(&body, community, &sha256, event_id)
         .with_context(|| format!("validate upload record {}", entry.key))?;
-    if record.uploaded_at >= request.cutoff.timestamp() {
+    let cutoff = request.cutoff.timestamp();
+    let start = request
+        .last_days
+        .map(|days| cutoff - i64::from(days) * 86_400);
+    if record.uploaded_at >= cutoff || start.is_some_and(|start| record.uploaded_at < start) {
         return Ok(None);
     }
     Ok(Some(Claim {

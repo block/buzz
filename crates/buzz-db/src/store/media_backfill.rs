@@ -19,6 +19,8 @@ pub struct Request {
     pub source: String,
     /// Exclusive upper bound, at upload timestamps’ one-second resolution.
     pub cutoff: DateTime<Utc>,
+    /// Number of 24-hour periods preceding the cutoff, or all retained history when absent.
+    pub last_days: Option<i32>,
     /// Committed S3 key marker.
     pub key_marker: Option<String>,
     /// Committed S3 version marker.
@@ -63,12 +65,18 @@ pub struct Batch<'a> {
 
 impl Db {
     /// Register an operator-initiated fleet import.
-    pub async fn submit_media_backfill(&self, scope: Scope, source: &str) -> Result<Uuid> {
+    pub async fn submit_media_backfill(
+        &self,
+        scope: Scope,
+        source: &str,
+        last_days: Option<i32>,
+    ) -> Result<Uuid> {
         scope.fleet_key()?;
         Ok(sqlx::query_scalar(
-            "INSERT INTO media_backfill_requests (source) VALUES ($1) RETURNING id",
+            "INSERT INTO media_backfill_requests (source, last_days) VALUES ($1, $2) RETURNING id",
         )
         .bind(source)
+        .bind(last_days)
         .fetch_one(&self.pool)
         .await?)
     }
