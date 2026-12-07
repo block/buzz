@@ -5,6 +5,8 @@ use crate::store::Provider;
 use axum::http::HeaderMap;
 use chrono::{DateTime, Duration, Utc};
 
+/// Standard Webhooks signature verification.
+pub mod first_party_hmac;
 /// GitHub webhook verification.
 pub mod github;
 /// PagerDuty v3 webhook verification.
@@ -64,6 +66,7 @@ pub trait ProviderAdapter: Send + Sync {
 /// The adapter for a provider.
 pub fn adapter(provider: Provider) -> &'static dyn ProviderAdapter {
     match provider {
+        Provider::FirstPartyHmac => &first_party_hmac::FirstPartyHmac,
         Provider::Github => &github::GitHub,
         Provider::Pagerduty => &pagerduty::PagerDuty,
     }

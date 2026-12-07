@@ -79,6 +79,8 @@ pub(crate) fn routes() -> Router<AppState> {
         .route("/v1/integrations", get(list).post(create))
         .route("/v1/integrations/{id}", put(configure))
         .route("/v1/integrations/{id}/secret", put(put_secret))
+        .route("/v1/integrations/{id}/secret/revoke", put(revoke_secrets))
+        .route("/v1/integrations/{id}/enabled", put(set_enabled))
         .route("/v1/integrations/{id}/delete", post(delete))
         .layer(RequestBodyLimitLayer::new(MAX_MANAGEMENT_BODY_BYTES))
         .layer(
@@ -96,6 +98,7 @@ struct CreateIntegration {
     revision: i64,
     source_agent: PublicKey,
     provider: Provider,
+    first_party: Option<bool>,
     secret: Option<String>,
     delivery_mode: DeliveryMode,
     message_expr: String,
@@ -254,7 +257,7 @@ async fn list(
                         "id": entry.id,
                         "source_agent": entry.source_agent,
                         "provider": entry.provider,
-                        "delivery_url": delivery_url(state.public_scheme, request.community, entry.id),
+                        "delivery_url": delivery_url(&state, request.community, entry.first_party, entry.id),
                     })
                 })
                 .collect();
@@ -312,7 +315,16 @@ async fn create(
         Ok(binding) => binding,
         Err(err) => return err.into_response(),
     };
+    let first_party = request
+        .first_party
+        .unwrap_or(request.provider == Provider::FirstPartyHmac);
+    if (first_party && state.intake_hosts.is_none())
+        || (request.provider == Provider::FirstPartyHmac && !first_party)
+    {
+        return invalid();
+    }
     let config = IntegrationConfig {
+        first_party,
         delivery_mode: request.delivery_mode,
         expressions: IntegrationExpressions {
             channel_expr: request.channel_expr,
@@ -322,14 +334,11 @@ async fn create(
         },
         group_key_action: request.group_key_action.unwrap_or_default(),
     };
-    let secret = match request.secret {
-        Some(value) => match state.secrets.seal(value.as_bytes()) {
-            Ok(sealed) => Some(sealed),
-            Err(_) => return invalid(),
-        },
-        None => None,
+    let issued = match super::prepare_secret(&state, request.provider, request.secret.as_deref()) {
+        Ok(issued) => issued,
+        Err(rejection) => return rejection.into_response(),
     };
-    apply(
+    super::apply_with_issued_secret(
         &state,
         Operation {
             operation_id: request.operation_id,
@@ -342,10 +351,11 @@ async fn create(
                 registration: Some(Registration {
                     owner: binding.owner,
                     agent: binding.agent,
-                    secret,
+                    secret: issued.sealed,
                 }),
             },
         },
+        issued.disclose,
     )
     .await
 }
@@ -428,6 +438,53 @@ async fn configure(
 
 async fn put_secret(State(state): State<AppState>, edit: OwnedEdit<PutSecretBody>) -> Response {
     apply_secret(&state, edit.id, edit.body, edit.binding).await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RevisionBody {
+    operation_id: Uuid,
+    revision: i64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EnabledBody {
+    operation_id: Uuid,
+    revision: i64,
+    enabled: bool,
+}
+
+async fn revoke_secrets(State(state): State<AppState>, edit: OwnedEdit<RevisionBody>) -> Response {
+    apply(
+        &state,
+        Operation {
+            operation_id: edit.body.operation_id,
+            revision: edit.body.revision,
+            integration_id: edit.id,
+            mutation: Mutation::RevokeSecrets(edit.binding),
+        },
+    )
+    .await
+}
+
+async fn set_enabled(State(state): State<AppState>, edit: OwnedEdit<EnabledBody>) -> Response {
+    let binding = Some(edit.binding);
+    let mutation = if edit.body.enabled {
+        Mutation::Enable(binding)
+    } else {
+        Mutation::Disable(binding)
+    };
+    apply(
+        &state,
+        Operation {
+            operation_id: edit.body.operation_id,
+            revision: edit.body.revision,
+            integration_id: edit.id,
+            mutation,
+        },
+    )
+    .await
 }
 
 #[cfg(test)]

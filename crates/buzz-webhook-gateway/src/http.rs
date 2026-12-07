@@ -34,6 +34,8 @@ pub struct AppState {
     pub draining: CancellationToken,
     /// Scheme used when reporting an integration's `delivery_url`.
     pub public_scheme: RelayScheme,
+    /// Delivery hosts configured by the operator.
+    pub intake_hosts: Option<crate::config::IntakeHosts>,
 }
 
 /// Intake bounds that shape the public router.
@@ -71,8 +73,15 @@ async fn ready(State(state): State<AppState>) -> Response {
 
 /// Build the gateway router for the public listener.
 pub fn router(state: AppState) -> Router {
-    let mut app =
-        crate::intake::routes().layer(RequestBodyLimitLayer::new(state.intake.max_body_bytes));
+    crate::intake::routes()
+        .layer(RequestBodyLimitLayer::new(state.intake.max_body_bytes))
+        .layer(axum::middleware::from_fn(crate::intake::log_refusal))
+        .with_state(state)
+}
+
+/// Build the management and health routes for the private listener.
+pub fn private_router(state: AppState) -> Router {
+    let mut app = Router::new();
     if state.user_management.is_some() {
         app = app.merge(crate::management::user::routes());
     }
@@ -81,9 +90,9 @@ pub fn router(state: AppState) -> Router {
         .with_state(state)
 }
 
-/// Serve gateway routes, health probes and Prometheus scrapes on the public listener.
+/// Serve management, health probes and Prometheus scrapes on the private listener.
 pub fn router_with_metrics(state: AppState, handle: PrometheusHandle) -> Router {
-    router(state).route("/metrics", get(scrape_metrics).with_state(handle))
+    private_router(state).route("/metrics", get(scrape_metrics).with_state(handle))
 }
 
 async fn scrape_metrics(State(handle): State<PrometheusHandle>) -> impl IntoResponse {
@@ -118,11 +127,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn public_probes_only_require_postgres_for_readiness() {
+    async fn private_probes_only_require_postgres_for_readiness() {
         let pool = PgPoolOptions::new().connect_lazy_with(PgConnectOptions::new());
         pool.close().await;
         let store = Arc::new(crate::postgres::PostgresStore::new(pool));
-        let public = router(AppState {
+        let state = AppState {
             store,
             secrets: Arc::new(
                 SecretKeyring::new(vec![
@@ -138,19 +147,25 @@ mod tests {
             rate_limiter: Arc::new(RateLimiter::new(100)),
             now: Utc::now,
             draining: CancellationToken::new(),
+            intake_hosts: None,
             public_scheme: RelayScheme::Https,
-        });
+        };
         assert_eq!(
-            get_response(public.clone(), "/").await.0,
+            get_response(router(state.clone()), "/_liveness").await.0,
             StatusCode::NOT_FOUND
         );
-        let (status, body) = get_response(public.clone(), "/_liveness").await;
+        let private = private_router(state);
+        assert_eq!(
+            get_response(private.clone(), "/").await.0,
+            StatusCode::NOT_FOUND
+        );
+        let (status, body) = get_response(private.clone(), "/_liveness").await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(
             serde_json::from_slice::<Value>(&body).unwrap(),
             json!({"status":"alive"})
         );
-        let (status, body) = get_response(public, "/_readiness").await;
+        let (status, body) = get_response(private, "/_readiness").await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(
             serde_json::from_slice::<Value>(&body).unwrap(),

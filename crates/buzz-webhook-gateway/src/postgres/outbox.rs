@@ -352,6 +352,7 @@ mod postgres_tests {
         let now = Utc::now();
         let (integration_id, other_integration) = (Uuid::new_v4(), Uuid::new_v4());
         let configured = IntegrationConfig {
+            first_party: true,
             delivery_mode: DeliveryMode::CallerSelectsChannel,
             expressions: IntegrationExpressions {
                 channel_expr: Some("payload.channel_id".to_owned()),
@@ -412,6 +413,7 @@ mod postgres_tests {
             ("d-2", now - Duration::seconds(5)),
         ] {
             let delivery = NewDelivery {
+                verified_revision: 1,
                 integration_id,
                 delivery_id: delivery_id.to_owned(),
                 event_type: "pull_request.opened".to_owned(),
@@ -511,6 +513,7 @@ mod postgres_tests {
 
         // A superseded worker cannot commit any outbox rows.
         let late = NewDelivery {
+            verified_revision: 1,
             integration_id,
             delivery_id: "d-3".to_owned(),
             event_type: "pull_request.opened".to_owned(),

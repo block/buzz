@@ -156,6 +156,7 @@ fn public_key_column(row: &PgRow, column: &str) -> Result<Option<nostr::PublicKe
 fn config_from_row(row: &PgRow) -> Result<IntegrationConfig, StoreError> {
     let delivery_mode: String = row.try_get("delivery_mode")?;
     Ok(IntegrationConfig {
+        first_party: row.try_get("first_party")?,
         delivery_mode: DeliveryMode::parse(&delivery_mode).ok_or(StoreError::Invalid(
             "unknown delivery mode stored for integration",
         ))?,
@@ -258,7 +259,7 @@ impl Store for PostgresStore {
 
     async fn integration(&self, id: Uuid) -> Result<Option<Integration>, StoreError> {
         sqlx::query(
-            "SELECT id, community_host, provider, delivery_mode, channel_expr, message_expr,
+            "SELECT id, community_host, provider, first_party, delivery_mode, channel_expr, message_expr,
                     message_data_expr, group_key_expr, group_key_action, revision, disabled_at, updated_at
              FROM webhook_gateway_integrations WHERE id = $1",
         )
@@ -297,7 +298,7 @@ impl Store for PostgresStore {
         limit: usize,
     ) -> Result<Vec<OwnedIntegration>, StoreError> {
         sqlx::query(
-            "SELECT i.id, i.provider, b.agent_pubkey
+            "SELECT i.id, i.provider, i.first_party, b.agent_pubkey
              FROM webhook_gateway_integrations i
              JOIN webhook_gateway_agent_bindings b ON b.integration_id = i.id
              WHERE i.community_host = $1 AND b.owner_pubkey = $2
@@ -314,6 +315,7 @@ impl Store for PostgresStore {
         .map(|row| {
             let provider: String = row.try_get("provider")?;
             Ok(OwnedIntegration {
+                first_party: row.try_get("first_party")?,
                 id: row.try_get("id")?,
                 source_agent: public_key_column(&row, "agent_pubkey")?
                     .ok_or(StoreError::Invalid("missing integration source agent"))?,
@@ -370,7 +372,7 @@ impl Store for PostgresStore {
         now: DateTime<Utc>,
     ) -> Result<Option<(Integration, Vec<IntegrationSecret>)>, StoreError> {
         let rows = sqlx::query(
-            "SELECT i.id, i.community_host, i.provider, i.delivery_mode, i.channel_expr,
+            "SELECT i.id, i.community_host, i.provider, i.first_party, i.delivery_mode, i.channel_expr,
                     i.message_expr, i.message_data_expr, i.group_key_expr, i.group_key_action, i.revision,
                     i.disabled_at, i.updated_at,
                     s.id AS secret_id, s.secret_ciphertext,
@@ -475,7 +477,7 @@ impl Store for PostgresStore {
 
         lock_integration(&mut tx, operation.integration_id).await?;
         let integration = sqlx::query(
-            "SELECT id, community_host, provider, delivery_mode, channel_expr, message_expr,
+            "SELECT id, community_host, provider, first_party, delivery_mode, channel_expr, message_expr,
                     message_data_expr, group_key_expr, group_key_action, revision, disabled_at, updated_at
              FROM webhook_gateway_integrations WHERE id = $1 FOR UPDATE",
         )
@@ -513,8 +515,8 @@ impl Store for PostgresStore {
         sqlx::query(
             "INSERT INTO webhook_gateway_integrations
                  (id, community_host, provider, revision, disabled_at, updated_at,
-                  delivery_mode, channel_expr, message_expr, message_data_expr, group_key_expr, group_key_action)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+                  delivery_mode, channel_expr, message_expr, message_data_expr, group_key_expr, group_key_action, first_party)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
              ON CONFLICT (id) DO UPDATE SET
                  channel_expr = EXCLUDED.channel_expr,
                  message_expr = EXCLUDED.message_expr,
@@ -536,8 +538,17 @@ impl Store for PostgresStore {
         .bind(&next.config.expressions.message_data_expr)
         .bind(&next.config.expressions.group_key_expr)
         .bind(next.config.group_key_action)
+        .bind(next.config.first_party)
         .execute(&mut *tx)
         .await?;
+        if matches!(operation.mutation, Mutation::RevokeSecrets(_)) {
+            sqlx::query(
+                "DELETE FROM webhook_gateway_integration_secrets WHERE integration_id = $1",
+            )
+            .bind(operation.integration_id)
+            .execute(&mut *tx)
+            .await?;
+        }
         if let Some(secret) = secrets.iter().find(|s| !before.contains(&s.id)) {
             let grace = match &operation.mutation {
                 Mutation::PutSecret { grace, .. } => *grace,
@@ -606,28 +617,32 @@ impl Store for PostgresStore {
     }
 
     async fn insert_delivery(&self, delivery: NewDelivery) -> Result<InsertOutcome, StoreError> {
-        let (exists, inserted): (bool, bool) = sqlx::query_as(
+        let (exists, current, inserted): (bool, bool, bool) = sqlx::query_as(
             "WITH integration AS (
-                 SELECT id FROM webhook_gateway_integrations WHERE id = $1 FOR KEY SHARE
+                 SELECT id, revision, disabled_at FROM webhook_gateway_integrations WHERE id = $1 FOR SHARE
+             ), current_registration AS (
+                 SELECT id FROM integration WHERE revision = $6 AND disabled_at IS NULL
              ), inserted AS (
                  INSERT INTO webhook_gateway_deliveries
                      (integration_id, delivery_id, event_type, body,
                       state, next_attempt_at, received_at)
-                 SELECT id, $2, $3, $4, 'queued', $5, $5 FROM integration
+                 SELECT id, $2, $3, $4, 'queued', $5, $5 FROM current_registration
                  ON CONFLICT (integration_id, delivery_id) DO NOTHING RETURNING 1
-             ) SELECT EXISTS (SELECT 1 FROM integration), EXISTS (SELECT 1 FROM inserted)",
+             ) SELECT EXISTS (SELECT 1 FROM integration), EXISTS (SELECT 1 FROM current_registration), EXISTS (SELECT 1 FROM inserted)",
         )
         .bind(delivery.integration_id)
         .bind(&delivery.delivery_id)
         .bind(&delivery.event_type)
         .bind(&delivery.body)
         .bind(delivery.received_at)
+        .bind(delivery.verified_revision)
         .fetch_one(&self.pool)
         .await?;
-        Ok(match (exists, inserted) {
-            (_, true) => InsertOutcome::Inserted,
-            (true, false) => InsertOutcome::Duplicate,
-            (false, false) => InsertOutcome::MissingIntegration,
+        Ok(match (exists, current, inserted) {
+            (_, _, true) => InsertOutcome::Inserted,
+            (true, true, false) => InsertOutcome::Duplicate,
+            (true, false, false) => InsertOutcome::RegistrationChanged,
+            (false, _, false) => InsertOutcome::MissingIntegration,
         })
     }
 
@@ -715,7 +730,7 @@ impl Store for PostgresStore {
                            d.received_at, d.attempts
              )
              SELECT c.integration_id, c.delivery_id, c.event_type, c.body, c.received_at,
-                    c.attempts, i.community_host, i.provider, i.delivery_mode, i.channel_expr, i.message_expr,
+                    c.attempts, i.community_host, i.provider, i.first_party, i.delivery_mode, i.channel_expr, i.message_expr,
                     i.message_data_expr, i.group_key_expr, i.group_key_action, b.agent_pubkey
              FROM claimed c
              JOIN webhook_gateway_integrations i ON i.id = c.integration_id

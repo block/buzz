@@ -414,6 +414,7 @@ mod tests {
     async fn deliver(store: &MemoryStore, integration_id: Uuid, id: &str, body: &[u8]) {
         store
             .insert_delivery(NewDelivery {
+                verified_revision: 1,
                 integration_id,
                 delivery_id: id.to_owned(),
                 event_type: "pull_request.opened".to_owned(),

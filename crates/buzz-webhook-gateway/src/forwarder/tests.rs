@@ -245,6 +245,7 @@ async fn seed_message(
         .unwrap();
     store
         .insert_delivery(NewDelivery {
+            verified_revision: 1,
             integration_id,
             delivery_id: "d-1".to_owned(),
             event_type: "push".to_owned(),

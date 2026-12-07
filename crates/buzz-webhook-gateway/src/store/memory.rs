@@ -185,6 +185,7 @@ impl Store for MemoryStore {
                     && s.owners.get(&id) == Some(&owner)
                     && after.is_none_or(|cursor| id > cursor))
                 .then_some(OwnedIntegration {
+                    first_party: integration.config.first_party,
                     id,
                     source_agent,
                     provider: integration.provider,
@@ -330,8 +331,12 @@ impl Store for MemoryStore {
 
     async fn insert_delivery(&self, delivery: NewDelivery) -> Result<InsertOutcome, StoreError> {
         let mut s = self.0.lock().map_err(|_| StoreError::Unavailable(None))?;
-        if !s.integrations.contains_key(&delivery.integration_id) {
+        let Some(registration) = s.integrations.get(&delivery.integration_id) else {
             return Ok(InsertOutcome::MissingIntegration);
+        };
+        if registration.revision != delivery.verified_revision || registration.disabled_at.is_some()
+        {
+            return Ok(InsertOutcome::RegistrationChanged);
         }
         let key = (delivery.integration_id, delivery.delivery_id.clone());
         if s.deliveries.contains_key(&key) {

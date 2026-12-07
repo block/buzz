@@ -1,6 +1,6 @@
 # buzz-webhook-gateway
 
-Receives webhooks from providers (GitHub, PagerDuty),
+Receives webhooks from GitHub, PagerDuty, and first-party services,
 verifies them, and delivers a message to the channel selected by the payload
 or to each channel whose subscription matches.
 
@@ -14,8 +14,8 @@ provider ──POST /v1/webhooks/{integration}──▶ intake: Host check, HMAC
                                            forwarder: sign and publish the message, reply or edit to the community relay
 ```
 
-The gateway serves webhook deliveries, owner configuration, Kubernetes probes
-(`/_liveness` and `/_readiness`), and Prometheus scrapes (`/metrics`) on port 8080 by default. Readiness returns HTTP 503 during shutdown or when
+The public listener (`BUZZ_WEBHOOK_LISTEN_ADDR`, default port 8080) accepts webhook deliveries.
+The private listener (`BUZZ_WEBHOOK_PRIVATE_ADDR`, default port 8081) serves owner configuration, Kubernetes probes (`/_liveness` and `/_readiness`), and Prometheus scrapes (`/metrics`). Readiness returns HTTP 503 during shutdown or when
 PostgreSQL fails to respond within one second.
 
 On the owner API, `PUT /v1/integrations/{id}` replaces the complete set of CEL
@@ -30,7 +30,7 @@ requires `channel_expr`. Other settings, including `provider`, `community_host`,
 Enable direct user management by setting `BUZZ_WEBHOOK_MANAGEMENT_ORIGINS` to a JSON
 map from external HTTPS origins to community relay hosts, for example
 `{"https://gateway.example.org":"community.example.org"}`. Route that origin to the
-public listener behind TLS and preserve its Host header. The gateway reads the
+private listener behind TLS, forwarding only the management paths under `/v1/integrations`. Preserve its Host header. The gateway reads the
 agent's latest kind-0 profile from the mapped relay. With a remote signer it authenticates
 as the source agent over WebSocket. With a local key it uses the HTTP `/query` endpoint. Apply the gateway
 migrations before enabling the route.
@@ -71,7 +71,7 @@ its verification secrets and returns `{"deleted":true}`. A repeat delete returns
 The gateway generates an integration UUID and returns it as `id` alongside
 `delivery_url`, the saved settings, revision and `has_secret`. During the
 gateway's operation retention window, repeat the same signed operation with a
-fresh proof to recover the original response. If the integration was deleted,
+fresh proof to recover the saved settings. A generated secret is disclosed only on the first successful response. If the integration was deleted,
 that retry returns `404`. On the owner API, the gateway resolves the source
 agent from the integration ID and the community selected by the signed URL.
 Send only the operation ID, revision, and desired CEL expressions to
@@ -102,6 +102,43 @@ binding. Direct user configuration currently supports individually owned agents.
 Each registration binds the source agent’s `agent_pubkey` to the individual’s `owner_pubkey`.
 Configure clients with the gateway’s external HTTPS origin. Use the same origin
 when signing requests to the owner API.
+
+## First-party deliveries
+
+Set `BUZZ_WEBHOOK_INTAKE_HOSTS` on every gateway replica to a pair of distinct DNS names,
+for example `{"vendor":"hooks.example.org","first_party":"services.example.org"}`.
+Route only `POST /v1/webhooks/{uuid}` on each hostname to the public listener and
+preserve the authority, signature headers and body. The owner API reports the
+registration’s selected host in `delivery_url`. Without this setting, existing vendor
+registrations use their community hostname and first-party intake is unavailable.
+Coordinate the cutover with existing vendors so they update their sender URLs. Upgrade all gateway workers before creating registrations with the new provider.
+
+Create a registration with `"provider":"first_party_hmac"` and omit `secret`.
+The first successful create returns a `whsec_` signing key. Give it to the sender
+through its secret store. A retried operation returns the registration without the key.
+If the response is lost, rotate with a fresh operation ID and revision.
+
+Sign with a Standard Webhooks library. Send `webhook-id`, `webhook-timestamp` (Unix
+seconds) and `webhook-signature` (space-separated `v1,<base64>` signatures). The HMAC
+uses SHA-256, the decoded key, and the bytes of `id.timestamp.` followed by the
+original body. The default timestamp tolerance is 300 seconds in either direction.
+Use a stable delivery ID without periods on retries. A new delivery returns 202 and a duplicate
+returns 200. Set the event type in the signed JSON body’s top-level `type` field, which defaults to
+`delivery`. The optional `webhook-event-type` header must agree. Channel filters and
+routing expressions can then rely on the authenticated value.
+
+A service forwarding a complete vendor-signed envelope can choose the existing
+provider and set `"first_party":true` at create time. For example, the PagerDuty
+adapter checks the original signature and uses the payload’s event ID for deduplication.
+
+To rotate a generated key, sign a `PUT /v1/integrations/{id}/secret` containing
+`operation_id`, `revision`, and optionally `grace_seconds` (0–86400, default 0).
+Omit `secret`. The response discloses the new key once. A second overlapping grace
+period returns `409 rotation_in_progress` until the previous key expires. To revoke all current and
+retiring keys, send the operation ID and revision to `PUT /v1/integrations/{id}/secret/revoke`.
+Intake returns `409 pending_secret` until a key is installed. To suspend or resume a
+registration, sign `PUT /v1/integrations/{id}/enabled` with the operation ID, revision,
+and `enabled` boolean. Suspended registrations return `410 integration_disabled`.
 
 ## Run it locally
 
@@ -173,16 +210,17 @@ DATABASE_URL=$ADMIN_URL BUZZ_WEBHOOK_RUNTIME_DATABASE_ROLE=gateway_runtime \
   ./target/debug/buzz-webhook-gateway --migrate-only
 
 DATABASE_URL=$RUNTIME_URL \
+BUZZ_WEBHOOK_PRIVATE_ADDR=127.0.0.1:8481 \
 BUZZ_WEBHOOK_LISTEN_ADDR=127.0.0.1:8480 \
 BUZZ_WEBHOOK_SIGNING_KEY=$(cat $GW/gateway.sk) \
 BUZZ_WEBHOOK_SECRET_KEYRING="k1:$(cat $GW/keyring)" \
 BUZZ_WEBHOOK_MANAGEMENT_ORIGINS='{"https://gateway.example.org":"localhost"}' \
 BUZZ_WEBHOOK_RELAY_SCHEME=http BUZZ_WEBHOOK_PUBLIC_SCHEME=http RUST_LOG=info \
   nohup ./target/debug/buzz-webhook-gateway > $GW/gateway.log 2>&1 &
-sleep 2 && curl -s http://127.0.0.1:8480/_readiness
+sleep 2 && curl -s http://127.0.0.1:8481/_readiness
 ```
 
-The local example uses port 8480 for all gateway requests.
+The example uses port 8480 for deliveries and 8481 for management and probes.
 
 ### 5. Create a channel
 
@@ -219,7 +257,7 @@ jq -nc --arg op "$(uuidgen)" --arg agent "$AGENT" --arg secret "$(cat "$GW/githu
   message_expr: "\"PR #\" + string(payload.number) + \" opened: \" + payload.pull_request.title"
 }' > "$GW/body.json"
 PROOF=$("$NIP98" sign "$OWNER" POST https://gateway.example.org/v1/integrations "$GW/body.json")
-INTEGRATION=$(curl -fsS http://127.0.0.1:8480/v1/integrations \
+INTEGRATION=$(curl -fsS http://127.0.0.1:8481/v1/integrations \
   -H 'Host: gateway.example.org' -H 'Content-Type: application/json' \
   -H "Authorization: $PROOF" --data-binary @"$GW/body.json" | jq -er .id)
 BUZZ_PRIVATE_KEY="$OWNER" ./target/debug/examples/webhook_subscription \

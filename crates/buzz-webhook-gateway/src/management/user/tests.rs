@@ -1,3 +1,4 @@
+mod first_party;
 use super::*;
 use crate::signer::GatewayKeySigner;
 use crate::{
@@ -149,10 +150,11 @@ async fn exercise(store: Arc<dyn Store>) {
         rate_limiter: Arc::new(RateLimiter::new(100)),
         now: chrono::Utc::now,
         draining: tokio_util::sync::CancellationToken::new(),
+        intake_hosts: None,
         public_scheme: RelayScheme::Https,
     };
-    let first = crate::router(state.clone());
-    let second = crate::router(state);
+    let first = crate::http::private_router(state.clone());
+    let second = crate::http::private_router(state.clone());
     let create = "/v1/integrations";
     let mut config = serde_json::json!({"operation_id":Uuid::new_v4(),"revision":1,"source_agent":agent.public_key(),"delivery_mode":"channel_subscriptions","provider":"github","message_expr":"payload.message","secret":"example-test-secret"});
     let method = |path: &str| if path == create { "POST" } else { "PUT" };
@@ -604,6 +606,7 @@ async fn exercise(store: Arc<dyn Store>) {
             .0,
         StatusCode::NOT_FOUND
     );
+    first_party::exercise(state, owner, agent).await;
     relay.abort();
 }
 
@@ -676,9 +679,10 @@ impl Harness {
             rate_limiter: Arc::new(RateLimiter::new(100)),
             now: chrono::Utc::now,
             draining: tokio_util::sync::CancellationToken::new(),
+            intake_hosts: None,
             public_scheme: RelayScheme::Https,
         };
-        let app = crate::router(state);
+        let app = crate::http::private_router(state);
         Self {
             app,
             store,

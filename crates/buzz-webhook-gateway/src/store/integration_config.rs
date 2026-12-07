@@ -55,6 +55,9 @@ pub enum GroupKeyAction {
 /// An integration's delivery settings and CEL expressions.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IntegrationConfig {
+    /// Receive deliveries exclusively on the configured first-party hostname.
+    #[serde(default)]
+    pub first_party: bool,
     pub delivery_mode: DeliveryMode,
     /// Action for a repeated key from `group_key_expr`.
     pub group_key_action: GroupKeyAction,
@@ -111,6 +114,9 @@ impl IntegrationConfig {
     /// length-prefixed so no expression collides with another request's, and
     /// absent differs from every expression.
     pub(super) fn fingerprint(&self, hasher: &mut Sha256) {
+        if self.first_party {
+            hasher.update(b"first_party\0");
+        }
         hasher.update(self.delivery_mode.as_str().as_bytes());
         hasher.update(b"\0");
         self.expressions.fingerprint(hasher);

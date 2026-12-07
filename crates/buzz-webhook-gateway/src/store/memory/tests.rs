@@ -151,6 +151,7 @@ async fn claims_lease_due_rows_oldest_first_and_hide_them_until_the_lease_ends()
     for (id, secs) in [("late", 20), ("early", 10)] {
         store
             .insert_delivery(NewDelivery {
+                verified_revision: 1,
                 integration_id,
                 delivery_id: id.into(),
                 event_type: "ping".into(),
@@ -206,6 +207,7 @@ async fn deliveries_dedupe_per_integration_and_page_newest_first() {
     store.apply(put(a, 1), at(0)).await.unwrap();
     store.apply(put(b, 1), at(0)).await.unwrap();
     let new = |integration_id, delivery_id: &str, secs| NewDelivery {
+        verified_revision: 1,
         integration_id,
         delivery_id: delivery_id.into(),
         event_type: "ping".into(),
@@ -284,7 +286,7 @@ async fn disable_and_enable_toggle_without_losing_configuration() {
         operation_id: Uuid::new_v4(),
         integration_id: id,
         revision: 2,
-        mutation: Mutation::Disable,
+        mutation: Mutation::Disable(None),
     };
     let ApplyOutcome::Applied(result) = store.apply(disable, at(1)).await.unwrap() else {
         panic!("disable should apply");
@@ -297,7 +299,7 @@ async fn disable_and_enable_toggle_without_losing_configuration() {
         operation_id: Uuid::new_v4(),
         integration_id: id,
         revision: 3,
-        mutation: Mutation::Enable,
+        mutation: Mutation::Enable(None),
     };
     let ApplyOutcome::Applied(result) = store.apply(enable, at(2)).await.unwrap() else {
         panic!("enable should apply");
@@ -316,6 +318,7 @@ async fn fanout_settles_each_delivery_once_and_leases_queued_messages() {
     let (sub_a, sub_b, channel) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
     store
         .insert_delivery(NewDelivery {
+            verified_revision: 1,
             integration_id,
             delivery_id: "d1".into(),
             event_type: "push".into(),

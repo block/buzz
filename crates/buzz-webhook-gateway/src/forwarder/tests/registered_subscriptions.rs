@@ -51,6 +51,7 @@ pub(super) async fn exercise(store: Arc<dyn Store>) {
         .await;
     let subscriptions = Arc::new(subscriptions);
     let item = |id: &str| NewDelivery {
+        verified_revision: 1,
         integration_id,
         delivery_id: id.into(),
         event_type: "push".into(),

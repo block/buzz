@@ -21,8 +21,12 @@ pub struct KeyConfig {
 
 #[derive(Debug, Clone)]
 pub struct Config {
-    /// Public listener for deliveries, owner requests, Kubernetes probes and metrics.
+    /// Public listener for webhook deliveries.
     pub listen_addr: SocketAddr,
+    /// Owner management, probes and metrics listener.
+    pub private_addr: SocketAddr,
+    /// Dedicated entry points for vendor and first-party registrations.
+    pub intake_hosts: Option<IntakeHosts>,
     pub database_url: String,
     /// Nostr key the gateway signs webhook-call events with.
     pub signing_keys: Option<Keys>,
@@ -79,6 +83,30 @@ impl RelayScheme {
     }
 }
 
+/// Operator-selected delivery hosts. Both must be distinct canonical DNS names.
+#[derive(Clone, Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IntakeHosts {
+    /// Hostname for vendor deliveries.
+    pub vendor: String,
+    /// Hostname for first-party deliveries.
+    pub first_party: String,
+}
+
+/// Resolve the single allowed host for this registration, including legacy community URLs.
+pub(crate) fn intake_host<'a>(
+    hosts: Option<&'a IntakeHosts>,
+    first_party: bool,
+    community: &'a str,
+) -> Option<&'a str> {
+    match (hosts, first_party) {
+        (Some(hosts), true) => Some(&hosts.first_party),
+        (Some(hosts), false) => Some(&hosts.vendor),
+        (None, false) => Some(community),
+        (None, true) => None,
+    }
+}
+
 impl Config {
     pub fn from_env() -> Result<Self, ConfigError> {
         Self::from_map(&std::env::vars().collect())
@@ -91,6 +119,25 @@ impl Config {
             .unwrap_or("0.0.0.0:8080")
             .parse()
             .map_err(|_| ConfigError::Invalid("BUZZ_WEBHOOK_LISTEN_ADDR"))?;
+        let private_addr = env
+            .get("BUZZ_WEBHOOK_PRIVATE_ADDR")
+            .map(String::as_str)
+            .unwrap_or("0.0.0.0:8081")
+            .parse()
+            .map_err(|_| ConfigError::Invalid("BUZZ_WEBHOOK_PRIVATE_ADDR"))?;
+        let intake_hosts: Option<IntakeHosts> = env
+            .get("BUZZ_WEBHOOK_INTAKE_HOSTS")
+            .map(|raw| serde_json::from_str(raw))
+            .transpose()
+            .map_err(|_| ConfigError::Invalid("BUZZ_WEBHOOK_INTAKE_HOSTS"))?;
+        if let Some(hosts) = &intake_hosts {
+            if !valid_community_host(&hosts.vendor)
+                || !valid_community_host(&hosts.first_party)
+                || hosts.first_party == hosts.vendor
+            {
+                return Err(ConfigError::Invalid("BUZZ_WEBHOOK_INTAKE_HOSTS"));
+            }
+        }
         let signer_url = env
             .get("BUZZ_WEBHOOK_SIGNER_URL")
             .map(|value| {
@@ -158,6 +205,8 @@ impl Config {
             }
         }
         Ok(Self {
+            intake_hosts,
+            private_addr,
             management_origins,
             listen_addr,
             database_url: req(env, "DATABASE_URL")?.to_owned(),
@@ -296,6 +345,26 @@ mod tests {
                 format!("k1:{key}"),
             ),
         ])
+    }
+
+    #[test]
+    fn dedicated_hosts_are_distinct_and_first_party_fails_closed_without_them() {
+        let mut env = base();
+        let name = "BUZZ_WEBHOOK_INTAKE_HOSTS";
+        env.insert(
+            name.into(),
+            r#"{"vendor":"hooks.example.org","first_party":"hooks.example.org"}"#.into(),
+        );
+        assert_eq!(
+            Config::from_map(&env).unwrap_err(),
+            ConfigError::Invalid(name)
+        );
+        assert_eq!(intake_host(None, true, "community.example.org"), None);
+        assert_eq!(
+            intake_host(None, false, "community.example.org"),
+            Some("community.example.org")
+        );
+        assert_eq!(Config::from_map(&base()).unwrap().private_addr.port(), 8081);
     }
 
     #[test]

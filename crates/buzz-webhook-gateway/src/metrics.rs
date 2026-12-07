@@ -8,7 +8,7 @@ use metrics_exporter_prometheus::{BuildError, Matcher, PrometheusBuilder, Promet
 
 /// Install the global metrics recorder and return the render handle.
 ///
-/// The public listener uses the handle to serve `GET /metrics`.
+/// The private listener uses the handle to serve `GET /metrics`.
 /// Must be called at most once per process, from within a Tokio runtime.
 pub fn install() -> Result<PrometheusHandle, BuildError> {
     PrometheusBuilder::new()
@@ -104,6 +104,7 @@ pub enum IntakeOutcome {
     PendingSecret,
     Invalid,
     Unauthorized,
+    StaleTimestamp,
     RateLimited,
     Unavailable,
 }
@@ -117,6 +118,7 @@ pub fn record_intake(outcome: IntakeOutcome) {
         IntakeOutcome::Disabled => "disabled",
         IntakeOutcome::PendingSecret => "pending_secret",
         IntakeOutcome::Invalid => "invalid",
+        IntakeOutcome::StaleTimestamp => "stale_timestamp",
         IntakeOutcome::Unauthorized => "unauthorized",
         IntakeOutcome::RateLimited => "rate_limited",
         IntakeOutcome::Unavailable => "unavailable",

@@ -4,7 +4,7 @@ pub mod user;
 
 use cel_validator::{invalid_expression, refuse_expressions};
 
-use crate::config::RelayScheme;
+use crate::config::intake_host;
 use crate::http::{error, AppState};
 use crate::store::{
     ApplyOutcome, IntegrationExpressions, IntegrationView, Mutation, Operation, StoreError,
@@ -75,18 +75,29 @@ struct ReplaceExpressionsBody {
 struct PutSecretBody {
     operation_id: Uuid,
     revision: i64,
-    secret: String,
+    secret: Option<String>,
+    #[serde(default)]
+    grace_seconds: u32,
 }
 
-fn delivery_url(scheme: RelayScheme, community_host: &str, id: Uuid) -> String {
-    format!("{}://{community_host}/v1/webhooks/{id}", scheme.as_str())
+fn delivery_url(state: &AppState, community: &str, first_party: bool, id: Uuid) -> Option<String> {
+    let host = intake_host(state.intake_hosts.as_ref(), first_party, community)?;
+    Some(format!(
+        "{}://{host}/v1/webhooks/{id}",
+        state.public_scheme.as_str()
+    ))
 }
 
 fn integration_json(
     state: &AppState,
     view: IntegrationView,
 ) -> Result<serde_json::Value, StoreError> {
-    let delivery_url = delivery_url(state.public_scheme, &view.community_host, view.id);
+    let delivery_url = delivery_url(
+        state,
+        &view.community_host,
+        view.config.first_party,
+        view.id,
+    );
     let mut body = match serde_json::to_value(view) {
         Ok(serde_json::Value::Object(map)) => map,
         _ => return Err(StoreError::Invalid("integration view is not serializable")),
@@ -107,6 +118,14 @@ fn stored_integration_json(
 /// The one path every mutation takes to the store. An integration's
 /// expressions are checked here, so no caller can store a config unchecked.
 async fn apply(state: &AppState, operation: Operation) -> Response {
+    apply_with_issued_secret(state, operation, None).await
+}
+
+async fn apply_with_issued_secret(
+    state: &AppState,
+    operation: Operation,
+    issued: Option<String>,
+) -> Response {
     if operation.revision <= 0 || (operation.creates_integration() && operation.revision != 1) {
         return invalid();
     }
@@ -121,12 +140,8 @@ async fn apply(state: &AppState, operation: Operation) -> Response {
         }
     }
     match state.store.apply(operation, (state.now)()).await {
-        Ok(ApplyOutcome::Applied(applied) | ApplyOutcome::Replayed(applied)) => {
-            match stored_integration_json(state, applied.response) {
-                Ok(body) => (StatusCode::OK, Json(body)).into_response(),
-                Err(e) => store_error(e),
-            }
-        }
+        Ok(ApplyOutcome::Applied(applied)) => applied_response(state, applied.response, issued),
+        Ok(ApplyOutcome::Replayed(applied)) => applied_response(state, applied.response, None),
         Ok(ApplyOutcome::Conflict) => error(StatusCode::CONFLICT, "operation_conflict"),
         Ok(ApplyOutcome::StaleRevision { current }) => (
             StatusCode::CONFLICT,
@@ -139,6 +154,7 @@ async fn apply(state: &AppState, operation: Operation) -> Response {
             "channel_expr",
             "required when delivery_mode is caller_selects_channel",
         ),
+        Ok(ApplyOutcome::RotationInProgress) => error(StatusCode::CONFLICT, "rotation_in_progress"),
         Ok(ApplyOutcome::MissingSecret) => error(StatusCode::BAD_REQUEST, "secret_required"),
         Err(e) => store_error(e),
     }
@@ -164,11 +180,22 @@ async fn apply_secret(
     request: PutSecretBody,
     binding: VerifiedOwner,
 ) -> Response {
-    let ciphertext = match state.secrets.seal(request.secret.as_bytes()) {
-        Ok(ciphertext) => ciphertext,
-        Err(_) => return invalid(),
+    if request.grace_seconds > 86_400 {
+        return invalid();
+    }
+    let provider = match state.store.integration(id).await {
+        Ok(Some(integration)) => integration.provider,
+        Ok(None) => return Reject::NotFound.into_response(),
+        Err(err) => return store_error(err),
     };
-    apply(
+    let issued = match prepare_secret(state, provider, request.secret.as_deref()) {
+        Ok(issued) => issued,
+        Err(rejection) => return rejection.into_response(),
+    };
+    let Some(ciphertext) = issued.sealed else {
+        return invalid();
+    };
+    apply_with_issued_secret(
         state,
         Operation {
             operation_id: request.operation_id,
@@ -177,9 +204,65 @@ async fn apply_secret(
             mutation: Mutation::PutSecret {
                 binding: Some(binding),
                 ciphertext,
-                grace: chrono::Duration::zero(),
+                grace: chrono::Duration::seconds(i64::from(request.grace_seconds)),
             },
         },
+        issued.disclose,
     )
     .await
+}
+
+struct IssuedSecret {
+    sealed: Option<Vec<u8>>,
+    disclose: Option<String>,
+}
+
+fn prepare_secret(
+    state: &AppState,
+    provider: crate::store::Provider,
+    supplied: Option<&str>,
+) -> Result<IssuedSecret, Reject> {
+    use aes_gcm::aead::{rand_core::RngCore, OsRng};
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    if provider == crate::store::Provider::FirstPartyHmac {
+        if supplied.is_some() {
+            return Err(Reject::Invalid);
+        }
+        let mut key = [0_u8; 32];
+        OsRng.fill_bytes(&mut key);
+        let sealed = state.secrets.seal(&key).map_err(|_| Reject::Invalid)?;
+        return Ok(IssuedSecret {
+            sealed: Some(sealed),
+            disclose: Some(format!("whsec_{}", STANDARD.encode(key))),
+        });
+    }
+    let sealed = supplied
+        .map(|key| state.secrets.seal(key.as_bytes()))
+        .transpose()
+        .map_err(|_| Reject::Invalid)?;
+    Ok(IssuedSecret {
+        sealed,
+        disclose: None,
+    })
+}
+
+fn applied_response(
+    state: &AppState,
+    response: serde_json::Value,
+    issued: Option<String>,
+) -> Response {
+    match stored_integration_json(state, response) {
+        Ok(mut body) => {
+            if let Some(secret) = issued {
+                body["secret"] = secret.into();
+                return (
+                    [(axum::http::header::CACHE_CONTROL, "no-store")],
+                    Json(body),
+                )
+                    .into_response();
+            }
+            Json(body).into_response()
+        }
+        Err(e) => store_error(e),
+    }
 }

@@ -79,6 +79,7 @@ async fn exercise(store: Arc<dyn Store>) {
         now: one_second_later,
     };
     let delivery = |id: &str, payload: Value| NewDelivery {
+        verified_revision: 1,
         integration_id,
         delivery_id: id.into(),
         event_type: "push".into(),

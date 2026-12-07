@@ -52,6 +52,7 @@ pub(crate) async fn exercise_grouped_delivery(store: Arc<dyn Store>) {
         for (index, stage) in ["triggered", "resolved"].into_iter().enumerate() {
             store
                 .insert_delivery(NewDelivery {
+                    verified_revision: 1,
                     integration_id: id,
                     delivery_id: stage.into(),
                     event_type: stage.into(),

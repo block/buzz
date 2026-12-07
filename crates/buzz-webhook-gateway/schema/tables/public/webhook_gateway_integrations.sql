@@ -10,6 +10,7 @@ CREATE TABLE webhook_gateway_integrations (
     group_key_action TEXT NOT NULL DEFAULT 'reply_in_thread' CHECK (group_key_action IN ('reply_in_thread', 'update_message', 'update_message_and_reply_in_thread')),
     revision BIGINT NOT NULL CHECK (revision > 0),
     disabled_at TIMESTAMPTZ,
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    first_party BOOLEAN NOT NULL DEFAULT FALSE
 );
 CREATE INDEX webhook_gateway_integrations_community ON webhook_gateway_integrations (community_host);

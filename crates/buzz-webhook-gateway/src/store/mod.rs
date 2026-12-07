@@ -32,12 +32,15 @@ use uuid::Uuid;
 pub enum Provider {
     Github,
     Pagerduty,
+    /// Service deliveries signed using Standard Webhooks.
+    FirstPartyHmac,
 }
 
 impl Provider {
     /// Stable storage and wire name.
     pub fn as_str(self) -> &'static str {
         match self {
+            Provider::FirstPartyHmac => "first_party_hmac",
             Provider::Github => "github",
             Provider::Pagerduty => "pagerduty",
         }
@@ -46,6 +49,7 @@ impl Provider {
     /// Inverse of [`Provider::as_str`].
     pub fn parse(value: &str) -> Option<Self> {
         match value {
+            "first_party_hmac" => Some(Provider::FirstPartyHmac),
             "github" => Some(Provider::Github),
             "pagerduty" => Some(Provider::Pagerduty),
             _ => None,
@@ -119,8 +123,10 @@ pub enum Mutation {
         ciphertext: Vec<u8>,
         grace: Duration,
     },
-    Disable,
-    Enable,
+    /// Revoke every verifying key for this registration.
+    RevokeSecrets(VerifiedOwner),
+    Disable(Option<VerifiedOwner>),
+    Enable(Option<VerifiedOwner>),
 }
 
 /// One idempotent management mutation addressed to an integration.
@@ -145,6 +151,8 @@ impl Operation {
             Mutation::ReplaceExpressions { binding, .. } | Mutation::PutSecret { binding, .. } => {
                 *binding
             }
+            Mutation::RevokeSecrets(owner) => Some(*owner),
+            Mutation::Disable(owner) | Mutation::Enable(owner) => *owner,
             _ => None,
         }
     }
@@ -210,8 +218,9 @@ impl Operation {
                 hasher.update(b"put_secret\0");
                 hasher.update(grace.num_seconds().to_be_bytes());
             }
-            Mutation::Disable => hasher.update(b"disable\0"),
-            Mutation::Enable => hasher.update(b"enable\0"),
+            Mutation::RevokeSecrets(_) => hasher.update(b"revoke_secrets\0"),
+            Mutation::Disable(_) => hasher.update(b"disable\0"),
+            Mutation::Enable(_) => hasher.update(b"enable\0"),
         }
         hex::encode(hasher.finalize())
     }
@@ -254,6 +263,8 @@ pub enum ApplyOutcome {
     BindingConflict,
     /// A new registration for a shared-secret provider requires its secret.
     MissingSecret,
+    /// A previous key is still inside its promised grace period.
+    RotationInProgress,
 }
 
 /// Lifecycle of a stored delivery, and of each message fanned out from it.
@@ -292,6 +303,8 @@ impl DeliveryState {
 /// once this row is committed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewDelivery {
+    /// Revision whose credentials admitted this request. Checked atomically with insertion.
+    pub verified_revision: i64,
     pub integration_id: Uuid,
     pub delivery_id: String,
     pub event_type: String,
@@ -305,6 +318,8 @@ pub enum InsertOutcome {
     Inserted,
     Duplicate,
     MissingIntegration,
+    /// The registration changed while its signature was being verified.
+    RegistrationChanged,
 }
 
 /// A stored delivery without its payload, for the admin timeline.
@@ -436,6 +451,8 @@ impl IntegrationView {
 
 #[derive(Debug)]
 pub struct OwnedIntegration {
+    /// The delivery hostname class selected at creation.
+    pub first_party: bool,
     pub id: Uuid,
     pub source_agent: nostr::PublicKey,
     pub provider: Provider,
@@ -581,11 +598,15 @@ pub fn transition(
             existing
         }
         (Mutation::PutSecret { .. }, Some(existing)) => existing,
-        (Mutation::Disable, Some(mut existing)) => {
+        (Mutation::RevokeSecrets(_), Some(existing)) => {
+            secrets.clear();
+            existing
+        }
+        (Mutation::Disable(_), Some(mut existing)) => {
             existing.disabled_at = Some(now);
             existing
         }
-        (Mutation::Enable, Some(mut existing)) => {
+        (Mutation::Enable(_), Some(mut existing)) => {
             existing.disabled_at = None;
             existing
         }
@@ -599,6 +620,13 @@ pub fn transition(
         return Err(ApplyOutcome::MissingChannelExpression);
     }
     if let Some((ciphertext, grace)) = replacement {
+        if grace > Duration::zero()
+            && secrets
+                .iter()
+                .any(|s| s.expires_at.is_some_and(|expiry| expiry > now))
+        {
+            return Err(ApplyOutcome::RotationInProgress);
+        }
         for secret in secrets.iter_mut().filter(|s| s.expires_at.is_none()) {
             secret.expires_at = Some(now + grace);
         }

@@ -1,7 +1,7 @@
 //! Public intake: `POST /v1/webhooks/{integration_id}`.
 //!
 //! ```text
-//! provider ──POST──▶ host == integration.community_host? ──▶ enabled? ──▶ adapter.verify
+//! provider ──POST──▶ registration host matches? ──▶ enabled? ──▶ adapter.verify
 //!                                                                        (opened secrets)
 //!                                                                              │
 //!                     202 queued / 200 duplicate ◀── insert_delivery ◀── rate limit
@@ -11,6 +11,7 @@
 //! row is committed; verification happens before any write. The rate limit
 //! sits after verification so an unauthenticated caller cannot spend an
 //! integration's budget; it bounds how fast verified events reach the queue.
+use crate::config::intake_host;
 use crate::http::{error, AppState};
 use crate::metrics::{record_intake, IntakeOutcome};
 use crate::providers::{adapter, VerifyError};
@@ -75,65 +76,214 @@ impl RateLimiter {
     }
 }
 
-fn request_host(headers: &HeaderMap) -> Option<String> {
-    let host = headers.get(HOST)?.to_str().ok()?.trim();
+fn request_host(headers: &HeaderMap, uri: &axum::http::Uri) -> Option<String> {
+    let mut hosts = headers.get_all(HOST).iter();
+    let host = hosts.next().map(|h| h.to_str()).transpose().ok()?;
+    let authority = uri.authority().map(|a| a.as_str());
+    if hosts.next().is_some()
+        || matches!((authority, host), (Some(a), Some(b)) if !a.eq_ignore_ascii_case(b))
+    {
+        return None;
+    }
+    let host = authority.or(host)?;
     let name = match host.rsplit_once(':') {
-        Some((name, port)) if port.bytes().all(|b| b.is_ascii_digit()) => name,
+        Some((name, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => name,
         _ => host,
     };
     (!name.is_empty()).then(|| name.to_ascii_lowercase())
 }
 
-fn reply(outcome: IntakeOutcome, status: StatusCode, code: &'static str) -> Response {
-    record_intake(outcome);
-    error(status, code)
+#[derive(Clone, Copy)]
+struct Refusal {
+    provider: Option<crate::store::Provider>,
+    outcome: IntakeOutcome,
+    status: StatusCode,
+    code: &'static str,
+}
+
+fn refused(
+    provider: Option<crate::store::Provider>,
+    outcome: IntakeOutcome,
+    status: StatusCode,
+    code: &'static str,
+) -> Refusal {
+    Refusal {
+        provider,
+        outcome,
+        status,
+        code,
+    }
+}
+
+impl IntoResponse for Refusal {
+    fn into_response(self) -> Response {
+        record_intake(self.outcome);
+        let mut response = error(self.status, self.code);
+        response.extensions_mut().insert(self);
+        response
+    }
+}
+
+/// Include extractor and request-size rejections as well as adapter decisions.
+pub(crate) async fn log_refusal(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let integration_id = request
+        .uri()
+        .path()
+        .strip_prefix("/v1/webhooks/")
+        .and_then(|id| Uuid::parse_str(id).ok());
+    let webhook_id = crate::providers::header_str(request.headers(), "webhook-id")
+        .filter(|id| crate::providers::valid_delivery_id(id))
+        .map(str::to_owned);
+    let response = next.run(request).await;
+    let status = response.status();
+    if status.is_client_error() || status.is_server_error() {
+        let refusal = response.extensions().get::<Refusal>();
+        tracing::warn!(integration_id = ?integration_id, webhook_id, provider = refusal.and_then(|r|r.provider).map(|p| p.as_str()),
+            outcome = ?refusal.map(|r| r.outcome), status = status.as_u16(), "webhook delivery refused");
+    }
+    response
 }
 
 async fn receive(
     State(state): State<AppState>,
     Path(integration_id): Path<Uuid>,
+    uri: axum::http::Uri,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let now = (state.now)().trunc_subsecs(6);
-    let integration = match state.store.integration(integration_id).await {
-        Ok(Some(integration)) => integration,
-        Ok(None) => return reply(IntakeOutcome::NotFound, StatusCode::NOT_FOUND, "not_found"),
-        Err(_) => {
+    let host = request_host(&headers, &uri);
+    let mut retried = false;
+    loop {
+        let now = (state.now)().trunc_subsecs(6);
+        let (integration, verified) = match verify(
+            &state,
+            integration_id,
+            host.as_deref(),
+            &headers,
+            &body,
+            now,
+        )
+        .await
+        {
+            Ok(delivery) => delivery,
+            Err(refusal) => return refusal.into_response(),
+        };
+        let reply = |outcome, status, code| {
+            refused(Some(integration.provider), outcome, status, code).into_response()
+        };
+        if !retried && !state.rate_limiter.admit(integration_id, now) {
             return reply(
+                IntakeOutcome::RateLimited,
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate_limited",
+            );
+        }
+        let delivery_id = verified.delivery_id.clone();
+        let outcome = state
+            .store
+            .insert_delivery(NewDelivery {
+                verified_revision: integration.revision,
+                integration_id,
+                delivery_id: delivery_id.clone(),
+                event_type: verified.event_type,
+                body: body.to_vec(),
+                received_at: now,
+            })
+            .await;
+        return match outcome {
+            Ok(InsertOutcome::Inserted) => {
+                record_intake(IntakeOutcome::Queued);
+                (
+                    StatusCode::ACCEPTED,
+                    Json(serde_json::json!({ "delivery_id": delivery_id, "state": "queued" })),
+                )
+                    .into_response()
+            }
+            Ok(InsertOutcome::Duplicate) => {
+                record_intake(IntakeOutcome::Duplicate);
+                (
+                    StatusCode::OK,
+                    Json(serde_json::json!({ "delivery_id": delivery_id, "state": "duplicate" })),
+                )
+                    .into_response()
+            }
+            Ok(InsertOutcome::MissingIntegration) => {
+                reply(IntakeOutcome::NotFound, StatusCode::NOT_FOUND, "not_found")
+            }
+            Ok(InsertOutcome::RegistrationChanged) if !retried => {
+                retried = true;
+                continue;
+            }
+            Ok(InsertOutcome::RegistrationChanged) | Err(_) => reply(
                 IntakeOutcome::Unavailable,
                 StatusCode::SERVICE_UNAVAILABLE,
                 "temporarily_unavailable",
-            )
+            ),
+        };
+    }
+}
+
+async fn verify(
+    state: &AppState,
+    integration_id: Uuid,
+    host: Option<&str>,
+    headers: &HeaderMap,
+    body: &[u8],
+    now: DateTime<Utc>,
+) -> Result<(crate::store::Integration, crate::providers::Verified), Refusal> {
+    let (integration, sealed) = match state
+        .store
+        .integration_with_secrets(integration_id, now)
+        .await
+    {
+        Ok(Some(integration)) => integration,
+        Ok(None) => {
+            return Err(refused(
+                None,
+                IntakeOutcome::NotFound,
+                StatusCode::NOT_FOUND,
+                "not_found",
+            ))
+        }
+        Err(_) => {
+            return Err(refused(
+                None,
+                IntakeOutcome::Unavailable,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "temporarily_unavailable",
+            ))
         }
     };
-    if request_host(&headers).as_deref() != Some(integration.community_host.as_str()) {
-        return reply(IntakeOutcome::NotFound, StatusCode::NOT_FOUND, "not_found");
+    let reply = |outcome, status, code| refused(Some(integration.provider), outcome, status, code);
+    let allowed = intake_host(
+        state.intake_hosts.as_ref(),
+        integration.config.first_party,
+        &integration.community_host,
+    );
+    if allowed.is_none() || host != allowed {
+        return Err(reply(
+            IntakeOutcome::NotFound,
+            StatusCode::NOT_FOUND,
+            "not_found",
+        ));
     }
     if integration.disabled_at.is_some() {
-        return reply(
+        return Err(reply(
             IntakeOutcome::Disabled,
             StatusCode::GONE,
             "integration_disabled",
-        );
+        ));
     }
     let adapter = adapter(integration.provider);
-    let sealed = match state.store.verifying_secrets(integration_id, now).await {
-        Ok(sealed) => sealed,
-        Err(_) => {
-            return reply(
-                IntakeOutcome::Unavailable,
-                StatusCode::SERVICE_UNAVAILABLE,
-                "temporarily_unavailable",
-            )
-        }
-    };
     if sealed.is_empty() {
-        return reply(
+        return Err(reply(
             IntakeOutcome::PendingSecret,
             StatusCode::CONFLICT,
             "pending_secret",
-        );
+        ));
     }
     let secrets: Vec<Vec<u8>> = sealed
         .iter()
@@ -141,81 +291,43 @@ async fn receive(
         .collect();
     if secrets.is_empty() {
         tracing::error!(%integration_id, "no stored secret opens with the configured keyring");
-        return reply(
+        return Err(reply(
             IntakeOutcome::Unavailable,
             StatusCode::SERVICE_UNAVAILABLE,
             "temporarily_unavailable",
-        );
+        ));
     }
     let verified = match adapter.verify(
-        &headers,
-        &body,
+        headers,
+        body,
         &secrets,
         now,
         Duration::seconds(state.intake.timestamp_tolerance_seconds),
     ) {
         Ok(verified) => verified,
-        Err(
-            VerifyError::MissingSignature | VerifyError::BadSignature | VerifyError::StaleTimestamp,
-        ) => {
-            return reply(
+        Err(VerifyError::MissingSignature | VerifyError::BadSignature) => {
+            return Err(reply(
                 IntakeOutcome::Unauthorized,
                 StatusCode::UNAUTHORIZED,
                 "unauthorized",
-            )
+            ))
+        }
+        Err(VerifyError::StaleTimestamp) => {
+            return Err(reply(
+                IntakeOutcome::StaleTimestamp,
+                StatusCode::UNAUTHORIZED,
+                "unauthorized",
+            ))
         }
         Err(VerifyError::MalformedHeaders | VerifyError::UnsupportedEvent) => {
-            return reply(
+            return Err(reply(
                 IntakeOutcome::Invalid,
                 StatusCode::BAD_REQUEST,
                 "invalid_delivery",
-            )
+            ))
         }
     };
-    if !state.rate_limiter.admit(integration_id, now) {
-        return reply(
-            IntakeOutcome::RateLimited,
-            StatusCode::TOO_MANY_REQUESTS,
-            "rate_limited",
-        );
-    }
-    let delivery_id = verified.delivery_id.clone();
-    let outcome = state
-        .store
-        .insert_delivery(NewDelivery {
-            integration_id,
-            delivery_id: delivery_id.clone(),
-            event_type: verified.event_type,
-            body: body.to_vec(),
-            received_at: now,
-        })
-        .await;
-    match outcome {
-        Ok(InsertOutcome::Inserted) => {
-            record_intake(IntakeOutcome::Queued);
-            (
-                StatusCode::ACCEPTED,
-                Json(serde_json::json!({ "delivery_id": delivery_id, "state": "queued" })),
-            )
-                .into_response()
-        }
-        Ok(InsertOutcome::Duplicate) => {
-            record_intake(IntakeOutcome::Duplicate);
-            (
-                StatusCode::OK,
-                Json(serde_json::json!({ "delivery_id": delivery_id, "state": "duplicate" })),
-            )
-                .into_response()
-        }
-        Ok(InsertOutcome::MissingIntegration) => {
-            reply(IntakeOutcome::NotFound, StatusCode::NOT_FOUND, "not_found")
-        }
-        Err(_) => reply(
-            IntakeOutcome::Unavailable,
-            StatusCode::SERVICE_UNAVAILABLE,
-            "temporarily_unavailable",
-        ),
-    }
+    Ok((integration, verified))
 }
 
 #[cfg(test)]
@@ -275,6 +387,7 @@ mod tests {
             rate_limiter: Arc::new(RateLimiter::new(per_minute)),
             now: Utc::now,
             draining: tokio_util::sync::CancellationToken::new(),
+            intake_hosts: None,
             public_scheme: crate::config::RelayScheme::Https,
         };
         let public = crate::http::router(state);
@@ -388,7 +501,7 @@ mod tests {
                     operation_id: Uuid::new_v4(),
                     integration_id: fx.id,
                     revision: 3,
-                    mutation: Mutation::Disable,
+                    mutation: Mutation::Disable(None),
                 },
                 Utc::now(),
             )
@@ -488,12 +601,18 @@ mod tests {
     fn request_host_strips_ports_and_normalizes_case() {
         let mut h = HeaderMap::new();
         h.insert("host", "Acme.Example.ORG:8443".parse().unwrap());
-        assert_eq!(request_host(&h).as_deref(), Some("acme.example.org"));
+        assert_eq!(
+            request_host(&h, &"/".parse().unwrap()).as_deref(),
+            Some("acme.example.org")
+        );
         h.insert("host", "[::1]:8080".parse().unwrap());
-        assert_eq!(request_host(&h).as_deref(), Some("[::1]"));
+        assert_eq!(
+            request_host(&h, &"/".parse().unwrap()).as_deref(),
+            Some("[::1]")
+        );
         h.insert("host", ":8080".parse().unwrap());
-        assert_eq!(request_host(&h), None);
+        assert_eq!(request_host(&h, &"/".parse().unwrap()), None);
         h.remove("host");
-        assert_eq!(request_host(&h), None);
+        assert_eq!(request_host(&h, &"/".parse().unwrap()), None);
     }
 }
