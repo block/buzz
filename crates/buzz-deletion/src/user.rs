@@ -38,6 +38,9 @@ pub enum Command {
         /// Human public key, as hex or npub.
         #[arg(long, value_parser = content_batches::parse_pubkey)]
         pubkey: String,
+        /// Skip blocking and deleting the external account. Buzz data cleanup still runs.
+        #[arg(long, conflicts_with = "read_only")]
+        skip_account: bool,
         /// Submitting operator identity.
         #[arg(long)]
         requested_by: String,
@@ -60,9 +63,12 @@ pub enum Command {
     Run {
         /// Original request UUID, or the preview UUID to resume a read-only run.
         id: Uuid,
-        /// Execute implemented handlers. Never stop or restart a relay. Use isolated test data while account gating is unimplemented.
+        /// Block the login and execute the approved deletion.
         #[arg(long)]
         delete: bool,
+        /// Confirm that Buzz cleanup was independently verified for this request.
+        #[arg(long, requires = "delete")]
+        cleanup_verified: bool,
         /// Copy the original inventory to a fresh preview and return its ID in the result JSON. Pass a preview ID to resume it.
         #[arg(long, conflicts_with = "delete")]
         read_only: bool,
@@ -173,12 +179,19 @@ pub async fn run(command: Command) -> Result<i32> {
         Command::Submit {
             read_only,
             pubkey,
+            skip_account,
             requested_by,
             reason,
         } => {
             crate::print_json(
                 &db.user_deletion_store()
-                    .submit_for_mode(&pubkey, &requested_by, reason.as_deref(), read_only)
+                    .submit_with_account_option(
+                        &pubkey,
+                        &requested_by,
+                        reason.as_deref(),
+                        read_only,
+                        skip_account,
+                    )
                     .await?,
             )?;
         }
@@ -195,6 +208,7 @@ pub async fn run(command: Command) -> Result<i32> {
         Command::Run {
             id,
             delete,
+            cleanup_verified,
             read_only,
             write_row_ids,
             relay_pubkey,
@@ -225,6 +239,17 @@ pub async fn run(command: Command) -> Result<i32> {
             } else {
                 id
             };
+            if cleanup_verified {
+                let saved = store.inspect(id).await?;
+                anyhow::ensure!(
+                    saved
+                        .stage_history
+                        .iter()
+                        .any(|row| row.stage == "delete_account"
+                            && (row.is_current || row.status == "completed")),
+                    "verify cleanup after the request reaches delete_account"
+                );
+            }
             let result = async {
                 let code = worker::run(
                     &store,
@@ -232,6 +257,15 @@ pub async fn run(command: Command) -> Result<i32> {
                     &executor_id.unwrap_or_else(crate::default_executor_id),
                     &worker::RunOptions {
                         db: db.clone(),
+                        identity: if delete
+                            && !buzz_db::user_deletion::UserDeletionInventory::read(&request)?
+                                .skip_account
+                        {
+                            gate::IdentityGateConfig::from_env()?
+                        } else {
+                            None
+                        },
+                        cleanup_verified,
                         media: None,
                         row_ids: write_row_ids,
                         delete,
@@ -263,6 +297,8 @@ pub async fn run(command: Command) -> Result<i32> {
 
 mod account_batches;
 mod content_batches;
+mod delete_account;
+mod gate;
 mod handlers;
 /// Direct upload-only media cleanup and its workflow handler.
 pub mod media;
