@@ -1251,6 +1251,7 @@ async fn leader_poll_wakes_on_nudge_and_fails_over_to_standby() {
 #[tokio::test]
 #[ignore = "requires Postgres and Redis"]
 async fn release_page_cap_cursor_deferrals_and_ttl_lock_order() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
     use buzz_auth::NipFiMode;
@@ -1258,7 +1259,9 @@ async fn release_page_cap_cursor_deferrals_and_ttl_lock_order() {
     use buzz_feature_flags::{BooleanFlag, EvaluationContext, FlagEvaluator, IntegerFlag};
     use buzz_pubsub::rate_limiter::RedisRateLimiter;
 
-    use super::scheduled_release::release_due_pass_bounded;
+    use super::scheduled_release::{
+        release_due_pass_bounded, run_leader_loop_with_params, ReleasePagination,
+    };
     use super::scheduled_send::ENABLED_FLAG;
 
     // 1. Page cap + cursor continuation across a disabled community.
@@ -1318,6 +1321,10 @@ async fn release_page_cap_cursor_deferrals_and_ttl_lock_order() {
         pass1.next_release_cursor.is_some(),
         "4 disabled rows across 2x2 pages must hit page cap and yield a cursor"
     );
+    assert!(
+        !pass1.had_attempted_release,
+        "skipped disabled-community rows must not count as attempted releases"
+    );
     assert!(!pass1.had_unclaimed_error);
     assert_eq!(outcome(&enabled, &addr_en1).await, None);
 
@@ -1347,6 +1354,139 @@ async fn release_page_cap_cursor_deferrals_and_ttl_lock_order() {
     }
     assert_eq!(outcome(&enabled, &addr_en1).await, sent(&m_en1));
     assert_eq!(outcome(&enabled, &addr_en2).await, sent(&m_en2));
+
+    // 1b. Exercise the full leader loop (`run_leader_loop_with_params`) with
+    // `page_size=2, max_pages=1` and a 10s `leader_poll`:
+    //   - When only `disabled`'s 4 rows remain, the continuation cycle drains
+    //     without attempting any release and MUST park on `leader_poll` rather
+    //     than hot-looping back to the head.
+    //   - When a continuation cycle actually attempts an enabled release, it
+    //     MUST rescan the head immediately without waiting `leader_poll` so a
+    //     row sorting before the cursor whose claim just expired is sent right
+    //     away, then settle back to `leader_poll` once only disabled rows remain.
+    let mut loop_cfg = (*runner_state.config).clone();
+    loop_cfg.nip_fi.mode = NipFiMode::Off;
+    let mut loop_state = (*runner_state).clone();
+    loop_state.config = Arc::new(loop_cfg);
+    loop_state.scheduled_release_cancel = tokio_util::sync::CancellationToken::new();
+    loop_state.scheduled_release_wake = Arc::new(tokio::sync::Notify::new());
+    let loop_state = Arc::new(loop_state);
+
+    let loop_lock_key = i64::from_le_bytes(
+        disabled.f.tenant.community().as_uuid().as_bytes()[..8]
+            .try_into()
+            .expect("8 bytes"),
+    );
+    let clock_calls = Arc::new(AtomicUsize::new(0));
+    let flip_after_call = Arc::new(AtomicUsize::new(usize::MAX));
+    let clock_calls_task = Arc::clone(&clock_calls);
+    let flip_after_task = Arc::clone(&flip_after_call);
+    let loop_handle = tokio::spawn(run_leader_loop_with_params(
+        Arc::clone(&loop_state),
+        loop_lock_key,
+        Duration::from_secs(10),
+        Duration::from_millis(50),
+        Duration::from_millis(50),
+        ReleasePagination {
+            page_size: 2,
+            max_pages: 1,
+        },
+        Arc::new(move || {
+            let n = clock_calls_task.fetch_add(1, Ordering::SeqCst) + 1;
+            if n > flip_after_task.load(Ordering::SeqCst) {
+                check_at + 1
+            } else {
+                check_at
+            }
+        }),
+    ));
+
+    // Wait for the initial disabled-only continuation cycle to drain and park
+    // on `leader_poll`. A zero-sleep hot loop never stabilizes here.
+    let settle_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let settled_calls = loop {
+        let before = clock_calls.load(Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let after = clock_calls.load(Ordering::SeqCst);
+        if before >= 6 && after == before {
+            break after;
+        }
+        assert!(
+            tokio::time::Instant::now() < settle_deadline,
+            "disabled-community continuation hot-looped instead of sleeping leader_poll (clock calls={after})"
+        );
+    };
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    assert_eq!(
+        clock_calls.load(Ordering::SeqCst),
+        settled_calls,
+        "leader loop must stay parked on leader_poll while only disabled-community rows remain"
+    );
+
+    // Schedule `m_head` before all disabled rows (temporarily claimed until
+    // `check_at + 1` so Pass 1 skips it and takes a cursor) and `m_tail` after
+    // all disabled rows. Flip the clock to `check_at + 1` right after Pass 1's
+    // `due_schedules` call (`settled_calls + 2`: cancel pass + Pass 1 query).
+    let m_head = note(&enabled, enabled.channel, due - 1, "rescan-head", &[]);
+    let addr_head = schedule(&enabled, &m_head).await;
+    sqlx::query(
+        "UPDATE scheduled_sends SET claimed_until = $1 WHERE community_id = $2 AND schedule_id = $3",
+    )
+    .bind(check_at + 1)
+    .bind(enabled_community.as_uuid())
+    .bind(&addr_head)
+    .execute(enabled.f.state.db.pool())
+    .await
+    .expect("claim m_head until check_at + 1");
+    let m_tail = note(&enabled, enabled.channel, due + 12, "rescan-tail", &[]);
+    let addr_tail = schedule(&enabled, &m_tail).await;
+
+    flip_after_call.store(settled_calls + 2, Ordering::SeqCst);
+    loop_state.scheduled_release_wake.notify_one();
+
+    let rescan_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        if outcome(&enabled, &addr_tail).await == sent(&m_tail)
+            && outcome(&enabled, &addr_head).await == sent(&m_head)
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < rescan_deadline,
+            "continuation that attempted a release must rescan head without waiting leader_poll (tail={:?}, head={:?})",
+            outcome(&enabled, &addr_tail).await,
+            outcome(&enabled, &addr_head).await,
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // Once `m_head` and `m_tail` are sent, only the 4 disabled rows remain and
+    // the leader loop must settle back onto `leader_poll` without spinning.
+    let resettle_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let resettled_calls = loop {
+        let before = clock_calls.load(Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let after = clock_calls.load(Ordering::SeqCst);
+        if after == before {
+            break after;
+        }
+        assert!(
+            tokio::time::Instant::now() < resettle_deadline,
+            "leader loop failed to settle after rescan drained (clock calls={after})"
+        );
+    };
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    assert_eq!(
+        clock_calls.load(Ordering::SeqCst),
+        resettled_calls,
+        "leader loop must stay parked after enabled rows finish and only disabled rows remain"
+    );
+
+    loop_state.scheduled_release_cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(3), loop_handle)
+        .await
+        .expect("leader loop exits cleanly on cancel")
+        .expect("leader loop task ok");
 
     // 2. PolicyOrData (`DenyProtected`) vs dependency failure (unavailable Redis).
     let due_def = enabled.now + 300;
@@ -1471,7 +1611,7 @@ async fn release_page_cap_cursor_deferrals_and_ttl_lock_order() {
     //    passes while `claimed_until` holds the row; the degraded leader steps
     //    down and the healthy standby delivers well before `T + RELEASE_WINDOW`.
     use super::scheduled_release::run_leader_loop_with_clock_and_backoff;
-    use std::sync::atomic::{AtomicI64, Ordering};
+    use std::sync::atomic::AtomicI64;
 
     let fail_b = bench().await;
     fail_b.switches.set(ENABLED_FLAG, true);

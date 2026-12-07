@@ -354,6 +354,21 @@ pub(crate) async fn run_leader_loop(
     .await;
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct ReleasePagination {
+    pub(crate) page_size: i64,
+    pub(crate) max_pages: usize,
+}
+
+impl Default for ReleasePagination {
+    fn default() -> Self {
+        Self {
+            page_size: PAGE,
+            max_pages: MAX_RELEASE_PAGES_PER_PASS,
+        }
+    }
+}
+
 pub(crate) async fn run_leader_loop_with_clock_and_backoff(
     state: Arc<AppState>,
     lock_key: i64,
@@ -362,33 +377,64 @@ pub(crate) async fn run_leader_loop_with_clock_and_backoff(
     failed_min_pause: Duration,
     clock: Arc<dyn Fn() -> i64 + Send + Sync>,
 ) {
+    run_leader_loop_with_params(
+        state,
+        lock_key,
+        leader_poll,
+        follower_poll,
+        failed_min_pause,
+        ReleasePagination::default(),
+        clock,
+    )
+    .await;
+}
+
+type PassTaskResult = (Result<PassOutcome, DbError>, DisconnectSweepWatermark);
+
+pub(crate) async fn run_leader_loop_with_params(
+    state: Arc<AppState>,
+    lock_key: i64,
+    leader_poll: Duration,
+    follower_poll: Duration,
+    failed_min_pause: Duration,
+    pagination: ReleasePagination,
+    clock: Arc<dyn Fn() -> i64 + Send + Sync>,
+) {
     let cancel = state.scheduled_release_cancel.clone();
     let wake = Arc::clone(&state.scheduled_release_wake);
     let mut leader: Option<SessionLeader> = None;
     let mut next_retention: Option<Instant> = None;
     let mut disconnect_watermark = DisconnectSweepWatermark::default();
     let mut release_cursor: Option<DueSchedule> = None;
-    let mut draining_pass: Option<
-        tokio::task::JoinHandle<(Result<PassOutcome, DbError>, DisconnectSweepWatermark)>,
-    > = None;
+    let mut continuation_attempted_release = false;
+    let mut draining_pass: Option<(tokio::task::JoinHandle<PassTaskResult>, Instant)> = None;
     let mut consecutive_failures: u32 = 0;
     record_leader_gauge(false);
 
     while !cancel.is_cancelled() {
-        // Bound timed-out passes to at most one draining task per pod: wait
-        // for any detached pass to finish post-commit dispatch before trying
-        // to reacquire leadership or start a new pass.
-        if let Some(handle) = draining_pass.as_mut() {
+        // Bound timed-out passes to at most one draining task per pod and a
+        // finite drain deadline so a wedged pass cannot strand a single-replica
+        // relay forever while still giving committed dispatches time to finish.
+        if let Some((handle, deadline)) = draining_pass.as_mut() {
             if handle.is_finished() {
                 let _ = handle.await;
                 draining_pass = None;
+            } else if Instant::now() >= *deadline {
+                handle.abort();
+                let _ = handle.await;
+                draining_pass = None;
+                error!(
+                    timeout_secs = PASS_WATCHDOG_TIMEOUT.as_secs(),
+                    "detached scheduled send pass exceeded drain deadline; aborting so pod can resume"
+                );
             } else {
+                let remaining = deadline.saturating_duration_since(Instant::now());
                 tokio::select! {
                     () = cancel.cancelled() => break,
                     _ = handle => {
                         draining_pass = None;
                     }
-                    () = tokio::time::sleep(follower_poll) => {}
+                    () = tokio::time::sleep(follower_poll.min(remaining)) => {}
                 }
                 continue;
             }
@@ -398,6 +444,7 @@ pub(crate) async fn run_leader_loop_with_clock_and_backoff(
                 warn!("scheduled send leader lock session lost; re-electing");
                 leader = None;
                 release_cursor = None;
+                continuation_attempted_release = false;
                 record_leader_gauge(false);
             }
         }
@@ -408,6 +455,7 @@ pub(crate) async fn run_leader_loop_with_clock_and_backoff(
                     leader = Some(acquired);
                     disconnect_watermark.reset();
                     release_cursor = None;
+                    continuation_attempted_release = false;
                     consecutive_failures = 0;
                     record_leader_gauge(true);
                 }
@@ -466,6 +514,7 @@ pub(crate) async fn run_leader_loop_with_clock_and_backoff(
                 retention,
                 &mut pass_watermark,
                 pass_cursor,
+                pagination,
                 &pass_cancel_task,
             )
             .await;
@@ -487,6 +536,7 @@ pub(crate) async fn run_leader_loop_with_clock_and_backoff(
                 }
                 let mut stepped_down = false;
                 let wait = if outcome.had_unclaimed_error {
+                    continuation_attempted_release = false;
                     consecutive_failures = consecutive_failures.saturating_add(1);
                     if consecutive_failures >= FAILED_PASS_STEP_DOWN_THRESHOLD {
                         if leader.take().is_some() {
@@ -515,14 +565,20 @@ pub(crate) async fn run_leader_loop_with_clock_and_backoff(
                         consecutive_failures = 0;
                     }
                     if let Some(next_cursor) = outcome.next_release_cursor {
+                        continuation_attempted_release |= outcome.had_attempted_release;
                         release_cursor = Some(next_cursor);
                         continue;
                     }
                     // After a continuation drains, run one immediate head scan
-                    // without idling `leader_poll` so any row that sorted
-                    // before the cursor (e.g. a claim expiring mid-scan near
-                    // `T + RELEASE_WINDOW`) is picked up promptly.
-                    if was_continuation {
+                    // only if this continuation cycle actually attempted a
+                    // release (disabled-community skips do not count). That
+                    // picks up rows sorting before the cursor promptly without
+                    // spinning a zero-sleep loop when 2,000+ disabled rows sit
+                    // in the release window.
+                    let cycle_attempted_release =
+                        continuation_attempted_release || outcome.had_attempted_release;
+                    continuation_attempted_release = false;
+                    if was_continuation && cycle_attempted_release {
                         continue;
                     }
                     leader_poll
@@ -541,6 +597,7 @@ pub(crate) async fn run_leader_loop_with_clock_and_backoff(
             }
             Ok(Ok((Err(e), wm))) => {
                 disconnect_watermark = wm;
+                continuation_attempted_release = false;
                 consecutive_failures = consecutive_failures.saturating_add(1);
                 error!(consecutive_failures, "scheduled send pass failed: {e}");
                 if consecutive_failures >= FAILED_PASS_STEP_DOWN_THRESHOLD {
@@ -566,6 +623,7 @@ pub(crate) async fn run_leader_loop_with_clock_and_backoff(
             }
             Ok(Err(join_err)) => {
                 disconnect_watermark = DisconnectSweepWatermark::default();
+                continuation_attempted_release = false;
                 if leader.take().is_some() {
                     record_leader_gauge(false);
                     error!("scheduled send pass task terminated abnormally: {join_err}");
@@ -577,12 +635,14 @@ pub(crate) async fn run_leader_loop_with_clock_and_backoff(
             }
             Err(_elapsed) => {
                 // Cancel the pass token so no new pages or releases begin,
-                // resign leadership immediately, and retain `pass_handle` so
-                // any already-committed release finishes post-commit dispatch
-                // before this pod attempts to reacquire leadership.
+                // resign leadership immediately, and retain `pass_handle` with
+                // a bounded drain deadline so any already-committed release
+                // finishes post-commit dispatch before this pod attempts to
+                // reacquire leadership.
                 pass_cancel.cancel();
-                draining_pass = Some(pass_handle);
+                draining_pass = Some((pass_handle, Instant::now() + PASS_WATCHDOG_TIMEOUT));
                 disconnect_watermark = DisconnectSweepWatermark::default();
+                continuation_attempted_release = false;
                 if leader.take().is_some() {
                     record_leader_gauge(false);
                     error!(
@@ -605,6 +665,10 @@ pub(crate) async fn run_leader_loop_with_clock_and_backoff(
 }
 
 pub(crate) struct PassOutcome {
+    /// Whether at least one due schedule actually entered `release_one` during
+    /// this pass (rows skipped because their community has Send Later disabled
+    /// do not count).
+    pub(crate) had_attempted_release: bool,
     /// Whether a pod/dependency failure occurred on this pass (counts toward
     /// leader step-down).
     pub(crate) had_unclaimed_error: bool,
@@ -686,6 +750,7 @@ pub(crate) async fn run_pass(
         retention,
         &mut watermark,
         None,
+        ReleasePagination::default(),
         &state.scheduled_release_cancel,
     )
     .await
@@ -697,6 +762,7 @@ pub(crate) async fn run_pass_with_watermark(
     retention: bool,
     disconnect_watermark: &mut DisconnectSweepWatermark,
     release_after: Option<DueSchedule>,
+    pagination: ReleasePagination,
     cancel: &CancellationToken,
 ) -> Result<PassOutcome, DbError> {
     // Cancel pending sends fenced by durable NIP-FI disconnect records first
@@ -717,16 +783,24 @@ pub(crate) async fn run_pass_with_watermark(
     let cancel_before_err = publish_cancellations_pass(state, clock(), cancel).await?;
     let release_pass = if cancel.is_cancelled() {
         ReleasePassResult {
-            had_work: false,
+            had_attempted_release: false,
             had_unclaimed_error: false,
             had_healthy_release: false,
             next_release_cursor: None,
         }
     } else {
-        release_due_pass(state, clock, release_after, cancel).await?
+        release_due_pass_bounded(
+            state,
+            clock,
+            release_after,
+            pagination.page_size,
+            pagination.max_pages,
+            cancel,
+        )
+        .await?
     };
     let mut had_unclaimed_error = cancel_before_err || release_pass.had_unclaimed_error;
-    if release_pass.had_work && !cancel.is_cancelled() {
+    if release_pass.had_attempted_release && !cancel.is_cancelled() {
         match publish_cancellations_pass(state, clock(), cancel).await {
             Ok(cancel_after_err) => had_unclaimed_error |= cancel_after_err,
             Err(_) => had_unclaimed_error = true,
@@ -756,6 +830,7 @@ pub(crate) async fn run_pass_with_watermark(
         None
     };
     Ok(PassOutcome {
+        had_attempted_release: release_pass.had_attempted_release,
         had_unclaimed_error,
         had_healthy_release: release_pass.had_healthy_release,
         next_release_cursor: release_pass.next_release_cursor,
@@ -764,7 +839,7 @@ pub(crate) async fn run_pass_with_watermark(
 }
 
 pub(crate) struct ReleasePassResult {
-    pub(crate) had_work: bool,
+    pub(crate) had_attempted_release: bool,
     pub(crate) had_unclaimed_error: bool,
     pub(crate) had_healthy_release: bool,
     pub(crate) next_release_cursor: Option<DueSchedule>,
@@ -862,23 +937,6 @@ async fn cancel_disconnected_pass(
     Ok(())
 }
 
-async fn release_due_pass(
-    state: &Arc<AppState>,
-    clock: &(dyn Fn() -> i64 + Sync),
-    after: Option<DueSchedule>,
-    cancel: &CancellationToken,
-) -> Result<ReleasePassResult, DbError> {
-    release_due_pass_bounded(
-        state,
-        clock,
-        after,
-        PAGE,
-        MAX_RELEASE_PAGES_PER_PASS,
-        cancel,
-    )
-    .await
-}
-
 pub(crate) async fn release_due_pass_bounded(
     state: &Arc<AppState>,
     clock: &(dyn Fn() -> i64 + Sync),
@@ -887,13 +945,13 @@ pub(crate) async fn release_due_pass_bounded(
     max_pages: usize,
     cancel: &CancellationToken,
 ) -> Result<ReleasePassResult, DbError> {
-    let mut had_work = false;
+    let had_attempted_release = AtomicBool::new(false);
     let had_unclaimed_error = AtomicBool::new(false);
     let had_healthy_release = AtomicBool::new(false);
     for _ in 0..max_pages {
         if cancel.is_cancelled() {
             return Ok(ReleasePassResult {
-                had_work,
+                had_attempted_release: had_attempted_release.load(Ordering::Relaxed),
                 had_unclaimed_error: had_unclaimed_error.load(Ordering::Relaxed),
                 had_healthy_release: had_healthy_release.load(Ordering::Relaxed),
                 next_release_cursor: None,
@@ -903,9 +961,7 @@ pub(crate) async fn release_due_pass_bounded(
             .db
             .due_schedules(clock(), after.as_ref(), page_size)
             .await?;
-        if !page.is_empty() {
-            had_work = true;
-        }
+        let attempted_ref = &had_attempted_release;
         let unclaimed_err_ref = &had_unclaimed_error;
         let healthy_ref = &had_healthy_release;
         futures_util::stream::iter(&page)
@@ -919,7 +975,8 @@ pub(crate) async fn release_due_pass_bounded(
                 {
                     return;
                 }
-                let outcome = release_one(state, due, clock).await;
+                attempted_ref.store(true, Ordering::Relaxed);
+                let outcome = release_one(state, due, clock, cancel).await;
                 if counts_toward_step_down(outcome) {
                     unclaimed_err_ref.store(true, Ordering::Relaxed);
                 } else if proves_dependencies_healthy(outcome) {
@@ -929,7 +986,7 @@ pub(crate) async fn release_due_pass_bounded(
             .await;
         if (page.len() as i64) < page_size {
             return Ok(ReleasePassResult {
-                had_work,
+                had_attempted_release: had_attempted_release.load(Ordering::Relaxed),
                 had_unclaimed_error: had_unclaimed_error.load(Ordering::Relaxed),
                 had_healthy_release: had_healthy_release.load(Ordering::Relaxed),
                 next_release_cursor: None,
@@ -938,7 +995,7 @@ pub(crate) async fn release_due_pass_bounded(
         after = page.into_iter().last();
     }
     Ok(ReleasePassResult {
-        had_work,
+        had_attempted_release: had_attempted_release.load(Ordering::Relaxed),
         had_unclaimed_error: had_unclaimed_error.load(Ordering::Relaxed),
         had_healthy_release: had_healthy_release.load(Ordering::Relaxed),
         next_release_cursor: after,
@@ -1140,10 +1197,16 @@ async fn release_one(
     state: &Arc<AppState>,
     due: &DueSchedule,
     clock: &(dyn Fn() -> i64 + Sync),
+    cancel: &CancellationToken,
 ) -> ReleaseOutcome {
-    match release_with_clock(state, due, clock).await {
+    match release_with_clock(state, due, clock, cancel).await {
         Ok(dependency_checked) => ReleaseOutcome::Done { dependency_checked },
         Err(deferral) => {
+            if cancel.is_cancelled() {
+                return ReleaseOutcome::Done {
+                    dependency_checked: false,
+                };
+            }
             count("deferred");
             let now = clock();
             // Only write `claimed_until` on actual deferral (rate limit or
@@ -1204,7 +1267,7 @@ pub(super) async fn release(
     due: &DueSchedule,
     now: i64,
 ) -> Result<(), ReleaseDeferral> {
-    release_with_clock(state, due, &move || now)
+    release_with_clock(state, due, &move || now, &state.scheduled_release_cancel)
         .await
         .map(|_| ())
 }
@@ -1218,6 +1281,7 @@ async fn release_with_clock(
     state: &Arc<AppState>,
     due: &DueSchedule,
     clock: &(dyn Fn() -> i64 + Sync),
+    pass_cancel: &CancellationToken,
 ) -> Result<bool, ReleaseDeferral> {
     if state.config.relay_private_key.is_none() {
         return Ok(false);
@@ -1425,6 +1489,9 @@ async fn release_with_clock(
     if release_now > max_release_at {
         end_unsent(state, &tenant, &schedule, None, release_now).await?;
         return Ok(true);
+    }
+    if pass_cancel.is_cancelled() {
+        return Ok(false);
     }
 
     let release = Release {
