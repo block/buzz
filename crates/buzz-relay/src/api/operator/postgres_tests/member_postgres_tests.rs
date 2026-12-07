@@ -100,6 +100,39 @@ mod postgres_tests {
             (control, guard)
         }
 
+        /// A root WebSocket authenticated as `keys`; the receiver gets its
+        /// control frames, including the close reason.
+        fn root_socket(
+            &self,
+            keys: &Keys,
+        ) -> (
+            tokio::sync::mpsc::Receiver<axum::extract::ws::Message>,
+            CancellationToken,
+        ) {
+            let (tx, _rx) = tokio::sync::mpsc::channel(4);
+            let (ctrl, ctrl_rx) = tokio::sync::mpsc::channel(4);
+            let (terminal, _terminal_rx) = tokio::sync::mpsc::channel(1);
+            let cancel = CancellationToken::new();
+            let conn_id = Uuid::new_v4();
+            self.state.conn_manager.register(
+                conn_id,
+                tx,
+                ctrl,
+                terminal,
+                None,
+                cancel.clone(),
+                self.community,
+                Arc::new(std::sync::atomic::AtomicU8::new(0)),
+                Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
+                3,
+                CommunityConnectionControl::new(cancel.clone()),
+            );
+            self.state
+                .conn_manager
+                .set_authenticated_pubkey(conn_id, keys.public_key().to_bytes().to_vec());
+            (ctrl_rx, cancel)
+        }
+
         /// `agent` owned by `owner`, the link `revoke_live_access` sweeps.
         async fn own_agent(&self, owner: &Keys, agent: &Keys) {
             for keys in [owner, agent] {
@@ -168,6 +201,37 @@ mod postgres_tests {
             (StatusCode::OK, &Value::Bool(false))
         );
         assert!(late_socket.cancellation_token().is_cancelled());
+    }
+
+    /// A removed member's socket gets a NIP-01 OK with the all-zero event ID,
+    /// since no event caused the removal, before it closes.
+    /// Mutation: pass a UUID as the cause → event ID is not 64 hex → RED.
+    #[tokio::test]
+    #[ignore = "requires Postgres and Redis"]
+    async fn removal_closes_the_socket_with_an_all_zero_ok() {
+        let Some(f) = fixture().await else {
+            return;
+        };
+        let member = Keys::generate();
+        assert_eq!(f.write(&member, "add").await.0, StatusCode::OK);
+        let (mut frames, cancel) = f.root_socket(&member);
+
+        assert_eq!(f.write(&member, "remove").await.0, StatusCode::OK);
+        assert!(cancel.is_cancelled());
+        let axum::extract::ws::Message::Text(frame) = frames.try_recv().expect("close frame")
+        else {
+            panic!("expected a text frame");
+        };
+        let frame: Value = serde_json::from_str(&frame).expect("frame json");
+        assert_eq!(
+            frame,
+            serde_json::json!([
+                "OK",
+                "0".repeat(64),
+                false,
+                "restricted: you were removed from this relay"
+            ])
+        );
     }
 
     /// The operator removes admins but never the owner.
