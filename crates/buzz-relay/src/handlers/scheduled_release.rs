@@ -45,7 +45,8 @@ use crate::state::AppState;
 pub(crate) const SCHEDULED_RELEASE_LOCK_KEY: i64 = 0x4255_5A5A_5343_4844;
 /// Maximum startup jitter so pods booting together do not race the lock in step.
 const STARTUP_JITTER_MAX: Duration = Duration::from_secs(1);
-/// Poll interval for the single active leader (0.4 QPS total across the fleet).
+/// Poll interval for the single active leader (~0.6–0.8 QPS total across the
+/// fleet when idle: `is_live`, status sweep, due sweep, and NIP-FI max probe).
 const LEADER_POLL_EVERY: Duration = Duration::from_secs(5);
 /// How often standby pods attempt to acquire [`SCHEDULED_RELEASE_LOCK_KEY`].
 const FOLLOWER_POLL_EVERY: Duration = Duration::from_secs(15);
@@ -54,11 +55,18 @@ const FOLLOWER_POLL_EVERY: Duration = Duration::from_secs(15);
 const FAILED_PASS_MIN_PAUSE: Duration = Duration::from_secs(2);
 /// Maximum pause after consecutive failed passes.
 const FAILED_PASS_MAX_PAUSE: Duration = Duration::from_secs(30);
-/// Consecutive pass/unclaimed failures at which the leader steps down so a
+/// Consecutive pass/dependency failures at which the leader steps down so a
 /// healthy standby can take over instead of stalling releases fleet-wide.
 const FAILED_PASS_STEP_DOWN_THRESHOLD: u32 = 5;
 /// Schedules read at a time.
 const PAGE: i64 = 100;
+/// Maximum due-schedule pages drained per pass before yielding back to the
+/// outer leader loop to re-check `is_live()` and cancellation.
+const MAX_RELEASE_PAGES_PER_PASS: usize = 20;
+/// Watchdog ceiling for one bounded pass (well above normal 20-page drain time
+/// and well below `RELEASE_WINDOW = 900s`). If a pass ever hangs past this
+/// bound, the leader drops its session lock so a standby can take over.
+const PASS_WATCHDOG_TIMEOUT: Duration = Duration::from_secs(300);
 /// Bounded in-flight releases / status publications per pod so bursts (e.g. top
 /// of the hour) drain within `RELEASE_WINDOW` without saturating the writer pool.
 const RELEASE_CONCURRENCY: usize = 8;
@@ -287,9 +295,11 @@ fn record_leader_gauge(is_leader: bool) {
 /// Intended for `tokio::spawn`.
 ///
 /// Operational note: [`SessionLeader`] relies on Postgres session-scoped
-/// advisory locks; deployments should configure Postgres server-side
-/// `tcp_keepalives_idle` well below `RELEASE_WINDOW` (e.g. `<= 30s`) so a
-/// silent leader node crash releases the lock quickly.
+/// advisory locks on a detached connection. [`buzz_db::Db::try_lock_session_leader`]
+/// configures per-session TCP keepalives (`idle = 15s`, `interval = 5s`,
+/// `count = 3`, ~30s dead-peer detection) automatically; server-side
+/// `tcp_keepalives_idle` is only needed as a fallback if the database role
+/// disallows per-session `SET tcp_keepalives_*`.
 pub async fn run(state: Arc<AppState>) {
     if !relay_can_run_send_later(&state) {
         return;
@@ -380,8 +390,13 @@ pub(crate) async fn run_leader_loop(
         if retention {
             disconnect_watermark.reset();
         }
-        match run_pass_with_watermark(&state, &clock, retention, &mut disconnect_watermark).await {
-            Ok(outcome) => {
+        match tokio::time::timeout(
+            PASS_WATCHDOG_TIMEOUT,
+            run_pass_with_watermark(&state, &clock, retention, &mut disconnect_watermark),
+        )
+        .await
+        {
+            Ok(Ok(outcome)) => {
                 if let Some(succeeded) = outcome.retention_succeeded {
                     let delay = if succeeded {
                         RETENTION_EVERY
@@ -401,7 +416,7 @@ pub(crate) async fn run_leader_loop(
                             record_leader_gauge(false);
                             warn!(
                                 consecutive_failures,
-                                "scheduled send leader stepping down after consecutive unclaimed failures"
+                                "scheduled send leader stepping down after consecutive dependency failures"
                             );
                         }
                         consecutive_failures = 0;
@@ -412,6 +427,9 @@ pub(crate) async fn run_leader_loop(
                     }
                 } else {
                     consecutive_failures = 0;
+                    if outcome.has_more {
+                        continue;
+                    }
                     leader_poll
                 };
                 if stepped_down {
@@ -426,7 +444,7 @@ pub(crate) async fn run_leader_loop(
                     }
                 }
             }
-            Err(e) => {
+            Ok(Err(e)) => {
                 consecutive_failures = consecutive_failures.saturating_add(1);
                 error!(consecutive_failures, "scheduled send pass failed: {e}");
                 if consecutive_failures >= FAILED_PASS_STEP_DOWN_THRESHOLD {
@@ -446,6 +464,19 @@ pub(crate) async fn run_leader_loop(
                     wait_or_wake(pause, &wake, &cancel).await;
                 }
             }
+            Err(_elapsed) => {
+                if leader.take().is_some() {
+                    record_leader_gauge(false);
+                    error!(
+                        timeout_secs = PASS_WATCHDOG_TIMEOUT.as_secs(),
+                        "scheduled send pass exceeded watchdog timeout; resigning leadership"
+                    );
+                }
+                consecutive_failures = 0;
+                if sleep_or_cancel(follower_poll, &cancel).await {
+                    break;
+                }
+            }
         }
     }
 
@@ -456,8 +487,12 @@ pub(crate) async fn run_leader_loop(
 }
 
 pub(crate) struct PassOutcome {
-    /// Whether a transient error left an unclaimed row behind on this pass.
+    /// Whether a pod/dependency failure occurred on this pass (counts toward
+    /// leader step-down).
     had_unclaimed_error: bool,
+    /// Whether the bounded due-schedule pass hit `MAX_RELEASE_PAGES_PER_PASS`
+    /// and should loop back through `is_live()` immediately without sleeping.
+    has_more: bool,
     /// `Some(true)` if retention ran and succeeded, `Some(false)` if it failed
     /// (isolated from release backoff), or `None` if retention did not run.
     retention_succeeded: Option<bool>,
@@ -549,6 +584,7 @@ pub(crate) async fn run_pass_with_watermark(
         ReleasePassResult {
             had_work: false,
             had_unclaimed_error: false,
+            has_more: false,
         }
     } else {
         release_due_pass(state, clock).await?
@@ -585,6 +621,7 @@ pub(crate) async fn run_pass_with_watermark(
     };
     Ok(PassOutcome {
         had_unclaimed_error,
+        has_more: release_pass.has_more,
         retention_succeeded,
     })
 }
@@ -592,6 +629,7 @@ pub(crate) async fn run_pass_with_watermark(
 struct ReleasePassResult {
     had_work: bool,
     had_unclaimed_error: bool,
+    has_more: bool,
 }
 
 /// Outcome of attempting one due schedule release.
@@ -655,11 +693,12 @@ async fn release_due_pass(
     let mut after = None;
     let mut had_work = false;
     let had_unclaimed_error = AtomicBool::new(false);
-    loop {
+    for _ in 0..MAX_RELEASE_PAGES_PER_PASS {
         if state.scheduled_release_cancel.is_cancelled() {
             return Ok(ReleasePassResult {
                 had_work,
                 had_unclaimed_error: had_unclaimed_error.load(Ordering::Relaxed),
+                has_more: false,
             });
         }
         let page = state
@@ -693,10 +732,16 @@ async fn release_due_pass(
             return Ok(ReleasePassResult {
                 had_work,
                 had_unclaimed_error: had_unclaimed_error.load(Ordering::Relaxed),
+                has_more: false,
             });
         }
         after = page.into_iter().last();
     }
+    Ok(ReleasePassResult {
+        had_work,
+        had_unclaimed_error: had_unclaimed_error.load(Ordering::Relaxed),
+        has_more: true,
+    })
 }
 
 /// Store the status of each schedule the relay cancelled, up to one page.
@@ -850,7 +895,12 @@ fn transient_ingest_error(error: &IngestError) -> Option<&str> {
 pub(super) enum ReleaseDeferral {
     /// Author hit their per-minute message rate limit (`reset_in_secs`).
     RateLimited(u64),
-    /// Transient storage, Redis, or runtime error.
+    /// Fleet-wide policy or per-schedule data deferral (e.g., `deny_protected`
+    /// repair mode or unreadable instruction). Not a pod-local dependency
+    /// fault, so it does not trigger leader step-down.
+    PolicyOrData(String),
+    /// Transient pod/dependency error (storage, Redis limiter, runtime).
+    /// Counts toward `FAILED_PASS_STEP_DOWN_THRESHOLD`.
     Other(String),
 }
 
@@ -870,7 +920,7 @@ fn deferral_held_until(not_before: i64, now: i64, deferral: &ReleaseDeferral) ->
         ReleaseDeferral::RateLimited(reset_in_secs) => i64::try_from(*reset_in_secs)
             .unwrap_or(*RETRY_SECS.end())
             .max(1),
-        ReleaseDeferral::Other(_) => {
+        ReleaseDeferral::PolicyOrData(_) | ReleaseDeferral::Other(_) => {
             (now - not_before).clamp(*RETRY_SECS.start(), *RETRY_SECS.end())
         }
     };
@@ -911,6 +961,13 @@ async fn release_one(
                             community = %due.community_id,
                             reset_in_secs,
                             "scheduled send rate-limited; deferred until {held_until}"
+                        );
+                        ReleaseOutcome::DeferredRateLimited
+                    }
+                    ReleaseDeferral::PolicyOrData(reason) => {
+                        warn!(
+                            community = %due.community_id,
+                            "scheduled send deferred (policy/data) until {held_until}: {reason}"
                         );
                         ReleaseOutcome::DeferredRateLimited
                     }
@@ -984,13 +1041,13 @@ async fn release_with_clock(
         )
         .await
         .map_err(db_err)?
-        .ok_or_else(|| ReleaseDeferral::Other("the instruction is not stored".into()))?;
+        .ok_or_else(|| ReleaseDeferral::PolicyOrData("the instruction is not stored".into()))?;
     let Ok(Instruction {
         form: Form::Active { not_before },
         ..
     }) = parse_instruction(&instruction.event, MAX_CONTENT_LEN)
     else {
-        return Err(ReleaseDeferral::Other(
+        return Err(ReleaseDeferral::PolicyOrData(
             "the stored instruction is not an active one".into(),
         ));
     };
@@ -1013,7 +1070,7 @@ async fn release_with_clock(
                 return Ok(end_unsent(state, &tenant, &schedule, Some("rejected"), now).await?);
             }
             Err(OpenScheduledMessageError::Invalid(reason)) => {
-                return Err(ReleaseDeferral::Other(format!(
+                return Err(ReleaseDeferral::PolicyOrData(format!(
                     "the instruction does not open: {reason}"
                 )));
             }
@@ -1055,10 +1112,10 @@ async fn release_with_clock(
         }
     }
     if state.config.require_relay_membership {
-        // Mirror live-post relay-membership semantics: only honor owner
-        // membership fallback when the send was admitted under a NIP-FI
-        // assertion (which carries a verified `nostr_owner_pubkey` for agents)
-        // or when `allow_nip_oa_auth` is enabled on the relay.
+        // Honor owner membership fallback for NIP-FI-admitted sends (where
+        // `due.owner` carries the verified agent owner or linked owner under
+        // NIP-FI) or when `allow_nip_oa_auth` is enabled; issuer-less sends
+        // with `allow_nip_oa_auth` off require direct author membership.
         let membership_owner = if due.issuer.is_some() || state.config.allow_nip_oa_auth {
             due_owner_pk
         } else {
@@ -1086,7 +1143,7 @@ async fn release_with_clock(
         .nip_fi
         .effective_mode(*community.as_uuid(), due.community_requires_nip_fi);
     if effective_nip_fi_mode.denies_unconditionally() {
-        return Err(ReleaseDeferral::Other(
+        return Err(ReleaseDeferral::PolicyOrData(
             "nip-fi deny_protected mode active".to_string(),
         ));
     }
