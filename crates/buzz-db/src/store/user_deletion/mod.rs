@@ -9,7 +9,6 @@ pub mod content_batches;
 mod discovery;
 mod inventory;
 mod media;
-mod media_scans;
 /// Profile cleanup with read-only preview and bounded delete batches.
 pub mod profile_batches;
 pub use agent_ownership::UserDeletionTargets;

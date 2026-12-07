@@ -42,10 +42,10 @@ async fn agent_claims_in_other_communities_protect_blobs_and_are_not_selected() 
 }
 
 #[tokio::test]
-async fn indexed_lookup_checks_shared_versions_without_listing_unrelated_uploads() {
+async fn relay_lookup_checks_shared_versions_without_listing_unrelated_uploads() {
     let hash = "a".repeat(64);
     let db = FakeDb {
-        indexed: Some(vec![hash.clone()]),
+        candidates: vec![hash.clone()],
         ..Default::default()
     };
     let mut storage = FakeStorage::default();
@@ -74,7 +74,7 @@ async fn indexed_lookup_checks_shared_versions_without_listing_unrelated_uploads
 }
 
 #[tokio::test]
-async fn empty_relay_candidates_without_index_skip_storage_by_default() {
+async fn empty_relay_candidates_skip_storage_by_default() {
     let db = FakeDb::default();
     let storage = FakeStorage::default();
     let summary = run_handler_with_inventory(

@@ -199,7 +199,7 @@ fn validate_keys(pubkeys: &[String]) -> Result<Vec<Vec<u8>>> {
         .collect()
 }
 
-pub(super) fn validate_hash(hash: &str) -> Result<()> {
+fn validate_hash(hash: &str) -> Result<()> {
     if hash.len() != 64
         || !hash
             .bytes()

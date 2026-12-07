@@ -18,11 +18,6 @@ use inventory::{Inventory, PAGE_SIZE};
 
 const MAX_STORAGE_PAGES: usize = 100_000;
 
-/// Set BUZZ_MEDIA_SCAN_DATABASE_URL to use the operator's read-only upload
-/// index for candidate discovery. Its public.scans table or view exposes
-/// bucket, uploader_id (hex), community_id (UUID text), and content_hash.
-/// Historical or delayed uploads absent from this index and the relay tables
-/// cannot be discovered in indexed mode.
 /// Direct media-handler arguments; no workflow request is needed.
 #[derive(Debug, clap::Args)]
 pub struct Args {
@@ -80,25 +75,8 @@ pub(super) async fn handle_with_storage(
         Err(std::env::VarError::NotPresent) => false,
         Err(error) => return Err(error.into()),
     };
-    let index = match std::env::var("BUZZ_MEDIA_SCAN_DATABASE_URL") {
-        Ok(database_url) => Some((
-            Db::connect_cold_start(
-                DbConfig {
-                    database_url,
-                    max_connections: 1,
-                    default_transaction_read_only: true,
-                    ..DbConfig::default()
-                },
-                "user_media_index",
-            )
-            .await?,
-            crate::required_env("BUZZ_S3_BUCKET")?,
-        )),
-        Err(std::env::VarError::NotPresent) => None,
-        Err(error) => return Err(error.into()),
-    };
     run_handler_with_inventory(
-        &MediaDatabase { relay: db, index },
+        db,
         media,
         &pubkey,
         delete,
@@ -112,11 +90,6 @@ pub(super) async fn handle_with_storage(
 // Fakes replace only external DB/storage boundaries; the tests run the same
 // candidate collection, prefix scans, bounded inventory and deletion loop.
 trait Database {
-    async fn indexed_candidates(
-        &self,
-        keys: &UserDeletionTargets,
-        inventory: &mut Inventory,
-    ) -> Result<bool>;
     async fn targets(&self, pubkey: &str) -> Result<UserDeletionTargets>;
     async fn candidates(
         &self,
@@ -127,33 +100,9 @@ trait Database {
         -> Result<Vec<String>>;
     async fn remove(&self, pubkeys: &UserDeletionTargets, hash: &str) -> Result<u64>;
 }
-struct MediaDatabase<'a> {
-    relay: &'a Db,
-    index: Option<(Db, String)>,
-}
-
-impl Database for MediaDatabase<'_> {
-    async fn indexed_candidates(
-        &self,
-        keys: &UserDeletionTargets,
-        inventory: &mut Inventory,
-    ) -> Result<bool> {
-        let Some((index, bucket)) = &self.index else {
-            return Ok(false);
-        };
-        let mut after = String::new();
-        loop {
-            let hashes = index
-                .user_media_scan_candidates(Scope::Fleet, bucket, keys, &after, PAGE_SIZE)
-                .await?;
-            let Some(last) = hashes.last() else { break };
-            after.clone_from(last);
-            inventory.add_candidates(&hashes).await?;
-        }
-        Ok(true)
-    }
+impl Database for Db {
     async fn targets(&self, pubkey: &str) -> Result<UserDeletionTargets> {
-        Ok(self.relay.user_media_targets(Scope::Fleet, pubkey).await?)
+        Ok(self.user_media_targets(Scope::Fleet, pubkey).await?)
     }
     async fn candidates(
         &self,
@@ -161,7 +110,6 @@ impl Database for MediaDatabase<'_> {
         after: &str,
     ) -> Result<Vec<(String, bool)>> {
         Ok(self
-            .relay
             .user_media_candidates(Scope::Fleet, pubkeys, after, PAGE_SIZE)
             .await?)
     }
@@ -170,22 +118,12 @@ impl Database for MediaDatabase<'_> {
         pubkeys: &UserDeletionTargets,
         hashes: &[String],
     ) -> Result<Vec<String>> {
-        let mut shared = self
-            .relay
+        Ok(self
             .user_media_shared_hashes(Scope::Fleet, pubkeys, hashes)
-            .await?;
-        if let Some((index, bucket)) = &self.index {
-            shared.extend(
-                index
-                    .user_media_scan_shared(Scope::Fleet, bucket, pubkeys, hashes)
-                    .await?,
-            );
-        }
-        Ok(shared)
+            .await?)
     }
     async fn remove(&self, pubkeys: &UserDeletionTargets, hash: &str) -> Result<u64> {
         Ok(self
-            .relay
             .remove_user_media_uploader(Scope::Fleet, pubkeys, hash)
             .await?)
     }
@@ -302,7 +240,6 @@ async fn run_handler_with_inventory(
     }
     // Finish discovery before classifying storage-only candidates. Historical
     // upload claims may precede the target's claim in the listing.
-    let indexed = db.indexed_candidates(&keys, &mut inventory).await?;
     if options.full_s3_scan {
         scan_storage(
             media,
@@ -316,16 +253,7 @@ async fn run_handler_with_inventory(
     }
     after.clear();
     loop {
-        let hashes = if indexed {
-            inventory
-                .candidates(&after)
-                .await?
-                .into_iter()
-                .map(|(hash, _)| hash)
-                .collect()
-        } else {
-            inventory.unchecked_candidates(&after).await?
-        };
+        let hashes = inventory.unchecked_candidates(&after).await?;
         let Some(last) = hashes.last() else {
             break;
         };
@@ -610,7 +538,6 @@ mod tests {
 
     #[derive(Default)]
     struct FakeDb {
-        indexed: Option<Vec<String>>,
         targets: Vec<(uuid::Uuid, String)>,
         target_calls: RefCell<usize>,
         candidates: Vec<String>,
@@ -619,16 +546,6 @@ mod tests {
         removed: RefCell<Vec<String>>,
     }
     impl Database for FakeDb {
-        async fn indexed_candidates(
-            &self,
-            _: &UserDeletionTargets,
-            inventory: &mut Inventory,
-        ) -> Result<bool> {
-            if let Some(hashes) = &self.indexed {
-                inventory.add_candidates(hashes).await?;
-            }
-            Ok(self.indexed.is_some())
-        }
         async fn targets(&self, pubkey: &str) -> Result<UserDeletionTargets> {
             *self.target_calls.borrow_mut() += 1;
             Ok(UserDeletionTargets {
