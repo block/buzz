@@ -2093,11 +2093,11 @@ pub(crate) async fn validate_put_user(
     let mut checked = Vec::with_capacity(targets.len());
     for target in targets {
         if group {
-            let is_agent = bound_agents.contains(&target.pubkey)
-                || policies
-                    .get(&target.pubkey)
-                    .is_some_and(|(_, owner)| owner.is_some());
-            if let Some(error) = super::groups::put_error(target.role, is_agent) {
+            let owner = policies
+                .get(&target.pubkey)
+                .and_then(|(_, owner)| owner.as_deref());
+            let bound = bound_agents.contains(&target.pubkey);
+            if let Some(error) = super::groups::put_error(target.role, owner, bound) {
                 checked.push((target, Some(error.to_owned())));
                 continue;
             }

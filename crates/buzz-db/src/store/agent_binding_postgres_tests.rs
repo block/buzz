@@ -386,6 +386,138 @@ async fn a_bind_waits_for_and_sees_a_concurrent_role_removal() {
     );
 }
 
+/// A roster write in another group that holds the key's lock first makes a
+/// waiting bind find the key in a roster and refuse it.
+/// Mutation: drop `lock_agent_keys` from `bind_agent_to_group` → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_bind_waits_for_a_roster_write_in_another_group() {
+    let f = fixture().await;
+    let other_group = channel(&f.pool, f.community, ChannelType::Group, &f.owner).await;
+    let member = key();
+    f.join(&member, MemberRole::Member).await;
+    let holder = || {
+        crate::begin_community_write_transaction(
+            &f.pool,
+            f.community,
+            crate::observability::WriterOperation::EventWrite,
+        )
+    };
+
+    let agent = key();
+    let mut roster = holder().await.expect("begin roster write");
+    crate::agent_binding::lock_agent_keys(roster.conn(), f.community, &[&agent])
+        .await
+        .expect("key lock");
+    sqlx::query(
+        "INSERT INTO channel_members (community_id, channel_id, pubkey, role) \
+         VALUES ($1, $2, $3, 'admin')",
+    )
+    .bind(f.community.as_uuid())
+    .bind(other_group)
+    .bind(agent.as_slice())
+    .execute(roster.conn())
+    .await
+    .expect("put admin");
+    let bind_pool = crate::test_support::named_pool("bind-behind-roster").await;
+    let (community, group, relay) = (f.community, f.group, f.relay.clone());
+    let bind = tokio::spawn(async move {
+        bind_agent_to_group(
+            &bind_pool,
+            community,
+            BindRequest {
+                agent_pubkey: &agent,
+                group_channel_id: group,
+                creator_pubkey: &member,
+                request_event_id: &key(),
+                reference: None,
+            },
+            &relay,
+        )
+        .await
+    });
+    crate::test_support::wait_for_lock_wait(&f.pool, "bind-behind-roster").await;
+    roster.commit().await.expect("commit roster write");
+    assert_eq!(
+        refused(bind.await.expect("bind task").expect("bind")),
+        BindRefusal::AgentKeyNotFresh
+    );
+}
+
+/// A bind that holds the key's lock first makes a waiting admin put in
+/// another group find the binding and refuse it; a guest put is allowed.
+/// Mutation: drop `lock_agent_keys` from `group_bound_targets`, or the bound
+/// check in `put_members_on` → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_roster_write_in_another_group_waits_for_a_bind() {
+    let f = fixture().await;
+    let other_group = channel(&f.pool, f.community, ChannelType::Group, &f.owner).await;
+    let member = key();
+    f.join(&member, MemberRole::Member).await;
+    let holder = || {
+        crate::begin_community_write_transaction(
+            &f.pool,
+            f.community,
+            crate::observability::WriterOperation::EventWrite,
+        )
+    };
+
+    let agent = key();
+    let mut binding = holder().await.expect("begin bind");
+    crate::agent_binding::lock_agent_keys(binding.conn(), f.community, &[&agent])
+        .await
+        .expect("key lock");
+    sqlx::query(
+        "INSERT INTO agent_group_bindings \
+         (community_id, agent_pubkey, group_channel_id, state, creator_pubkey, request_event_id) \
+         VALUES ($1, $2, $3, 'active', $4, $5)",
+    )
+    .bind(f.community.as_uuid())
+    .bind(agent.as_slice())
+    .bind(f.group)
+    .bind(member.as_slice())
+    .bind(key().as_slice())
+    .execute(binding.conn())
+    .await
+    .expect("insert binding");
+    let roster_pool = crate::test_support::named_pool("roster-behind-bind").await;
+    let (community, owner) = (f.community, f.owner);
+    let put = tokio::spawn(async move {
+        crate::channel_members::put_members(
+            &roster_pool,
+            community,
+            other_group,
+            &[crate::channel_members::MemberPut {
+                pubkey: &agent,
+                requested: Some(MemberRole::Admin),
+            }],
+            Some(&owner),
+        )
+        .await
+    });
+    crate::test_support::wait_for_lock_wait(&f.pool, "roster-behind-bind").await;
+    binding.commit().await.expect("commit bind");
+    let results = put.await.expect("put task").expect("put");
+    assert!(
+        matches!(&results[..], [Err(DbError::AccessDenied(reason))] if reason == crate::agent_binding::AGENT_GUEST_ONLY),
+        "{results:?}"
+    );
+    let guest = crate::channel_members::put_members(
+        &f.pool,
+        f.community,
+        other_group,
+        &[crate::channel_members::MemberPut {
+            pubkey: &agent,
+            requested: Some(MemberRole::Guest),
+        }],
+        Some(&f.owner),
+    )
+    .await
+    .expect("put guest");
+    assert!(matches!(&guest[..], [Ok(_)]), "{guest:?}");
+}
+
 #[derive(Clone, Copy, Debug)]
 enum PersonalPath {
     Direct,

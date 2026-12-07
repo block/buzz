@@ -260,7 +260,7 @@ async fn a_group_holds_only_people_added_by_its_admins() {
             &[&["h", &h], &["p", &agent_hex]],
         )
         .await,
-        GROUP_AGENT_GUEST_ONLY,
+        GROUP_PEOPLE_ONLY,
     );
     let other_hex = other.public_key().to_hex();
     refused_with(

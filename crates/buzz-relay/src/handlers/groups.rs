@@ -9,10 +9,11 @@
 //!   is refused);
 //! - only its owners and admins add people: `admin_adds` is always on (a
 //!   kind:9007 or kind:9002 that turns it off is refused);
-//! - its members are **people**; an agent may only be a guest: a kind:9007
-//!   from an agent, or one that names an agent, a kind:9000 that adds an
-//!   agent in any other role, and one that asks for the `bot` role, are
-//!   refused.
+//! - its members are **people**, never agents, except that a key a group
+//!   owns may be a guest: a kind:9007 from an agent, or one that names an
+//!   agent, a kind:9000 that adds a personal agent, or a group-owned key in
+//!   any role but `guest`, and one that asks for the `bot` role, are refused.
+//!   The database rechecks a group-owned key in the roster write.
 //!
 //! A group is a list, not a chat: it takes only the kinds that manage it
 //! ([`takes_kind`]), so nobody can post into it.
@@ -51,8 +52,8 @@ pub(crate) const GROUP_ADMIN_ADDS_REQUIRED: &str =
     "a group always lets only owners and admins add people (admin_adds)";
 /// Refusal for an agent in a group.
 pub(crate) const GROUP_PEOPLE_ONLY: &str = "a group's members must be people, not agents";
-/// Refusal for an agent put in a group in a role other than `guest`.
-pub(crate) const GROUP_AGENT_GUEST_ONLY: &str = "an agent may be in a group only as a guest";
+/// Refusal for a group-owned key put in a group in a role other than `guest`.
+pub(crate) const GROUP_AGENT_GUEST_ONLY: &str = buzz_db::agent_binding::AGENT_GUEST_ONLY;
 
 /// Refusal for a group create on a relay run with `BUZZ_GROUPS_ENABLED=false`.
 /// Only creation is off: every group rule still holds for existing groups.
@@ -130,13 +131,17 @@ pub(crate) fn tag_error(event: &Event) -> Option<&'static str> {
 }
 
 /// Why one pubkey named by a kind:9000 may not be put in a group: the event
-/// asks for the `bot` role, or the pubkey is an agent and the role is not
-/// `guest`.
-pub(crate) fn put_error(requested: Option<MemberRole>, is_agent: bool) -> Option<&'static str> {
-    if requested == Some(MemberRole::Bot) {
+/// asks for the `bot` role, the pubkey is a personal agent (`agent_owner` is
+/// its recorded owner), or a group owns it and the role is not `guest`.
+pub(crate) fn put_error(
+    requested: Option<MemberRole>,
+    agent_owner: Option<&[u8]>,
+    bound: bool,
+) -> Option<&'static str> {
+    if requested == Some(MemberRole::Bot) || agent_owner.is_some() {
         return Some(GROUP_PEOPLE_ONLY);
     }
-    (is_agent && requested != Some(MemberRole::Guest)).then_some(GROUP_AGENT_GUEST_ONLY)
+    (bound && requested != Some(MemberRole::Guest)).then_some(GROUP_AGENT_GUEST_ONLY)
 }
 
 /// Refuses a group create whose creator or initial members include an agent:
@@ -299,22 +304,33 @@ mod tests {
     }
 
     #[test]
-    fn agents_may_be_put_in_a_group_only_as_guests() {
-        for (requested, is_agent, expected) in [
-            (None, false, None),
-            (Some(MemberRole::Admin), false, None),
-            (Some(MemberRole::Guest), false, None),
-            (Some(MemberRole::Bot), false, Some(GROUP_PEOPLE_ONLY)),
-            (Some(MemberRole::Guest), true, None),
-            (None, true, Some(GROUP_AGENT_GUEST_ONLY)),
-            (Some(MemberRole::Member), true, Some(GROUP_AGENT_GUEST_ONLY)),
-            (Some(MemberRole::Owner), true, Some(GROUP_AGENT_GUEST_ONLY)),
-            (Some(MemberRole::Bot), true, Some(GROUP_PEOPLE_ONLY)),
+    fn only_people_and_group_owned_guests_may_be_put_in_a_group() {
+        let owner = [7u8; 32];
+        for (requested, agent_owner, bound, expected) in [
+            (None, None, false, None),
+            (Some(MemberRole::Admin), None, false, None),
+            (Some(MemberRole::Bot), None, false, Some(GROUP_PEOPLE_ONLY)),
+            (None, Some(&owner[..]), false, Some(GROUP_PEOPLE_ONLY)),
+            (
+                Some(MemberRole::Guest),
+                Some(&owner[..]),
+                false,
+                Some(GROUP_PEOPLE_ONLY),
+            ),
+            (Some(MemberRole::Guest), None, true, None),
+            (None, None, true, Some(GROUP_AGENT_GUEST_ONLY)),
+            (
+                Some(MemberRole::Owner),
+                None,
+                true,
+                Some(GROUP_AGENT_GUEST_ONLY),
+            ),
+            (Some(MemberRole::Bot), None, true, Some(GROUP_PEOPLE_ONLY)),
         ] {
             assert_eq!(
-                put_error(requested, is_agent),
+                put_error(requested, agent_owner, bound),
                 expected,
-                "{requested:?} {is_agent}"
+                "{requested:?} {agent_owner:?} {bound}"
             );
         }
     }
