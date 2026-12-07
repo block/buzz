@@ -1150,9 +1150,15 @@ impl<T> MembershipWrite<T> {
 ///
 /// Call it as the last statement before commit of any transaction that
 /// changes `relay_members`, so the list commits or rolls back with the change.
-/// The per-community list lock is the last explicit lock: every other lock a
-/// membership transaction takes comes first, so the final writer reads every
-/// committed change. `created_at` is at least one second
+/// The list locks are the last explicit locks: every other lock a membership
+/// transaction takes comes first, so the final writer reads every committed
+/// change. There are two. The community-wide lock comes first and does not
+/// depend on the signing key, so a writer holding a different key (an operator
+/// tool with a stale configured key, say) still waits for the serving relay's
+/// writer and then sees its committed list. The per-key lock follows. Older
+/// relays take only that one, so an older and a newer writer with the same key
+/// still exclude each other during a rolling deploy. `created_at` is at least
+/// one second
 /// past every earlier list's, so the id is new and a client replacing by
 /// timestamp never keeps an older list from the same second. A burst of
 /// changes runs the timestamp ahead of the clock by up to one second per
@@ -1172,6 +1178,16 @@ pub(crate) async fn write_nip43_membership_snapshot(
         pubkey_bytes.as_slice(),
         None,
     );
+    observability::observe_event_lock(
+        observability::LockType::Membership,
+        kind_i32,
+        sqlx::query(
+            "SELECT pg_advisory_xact_lock(hashtextextended('nip43-roster:' || $1::text, 0))",
+        )
+        .bind(community_id.as_uuid())
+        .execute(tx.conn()),
+    )
+    .await?;
     observability::observe_event_lock(
         observability::LockType::Membership,
         kind_i32,
