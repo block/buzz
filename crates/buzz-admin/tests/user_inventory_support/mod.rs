@@ -5,9 +5,19 @@ use std::process::Output;
 use tokio::process::Command;
 
 async fn workflow_output(url: &str, args: &[&str]) -> Output {
+    workflow_output_with_identity(url, args, None).await
+}
+
+async fn workflow_output_with_identity(url: &str, args: &[&str], base: Option<&str>) -> Output {
+    let mut command = Command::new(super::admin_binary());
+    if let Some(base) = base {
+        command.env("BUZZ_USER_DELETION_IDENTITY_BASE_URL", base);
+    } else {
+        command.env_remove("BUZZ_USER_DELETION_IDENTITY_BASE_URL");
+    }
     tokio::time::timeout(
         std::time::Duration::from_secs(20),
-        Command::new(super::admin_binary())
+        command
             .arg("user-deletions")
             .args(args)
             .env("DATABASE_URL", url)
@@ -135,7 +145,31 @@ pub async fn step_real_workflow_past_gate(url: &str, id: &str) -> Value {
     std::fs::remove_file(&path).unwrap();
     assert_eq!(workflow_cli(url, &["inspect", id], true).await, approved);
     let signer = nostr::Keys::generate().public_key().to_hex();
-    let stepped = workflow_cli(
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let route = axum::Router::new().route("/v1/identity/block-access",
+        axum::routing::post(|axum::Json(body): axum::Json<Value>| async move {
+            axum::Json(serde_json::json!({"request_id":body["request_id"], "pubkey":body["pubkey"],
+                "identity_blocked":true, "identity_revoked":true,"revoked_at":"2026-11-18T23:00:00Z"}))
+        }));
+    let server = tokio::spawn(async move { axum::serve(listener, route).await.unwrap() });
+    let early = workflow_output_with_identity(
+        url,
+        &[
+            "run",
+            id,
+            "--delete",
+            "--cleanup-verified",
+            "--relay-pubkey",
+            &signer,
+        ],
+        Some(&base),
+    )
+    .await;
+    assert!(!early.status.success());
+    assert!(String::from_utf8_lossy(&early.stderr).contains("verify cleanup after"));
+    assert_eq!(workflow_cli(url, &["inspect", id], true).await, approved);
+    let output = workflow_output_with_identity(
         url,
         &[
             "run",
@@ -147,9 +181,16 @@ pub async fn step_real_workflow_past_gate(url: &str, id: &str) -> Value {
             "--write-row-ids",
             report,
         ],
-        true,
+        Some(&base),
     )
     .await;
+    server.abort();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stepped: Value = serde_json::from_slice(&output.stdout).unwrap();
     let header: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     assert_eq!(header["request_id"], id);
     std::fs::remove_file(path).unwrap();
@@ -158,10 +199,9 @@ pub async fn step_real_workflow_past_gate(url: &str, id: &str) -> Value {
     assert_eq!(stages.len(), 2);
     assert_eq!(stages[0]["stage"], "gate_user");
     assert_eq!(stages[0]["status"], "completed");
-    assert_eq!(stages[0]["metadata_json"]["result"]["implemented"], false);
     assert_eq!(
-        stages[0]["metadata_json"]["result"]["execution_mode"],
-        "delete"
+        stages[0]["metadata_json"]["result"]["identity_receipt"]["pubkey"],
+        approved["target"]
     );
     assert_eq!(stages[1]["stage"], "wait_for_draining");
     assert_eq!(stages[1]["status"], "pending");

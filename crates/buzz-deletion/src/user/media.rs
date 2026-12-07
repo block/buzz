@@ -68,6 +68,13 @@ pub(super) async fn handle_with_storage(
     ids: Option<&RowIds<'_>>,
 ) -> Result<Value> {
     let pubkey = buzz_db::user_deletion::normalize_user_deletion_pubkey(pubkey)?;
+    let full_s3_scan = match std::env::var("BUZZ_MEDIA_FULL_S3_SCAN") {
+        Ok(value) => value
+            .parse::<bool>()
+            .context("BUZZ_MEDIA_FULL_S3_SCAN must be true or false")?,
+        Err(std::env::VarError::NotPresent) => false,
+        Err(error) => return Err(error.into()),
+    };
     run_handler_with_inventory(
         db,
         media,
@@ -75,7 +82,7 @@ pub(super) async fn handle_with_storage(
         delete,
         output,
         Inventory::new().await?,
-        ids,
+        DiscoveryOptions { full_s3_scan, ids },
     )
     .await
 }
@@ -122,6 +129,11 @@ impl Database for Db {
     }
 }
 trait Storage {
+    async fn first_version_key(
+        &self,
+        prefix: &str,
+        after: Option<String>,
+    ) -> Result<Option<String>>;
     async fn list(
         &self,
         prefix: &str,
@@ -132,6 +144,19 @@ trait Storage {
     async fn delete(&self, entry: &ObjectVersionEntry) -> Result<()>;
 }
 impl Storage for MediaStorage {
+    async fn first_version_key(
+        &self,
+        prefix: &str,
+        after: Option<String>,
+    ) -> Result<Option<String>> {
+        let page = self
+            .list_prefix_versions_page(prefix, after, None, 1)
+            .await?;
+        if page.entries.len() > 1 || (page.is_truncated && page.entries.is_empty()) {
+            bail!("invalid community prefix listing");
+        }
+        Ok(page.entries.into_iter().next().map(|entry| entry.key))
+    }
     async fn list(
         &self,
         prefix: &str,
@@ -176,9 +201,18 @@ async fn run_handler(
         delete,
         output,
         Inventory::new().await?,
-        None,
+        DiscoveryOptions {
+            full_s3_scan: true,
+            ids: None,
+        },
     )
     .await
+}
+
+#[derive(Default)]
+struct DiscoveryOptions<'a> {
+    full_s3_scan: bool,
+    ids: Option<&'a RowIds<'a>>,
 }
 
 async fn run_handler_with_inventory(
@@ -188,7 +222,7 @@ async fn run_handler_with_inventory(
     delete: bool,
     output: &mut impl Write,
     mut inventory: Inventory,
-    ids: Option<&RowIds<'_>>,
+    options: DiscoveryOptions<'_>,
 ) -> Result<Value> {
     let keys = db.targets(pubkey).await?;
     let keys_set: HashSet<_> = keys.agents.iter().cloned().collect();
@@ -206,15 +240,17 @@ async fn run_handler_with_inventory(
     }
     // Finish discovery before classifying storage-only candidates. Historical
     // upload claims may precede the target's claim in the listing.
-    scan_storage(
-        media,
-        &keys.human,
-        &keys_set,
-        &mut inventory,
-        "_uploads/",
-        true,
-    )
-    .await?;
+    if options.full_s3_scan {
+        scan_storage(
+            media,
+            &keys.human,
+            &keys_set,
+            &mut inventory,
+            "_uploads/",
+            true,
+        )
+        .await?;
+    }
     after.clear();
     loop {
         let hashes = inventory.unchecked_candidates(&after).await?;
@@ -227,26 +263,22 @@ async fn run_handler_with_inventory(
             .await?;
     }
     if !inventory.candidates("").await?.is_empty() {
-        // These community-first namespaces cannot be looked up by hash alone.
-        // Keep complete historical coverage, including removed communities.
-        scan_storage(
-            media,
-            &keys.human,
-            &keys_set,
-            &mut inventory,
-            "_uploads/",
-            false,
-        )
-        .await?;
-        scan_storage(
-            media,
-            &keys.human,
-            &keys_set,
-            &mut inventory,
-            "_meta/",
-            false,
-        )
-        .await?;
+        for namespace in ["_uploads/", "_meta/"] {
+            if !options.full_s3_scan {
+                scan_candidate_prefixes(media, &keys.human, &keys_set, &mut inventory, namespace)
+                    .await?;
+            } else {
+                scan_storage(
+                    media,
+                    &keys.human,
+                    &keys_set,
+                    &mut inventory,
+                    namespace,
+                    false,
+                )
+                .await?;
+            }
+        }
     }
     after.clear();
     loop {
@@ -270,9 +302,66 @@ async fn run_handler_with_inventory(
         }
     }
     inventory.require_immutable_versions().await?;
-    let result = report::execute(db, media, &keys, delete, &mut inventory, output, ids).await?;
+    let result = report::execute(
+        db,
+        media,
+        &keys,
+        delete,
+        &mut inventory,
+        output,
+        options.ids,
+    )
+    .await?;
     inventory.close().await?;
     Ok(result)
+}
+
+// One version key identifies the next community, even when its current
+// objects have been deleted. Seek past that directory after looking up the
+// selected hashes. S3 orders keys bytewise and '0' immediately follows '/'.
+async fn scan_candidate_prefixes(
+    media: &impl Storage,
+    human: &str,
+    keys: &HashSet<(uuid::Uuid, String)>,
+    inventory: &mut Inventory,
+    namespace: &str,
+) -> Result<()> {
+    let mut marker = None;
+    for _ in 0..MAX_STORAGE_PAGES {
+        let Some(key) = media.first_version_key(namespace, marker.clone()).await? else {
+            return Ok(());
+        };
+        let relative = key
+            .strip_prefix(namespace)
+            .context("unexpected community prefix")?;
+        if marker.as_ref().is_some_and(|previous| &key <= previous) {
+            bail!("community prefix listing did not advance");
+        }
+        let Some((community, _)) = relative.split_once('/') else {
+            marker = Some(key);
+            continue;
+        };
+        marker = Some(format!("{namespace}{community}0"));
+        if uuid::Uuid::parse_str(community).is_err() {
+            continue;
+        }
+        let mut after = String::new();
+        loop {
+            let page = inventory.candidates(&after).await?;
+            let Some((last, _)) = page.last() else { break };
+            after.clone_from(last);
+            for (hash, _) in page {
+                let suffix = if namespace == "_uploads/" {
+                    "/"
+                } else {
+                    ".json"
+                };
+                let prefix = format!("{namespace}{community}/{hash}{suffix}");
+                scan_storage(media, human, keys, inventory, &prefix, false).await?;
+            }
+        }
+    }
+    bail!("media community listing exceeded page limit")
 }
 
 async fn scan_storage(
@@ -396,6 +485,7 @@ pub(super) fn configured_storage() -> Result<MediaStorage> {
         max_image_bytes: 1,
         max_gif_bytes: 1,
         max_video_bytes: 1,
+        max_video_duration_secs: 1800,
         max_file_bytes: 1,
         public_base_url: "https://example.org/media".into(),
         upload_records_enabled: false,
@@ -539,6 +629,22 @@ mod tests {
         }
     }
     impl Storage for FakeStorage {
+        async fn first_version_key(
+            &self,
+            prefix: &str,
+            after: Option<String>,
+        ) -> Result<Option<String>> {
+            Ok(self
+                .entries
+                .borrow()
+                .iter()
+                .map(|entry| &entry.key)
+                .filter(|key| {
+                    key.starts_with(prefix) && after.as_ref().is_none_or(|marker| *key > marker)
+                })
+                .min()
+                .cloned())
+        }
         async fn list(
             &self,
             prefix: &str,

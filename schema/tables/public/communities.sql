@@ -17,6 +17,7 @@ CREATE TABLE communities (
     host            VARCHAR(255) NOT NULL,
     signing_key     BYTEA,
     requires_nip_fi BOOLEAN NOT NULL DEFAULT false,
+    require_relay_membership BOOLEAN NOT NULL DEFAULT false,
     policy_generation BIGINT NOT NULL DEFAULT 0,
     -- Per-community workspace icon (NIP-11 `icon`), set via kind:9033.
     -- Added by migration 0003; kept here so desired-state applies match.

@@ -272,18 +272,26 @@ pub fn disconnect_subscribe_channels(
 }
 
 /// Stores this pod restores its deny map from, matching
-/// [`disconnect_subscribe_channels`]: always the enforce store, plus the
-/// shadow store on a shadow pod or with `accept_shadow`.
+/// [`disconnect_subscribe_channels`]: always the enforce Postgres namespace,
+/// plus the shadow namespace on a shadow pod or with `accept_shadow`.
 pub fn restore_sources(
-    pool: buzz_pubsub::RedisConnection,
+    db: buzz_db::Db,
     mode: NipFiMode,
     accept_shadow: bool,
 ) -> Vec<Arc<dyn buzz_auth::CommandReplayGuard>> {
     let mut sources: Vec<Arc<dyn buzz_auth::CommandReplayGuard>> = vec![Arc::new(
-        buzz_pubsub::RedisCommandReplayGuard::new(pool.clone()),
+        crate::nip_fi_store::PostgresCommandReplayGuard::for_restore(
+            db.clone(),
+            buzz_db::NipFiDisconnectMode::Enforce,
+        ),
     )];
     if mode.observes_only() || accept_shadow {
-        sources.push(Arc::new(buzz_pubsub::RedisCommandReplayGuard::shadow(pool)));
+        sources.push(Arc::new(
+            crate::nip_fi_store::PostgresCommandReplayGuard::for_restore(
+                db,
+                buzz_db::NipFiDisconnectMode::Shadow,
+            ),
+        ));
     }
     sources
 }
@@ -521,16 +529,24 @@ pub fn count_disconnect_event(
     }
 }
 
-/// Command replay guard for this pod.  Shadow claims under its own key
-/// prefix, so a shadow accept never uses up the enforce claim.
+/// Command replay and durable disconnect guard for this pod.  Shadow claims
+/// under its own Postgres `mode = 'shadow'` namespace, so a shadow accept
+/// never consumes the enforce claim.
 pub fn command_replay_guard(
-    pool: buzz_pubsub::RedisConnection,
+    db: buzz_db::Db,
     mode: NipFiMode,
+    max_connection_lifetime_secs: u64,
 ) -> Arc<dyn buzz_auth::CommandReplayGuard> {
     if mode.observes_only() {
-        Arc::new(buzz_pubsub::RedisCommandReplayGuard::shadow(pool))
+        Arc::new(crate::nip_fi_store::PostgresCommandReplayGuard::shadow(
+            db,
+            max_connection_lifetime_secs,
+        ))
     } else {
-        Arc::new(buzz_pubsub::RedisCommandReplayGuard::new(pool))
+        Arc::new(crate::nip_fi_store::PostgresCommandReplayGuard::new(
+            db,
+            max_connection_lifetime_secs,
+        ))
     }
 }
 
@@ -3011,6 +3027,7 @@ mod route_integration_tests {
                     community_id: uuid::Uuid::nil(),
                     requires_nip_fi: true,
                     policy_generation: 1,
+                    require_relay_membership: false,
                 }))
             })
         }
@@ -4908,12 +4925,16 @@ mod route_integration_tests {
         consumer.abort();
     }
 
-    #[test]
-    fn subscribe_channels_and_restore_sources_follow_mode_and_bridge() {
+    #[tokio::test]
+    async fn subscribe_channels_and_restore_sources_follow_mode_and_bridge() {
         use buzz_pubsub::conn_control::{
             NIP_FI_DISCONNECT_CHANNEL as E, NIP_FI_SHADOW_DISCONNECT_CHANNEL as S,
         };
-        let pool = || buzz_pubsub::redis_connection("redis://127.0.0.1:6379").expect("lazy pool");
+        let db = || {
+            let pool = sqlx::PgPool::connect_lazy("postgres://buzz:buzz_dev@127.0.0.1:5432/buzz")
+                .expect("lazy pool");
+            buzz_db::Db::from_pool(pool)
+        };
         for (mode, bridge, channels) in [
             (NipFiMode::Enforce, false, &[E][..]),
             (NipFiMode::Enforce, true, &[E, S][..]),
@@ -4925,7 +4946,7 @@ mod route_integration_tests {
                 "{mode:?} {bridge}"
             );
             assert_eq!(
-                restore_sources(pool(), mode, bridge).len(),
+                restore_sources(db(), mode, bridge).len(),
                 channels.len(),
                 "{mode:?} {bridge}"
             );
@@ -5065,150 +5086,121 @@ mod route_integration_tests {
         .await;
     }
 
-    mod external_infra_redis {
+    mod store_postgres_tests {
         use super::*;
+        use buzz_auth::{CommandClaim, DenyEntry, DenyScope, LoadDeniesError};
+        use buzz_db::NipFiDisconnectMode;
 
-        /// A store on its own connection under `namespace`: pods built with
-        /// the same namespace share one store; other cases never share its
-        /// capacity.
-        fn redis_guard_in(namespace: &str) -> Arc<dyn buzz_auth::CommandReplayGuard> {
-            let url = std::env::var("BUZZ_TEST_REDIS_URL")
+        fn test_db_url() -> String {
+            crate::test_support::database_url()
+        }
+
+        fn test_redis_url() -> String {
+            std::env::var("BUZZ_TEST_REDIS_URL")
                 .or_else(|_| std::env::var("REDIS_URL"))
-                .unwrap_or_else(|_| "redis://127.0.0.1:6379".into());
-            let pool = buzz_pubsub::redis_connection(&url).expect("redis pool");
-            Arc::new(buzz_pubsub::RedisCommandReplayGuard::namespaced(
-                pool, namespace,
-            ))
+                .unwrap_or_else(|_| "redis://127.0.0.1:6379".into())
         }
 
-        fn test_namespace() -> String {
-            format!("buzz:test:nip-fi:{}", uuid::Uuid::new_v4())
+        /// Ephemeral migrated Postgres database private to one test case so
+        /// parallel tests never collide on per-issuer capacity or shared DB
+        /// migration state.
+        struct TestScratchDb {
+            admin_url: String,
+            db_name: String,
+            db_url: String,
+            db: buzz_db::Db,
         }
 
-        /// A store private to one case.
-        fn redis_guard() -> Arc<dyn buzz_auth::CommandReplayGuard> {
-            redis_guard_in(&test_namespace())
+        impl TestScratchDb {
+            async fn migrated() -> Self {
+                let admin_url = test_db_url();
+                let mut parsed = url::Url::parse(&admin_url).expect("parse database url");
+                let db_name = format!("buzz_nip_fi_{}", uuid::Uuid::new_v4().simple());
+                let admin_pool = sqlx::PgPool::connect(&admin_url)
+                    .await
+                    .expect("connect admin postgres");
+                sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE DATABASE {db_name}")))
+                    .execute(&admin_pool)
+                    .await
+                    .expect("create scratch db");
+                admin_pool.close().await;
+                parsed.set_path(&format!("/{db_name}"));
+                let db_url = parsed.to_string();
+                let pool = sqlx::PgPool::connect(&db_url)
+                    .await
+                    .expect("connect scratch postgres");
+                let db = buzz_db::Db::from_pool(pool);
+                db.migrate().await.expect("migrate scratch postgres");
+                Self {
+                    admin_url,
+                    db_name,
+                    db_url,
+                    db,
+                }
+            }
         }
 
-        async fn pod_in(mode: NipFiMode) -> Arc<AppState> {
+        impl Drop for TestScratchDb {
+            fn drop(&mut self) {
+                let admin_url = self.admin_url.clone();
+                let db_name = self.db_name.clone();
+                std::thread::spawn(move || {
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .expect("cleanup runtime");
+                    rt.block_on(async move {
+                        if let Ok(pool) = sqlx::PgPool::connect(&admin_url).await {
+                            let _ = sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+                                "DROP DATABASE IF EXISTS {db_name} WITH (FORCE)"
+                            )))
+                            .execute(&pool)
+                            .await;
+                            pool.close().await;
+                        }
+                    });
+                });
+            }
+        }
+
+        async fn migrated_db() -> TestScratchDb {
+            TestScratchDb::migrated().await
+        }
+
+        fn unique_issuer() -> String {
+            format!("https://idp-{}.example", uuid::Uuid::new_v4())
+        }
+
+        fn pg_guard(
+            db: buzz_db::Db,
+            mode: NipFiDisconnectMode,
+        ) -> Arc<dyn buzz_auth::CommandReplayGuard> {
+            match mode {
+                NipFiDisconnectMode::Enforce => Arc::new(
+                    crate::nip_fi_store::PostgresCommandReplayGuard::new(db, 3600),
+                ),
+                NipFiDisconnectMode::Shadow => Arc::new(
+                    crate::nip_fi_store::PostgresCommandReplayGuard::shadow(db, 3600),
+                ),
+            }
+        }
+
+        async fn pod_in(scratch: &TestScratchDb, mode: NipFiMode) -> Arc<AppState> {
+            let db = &scratch.db;
             let mut config = crate::config::Config::for_test();
+            config.database_url = scratch.db_url.clone();
+            config.redis_url = test_redis_url();
             config.nip_fi.mode = mode;
+            config.nip_fi.max_connection_lifetime_secs = 3600;
             config.nip_fi.registry.insert(test_issuer_policy());
             let mut state = build_test_app_state(1000, config).await;
-            state.nip_fi_command_replay =
-                command_replay_guard(state.redis_pool.clone(), state.config.nip_fi.mode);
-            Arc::new(state)
-        }
-
-        /// Shadow startup goes through the same `AppState::new` as production:
-        /// it builds the assertion verifier, installs a command verifier on
-        /// the shared key source, and claims commands under the shadow replay
-        /// prefix, leaving the enforce claim for an enforce pod.
-        #[tokio::test]
-        #[ignore = "requires Redis"]
-        async fn app_state_new_in_shadow_builds_verifiers_and_shadow_replay_guard() {
-            use crate::nip_fi_config::NipFiRelayConfig;
-            use buzz_auth::CommandReplayGuard as _;
-
-            let mut config = crate::config::Config::for_test();
-            config.redis_url = std::env::var("BUZZ_TEST_REDIS_URL")
-                .or_else(|_| std::env::var("REDIS_URL"))
-                .unwrap_or_else(|_| "redis://127.0.0.1:6379".into());
-            let mut registry = IssuerRegistry::new();
-            registry.insert(test_issuer_policy());
-            let command_configs = vec![(
-                TEST_ISS.to_owned(),
-                CommandIssuerEnvConfig {
-                    maximum_command_age_seconds: Some(30),
-                    authorized_principals: Some(vec![TEST_SUB.to_owned()]),
-                    deny_set_capacity: Some(100),
-                },
-            )];
-            config.nip_fi = NipFiRelayConfig {
-                enforce_percent: 0,
-                profile_policies: Vec::new(),
-                accept_shadow_disconnects: false,
-                source: Default::default(),
-                mode: NipFiMode::Shadow,
-                registry: registry.clone(),
-                jwks_configs: vec![test_jwks_config()],
-                command_configs: command_configs.clone(),
-                max_connection_lifetime_secs: 3600,
-                communities: crate::nip_fi_core::test_support::any_host(TEST_AUD),
-            };
-            let pool = sqlx::PgPool::connect_lazy(&config.database_url).unwrap();
-            let db = buzz_db::Db::from_pool(pool.clone());
-            let redis_pool = buzz_pubsub::redis_connection(&config.redis_url).unwrap();
-            let pubsub = Arc::new(
-                buzz_pubsub::PubSubManager::new(&config.redis_url, redis_pool.clone())
-                    .await
-                    .unwrap(),
-            );
-            let (mut state, _) = crate::state::AppState::new(
-                config.clone(),
+            state.db = db.clone();
+            state.nip_fi_command_replay = command_replay_guard(
                 db.clone(),
-                redis_pool.clone(),
-                buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone())),
-                pubsub,
-                buzz_auth::AuthService::new(config.auth.clone()),
-                buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool)),
-                Arc::new(buzz_workflow::WorkflowEngine::new(
-                    db,
-                    buzz_workflow::WorkflowConfig::default(),
-                )),
-                nostr::Keys::generate(),
-                buzz_media::MediaStorage::new(&config.media).unwrap(),
+                state.config.nip_fi.mode,
+                state.config.nip_fi.max_connection_lifetime_secs,
             );
-            assert!(
-                state.nip_fi_verifier.is_some(),
-                "shadow must build the verifier"
-            );
-            let source = state.nip_fi_jwks_source.clone().expect("shared key source");
-            super::super::install_nip_fi_command_components(
-                &mut state.nip_fi_deny_map,
-                &mut state.nip_fi_command_verifier,
-                NipFiMode::Shadow,
-                &registry,
-                Arc::clone(&source),
-                &command_configs,
-            )
-            .expect("shadow installs the command verifier");
-            source.seed_snapshot_for_test(TEST_ISS, test_jwks()).await;
-            let target = nostr::Keys::generate().public_key();
-            let command = mint_token(&target.to_hex(), 300, serde_json::json!({}));
-            let verifier = state.nip_fi_command_verifier.as_ref().unwrap();
-            let verified =
-                verifier.verify_at(&command, "POST", TEST_PATH, &target, chrono::Utc::now());
-            assert!(verified.is_ok(), "shadow verifies commands: {verified:?}");
-
-            let jti = uuid::Uuid::new_v4().to_string();
-            let claim = buzz_auth::CommandClaim {
-                issuer: TEST_ISS,
-                jti: &jti,
-                ttl_secs: 60,
-                target: &target,
-                until: chrono::Utc::now() + chrono::Duration::seconds(60),
-                scope: buzz_auth::DenyScope::WholeKey,
-                capacity: 100,
-                now: chrono::Utc::now(),
-            };
-            use buzz_auth::ClaimOutcome::{Claimed, Replay};
-            assert_eq!(
-                state.nip_fi_command_replay.try_claim(claim).await.unwrap(),
-                Claimed
-            );
-            let shadow = buzz_pubsub::RedisCommandReplayGuard::shadow(redis_pool.clone());
-            let enforce = buzz_pubsub::RedisCommandReplayGuard::new(redis_pool);
-            assert_eq!(
-                shadow.try_claim(claim).await.unwrap(),
-                Replay,
-                "claim is shadow-prefixed"
-            );
-            assert_eq!(
-                enforce.try_claim(claim).await.unwrap(),
-                Claimed,
-                "enforce claim untouched"
-            );
+            Arc::new(state)
         }
 
         fn claim<'a>(
@@ -5216,1076 +5208,327 @@ mod route_integration_tests {
             jti: &'a str,
             target: &'a nostr::PublicKey,
             until: chrono::DateTime<chrono::Utc>,
+            scope: DenyScope,
             capacity: usize,
-        ) -> buzz_auth::CommandClaim<'a> {
-            buzz_auth::CommandClaim {
+            now: chrono::DateTime<chrono::Utc>,
+        ) -> CommandClaim<'a> {
+            CommandClaim {
                 issuer,
                 jti,
-                ttl_secs: 60,
-                target,
-                until,
-                scope: buzz_auth::DenyScope::WholeKey,
-                capacity,
-                now: chrono::Utc::now(),
-            }
-        }
-
-        /// An expired entry frees its slot, and a shorter later command never
-        /// lowers the index score, so a later prune keeps the longer deny.
-        #[tokio::test]
-        #[ignore = "requires Redis"]
-        async fn redis_store_prunes_expired_entries_and_never_lowers_a_score() {
-            use buzz_auth::ClaimOutcome::Claimed;
-            let store = redis_guard();
-            let issuer = format!("https://{}.example", uuid::Uuid::new_v4());
-            let keys: Vec<_> = (0..3)
-                .map(|_| nostr::Keys::generate().public_key())
-                .collect();
-            let (a, b, c) = (&keys[0], &keys[1], &keys[2]);
-            // Redis judges expiry on its own clock, so entries expire for real.
-            let t = chrono::Utc::now();
-            let s = chrono::Duration::seconds;
-            let ms = chrono::Duration::milliseconds;
-            let at = |jti: &'static str, target, until, capacity, now| buzz_auth::CommandClaim {
-                issuer: &issuer,
-                jti,
-                ttl_secs: 60,
-                target,
-                until,
-                scope: buzz_auth::DenyScope::WholeKey,
-                capacity,
-                now,
-            };
-            assert_eq!(
-                store
-                    .try_claim(at("p1", a, t + ms(300), 1, t))
-                    .await
-                    .unwrap(),
-                Claimed
-            );
-            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-            assert_eq!(
-                store
-                    .try_claim(at("p2", b, t + s(120), 1, t + s(2)))
-                    .await
-                    .unwrap(),
-                Claimed,
-                "an expired entry frees its slot"
-            );
-            assert_eq!(
-                store
-                    .try_claim(at("p3", b, t + s(1), 2, t + s(2)))
-                    .await
-                    .unwrap(),
-                Claimed
-            );
-            // A later accept prunes entries whose score is below its now.
-            tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
-            assert_eq!(
-                store
-                    .try_claim(at("p4", c, t + s(90), 2, t + s(2)))
-                    .await
-                    .unwrap(),
-                Claimed
-            );
-            let mut loaded = store.load_denies(&issuer, t + s(2)).await.unwrap();
-            loaded.sort_by_key(|(k, _)| k.to_hex());
-            let w = buzz_auth::DenyEntry::whole_key;
-            let mut expected = vec![(*b, w(t + s(120))), (*c, w(t + s(90)))];
-            expected.sort_by_key(|(k, _)| k.to_hex());
-            assert_eq!(loaded, expected, "the longer deny for b survives the prune");
-        }
-
-        /// A deny record restore cannot read fails the load, so the restore
-        /// fails and admission stays closed rather than dropping it.
-        #[tokio::test]
-        #[ignore = "requires Redis"]
-        async fn redis_store_load_fails_on_unreadable_record() {
-            let url = std::env::var("BUZZ_TEST_REDIS_URL")
-                .or_else(|_| std::env::var("REDIS_URL"))
-                .unwrap_or_else(|_| "redis://127.0.0.1:6379".into());
-            let mut conn = buzz_pubsub::redis_connection(&url).expect("redis pool");
-            let key = || nostr::Keys::generate().public_key().to_hex();
-            let exact = |t: chrono::DateTime<chrono::Utc>| {
-                format!("{}:{}", t.timestamp(), t.timestamp_subsec_nanos())
-            };
-            let now = chrono::Utc::now();
-            let live = (key(), exact(now + chrono::Duration::seconds(120)));
-            let expired = (key(), exact(now - chrono::Duration::seconds(1)));
-            let bytes = |(k, v): (String, String)| (k.into_bytes(), v.into_bytes());
-            let cases = [
-                ("valid and expired", None, true),
-                (
-                    "invalid key",
-                    Some(bytes(("not-a-key".to_owned(), live.1.clone()))),
-                    false,
-                ),
-                (
-                    "invalid until",
-                    Some(bytes((key(), "garbage".to_owned()))),
-                    false,
-                ),
-                (
-                    "until with extra field",
-                    Some(bytes((key(), format!("{}:x", live.1)))),
-                    false,
-                ),
-                (
-                    "until not UTF-8",
-                    Some((key().into_bytes(), vec![0xff, b':', b'0'])),
-                    false,
-                ),
-                (
-                    "key not UTF-8",
-                    Some((vec![0xff; 64], live.1.clone().into_bytes())),
-                    false,
-                ),
-            ];
-            for (case, extra, ok) in cases {
-                let namespace = test_namespace();
-                let store = redis_guard_in(&namespace);
-                let issuer = format!("https://{}.example", uuid::Uuid::new_v4());
-                let (_, hash) = buzz_pubsub::nip_fi_command_replay::deny_store_keys(
-                    &format!("{namespace}:deny"),
-                    &issuer,
-                );
-                // Written first; HGETALL doesn't promise to return it first.
-                let mut fields: Vec<_> = extra.into_iter().collect();
-                fields.extend([bytes(live.clone()), bytes(expired.clone())]);
-                // One transaction, so the fixture always expires.
-                let _: () = redis::pipe()
-                    .atomic()
-                    .cmd("HSET")
-                    .arg(&hash)
-                    .arg(&fields)
-                    .ignore()
-                    .cmd("EXPIRE")
-                    .arg(&hash)
-                    .arg(60)
-                    .ignore()
-                    .query_async(&mut conn)
-                    .await
-                    .unwrap();
-                let loaded = match store.load_denies(&issuer, now).await {
-                    Ok(loaded) => {
-                        assert!(ok, "{case}: an unreadable record must fail the load");
-                        loaded
-                    }
-                    Err(buzz_auth::LoadDeniesError::Unreadable { readable, .. }) => {
-                        assert!(!ok, "{case}: a readable hash must load");
-                        readable
-                    }
-                    Err(e) => panic!("{case}: an unreadable record is not a store error: {e}"),
-                };
-                let keys: Vec<_> = loaded.into_iter().map(|(k, _)| k.to_hex()).collect();
-                assert_eq!(
-                    keys,
-                    vec![live.0.clone()],
-                    "{case}: every readable active record still loads"
-                );
-            }
-        }
-
-        /// One bad record does not hide the issuer's good ones: restore
-        /// applies the good record and closes its sessions, leaves unrelated
-        /// sessions open, and still fails as `unreadable`, so admission stays
-        /// closed until the bad record is removed and a retry restores.
-        #[tokio::test]
-        #[ignore = "requires Redis"]
-        async fn redis_restore_applies_readable_records_past_a_bad_one() {
-            let url = std::env::var("BUZZ_TEST_REDIS_URL")
-                .or_else(|_| std::env::var("REDIS_URL"))
-                .unwrap_or_else(|_| "redis://127.0.0.1:6379".into());
-            let mut conn = buzz_pubsub::redis_connection(&url).expect("redis pool");
-            let namespace = test_namespace();
-            let store = redis_guard_in(&namespace);
-            let (revoked, bystander) = (
-                nostr::Keys::generate().public_key(),
-                nostr::Keys::generate().public_key(),
-            );
-            let now = chrono::Utc::now();
-            let outcome = store
-                .try_claim(buzz_auth::CommandClaim {
-                    issuer: TEST_ISS,
-                    jti: "good",
-                    ttl_secs: 60,
-                    target: &revoked,
-                    until: now + chrono::Duration::seconds(120),
-                    scope: buzz_auth::DenyScope::WholeKey,
-                    capacity: 10,
-                    now,
-                })
-                .await
-                .unwrap();
-            assert_eq!(outcome, buzz_auth::ClaimOutcome::Claimed);
-            let (_, hash) = buzz_pubsub::nip_fi_command_replay::deny_store_keys(
-                &format!("{namespace}:deny"),
-                TEST_ISS,
-            );
-            let _: () = redis::cmd("HSET")
-                .arg(&hash)
-                .arg("not-a-key")
-                .arg("1:0")
-                .query_async(&mut conn)
-                .await
-                .unwrap();
-
-            let pod = store_pod(10, Arc::clone(&store)).await;
-            let deny_map = pod.nip_fi_deny_map.as_deref().unwrap();
-            let revoked_session = IssuerSessions::register(&pod, TEST_ISS, &revoked);
-            let bystander_session = IssuerSessions::register(&pod, TEST_ISS, &bystander);
-            let generation = deny_map.begin_restore();
-            assert_eq!(
-                restore_nip_fi_denies(&pod, &[Arc::clone(&store)]).await,
-                Err("unreadable")
-            );
-            revoked_session.assert_closed("good record past a bad one");
-            bystander_session.assert_open("unrelated key");
-            assert_eq!(
-                deny_map.deny_status(TEST_ISS, &bystander, chrono::Utc::now(), chrono::Utc::now()),
-                buzz_auth::DenyStatus::Unavailable,
-                "admission stays closed while a record is unreadable"
-            );
-
-            // The runbook's repair; the same generation's retry then reopens.
-            let _: () = redis::cmd("HDEL")
-                .arg(&hash)
-                .arg("not-a-key")
-                .query_async(&mut conn)
-                .await
-                .unwrap();
-            assert_eq!(restore_nip_fi_denies(&pod, &[store]).await, Ok(()));
-            assert!(deny_map.finish_restore(generation));
-            assert!(!is_denied(&pod, &bystander), "reopened after the repair");
-            assert!(is_denied(&pod, &revoked), "the good record still denies");
-        }
-
-        /// Past a bad record, restore applies a readable deny at its cutoff,
-        /// not as the whole key, and admission stays fenced.
-        #[tokio::test]
-        #[ignore = "requires Redis"]
-        async fn redis_partial_restore_keeps_a_readable_cutoff() {
-            let url = std::env::var("BUZZ_TEST_REDIS_URL")
-                .or_else(|_| std::env::var("REDIS_URL"))
-                .unwrap_or_else(|_| "redis://127.0.0.1:6379".into());
-            let mut conn = buzz_pubsub::redis_connection(&url).expect("redis pool");
-            let namespace = test_namespace();
-            let store = redis_guard_in(&namespace);
-            let (revoked, bystander) = (
-                nostr::Keys::generate().public_key(),
-                nostr::Keys::generate().public_key(),
-            );
-            let now = chrono::Utc::now();
-            let c = now.timestamp();
-            let outcome = store
-                .try_claim(buzz_auth::CommandClaim {
-                    issuer: TEST_ISS,
-                    jti: "good",
-                    ttl_secs: 60,
-                    target: &revoked,
-                    until: now + chrono::Duration::seconds(120),
-                    scope: buzz_auth::DenyScope::IssuedThrough(c),
-                    capacity: 10,
-                    now,
-                })
-                .await
-                .unwrap();
-            assert_eq!(outcome, buzz_auth::ClaimOutcome::Claimed);
-            let (_, hash) = buzz_pubsub::nip_fi_command_replay::deny_store_keys(
-                &format!("{namespace}:deny"),
-                TEST_ISS,
-            );
-            let _: () = redis::cmd("HSET")
-                .arg(&hash)
-                .arg("not-a-key")
-                .arg("1:0")
-                .query_async(&mut conn)
-                .await
-                .unwrap();
-
-            let pod = store_pod(10, Arc::clone(&store)).await;
-            let deny_map = pod.nip_fi_deny_map.as_deref().unwrap();
-            let at = |secs| chrono::DateTime::from_timestamp(secs, 0).unwrap();
-            let after = at(c) + chrono::Duration::seconds(1);
-            let old = IssuerSessions::register_issued(&pod, TEST_ISS, &revoked, at(c));
-            let fresh = IssuerSessions::register_issued(&pod, TEST_ISS, &revoked, after);
-            deny_map.begin_restore();
-            assert_eq!(
-                restore_nip_fi_denies(&pod, &[store]).await,
-                Err("unreadable")
-            );
-            assert!(
-                !deny_map.is_restored(),
-                "a partial load leaves it restoring"
-            );
-            old.assert_closed("issued at the cutoff");
-            fresh.assert_open("the readable deny is scoped to its cutoff, not the whole key");
-            assert_eq!(
-                deny_map.deny_status(TEST_ISS, &bystander, after, chrono::Utc::now()),
-                buzz_auth::DenyStatus::Unavailable,
-                "admission stays fenced while a record is unreadable"
-            );
-        }
-
-        /// The deny-store writer and reader before cutoffs, from #9860's
-        /// `02627cce` (the script verbatim, the reader with its logging
-        /// dropped and errors as text): the code a rolled-back or
-        /// not-yet-upgraded pod runs.
-        mod pre_cutoff {
-            use chrono::{DateTime, Utc};
-            use nostr::PublicKey;
-
-            pub const ACCEPT_SCRIPT: &str = r"
-if redis.call('EXISTS', KEYS[1]) == 1 then return 'replay' end
-local active = ARGV[8] == '1'
-if active then
-  local expired = redis.call('ZRANGEBYSCORE', KEYS[2], '-inf', '(' .. ARGV[7])
-  for _, member in ipairs(expired) do
-    redis.call('HDEL', KEYS[3], member)
-    redis.call('HDEL', KEYS[4], member)
-  end
-  redis.call('ZREMRANGEBYSCORE', KEYS[2], '-inf', '(' .. ARGV[7])
-  if not redis.call('ZSCORE', KEYS[2], ARGV[2])
-     and redis.call('ZCARD', KEYS[2]) >= tonumber(ARGV[6]) then
-    return 'full'
-  end
-end
-redis.call('SET', KEYS[1], '1', 'EX', ARGV[1])
-if active then
-  redis.call('ZADD', KEYS[2], 'GT', ARGV[3], ARGV[2])
-  local cur = redis.call('HGET', KEYS[3], ARGV[2])
-  local keep = false
-  if cur then
-    local s, n = string.match(cur, '^(%-?%d+):(%d+)$')
-    s, n = tonumber(s), tonumber(n)
-    local ns, nn = tonumber(ARGV[4]), tonumber(ARGV[5])
-    keep = s > ns or (s == ns and n >= nn)
-  end
-  if not keep then redis.call('HSET', KEYS[3], ARGV[2], ARGV[4] .. ':' .. ARGV[5]) end
-  redis.call('HDEL', KEYS[4], ARGV[2])
-  local top = redis.call('ZRANGE', KEYS[2], -1, -1, 'WITHSCORES')
-  redis.call('PEXPIREAT', KEYS[2], top[2])
-  redis.call('PEXPIREAT', KEYS[3], top[2])
-  redis.call('PEXPIREAT', KEYS[4], top[2])
-end
-return 'claimed'
-";
-
-            /// Writes a whole-key deny as the old writer's `try_claim` did.
-            pub async fn accept(
-                conn: &mut buzz_pubsub::RedisConnection,
-                prefix: &str,
-                issuer: &str,
-                jti: &str,
-                target: &PublicKey,
-                until: DateTime<Utc>,
-                now: DateTime<Utc>,
-            ) -> String {
-                let (index, exact) =
-                    buzz_pubsub::nip_fi_command_replay::deny_store_keys(prefix, issuer);
-                let ceil_ms = until.timestamp_millis()
-                    + i64::from(!until.timestamp_subsec_nanos().is_multiple_of(1_000_000));
-                redis::Script::new(ACCEPT_SCRIPT)
-                    .key(format!("{prefix}:claim:{issuer}:{jti}"))
-                    .key(index)
-                    .key(exact)
-                    .key(buzz_pubsub::nip_fi_command_replay::revoke_through_key(
-                        prefix, issuer,
-                    ))
-                    .arg(60)
-                    .arg(target.to_hex())
-                    .arg(ceil_ms)
-                    .arg(until.timestamp())
-                    .arg(until.timestamp_subsec_nanos())
-                    .arg(10)
-                    .arg(now.timestamp_millis())
-                    .arg(u8::from(until > now))
-                    .invoke_async(conn)
-                    .await
-                    .unwrap()
-            }
-
-            /// The old `load_denies` body: the exact-`until` hash only, applying
-            /// every record past a bad one but still failing.
-            pub async fn load_denies(
-                conn: &mut buzz_pubsub::RedisConnection,
-                exact: String,
-                now: DateTime<Utc>,
-            ) -> Result<Vec<(PublicKey, DateTime<Utc>)>, String> {
-                let entries: Vec<(Vec<u8>, Vec<u8>)> = redis::cmd("HGETALL")
-                    .arg(exact)
-                    .query_async(conn)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                let mut denies = Vec::with_capacity(entries.len());
-                let mut bad = None;
-                for (key, until) in entries {
-                    match decode(key, until) {
-                        Ok((key, until)) if until > now => denies.push((key, until)),
-                        Ok(_) => {}
-                        Err(record) => {
-                            bad.get_or_insert(record);
-                        }
-                    }
-                }
-                match bad {
-                    None => Ok(denies),
-                    Some(record) => Err(record),
-                }
-            }
-
-            fn decode(key: Vec<u8>, until: Vec<u8>) -> Result<(PublicKey, DateTime<Utc>), String> {
-                let (Ok(key), Ok(until)) = (String::from_utf8(key), String::from_utf8(until))
-                else {
-                    return Err("deny record that is not UTF-8".into());
-                };
-                let key = PublicKey::from_hex(&key).map_err(|_| format!("deny key {key}"))?;
-                let until =
-                    parse_until(&until).ok_or_else(|| format!("deny until {until} for {key}"))?;
-                Ok((key, until))
-            }
-
-            fn parse_until(value: &str) -> Option<DateTime<Utc>> {
-                let (secs, nanos) = value.split_once(':')?;
-                DateTime::from_timestamp(secs.parse().ok()?, nanos.parse().ok()?)
-            }
-        }
-
-        /// A cutoff a command stores in Redis survives a restart as a cutoff:
-        /// a restored pod refuses an assertion issued at C and admits one
-        /// issued after it, while the exact-`until` hash alone (the whole of
-        /// an older relay's reader) still decodes and reads it as a whole-key
-        /// deny.
-        #[tokio::test]
-        #[ignore = "requires Redis"]
-        async fn redis_cutoff_survives_restore_and_old_reader_sees_whole_key() {
-            let url = std::env::var("BUZZ_TEST_REDIS_URL")
-                .or_else(|_| std::env::var("REDIS_URL"))
-                .unwrap_or_else(|_| "redis://127.0.0.1:6379".into());
-            let mut conn = buzz_pubsub::redis_connection(&url).expect("redis pool");
-            let namespace = test_namespace();
-            let store = redis_guard_in(&namespace);
-            let key = nostr::Keys::generate().public_key();
-            let now = chrono::Utc::now();
-            let until = now + chrono::Duration::seconds(120);
-            let c = now.timestamp();
-            let outcome = store
-                .try_claim(buzz_auth::CommandClaim {
-                    issuer: TEST_ISS,
-                    jti: "cutoff",
-                    ttl_secs: 60,
-                    target: &key,
-                    until,
-                    scope: buzz_auth::DenyScope::IssuedThrough(c),
-                    capacity: 10,
-                    now,
-                })
-                .await
-                .unwrap();
-            assert_eq!(outcome, buzz_auth::ClaimOutcome::Claimed);
-
-            let pod = store_pod(10, Arc::clone(&store)).await;
-            let deny_map = pod.nip_fi_deny_map.as_deref().unwrap();
-            let generation = deny_map.begin_restore();
-            assert_eq!(restore_nip_fi_denies(&pod, &[store]).await, Ok(()));
-            assert!(deny_map.finish_restore(generation));
-            let at = |secs| chrono::DateTime::from_timestamp(secs, 0).unwrap();
-            let fraction = at(c) + chrono::Duration::milliseconds(500);
-            assert!(deny_map.denies(TEST_ISS, &key, at(c), chrono::Utc::now()));
-            assert!(
-                !deny_map.denies(TEST_ISS, &key, fraction, chrono::Utc::now()),
-                "restored as a cutoff, not a whole-key deny"
-            );
-
-            let (_, exact) = buzz_pubsub::nip_fi_command_replay::deny_store_keys(
-                &format!("{namespace}:deny"),
-                TEST_ISS,
-            );
-            let old = pre_cutoff::load_denies(&mut conn, exact, now)
-                .await
-                .expect("the old reader decodes new data");
-            assert_eq!(old, vec![(key, until)], "read as a whole-key deny");
-        }
-
-        /// The Redis merge matches [`buzz_auth::DenyEntry::merge`] in both
-        /// write orders: a whole key beats a cutoff, two cutoffs keep the
-        /// later C even under a shorter `until`, and an expired entry
-        /// contributes no scope.
-        #[tokio::test]
-        #[ignore = "requires Redis"]
-        async fn redis_scope_merge_matches_the_deny_map() {
-            use buzz_auth::{DenyEntry, DenyScope};
-            let s = chrono::Duration::seconds;
-            let cut = DenyScope::IssuedThrough;
-            let whole = DenyScope::WholeKey;
-            // (first, second, milliseconds between the writes)
-            let cases = [
-                ((s(60), cut(10)), (s(60), whole), 0, "whole over cutoff"),
-                ((s(60), whole), (s(60), cut(10)), 0, "cutoff over whole"),
-                (
-                    (s(60), cut(10)),
-                    (s(30), cut(20)),
-                    0,
-                    "shorter later cutoff",
-                ),
-                (
-                    (s(60), cut(20)),
-                    (s(90), cut(10)),
-                    0,
-                    "longer earlier cutoff",
-                ),
-                (
-                    (chrono::Duration::milliseconds(300), whole),
-                    (s(60), cut(10)),
-                    400,
-                    "expired whole key",
-                ),
-            ];
-            for ((d1, s1), (d2, s2), wait, case) in cases {
-                let store = redis_guard();
-                let key = nostr::Keys::generate().public_key();
-                let t = chrono::Utc::now();
-                let claim = |jti, until, scope| buzz_auth::CommandClaim {
-                    issuer: TEST_ISS,
-                    jti,
-                    ttl_secs: 60,
-                    target: &key,
-                    until,
-                    scope,
-                    capacity: 10,
-                    now: t,
-                };
-                let first = DenyEntry {
-                    until: t + d1,
-                    scope: s1,
-                };
-                let second = DenyEntry {
-                    until: t + d2,
-                    scope: s2,
-                };
-                store.try_claim(claim("a", first.until, s1)).await.unwrap();
-                tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
-                store.try_claim(claim("b", second.until, s2)).await.unwrap();
-                let now = chrono::Utc::now();
-                let expected = DenyEntry::merge(Some(first), second, now);
-                let loaded = store.load_denies(TEST_ISS, now).await.unwrap();
-                assert_eq!(loaded, vec![(key, expected)], "{case}");
-            }
-        }
-
-        /// A pod that predates cutoffs writes over a cutoff with an equal or
-        /// shorter `until`, and a fresh upgraded pod restores what it wrote as a whole-key deny.
-        #[tokio::test]
-        #[ignore = "requires Redis"]
-        async fn redis_pre_cutoff_writer_then_fresh_restore_is_whole_key() {
-            let url = std::env::var("BUZZ_TEST_REDIS_URL")
-                .or_else(|_| std::env::var("REDIS_URL"))
-                .unwrap_or_else(|_| "redis://127.0.0.1:6379".into());
-            let mut conn = buzz_pubsub::redis_connection(&url).expect("redis pool");
-            let namespace = test_namespace();
-            let prefix = format!("{namespace}:deny");
-            let store = redis_guard_in(&namespace);
-            let [equal, shorter, fresh] =
-                std::array::from_fn(|_| nostr::Keys::generate().public_key());
-            let now = chrono::Utc::now();
-            let until = now + chrono::Duration::seconds(120);
-            let c = now.timestamp();
-            for (jti, target) in [("cutoff-a", &equal), ("cutoff-b", &shorter)] {
-                let outcome = store
-                    .try_claim(buzz_auth::CommandClaim {
-                        issuer: TEST_ISS,
-                        jti,
-                        ttl_secs: 60,
-                        target,
-                        until,
-                        scope: buzz_auth::DenyScope::IssuedThrough(c),
-                        capacity: 10,
-                        now,
-                    })
-                    .await
-                    .unwrap();
-                assert_eq!(outcome, buzz_auth::ClaimOutcome::Claimed);
-            }
-            let short = until - chrono::Duration::seconds(60);
-            for (jti, target, old_until) in [
-                ("old-a", &equal, until),
-                ("old-b", &shorter, short),
-                ("old-c", &fresh, until),
-            ] {
-                let reply =
-                    pre_cutoff::accept(&mut conn, &prefix, TEST_ISS, jti, target, old_until, now)
-                        .await;
-                assert_eq!(reply, "claimed");
-            }
-
-            let pod = store_pod(10, Arc::clone(&store)).await;
-            let deny_map = pod.nip_fi_deny_map.as_deref().unwrap();
-            let generation = deny_map.begin_restore();
-            assert_eq!(restore_nip_fi_denies(&pod, &[store]).await, Ok(()));
-            assert!(deny_map.finish_restore(generation));
-            let after =
-                chrono::DateTime::from_timestamp(c, 0).unwrap() + chrono::Duration::seconds(1);
-            for key in [equal, shorter, fresh] {
-                assert!(
-                    deny_map.denies(TEST_ISS, &key, after, chrono::Utc::now()),
-                    "the old writer's full revoke, equal or shorter, restores as the whole key"
-                );
-            }
-        }
-
-        /// Expiry is judged by Redis as the script runs, not by the clock the
-        /// command was authenticated under: a full revoke whose `until` passes
-        /// before its write changes nothing, and a stored full revoke that
-        /// expired meanwhile no longer overrides a cutoff.
-        #[tokio::test]
-        #[ignore = "requires Redis"]
-        async fn redis_accept_judges_expiry_at_the_write() {
-            use buzz_auth::{DenyEntry, DenyScope};
-            let store = redis_guard();
-            let (key, other) = (
-                nostr::Keys::generate().public_key(),
-                nostr::Keys::generate().public_key(),
-            );
-            let authenticated = chrono::Utc::now();
-            let ms = chrono::Duration::milliseconds;
-            let claim = |jti, target, until, scope| buzz_auth::CommandClaim {
-                issuer: TEST_ISS,
-                jti,
-                ttl_secs: 60,
+                ttl_secs: 300,
                 target,
                 until,
                 scope,
-                capacity: 10,
-                now: authenticated,
-            };
-            let until = authenticated + chrono::Duration::seconds(60);
-            let cut = DenyScope::IssuedThrough(10);
-            let lapsing = authenticated + ms(300);
-            store
-                .try_claim(claim("cutoff", &key, until, cut))
-                .await
-                .unwrap();
-            store
-                .try_claim(claim("lapsing", &other, lapsing, DenyScope::WholeKey))
-                .await
-                .unwrap();
-            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-            store
-                .try_claim(claim("lapsed", &key, lapsing, DenyScope::WholeKey))
-                .await
-                .unwrap();
-            store
-                .try_claim(claim("over", &other, until, cut))
-                .await
-                .unwrap();
-            let mut loaded = store
-                .load_denies(TEST_ISS, chrono::Utc::now())
-                .await
-                .unwrap();
-            loaded.sort_by_key(|(k, _)| k.to_hex());
-            let mut expected = vec![
-                (key, DenyEntry { until, scope: cut }),
-                (other, DenyEntry { until, scope: cut }),
-            ];
-            expected.sort_by_key(|(k, _)| k.to_hex());
-            assert_eq!(
-                loaded, expected,
-                "an expired full revoke neither widens nor overrides a cutoff"
-            );
-        }
-
-        /// A cutoff that doesn't decode, or names no stored deny, fails the
-        /// load as unreadable.
-        #[tokio::test]
-        #[ignore = "requires Redis"]
-        async fn redis_store_load_fails_on_unreadable_cutoff() {
-            let url = std::env::var("BUZZ_TEST_REDIS_URL")
-                .or_else(|_| std::env::var("REDIS_URL"))
-                .unwrap_or_else(|_| "redis://127.0.0.1:6379".into());
-            let mut conn = buzz_pubsub::redis_connection(&url).expect("redis pool");
-            let key = nostr::Keys::generate().public_key();
-            let now = chrono::Utc::now();
-            let until = now + chrono::Duration::seconds(120);
-            for (case, field, cutoff) in [
-                ("not a number", key.to_hex(), "soon".to_owned()),
-                ("out of range", key.to_hex(), i64::MAX.to_string()),
-                (
-                    "no deny",
-                    nostr::Keys::generate().public_key().to_hex(),
-                    "10".to_owned(),
-                ),
-            ] {
-                let namespace = test_namespace();
-                let store = redis_guard_in(&namespace);
-                let prefix = format!("{namespace}:deny");
-                let (_, exact) =
-                    buzz_pubsub::nip_fi_command_replay::deny_store_keys(&prefix, TEST_ISS);
-                let cutoffs =
-                    buzz_pubsub::nip_fi_command_replay::revoke_through_key(&prefix, TEST_ISS);
-                let _: () = redis::pipe()
-                    .atomic()
-                    .cmd("HSET")
-                    .arg(&exact)
-                    .arg(key.to_hex())
-                    .arg(format!(
-                        "{}:{}",
-                        until.timestamp(),
-                        until.timestamp_subsec_nanos()
-                    ))
-                    .ignore()
-                    .cmd("HSET")
-                    .arg(&cutoffs)
-                    .arg(field)
-                    .arg(cutoff)
-                    .ignore()
-                    .cmd("EXPIRE")
-                    .arg(&exact)
-                    .arg(60)
-                    .ignore()
-                    .cmd("EXPIRE")
-                    .arg(&cutoffs)
-                    .arg(60)
-                    .ignore()
-                    .query_async(&mut conn)
-                    .await
-                    .unwrap();
-                assert!(
-                    matches!(
-                        store.load_denies(TEST_ISS, now).await,
-                        Err(buzz_auth::LoadDeniesError::Unreadable { .. })
-                    ),
-                    "{case}"
-                );
-            }
-        }
-
-        /// A full revoke clears any cutoff stored for its target, whether the
-        /// stored `until` grows, stays equal or is kept over a shorter one, and
-        /// pruning an expired target clears its cutoff too.
-        #[tokio::test]
-        #[ignore = "requires Redis"]
-        async fn redis_store_accept_and_prune_clear_revoke_through() {
-            let url = std::env::var("BUZZ_TEST_REDIS_URL")
-                .or_else(|_| std::env::var("REDIS_URL"))
-                .unwrap_or_else(|_| "redis://127.0.0.1:6379".into());
-            let conn = buzz_pubsub::redis_connection(&url).expect("redis pool");
-            let namespace = test_namespace();
-            let store = redis_guard_in(&namespace);
-            let issuer = format!("https://{}.example", uuid::Uuid::new_v4());
-            let cutoffs = buzz_pubsub::nip_fi_command_replay::revoke_through_key(
-                &format!("{namespace}:deny"),
-                &issuer,
-            );
-            let (a, b) = (
-                nostr::Keys::generate().public_key(),
-                nostr::Keys::generate().public_key(),
-            );
-            let t = chrono::Utc::now();
-            let s = chrono::Duration::seconds;
-            let claim = |jti, target, until, now| buzz_auth::CommandClaim {
-                issuer: &issuer,
-                jti,
-                ttl_secs: 60,
-                target,
-                until,
-                scope: buzz_auth::DenyScope::WholeKey,
-                capacity: 10,
+                capacity,
                 now,
-            };
-            let seed = |key: &nostr::PublicKey| {
-                let mut conn = conn.clone();
-                let (cutoffs, field) = (cutoffs.clone(), key.to_hex());
-                async move {
-                    let _: () = redis::pipe()
-                        .atomic()
-                        .cmd("HSET")
-                        .arg(&cutoffs)
-                        .arg(field)
-                        .arg(1)
-                        .ignore()
-                        .cmd("EXPIRE")
-                        .arg(&cutoffs)
-                        .arg(60)
-                        .ignore()
-                        .query_async(&mut conn)
-                        .await
-                        .unwrap();
-                }
-            };
-            let held = |key: &nostr::PublicKey| {
-                let mut conn = conn.clone();
-                let (cutoffs, field) = (cutoffs.clone(), key.to_hex());
-                async move {
-                    let held: bool = redis::cmd("HEXISTS")
-                        .arg(cutoffs)
-                        .arg(field)
-                        .query_async(&mut conn)
-                        .await
-                        .unwrap();
-                    held
-                }
-            };
-            store
-                .try_claim(claim("c0", &a, t + s(60), t))
-                .await
-                .unwrap();
-            for (jti, until, case) in [("c1", t + s(60), "equal"), ("c2", t + s(30), "shorter")] {
-                seed(&a).await;
-                store.try_claim(claim(jti, &a, until, t)).await.unwrap();
-                assert!(!held(&a).await, "{case} until clears the cutoff");
             }
-            // b's entry already expired when the next accept runs, so it is pruned.
-            let (index, exact) = buzz_pubsub::nip_fi_command_replay::deny_store_keys(
-                &format!("{namespace}:deny"),
-                &issuer,
-            );
-            let mut seed_conn = conn.clone();
-            let _: () = redis::pipe()
-                .atomic()
-                .cmd("ZADD")
-                .arg(&index)
-                .arg(1)
-                .arg(b.to_hex())
-                .ignore()
-                .cmd("HSET")
-                .arg(&exact)
-                .arg(b.to_hex())
-                .arg("0:1000000")
-                .ignore()
-                .cmd("HSET")
-                .arg(&cutoffs)
-                .arg(b.to_hex())
-                .arg(1)
-                .ignore()
-                .query_async(&mut seed_conn)
-                .await
-                .unwrap();
-            store
-                .try_claim(claim("c4", &a, t + s(120), t + s(10)))
-                .await
-                .unwrap();
-            assert!(!held(&b).await, "pruning clears the cutoff");
         }
 
-        /// A disconnect over an active deny whose stored cutoff restore would
-        /// reject is refused with nothing written: the claim stays unused and the deny state is
-        /// unchanged.
+        /// PostgresCommandReplayGuard contract: active merge & exact sub-second
+        /// `until` round-trip, unreadable cutoff fails load closed while still
+        /// returning readable records, cross-pod replay denial, forged command
+        /// non-consumption, and deny-set-full retryability.
         #[tokio::test]
-        #[ignore = "requires Redis"]
-        async fn redis_accept_refuses_an_unreadable_stored_cutoff() {
-            /// Index members with scores, then the exact and cutoff hashes.
-            type DenyStoreSnapshot = (
-                Vec<(String, f64)>,
-                Vec<(String, String)>,
-                Vec<(String, String)>,
-            );
-            let url = std::env::var("BUZZ_TEST_REDIS_URL")
-                .or_else(|_| std::env::var("REDIS_URL"))
-                .unwrap_or_else(|_| "redis://127.0.0.1:6379".into());
-            let mut conn = buzz_pubsub::redis_connection(&url).expect("redis pool");
-            let namespace = test_namespace();
-            let prefix = format!("{namespace}:deny");
-            let store = redis_guard_in(&namespace);
-            let issuer = format!("https://{}.example", uuid::Uuid::new_v4());
-            let (index, exact) =
-                buzz_pubsub::nip_fi_command_replay::deny_store_keys(&prefix, &issuer);
-            let cutoffs = buzz_pubsub::nip_fi_command_replay::revoke_through_key(&prefix, &issuer);
+        #[ignore = "requires Postgres"]
+        async fn pg_store_merge_unreadable_replay_and_capacity() {
+            let scratch = migrated_db().await;
+            let db = scratch.db.clone();
+            let guard = pg_guard(db.clone(), NipFiDisconnectMode::Enforce);
             let now = chrono::Utc::now();
-            for (case, bad) in [
-                ("fractional", "12.5"),
-                ("out of range", "9223372036854775807"),
-            ] {
-                let key = nostr::Keys::generate().public_key();
-                let base = buzz_auth::CommandClaim {
-                    issuer: &issuer,
-                    jti: "base",
-                    ttl_secs: 60,
-                    target: &key,
-                    until: now + chrono::Duration::seconds(120),
-                    scope: buzz_auth::DenyScope::IssuedThrough(now.timestamp()),
-                    capacity: 10,
-                    now,
-                };
-                let base_jti = format!("base-{key}");
-                let outcome = store
-                    .try_claim(buzz_auth::CommandClaim {
-                        jti: &base_jti,
-                        ..base
-                    })
+
+            // 1. Active merge preserves max(until) at exact nanos and widens scope
+            // across all ordering combinations:
+            // - shorter later cutoff keeps max(until) and later cutoff
+            // - longer earlier cutoff extends until without narrowing cutoff
+            // - whole-key widens cutoff
+            // - later cutoff never narrows an existing whole-key entry
+            let issuer = unique_issuer();
+            let key = nostr::Keys::generate().public_key();
+            let long_until =
+                chrono::DateTime::from_timestamp(now.timestamp() + 300, 987_654_321).unwrap();
+            let longer_until =
+                chrono::DateTime::from_timestamp(now.timestamp() + 420, 654_321_987).unwrap();
+            let short_until =
+                chrono::DateTime::from_timestamp(now.timestamp() + 120, 111_000_000).unwrap();
+            assert_eq!(
+                guard
+                    .try_claim(claim(
+                        &issuer,
+                        "jti-1",
+                        &key,
+                        long_until,
+                        DenyScope::IssuedThrough(now.timestamp() - 20),
+                        10,
+                        now,
+                    ))
                     .await
-                    .unwrap();
-                assert_eq!(outcome, buzz_auth::ClaimOutcome::Claimed);
-                let _: () = redis::cmd("HSET")
-                    .arg(&cutoffs)
-                    .arg(key.to_hex())
-                    .arg(bad)
-                    .query_async(&mut conn)
+                    .unwrap(),
+                buzz_auth::ClaimOutcome::Claimed
+            );
+            assert_eq!(
+                guard
+                    .try_claim(claim(
+                        &issuer,
+                        "jti-2",
+                        &key,
+                        short_until,
+                        DenyScope::IssuedThrough(now.timestamp() - 5),
+                        10,
+                        now,
+                    ))
                     .await
-                    .unwrap();
-                let snapshot = |conn: &mut buzz_pubsub::RedisConnection| {
-                    let mut conn = conn.clone();
-                    let (index, exact, cutoffs) = (index.clone(), exact.clone(), cutoffs.clone());
-                    async move {
-                        let state: DenyStoreSnapshot = redis::pipe()
-                            .cmd("ZRANGE")
-                            .arg(&index)
-                            .arg(0)
-                            .arg(-1)
-                            .arg("WITHSCORES")
-                            .cmd("HGETALL")
-                            .arg(&exact)
-                            .cmd("HGETALL")
-                            .arg(&cutoffs)
-                            .query_async(&mut conn)
-                            .await
-                            .unwrap();
-                        state
+                    .unwrap(),
+                buzz_auth::ClaimOutcome::Claimed
+            );
+            assert_eq!(
+                guard.load_denies(&issuer, now).await.unwrap(),
+                vec![(
+                    key,
+                    DenyEntry {
+                        until: long_until,
+                        scope: DenyScope::IssuedThrough(now.timestamp() - 5),
                     }
-                };
-                let before = snapshot(&mut conn).await;
-                let jti = format!("bad-cutoff-{key}");
-                let claim = buzz_auth::CommandClaim {
-                    issuer: &issuer,
-                    jti: &jti,
-                    ttl_secs: 60,
-                    target: &key,
-                    until: now + chrono::Duration::seconds(60),
-                    scope: buzz_auth::DenyScope::IssuedThrough(now.timestamp()),
-                    capacity: 10,
+                )]
+            );
+            // Longer-earlier-cutoff extends until without narrowing the cutoff.
+            assert_eq!(
+                guard
+                    .try_claim(claim(
+                        &issuer,
+                        "jti-2b",
+                        &key,
+                        longer_until,
+                        DenyScope::IssuedThrough(now.timestamp() - 30),
+                        10,
+                        now,
+                    ))
+                    .await
+                    .unwrap(),
+                buzz_auth::ClaimOutcome::Claimed
+            );
+            assert_eq!(
+                guard.load_denies(&issuer, now).await.unwrap(),
+                vec![(
+                    key,
+                    DenyEntry {
+                        until: longer_until,
+                        scope: DenyScope::IssuedThrough(now.timestamp() - 5),
+                    }
+                )]
+            );
+            assert_eq!(
+                guard
+                    .try_claim(claim(
+                        &issuer,
+                        "jti-3",
+                        &key,
+                        short_until,
+                        DenyScope::WholeKey,
+                        10,
+                        now,
+                    ))
+                    .await
+                    .unwrap(),
+                buzz_auth::ClaimOutcome::Claimed
+            );
+            // Later cutoff never narrows an existing whole-key entry.
+            let latest_until = chrono::DateTime::from_timestamp(now.timestamp() + 480, 0).unwrap();
+            assert_eq!(
+                guard
+                    .try_claim(claim(
+                        &issuer,
+                        "jti-4",
+                        &key,
+                        latest_until,
+                        DenyScope::IssuedThrough(now.timestamp() + 10),
+                        10,
+                        now,
+                    ))
+                    .await
+                    .unwrap(),
+                buzz_auth::ClaimOutcome::Claimed
+            );
+            assert_eq!(
+                guard.load_denies(&issuer, now).await.unwrap(),
+                vec![(key, DenyEntry::whole_key(latest_until))]
+            );
+
+            // 2. Unreadable stored cutoff fails load_denies closed while
+            // returning readable entries, refuses active merges over it, and
+            // leaves both the jti unconsumed and the corrupted row unchanged.
+            let bad_issuer = unique_issuer();
+            let good = nostr::Keys::generate().public_key();
+            let bad = nostr::Keys::generate().public_key();
+            let until = now + chrono::Duration::seconds(300);
+            guard
+                .try_claim(claim(
+                    &bad_issuer,
+                    "good-jti",
+                    &good,
+                    until,
+                    DenyScope::IssuedThrough(now.timestamp() - 10),
+                    10,
                     now,
-                };
-                assert!(
-                    store.try_claim(claim).await.is_err(),
-                    "{case} cutoff is refused"
-                );
-                assert_eq!(
-                    snapshot(&mut conn).await,
-                    before,
-                    "{case} leaves the deny state"
-                );
-                let _: () = redis::cmd("HDEL")
-                    .arg(&cutoffs)
-                    .arg(key.to_hex())
-                    .query_async(&mut conn)
-                    .await
-                    .unwrap();
-                assert_eq!(
-                    store.try_claim(claim).await.unwrap(),
-                    buzz_auth::ClaimOutcome::Claimed,
-                    "{case} left the claim unused"
-                );
-            }
-        }
-
-        /// The Redis script checks replay and shared capacity before writing,
-        /// keeps the exact maximum `until`, and records no entry for a past
-        /// `until`.
-        #[tokio::test]
-        #[ignore = "requires Redis"]
-        async fn redis_store_checks_before_writing_and_keeps_exact_until() {
-            use buzz_auth::ClaimOutcome::{Claimed, Full, Replay};
-            let store = redis_guard();
-            let issuer = format!("https://{}.example", uuid::Uuid::new_v4());
-            let (a, b) = (
-                nostr::Keys::generate().public_key(),
-                nostr::Keys::generate().public_key(),
-            );
-            let base = chrono::Utc::now() + chrono::Duration::seconds(120);
-            // Two deadlines inside the same millisecond: the later must win.
-            let later = base + chrono::Duration::nanoseconds(900);
-            let earlier = base + chrono::Duration::nanoseconds(100);
-
-            assert_eq!(
-                store
-                    .try_claim(claim(&issuer, "j1", &a, later, 1))
-                    .await
-                    .unwrap(),
-                Claimed
-            );
-            assert_eq!(
-                store
-                    .try_claim(claim(&issuer, "j1", &a, later, 1))
-                    .await
-                    .unwrap(),
-                Replay
-            );
-            assert_eq!(
-                store
-                    .try_claim(claim(&issuer, "j2", &a, earlier, 1))
-                    .await
-                    .unwrap(),
-                Claimed,
-                "an existing key needs no new slot"
-            );
-            assert_eq!(
-                store
-                    .try_claim(claim(&issuer, "j3", &b, later, 1))
-                    .await
-                    .unwrap(),
-                Full
-            );
-            // `Full` wrote no claim: the same jti succeeds once there is room.
-            assert_eq!(
-                store
-                    .try_claim(claim(&issuer, "j3", &b, later, 2))
-                    .await
-                    .unwrap(),
-                Claimed
-            );
-            let past = chrono::Utc::now() - chrono::Duration::seconds(1);
-            let c = nostr::Keys::generate().public_key();
-            assert_eq!(
-                store
-                    .try_claim(claim(&issuer, "j4", &c, past, 2))
-                    .await
-                    .unwrap(),
-                Claimed
-            );
-            assert_eq!(
-                store
-                    .try_claim(claim(&issuer, "j4", &c, past, 2))
-                    .await
-                    .unwrap(),
-                Replay
-            );
-
-            let mut loaded = store
-                .load_denies(&issuer, chrono::Utc::now())
+                ))
                 .await
                 .unwrap();
-            loaded.sort_by_key(|(k, _)| k.to_hex());
-            let w = buzz_auth::DenyEntry::whole_key;
-            let mut expected = vec![(a, w(later)), (b, w(later))];
-            expected.sort_by_key(|(k, _)| k.to_hex());
+            // Drop the schema range CHECK in this scratch DB so we can test the
+            // defense-in-depth Rust decode/merge rejection path.
+            sqlx::query(
+                "ALTER TABLE nip_fi_disconnects \
+                 DROP CONSTRAINT nip_fi_disconnects_revoke_through_check",
+            )
+            .execute(db.pool())
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO nip_fi_disconnects ( \
+                     mode, issuer, target_pubkey, is_active, revoke_through, \
+                     recorded_at_secs, recorded_at_nanos, until_secs, until_nanos, retain_until_secs \
+                 ) VALUES ('enforce', $1, $2, true, $3, $4, 0, $5, 0, $6)",
+            )
+            .bind(&bad_issuer)
+            .bind(bad.to_bytes().as_slice())
+            .bind(i64::MAX)
+            .bind(now.timestamp())
+            .bind(until.timestamp())
+            .bind(until.timestamp() + 3600)
+            .execute(db.pool())
+            .await
+            .unwrap();
+            match guard
+                .load_denies(&bad_issuer, now)
+                .await
+                .expect_err("out-of-range cutoff must fail load_denies")
+            {
+                LoadDeniesError::Unreadable { readable, .. } => {
+                    assert!(readable.iter().any(|(k, e)| *k == good
+                        && e.scope == DenyScope::IssuedThrough(now.timestamp() - 10)));
+                    assert!(readable
+                        .iter()
+                        .any(|(k, e)| *k == bad && e.scope == DenyScope::WholeKey));
+                }
+                other => panic!("expected Unreadable, got {other:?}"),
+            }
+            assert!(guard
+                .try_claim(claim(
+                    &bad_issuer,
+                    "merge-over-bad",
+                    &bad,
+                    until + chrono::Duration::seconds(60),
+                    DenyScope::IssuedThrough(now.timestamp()),
+                    10,
+                    now,
+                ))
+                .await
+                .is_err());
+            // The corrupted row must remain unchanged and the jti unconsumed.
+            let (stored_cutoff, stored_until): (Option<i64>, i64) = sqlx::query_as(
+                "SELECT revoke_through, until_secs FROM nip_fi_disconnects \
+                 WHERE mode = 'enforce' AND issuer = $1 AND target_pubkey = $2 AND is_active",
+            )
+            .bind(&bad_issuer)
+            .bind(bad.to_bytes().as_slice())
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+            assert_eq!(stored_cutoff, Some(i64::MAX), "corrupted row unchanged");
+            assert_eq!(stored_until, until.timestamp(), "corrupted until unchanged");
+            let jti_consumed: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM nip_fi_command_replays \
+                 WHERE mode = 'enforce' AND issuer = $1 AND jti = 'merge-over-bad')",
+            )
+            .bind(&bad_issuer)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+            assert!(!jti_consumed, "failed merge must leave jti unconsumed");
+            // Once the corrupted row is removed, the same jti succeeds.
+            sqlx::query(
+                "DELETE FROM nip_fi_disconnects \
+                 WHERE mode = 'enforce' AND issuer = $1 AND target_pubkey = $2",
+            )
+            .bind(&bad_issuer)
+            .bind(bad.to_bytes().as_slice())
+            .execute(db.pool())
+            .await
+            .unwrap();
             assert_eq!(
-                loaded, expected,
-                "exact maximum until; no entry for a past until"
+                guard
+                    .try_claim(claim(
+                        &bad_issuer,
+                        "merge-over-bad",
+                        &bad,
+                        until + chrono::Duration::seconds(60),
+                        DenyScope::IssuedThrough(now.timestamp()),
+                        10,
+                        now,
+                    ))
+                    .await
+                    .unwrap(),
+                buzz_auth::ClaimOutcome::Claimed
             );
+
+            // 3. Cross-pod replay denial, forged-command non-consumption, and
+            // deny-set-full retryability on the real Postgres guard.
+            command_replayed_on_second_pod_is_denied_without_effect(
+                pg_guard(db.clone(), NipFiDisconnectMode::Enforce),
+                pg_guard(db.clone(), NipFiDisconnectMode::Enforce),
+                true,
+            )
+            .await;
+            forged_command_leaves_shared_claim_unconsumed(
+                pg_guard(db.clone(), NipFiDisconnectMode::Enforce),
+                None,
+                true,
+            )
+            .await;
+            // Clean TEST_ISS rows before testing exact capacity=1 retryability.
+            sqlx::query("DELETE FROM nip_fi_disconnects WHERE issuer = $1")
+                .bind(TEST_ISS)
+                .execute(db.pool())
+                .await
+                .unwrap();
+            deny_set_full_leaves_command_retryable(pg_guard(db, NipFiDisconnectMode::Enforce))
+                .await;
         }
 
-        /// The bridge: an enforce pod restores denies accepted by shadow pods
-        /// only with `BUZZ_NIP_FI_ACCEPT_SHADOW_DISCONNECTS`; without it the
-        /// shadow store is never read.
+        /// During a Redis outage, `POST /api/nip-fi/disconnect` still commits
+        /// to Postgres, closes local sessions, and answers `200`; another pod
+        /// restores the deny from Postgres once its subscription comes back.
         #[tokio::test]
-        #[ignore = "requires Redis"]
-        async fn bridge_restores_shadow_period_denies_on_enforce_pods() {
-            let shadow = pod_in(NipFiMode::Shadow).await;
-            let key = nostr::Keys::generate().public_key();
-            let token = mint_token(&key.to_hex(), 300, serde_json::json!({}));
-            assert_eq!(
-                post_command(&shadow, &token, &key.to_hex()).await.0,
-                StatusCode::OK
-            );
+        #[ignore = "requires Postgres"]
+        async fn disconnect_during_redis_outage_returns_200_and_restores_from_postgres() {
+            let scratch = migrated_db().await;
+            let db = scratch.db.clone();
+            let mut config = crate::config::Config::for_test();
+            config.database_url = scratch.db_url.clone();
+            config.redis_url = "redis://127.0.0.1:1".into();
+            config.nip_fi.mode = NipFiMode::Enforce;
+            config.nip_fi.max_connection_lifetime_secs = 3600;
+            config.nip_fi.registry.insert(test_issuer_policy());
+            let mut state = build_test_app_state(1000, config).await;
+            state.db = db.clone();
+            state.nip_fi_command_replay =
+                command_replay_guard(db.clone(), NipFiMode::Enforce, 3600);
+            let pod = Arc::new(state);
 
-            for (bridge, denied) in [(false, false), (true, true)] {
-                let enforce = pod_in(NipFiMode::Enforce).await;
-                let sources =
-                    restore_sources(enforce.redis_pool.clone(), NipFiMode::Enforce, bridge);
-                restore_nip_fi_denies(&enforce, &sources)
-                    .await
-                    .expect("restore");
-                assert_eq!(is_denied(&enforce, &key), denied, "bridge={bridge}");
-            }
+            let key = nostr::Keys::generate().public_key();
+            let sessions = IssuerSessions::register(&pod, TEST_ISS, &key);
+            let token = mint_token(&key.to_hex(), 300, serde_json::json!({}));
+
+            let (status, body) = post_command(&pod, &token, &key.to_hex()).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(&body[..], br#"{"disconnected": true}"#);
+            assert!(is_denied(&pod, &key), "local deny map updated");
+            sessions.assert_closed("local sessions closed despite Redis outage");
+
+            let peer = pod_in(&scratch, NipFiMode::Enforce).await;
+            let sources = restore_sources(db.clone(), NipFiMode::Enforce, false);
+            restore_nip_fi_denies(&peer, &sources)
+                .await
+                .expect("peer restore from postgres");
+            assert!(is_denied(&peer, &key), "peer restored deny from postgres");
         }
 
         /// Run `state`'s production disconnect subscriber and apply what it
@@ -6344,25 +5587,127 @@ return 'claimed'
             panic!("disconnect subscriber never received the target");
         }
 
-        // Pins finding 1 (disconnect half): a shadow disconnect goes out only
-        // on the shadow channel, so an enforce pod denies and closes nothing.
-        // Other shadow pods receive it and record the deny; no shadow pod
-        // closes a session, whether the command came from shadow or enforce.
-        // Mutation: publishing shadow commands on `NIP_FI_DISCONNECT_CHANNEL`
-        // closes the enforce session; letting a shadow pod close on a
-        // received command fails `assert_open` on the shadow pods.
+        /// Shadow isolation, bridge restore, and startup wiring (`AppState::new`):
+        /// shadow claims stay disjoint from enforce, shadow pub/sub never reaches
+        /// enforce pods (while enforce reaches shadow without closing sessions),
+        /// and enforce restores shadow denies only with `BUZZ_NIP_FI_ACCEPT_SHADOW_DISCONNECTS`.
         #[tokio::test]
-        #[ignore = "requires Redis"]
-        async fn shadow_disconnect_never_reaches_an_enforce_pod() {
-            let shadow = pod_in(NipFiMode::Shadow).await;
-            let peer = pod_in(NipFiMode::Shadow).await;
-            let enforce = pod_in(NipFiMode::Enforce).await;
+        #[ignore = "requires Postgres and Redis"]
+        async fn shadow_isolation_bridge_and_startup_wiring() {
+            use crate::nip_fi_config::NipFiRelayConfig;
+
+            let scratch = migrated_db().await;
+            let db = scratch.db.clone();
+
+            // 1. Production `AppState::new` in Shadow builds verifiers and claims
+            // under `mode = 'shadow'`, leaving `mode = 'enforce'` unclaimed.
+            let mut config = crate::config::Config::for_test();
+            config.database_url = scratch.db_url.clone();
+            config.redis_url = test_redis_url();
+            let mut registry = IssuerRegistry::new();
+            registry.insert(test_issuer_policy());
+            let command_configs = vec![(
+                TEST_ISS.to_owned(),
+                CommandIssuerEnvConfig {
+                    maximum_command_age_seconds: Some(30),
+                    authorized_principals: Some(vec![TEST_SUB.to_owned()]),
+                    deny_set_capacity: Some(100),
+                },
+            )];
+            config.nip_fi = NipFiRelayConfig {
+                enforce_percent: 0,
+                profile_policies: Vec::new(),
+                accept_shadow_disconnects: false,
+                source: Default::default(),
+                mode: NipFiMode::Shadow,
+                registry: registry.clone(),
+                jwks_configs: vec![test_jwks_config()],
+                command_configs: command_configs.clone(),
+                max_connection_lifetime_secs: 3600,
+                communities: crate::nip_fi_core::test_support::any_host(TEST_AUD),
+            };
+            let pool = db.pool().clone();
+            let redis_pool = buzz_pubsub::redis_connection(&config.redis_url).unwrap();
+            let pubsub = Arc::new(
+                buzz_pubsub::PubSubManager::new(&config.redis_url, redis_pool.clone())
+                    .await
+                    .unwrap(),
+            );
+            let (mut boot_state, _) = crate::state::AppState::new(
+                config.clone(),
+                db.clone(),
+                redis_pool,
+                buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone())),
+                pubsub,
+                buzz_auth::AuthService::new(config.auth.clone()),
+                buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool)),
+                Arc::new(buzz_workflow::WorkflowEngine::new(
+                    db.clone(),
+                    buzz_workflow::WorkflowConfig::default(),
+                )),
+                nostr::Keys::generate(),
+                buzz_media::MediaStorage::new(&config.media).unwrap(),
+            );
+            assert!(boot_state.nip_fi_verifier.is_some());
+            let source = boot_state.nip_fi_jwks_source.clone().expect("key source");
+            super::super::install_nip_fi_command_components(
+                &mut boot_state.nip_fi_deny_map,
+                &mut boot_state.nip_fi_command_verifier,
+                NipFiMode::Shadow,
+                &registry,
+                Arc::clone(&source),
+                &command_configs,
+            )
+            .expect("shadow installs command verifier");
+            source.seed_snapshot_for_test(TEST_ISS, test_jwks()).await;
+            let boot_state = Arc::new(boot_state);
+            let boot_key = nostr::Keys::generate().public_key();
+            let boot_token = mint_token(&boot_key.to_hex(), 300, serde_json::json!({}));
+            assert_eq!(
+                post_command(&boot_state, &boot_token, &boot_key.to_hex())
+                    .await
+                    .0,
+                StatusCode::OK,
+                "AppState::new shadow guard must claim via real production wiring"
+            );
+            let boot_shadow_rows: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM nip_fi_disconnects \
+                 WHERE mode = 'shadow' AND issuer = $1 AND target_pubkey = $2 AND is_active",
+            )
+            .bind(TEST_ISS)
+            .bind(boot_key.to_bytes().as_slice())
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+            let boot_enforce_rows: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM nip_fi_disconnects \
+                 WHERE mode = 'enforce' AND issuer = $1 AND target_pubkey = $2",
+            )
+            .bind(TEST_ISS)
+            .bind(boot_key.to_bytes().as_slice())
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+            assert_eq!(
+                boot_shadow_rows, 1,
+                "AppState::new claimed under mode=shadow"
+            );
+            assert_eq!(
+                boot_enforce_rows, 0,
+                "AppState::new left mode=enforce unclaimed"
+            );
+
+            // 2. Shadow vs enforce pub/sub isolation + disjoint replay claims + bridge restore.
+            let shadow = pod_in(&scratch, NipFiMode::Shadow).await;
+            let peer = pod_in(&scratch, NipFiMode::Shadow).await;
+            let enforce = pod_in(&scratch, NipFiMode::Enforce).await;
             let mut enforce_seen = listen(&enforce);
             let mut shadow_seen = listen(&shadow);
             let mut peer_seen = listen(&peer);
             await_probe(&mut enforce_seen, &enforce).await;
             await_probe(&mut shadow_seen, &enforce).await;
             await_probe(&mut peer_seen, &enforce).await;
+
             let key = nostr::Keys::generate().public_key();
             let on_shadow = IssuerSessions::register(&shadow, TEST_ISS, &key);
             let on_peer = IssuerSessions::register(&peer, TEST_ISS, &key);
@@ -6372,84 +5717,42 @@ return 'claimed'
             let (status, body) = post_command(&shadow, &token, &key.to_hex()).await;
             assert_eq!(status, StatusCode::OK);
             assert_eq!(&body[..], br#"{"disconnected": true}"#);
-            assert!(is_denied(&shadow, &key), "shadow records its deny");
+            assert!(is_denied(&shadow, &key));
             on_shadow.assert_open("shadow pod");
             drain_publishes(&shadow).await;
-            // Anything the enforce pod would hear from that publish has
-            // arrived once a later enforce-channel probe has.
             await_probe(&mut enforce_seen, &enforce).await;
-            assert!(!is_denied(&enforce, &key), "enforce records no shadow deny");
+            assert!(!is_denied(&enforce, &key), "enforce ignores shadow pub/sub");
             on_enforce.assert_open("enforce pod");
             await_target(&mut peer_seen, &key).await;
-            assert!(
-                is_denied(&peer, &key),
-                "a second shadow pod records the deny"
+            assert!(is_denied(&peer, &key), "peer shadow pod records deny");
+            on_peer.assert_open("peer shadow pod");
+
+            // Bridge restore: enforce sees shadow deny only when accept_shadow_disconnects=true.
+            for (bridge, denied) in [(false, false), (true, true)] {
+                let fresh_enforce = pod_in(&scratch, NipFiMode::Enforce).await;
+                let sources = restore_sources(db.clone(), NipFiMode::Enforce, bridge);
+                restore_nip_fi_denies(&fresh_enforce, &sources)
+                    .await
+                    .expect("restore");
+                assert_eq!(is_denied(&fresh_enforce, &key), denied, "bridge={bridge}");
+            }
+
+            // Disjoint replay claims: shadow claim leaves enforce claim usable,
+            // while shadow rejects its own replay, and enforce disconnect reaches shadow without closing.
+            let target_on_shadow = IssuerSessions::register(&shadow, TEST_ISS, &key);
+            assert_eq!(
+                post_command(&enforce, &token, &key.to_hex()).await.0,
+                StatusCode::OK,
+                "enforce accepts token already claimed in shadow"
             );
-            on_peer.assert_open("second shadow pod");
-
-            // An enforce disconnect reaching a shadow pod records the deny
-            // and closes nothing there.
-            let target = nostr::Keys::generate().public_key();
-            let target_on_shadow = IssuerSessions::register(&shadow, TEST_ISS, &target);
-            let token = mint_token(&target.to_hex(), 300, serde_json::json!({}));
-            let (status, _) = post_command(&enforce, &token, &target.to_hex()).await;
-            assert_eq!(status, StatusCode::OK);
+            assert_eq!(
+                post_command(&shadow, &token, &key.to_hex()).await.0,
+                StatusCode::FORBIDDEN,
+                "shadow rejects its own replay"
+            );
             drain_publishes(&enforce).await;
-            await_target(&mut shadow_seen, &target).await;
-            assert!(is_denied(&shadow, &target), "shadow records enforce's deny");
-            target_on_shadow.assert_open("shadow pod, enforce command");
-        }
-
-        // Pins finding 1 (replay half): shadow and enforce share one Redis
-        // but claim under disjoint prefixes, so a shadow accept leaves the
-        // command usable by enforce, while shadow still rejects its own
-        // replay.  Mutation: a shadow guard on the enforce prefix makes the
-        // enforce use a 403.
-        #[tokio::test]
-        #[ignore = "requires Redis"]
-        async fn shadow_command_claim_never_uses_up_enforce_claim() {
-            let shadow = pod_in(NipFiMode::Shadow).await;
-            let enforce = pod_in(NipFiMode::Enforce).await;
-            let key = nostr::Keys::generate().public_key();
-            let token = mint_token(&key.to_hex(), 300, serde_json::json!({}));
-
-            let (status, _) = post_command(&shadow, &token, &key.to_hex()).await;
-            assert_eq!(status, StatusCode::OK, "shadow accepts first use");
-            let (status, _) = post_command(&enforce, &token, &key.to_hex()).await;
-            assert_eq!(status, StatusCode::OK, "enforce still accepts it");
-            let (status, body) = post_command(&shadow, &token, &key.to_hex()).await;
-            assert_eq!(status, StatusCode::FORBIDDEN, "shadow rejects its replay");
-            assert_eq!(body.as_ref(), b"authorization denied\n");
-        }
-
-        #[tokio::test]
-        #[ignore = "requires Redis"]
-        async fn redis_command_replay_on_second_pod_is_denied() {
-            let namespace = test_namespace();
-            command_replayed_on_second_pod_is_denied_without_effect(
-                redis_guard_in(&namespace),
-                redis_guard_in(&namespace),
-                true,
-            )
-            .await;
-        }
-
-        #[tokio::test]
-        #[ignore = "requires Redis"]
-        async fn redis_forged_command_does_not_consume_shared_claim() {
-            forged_command_leaves_shared_claim_unconsumed(redis_guard(), None, true).await;
-        }
-
-        #[tokio::test]
-        #[ignore = "requires Redis"]
-        async fn redis_guard_error_publishes_nothing() {
-            guard_error_fails_closed_without_effect(true).await;
-        }
-
-        #[tokio::test]
-        #[ignore = "requires Redis"]
-        async fn redis_deny_set_full_leaves_shared_claim_retryable() {
-            deny_set_full_leaves_command_retryable(redis_guard()).await;
+            await_target(&mut shadow_seen, &key).await;
+            target_on_shadow.assert_open("shadow pod never closes on enforce command");
         }
     }
 
@@ -6457,7 +5760,7 @@ return 'claimed'
     /// communities, Redis carries the disconnect between pods, and every
     /// admission runs the production path end to end.
     mod postgres_tests {
-        use super::external_infra_redis::{await_probe, await_target, listen};
+        use super::store_postgres_tests::{await_probe, await_target, listen};
         use super::*;
         use futures_util::{SinkExt, StreamExt};
         use tokio_tungstenite::tungstenite::{self, client::IntoClientRequest, Message};
@@ -6499,8 +5802,11 @@ return 'claimed'
                 &[TEST_ISS],
             );
             let mut state = build_test_app_state(1000, config).await;
-            state.nip_fi_command_replay =
-                command_replay_guard(state.redis_pool.clone(), state.config.nip_fi.mode);
+            state.nip_fi_command_replay = command_replay_guard(
+                state.db.clone(),
+                state.config.nip_fi.mode,
+                state.config.nip_fi.max_connection_lifetime_secs,
+            );
             let key_source = Arc::new(
                 ProductionJwksSource::new(
                     vec![test_jwks_config()],
