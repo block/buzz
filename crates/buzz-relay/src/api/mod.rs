@@ -1,6 +1,7 @@
 //! HTTP API — media, git, NIP-05, and the Nostr HTTP bridge.
 
 pub mod admin;
+pub mod agent_bindings;
 pub mod bridge;
 pub mod buzz_v1;
 pub mod events;
@@ -963,5 +964,7 @@ mod parse_query_tests {
 mod artifact;
 pub(crate) mod artifact_sync;
 
+#[cfg(test)]
+mod agent_bindings_postgres_tests;
 #[cfg(test)]
 mod media_access_postgres_tests;

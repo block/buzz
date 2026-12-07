@@ -9,16 +9,18 @@
 //!   is refused);
 //! - only its owners and admins add people: `admin_adds` is always on (a
 //!   kind:9007 or kind:9002 that turns it off is refused);
-//! - its members are **people**, never agents: a kind:9007 from an agent, or
-//!   one that names an agent, and a kind:9000 that adds an agent or asks for
-//!   the `bot` role, are refused.
+//! - its members are **people**; an agent may only be a guest: a kind:9007
+//!   from an agent, or one that names an agent, a kind:9000 that adds an
+//!   agent in any other role, and one that asks for the `bot` role, are
+//!   refused.
 //!
 //! A group is a list, not a chat: it takes only the kinds that manage it
 //! ([`takes_kind`]), so nobody can post into it.
 //!
 //! An agent is a pubkey with a recorded owner (`users.agent_owner_pubkey`),
 //! which the relay writes when an agent authenticates with its NIP-OA owner
-//! attestation or a NIP-FI agent token. The check runs when someone is
+//! attestation or a NIP-FI agent token, or a pubkey a group owns
+//! (`agent_group_bindings`). The check runs when someone is
 //! added, so a key added before its owner is first recorded counts as a
 //! person and stays in the group. The type of a channel never changes, so
 //! these checks run before storage without a lock.
@@ -26,12 +28,14 @@
 use std::sync::Arc;
 
 use buzz_core::channel::{ChannelType, MemberRole};
+use buzz_core::kind::KIND_AGENT_OWNERSHIP;
 use buzz_core::kind::{
     KIND_DELETION, KIND_NIP29_CREATE_GROUP, KIND_NIP29_DELETE_EVENT, KIND_NIP29_DELETE_GROUP,
     KIND_NIP29_EDIT_METADATA, KIND_NIP29_JOIN_REQUEST, KIND_NIP29_LEAVE_REQUEST,
     KIND_NIP29_PUT_USER, KIND_NIP29_REMOVE_USER,
 };
-use buzz_core::CommunityId;
+use buzz_core::{CommunityId, TenantContext};
+use buzz_db::agent_binding::{BindingChange, BindingState};
 use nostr::Event;
 
 use crate::state::AppState;
@@ -47,6 +51,8 @@ pub(crate) const GROUP_ADMIN_ADDS_REQUIRED: &str =
     "a group always lets only owners and admins add people (admin_adds)";
 /// Refusal for an agent in a group.
 pub(crate) const GROUP_PEOPLE_ONLY: &str = "a group's members must be people, not agents";
+/// Refusal for an agent put in a group in a role other than `guest`.
+pub(crate) const GROUP_AGENT_GUEST_ONLY: &str = "an agent may be in a group only as a guest";
 
 /// Refusal for a group create on a relay run with `BUZZ_GROUPS_ENABLED=false`.
 /// Only creation is off: every group rule still holds for existing groups.
@@ -123,30 +129,71 @@ pub(crate) fn tag_error(event: &Event) -> Option<&'static str> {
     None
 }
 
-/// Why one person named by a kind:9000 may not be put in a group: they are
-/// an agent (`agent_owner` is their recorded owner), or the event asks
-/// for the `bot` role.
-pub(crate) fn put_error(
-    requested: Option<MemberRole>,
-    agent_owner: Option<&[u8]>,
-) -> Option<&'static str> {
-    (requested == Some(MemberRole::Bot) || agent_owner.is_some()).then_some(GROUP_PEOPLE_ONLY)
+/// Why one pubkey named by a kind:9000 may not be put in a group: the event
+/// asks for the `bot` role, or the pubkey is an agent and the role is not
+/// `guest`.
+pub(crate) fn put_error(requested: Option<MemberRole>, is_agent: bool) -> Option<&'static str> {
+    if requested == Some(MemberRole::Bot) {
+        return Some(GROUP_PEOPLE_ONLY);
+    }
+    (is_agent && requested != Some(MemberRole::Guest)).then_some(GROUP_AGENT_GUEST_ONLY)
 }
 
-/// Refuses a group create whose creator or initial members include an agent.
+/// Refuses a group create whose creator or initial members include an agent:
+/// a key with a recorded owner or a group binding.
 pub(crate) async fn require_people(
     state: &Arc<AppState>,
     community: CommunityId,
     pubkeys: &[Vec<u8>],
 ) -> anyhow::Result<()> {
-    let users = state
-        .db
-        .get_agent_channel_policies(buzz_db::Scope::Home(community), pubkeys)
-        .await?;
-    if users.values().any(|(_, owner)| owner.is_some()) {
+    let home = || buzz_db::Scope::Home(community);
+    let users = state.db.get_agent_channel_policies(home(), pubkeys).await?;
+    if users.values().any(|(_, owner)| owner.is_some())
+        || !state
+            .db
+            .bound_agent_pubkeys(home(), pubkeys)
+            .await?
+            .is_empty()
+    {
         anyhow::bail!(GROUP_PEOPLE_ONLY);
     }
     Ok(())
+}
+
+/// After a group archive, restore or delete commits: fan out each changed
+/// binding's kind:39010, and close a suspended agent's live sessions. The
+/// changes are committed, so a failure is logged.
+pub(crate) async fn publish_binding_changes(
+    tenant: &TenantContext,
+    state: &Arc<AppState>,
+    changes: &[BindingChange],
+) {
+    let relay_hex = state.relay_keypair.public_key().to_hex();
+    for change in changes {
+        crate::handlers::event::dispatch_persistent_event(
+            tenant,
+            state,
+            &change.receipt,
+            KIND_AGENT_OWNERSHIP,
+            &relay_hex,
+            None,
+        )
+        .await;
+        if change.binding.state != BindingState::Suspended {
+            continue;
+        }
+        if let Err(error) = state
+            .revoke_live_access(
+                tenant,
+                &change.binding.agent_pubkey,
+                &change.receipt.event.id.to_hex(),
+                "blocked: the agent's group is unavailable",
+            )
+            .await
+        {
+            tracing::warn!(error, "suspended agent's live access revocation failed");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -252,14 +299,23 @@ mod tests {
     }
 
     #[test]
-    fn only_people_may_be_put_in_a_group() {
-        let owner = [7u8; 32];
-        assert_eq!(put_error(None, None), None);
-        assert_eq!(put_error(Some(MemberRole::Admin), None), None);
-        assert_eq!(put_error(None, Some(&owner)), Some(GROUP_PEOPLE_ONLY));
-        assert_eq!(
-            put_error(Some(MemberRole::Bot), None),
-            Some(GROUP_PEOPLE_ONLY)
-        );
+    fn agents_may_be_put_in_a_group_only_as_guests() {
+        for (requested, is_agent, expected) in [
+            (None, false, None),
+            (Some(MemberRole::Admin), false, None),
+            (Some(MemberRole::Guest), false, None),
+            (Some(MemberRole::Bot), false, Some(GROUP_PEOPLE_ONLY)),
+            (Some(MemberRole::Guest), true, None),
+            (None, true, Some(GROUP_AGENT_GUEST_ONLY)),
+            (Some(MemberRole::Member), true, Some(GROUP_AGENT_GUEST_ONLY)),
+            (Some(MemberRole::Owner), true, Some(GROUP_AGENT_GUEST_ONLY)),
+            (Some(MemberRole::Bot), true, Some(GROUP_PEOPLE_ONLY)),
+        ] {
+            assert_eq!(
+                put_error(requested, is_agent),
+                expected,
+                "{requested:?} {is_agent}"
+            );
+        }
     }
 }

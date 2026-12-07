@@ -82,6 +82,9 @@ pub const KIND_NOSTR_IDENTITY_BINDING: u32 = 24243;
 /// Operator-listener registration proof: a target pubkey consents to mention
 /// delivery to the listener in its `p` tag (HTTP body only, not stored).
 pub const KIND_OPERATOR_LISTENER_REGISTRATION: u32 = 24245;
+/// NIP-OA group ownership: a group member's request to bind an agent key to
+/// the group named in its `a` tag (HTTP body only, not stored).
+pub const KIND_AGENT_BINDING_REQUEST: u32 = 24246;
 /// NIP-98: HTTP auth event (used in nip98.rs, not stored).
 pub const KIND_HTTP_AUTH: u32 = 27235;
 
@@ -537,6 +540,10 @@ pub const KIND_MEMBERSHIP_SNAPSHOT: u32 = 39008;
 /// NIP-CL: request-bound public membership overlay; query-time only, never stored.
 pub const KIND_MEMBERSHIP_PUBLIC: u32 = 39009;
 
+/// NIP-OA group ownership: the relay's signed record of an agent key's group
+/// binding (relay-signed, parameterized replaceable, d=agent pubkey).
+pub const KIND_AGENT_OWNERSHIP: u32 = 39010;
+
 /// Workflow definition (parameterized replaceable, d=workflow_uuid).
 pub const KIND_WORKFLOW_DEF: u32 = 30620;
 
@@ -829,12 +836,14 @@ pub const ALL_KINDS: &[u32] = &[
     KIND_THREAD_WINDOW_BOUNDS,
     KIND_MEMBERSHIP_SNAPSHOT,
     KIND_MEMBERSHIP_PUBLIC,
+    KIND_AGENT_OWNERSHIP,
     KIND_PRESENCE_UPDATE,
     KIND_TYPING_INDICATOR,
     KIND_AGENT_PRESENCE,
     KIND_HUDDLE_REACTION,
     KIND_BLOSSOM_AUTH,
     KIND_OPERATOR_LISTENER_REGISTRATION,
+    KIND_AGENT_BINDING_REQUEST,
     KIND_PAIRING,
     KIND_AGENT_OBSERVER_FRAME,
     KIND_HTTP_AUTH,
@@ -1013,6 +1022,7 @@ pub const fn is_relay_only_kind(kind: u32) -> bool {
             | KIND_MEMBERSHIP_SNAPSHOT
             | KIND_MEMBERSHIP_PUBLIC
             | KIND_SCHEDULE_STATUS
+            | KIND_AGENT_OWNERSHIP
     )
 }
 
@@ -1045,6 +1055,8 @@ const _: () = assert!(is_parameterized_replaceable(KIND_CHANNEL_PINS)); // 30623
 const _: () = assert!(is_parameterized_replaceable(KIND_PROJECT)); // 30621 ∈ 30000–39999
 const _: () = assert!(is_parameterized_replaceable(KIND_THREAD_SUMMARY)); // 39005 ∈ 30000–39999
 const _: () = assert!(is_parameterized_replaceable(KIND_WINDOW_BOUNDS)); // 39006 ∈ 30000–39999
+const _: () = assert!(is_parameterized_replaceable(KIND_AGENT_OWNERSHIP)); // 39010 ∈ 30000–39999
+const _: () = assert!(is_ephemeral(KIND_AGENT_BINDING_REQUEST)); // 24246 ∈ 20000–29999
 
 // Compile-time: NIP-34 parameterized replaceable kinds are in the correct range.
 const _: () = assert!(
@@ -1142,6 +1154,13 @@ mod tests {
         assert!(RESULT_GATED_KINDS.contains(&KIND_SCHEDULE_STATUS));
         assert!(is_relay_only_kind(KIND_SCHEDULE_STATUS));
         assert!(!is_relay_only_kind(KIND_SCHEDULE_INSTRUCTION));
+    }
+
+    #[test]
+    fn agent_ownership_is_relay_only() {
+        assert_eq!(KIND_AGENT_OWNERSHIP, 39010);
+        assert!(is_relay_only_kind(KIND_AGENT_OWNERSHIP));
+        assert!(!is_relay_only_kind(KIND_AGENT_BINDING_REQUEST));
     }
 
     #[test]
