@@ -7,14 +7,14 @@ use tracing::{error, info, warn};
 use tracing_subscriber::{fmt, prelude::*};
 
 fn log_filter<S>(rust_log: Option<&str>) -> telemetry::DirectiveFilter<S> {
-    telemetry::directive_filter(rust_log.unwrap_or("buzz_relay=info"))
+    telemetry::directive_filter(rust_log.unwrap_or("buzz_relay=info,buzz_search=info"))
 }
 
 use buzz_audit::AuditService;
 use buzz_auth::AuthService;
 use buzz_db::{
     partition::{PartitionAudit, PARTITION_MANAGER_MONTHS_AHEAD},
-    Db, DbConfig,
+    Db, DbConfig, Scope,
 };
 use buzz_pubsub::PubSubManager;
 use buzz_search::SearchService;
@@ -39,28 +39,12 @@ fn buzz_auto_migrate_enabled(value: Option<&str>) -> bool {
     })
 }
 
-async fn connect_audit_pool(config: &DbConfig) -> anyhow::Result<sqlx::PgPool> {
-    let audit_config = DbConfig {
-        read_database_url: None,
-        max_connections: 5,
-        min_connections: 1,
-        writer_pool_role: buzz_db::DbPoolRole::Audit,
-        ..config.clone()
-    };
-    Db::connect_writer_pool(&audit_config)
-        .await
-        .map_err(Into::into)
-}
-
 /// Publish the search outbox's depth and index lag every
 /// [`buzz_search::outbox_metrics::SAMPLE_INTERVAL`], starting at a random
 /// point in the first interval so a fleet restart does not sample in step.
 /// Only while `leading`: the relay holding the indexer lease samples for
 /// the fleet.
-async fn sample_search_outbox(
-    pool: sqlx::PgPool,
-    leading: std::sync::Arc<std::sync::atomic::AtomicBool>,
-) {
+async fn sample_search_outbox(db: Db, leading: std::sync::Arc<std::sync::atomic::AtomicBool>) {
     let interval = buzz_search::outbox_metrics::SAMPLE_INTERVAL;
     tokio::time::sleep(interval.mul_f64(rand::random::<f64>())).await;
     let mut ticks = tokio::time::interval(interval);
@@ -70,26 +54,10 @@ async fn sample_search_outbox(
         if !leading.load(std::sync::atomic::Ordering::Relaxed) {
             continue;
         }
-        if let Err(error) = buzz_search::outbox_metrics::record(&pool).await {
+        if let Err(error) = buzz_search::outbox_metrics::record(&db).await {
             warn!(error_kind = %error.kind(), "search outbox sample failed");
         }
     }
-}
-
-/// The search pool. Search is lag-tolerant, so it prefers the read replica
-/// when one is configured. Like the main read pool it is lazy, so a reader
-/// that is down at boot fails searches, not startup, and it waits no longer
-/// than the writer pool for a connection, so a dead reader fails each search
-/// within that bound instead of sqlx's 30s default.
-fn connect_search_pool(config: &DbConfig) -> anyhow::Result<sqlx::PgPool> {
-    let url = config
-        .read_database_url
-        .as_deref()
-        .unwrap_or(&config.database_url);
-    buzz_search::pool_options()
-        .acquire_timeout(std::time::Duration::from_secs(config.acquire_timeout_secs))
-        .connect_lazy(url)
-        .map_err(|e| anyhow::anyhow!("Search DB URL is invalid: {e}"))
 }
 
 fn relay_keypair_from_config(relay_private_key: Option<&str>) -> anyhow::Result<nostr::Keys> {
@@ -552,7 +520,7 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     let mut startup_membership_list = None;
     if let Some(tenant) = &deployment_community {
         match db
-            .backfill_from_allowlist(tenant.community(), &relay_keypair)
+            .backfill_from_allowlist(Scope::Home(tenant.community()), &relay_keypair)
             .await
             .map(|write| {
                 if write.snapshot.is_some() {
@@ -584,7 +552,11 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         (&deployment_community, config.relay_owner_pubkey.as_ref())
     {
         match db
-            .bootstrap_owner(tenant.community(), owner_pubkey, &relay_keypair)
+            .bootstrap_owner(
+                Scope::Home(tenant.community()),
+                owner_pubkey,
+                &relay_keypair,
+            )
             .await
             .map(|write| {
                 if write.snapshot.is_some() {
@@ -613,15 +585,15 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     }
     step.finish();
 
-    let (audit, audit_metrics_pool) = if config.audit_enabled {
+    let (audit, audit_metrics_log) = if config.audit_enabled {
         let step = StepTimer::start(StartupStep::AuditConnect);
-        let audit_pool = connect_audit_pool(&db_config)
+        let audit_log = buzz_db::AuditLog::connect(&db_config)
             .await
             .map_err(|e| anyhow::anyhow!("Audit DB connection failed: {e}"))?;
         step.finish();
         info!("Audit service ready");
-        let metrics_pool = audit_pool.clone();
-        (Some(AuditService::new(audit_pool)), Some(metrics_pool))
+        let metrics_log = audit_log.clone();
+        (Some(AuditService::new(audit_log)), Some(metrics_log))
     } else {
         info!("Audit logging disabled by BUZZ_AUDIT_ENABLED");
         (None, None)
@@ -686,20 +658,21 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     // Postgres FTS: the searchable row IS the persisted event row (its
     // `tsvector` column is populated by the `insert_event` write), so there is
     // no external collection to provision — the search service just queries the
-    // same Postgres over its own pool (see `connect_search_pool`).
-    let search_pool = connect_search_pool(&db_config)?;
-    let search_metrics_pool = search_pool.clone();
+    // same Postgres over its own pool (see `buzz_db::SearchStore::connect`).
+    let search_store = buzz_db::SearchStore::connect(&db_config)
+        .map_err(|e| anyhow::anyhow!("Search DB URL is invalid: {e}"))?;
+    let search_metrics_store = search_store.clone();
 
     // With an OpenSearch address, admission queues searchable events in the
     // search outbox, the indexer (spawned below) drains it, and the
-    // `search.backend` flag chooses for the whole relay whether searches use
+    // `buzz.relay.search.backend` flag chooses for the whole relay whether searches use
     // Postgres, shadow OpenSearch, or OpenSearch. Without one, Postgres
     // serves every search and the flag is never read.
     let search_index = match &config.opensearch {
         Some(opensearch) => {
             let index = buzz_search::opensearch::SearchIndex::new(opensearch)
                 .map_err(|e| anyhow::anyhow!("OpenSearch client: {}", e.kind()))?;
-            buzz_db::search_outbox::enable(db.pool())
+            db.enable_search_outbox()
                 .await
                 .map_err(|e| anyhow::anyhow!("search outbox: {e}"))?;
             info!(url = %opensearch.url, "search outbox enabled");
@@ -709,11 +682,14 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     };
     let search = match &search_index {
         Some(index) => SearchService::with_opensearch_switch(
-            search_pool,
+            search_store,
             index.clone(),
             feature_flags.shared_evaluator(),
-        ),
-        None => SearchService::new(search_pool),
+        )
+        // The registry is read from the primary: deleting a replaced index
+        // waits out the search cache, not a replica's lag.
+        .with_index_registry(db.search_index_store()),
+        None => SearchService::new(search_store),
     };
     info!(
         replica = config.read_database_url.is_some(),
@@ -727,6 +703,7 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
 
     let workflow_config = buzz_workflow::WorkflowConfig {
         agent_mentions: config.workflow_agent_mentions,
+        allow_http_webhooks: config.workflow_allow_http_webhooks,
         ..Default::default()
     };
     let workflow_engine = Arc::new(WorkflowEngine::new(db.clone(), workflow_config));
@@ -1138,7 +1115,11 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
             loop {
                 tokio::time::sleep(std::time::Duration::from_secs(reaper_interval_secs)).await;
 
-                let expired = match reaper_state.db.reap_expired_ephemeral_channels().await {
+                let expired = match reaper_state
+                    .db
+                    .reap_expired_ephemeral_channels(Scope::Fleet)
+                    .await
+                {
                     Ok(ids) => ids,
                     Err(e) => {
                         error!("Ephemeral reaper tick failed: {e}");
@@ -1245,7 +1226,7 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         let leading = indexer.leading();
         tokio::spawn(indexer.run());
         info!("search indexer started");
-        tokio::spawn(sample_search_outbox(state.db.pool().clone(), leading));
+        tokio::spawn(sample_search_outbox(state.db.clone(), leading));
     }
 
     // Admin outbox delivery worker — drives `relay_admin_outbox` rows.
@@ -1304,7 +1285,7 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
                 let now_secs = chrono::Utc::now().timestamp();
                 let due = match scheduler_state
                     .db
-                    .query_due_reminders(now_secs, scheduler_batch_limit)
+                    .query_due_reminders(Scope::Fleet, now_secs, scheduler_batch_limit)
                     .await
                 {
                     Ok(reminders) => reminders,
@@ -1340,7 +1321,7 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
                     match scheduler_state
                         .db
                         .claim_due_reminder_with_stamp(
-                            reminder.community_id,
+                            Scope::channel_or_home(reminder.community_id, reminder.channel_id),
                             &reminder.id,
                             reminder.created_at,
                             delivery_stamp,
@@ -1377,7 +1358,7 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
                         if let Err(release_err) = scheduler_state
                             .db
                             .release_due_reminder(
-                                reminder.community_id,
+                                Scope::channel_or_home(reminder.community_id, reminder.channel_id),
                                 &reminder.id,
                                 reminder.created_at,
                                 delivery_stamp,
@@ -1518,10 +1499,10 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
                 relay_metrics::record_db_pool_metrics(relay_metrics::DbPoolMetricsInput {
                     writer: db_stats,
                     reader: read_stats,
-                    audit: audit_metrics_pool
+                    audit: audit_metrics_log
                         .as_ref()
-                        .map(buzz_db::DbPoolStats::from_pool),
-                    search: buzz_db::DbPoolStats::from_pool(&search_metrics_pool),
+                        .map(buzz_db::AuditLog::pool_stats),
+                    search: search_metrics_store.pool_stats(),
                 });
                 pool_state.db.refresh_pool_waiter_metrics();
 
@@ -1883,6 +1864,31 @@ mod env_filter_tests {
             });
             assert!(
                 logs.contains("withheld") && !logs.contains("workflow-noise"),
+                "{logs}"
+            );
+        }
+    }
+
+    #[test]
+    fn buzz_search_logs_info_under_default_filters() {
+        let example =
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../.env.example"))
+                .unwrap();
+        let example = example
+            .lines()
+            .find_map(|line| line.strip_prefix("RUST_LOG="))
+            .unwrap()
+            .to_owned();
+        for filter in [log_filter(None), log_filter(Some(&example))] {
+            let logs = logged(filter, || {
+                tracing::info!(target: "buzz_search::backend", "shadow-info");
+                tracing::warn!(target: "buzz_search::indexer", "indexer-warn");
+                tracing::debug!(target: "buzz_search::indexer", "indexer-debug");
+            });
+            assert!(
+                logs.contains("shadow-info")
+                    && logs.contains("indexer-warn")
+                    && !logs.contains("indexer-debug"),
                 "{logs}"
             );
         }
@@ -2521,7 +2527,7 @@ async fn run_usage_metrics_tick(
         let invite_retention_cutoff = chrono::Utc::now() - chrono::Duration::days(30);
         match state
             .db
-            .reap_expired_relay_invites(invite_retention_cutoff)
+            .reap_expired_relay_invites(Scope::Fleet, invite_retention_cutoff)
             .await
         {
             Ok(deleted) if deleted > 0 => {
@@ -2532,7 +2538,11 @@ async fn run_usage_metrics_tick(
                 warn!(error = %error, "failed to reap expired relay invites");
             }
         }
-        match state.db.reap_expired_pin_command_records().await {
+        match state
+            .db
+            .reap_expired_pin_command_records(Scope::Fleet)
+            .await
+        {
             Ok(removed) if removed > 0 => {
                 info!(removed, "reaped expired pin command records");
             }
@@ -2565,37 +2575,19 @@ mod tests {
     use std::time::Duration;
 
     use tokio_util::sync::CancellationToken;
-    use uuid::Uuid;
 
     use super::{
-        buzz_auto_migrate_enabled, connect_audit_pool, connect_search_pool,
-        counted_partition_audit, idle_timeout_secs, jwks_next_retry_after_failed_refresh,
-        nip_fi_jwks_refresh_loop, refresh_legacy_active_gauge_recency, relay_keypair_from_config,
+        buzz_auto_migrate_enabled, counted_partition_audit, idle_timeout_secs,
+        jwks_next_retry_after_failed_refresh, nip_fi_jwks_refresh_loop,
+        refresh_legacy_active_gauge_recency, relay_keypair_from_config,
         run_jwks_refresh_supervisor, run_periodic_until_cancelled, startup_partition_audit,
         PartitionAuditSchedule,
     };
-    use buzz_db::DbConfig;
     use metrics::GaugeFn;
     use metrics_util::{
         debugging::DebugValue,
         registry::{GenerationalAtomicStorage, Registry},
     };
-
-    #[tokio::test]
-    async fn search_pool_is_lazy_prefers_the_reader_and_bounds_acquire() {
-        // Unroutable per RFC 5737 TEST-NET-1: construction must not dial it.
-        let config = DbConfig {
-            read_database_url: Some("postgres://u:p@192.0.2.1:5432/none".to_owned()), // sadscan:disable np.postgres.1
-            ..DbConfig::default()
-        };
-        let pool = connect_search_pool(&config).expect("lazy construction must not dial");
-        assert_eq!(pool.connect_options().get_host(), "192.0.2.1");
-        assert_eq!(
-            pool.options().get_acquire_timeout(),
-            Duration::from_secs(config.acquire_timeout_secs),
-            "a dead reader must fail a search within the writer's acquire bound"
-        );
-    }
 
     #[tokio::test(start_paused = true)]
     async fn periodic_loop_exits_immediately_on_cancellation() {
@@ -2620,81 +2612,6 @@ mod tests {
             .expect("loop must not wait for the next interval")
             .expect("loop task");
         assert!(tick_count.load(std::sync::atomic::Ordering::Relaxed) <= 1);
-    }
-
-    async fn audit_writer_pool_installs_timeouts_and_bounds_advisory_lock_waits() {
-        let database_url = std::env::var("DATABASE_URL").expect("DATABASE_URL");
-        let pool = connect_audit_pool(&DbConfig {
-            database_url,
-            max_connections: 2,
-            min_connections: 0,
-            lock_timeout_ms: 500,
-            idle_txn_timeout_ms: 60_000,
-            statement_timeout_ms: 0,
-            ..DbConfig::default()
-        })
-        .await
-        .expect("connect audit writer pool");
-
-        let (lock, idle, statement): (String, String, String) = sqlx::query_as(
-            "SELECT current_setting('lock_timeout'), \
-                    current_setting('idle_in_transaction_session_timeout'), \
-                    current_setting('statement_timeout')",
-        )
-        .fetch_one(&pool)
-        .await
-        .expect("read effective audit writer GUCs");
-        assert_eq!(lock, "500ms");
-        assert_eq!(idle, "1min");
-        assert_eq!(
-            statement, "5min",
-            "a disabled statement timeout installs the maximum"
-        );
-        let push: String = sqlx::query_scalar("SELECT current_setting('buzz.push_enabled')")
-            .fetch_one(&pool)
-            .await
-            .expect("audit pool push setting");
-        assert_eq!(push, "off");
-
-        let lock_key = i64::from_be_bytes(
-            Uuid::new_v4().as_bytes()[..8]
-                .try_into()
-                .expect("eight UUID bytes"),
-        );
-        let mut holder = pool.acquire().await.expect("audit lock holder");
-        sqlx::query("SELECT pg_advisory_lock($1)")
-            .bind(lock_key)
-            .execute(&mut *holder)
-            .await
-            .expect("hold audit advisory lock");
-
-        let started = std::time::Instant::now();
-        let mut waiter = pool.acquire().await.expect("audit lock waiter");
-        let error = sqlx::query("SELECT pg_advisory_lock($1)")
-            .bind(lock_key)
-            .execute(&mut *waiter)
-            .await
-            .expect_err("audit advisory-lock waiter must time out");
-        let code = match &error {
-            sqlx::Error::Database(db_error) => db_error.code().map(|code| code.to_string()),
-            other => panic!("expected database error, got {other:?}"),
-        };
-        assert_eq!(code.as_deref(), Some("55P03"));
-        assert!(started.elapsed() < Duration::from_secs(5));
-
-        sqlx::query("SELECT pg_advisory_unlock($1)")
-            .bind(lock_key)
-            .execute(&mut *holder)
-            .await
-            .expect("release audit advisory lock");
-    }
-
-    mod postgres_tests {
-        #[tokio::test]
-        #[ignore = "requires Postgres"]
-        async fn audit_writer_pool_installs_timeouts_and_bounds_advisory_lock_waits() {
-            super::audit_writer_pool_installs_timeouts_and_bounds_advisory_lock_waits().await;
-        }
     }
 
     #[tokio::test(start_paused = true)]

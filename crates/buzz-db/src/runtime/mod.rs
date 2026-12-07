@@ -1,5 +1,5 @@
-mod admitted_tx;
 mod cold_start;
+mod community_tx;
 mod connection_lifetime;
 mod connection_observability;
 mod history_reads;
@@ -7,14 +7,16 @@ pub mod migration;
 pub(crate) mod observability;
 pub(crate) mod push_enqueue;
 pub mod replica_fence;
+mod scope;
 
-pub use admitted_tx::AdmittedTx;
 pub use cold_start::ColdStartError;
+pub use community_tx::CommunityTx;
 pub use connection_observability::{DbConnectionOutcome, DbConnectionStep};
 pub(crate) use connection_observability::{
     CONNECTION_DURATION_STEPS, CONNECTION_RAW_SERIES_PER_POD, CONNECTION_STARTED_STEPS,
     CONNECTION_TERMINALS,
 };
+pub use scope::{Scope, WriteScope, HOME_CHANNEL_ID};
 
 use crate::{deletion, event, DbError, EventQuery, Result};
 use buzz_datastore_tracing::datastore_span;
@@ -36,15 +38,19 @@ use buzz_core::{CommunityId, StoredEvent};
 ///
 /// Duplicate inserts are silently skipped with `INSERT ... ON CONFLICT DO
 /// NOTHING`.
-pub async fn insert_mentions(
+///
+/// Scope: [`Scope::Channel`] for an event in a channel, or [`Scope::Home`]
+/// for an event with no channel. A cross-scope write: it writes one mention
+/// row per p-tagged user ([`Scope::User`]).
+pub(crate) async fn insert_mentions(
     pool: &PgPool,
-    community_id: CommunityId,
+    scope: Scope,
     event: &nostr::Event,
-    channel_id: Option<Uuid>,
 ) -> Result<()> {
+    let (community_id, channel_id) = scope.channel_or_home_key()?;
     let mut tx = begin_community_event_write_transaction(
         pool,
-        community_id,
+        WriteScope::channel_or_home(community_id, channel_id),
         observability::WriterOperation::EventWrite,
     )
     .await?;
@@ -56,10 +62,11 @@ pub async fn insert_mentions(
 /// writes use this so the authoritative event and its discovery index commit
 /// or roll back as one unit.
 pub(crate) async fn insert_mentions_in_transaction(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     event: &nostr::Event,
     channel_id: Option<Uuid>,
 ) -> Result<()> {
+    // scope-lint: manual: INSERT writes community_id (bound from tx) on every event_mentions row
     let community_id = tx.community();
     let p_tags: Vec<&str> = event
         .tags
@@ -141,10 +148,10 @@ pub(crate) async fn insert_mentions_in_transaction(
 /// deletion lock before any serving mutation.
 async fn begin_community_write_transaction_with_metric_population(
     pool: &PgPool,
-    community: CommunityId,
+    scope: WriteScope,
     operation: observability::WriterOperation,
     metric_population: CommunityEventWriteMetricPopulation,
-) -> Result<AdmittedTx> {
+) -> Result<CommunityTx> {
     let connection = match metric_population {
         CommunityEventWriteMetricPopulation::TypedOnly => {
             observability::acquire_writer(pool, operation).await?
@@ -154,7 +161,9 @@ async fn begin_community_write_transaction_with_metric_population(
         }
     };
     let tx = sqlx::Transaction::begin(connection, None).await?;
-    AdmittedTx::admit(tx, &deletion::DeletionStore::new(pool.clone()), community).await
+    // Admission locks the scope's community. Callers that have not moved to a
+    // narrower scope yet pass the whole community.
+    CommunityTx::admit(tx, &deletion::DeletionStore::new(pool.clone()), scope).await
 }
 
 #[derive(Clone, Copy)]
@@ -165,12 +174,12 @@ enum CommunityEventWriteMetricPopulation {
 
 pub(crate) async fn begin_community_event_write_transaction(
     pool: &PgPool,
-    community: CommunityId,
+    scope: WriteScope,
     operation: observability::WriterOperation,
-) -> Result<AdmittedTx> {
+) -> Result<CommunityTx> {
     begin_community_write_transaction_with_metric_population(
         pool,
-        community,
+        scope,
         operation,
         CommunityEventWriteMetricPopulation::TypedOnly,
     )
@@ -179,12 +188,12 @@ pub(crate) async fn begin_community_event_write_transaction(
 
 pub(crate) async fn begin_community_event_write_transaction_with_legacy_metrics(
     pool: &PgPool,
-    community: CommunityId,
+    scope: WriteScope,
     operation: observability::WriterOperation,
-) -> Result<AdmittedTx> {
+) -> Result<CommunityTx> {
     begin_community_write_transaction_with_metric_population(
         pool,
-        community,
+        scope,
         operation,
         CommunityEventWriteMetricPopulation::LegacyCompatibility,
     )
@@ -197,10 +206,10 @@ pub(crate) async fn begin_community_write_transaction(
     pool: &PgPool,
     community: CommunityId,
     operation: observability::WriterOperation,
-) -> Result<AdmittedTx> {
+) -> Result<CommunityTx> {
     begin_community_write_transaction_with_metric_population(
         pool,
-        community,
+        WriteScope::Community(community),
         operation,
         CommunityEventWriteMetricPopulation::TypedOnly,
     )
@@ -213,7 +222,7 @@ pub(crate) async fn begin_community_sweep_transaction(
     pool: &PgPool,
     community: CommunityId,
     operation: observability::WriterOperation,
-) -> Result<Option<AdmittedTx>> {
+) -> Result<Option<CommunityTx>> {
     match begin_community_write_transaction(pool, community, operation).await {
         Ok(tx) => Ok(Some(tx)),
         Err(DbError::AccessDenied(_)) => Ok(None),
@@ -234,7 +243,7 @@ pub(crate) async fn sweep_admitted_communities<T, F, Fut>(
     mut mutate: F,
 ) -> Vec<T>
 where
-    F: FnMut(Uuid, AdmittedTx) -> Fut,
+    F: FnMut(Uuid, CommunityTx) -> Fut,
     Fut: std::future::Future<Output = Result<T>>,
 {
     let mut committed = Vec::new();
@@ -608,6 +617,33 @@ struct ReaderWarmReport {
     failed: u32,
 }
 
+/// Which database a session reached and its read-only session settings,
+/// from [`Db::session_identity`].
+///
+/// The read-only flags are session settings. They do not show what the role
+/// is allowed to write.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct SessionIdentity {
+    /// `current_database()`.
+    pub database: String,
+    /// `current_user`.
+    pub user: String,
+    /// `current_schema()`.
+    pub schema: String,
+    /// Whether new transactions on the session start read-only.
+    pub default_transaction_read_only: bool,
+    /// Whether the session's current transaction is read-only.
+    pub transaction_read_only: bool,
+}
+
+impl SessionIdentity {
+    /// Whether both read-only settings are on: new transactions start
+    /// read-only, and so does the current one.
+    pub fn is_read_only(&self) -> bool {
+        self.default_transaction_read_only && self.transaction_read_only
+    }
+}
+
 /// Snapshot of Postgres connection pool utilisation.
 #[derive(Debug, Clone, Copy)]
 pub struct DbPoolStats {
@@ -758,7 +794,7 @@ pub struct DbConfig {
     /// Whether every new writer-pool connection defaults all transactions to
     /// read-only. Intended for operator audit commands, never the relay pool.
     pub default_transaction_read_only: bool,
-    /// `pool_role` label for metrics of the pool [`Db::connect_writer_pool`]
+    /// `pool_role` label for metrics of the pool `Db::connect_writer_pool`
     /// builds from this config. Defaults to [`DbPoolRole::Writer`]; the
     /// relay's audit pool sets [`DbPoolRole::Audit`] so its connection
     /// retirements do not count as the serving writer's.
@@ -924,7 +960,7 @@ impl Db {
     ///
     /// New pools follow the rule above unless they have a reason as specific
     /// as these.
-    pub async fn connect_writer_pool(config: &DbConfig) -> Result<PgPool> {
+    pub(crate) async fn connect_writer_pool(config: &DbConfig) -> Result<PgPool> {
         use connection_observability::{
             classify_pool_outcome, record_milestone, DbConnectionStep, DbConnectionStepAttempt,
         };
@@ -1474,10 +1510,12 @@ impl Db {
         Self::read_pool_boot_ping_once(read_pool, self.reader_aurora_identity.clone()).await;
     }
 
-    /// Creates a `Db` from an existing `PgPool` (useful in tests).
+    /// Creates a `Db` from an existing `PgPool`. Tests only: needs the
+    /// `test-support` feature outside this crate.
     ///
     /// Does not start a push producer or configure sessions. Serving writers
     /// that need push must use [`Db::new`] with `push_enabled` instead.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn from_pool(pool: PgPool) -> Self {
         Self {
             media_authorization_slots: media_authorization_slots(&pool),
@@ -1494,13 +1532,14 @@ impl Db {
         }
     }
 
-    /// Creates a `Db` from distinct writer and read pools (useful in tests,
-    /// where a second database stands in for a lagged replica).
+    /// Creates a `Db` from distinct writer and read pools. Tests only: a
+    /// second database stands in for a lagged replica.
     ///
     /// The fence starts closed; tests that want cursor pages served by the
     /// fake replica must open it via
     /// [`replica_fence::ReplicaFence::force_open_for_tests`] (see
     /// [`Db::fence`]).
+    #[cfg(any(test, feature = "test-support"))]
     pub fn from_pools(pool: PgPool, read_pool: PgPool) -> Self {
         Self {
             media_authorization_slots: media_authorization_slots(&pool),
@@ -1520,7 +1559,7 @@ impl Db {
     }
 
     /// Test hook: set the head-fetch routing budget (Predicate A), which
-    /// [`Db::from_pools`] leaves disabled.
+    /// `Db::from_pools` leaves disabled.
     pub fn set_replica_read_max_age_for_tests(&mut self, budget: Option<Duration>) {
         self.replica_read_max_age = budget;
     }
@@ -1840,6 +1879,7 @@ impl Db {
             Ok(connection) => connection,
         };
 
+        // scope-lint: manual: callers pass a readiness probe (SELECT 1) that reads no table
         match tokio::time::timeout_at(deadline, sqlx::query(query).execute(&mut *connection)).await
         {
             Err(_) => DbReadinessOutcome::QueryTimeout,
@@ -1866,12 +1906,59 @@ impl Db {
 
     /// Return a reference to the writer pool.
     ///
-    /// Callers that need a pool handle for standalone free functions (e.g.,
-    /// `buzz_db::insert_mentions`) can use this. Prefer the `Db` method
-    /// equivalents when they exist; use `pool()` only for functions that have
-    /// no `Db` wrapper yet.
+    /// Tests only (the `test-support` feature outside this crate): they use
+    /// it to seed and inspect rows directly. Production code goes through a
+    /// named `Db` method.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn pool(&self) -> &PgPool {
         &self.pool
+    }
+
+    /// How long a writer-pool acquire waits for a connection before it fails.
+    pub fn acquire_timeout(&self) -> Duration {
+        self.pool.options().get_acquire_timeout()
+    }
+
+    /// Index `event`'s `p`-tag mentions in a new admitted transaction, after
+    /// the event itself has committed.
+    ///
+    /// Writes that must commit the event and its mentions together use
+    /// the event write transaction instead.
+    ///
+    /// Scope: [`Scope::Channel`] for an event in a channel, or [`Scope::Home`]
+    /// for an event with no channel. A cross-scope write: it writes one mention
+    /// row per p-tagged user ([`Scope::User`]).
+    pub async fn insert_mentions(&self, scope: Scope, event: &nostr::Event) -> Result<()> {
+        insert_mentions(&self.pool, scope, event).await
+    }
+
+    /// Start writing search outbox rows on admission, for the life of the
+    /// process. See [`crate::search_outbox`] for when to call it.
+    pub async fn enable_search_outbox(&self) -> Result<()> {
+        crate::search_outbox::enable(&self.pool).await
+    }
+
+    /// Report the database, role, schema, and read-only session settings of
+    /// a writer-pool session.
+    ///
+    /// Operator tools use this to show which database they reached and to
+    /// refuse to run unless [`SessionIdentity::is_read_only`] holds.
+    pub async fn session_identity(&self) -> Result<SessionIdentity> {
+        let (database, user, schema, default_transaction_read_only, transaction_read_only) =
+            sqlx::query_as(
+                "SELECT current_database()::text, current_user::text, current_schema()::text, \
+                        current_setting('default_transaction_read_only') = 'on', \
+                        current_setting('transaction_read_only') = 'on'",
+            )
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(SessionIdentity {
+            database,
+            user,
+            schema,
+            default_transaction_read_only,
+            transaction_read_only,
+        })
     }
 
     /// Refresh all expected operation-specific waiter gauges, including zero.
@@ -1899,28 +1986,27 @@ impl Db {
         })
     }
 
-    /// Begin an event-write transaction admitted for `community`.
+    /// Begin an event-write transaction admitted for the community of `scope`.
+    ///
+    /// Scope: any [`WriteScope`]. The transaction records `scope`.
     ///
     /// This is the only `Db` constructor for event-write transactions. It takes
     /// the shared community admission lock before returning, so callers that use
     /// it cannot take domain or row locks ahead of tenant admission, and a
     /// quiescing community rejects the write at entry rather than at its first
-    /// fenced statement. The returned [`AdmittedTx`] is the only type the
+    /// fenced statement. The returned [`CommunityTx`] is the only type the
     /// event-write `*_in_transaction` helpers accept, and it carries
-    /// `community`, so the compiler rejects a raw transaction or one admitted
-    /// for another community. Outside this crate, [`AdmittedTx::commit`] is
-    /// the only commit path; see [`AdmittedTx`] for the in-crate limit.
+    /// the scope's community, so the compiler rejects a raw transaction or one admitted
+    /// for another community. Outside this crate, [`CommunityTx::commit`] is
+    /// the only commit path; see [`CommunityTx`] for the in-crate limit.
     ///
     /// Its own datastore span, so a writer acquire timeout is recorded with
     /// its typed error even when the caller maps the error into its own type.
     #[datastore_span(name = "begin_event_write_transaction", system = "postgresql")]
-    pub async fn begin_event_write_transaction(
-        &self,
-        community: CommunityId,
-    ) -> Result<AdmittedTx> {
+    pub async fn begin_event_write_transaction(&self, scope: WriteScope) -> Result<CommunityTx> {
         let mut tx = begin_community_event_write_transaction_with_legacy_metrics(
             &self.pool,
-            community,
+            scope,
             observability::WriterOperation::EventWrite,
         )
         .await?;
@@ -1948,12 +2034,25 @@ impl Db {
     /// External side effects use a durable lease rather than one long-lived DB
     /// transaction. Their final database mutation presents that exact lease so
     /// it may finish during quiescing without admitting any new serving work.
+    ///
+    /// Scope: [`Scope::Channel`] or [`Scope::Home`] for an event with no
+    /// channel, in the lease's own community. The transaction records this
+    /// scope. A cross-scope write: it also writes one mention row per
+    /// p-tagged user ([`Scope::User`]).
     pub async fn insert_event_with_serving_write_guard(
         &self,
+        scope: Scope,
         lease: &deletion::ServingWriteLease,
         event: &nostr::Event,
-        channel_id: Option<Uuid>,
     ) -> Result<(StoredEvent, bool)> {
+        let (community, channel_id) = scope.channel_or_home_key()?;
+        // Reject a scope for another community before taking a connection,
+        // so the mismatch is reported even when the writer pool is busy.
+        if community != lease.community_id {
+            return Err(DbError::InvalidData(
+                "serving write scope is not the lease's community".into(),
+            ));
+        }
         let kind_u16 = event.kind.as_u16();
         let kind_u32 = u32::from(kind_u16);
         if kind_u32 == buzz_core::kind::KIND_AUTH {
@@ -1967,8 +2066,13 @@ impl Db {
             observability::acquire_writer(&self.pool, observability::WriterOperation::EventWrite)
                 .await?;
         let tx = sqlx::Transaction::begin(connection, None).await?;
-        let mut tx =
-            AdmittedTx::admit_with_serving_lease(tx, &self.deletion_store(), lease).await?;
+        let mut tx = CommunityTx::admit_with_serving_lease(
+            tx,
+            &self.deletion_store(),
+            lease,
+            WriteScope::channel_or_home(community, channel_id),
+        )
+        .await?;
         tx.set_push_enqueue(self.push_enqueue.clone());
         event::acquire_canvas_event_write_lock_if_needed(&mut tx, event, channel_id).await?;
         let result =
@@ -2168,7 +2272,7 @@ impl Db {
     /// retryable error.
     fn reject_history_read(path: &'static str, reason: &'static str) -> DbError {
         Self::record_route(path, "rejected", reason);
-        DbError::Sqlx(sqlx::Error::PoolTimedOut)
+        DbError::from(sqlx::Error::PoolTimedOut)
     }
 }
 
@@ -2576,7 +2680,7 @@ mod span_route_tests {
         ));
         query.kinds = Some(vec![1]);
         let ((), fields) = named_records(async {
-            let mut read = Box::pin(db.query_events_routed("cancel_test", &query));
+            let mut read = Box::pin(db.query_events_routed(query.scope(), "cancel_test", &query));
             assert!(futures_util::poll!(read.as_mut()).is_pending());
             drop(read);
         })
@@ -2635,7 +2739,10 @@ mod span_route_tests {
 
         // The client still gets the retryable pool timeout.
         assert!(
-            matches!(result, Err(crate::DbError::Sqlx(sqlx::Error::PoolTimedOut))),
+            matches!(
+                result.as_ref().err().and_then(crate::DbError::driver),
+                Some(sqlx::Error::PoolTimedOut)
+            ),
             "{result:?}"
         );
         let span = "history_admission_test";
@@ -2748,5 +2855,42 @@ mod span_route_tests {
             .collect::<Vec<_>>();
         // The child finishes first.
         assert_eq!(roles, ["reader", "writer"]);
+    }
+}
+
+#[cfg(test)]
+mod serving_write_guard_tests {
+    use super::*;
+
+    /// A scope for another community is refused before the writer checkout,
+    /// so a closed pool still returns `InvalidData`, not a pool error.
+    #[tokio::test]
+    async fn a_mismatched_lease_is_rejected_before_checkout() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy(&crate::test_support::database_url())
+            .expect("construct lazy pool");
+        pool.close().await;
+        let db = Db::from_pool(pool);
+        let lease = deletion::ServingWriteLease {
+            id: Uuid::new_v4(),
+            community_id: CommunityId::from_uuid(Uuid::new_v4()),
+            operation: "scope_test".into(),
+            owner: "serving-write-guard".into(),
+            generation: 1,
+            fence_generation: 1,
+            lease_until: chrono::Utc::now(),
+        };
+        let event = nostr::EventBuilder::new(nostr::Kind::Custom(9), "mismatch")
+            .sign_with_keys(&nostr::Keys::generate())
+            .expect("sign event");
+        let other = CommunityId::from_uuid(Uuid::new_v4());
+        for scope in [Scope::Home(other), Scope::Channel(other, Uuid::new_v4())] {
+            let Err(DbError::InvalidData(_)) = db
+                .insert_event_with_serving_write_guard(scope, &lease, &event)
+                .await
+            else {
+                panic!("a scope for another community must fail before checkout");
+            };
+        }
     }
 }

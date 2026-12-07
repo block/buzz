@@ -26,6 +26,7 @@ pub(super) async fn excluded(
     community: Uuid,
     subject: &str,
 ) -> Result<Vec<Value>> {
+    // scope-lint: fleet: finds the agents a user owns in any community
     let rows: Vec<Value> = sqlx::query_scalar(
         "SELECT jsonb_build_object('pubkey',encode(other.pubkey,'hex'),'reason',
           CASE WHEN scoped.agent_owner_pubkey IS NULL THEN 'no ownership evidence in target community'

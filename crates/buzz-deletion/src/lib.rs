@@ -11,6 +11,8 @@ pub mod user;
 /// Community submission and preparation shared by operator entry points.
 pub mod community;
 
+mod search_resweep;
+
 use std::future::Future;
 #[cfg(test)]
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1028,6 +1030,10 @@ async fn run_loop(
 ) -> Result<i32> {
     let shutdown = shutdown_token();
     let mut ran = false;
+    // Re-sweeps this drain has tried, so one that keeps failing cannot hold
+    // back the requests behind it.
+    let mut resweeps_tried = Vec::new();
+    let mut resweep_failed = false;
     loop {
         if shutdown.is_cancelled() {
             services
@@ -1060,12 +1066,36 @@ async fn run_loop(
             claim
         };
         let Some(mut claim) = claim else {
+            if mode == LoopMode::Drain && request_id.is_none() {
+                if let Some(resweep) = services
+                    .store
+                    .claim_search_index_resweep(
+                        None,
+                        &resweeps_tried,
+                        &executor_id,
+                        DEFAULT_LEASE_DURATION,
+                        search_resweep::SEARCH_INDEX_RESWEEP_DELAY,
+                    )
+                    .await?
+                {
+                    resweeps_tried.push(resweep.request.id);
+                    let output =
+                        search_resweep::resweep_search_index(&services, mode, resweep, &shutdown)
+                            .await?;
+                    print_json(&output)?;
+                    resweep_failed |= output.error.is_some();
+                    if shutdown.is_cancelled() {
+                        return Ok(i32::from(resweep_failed));
+                    }
+                    continue;
+                }
+            }
             if mode == LoopMode::Run && !ran {
                 anyhow::bail!(
                     "deletion request is not runnable, is blocked, or is leased by another executor"
                 );
             }
-            return Ok(0);
+            return Ok(i32::from(resweep_failed));
         };
         ran = true;
         if claim.request.stage == DeletionStage::Submitted {
@@ -1332,7 +1362,7 @@ async fn execute_claim(
             .await?;
         let stage_result = run_stage_with_heartbeat(services, mode, &claim, shutdown).await;
         match stage_result {
-            StageOutcome::Completed => {}
+            StageOutcome::Completed(()) => {}
             StageOutcome::Shutdown => {
                 stop_claim_executor(services, mode, &token).await?;
                 let request = services.store.get(token.request_id).await?;
@@ -1364,26 +1394,26 @@ async fn execute_claim(
     }
 }
 
-enum StageOutcome {
-    Completed,
+enum StageOutcome<T = ()> {
+    Completed(T),
     Shutdown,
     Failed(anyhow::Error),
 }
 
-async fn await_stage<F>(
+async fn await_stage<F, T>(
     stage: F,
     shutdown: &CancellationToken,
     heartbeat_error: &CancellationToken,
-) -> StageOutcome
+) -> StageOutcome<T>
 where
-    F: std::future::Future<Output = Result<()>>,
+    F: std::future::Future<Output = Result<T>>,
 {
     tokio::select! {
         biased;
         _ = shutdown.cancelled() => StageOutcome::Shutdown,
         _ = heartbeat_error.cancelled() => StageOutcome::Failed(DeletionLeaseLost.into()),
         result = stage => match result {
-            Ok(()) => StageOutcome::Completed,
+            Ok(output) => StageOutcome::Completed(output),
             Err(error) => StageOutcome::Failed(error),
         },
     }
@@ -1395,8 +1425,31 @@ async fn run_stage_with_heartbeat(
     claim: &ClaimedDeletion,
     shutdown: &CancellationToken,
 ) -> StageOutcome {
+    run_with_heartbeat(
+        services,
+        mode,
+        &claim.lease,
+        shutdown,
+        |heartbeat_lost| async move { execute_stage(services, claim, &heartbeat_lost).await },
+    )
+    .await
+}
+
+/// Run `operation` while a background task renews `lease`. The operation gets
+/// a token that is cancelled once a renewal fails.
+async fn run_with_heartbeat<F, Fut, T>(
+    services: &Services,
+    mode: LoopMode,
+    lease: &LeaseToken,
+    shutdown: &CancellationToken,
+    operation: F,
+) -> StageOutcome<T>
+where
+    F: FnOnce(CancellationToken) -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+{
     let heartbeat_services = services.clone();
-    let heartbeat_token = claim.lease.clone();
+    let heartbeat_token = lease.clone();
     let heartbeat_mode = mode.as_str();
     let heartbeat_shutdown = CancellationToken::new();
     let heartbeat_cancel = heartbeat_shutdown.clone();
@@ -1430,7 +1483,7 @@ async fn run_stage_with_heartbeat(
     });
 
     let stage = await_stage(
-        execute_stage(services, claim, &heartbeat_error),
+        operation(heartbeat_error.clone()),
         shutdown,
         &heartbeat_error,
     )
@@ -1564,8 +1617,7 @@ async fn execute_stage(
                     DeletionStage::Approved,
                     heartbeat_lost,
                     || async {
-                        search
-                            .preflight()
+                        preflight_search_indexes(services, search)
                             .await
                             .context("OpenSearch preflight failed before fencing")
                     },
@@ -1705,19 +1757,19 @@ async fn execute_stage(
                 .verify_execution_token(&token, DeletionStage::PostgresPurged)
                 .await?;
             let deleted = purge_redis_namespace(&services.redis, request.community_id).await?;
-            let search_deleted = match require_search_index_if_maintained(services).await? {
-                Some(search) => {
-                    purge_search_index(
+            let mut search_deleted = 0;
+            if let Some(search) = require_search_index_if_maintained(services).await? {
+                for index in search_index_targets(services, search).await? {
+                    search_deleted += purge_search_index(
                         services,
-                        search,
+                        &index,
                         &token,
                         DeletionStage::PostgresPurged,
                         heartbeat_lost,
                     )
-                    .await?
+                    .await?;
                 }
-                None => 0,
-            };
+            }
             services
                 .store
                 .verify_execution_token(&token, DeletionStage::PostgresPurged)
@@ -1742,7 +1794,10 @@ async fn execute_stage(
             verify_redis_absence(&services.redis, request.community_id).await?;
             let search_verified = match require_search_index_if_maintained(services).await? {
                 Some(search) => {
-                    verify_search_index_absence(services, search, &token, heartbeat_lost).await?;
+                    for index in search_index_targets(services, search).await? {
+                        verify_search_index_absence(services, &index, &token, heartbeat_lost)
+                            .await?;
+                    }
                     true
                 }
                 None => false,
@@ -1913,6 +1968,48 @@ async fn require_search_index_if_maintained(services: &Services) -> Result<Optio
     Ok(None)
 }
 
+/// Every index that may hold the community's documents. The recorded
+/// generations not yet retired (or the configured index while none is
+/// recorded) come first: a generation is marked retired only once the
+/// cluster answered that its index is gone. Every other index named like a
+/// message index is added, such as one a relay from before generations
+/// created again. A cluster that cannot list its indexes fails the step, so
+/// it retries rather than verifying absence over a partial list.
+async fn search_index_targets(
+    services: &Services,
+    search: &SearchIndex,
+) -> Result<Vec<SearchIndex>> {
+    let generations = services.store.search_index_generations().await?;
+    let mut targets: Vec<SearchIndex> = if generations.is_empty() {
+        vec![search.clone()]
+    } else {
+        generations
+            .iter()
+            .map(|generation| search.at(generation))
+            .collect()
+    };
+    let found = search
+        .message_indexes()
+        .await
+        .context("list OpenSearch message indexes")?;
+    for name in found {
+        if !targets.iter().any(|target| target.index_name() == name) {
+            targets.push(search.at_index(&name));
+        }
+    }
+    Ok(targets)
+}
+
+/// Check that the cluster answers for every index the purge will reach. The
+/// configured index is one of them once a generation is recorded only if it
+/// exists: its alias `{prefix}messages` then points at the recorded indexes.
+async fn preflight_search_indexes(services: &Services, search: &SearchIndex) -> Result<()> {
+    for index in search_index_targets(services, search).await? {
+        index.preflight().await?;
+    }
+    Ok(())
+}
+
 async fn purge_search_index(
     services: &Services,
     search: &SearchIndex,
@@ -1928,6 +2025,10 @@ async fn purge_search_index(
     if missing {
         return Ok(0);
     }
+    run_guarded_external_step(services, token, expected_stage, heartbeat_lost, || async {
+        search.prepare_purge().await.map_err(anyhow::Error::from)
+    })
+    .await?;
     if !search.is_serverless() {
         run_guarded_external_step(services, token, expected_stage, heartbeat_lost, || async {
             search.refresh().await.map_err(anyhow::Error::from)
@@ -1959,12 +2060,25 @@ async fn purge_search_index(
                     .map_err(anyhow::Error::from)
             })
             .await?;
+        // OpenSearch applies a bulk request item by item, so the items that
+        // did not fail are deleted even when the request as a whole failed.
+        // Record them first: they count as progress, and a later scan cannot
+        // see them to count them again.
+        let unapplied = outcome.failed.len() + outcome.rejected.len();
+        let applied = event_ids.len().saturating_sub(unapplied) as u64;
+        if applied > 0 {
+            services
+                .store
+                .record_search_index_purge_progress(token, expected_stage, applied)
+                .await?;
+        }
+        deleted += applied;
         if outcome.throttled {
             return Err(transient(
                 "search index throttled community purge bulk delete",
             ));
         }
-        if !outcome.failed.is_empty() || !outcome.rejected.is_empty() {
+        if unapplied > 0 {
             return Err(transient(format!(
                 "search index failed to delete {} documents ({} rejected) for community {} ({})",
                 outcome.failed.len(),
@@ -1973,7 +2087,6 @@ async fn purge_search_index(
                 outcome.reason.as_deref().unwrap_or("unknown"),
             )));
         }
-        deleted += event_ids.len() as u64;
         if event_ids.len() < SEARCH_PURGE_PAGE_SIZE {
             break;
         }
@@ -1985,6 +2098,10 @@ async fn purge_search_index(
         })
         .await?;
     }
+    services
+        .store
+        .complete_search_index_purge(token, expected_stage)
+        .await?;
     Ok(deleted)
 }
 
@@ -2152,6 +2269,7 @@ fn print_json(value: &impl Serialize) -> Result<()> {
 #[cfg(test)]
 mod postgres_tests {
     use super::*;
+    use buzz_db::Scope;
 
     #[test]
     fn submit_host_prefers_explicit_host() {
@@ -2249,7 +2367,7 @@ mod postgres_tests {
         assert!(validate_approved_schema(&manifest(&with_retiring), &without_retiring).is_err());
     }
 
-    fn empty_storage_manifest(community: buzz_core::CommunityId) -> StorageManifest {
+    pub(crate) fn empty_storage_manifest(community: buzz_core::CommunityId) -> StorageManifest {
         StorageManifest {
             version: 4,
             prefixes: tenant_prefixes(*community.as_uuid())
@@ -2270,7 +2388,7 @@ mod postgres_tests {
             .expect("BUZZ_TEST_DATABASE_URL or DATABASE_URL is required")
     }
 
-    async fn claimed_test_deletion(prefix: &str) -> (Db, Services, ClaimedDeletion) {
+    pub(crate) async fn claimed_test_deletion(prefix: &str) -> (Db, Services, ClaimedDeletion) {
         let pool = sqlx::PgPool::connect(&test_database_url())
             .await
             .expect("connect deletion engine test DB");
@@ -2284,6 +2402,94 @@ mod postgres_tests {
     /// A migrated database of its own, named `{prefix}_{uuid}`, for a test
     /// that changes the catalog: other tests would see the change as drift.
     /// Drop it with [`drop_scratch_test_db`].
+    /// An HTTP proxy in front of the test cluster that answers 403 to
+    /// `_cat/indices` while `refuse` is set, as a cluster whose access
+    /// policy denies listing does, and forwards every other request.
+    struct ListingGate {
+        url: String,
+        refuse: Arc<std::sync::atomic::AtomicBool>,
+        server: tokio::task::JoinHandle<()>,
+    }
+
+    impl ListingGate {
+        async fn start(upstream: String) -> Self {
+            let refuse = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let state = (refuse.clone(), reqwest::Client::new(), upstream);
+            let app = axum::Router::new()
+                .fallback(forward_unless_listing_refused)
+                .with_state(state);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind listing gate");
+            let url = format!("http://{}", listener.local_addr().expect("gate address"));
+            let server = tokio::spawn(async move {
+                axum::serve(listener, app)
+                    .await
+                    .expect("serve listing gate");
+            });
+            Self {
+                url,
+                refuse,
+                server,
+            }
+        }
+
+        fn refuse_listing(&self, refuse: bool) {
+            self.refuse
+                .store(refuse, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    impl Drop for ListingGate {
+        fn drop(&mut self) {
+            self.server.abort();
+        }
+    }
+
+    async fn forward_unless_listing_refused(
+        axum::extract::State((refuse, client, upstream)): axum::extract::State<(
+            Arc<std::sync::atomic::AtomicBool>,
+            reqwest::Client,
+            String,
+        )>,
+        request: axum::extract::Request,
+    ) -> axum::response::Response {
+        let (parts, body) = request.into_parts();
+        if parts.uri.path().starts_with("/_cat/indices")
+            && refuse.load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return axum::response::Response::builder()
+                .status(403)
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(
+                    r#"{"status":403,"error":{"reason":"403 Forbidden","type":"Forbidden"}}"#,
+                ))
+                .expect("refused listing");
+        }
+        let body = axum::body::to_bytes(body, usize::MAX)
+            .await
+            .expect("request body");
+        let path = parts.uri.path_and_query().map_or("/", |path| path.as_str());
+        let method =
+            reqwest::Method::from_bytes(parts.method.as_str().as_bytes()).expect("request method");
+        let mut forwarded = client.request(method, format!("{upstream}{path}"));
+        for (name, value) in &parts.headers {
+            if name != "host" && name != "content-length" {
+                forwarded = forwarded.header(name.as_str(), value.as_bytes());
+            }
+        }
+        let answer = forwarded.body(body).send().await.expect("forward request");
+        let mut response = axum::response::Response::builder().status(answer.status().as_u16());
+        if let Some(kind) = answer.headers().get("content-type") {
+            response = response.header("content-type", kind.as_bytes());
+        }
+        response
+            .body(axum::body::Body::from(
+                answer.bytes().await.expect("upstream body"),
+            ))
+            .expect("forwarded response")
+    }
+
     async fn scratch_test_db(prefix: &str) -> (Db, String) {
         let base_url = test_database_url();
         let name = format!("{prefix}_{}", Uuid::new_v4().simple());
@@ -2332,7 +2538,7 @@ mod postgres_tests {
         let store = db.deletion_store();
         let host = format!("{prefix}-{}.example", Uuid::new_v4().simple());
         let community = db
-            .ensure_configured_community(&host)
+            .ensure_configured_community(Scope::Fleet, &host)
             .await
             .expect("create deletion engine test community");
         let request = store
@@ -2406,14 +2612,14 @@ mod postgres_tests {
         let host = format!("{prefix}-{}.example", Uuid::new_v4().simple());
         let owner = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
         let buzz_db::CreateCommunityWithOwnerResult::Created(community) = db
-            .create_community_with_owner(&host, &owner, &nostr::Keys::generate())
+            .create_community_with_owner(Scope::Fleet, &host, &owner, &nostr::Keys::generate())
             .await
             .map(|write| write.outcome)
             .expect("create owner preparation community")
         else {
             panic!("expected fresh owner preparation community")
         };
-        db.archive_community_owned_by(&host, &owner, "protected.example")
+        db.archive_community_owned_by(Scope::Fleet, &host, &owner, "protected.example")
             .await
             .expect("archive owner preparation community")
             .expect("owned community");
@@ -2481,7 +2687,7 @@ mod postgres_tests {
             owner_preparation_fixture("owner-preparation-dispatch").await;
         let approved_host = format!("approved-{}.example", Uuid::new_v4().simple());
         let approved_community = db
-            .ensure_configured_community(&approved_host)
+            .ensure_configured_community(Scope::Fleet, &approved_host)
             .await
             .expect("create approved community");
         let approved = services
@@ -2567,7 +2773,7 @@ mod postgres_tests {
         let (db, services, claim, inventory) =
             claimed_owner_preparation("owner-preparation-success").await;
         let operator_host = format!("manual-{}.example", Uuid::new_v4().simple());
-        db.ensure_configured_community(&operator_host)
+        db.ensure_configured_community(Scope::Fleet, &operator_host)
             .await
             .expect("create manual community");
         let manual = services
@@ -2839,9 +3045,14 @@ mod postgres_tests {
         )
         .expect("decode frozen inventory");
 
-        db.add_to_allowlist(claim.request.community_id, &[0x41; 32], &[0x42; 32], None)
-            .await
-            .expect("post-inventory serving write");
+        db.add_to_allowlist(
+            Scope::Home(claim.request.community_id),
+            &[0x41; 32],
+            &[0x42; 32],
+            None,
+        )
+        .await
+        .expect("post-inventory serving write");
         let live = services
             .store
             .inventory_schema(claim.request.community_id)
@@ -3146,7 +3357,7 @@ mod postgres_tests {
         let db_permanent = anyhow::Error::from(buzz_db::DbError::DeletionSafety(
             "typed catalog drift".to_string(),
         ));
-        let db_transient = anyhow::Error::from(buzz_db::DbError::Sqlx(sqlx::Error::PoolTimedOut));
+        let db_transient = anyhow::Error::from(buzz_db::DbError::from(sqlx::Error::PoolTimedOut));
         assert!(is_permanent_error(&permanent_error));
         assert!(is_permanent_error(&nested));
         assert!(is_permanent_error(&db_permanent));
@@ -3325,10 +3536,10 @@ mod postgres_tests {
         let services = services_with_infra(services);
         let target = *claim.request.community_id.as_uuid();
         let bystander = *db
-            .ensure_configured_community(&format!(
-                "deletion-bystander-{}.example",
-                Uuid::new_v4().simple()
-            ))
+            .ensure_configured_community(
+                Scope::Fleet,
+                &format!("deletion-bystander-{}.example", Uuid::new_v4().simple()),
+            )
             .await
             .expect("bystander community")
             .id
@@ -3577,10 +3788,10 @@ mod postgres_tests {
             db.migrate().await.expect("migrate serving guard test DB");
         }
         let community = db
-            .ensure_configured_community(&format!(
-                "serving-guard-{}.example",
-                Uuid::new_v4().simple()
-            ))
+            .ensure_configured_community(
+                Scope::Fleet,
+                &format!("serving-guard-{}.example", Uuid::new_v4().simple()),
+            )
             .await
             .expect("create test community")
             .id;
@@ -3702,7 +3913,7 @@ mod postgres_tests {
                 error.downcast_ref::<DeletionLeaseLost>().is_some(),
                 "heartbeat loss must stay typed"
             ),
-            StageOutcome::Completed | StageOutcome::Shutdown => {
+            StageOutcome::Completed(()) | StageOutcome::Shutdown => {
                 panic!("preexisting heartbeat loss must win")
             }
         }
@@ -3714,7 +3925,7 @@ mod postgres_tests {
         let opensearch_url = std::env::var("BUZZ_TEST_OPENSEARCH_URL")
             .unwrap_or_else(|_| "http://127.0.0.1:9200".to_string());
         let (db, mut services, claim) = claimed_test_deletion("deletion-search-purge").await;
-        buzz_db::search_outbox::enable(db.pool())
+        db.enable_search_outbox()
             .await
             .expect("enable search outbox");
 
@@ -3943,9 +4154,12 @@ mod postgres_tests {
             }
         });
 
+        // A database of its own: the recorded index generation below is
+        // deployment-wide, and other tests would purge through it.
+        let (scratch, scratch_name) = scratch_test_db("deletion_search_wiring").await;
         let (db, mut services, mut claim) =
-            claimed_test_deletion("deletion-search-stage-wiring").await;
-        buzz_db::search_outbox::enable(db.pool())
+            claimed_test_deletion_in(scratch, "deletion-search-stage-wiring").await;
+        db.enable_search_outbox()
             .await
             .expect("enable search outbox");
         services.media = Arc::new(
@@ -3998,15 +4212,30 @@ mod postgres_tests {
         );
 
         // Wire real OpenSearch index with 2 target docs and 1 bystander doc.
+        // The documents live in a recorded generation, as after a rebuild:
+        // the alias `{prefix}messages` points at it, not at the configured
+        // index, and preflight, purge and verification must all follow it.
+        // One more target doc sits in an index nothing recorded, created
+        // under the configured name as a relay from before generations
+        // would: the sweep of indexes named like message indexes purges it.
         let prefix = format!("buzz-deletion-wiring-{}-", Uuid::new_v4().simple());
-        let index = SearchIndex::new(&OpenSearchConfig {
-            url: opensearch_url,
+        let gate = ListingGate::start(opensearch_url).await;
+        let configured = SearchIndex::new(&OpenSearchConfig {
+            url: gate.url.clone(),
             basic_auth: None,
             aws_sigv4: None,
             index_prefix: prefix,
         })
         .expect("construct SearchIndex");
-        index.ensure().await.expect("ensure OpenSearch index");
+        let generation = buzz_db::search_index::register_first(
+            db.pool(),
+            configured.generation_names(1),
+            buzz_search::opensearch::MAPPING_VERSION as i32,
+            false,
+        )
+        .await
+        .expect("record an index generation");
+        let index = configured.at(&generation);
 
         let target = claim.request.community_id;
         let bystander = buzz_core::CommunityId::from_uuid(Uuid::new_v4());
@@ -4023,6 +4252,23 @@ mod postgres_tests {
             content: text.to_string(),
         };
         let target_docs = [make_doc(1, "target one"), make_doc(2, "target two")];
+        configured
+            .ensure()
+            .await
+            .expect("create the unrecorded index");
+        let v0 = services
+            .store
+            .next_search_index_version()
+            .await
+            .expect("unrecorded version");
+        assert!(configured
+            .write(target, &[make_doc(4, "target unrecorded")], &[], v0)
+            .await
+            .expect("write the unrecorded target doc")
+            .failed
+            .is_empty());
+        configured.refresh().await.expect("refresh unrecorded doc");
+        index.ensure().await.expect("ensure OpenSearch index");
         let v1 = services
             .store
             .next_search_index_version()
@@ -4046,9 +4292,12 @@ mod postgres_tests {
             .failed
             .is_empty());
         index.refresh().await.expect("refresh seeded docs");
-        services.search = Some(index.clone());
+        services.search = Some(configured.clone());
 
         // Step through Approved -> Fenced -> Drained -> BindingsRemoved -> PostgresPurged -> CachePurged.
+        // While the cluster refuses to list its indexes, the preflight and
+        // the purge each fail and keep their stage: going on with the
+        // recorded generations alone would leave the unrecorded target doc.
         for expected_next in [
             DeletionStage::Fenced,
             DeletionStage::Drained,
@@ -4057,6 +4306,35 @@ mod postgres_tests {
             DeletionStage::CachePurged,
             DeletionStage::LogicallyVerified,
         ] {
+            if matches!(
+                claim.request.stage,
+                DeletionStage::Approved | DeletionStage::PostgresPurged
+            ) {
+                let stage = claim.request.stage;
+                gate.refuse_listing(true);
+                let refused = execute_stage(&services, &claim, &CancellationToken::new())
+                    .await
+                    .expect_err("a step that cannot list indexes must not advance");
+                gate.refuse_listing(false);
+                assert!(
+                    format!("{refused:#}").contains("list OpenSearch message indexes"),
+                    "unexpected error: {refused:#}"
+                );
+                let reloaded = services
+                    .store
+                    .get(claim.request.id)
+                    .await
+                    .expect("reload refused request");
+                assert_eq!(reloaded.stage, stage);
+                assert_eq!(
+                    configured
+                        .at_index(configured.index_name())
+                        .count_community_documents(target)
+                        .await
+                        .expect("unrecorded target count while listing is refused"),
+                    1
+                );
+            }
             execute_stage(&services, &claim, &CancellationToken::new())
                 .await
                 .unwrap_or_else(|err| {
@@ -4074,6 +4352,14 @@ mod postgres_tests {
         }
 
         // W2 & W3: verify target purged, bystander intact, and checkpoints record search details.
+        assert_eq!(
+            configured
+                .at_index(configured.index_name())
+                .count_community_documents(target)
+                .await
+                .expect("unrecorded target count after execute_stage"),
+            0
+        );
         assert_eq!(
             index
                 .count_community_documents(target)
@@ -4100,7 +4386,7 @@ mod postgres_tests {
             .expect("purge_cache_namespace checkpoint");
         assert_eq!(
             cache_checkpoint.detail["deleted_search_documents"],
-            serde_json::json!(2)
+            serde_json::json!(3)
         );
         let verified_checkpoint = inspection
             .checkpoints
@@ -4114,5 +4400,7 @@ mod postgres_tests {
 
         s3_server.abort();
         index.delete().await.expect("cleanup test index");
+        configured.delete().await.expect("cleanup unrecorded index");
+        drop_scratch_test_db(db, &scratch_name).await;
     }
 }

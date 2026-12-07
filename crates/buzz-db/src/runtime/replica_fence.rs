@@ -93,7 +93,7 @@ pub const CREATED_AT_FLOOR_SECS: i64 = 960;
 /// commit hook, candidate tracking or ordering against TTL refresh is needed.
 /// NULL-channel rows never enter covered channel windows and need no query.
 pub(crate) async fn guard_event_created_at_floor(
-    tx: &mut crate::AdmittedTx,
+    tx: &mut crate::CommunityTx,
     created_at: DateTime<Utc>,
     channel_id: Option<Uuid>,
 ) -> crate::Result<()> {
@@ -525,9 +525,9 @@ impl crate::error::DatastoreSpanError for ProbeError {
         }
     }
 
-    fn span_sqlx_error(&self) -> Option<&sqlx::Error> {
+    fn span_driver_error(&self) -> Option<crate::error::SpanDriverError<'_>> {
         match self {
-            Self::Writer(e) => Some(e),
+            Self::Writer(e) => e.span_driver_error(),
             _ => None,
         }
     }
@@ -910,6 +910,7 @@ pub const AURORA_IDENTITY_FN: &str = "aurora_db_instance_identifier";
     pool = "reader"
 )]
 pub async fn reader_supports_aurora_identity(conn: &mut PgConnection) -> Result<bool, sqlx::Error> {
+    // scope-lint: manual: calls an Aurora identity function, touches no table
     match sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT {AURORA_IDENTITY_FN}()"
     )))
@@ -934,6 +935,7 @@ pub async fn observe_heartbeat(
     conn: &mut PgConnection,
     aurora: bool,
 ) -> Result<Option<HeartbeatObservation>, sqlx::Error> {
+    // scope-lint: manual: reads replica_heartbeat only, not a tenant table
     const ADDR_PID: &str = "COALESCE(host(inet_server_addr()) || ':' || \
          inet_server_port()::text, 'local') || ' pid=' || pg_backend_pid()::text";
     let sql = if aurora {

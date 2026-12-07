@@ -12,6 +12,7 @@
 #![allow(clippy::result_large_err)]
 
 use crate::access::{auth_error_code, AccessSlot, AuthMethod, AuthResult};
+use buzz_db::Scope;
 use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
@@ -417,7 +418,7 @@ async fn git_restriction_state(
     community: buzz_core::CommunityId,
     pubkey: &nostr::PublicKey,
 ) -> Result<buzz_db::moderation::RestrictionState, Response> {
-    db.moderation_restriction_state(community, pubkey.as_bytes())
+    db.moderation_restriction_state(Scope::Home(community), pubkey.as_bytes())
         .await
         .map_err(|error| {
             warn!(pubkey = %pubkey.to_hex(), error = %error, "git: ban lookup failed closed");
@@ -782,7 +783,7 @@ pub(super) async fn authorize_git_read(
         limit: Some(1),
         ..buzz_db::EventQuery::for_community(community)
     };
-    let repo_event = match db.query_events(&query).await {
+    let repo_event = match db.query_events(query.scope(), &query).await {
         Ok(mut events) => match events.pop() {
             Some(event) => event,
             None => return Err(denied()),
@@ -822,7 +823,7 @@ pub(super) async fn authorize_git_read(
     };
 
     match db
-        .get_member_role(community, channel_id, &caller.to_bytes())
+        .get_member_role(Scope::Channel(community, channel_id), &caller.to_bytes())
         .await
     {
         Ok(role) if read_role_allows(role.as_deref()) => Ok(repo_event.event),
@@ -2260,13 +2261,21 @@ async fn finalize_push_inner(
                 } else {
                     state
                         .db
-                        .insert_event_with_serving_write_guard(serving_write.lease(), &event, None)
+                        .insert_event_with_serving_write_guard(
+                            buzz_db::Scope::Home(serving_write.lease().community_id),
+                            serving_write.lease(),
+                            &event,
+                        )
                         .await
                 };
                 #[cfg(not(test))]
                 let insert_result = state
                     .db
-                    .insert_event_with_serving_write_guard(serving_write.lease(), &event, None)
+                    .insert_event_with_serving_write_guard(
+                        buzz_db::Scope::Home(serving_write.lease().community_id),
+                        serving_write.lease(),
+                        &event,
+                    )
                     .await;
                 match insert_result {
                     Ok((stored, true)) => {
@@ -2894,9 +2903,9 @@ mod track_c_tests {
                 .await
                 .expect("pubsub manager"),
         );
-        let audit = buzz_audit::AuditService::new(pool.clone());
+        let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
         let auth = buzz_auth::AuthService::new(config.auth.clone());
-        let search = buzz_search::SearchService::new(pool.clone());
+        let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),
             buzz_workflow::WorkflowConfig::default(),
@@ -3057,7 +3066,7 @@ mod track_c_tests {
         );
         let community = state
             .db
-            .ensure_configured_community(&host)
+            .ensure_configured_community(Scope::Fleet, &host)
             .await
             .expect("create test community")
             .id;
@@ -3150,7 +3159,7 @@ mod track_c_tests {
         let host = format!("git-finalize-{}.example", uuid::Uuid::new_v4().simple());
         let community = state
             .db
-            .ensure_configured_community(&host)
+            .ensure_configured_community(Scope::Fleet, &host)
             .await
             .expect("create test community")
             .id;
@@ -3208,7 +3217,11 @@ mod track_c_tests {
         let mut query = buzz_db::event::EventQuery::for_community(community);
         query.kinds = Some(vec![30_618]);
         query.d_tag = Some(repo);
-        let events = state.db.query_events(&query).await.expect("query 30618");
+        let events = state
+            .db
+            .query_events(query.scope(), &query)
+            .await
+            .expect("query 30618");
         assert_eq!(events.len(), 1, "kind:30618 must be durable before release");
         assert!(state
             .db
@@ -3245,7 +3258,7 @@ mod track_c_tests {
         );
         let community = state
             .db
-            .ensure_configured_community(&host)
+            .ensure_configured_community(Scope::Fleet, &host)
             .await
             .expect("create test community")
             .id;
@@ -3286,7 +3299,7 @@ mod track_c_tests {
         );
         let community = state
             .db
-            .ensure_configured_community(&host)
+            .ensure_configured_community(Scope::Fleet, &host)
             .await
             .expect("create test community")
             .id;
@@ -3328,7 +3341,11 @@ mod track_c_tests {
         let mut query = buzz_db::event::EventQuery::for_community(community);
         query.kinds = Some(vec![30_618]);
         query.d_tag = Some(repo);
-        let events = state.db.query_events(&query).await.expect("query 30618");
+        let events = state
+            .db
+            .query_events(query.scope(), &query)
+            .await
+            .expect("query 30618");
         assert_eq!(
             events.len(),
             1,
@@ -3356,7 +3373,7 @@ mod track_c_tests {
         );
         let community = state
             .db
-            .ensure_configured_community(&host)
+            .ensure_configured_community(Scope::Fleet, &host)
             .await
             .expect("create test community")
             .id;
@@ -3394,7 +3411,11 @@ mod track_c_tests {
         let mut query = buzz_db::event::EventQuery::for_community(community);
         query.kinds = Some(vec![30_618]);
         query.d_tag = Some(repo);
-        let events = state.db.query_events(&query).await.expect("query 30618");
+        let events = state
+            .db
+            .query_events(query.scope(), &query)
+            .await
+            .expect("query 30618");
         assert!(
             events.is_empty(),
             "a push that changed no ref must not be attributed to the caller"
@@ -4025,7 +4046,7 @@ mod sec005_postgres_tests {
         let db = setup_db().await;
         let host = format!("sec005-{}.example", uuid::Uuid::new_v4().simple());
         let community = db
-            .ensure_configured_community(&host)
+            .ensure_configured_community(Scope::Fleet, &host)
             .await
             .expect("community")
             .id;
@@ -4035,13 +4056,16 @@ mod sec005_postgres_tests {
         let creator = Keys::generate(); // channel creator, distinct from repo owner
         let creator_pk = creator.public_key().to_bytes().to_vec();
         let member_pk = member_keys.public_key().to_bytes().to_vec();
-        db.ensure_user(community, &creator_pk).await.expect("user");
-        db.ensure_user(community, &member_pk).await.expect("user");
+        db.ensure_user(Scope::Home(community), &creator_pk)
+            .await
+            .expect("user");
+        db.ensure_user(Scope::Home(community), &member_pk)
+            .await
+            .expect("user");
 
         let channel = uuid::Uuid::new_v4();
         db.create_channel_with_id(
-            community,
-            channel,
+            Scope::Channel(community, channel),
             &format!("ch-{}", channel.simple()),
             buzz_db::channel::ChannelType::Stream,
             buzz_db::channel::ChannelVisibility::Open,
@@ -4052,8 +4076,7 @@ mod sec005_postgres_tests {
         .await
         .expect("channel");
         db.add_member(
-            community,
-            channel,
+            Scope::Channel(community, channel),
             &member_pk,
             buzz_core::channel::MemberRole::Member,
             Some(&creator_pk),
@@ -4076,7 +4099,7 @@ mod sec005_postgres_tests {
             }
         }
         let event = announcement(&owner_keys, tags);
-        db.insert_event(community, &event, None)
+        db.insert_event(Scope::Home(community), &event)
             .await
             .expect("30617");
 
@@ -4117,9 +4140,13 @@ mod sec005_postgres_tests {
 
         // Member removed → denied. THE finding-005 exploit shape.
         let member_pk = member.to_bytes().to_vec();
-        f.db.remove_member(f.community, f.channel, &member_pk, &member_pk)
-            .await
-            .expect("self-remove");
+        f.db.remove_member(
+            Scope::Channel(f.community, f.channel),
+            &member_pk,
+            &member_pk,
+        )
+        .await
+        .expect("self-remove");
         assert!(
             authorize_git_read(&f.db, f.community, &member, &f.owner_hex, &f.repo)
                 .await
@@ -4287,7 +4314,7 @@ mod sec005_postgres_tests {
         // at-or-before scoping in `soft_delete_by_coordinate`.
         let deleted =
             f.db.soft_delete_by_coordinate(
-                f.community,
+                Scope::Community(f.community),
                 30617,
                 &owner_pk,
                 &f.repo,
@@ -4321,12 +4348,14 @@ mod sec005_postgres_tests {
         let db = setup_db().await;
         let host = format!("ban-git-{}.example", uuid::Uuid::new_v4().simple());
         let community = db
-            .ensure_configured_community(&host)
+            .ensure_configured_community(Scope::Fleet, &host)
             .await
             .expect("community")
             .id;
         let actor = Keys::generate().public_key().to_bytes().to_vec();
-        db.ensure_user(community, &actor).await.expect("actor");
+        db.ensure_user(Scope::Home(community), &actor)
+            .await
+            .expect("actor");
         (db, community, actor)
     }
 
@@ -4336,7 +4365,9 @@ mod sec005_postgres_tests {
         let (db, community, actor) = setup_ban_community().await;
         let member = Keys::generate();
         let member_pk = member.public_key().to_bytes().to_vec();
-        db.ensure_user(community, &member_pk).await.expect("member");
+        db.ensure_user(Scope::Home(community), &member_pk)
+            .await
+            .expect("member");
 
         assert!(
             deny_banned_git_principal(&db, community, &member.public_key(), None, None, None)
@@ -4345,9 +4376,15 @@ mod sec005_postgres_tests {
             "precondition: an unbanned member passes the git ban gate"
         );
 
-        db.ban_community_member(community, &member_pk, &actor, Some("test"), None)
-            .await
-            .expect("ban");
+        db.ban_community_member(
+            Scope::Home(community),
+            &member_pk,
+            &actor,
+            Some("test"),
+            None,
+        )
+        .await
+        .expect("ban");
 
         let (status, body) = denial_parts(
             deny_banned_git_principal(&db, community, &member.public_key(), None, None, None).await,
@@ -4365,8 +4402,12 @@ mod sec005_postgres_tests {
         let agent = Keys::generate();
         let owner_pk = owner.public_key().to_bytes().to_vec();
         let agent_pk = agent.public_key().to_bytes().to_vec();
-        db.ensure_user(community, &owner_pk).await.expect("owner");
-        db.ensure_user(community, &agent_pk).await.expect("agent");
+        db.ensure_user(Scope::Home(community), &owner_pk)
+            .await
+            .expect("owner");
+        db.ensure_user(Scope::Home(community), &agent_pk)
+            .await
+            .expect("agent");
 
         // A real attestation: the gate must verify it, not trust a claim.
         let auth_tag = buzz_sdk::nip_oa::compute_auth_tag(&owner, &agent.public_key(), "kind=9")
@@ -4387,9 +4428,15 @@ mod sec005_postgres_tests {
         );
 
         // Ban the human only. The agent's own row stays clear.
-        db.ban_community_member(community, &owner_pk, &actor, Some("test"), None)
-            .await
-            .expect("ban owner");
+        db.ban_community_member(
+            Scope::Home(community),
+            &owner_pk,
+            &actor,
+            Some("test"),
+            None,
+        )
+        .await
+        .expect("ban owner");
 
         let (status, _) = denial_parts(
             deny_banned_git_principal(
@@ -4665,9 +4712,10 @@ mod off_mode_precedence_tests {
                     .await
                     .ok()?,
             );
-            let audit = buzz_audit::AuditService::new(pool.clone());
+            let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
             let auth = buzz_auth::AuthService::new(config.auth.clone());
-            let search = buzz_search::SearchService::new(pool.clone());
+            let search =
+                buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
             let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
                 db.clone(),
                 buzz_workflow::WorkflowConfig::default(),
@@ -4715,7 +4763,7 @@ mod off_mode_precedence_tests {
                 let host = format!("git-ban-lookup-{}.test", uuid::Uuid::new_v4().simple());
                 state
                     .db
-                    .ensure_configured_community(&host)
+                    .ensure_configured_community(Scope::Fleet, &host)
                     .await
                     .expect("ensure community");
                 let (db, admin, schema) =
@@ -4854,7 +4902,7 @@ mod off_mode_precedence_tests {
                 let host = format!("git-access-{}.test", uuid::Uuid::new_v4().simple());
                 state
                     .db
-                    .ensure_configured_community(&host)
+                    .ensure_configured_community(Scope::Fleet, &host)
                     .await
                     .expect("ensure community");
                 {
@@ -4905,7 +4953,7 @@ mod off_mode_precedence_tests {
             let tenant = {
                 state
                     .db
-                    .ensure_configured_community(&host)
+                    .ensure_configured_community(Scope::Fleet, &host)
                     .await
                     .expect("ensure community");
                 crate::tenant::bind_community(&state.db, &host)
@@ -5165,7 +5213,7 @@ mod off_mode_precedence_tests {
             );
             state
                 .db
-                .ensure_configured_community(&host)
+                .ensure_configured_community(Scope::Fleet, &host)
                 .await
                 .expect("ensure community");
             let (status, headers, body) = git_request(state, &host, None).await;
@@ -5213,7 +5261,7 @@ mod off_mode_precedence_tests {
             );
             state
                 .db
-                .ensure_configured_community(&host)
+                .ensure_configured_community(Scope::Fleet, &host)
                 .await
                 .expect("ensure community");
             let (status, headers, body) =
@@ -5327,9 +5375,10 @@ mod off_mode_precedence_tests {
                     .await
                     .expect("pubsub"),
             );
-            let audit = buzz_audit::AuditService::new(pool.clone());
+            let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
             let auth = buzz_auth::AuthService::new(config.auth.clone());
-            let search = buzz_search::SearchService::new(pool.clone());
+            let search =
+                buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
             let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
                 db.clone(),
                 buzz_workflow::WorkflowConfig::default(),
@@ -5358,7 +5407,7 @@ mod off_mode_precedence_tests {
             );
             state
                 .db
-                .ensure_configured_community(&host)
+                .ensure_configured_community(Scope::Fleet, &host)
                 .await
                 .expect("ensure community");
 
@@ -5464,9 +5513,10 @@ mod off_mode_precedence_tests {
                     .await
                     .expect("pubsub"),
             );
-            let audit = buzz_audit::AuditService::new(pool.clone());
+            let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
             let auth = buzz_auth::AuthService::new(config.auth.clone());
-            let search = buzz_search::SearchService::new(pool.clone());
+            let search =
+                buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
             let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
                 db.clone(),
                 buzz_workflow::WorkflowConfig::default(),
@@ -5576,7 +5626,7 @@ mod off_mode_precedence_tests {
             );
             state
                 .db
-                .ensure_configured_community(&host)
+                .ensure_configured_community(Scope::Fleet, &host)
                 .await
                 .expect("ensure community");
 

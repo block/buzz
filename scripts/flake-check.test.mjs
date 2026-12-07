@@ -23,7 +23,6 @@ import {
   listPlaywright,
   MAX_PLAYWRIGHT_JOURNEYS,
   nodeTestArgs,
-  parseDartReport,
   parseJunit,
   playwrightRepetitions,
   playwrightShards,
@@ -128,7 +127,6 @@ test("classification follows each runner's test file layout", () => {
     ["desktop/src/shared/ui/thing.jsdom-test.mjs", "node"],
     ["desktop/scripts/demo-build-config.test.mjs", "node"],
     ["desktop/tests/e2e/channels.spec.ts", "playwright"],
-    ["mobile/test/features/invites/invite_join_provider_test.dart", "dart"],
   ])
     assert.equal(classify(file), runner, file);
   for (const file of [
@@ -141,8 +139,6 @@ test("classification follows each runner's test file layout", () => {
     "desktop/tests/e2e/helpers/animations.ts",
     "desktop/tests/e2e/typing-latency.perf.ts",
     "desktop/tests/e2e/fixtures/x.spec.ts",
-    "mobile/lib/main.dart",
-    "mobile/test/helpers.dart",
     "scripts/flake-check.test.mjs",
     "web/src/x.test.mjs",
     // Selections are shell-split downstream; refuse unusual names.
@@ -454,6 +450,7 @@ test("Rust files build only the targets they can be part of, merged per package 
       "crates/buzz-feature-flags/src/launchdarkly.rs::tests::a",
       "crates/buzz-push-gateway/src/lib.rs::tests::b",
       "crates/buzz-core/src/filter.rs::tests::c",
+      "crates/buzz-audit/src/lib.rs::tests::c",
       "desktop/src-tauri/src/lib.rs::tests::d",
       "desktop/src-tauri/tests/rodio_mixer_diagnostic.rs::e",
     ].map((entry) => graphs([entry])),
@@ -463,7 +460,11 @@ test("Rust files build only the targets they can be part of, merged per package 
         "-p buzz-push-gateway --lib --bins",
         "-p buzz-push-gateway --lib --bins --features personal-dev-app-attest",
       ],
-      ["-p buzz-core --lib --bins"],
+      [
+        "-p buzz-core --lib --bins",
+        "-p buzz-core --lib --bins --features http-client",
+      ],
+      ["-p buzz-audit --lib --bins"],
       [
         "-p buzz-desktop --lib --bins",
         "-p buzz-desktop --lib --features mesh-llm",
@@ -914,93 +915,6 @@ test("reports give per-test statuses per iteration", () => {
       ["buzz-core::e2e d", "failed"],
     ]),
   );
-  const event = (value) => JSON.stringify(value);
-  assert.deepEqual(
-    parseDartReport(
-      [
-        event({ type: "start", protocolVersion: "0.1.1" }),
-        event({ type: "suite", suite: { id: 7, path: "/m/test/a_test.dart" } }),
-        event({
-          type: "testStart",
-          test: { id: 1, name: "loading /m/test/a_test.dart", url: null },
-        }),
-        event({
-          type: "testDone",
-          testID: 1,
-          result: "success",
-          hidden: true,
-          skipped: false,
-        }),
-        event({
-          type: "testStart",
-          test: {
-            id: 2,
-            name: "group renders",
-            suiteID: 7,
-            url: "package:flutter_test/src/widget_tester.dart",
-          },
-        }),
-        event({
-          type: "testStart",
-          test: {
-            id: 3,
-            name: "group fails",
-            url: "file:///m/test/a_test.dart",
-          },
-        }),
-        event({
-          type: "testStart",
-          test: { id: 4, name: "later", url: "file:///m/test/b_test.dart" },
-        }),
-        event({
-          type: "testStart",
-          test: {
-            id: 5,
-            name: "widget renders",
-            url: "package:flutter_test/src/widget_tester.dart",
-            root_url: "file:///m/test/b_test.dart",
-          },
-        }),
-        "not json",
-        event({
-          type: "testDone",
-          testID: 2,
-          result: "success",
-          hidden: false,
-          skipped: false,
-        }),
-        event({
-          type: "testDone",
-          testID: 3,
-          result: "error",
-          hidden: false,
-          skipped: false,
-        }),
-        event({
-          type: "testDone",
-          testID: 4,
-          result: "success",
-          hidden: false,
-          skipped: true,
-        }),
-        event({
-          type: "testDone",
-          testID: 5,
-          result: "success",
-          hidden: false,
-          skipped: false,
-        }),
-        event({ type: "done", success: false }),
-      ].join("\n"),
-      "/m/",
-    ),
-    new Map([
-      ["test/a_test.dart › group renders", "passed"],
-      ["test/a_test.dart › group fails", "failed"],
-      ["test/b_test.dart › later", "skipped"],
-      ["test/b_test.dart › widget renders", "passed"],
-    ]),
-  );
   // Playwright lists a --repeat-each journey once per repetition, in order.
   const spec = (title, line, status) => ({
     title,
@@ -1054,11 +968,23 @@ test("repeat invocations mirror the lanes they stand in for", () => {
   // package test-unit runs under a feature, in each graph it runs there, and
   // the desktop crate's default and lib-only mesh-llm lanes.
   const justfile = read("../Justfile");
+  const nextestToml = read("../.config/nextest.toml");
+  const runsWorkspaceUnit = /^ +cargo nextest run --workspace --profile unit-ci$/m.test(
+    justfile,
+  );
   const graphs = {};
   for (const [, crate, features] of justfile.matchAll(
     /^ +cargo nextest run -p ([\w-]+)(?: --features ([\w,-]+))?$/gm,
   )) {
     graphs[crate] ??= [];
+    if (
+      runsWorkspaceUnit &&
+      features &&
+      !nextestToml.includes(`not package(${crate})`) &&
+      !graphs[crate].some((g) => g.features.length === 0)
+    ) {
+      graphs[crate].push({ features: [] });
+    }
     graphs[crate].push({ features: features?.split(",") ?? [] });
   }
   assert.ok(
@@ -1071,6 +997,14 @@ test("repeat invocations mirror the lanes they stand in for", () => {
       "\ndesktop-tauri-test-mesh: _ensure-sidecar-stubs\n    cargo test --manifest-path {{desktop_tauri_manifest}} --features mesh-llm --lib\n",
     ),
   );
+  // The workspace unit run also enables reqwest through the relay dependency.
+  if (runsWorkspaceUnit) {
+    assert.match(
+      read("../crates/buzz-relay/Cargo.toml"),
+      /^buzz-workflow = \{ workspace = true, features = \["reqwest"\] \}$/m,
+    );
+    graphs["buzz-workflow"] = [{ features: ["reqwest"] }];
+  }
   graphs["buzz-desktop"] = [
     { features: [] },
     { features: ["mesh-llm"], lib: true },
@@ -1084,7 +1018,7 @@ test("repeat invocations mirror the lanes they stand in for", () => {
     ),
   );
   const flake = read("../.github/workflows/_ci-flake.yml");
-  for (const runner of ["rust", "tauri", "node", "dart"])
+  for (const runner of ["rust", "tauri", "node"])
     assert.ok(
       flake.includes(`flake-check.mjs ${runner} --iterations=10 $SELECTED`),
       runner,
@@ -1117,7 +1051,7 @@ test("repeat invocations mirror the lanes they stand in for", () => {
   const ci = read("../.github/workflows/ci.yml");
   assert.match(
     ci,
-    /^ {2}flake-check:\n(?: {4}.*\n)*? {4}if: github\.event_name == 'pull_request'\n(?: {4}.*\n)*? {4}uses: \.\/\.github\/workflows\/_ci-flake\.yml\n/m,
+    /^ {2}flake-check:\n(?: {4}.*\n)*? {4}if: github\.event_name == 'pull_request'\n(?: {4}.*\n)*? {4}uses: \$\/\.github\/workflows\/_ci-flake\.yml\n/m,
   );
   assert.doesNotMatch(ci, /needs: \[[^\]]*flake/);
 });

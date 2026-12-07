@@ -16,7 +16,7 @@ name = "buzz-relay"
 path = "src/main.rs"
 
 [dependencies]
-buzz-core = { workspace = true }
+buzz-core = { workspace = true, features = ["http-client"] }
 buzz-conformance = { workspace = true }
 buzz-db = { workspace = true }
 # The relay chooses its flag provider at startup (BUZZ_FEATURE_FLAGS_PROVIDER),
@@ -65,7 +65,6 @@ redis = { workspace = true }
 # transitively, so rustls can't auto-select one — we install ring explicitly in
 # main(). Mirrors buzz-acp's rustls setup for wss://.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
-sqlx = { workspace = true }
 reqwest = { workspace = true }
 base64 = "0.22"
 buzz-sdk = { workspace = true }
@@ -95,6 +94,10 @@ async-compression = { version = "0.4.42", features = ["tokio", "gzip"] }
 dev = ["buzz-auth/dev"]
 
 [dev-dependencies]
+buzz-db = { workspace = true, features = ["test-support"] }
+# Tests seed and inspect rows directly. Production code reaches the
+# database only through buzz-db.
+sqlx = { workspace = true }
 buzz-cli = { path = "../buzz-cli" }
 # Generate ephemeral P-256 signing fixtures; already in the runtime dependency graph.
 ring = "0.17"

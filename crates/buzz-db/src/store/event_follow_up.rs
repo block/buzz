@@ -10,7 +10,7 @@
 //!   row in the same transaction when search indexing is enabled (see
 //!   [`crate::search_outbox`]).
 //! - **Channel TTL refresh.** A channel-scoped event pushes its ephemeral
-//!   channel's `ttl_deadline` forward. [`AdmittedTx`] records the channel and
+//!   channel's `ttl_deadline` forward. [`CommunityTx`] records the channel and
 //!   runs the refresh as the last statement before COMMIT (see
 //!   [`refresh_channel_ttls`]). A refresh failure is logged and counted, and
 //!   the event still commits.
@@ -27,7 +27,7 @@ use chrono::{DateTime, Utc};
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-use crate::{AdmittedTx, DbError, Result};
+use crate::{CommunityTx, DbError, Result};
 
 /// Event kinds that wake push subscribers. Keep identical to the relay's
 /// validated NIP-PL descriptor.
@@ -46,7 +46,7 @@ const SQLSTATE_LOCK_NOT_AVAILABLE: &str = "55P03";
 /// the INSERT, not receipt time. Stages push work for after commit, queues the
 /// search outbox row, and records TTL work.
 pub(crate) async fn after_admitted_insert(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     event_id: &[u8],
     created_at: DateTime<Utc>,
     kind: i32,
@@ -64,7 +64,7 @@ pub(crate) fn ttl_refresh_channel(channel_id: Option<Uuid>, kind: i32) -> Option
 }
 
 /// Refresh the TTL deadline of every channel that received an event in this
-/// transaction. [`AdmittedTx::commit`] calls this as its last work before
+/// transaction. [`CommunityTx::commit`] calls this as its last work before
 /// COMMIT, which keeps the deferred-trigger timing from migration 0024: the
 /// deadline is computed at commit. An ephemeral channel's row lock, taken by
 /// the UPDATE, is held through the remaining refreshes and the COMMIT round
@@ -156,8 +156,8 @@ async fn refresh_channel_ttl(
 }
 
 fn sqlstate(error: &DbError) -> Option<String> {
-    match error {
-        DbError::Sqlx(sqlx::Error::Database(database_error)) => {
+    match error.driver() {
+        Some(sqlx::Error::Database(database_error)) => {
             database_error.code().map(|code| code.into_owned())
         }
         _ => None,

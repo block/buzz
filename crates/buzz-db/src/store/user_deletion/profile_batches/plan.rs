@@ -96,6 +96,7 @@ pub(super) async fn validate_ownership(conn: &mut PgConnection, scope: &Scope) -
 }
 
 pub(super) async fn dependencies(conn: &mut PgConnection, scope: &Scope) -> Result<Vec<String>> {
+    // scope-lint: manual: {table} from fixed list; every SELECT EXISTS has community_id=$1
     let mut blockers = Vec::new();
     // Static fragments only. These checks also run immediately before final user removal.
     // Canvas revisions (40100) and repository announcements/state (30617/30618) survive content and profile cleanup.

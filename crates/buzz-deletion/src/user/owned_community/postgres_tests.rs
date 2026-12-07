@@ -3,6 +3,7 @@ use crate::community::submit_and_prepare;
 use crate::user::summary::summarize_request;
 use buzz_db::entity_deletion::{inventory_digest, NewEntityStage, NextStage, StageTransition};
 use buzz_db::Db;
+use buzz_db::Scope;
 use buzz_media::{MediaConfig, MediaStorage, S3AddressingStyle};
 use sqlx::PgPool;
 use std::sync::Arc;
@@ -24,7 +25,7 @@ async fn fixture() -> Fixture {
         .unwrap();
     let db = Db::from_pool(PgPool::connect(&url).await.unwrap());
     let community = db
-        .ensure_configured_community("owned.example")
+        .ensure_configured_community(Scope::Fleet, "owned.example")
         .await
         .unwrap()
         .id;
@@ -640,7 +641,7 @@ async fn cli_submission_preparation_can_resume_but_cannot_reset_approved_request
 async fn submission_checks_community_identity_before_inserting() {
     let f = fixture().await;
     let other =
-        f.db.ensure_configured_community("other.example")
+        f.db.ensure_configured_community(Scope::Fleet, "other.example")
             .await
             .unwrap()
             .id;
@@ -809,7 +810,7 @@ async fn database_failure_is_not_hidden_by_an_existing_child() {
     .unwrap_err();
     assert!(matches!(
         error.downcast_ref::<buzz_db::DbError>(),
-        Some(buzz_db::DbError::Sqlx(_))
+        Some(buzz_db::DbError::LockTimeout(_))
     ));
     lock.rollback().await.unwrap();
 }

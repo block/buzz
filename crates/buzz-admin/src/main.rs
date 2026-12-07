@@ -26,6 +26,7 @@ mod communities;
 mod deletions;
 mod nip_fi;
 mod nip_fi_policy;
+mod search_index;
 mod user_deletions;
 
 use std::future::Future;
@@ -37,14 +38,13 @@ use anyhow::Result;
 use buzz_core::tenant::{relay_url_authority, TenantContext};
 use buzz_db::{
     partition::{PartitionAuditOutcome, PartitionAuditReport},
-    Db, DbConfig,
+    Db, DbConfig, Scope, SessionIdentity,
 };
 use buzz_media::{BucketSnapshot, MediaConfig, MediaStorage, S3AddressingStyle, SweepError};
 use buzz_pubsub::{EventTopic, PubSubManager};
 use clap::{Parser, Subcommand};
 use nostr::{EventBuilder, Keys, Kind, Tag};
 use serde::Serialize;
-use sqlx::Row;
 use tracing::warn;
 
 #[derive(Parser)]
@@ -135,6 +135,11 @@ enum Command {
         #[command(subcommand)]
         command: deletions::DeletionsCommand,
     },
+    /// Replace or retire the deployment's OpenSearch message index generation.
+    SearchIndex {
+        #[command(subcommand)]
+        command: search_index::SearchIndexCommand,
+    },
     /// Preview real user memberships or manage synthetic user-deletion requests.
     UserDeletions {
         #[command(subcommand)]
@@ -170,7 +175,8 @@ enum ProductFeedbackCommand {
 }
 
 /// JSON log subscriber. Without `RUST_LOG`, it keeps warnings from the
-/// operator's own crates and errors from everything else.
+/// operator's own crates, the community deletion purge's per-batch progress,
+/// and errors from everything else.
 fn log_subscriber<W>(rust_log: Option<&str>, writer: W) -> impl tracing::Subscriber + Send + Sync
 where
     W: for<'w> tracing_subscriber::fmt::MakeWriter<'w> + Send + Sync + 'static,
@@ -178,9 +184,9 @@ where
     tracing_subscriber::fmt()
         .json()
         .with_writer(writer)
-        .with_env_filter(tracing_subscriber::EnvFilter::new(
-            rust_log.unwrap_or("error,buzz_admin=warn,buzz_db=warn,buzz_deletion=warn"),
-        ))
+        .with_env_filter(tracing_subscriber::EnvFilter::new(rust_log.unwrap_or(
+            "error,buzz_admin=warn,buzz_db=warn,buzz_db::store::deletion=info,buzz_deletion=warn",
+        )))
         .finish()
 }
 
@@ -241,6 +247,7 @@ async fn run(cli: Cli) -> Result<i32> {
         Command::Communities { command } => communities::run(command).await,
         Command::Deletions { command } => deletions::run(command).await,
         Command::UserDeletions { command } => user_deletions::run(command).await,
+        Command::SearchIndex { command } => search_index::run(command).await,
         Command::NipFi { command } => nip_fi::run(command).await,
         // Retain transport/file causes for this operator command without changing
         // the diagnostics of other admin commands. Key parse errors are redacted.
@@ -402,15 +409,6 @@ fn storage_config_from_env() -> Result<MediaConfig> {
 }
 
 #[derive(Serialize)]
-struct PartitionAuditIdentity {
-    database: String,
-    user: String,
-    schema: String,
-    default_transaction_read_only: bool,
-    transaction_read_only: bool,
-}
-
-#[derive(Serialize)]
 struct PartitionAuditOutput {
     schema_version: u32,
     mode: &'static str,
@@ -419,7 +417,7 @@ struct PartitionAuditOutput {
     build_url: &'static str,
     outcome: PartitionAuditOutcome,
     months_ahead: u32,
-    identity: PartitionAuditIdentity,
+    identity: SessionIdentity,
     report: PartitionAuditReport,
 }
 
@@ -434,30 +432,13 @@ async fn cmd_partition_audit(months_ahead: u32) -> Result<i32> {
         default_transaction_read_only: true,
         ..DbConfig::default()
     };
-    let pool = Db::connect_writer_pool(&config).await?;
-    let row = sqlx::query(
-        "SELECT current_database() AS database, current_user AS user, \
-                current_schema() AS schema, \
-                current_setting('default_transaction_read_only') = 'on' \
-                    AS default_transaction_read_only, \
-                current_setting('transaction_read_only') = 'on' AS transaction_read_only",
-    )
-    .fetch_one(&pool)
-    .await?;
-    let identity = PartitionAuditIdentity {
-        database: row.try_get("database")?,
-        user: row.try_get("user")?,
-        schema: row.try_get("schema")?,
-        default_transaction_read_only: row.try_get("default_transaction_read_only")?,
-        transaction_read_only: row.try_get("transaction_read_only")?,
-    };
-    if !identity.default_transaction_read_only || !identity.transaction_read_only {
+    let db = Db::new(&config).await?;
+    let identity = db.session_identity().await?;
+    if !identity.is_read_only() {
         anyhow::bail!("partition-audit connection is not read-only");
     }
 
-    let report = Db::from_pool(pool)
-        .audit_partitions_report(months_ahead)
-        .await;
+    let report = db.audit_partitions_report(months_ahead).await;
     let outcome = report.outcome();
     let code = partition_audit_exit_code(outcome);
     println!(
@@ -504,7 +485,13 @@ async fn cmd_add_member(pubkey_arg: String, role: String) -> Result<i32> {
 
     let tenant = resolve_admin_tenant(&db).await?;
     let write = match db
-        .add_relay_member(tenant.community(), &pubkey_hex, &role, None, &relay_keypair)
+        .add_relay_member(
+            Scope::Home(tenant.community()),
+            &pubkey_hex,
+            &role,
+            None,
+            &relay_keypair,
+        )
         .await
     {
         Ok(write) => write,
@@ -544,10 +531,15 @@ async fn cmd_remove_member(pubkey_arg: String, role_filter: Option<String>) -> R
     let tenant = resolve_admin_tenant(&db).await?;
     use buzz_db::relay_members::RemoveResult;
     let result = if let Some(ref role) = role_filter {
-        db.remove_relay_member_if_role(tenant.community(), &pubkey_hex, role, &relay_keypair)
-            .await
+        db.remove_relay_member_if_role(
+            Scope::Home(tenant.community()),
+            &pubkey_hex,
+            role,
+            &relay_keypair,
+        )
+        .await
     } else {
-        db.remove_relay_member(tenant.community(), &pubkey_hex, &relay_keypair)
+        db.remove_relay_member(Scope::Home(tenant.community()), &pubkey_hex, &relay_keypair)
             .await
     };
 
@@ -607,7 +599,10 @@ async fn publish_member_disconnects(
     let Ok(pubkey) = hex::decode(pubkey_hex) else {
         return false;
     };
-    let agents = match db.list_agents_for_owner(tenant.community(), &pubkey).await {
+    let agents = match db
+        .list_agents_for_owner(Scope::Home(tenant.community()), &pubkey)
+        .await
+    {
         Ok(agents) => agents,
         Err(e) => {
             eprintln!(
@@ -638,7 +633,7 @@ async fn cmd_republish_members() -> Result<i32> {
     let (db, pubsub, relay_keypair) = connect_member_services().await?;
     let tenant = resolve_admin_tenant(&db).await?;
     let write = match db
-        .rewrite_nip43_membership_list(tenant.community(), &relay_keypair)
+        .rewrite_nip43_membership_list(Scope::Home(tenant.community()), &relay_keypair)
         .await
     {
         Ok(write) => write,
@@ -656,7 +651,9 @@ async fn cmd_republish_members() -> Result<i32> {
 
 async fn cmd_list_product_feedback(limit: u16) -> Result<i32> {
     let db = connect_db().await?;
-    let feedback = db.list_product_feedback(i64::from(limit)).await?;
+    let feedback = db
+        .list_product_feedback(Scope::Fleet, i64::from(limit))
+        .await?;
     println!("{}", serde_json::to_string_pretty(&feedback)?);
     Ok(0)
 }
@@ -664,7 +661,9 @@ async fn cmd_list_product_feedback(limit: u16) -> Result<i32> {
 async fn cmd_list_members() -> Result<i32> {
     let db = connect_db().await?;
     let tenant = resolve_admin_tenant(&db).await?;
-    let members = db.list_relay_members(tenant.community()).await?;
+    let members = db
+        .list_relay_members(Scope::Home(tenant.community()))
+        .await?;
 
     if members.is_empty() {
         println!("(no relay members)");
@@ -794,14 +793,17 @@ async fn resolve_admin_tenant(db: &Db) -> Result<TenantContext> {
     // — and `wss://relay.example:8443` would resolve `relay.example`. Sharing
     // the helper keeps buzz-admin byte-identical to the community startup seeds.
     let host = relay_url_authority(&relay_url);
-    let record = db.lookup_community_by_host(&host).await?.ok_or_else(|| {
-        anyhow::anyhow!(
-            "RELAY_URL host '{host}' is not mapped to a community.\n\
+    let record = db
+        .lookup_community_by_host(Scope::Fleet, &host)
+        .await?
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "RELAY_URL host '{host}' is not mapped to a community.\n\
              buzz-admin operates on the configured relay's community; ensure the \
              relay has started and seeded its community (or set RELAY_URL to a \
              mapped host)."
-        )
-    })?;
+            )
+        })?;
     Ok(TenantContext::resolved(record.id, record.host))
 }
 
@@ -848,13 +850,14 @@ async fn reconcile_channels(
         .map_err(|e| anyhow::anyhow!("invalid --channel UUID: {e}"))?;
     let channels = if let Some(target) = target_channel {
         vec![db
-            .get_channel(tenant.community(), target)
+            .get_channel(Scope::Channel(tenant.community(), target))
             .await
             .map_err(|_| {
                 anyhow::anyhow!("channel {target} not found in community {}", tenant.host())
             })?]
     } else {
-        db.list_channels(tenant.community(), None).await?
+        db.list_channels(Scope::Home(tenant.community()), None)
+            .await?
     };
     if channels.is_empty() {
         println!("No channels in database.");
@@ -869,12 +872,15 @@ async fn reconcile_channels(
 
         // Check if kind:39000 already exists
         let existing = db
-            .query_events(&EventQuery {
-                kinds: Some(vec![39000]),
-                d_tag: Some(channel_id_str.clone()),
-                limit: Some(1),
-                ..EventQuery::for_community(tenant.community())
-            })
+            .query_events(
+                Scope::Community(tenant.community()),
+                &EventQuery {
+                    kinds: Some(vec![39000]),
+                    d_tag: Some(channel_id_str.clone()),
+                    limit: Some(1),
+                    ..EventQuery::for_community(tenant.community())
+                },
+            )
             .await
             .unwrap_or_default();
 
@@ -883,7 +889,9 @@ async fn reconcile_channels(
             continue;
         }
 
-        let members = db.get_members(tenant.community(), channel.id).await?;
+        let members = db
+            .get_members(Scope::Channel(tenant.community(), channel.id))
+            .await?;
 
         // A targeted repair is deliberately roster-only. kind:39000 metadata
         // is richer than this legacy backfill builder, and kind:39001 is not
@@ -901,8 +909,11 @@ async fn reconcile_channels(
                     .tags(tags)
                     .sign_with_keys(&relay_keys)
                     .map_err(|e| anyhow::anyhow!("sign kind:39000: {e}"))?;
-                db.replace_addressable_event(tenant.community(), &event, Some(channel.id))
-                    .await?;
+                db.replace_addressable_event(
+                    Scope::Channel(tenant.community(), channel.id),
+                    &event,
+                )
+                .await?;
             }
 
             // kind:39001 — admins
@@ -916,8 +927,11 @@ async fn reconcile_channels(
                     .tags(tags)
                     .sign_with_keys(&relay_keys)
                     .map_err(|e| anyhow::anyhow!("sign kind:39001: {e}"))?;
-                db.replace_addressable_event(tenant.community(), &event, Some(channel.id))
-                    .await?;
+                db.replace_addressable_event(
+                    Scope::Channel(tenant.community(), channel.id),
+                    &event,
+                )
+                .await?;
             }
         }
 
@@ -932,7 +946,7 @@ async fn reconcile_channels(
                 .tags(tags)
                 .sign_with_keys(&relay_keys)
                 .map_err(|e| anyhow::anyhow!("sign kind:39002: {e}"))?;
-            db.replace_addressable_event(tenant.community(), &event, Some(channel.id))
+            db.replace_addressable_event(Scope::Channel(tenant.community(), channel.id), &event)
                 .await?;
         }
 
@@ -986,8 +1000,9 @@ mod tests {
     use super::*;
 
     /// The default subscriber writes the deletion executor's warnings, such
-    /// as a request blocked at claim, as one JSON record with their fields,
-    /// and drops other crates' warnings. RUST_LOG replaces the default.
+    /// as a request blocked at claim, and the purge's per-batch progress as
+    /// JSON records with their fields. It drops other buzz_db info and other
+    /// crates' warnings. RUST_LOG replaces the default.
     #[test]
     fn log_subscriber_writes_deletion_warnings_as_json() {
         let emit = |rust_log: Option<&str>| -> Vec<serde_json::Value> {
@@ -999,20 +1014,28 @@ mod tests {
                     blocked_reason = "catalog drift",
                     "community deletion request blocked at claim"
                 );
-                tracing::info!(target: "buzz_db::store::deletion", "below the default level");
+                tracing::info!(
+                    target: "buzz_db::store::deletion",
+                    rows = 5000,
+                    elapsed_ms = 12,
+                    "community deletion purge batch committed"
+                );
+                tracing::info!(target: "buzz_db::pool", "below the default level");
                 tracing::warn!(target: "sqlx::query", "another crate's warning");
             });
             logs.records()
         };
 
         let logged = emit(None);
-        assert_eq!(logged.len(), 1, "{logged:?}");
+        assert_eq!(logged.len(), 2, "{logged:?}");
         assert_eq!(logged[0]["level"], "WARN");
         assert_eq!(logged[0]["target"], "buzz_db::store::deletion");
         assert_eq!(logged[0]["fields"]["request_id"], "request-1");
         assert_eq!(logged[0]["fields"]["blocked_reason"], "catalog drift");
+        assert_eq!(logged[1]["level"], "INFO");
+        assert_eq!(logged[1]["fields"]["elapsed_ms"], 12);
         assert!(emit(Some("off")).is_empty());
-        assert_eq!(emit(Some("info")).len(), 3);
+        assert_eq!(emit(Some("info")).len(), 4);
     }
 
     /// Log output captured from a test subscriber.

@@ -35,7 +35,7 @@ use buzz_db::channel::{ChannelType, ChannelVisibility};
 use buzz_db::event::ThreadMetadataParams;
 use buzz_db::user_deletion::content_batches::ContentBatchOptions;
 use buzz_db::user_deletion::ExecutionMode;
-use buzz_db::{search_outbox, Db, DbConfig, DeletionTarget};
+use buzz_db::{search_outbox, Db, DbConfig, DeletionTarget, Scope};
 use buzz_search::indexer::Indexer;
 use buzz_search::opensearch::{OpenSearchConfig, SearchIndex};
 use nostr::{Event, EventBuilder, Keys, Kind, Tag, Timestamp};
@@ -634,7 +634,7 @@ async fn write_message(
     let community_id = world.communities[community];
     match &parent {
         None => {
-            db.insert_event(community_id, &event, Some(channel))
+            db.insert_event(Scope::Channel(community_id, channel), &event)
                 .await
                 .expect("insert message");
         }
@@ -650,9 +650,8 @@ async fn write_message(
             let root = root.expect("root");
             let stored = db
                 .insert_event_with_thread_metadata(
-                    community_id,
+                    Scope::Channel(community_id, channel),
                     &event,
-                    Some(channel),
                     Some(ThreadMetadataParams {
                         event_id: event.id.as_bytes(),
                         event_created_at: signed_at(&event),
@@ -715,9 +714,8 @@ async fn delete_event(
         world.tick(),
     );
     db.insert_deletion_event(
-        world.communities[community],
+        Scope::Channel(world.communities[community], channel),
         &deletion,
-        Some(channel),
         None,
         &[DeletionTarget {
             event_id: target.id.as_bytes(),
@@ -798,9 +796,12 @@ async fn writer(db: Db, world: Arc<World>, author: usize, seed: u64, ops: usize)
                 ],
                 world.tick(),
             );
-            db.insert_event(world.communities[community], &edit, Some(message.channel))
-                .await
-                .expect("insert edit");
+            db.insert_event(
+                Scope::Channel(world.communities[community], message.channel),
+                &edit,
+            )
+            .await
+            .expect("insert edit");
             world.messages.lock().expect("model")[target]
                 .edits
                 .push(Edit {
@@ -889,9 +890,7 @@ async fn connect() -> Db {
     })
     .await
     .expect("connect database layer");
-    search_outbox::enable(db.pool())
-        .await
-        .expect("enable outbox");
+    db.enable_search_outbox().await.expect("enable outbox");
     db
 }
 
@@ -901,6 +900,11 @@ async fn reset(db: &Db) {
         .execute(db.pool())
         .await
         .expect("clear outbox");
+    // Each run indexes into an index of its own, which the indexer adopts.
+    sqlx::query("DELETE FROM search_index_generations")
+        .execute(db.pool())
+        .await
+        .expect("forget earlier indexes");
     sqlx::query(
         "INSERT INTO search_backfill (community_id, enqueued, completed_at) \
          SELECT id, 0, now() FROM communities \
@@ -926,7 +930,7 @@ async fn setup_world(db: &Db, rng: &mut StdRng, seed: u64) -> World {
         let mut community_authors = Vec::new();
         for _ in 0..author_count {
             let keys = Keys::generate();
-            db.ensure_user(community, keys.public_key().as_bytes())
+            db.ensure_user(Scope::Home(community), keys.public_key().as_bytes())
                 .await
                 .expect("ensure user");
             community_authors.push(keys);
@@ -935,11 +939,11 @@ async fn setup_world(db: &Db, rng: &mut StdRng, seed: u64) -> World {
         // Its owner never writes: deleting the owner's account deletes the
         // agent's messages too, concurrently with the agent's own writer.
         let owner = Keys::generate();
-        db.ensure_user(community, owner.public_key().as_bytes())
+        db.ensure_user(Scope::Home(community), owner.public_key().as_bytes())
             .await
             .expect("ensure owner");
         db.set_agent_owner(
-            community,
+            Scope::Home(community),
             community_authors[0].public_key().as_bytes(),
             owner.public_key().as_bytes(),
         )
@@ -949,7 +953,7 @@ async fn setup_world(db: &Db, rng: &mut StdRng, seed: u64) -> World {
         for _ in 0..rng.random_range(1..3usize) {
             community_channels.push(
                 db.create_channel(
-                    community,
+                    Scope::Home(community),
                     &format!("ch-{}", Uuid::new_v4().simple()),
                     ChannelType::Stream,
                     ChannelVisibility::Open,
@@ -1005,9 +1009,8 @@ async fn stored_history(db: &Db, world: &World, rng: &mut StdRng) {
                 world.tick(),
             );
             db.insert_event(
-                world.communities[message.community],
+                Scope::Channel(world.communities[message.community], message.channel),
                 &edit,
-                Some(message.channel),
             )
             .await
             .expect("insert edit");

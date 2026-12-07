@@ -8,7 +8,7 @@ use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
 use crate::error::Result;
-use crate::Db;
+use crate::{Db, Scope};
 
 /// A due reminder row returned by [`query_due_reminders`].
 #[derive(Debug)]
@@ -46,6 +46,7 @@ pub async fn query_due_reminders(
     batch_limit: i64,
 ) -> Result<Vec<DueReminder>> {
     let kind_i32 = KIND_EVENT_REMINDER as i32;
+    // scope-lint: fleet: the reminder loop reads due reminders in every community
     let rows = sqlx::query(
         r#"
         SELECT DISTINCT ON (e.community_id, e.pubkey, e.d_tag)
@@ -126,7 +127,7 @@ pub async fn claim_due_reminder_with_stamp(
 ) -> Result<bool> {
     let mut tx = crate::begin_community_event_write_transaction(
         pool,
-        community_id,
+        crate::WriteScope::Community(community_id),
         crate::observability::WriterOperation::EventWrite,
     )
     .await?;
@@ -166,7 +167,7 @@ pub async fn release_due_reminder(
 ) -> Result<bool> {
     let mut tx = crate::begin_community_event_write_transaction(
         pool,
-        community_id,
+        crate::WriteScope::Community(community_id),
         crate::observability::WriterOperation::EventWrite,
     )
     .await?;
@@ -194,36 +195,51 @@ pub async fn release_due_reminder(
 
 impl Db {
     /// Query due reminders ready for delivery.
+    ///
+    /// Scope: [`Scope::Fleet`]. The scan reads every community until
+    /// per-shard due queues exist.
     #[datastore_span(name = "query_due_reminders", system = "postgresql")]
     pub async fn query_due_reminders(
         &self,
+        scope: Scope,
         now_secs: i64,
         batch_limit: i64,
     ) -> Result<Vec<DueReminder>> {
+        scope.fleet_key()?;
         crate::reminder::query_due_reminders(&self.pool, now_secs, batch_limit).await
     }
 
     /// Atomically claim a due reminder for delivery (cross-pod dedup).
+    ///
+    /// Scope: any community scope (cross-scope lookup by event id). The
+    /// caller passes the reminder's channel as [`Scope::Channel`] when it has
+    /// one, else [`Scope::Home`].
     #[datastore_span(name = "claim_due_reminder", system = "postgresql")]
     pub async fn claim_due_reminder(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         event_id: &[u8],
         event_created_at: chrono::DateTime<chrono::Utc>,
     ) -> Result<bool> {
+        let community_id = scope.community_key()?;
         crate::reminder::claim_due_reminder(&self.pool, community_id, event_id, event_created_at)
             .await
     }
 
     /// Atomically claim a due reminder using a caller-supplied delivery stamp.
+    ///
+    /// Scope: any community scope (cross-scope lookup by event id). The
+    /// caller passes the reminder's channel as [`Scope::Channel`] when it has
+    /// one, else [`Scope::Home`].
     #[datastore_span(name = "claim_due_reminder_with_stamp", system = "postgresql")]
     pub async fn claim_due_reminder_with_stamp(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         event_id: &[u8],
         event_created_at: chrono::DateTime<chrono::Utc>,
         delivery_stamp: i64,
     ) -> Result<bool> {
+        let community_id = scope.community_key()?;
         crate::reminder::claim_due_reminder_with_stamp(
             &self.pool,
             community_id,
@@ -235,14 +251,19 @@ impl Db {
     }
 
     /// Release a claimed due reminder after a publish failure.
+    ///
+    /// Scope: any community scope (cross-scope lookup by event id). The
+    /// caller passes the reminder's channel as [`Scope::Channel`] when it has
+    /// one, else [`Scope::Home`].
     #[datastore_span(name = "release_due_reminder", system = "postgresql")]
     pub async fn release_due_reminder(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         event_id: &[u8],
         event_created_at: chrono::DateTime<chrono::Utc>,
         delivery_stamp: i64,
     ) -> Result<bool> {
+        let community_id = scope.community_key()?;
         crate::reminder::release_due_reminder(
             &self.pool,
             community_id,

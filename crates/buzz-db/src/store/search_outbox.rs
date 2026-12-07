@@ -1,9 +1,9 @@
 //! The search outbox: the durable queue between Postgres and the search
 //! index.
 //!
-//! When [`enable`] has been called (the relay does so when it is configured
-//! with an OpenSearch address; account deletion calls [`enable_if_indexed`]
-//! instead), every write that changes what search should return queues a
+//! When [`crate::Db::enable_search_outbox`] has been called (the relay does
+//! so when it is configured with an OpenSearch address; account deletion
+//! calls [`enable_if_indexed`] instead), every write that changes what search should return queues a
 //! `search_outbox` row in the same transaction, so a change always has its
 //! index update queued and a rolled-back write never does. The write makes
 //! no call to the search engine.
@@ -26,7 +26,7 @@ use chrono::{DateTime, Utc};
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
-use crate::{AdmittedTx, Result};
+use crate::{CommunityTx, Result};
 
 /// Event kinds the search index holds; no other kind is ever indexed. They
 /// are the message kinds an edit can replace, so the list has one owner.
@@ -72,7 +72,7 @@ static ENABLED: AtomicBool = AtomicBool::new(false);
 /// Fails, leaving the outbox off, if migrations have not created the table
 /// and the version sequence: enabled without the table, every searchable
 /// insert would fail, and without the sequence, every batch.
-pub async fn enable(pool: &PgPool) -> Result<()> {
+pub(crate) async fn enable(pool: &PgPool) -> Result<()> {
     let exists: bool = sqlx::query_scalar(
         "SELECT EXISTS ( \
                     SELECT 1 FROM information_schema.columns \
@@ -80,14 +80,16 @@ pub async fn enable(pool: &PgPool) -> Result<()> {
                       AND table_name = 'search_outbox' \
                       AND column_name = 'parked_at' \
                 ) \
-                AND to_regclass('public.search_index_version') IS NOT NULL",
+                AND to_regclass('public.search_index_version') IS NOT NULL \
+                AND to_regclass('public.search_index_generations') IS NOT NULL",
     )
     .fetch_one(pool)
     .await?;
     if !exists {
         return Err(crate::DbError::InvalidData(
-            "the search_outbox table (with parked_at) or search_index_version sequence is \
-             missing; run migrations before enabling search indexing"
+            "the search_outbox table (with parked_at), search_index_version sequence or \
+             search_index_generations table is missing; run migrations before enabling \
+             search indexing"
                 .into(),
         ));
     }
@@ -115,7 +117,7 @@ pub async fn enable_if_indexed(conn: &mut sqlx::PgConnection) -> Result<bool> {
     Ok(maintained)
 }
 
-/// Whether an indexing relay has ever run against this database: [`enable`]
+/// Whether an indexing relay has ever run against this database: `enable`
 /// took a value from the version sequence, or (for a relay older than that)
 /// the outbox or the backfill holds rows. The sequence keeps its state while
 /// both tables are empty, as they are before the first backfill and after an
@@ -132,6 +134,7 @@ pub(crate) async fn index_maintained(conn: &mut sqlx::PgConnection) -> Result<bo
     if !tables {
         return Ok(false);
     }
+    // scope-lint: fleet: checks whether the search index holds rows in any community
     Ok(sqlx::query_scalar(
         "SELECT (SELECT is_called FROM search_index_version) \
                 OR EXISTS (SELECT 1 FROM search_outbox) \
@@ -168,7 +171,7 @@ pub async fn next_index_version(pool: &PgPool) -> Result<i64> {
 /// Call while the event's row still exists, before any physical delete in the
 /// same transaction.
 pub(crate) async fn enqueue_in_transaction(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     event_id: &[u8],
     created_at: DateTime<Utc>,
     kind: i32,
@@ -196,7 +199,7 @@ pub(crate) async fn enqueue_in_transaction(
 /// [`enqueue_in_transaction`] for events named by key whose kinds the caller
 /// does not hold. Events of other kinds are skipped.
 pub(crate) async fn enqueue_events_in_transaction(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     event_ids: &[Vec<u8>],
     created_at: &[DateTime<Utc>],
 ) -> Result<()> {
@@ -205,6 +208,7 @@ pub(crate) async fn enqueue_events_in_transaction(
     }
     let community = tx.community();
     // An edit queues the message it targets in its own channel.
+    // scope-lint: manual: every events join and the search_outbox insert bind community_id = $1
     let sql = format!(
         "INSERT INTO search_outbox (community_id, event_id, event_created_at) \
          SELECT $1, e.id, e.created_at \
@@ -297,7 +301,7 @@ pub struct SearchDocument {
 /// [`SearchOutboxBatch::complete`] rolls back and leaves the rows queued.
 #[must_use = "dropping a batch leaves its rows queued; call complete()"]
 pub struct SearchOutboxBatch {
-    tx: AdmittedTx,
+    tx: CommunityTx,
     /// Claimed rows and the events they name.
     rows: Vec<(Uuid, [u8; 32])>,
     /// Events to write to the index.
@@ -489,6 +493,7 @@ async fn claim_batch_inner(
     };
     let mut refused: Vec<Uuid> = skip.iter().map(|community| *community.as_uuid()).collect();
     for _ in 0..CLAIM_COMMUNITY_CANDIDATES {
+        // scope-lint: fleet: picks the next community with queued rows
         let candidate_sql = match mode {
             ClaimMode::Active { .. } => {
                 "SELECT o.community_id FROM search_outbox o \
@@ -537,6 +542,7 @@ async fn claim_batch_inner(
             ClaimMode::Active { .. } => &[head, head.saturating_mul(16)],
             ClaimMode::Parked { .. } => &[head],
         };
+        // scope-lint: manual: search_outbox WHERE community_id = $2; {filter_sql} only adds AND terms
         let part_sql = format!(
             "SELECT p FROM ( \
                  SELECT p FROM ( \
@@ -643,7 +649,7 @@ async fn claim_batch_inner(
 /// Read the current state of each live, searchable queued event, with the
 /// text of its latest live edit in place of its own.
 async fn read_documents(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     queued: &std::collections::BTreeMap<[u8; 32], DateTime<Utc>>,
 ) -> Result<Vec<SearchDocument>> {
     let community = tx.community();
@@ -653,6 +659,7 @@ async fn read_documents(
     // one partition. The latest edit is the one clients show (see
     // `media::latest_message_edit_sql`), read through the partial
     // `idx_events_media_edit_target`, whose predicate needs the literal kind.
+    // scope-lint: manual: every events, channels, users, thread_metadata join is on community_id = $1
     let sql = format!(
         "SELECT e.id, e.kind, e.pubkey, e.channel_id, e.created_at, \
                 COALESCE(edit.content, e.content) AS content, \
@@ -714,6 +721,7 @@ async fn read_documents(
 /// Active (unparked) queued rows, for lag checks and tests.
 pub async fn depth(pool: &PgPool) -> Result<i64> {
     Ok(
+        // scope-lint: fleet: queue depth across all communities
         sqlx::query_scalar("SELECT count(*) FROM search_outbox WHERE parked_at IS NULL")
             .fetch_one(pool)
             .await?,
@@ -723,6 +731,7 @@ pub async fn depth(pool: &PgPool) -> Result<i64> {
 /// Parked rows waiting for a rate-limited retry, across all communities.
 pub async fn parked_depth(pool: &PgPool) -> Result<i64> {
     Ok(
+        // scope-lint: fleet: parked queue depth across all communities
         sqlx::query_scalar("SELECT count(*) FROM search_outbox WHERE parked_at IS NOT NULL")
             .fetch_one(pool)
             .await?,
@@ -732,6 +741,7 @@ pub async fn parked_depth(pool: &PgPool) -> Result<i64> {
 /// Parked row count for each active community that currently has parked rows.
 /// Scans only the partial `search_outbox_parked_queue` index.
 pub async fn parked_counts(pool: &PgPool) -> Result<Vec<(CommunityId, u64)>> {
+    // scope-lint: fleet: parked rows per community, across all communities
     let rows: Vec<(Uuid, i64)> = sqlx::query_as(
         "SELECT o.community_id, count(*) \
          FROM search_outbox o \
@@ -751,6 +761,103 @@ pub async fn parked_counts(pool: &PgPool) -> Result<Vec<(CommunityId, u64)>> {
             )
         })
         .collect())
+}
+
+/// One reading of the active (unparked) queue, from
+/// [`SearchOutboxStore::stats`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OutboxStats {
+    /// Queued rows, at most the cap passed to [`SearchOutboxStore::stats`].
+    pub depth: i64,
+    /// Age of the oldest queued row; zero when the queue is empty.
+    pub lag: std::time::Duration,
+}
+
+/// The search indexer's handle to the queue and its backfill, over the
+/// writer pool. Clone is cheap.
+#[derive(Debug, Clone)]
+pub struct SearchOutboxStore {
+    pool: PgPool,
+}
+
+impl crate::Db {
+    /// The search outbox and backfill, for the search indexer.
+    pub fn search_outbox_store(&self) -> SearchOutboxStore {
+        SearchOutboxStore {
+            pool: self.pool.clone(),
+        }
+    }
+}
+
+impl SearchOutboxStore {
+    /// See [`claim_batch_share`].
+    pub async fn claim_batch_share(
+        &self,
+        limit: i64,
+        skip: &[CommunityId],
+        workers: usize,
+    ) -> Result<Option<SearchOutboxBatch>> {
+        claim_batch_share(&self.pool, limit, skip, workers).await
+    }
+
+    /// See [`claim_parked_batch`].
+    pub async fn claim_parked_batch(
+        &self,
+        limit: i64,
+        cooldown: std::time::Duration,
+        skip: &[CommunityId],
+    ) -> Result<Option<SearchOutboxBatch>> {
+        claim_parked_batch(&self.pool, limit, cooldown, skip).await
+    }
+
+    /// See [`parked_counts`].
+    pub async fn parked_counts(&self) -> Result<Vec<(CommunityId, u64)>> {
+        parked_counts(&self.pool).await
+    }
+
+    /// The active queue's depth, counted up to `depth_cap` rows so a long
+    /// outage cannot make the count itself slow, and the age of its oldest
+    /// row, read through the queue's `created_at` index.
+    pub async fn stats(&self, depth_cap: i64) -> Result<OutboxStats> {
+        // scope-lint: fleet: queue depth and lag across all communities
+        let (depth, lag_seconds): (i64, Option<f64>) = sqlx::query_as(
+            "SELECT \
+                 (SELECT count(*) FROM (SELECT 1 FROM search_outbox WHERE parked_at IS NULL LIMIT $1) AS capped), \
+                 (SELECT EXTRACT(EPOCH FROM now() - min(created_at))::float8 FROM search_outbox WHERE parked_at IS NULL)",
+        )
+        .bind(depth_cap)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(OutboxStats {
+            depth,
+            lag: std::time::Duration::from_secs_f64(lag_seconds.unwrap_or(0.0).max(0.0)),
+        })
+    }
+
+    /// See [`crate::search_backfill::outbox_below`].
+    pub async fn backfill_outbox_below(&self, bound: i64) -> Result<bool> {
+        crate::search_backfill::outbox_below(&self.pool, bound).await
+    }
+
+    /// See [`crate::search_backfill::step`].
+    pub async fn backfill_step(
+        &self,
+        limit: i64,
+        skip: &[CommunityId],
+        generation: i64,
+    ) -> Result<Option<crate::search_backfill::BackfillStep>> {
+        crate::search_backfill::step(&self.pool, limit, skip, generation).await
+    }
+
+    /// See [`crate::search_backfill::remaining`].
+    pub async fn backfill_remaining(&self, generation: i64) -> Result<u64> {
+        crate::search_backfill::remaining(&self.pool, generation).await
+    }
+
+    /// See [`crate::search_backfill::reset`].
+    pub async fn backfill_reset(&self) -> Result<u64> {
+        crate::search_backfill::reset(&self.pool).await
+    }
 }
 
 fn bytes32(bytes: Vec<u8>) -> Result<[u8; 32]> {

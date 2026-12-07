@@ -1,6 +1,7 @@
 mod postgres_tests {
     use super::super::restriction_tests::postgres_tests::{fixture, post_with_owner_tag};
     use super::super::*;
+    use buzz_db::Scope;
 
     async fn users(state: &AppState, community: buzz_core::CommunityId) -> i64 {
         sqlx::query_scalar("SELECT count(*) FROM users WHERE community_id=$1")
@@ -18,14 +19,14 @@ mod postgres_tests {
         for key in [&agent, &recorded_owner] {
             state
                 .db
-                .ensure_user_for_authorization(community, key.public_key().as_bytes())
+                .ensure_user_for_authorization(Scope::Home(community), key.public_key().as_bytes())
                 .await
                 .unwrap();
         }
         assert!(state
             .db
             .set_agent_owner_for_authorization(
-                community,
+                Scope::Home(community),
                 agent.public_key().as_bytes(),
                 recorded_owner.public_key().as_bytes(),
             )
@@ -55,7 +56,7 @@ mod postgres_tests {
         assert!(state
             .db
             .is_agent_owner(
-                community,
+                Scope::Home(community),
                 agent.public_key().as_bytes(),
                 recorded_owner.public_key().as_bytes(),
             )
@@ -106,7 +107,7 @@ mod postgres_tests {
             assert_eq!(users(&state, community).await, before);
             assert!(!state
                 .db
-                .is_relay_member(community, &agent.public_key().to_hex())
+                .is_relay_member(Scope::Home(community), &agent.public_key().to_hex())
                 .await
                 .unwrap());
         }
@@ -166,7 +167,7 @@ mod postgres_tests {
             assert!(state
                 .db
                 .is_agent_owner(
-                    community,
+                    Scope::Home(community),
                     agent.public_key().as_bytes(),
                     owner.public_key().as_bytes()
                 )
@@ -221,7 +222,7 @@ mod postgres_tests {
         state
             .db
             .ban_community_member(
-                community,
+                Scope::Home(community),
                 owner.public_key().as_bytes(),
                 issuer.public_key().as_bytes(),
                 None,

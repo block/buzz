@@ -18,7 +18,8 @@
 use buzz_core::{
     kind::{
         AUTHOR_ONLY_KINDS, KIND_AGENT_TURN_METRIC, KIND_MEMBER_ADDED_NOTIFICATION,
-        KIND_MEMBER_REMOVED_NOTIFICATION, P_GATED_KINDS,
+        KIND_MEMBER_REMOVED_NOTIFICATION, KIND_PRIVATE_MANAGED_AGENT, KIND_PUSH_LEASE,
+        P_GATED_KINDS,
     },
     CommunityId,
 };
@@ -66,13 +67,16 @@ impl Fixture {
         let (pool, _schema) = setup().await;
         let fixture = match backend {
             Backend::Postgres => Fixture {
-                service: SearchService::new(pool.clone()),
+                service: SearchService::new(buzz_db::SearchStore::from_pool(pool.clone())),
                 opensearch: None,
             },
             Backend::OpenSearch => {
                 let index = test_index().await;
                 Fixture {
-                    service: SearchService::with_opensearch(pool.clone(), index.clone()),
+                    service: SearchService::with_opensearch(
+                        buzz_db::SearchStore::from_pool(pool.clone()),
+                        index.clone(),
+                    ),
                     opensearch: Some((
                         Indexer::new(buzz_db::Db::from_pool(pool.clone()), index.clone()),
                         index,
@@ -883,7 +887,12 @@ pub async fn prefix_mode_preserves_storage_level_privacy_exclusions(backend: Bac
     let result = svc
         .search(&SearchQuery {
             community: c,
-            q: "prefixpriv".into(),
+            q: if backend == Backend::Postgres {
+                "prefixpriv"
+            } else {
+                token
+            }
+            .into(),
             channel_scope: ChannelScope::Any,
             kinds: None,
             authors: None,
@@ -1125,7 +1134,7 @@ pub async fn author_kind_filter_keeps_people_or_agents(backend: Backend) {
     let search = |kind: Option<AuthorKind>, mode, sort, page, per_page| {
         let query = SearchQuery {
             community: c,
-            q: if mode == SearchMode::Prefix {
+            q: if backend == Backend::Postgres && mode == SearchMode::Prefix {
                 "fromwo"
             } else {
                 "fromword"
@@ -1676,7 +1685,7 @@ pub async fn channel_less_only_excludes_per_channel_events(backend: Backend) {
     //
     // Adversarial check: mutate this test's expectation to `>= 2` and the
     // assertion goes red against the new SQL `AND channel_id IS NULL`,
-    // proving the predicate bites. Mutate `query.rs` `ChannelLessOnly` arm
+    // proving the predicate bites. Mutate `buzz_db::search` `ChannelLessOnly` arm
     // to a no-op (the `Any` semantic the old code emitted) and this test
     // also goes red — three hits instead of one — proving the fix is the
     // emitted predicate, not the variant name.
@@ -1898,13 +1907,15 @@ pub async fn very_long_query_is_bounded_before_pg_parse(backend: Backend) {
 /// Set kept in sync with the pre-rewrite skip in `handlers/event.rs:287-290`
 /// on `main`:
 ///   - 1059  = `KIND_GIFT_WRAP`      (NIP-17 ciphertext)
+///   - 30179 = `KIND_PRIVATE_MANAGED_AGENT` (NIP-PMA owner-encrypted aggregate)
 ///   - 30300 = `KIND_EVENT_REMINDER` (in `AUTHOR_ONLY_KINDS`)
+///   - 30350 = `KIND_PUSH_LEASE`     (NIP-PL endpoint-bearing ciphertext)
 ///   - 30622 = `KIND_DM_VISIBILITY`  (per-viewer private hide state)
 ///   - 44100 = `KIND_MEMBER_ADDED_NOTIFICATION`  (p-gated membership notice)
 ///   - 44101 = `KIND_MEMBER_REMOVED_NOTIFICATION` (p-gated membership notice)
 ///   - 44200 = `KIND_AGENT_TURN_METRIC` (NIP-AM: p-gated encrypted turn metrics)
 ///
-/// All seven events are inserted with the same unique token in their content
+/// All nine events are inserted with the same unique token in their content
 /// so a single search query exercises every kind in one round-trip. Only
 /// the kind:9 control must surface — the excluded kinds must not.
 ///
@@ -2008,6 +2019,25 @@ pub async fn excluded_kinds_are_storage_level_unsearchable(backend: Backend) {
     )
     .await;
 
+    // kind:30179 private managed agent and kind:30350 push lease — owner-only
+    // NIP-44 ciphertext (migrations 0033 and 0014) and MUST NOT be searchable.
+    for (offset, kind) in [KIND_PRIVATE_MANAGED_AGENT, KIND_PUSH_LEASE]
+        .into_iter()
+        .enumerate()
+    {
+        insert_event(
+            &pool,
+            c,
+            rand_bytes32(),
+            rand_bytes32(),
+            kind as i32,
+            &format!("owner-only ciphertext — {token}"),
+            None,
+            1_700_000_007 + offset as i64,
+        )
+        .await;
+    }
+
     let svc = fx.service();
     let result = svc
         .search(&SearchQuery {
@@ -2038,7 +2068,9 @@ pub async fn excluded_kinds_are_storage_level_unsearchable(backend: Backend) {
     // Negative (load-bearing): each excluded kind MUST NOT surface.
     for forbidden in [
         1059,
+        KIND_PRIVATE_MANAGED_AGENT as i32,
         30300,
+        KIND_PUSH_LEASE as i32,
         30622,
         KIND_MEMBER_ADDED_NOTIFICATION as i32,
         KIND_MEMBER_REMOVED_NOTIFICATION as i32,

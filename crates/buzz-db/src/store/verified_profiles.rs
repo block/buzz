@@ -5,7 +5,7 @@
 //! retracted: on a relay that enforces NIP-FI, a key cannot post without a
 //! fresh issuer assertion, so a stale name labels only past activity.
 
-use crate::{AdmittedTx, Db, DbError, Result};
+use crate::{CommunityTx, Db, DbError, Result, Scope};
 use buzz_core::CommunityId;
 use chrono::{DateTime, Utc};
 use nostr::{Event, EventBuilder, JsonUtil, Keys, Kind, Tag, Timestamp};
@@ -55,7 +55,7 @@ pub struct ProfileAdmission<'a> {
     pub membership_required: bool,
 }
 
-async fn lock_profile(tx: &mut AdmittedTx, pubkey: &str) -> Result<()> {
+async fn lock_profile(tx: &mut CommunityTx, pubkey: &str) -> Result<()> {
     let key = format!("profile:{}:{pubkey}", tx.community().as_uuid());
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 30382))")
         .bind(key)
@@ -73,14 +73,23 @@ impl Db {
     /// only when the issuer, names or label changed or the refresh interval
     /// passed, so the latest verification from any issuer wins. Returns the
     /// new event for delivery, or `None` when nothing was written.
+    ///
+    /// Scope: [`Scope::Home`], for the same community as `input.community`.
     pub async fn publish_verified_profile(
         &self,
+        scope: Scope,
         input: ProfileAdmission<'_>,
         keys: &Keys,
     ) -> Result<Option<Event>> {
+        let community = scope.home_key()?;
+        if community != input.community {
+            return Err(DbError::InvalidData(
+                "profile admission community does not match its scope".into(),
+            ));
+        }
         let mut tx = crate::begin_community_write_transaction(
             &self.pool,
-            input.community,
+            community,
             crate::observability::WriterOperation::Authorization,
         )
         .await?;
@@ -175,10 +184,10 @@ impl Db {
         let event = profile_event(keys, &input, old.as_ref())?;
         let stored = self
             .replace_parameterized_event_in_transaction(
+                Scope::Home(tx.community()),
                 &mut tx,
                 &event,
                 input.pubkey,
-                None,
                 crate::replaceable::ParameterizedReplacePrecondition::Unconditional,
             )
             .await?;
