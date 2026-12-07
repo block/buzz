@@ -10,12 +10,15 @@
 //! Real event emission is wired in WF-07/08 (relay integration).
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
 
 use buzz_core::tenant::CommunityId;
 use buzz_db::workflow::RunCause;
 use buzz_db::Scope;
 
 use crate::AgentMentions;
+use chrono::format::{Item, StrftimeItems};
+use chrono::{DateTime, Utc};
 use evalexpr::HashMapContext;
 use nostr::ToBech32;
 use serde_json::Value as JsonValue;
@@ -73,6 +76,10 @@ impl TriggerContext {
 /// - `| truncate(N)` — truncate to N characters
 /// - `| npub` — encode a hex pubkey as its full bech32 `npub` (non-pubkey
 ///   values pass through unchanged); `truncate_pubkey` is a legacy alias
+/// - `| date` — format a Unix timestamp in seconds as UTC `YYYY-MM-DD`
+/// - `| date(FMT)` — format a Unix timestamp in seconds in UTC using a
+///   `strftime` format string (optional matching outer `"` or `'` quotes,
+///   maximum 64 bytes)
 ///
 /// Unknown `{{keys}}` are left as literal text (no error, no substitution).
 pub fn resolve_template(
@@ -180,6 +187,50 @@ fn json_to_string(v: &JsonValue) -> String {
     }
 }
 
+/// Default UTC strftime format used by the bare `| date` template filter.
+const DEFAULT_DATE_FORMAT: &str = "%Y-%m-%d";
+
+/// Maximum byte length accepted for a custom `| date(FMT)` strftime format.
+const MAX_DATE_FORMAT_LEN: usize = 64;
+
+/// Format a Unix timestamp in seconds (UTC) with a validated `strftime` format.
+///
+/// Error messages intentionally omit the raw input value because
+/// [`WorkflowError::TemplateError`] is logged verbatim and the variable may
+/// hold private channel content.
+fn format_unix_timestamp(value: &str, fmt: &str) -> Result<String, WorkflowError> {
+    if fmt.is_empty() {
+        return Err(WorkflowError::TemplateError(
+            "date() requires a non-empty format string".to_owned(),
+        ));
+    }
+    if fmt.len() > MAX_DATE_FORMAT_LEN {
+        return Err(WorkflowError::TemplateError(format!(
+            "date() format exceeds maximum length of {MAX_DATE_FORMAT_LEN} bytes"
+        )));
+    }
+
+    let secs: i64 = value.trim().parse().map_err(|_| {
+        WorkflowError::TemplateError("date filter requires a Unix timestamp in seconds".to_owned())
+    })?;
+    let dt = DateTime::<Utc>::from_timestamp(secs, 0).ok_or_else(|| {
+        WorkflowError::TemplateError("date filter timestamp is out of supported range".to_owned())
+    })?;
+
+    let items: Vec<Item<'_>> = StrftimeItems::new(fmt).collect();
+    if items.iter().any(|item| matches!(item, Item::Error)) {
+        return Err(WorkflowError::TemplateError(
+            "date() contains an invalid strftime format specifier".to_owned(),
+        ));
+    }
+
+    let mut formatted = String::new();
+    write!(&mut formatted, "{}", dt.format_with_items(items.iter())).map_err(|_| {
+        WorkflowError::TemplateError("date() failed to format timestamp".to_owned())
+    })?;
+    Ok(formatted)
+}
+
 /// Apply a filter expression to a resolved value.
 fn apply_filter(value: String, filter: &str) -> Result<String, WorkflowError> {
     let filter = filter.trim();
@@ -201,6 +252,23 @@ fn apply_filter(value: String, filter: &str) -> Result<String, WorkflowError> {
             return Ok(pk.to_bech32().unwrap_or(value));
         }
         return Ok(value);
+    }
+
+    if filter == "date" {
+        return format_unix_timestamp(&value, DEFAULT_DATE_FORMAT);
+    }
+
+    if let Some(inner) = filter
+        .strip_prefix("date(")
+        .and_then(|s| s.strip_suffix(')'))
+    {
+        let arg = inner.trim();
+        let fmt = arg
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .or_else(|| arg.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+            .unwrap_or(arg);
+        return format_unix_timestamp(&value, fmt);
     }
 
     Err(WorkflowError::TemplateError(format!(
@@ -2023,6 +2091,198 @@ mod tests {
         let err = resolve_template("{{trigger.text | truncate(abc)}}", &ctx, &HashMap::new())
             .unwrap_err();
         assert!(matches!(err, WorkflowError::TemplateError(_)));
+    }
+
+    #[test]
+    fn resolve_date_filter_defaults_to_utc_iso_date() {
+        let ctx = make_trigger(); // timestamp = 1700000000 (2023-11-14T22:13:20Z)
+        let out = resolve_template(
+            "Daily thread — {{trigger.timestamp | date}}",
+            &ctx,
+            &HashMap::new(),
+        )
+        .unwrap();
+        assert_eq!(out, "Daily thread — 2023-11-14");
+    }
+
+    #[test]
+    fn resolve_date_filter_supports_custom_unquoted_and_quoted_formats() {
+        // 2024-01-05T12:00:00Z (Friday, single-digit day tests %-d)
+        let mut ctx = make_trigger();
+        ctx.timestamp = "1704456000".to_owned();
+
+        let unquoted = resolve_template(
+            "{{trigger.timestamp | date(%B %-d, %Y)}}",
+            &ctx,
+            &HashMap::new(),
+        )
+        .unwrap();
+        assert_eq!(unquoted, "January 5, 2024");
+
+        let double_quoted = resolve_template(
+            "{{trigger.timestamp | date(\"%a, %b %-d, %Y\")}}",
+            &ctx,
+            &HashMap::new(),
+        )
+        .unwrap();
+        assert_eq!(double_quoted, "Fri, Jan 5, 2024");
+
+        let single_quoted = resolve_template(
+            "{{trigger.timestamp | date('%Y-%m-%d %H:%M UTC')}}",
+            &ctx,
+            &HashMap::new(),
+        )
+        .unwrap();
+        assert_eq!(single_quoted, "2024-01-05 12:00 UTC");
+
+        // Pipe characters inside the format string must be preserved because
+        // template expressions split only on the first `|`.
+        let with_pipe = resolve_template(
+            "{{trigger.timestamp | date(\"%Y-%m-%d | %H:%M UTC\")}}",
+            &ctx,
+            &HashMap::new(),
+        )
+        .unwrap();
+        assert_eq!(with_pipe, "2024-01-05 | 12:00 UTC");
+
+        // Parentheses inside the format string and compact spacing around `|` work too.
+        let with_parens = resolve_template(
+            "{{trigger.timestamp|date(\"%Y-%m-%d (%a)\")}}",
+            &ctx,
+            &HashMap::new(),
+        )
+        .unwrap();
+        assert_eq!(with_parens, "2024-01-05 (Fri)");
+    }
+
+    #[test]
+    fn resolve_date_filter_handles_epoch_negative_whitespace_and_other_variables() {
+        let mut ctx = make_trigger();
+        ctx.timestamp = "0".to_owned();
+        assert_eq!(
+            resolve_template("{{trigger.timestamp | date}}", &ctx, &HashMap::new()).unwrap(),
+            "1970-01-01"
+        );
+
+        ctx.timestamp = "-86400".to_owned();
+        assert_eq!(
+            resolve_template("{{trigger.timestamp | date}}", &ctx, &HashMap::new()).unwrap(),
+            "1969-12-31"
+        );
+
+        ctx.timestamp = " 1700000000 ".to_owned();
+        assert_eq!(
+            resolve_template("{{trigger.timestamp | date}}", &ctx, &HashMap::new()).unwrap(),
+            "2023-11-14"
+        );
+
+        ctx.webhook_fields
+            .insert("deployed_at".to_owned(), "1704456000".to_owned());
+        let mut outputs = HashMap::new();
+        outputs.insert("fetch".to_owned(), json!({ "created_at": 1700000000 }));
+        let out = resolve_template(
+            "deploy={{trigger.deployed_at | date}} fetch={{steps.fetch.output.created_at | date}}",
+            &ctx,
+            &outputs,
+        )
+        .unwrap();
+        assert_eq!(out, "deploy=2024-01-05 fetch=2023-11-14");
+    }
+
+    #[test]
+    fn resolve_date_filter_rejects_invalid_timestamps_without_leaking_value() {
+        let mut ctx = make_trigger();
+        ctx.text = "top-secret-channel-message".to_owned();
+
+        let err = resolve_template("{{trigger.text | date}}", &ctx, &HashMap::new()).unwrap_err();
+        assert!(matches!(err, WorkflowError::TemplateError(_)));
+        assert!(
+            !err.to_string().contains("top-secret-channel-message"),
+            "error display must not echo raw variable value: {err}"
+        );
+        assert!(
+            !err.log_text().contains("top-secret-channel-message"),
+            "error log_text must not echo raw variable value: {}",
+            err.log_text()
+        );
+
+        ctx.timestamp = String::new();
+        let empty_err =
+            resolve_template("{{trigger.timestamp | date}}", &ctx, &HashMap::new()).unwrap_err();
+        assert!(matches!(empty_err, WorkflowError::TemplateError(_)));
+
+        ctx.timestamp = i64::MAX.to_string();
+        let range_err =
+            resolve_template("{{trigger.timestamp | date}}", &ctx, &HashMap::new()).unwrap_err();
+        assert!(matches!(range_err, WorkflowError::TemplateError(_)));
+        assert!(!range_err.log_text().contains(&i64::MAX.to_string()));
+    }
+
+    #[test]
+    fn resolve_date_filter_validates_format_string_without_panicking() {
+        let ctx = make_trigger();
+
+        for invalid in [
+            "{{trigger.timestamp | date()}}",
+            "{{trigger.timestamp | date(   )}}",
+            "{{trigger.timestamp | date(\"\")}}",
+            "{{trigger.timestamp | date('')}}",
+            "{{trigger.timestamp | date(%Q)}}",
+            "{{trigger.timestamp | date(%Y-%m-%)}}",
+        ] {
+            let err = resolve_template(invalid, &ctx, &HashMap::new()).unwrap_err();
+            assert!(
+                matches!(err, WorkflowError::TemplateError(_)),
+                "expected TemplateError for {invalid}, got {err:?}"
+            );
+        }
+
+        // Exact boundary of MAX_DATE_FORMAT_LEN succeeds; one byte over fails.
+        let max_fmt = "a".repeat(MAX_DATE_FORMAT_LEN);
+        let ok = resolve_template(
+            &format!("{{{{trigger.timestamp | date({max_fmt})}}}}"),
+            &ctx,
+            &HashMap::new(),
+        )
+        .unwrap();
+        assert_eq!(ok, max_fmt);
+
+        let too_long_fmt = "a".repeat(MAX_DATE_FORMAT_LEN + 1);
+        let err = resolve_template(
+            &format!("{{{{trigger.timestamp | date({too_long_fmt})}}}}"),
+            &ctx,
+            &HashMap::new(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, WorkflowError::TemplateError(_)));
+    }
+
+    #[test]
+    fn scheduled_workflow_step_resolves_date_template_end_to_end() {
+        let yaml = r#"
+name: Daily Standup
+trigger:
+  on: schedule
+  cron: "0 9 * * Mon-Fri"
+steps:
+  - id: post
+    action: send_message
+    text: "Daily Standup ({{trigger.timestamp | date}}) — {{trigger.timestamp | date('%A, %B %-d')}}"
+"#;
+        let (def, _) = crate::WorkflowEngine::parse_yaml(yaml).expect("parse scheduled workflow");
+        let trigger = TriggerContext {
+            channel_id: "00000000-0000-0000-0000-000000000001".to_owned(),
+            timestamp: "1704456000".to_owned(), // 2024-01-05T12:00:00Z
+            ..Default::default()
+        };
+        let resolved = resolve_step_templates(&def.steps[0], &trigger, &HashMap::new())
+            .expect("resolve date filter in scheduled workflow step");
+        match resolved {
+            ActionDef::SendMessage { text, .. } => {
+                assert_eq!(text, "Daily Standup (2024-01-05) — Friday, January 5");
+            }
+            other => panic!("expected SendMessage, got {other:?}"),
+        }
     }
 
     #[test]
