@@ -6,6 +6,12 @@ The relay stores each binding in `agent_group_bindings` (migration
 `POST /agent-bindings` only when `BUZZ_AGENT_BINDINGS=true`. The default is
 off, and while it is off the route answers 404.
 
+This release does not make relay admission check bindings. Admission is NIP-42
+auth, NIP-FI tokens and relay invite claims, including an ordinary invite with
+no owner, which still admits a bound key. Do not turn bindings on in
+production until a release whose admission paths all enforce the binding
+serves everywhere.
+
 ## Why the order matters
 
 The binding is enforced by every writer that reads the table:
@@ -31,8 +37,11 @@ table leaves its rows behind (see the tenant-table rules in
 3. Upgrade every serving relay to a release that has the table. Leave
    `BUZZ_AGENT_BINDINGS` unset during the rollout, so a mixed fleet writes no
    binding.
-4. Set `BUZZ_AGENT_BINDINGS=true` on every relay.
-5. Check it: bind one key, confirm that a personal claim of that key is
+4. In production, also deploy binding-aware admission on every relay (see
+   above). Until then, turn bindings on only in a test deployment.
+5. Set `BUZZ_AGENT_BINDINGS=true` on every relay.
+6. Check it: bind one key, confirm that a personal claim of that key is
+   refused and, in production, that an ordinary invite claim by it is
    refused, then delete a test community that has a binding and confirm the
    row is gone.
 
@@ -42,8 +51,9 @@ table leaves its rows behind (see the tenant-table rules in
   in force, because the writers above still read them.
 - **Roll back a release while no binding exists:** safe. Keep the table.
 - **Roll back a release once any binding exists:** the rollback target must
-  be a release that has the table. An older release ignores the bindings, as
-  above. To check whether any binding exists:
+  enforce the existing bindings: it must have the table, the writers above
+  and, in production, binding-aware admission. An older release ignores the
+  bindings, as above. To check whether any binding exists:
 
   ```sql
   SELECT community_id, count(*) FROM agent_group_bindings GROUP BY 1;
