@@ -940,7 +940,8 @@ pub(crate) enum ChannelWrite {
     /// Content or channel state (messages, reactions, artifacts, canvas,
     /// forum, pins, huddles, topic, edits, deletes). Members whose role may
     /// post ([`buzz_db::channel::MemberRole::can_post`]), never guests; and
-    /// non-members only in an open channel with `join_role = member`.
+    /// non-members only in an open channel with `join_role = member` and
+    /// `admin_adds` off.
     Post,
     /// Membership changes (put-user, remove-user, leave, Solo member role).
     /// Members, or anyone in an open channel. The role table does not apply
@@ -1023,8 +1024,8 @@ pub(crate) async fn check_channel_membership(
 /// Roles mean the same thing in every channel: an active member may write
 /// when its role may post ([`buzz_db::channel::MemberRole::can_post`]), so a
 /// guest never may. A non-member may write only where joining would give a
-/// role that can write: an open channel with `join_role = member`. An unknown
-/// stored `join_role` fails closed to `guest`.
+/// role that can write: an open channel with `join_role = member` and
+/// `admin_adds` off. An unknown stored `join_role` fails closed to `guest`.
 pub(crate) async fn may_post(
     state: &AppState,
     community_id: CommunityId,
@@ -1034,7 +1035,11 @@ pub(crate) async fn may_post(
     is_member: bool,
 ) -> Result<bool, buzz_db::DbError> {
     if !is_member {
-        return Ok(non_member_may_post(&channel.visibility, &channel.join_role));
+        return Ok(non_member_may_post(
+            &channel.visibility,
+            &channel.join_role,
+            channel.admin_adds,
+        ));
     }
     let role = state
         .db
@@ -1051,10 +1056,13 @@ pub(crate) fn role_may_post(role: Option<&str>) -> bool {
 }
 
 /// [`may_post`] for a non-member: only an open channel whose `join_role`
-/// (failing closed to `guest`) is `member`.
-pub(crate) fn non_member_may_post(visibility: &str, join_role: &str) -> bool {
+/// (failing closed to `guest`) is `member`, and that a non-member may join:
+/// not one with `admin_adds` on.
+pub(crate) fn non_member_may_post(visibility: &str, join_role: &str, admin_adds: bool) -> bool {
     use buzz_db::channel::ChannelJoinRole;
-    visibility == "open" && ChannelJoinRole::parse_fail_closed(join_role) == ChannelJoinRole::Member
+    visibility == "open"
+        && !admin_adds
+        && ChannelJoinRole::parse_fail_closed(join_role) == ChannelJoinRole::Member
 }
 
 /// The kind-9 channel write gates (token scope, membership or open channel,
@@ -2608,6 +2616,7 @@ struct ChannelCreateRequest {
     ttl_seconds: Option<i32>,
     labels: Vec<String>,
     unlisted: bool,
+    admin_adds: bool,
     members: Vec<Vec<u8>>,
 }
 
@@ -3414,7 +3423,9 @@ async fn ingest_event_inner(
             .transpose()
             .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?
             .unwrap_or_default();
-        let unlisted = super::side_effects::create_unlisted_from_tags(&event)
+        let unlisted = super::side_effects::create_flag_from_tags(&event, "unlisted")
+            .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
+        let admin_adds = super::side_effects::create_flag_from_tags(&event, "admin_adds")
             .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
 
         if let Some(client_uuid) = channel_id {
@@ -3435,6 +3446,7 @@ async fn ingest_event_inner(
                 ttl_seconds: super::resolve_ttl(&event, state.config.ephemeral_ttl_override),
                 labels,
                 unlisted,
+                admin_adds,
                 members,
             });
         } else {
@@ -3464,6 +3476,20 @@ async fn ingest_event_inner(
                     return Err(IngestError::Rejected("invalid: channel not found".into()));
                 }
                 _ => {} // open — OK
+            }
+        }
+        // With `admin_adds` on, only a non-member's join is refused: an
+        // active member's join changes nothing and succeeds.
+        if let (Some(ch_id), Some(ch)) = (channel_id, channel_row.as_ref()) {
+            if ch.admin_adds
+                && !state
+                    .is_member_cached(tenant.community(), ch_id, &event.pubkey.to_bytes())
+                    .await
+                    .map_err(|e| IngestError::Internal(format!("error: {}", e.kind())))?
+            {
+                return Err(IngestError::Rejected(
+                    "restricted: only owners and admins can add people to this channel".into(),
+                ));
             }
         }
     }
@@ -3716,6 +3742,7 @@ async fn ingest_event_inner(
             ttl_seconds: create.ttl_seconds,
             labels: &create.labels,
             unlisted: create.unlisted,
+            admin_adds: create.admin_adds,
             members: &create.members,
         };
         match state
@@ -3729,6 +3756,11 @@ async fn ingest_event_inner(
             .map_err(|e| match e {
                 buzz_db::DbError::ChannelNameTaken(_) => {
                     IngestError::Rejected(format!("invalid: {e}"))
+                }
+                // A setting the create may not have (for example
+                // `admin_adds` on a starter channel) is the client's error.
+                buzz_db::DbError::AccessDenied(reason) => {
+                    IngestError::Rejected(format!("invalid: {reason}"))
                 }
                 _ => IngestError::Internal(format!("error: {}", e.kind())),
             })? {

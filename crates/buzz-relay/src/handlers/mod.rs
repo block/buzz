@@ -1,5 +1,7 @@
 /// NIP-42 authentication handler.
 pub mod admin_action_worker;
+#[cfg(test)]
+mod admin_adds_postgres_tests;
 pub mod admin_outbox_worker;
 /// NIP-AR Sync subscriptions.
 pub mod artifact_sync;
