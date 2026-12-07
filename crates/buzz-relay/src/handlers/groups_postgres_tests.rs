@@ -340,17 +340,9 @@ async fn a_group_holds_only_people_added_by_its_admins() {
     }
 }
 
-/// A key bound to a group is an agent: it may be put in a group only as a
-/// guest, and no group create may name it as creator or member.
-/// Mutation: drop the `bound_agent_pubkeys` read from the kind:9000 put or
-/// from `require_people` → RED.
-#[tokio::test]
-#[ignore = "requires Postgres"]
-async fn a_bound_key_may_be_in_a_group_only_as_a_guest() {
-    let state = state().await;
-    let tenant = community(&state, "groups-bound-agent").await;
-    let (owner, agent) = (Keys::generate(), Keys::generate());
-    let group = make_group(&state, &tenant, &owner, &[]).await;
+/// A fresh key that `owner` binds to `group`.
+async fn bound_agent(state: &AppState, tenant: &TenantContext, group: Uuid, owner: &Keys) -> Keys {
+    let agent = Keys::generate();
     let outcome = state
         .db
         .bind_agent_to_group(
@@ -370,6 +362,21 @@ async fn a_bound_key_may_be_in_a_group_only_as_a_guest() {
         outcome,
         buzz_db::agent_binding::BindOutcome::Bound { .. }
     ));
+    agent
+}
+
+/// A key bound to a group is an agent: it may be put in a group only as a
+/// guest, and a put that omits the role keeps it a guest.
+/// Mutation: check a role other than the decided one in `validate_put_user`
+/// → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_bound_key_may_be_in_a_group_only_as_a_guest() {
+    let state = state().await;
+    let tenant = community(&state, "groups-bound-agent").await;
+    let owner = Keys::generate();
+    let group = make_group(&state, &tenant, &owner, &[]).await;
+    let agent = bound_agent(&state, &tenant, group, &owner).await;
     let (h, agent_hex) = (group.to_string(), agent.public_key().to_hex());
 
     for role in ["member", "admin"] {
@@ -394,6 +401,15 @@ async fn a_bound_key_may_be_in_a_group_only_as_a_guest() {
     )
     .await
     .expect("owner adds the agent as a guest");
+    try_publish(
+        &state,
+        &tenant,
+        &owner,
+        9000,
+        &[&["h", &h], &["p", &agent_hex]],
+    )
+    .await
+    .expect("a put that omits the role keeps the guest");
     let roster = group_state_tags(&state, &tenant, group, 39002).await;
     assert!(
         roster
@@ -401,6 +417,19 @@ async fn a_bound_key_may_be_in_a_group_only_as_a_guest() {
             .any(|tag| tag[0] == "p" && tag[1] == agent_hex),
         "{roster:?}"
     );
+}
+
+/// No group create may name a bound key as creator or member.
+/// Mutation: drop `group_bound` from `require_people` → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_bound_key_may_not_found_a_group() {
+    let state = state().await;
+    let tenant = community(&state, "groups-bound-founder").await;
+    let owner = Keys::generate();
+    let group = make_group(&state, &tenant, &owner, &[]).await;
+    let agent = bound_agent(&state, &tenant, group, &owner).await;
+    let agent_hex = agent.public_key().to_hex();
 
     refused_with(
         try_create_group(&state, &tenant, &agent, &[]).await.1,

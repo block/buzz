@@ -485,8 +485,17 @@ pub async fn get_agent_channel_policy(
     .transpose()
 }
 
-/// A user's `channel_add_policy`, and their `agent_owner_pubkey` if any.
-pub type AgentChannelPolicy = (String, Option<Vec<u8>>);
+/// What a channel add reads about a user.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentChannelPolicy {
+    /// Their `channel_add_policy`.
+    pub channel_add_policy: String,
+    /// Their `agent_owner_pubkey`, if any.
+    pub agent_owner: Option<Vec<u8>>,
+    /// Whether a group owns the key, in any binding state. Read on the
+    /// primary with the rest, so a bind that committed is seen.
+    pub group_bound: bool,
+}
 
 /// [`get_agent_channel_policy`] for several pubkeys in one query. A pubkey
 /// missing from the map is not in the users table.
@@ -503,8 +512,12 @@ pub async fn get_agent_channel_policies(
         crate::observability::WriterOperation::Authorization,
     )
     .await?;
+    // A bind writes the key's users row, so every bound key has one.
     let rows = sqlx::query(
-        r#"SELECT pubkey, channel_add_policy::text AS channel_add_policy, agent_owner_pubkey FROM users WHERE community_id = $1 AND pubkey = ANY($2)"#,
+        r#"SELECT u.pubkey, u.channel_add_policy::text AS channel_add_policy, u.agent_owner_pubkey,
+                  EXISTS (SELECT 1 FROM agent_group_bindings b
+                          WHERE b.community_id = u.community_id AND b.agent_pubkey = u.pubkey) AS group_bound
+           FROM users u WHERE u.community_id = $1 AND u.pubkey = ANY($2)"#,
     )
     .bind(community_id.as_uuid())
     .bind(pubkeys)
@@ -513,10 +526,12 @@ pub async fn get_agent_channel_policies(
 
     rows.into_iter()
         .map(|r| -> Result<(Vec<u8>, AgentChannelPolicy)> {
-            let pubkey: Vec<u8> = r.try_get("pubkey")?;
-            let policy: String = r.try_get("channel_add_policy")?;
-            let owner: Option<Vec<u8>> = r.try_get("agent_owner_pubkey").unwrap_or(None);
-            Ok((pubkey, (policy, owner)))
+            let policy = AgentChannelPolicy {
+                channel_add_policy: r.try_get("channel_add_policy")?,
+                agent_owner: r.try_get("agent_owner_pubkey").unwrap_or(None),
+                group_bound: r.try_get("group_bound")?,
+            };
+            Ok((r.try_get("pubkey")?, policy))
         })
         .collect()
 }

@@ -2626,6 +2626,11 @@ impl DeferredNipFi {
     }
 }
 
+/// Refusal for a kind:24246 sent as an event. NIP-OA takes it only as the
+/// body of `POST /agent-bindings`, and never stores or fans it out.
+pub(crate) const BINDING_REQUEST_BODY_ONLY: &str =
+    "invalid: kind 24246 is accepted only as the body of POST /agent-bindings";
+
 /// Ingest a signed Nostr event through the full validation pipeline.
 ///
 /// Shared by WebSocket and HTTP transports. The caller constructs [`IngestAuth`]
@@ -2911,6 +2916,9 @@ async fn ingest_event_in_mode(
         return Err(IngestError::Rejected(
             "invalid: AUTH events cannot be submitted".into(),
         ));
+    }
+    if kind_u32 == buzz_core::kind::KIND_AGENT_BINDING_REQUEST {
+        return Err(IngestError::Rejected(BINDING_REQUEST_BODY_ONLY.into()));
     }
     if kind_u32 == KIND_MEMBER_ADDED_NOTIFICATION || kind_u32 == KIND_MEMBER_REMOVED_NOTIFICATION {
         return Err(IngestError::Rejected(

@@ -354,9 +354,9 @@ async fn insert_binding(
 /// Refusal for a group-bound key put in a group in a role other than guest.
 pub const AGENT_GUEST_ONLY: &str = "an agent may be in a group only as a guest";
 
-/// Lock each key's binding slot, in key order. A bind and a group roster
-/// write for the same key take it after their channel locks, so they
-/// serialize even when they name different groups.
+/// Lock each key's binding slot, in key order, in one statement. A bind and a
+/// group roster write for the same key take it after their channel locks, so
+/// they serialize even when they name different groups.
 pub(crate) async fn lock_agent_keys(
     conn: &mut sqlx::PgConnection,
     community: CommunityId,
@@ -365,26 +365,30 @@ pub(crate) async fn lock_agent_keys(
     let mut keys = keys.to_vec();
     keys.sort_unstable();
     keys.dedup();
-    for key in keys {
-        sqlx::query(
-            "SELECT pg_advisory_xact_lock(\
-             hashtextextended('agent-binding:' || $1::text || ':' || encode($2, 'hex'), 0))",
-        )
-        .bind(community.as_uuid())
-        .bind(key)
-        .execute(&mut *conn)
-        .await?;
+    if keys.is_empty() {
+        return Ok(());
     }
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock(\
+         hashtextextended('agent-binding:' || $1::text || ':' || encode(key, 'hex'), 0)) \
+         FROM unnest($2::bytea[]) WITH ORDINALITY AS k(key, ord) ORDER BY ord",
+    )
+    .bind(community.as_uuid())
+    .bind(&keys)
+    .execute(&mut *conn)
+    .await?;
     Ok(())
 }
 
-/// The subset of `keys` with a group binding in any state, on the caller's
-/// transaction.
-pub(crate) async fn bound_keys_on(
+/// The subset of `keys` with a group binding in any state, read under their
+/// [`lock_agent_keys`] locks so a concurrent bind of any of them, to any
+/// group, commits first or waits.
+pub(crate) async fn locked_bound_keys(
     conn: &mut sqlx::PgConnection,
     community: CommunityId,
-    keys: &[Vec<u8>],
+    keys: &[&[u8]],
 ) -> Result<std::collections::HashSet<Vec<u8>>> {
+    lock_agent_keys(conn, community, keys).await?;
     let bound: Vec<Vec<u8>> = sqlx::query_scalar(
         "SELECT agent_pubkey FROM agent_group_bindings \
          WHERE community_id = $1 AND agent_pubkey = ANY($2)",
@@ -411,25 +415,6 @@ pub(crate) async fn is_bound(
     .bind(agent_pubkey)
     .fetch_one(&mut *conn)
     .await?)
-}
-
-/// The subset of `pubkeys` that has a group binding in any state, read on
-/// the primary like the owner lookup it accompanies.
-pub async fn bound_pubkeys(
-    pool: &PgPool,
-    community: CommunityId,
-    pubkeys: &[Vec<u8>],
-) -> Result<Vec<Vec<u8>>> {
-    if pubkeys.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut connection = crate::observability::acquire_writer(
-        pool,
-        crate::observability::WriterOperation::Authorization,
-    )
-    .await?;
-    let bound = bound_keys_on(&mut connection, community, pubkeys).await?;
-    Ok(bound.into_iter().collect())
 }
 
 /// Apply `change` to every binding of `group_channel_id`, and write each
@@ -588,17 +573,5 @@ impl crate::Db {
         relay_keys: &nostr::Keys,
     ) -> Result<BindOutcome> {
         bind_agent_to_group(&self.pool, scope.home_key()?, request, relay_keys).await
-    }
-
-    /// The subset of `pubkeys` that a group owns, in any binding state.
-    ///
-    /// Scope: [`crate::Scope::Home`].
-    #[buzz_datastore_tracing::datastore_span(name = "bound_agent_pubkeys", system = "postgresql")]
-    pub async fn bound_agent_pubkeys(
-        &self,
-        scope: crate::Scope,
-        pubkeys: &[Vec<u8>],
-    ) -> Result<Vec<Vec<u8>>> {
-        bound_pubkeys(&self.pool, scope.home_key()?, pubkeys).await
     }
 }

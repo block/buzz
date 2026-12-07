@@ -589,12 +589,16 @@ pub(crate) fn verify_nip98_exempt_invite_claim(
 pub(crate) fn verify_nip98_exempt_agent_binding(
     slot: &AccessSlot,
     headers: &HeaderMap,
-    method: &str,
     url: &str,
-    body: Option<&[u8]>,
+    body: &[u8],
 ) -> BridgeAuthResult {
     verify_bridge_auth_with_options(
-        slot, headers, method, url, body, true, // always NIP-98; no X-Pubkey dev fallback
+        slot,
+        headers,
+        "POST",
+        url,
+        Some(body),
+        true, // always NIP-98; no X-Pubkey dev fallback
         true, // the body must be covered by a payload tag
     )
 }

@@ -952,9 +952,9 @@ fn check_distinct_targets(targets: &[MemberPut<'_>]) -> Result<()> {
     }
 }
 
-/// The targets of a group roster write that have a group binding, read under
-/// their agent key locks so a concurrent bind of the same key, to any group,
-/// commits first or waits. Other channel types read nothing.
+/// The targets of a group roster write that have a group binding (see
+/// [`crate::agent_binding::locked_bound_keys`]). Other channel types read
+/// nothing.
 async fn group_bound_targets(
     tx: &mut CommunityTx,
     channel_type: &str,
@@ -965,9 +965,7 @@ async fn group_bound_targets(
     }
     let community = tx.community();
     let keys: Vec<&[u8]> = targets.iter().map(|target| target.pubkey).collect();
-    crate::agent_binding::lock_agent_keys(tx.conn(), community, &keys).await?;
-    let keys: Vec<Vec<u8>> = keys.into_iter().map(<[u8]>::to_vec).collect();
-    crate::agent_binding::bound_keys_on(tx.conn(), community, &keys).await
+    crate::agent_binding::locked_bound_keys(tx.conn(), community, &keys).await
 }
 
 /// The decisions and upsert of [`put_members`], on a transaction that holds
@@ -5138,12 +5136,14 @@ mod postgres_tests {
                             None,
                             community,
                             channel_id,
-                            &edit_event,
-                            crate::channel::ChannelMetadataEdit {
-                                columns: updates,
-                                ..Default::default()
+                            crate::channel::ChannelMetadataEvent {
+                                event: &edit_event,
+                                edit: crate::channel::ChannelMetadataEdit {
+                                    columns: updates,
+                                    ..Default::default()
+                                },
+                                system_messages: &[],
                             },
-                            &[],
                             &Keys::generate(),
                         )
                         .await?;

@@ -17,9 +17,9 @@ use uuid::Uuid;
 
 use super::agent_bindings::PATH;
 use crate::handlers::group_state_postgres_tests::{
-    community, http_auth, make_group, req_event_ids, state,
+    community, http_auth, make_group, req_event_ids, state, test_conn,
 };
-use crate::handlers::ingest::ingest_event;
+use crate::handlers::ingest::{ingest_event, IngestError, BINDING_REQUEST_BODY_ONLY};
 use crate::state::AppState;
 
 /// Refuses an event id the second time it is claimed, as the Redis set does.
@@ -140,39 +140,37 @@ fn nip98(keys: &Keys, url: &str, payload: Option<&[u8]>) -> String {
     )
 }
 
-/// The route is 404 until `BUZZ_AGENT_BINDINGS` turns it on. Then a group
-/// member binds a fresh key over HTTP: 201 with the relay-signed
-/// receipt, then 200 with the same receipt on a retry. The proof must be the
-/// agent's, cover the body, be new, and name this host; the request must be
-/// recent and signed by a member. Community members read the receipt by `#d`
-/// and by `#a`, and nobody else may publish a kind:39010.
-/// Mutation: drop the `agent_bindings` gate, the `require_payload` flag from
-/// `verify_nip98_exempt_agent_binding`, or the replay check from
-/// `authenticate` → RED.
+/// The route is 404 until `BUZZ_AGENT_BINDINGS` turns it on. Then the proof
+/// must be the agent's, cover the body and name this host, and the request
+/// must be recent and signed by a member.
+/// Mutation: drop the `agent_bindings` gate, or the `require_payload` flag
+/// from `verify_nip98_exempt_agent_binding` → RED.
 #[tokio::test]
 #[ignore = "requires Postgres"]
-async fn a_member_binds_a_fresh_key_over_http() {
+async fn a_bind_needs_the_agents_proof_and_a_members_recent_request() {
     let (owner, member, agent) = (Keys::generate(), Keys::generate(), Keys::generate());
     let off = Bindings::new(&owner, &[&member], false).await;
     let request = off.request(&member, &agent, 0);
     assert_eq!(off.submit(&agent, &request).await.0, StatusCode::NOT_FOUND);
 
     let bindings = Bindings::new(&owner, &[&member], true).await;
-    let (state, tenant) = (&bindings.state, &bindings.tenant);
-    let other = community(state, "agent-bindings-other").await;
+    let other = community(&bindings.state, "agent-bindings-other").await;
     let request = bindings.request(&member, &agent, 0);
     let body = json!({ "request": &request }).to_string();
     let url = bindings.endpoint();
-
     let refused = [
-        (tenant, nip98(&agent, &url, None), StatusCode::UNAUTHORIZED),
+        (
+            &bindings.tenant,
+            nip98(&agent, &url, None),
+            StatusCode::UNAUTHORIZED,
+        ),
         (
             &other,
             nip98(&agent, &url, Some(body.as_bytes())),
             StatusCode::UNAUTHORIZED,
         ),
         (
-            tenant,
+            &bindings.tenant,
             nip98(&owner, &url, Some(body.as_bytes())),
             StatusCode::BAD_REQUEST,
         ),
@@ -192,16 +190,36 @@ async fn a_member_binds_a_fresh_key_over_http() {
         (status, json["error"].as_str()),
         (StatusCode::FORBIDDEN, Some("not_group_member"))
     );
+}
 
-    let auth = nip98(&agent, &url, Some(body.as_bytes()));
+/// A group member binds a fresh key over HTTP: 201 with the relay-signed
+/// receipt, then 200 with the same receipt on a retry. A reused proof is
+/// refused. Community members read the receipt by `#d` and by `#a`, and
+/// nobody else may publish a kind:39010.
+/// Mutation: drop the replay check from `authenticate` → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_member_binds_a_fresh_key_over_http() {
+    let (owner, member, agent) = (Keys::generate(), Keys::generate(), Keys::generate());
+    let bindings = Bindings::new(&owner, &[&member], true).await;
+    let (state, tenant) = (&bindings.state, &bindings.tenant);
+    let body = json!({ "request": bindings.request(&member, &agent, 0) }).to_string();
+    let auth = nip98(&agent, &bindings.endpoint(), Some(body.as_bytes()));
     let (status, created) = bindings.post(tenant.host(), auth.clone(), &body).await;
     assert_eq!(status, StatusCode::CREATED, "{created}");
-    assert_eq!(created["binding"]["state"], "active");
-    assert_eq!(created["binding"]["ref"], "pending-1");
-    assert_eq!(created["event"]["kind"], 39010);
     assert_eq!(
-        created["event"]["pubkey"],
-        state.relay_keypair.public_key().to_hex()
+        (
+            &created["binding"]["state"],
+            &created["binding"]["ref"],
+            &created["event"]["kind"],
+            &created["event"]["pubkey"],
+        ),
+        (
+            &json!("active"),
+            &json!("pending-1"),
+            &json!(39010),
+            &json!(state.relay_keypair.public_key().to_hex()),
+        )
     );
     let (status, _) = bindings.post(tenant.host(), auth, &body).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "a replayed proof bound");
@@ -231,4 +249,52 @@ async fn a_member_binds_a_fresh_key_over_http() {
         .await
         .is_ok_and(|result| result.accepted);
     assert!(!accepted, "a client published a kind:39010");
+}
+
+/// A kind:24246 is taken only as the `/agent-bindings` body: publishing it
+/// as an event over WebSocket or HTTP is refused before it is stored or
+/// fanned out, and the same request still binds through the route.
+/// Mutation: drop the kind:24246 refusal from `handle_event` or from
+/// `ingest_event` → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_binding_request_is_refused_as_an_event() {
+    let (owner, member, agent) = (Keys::generate(), Keys::generate(), Keys::generate());
+    let bindings = Bindings::new(&owner, &[&member], true).await;
+    let (state, tenant) = (&bindings.state, &bindings.tenant);
+    let request = bindings.request(&member, &agent, 0);
+
+    let (conn, mut frames) = test_conn(tenant, &member);
+    crate::handlers::event::handle_event(request.clone(), conn, state.clone()).await;
+    let axum::extract::ws::Message::Text(ok) = frames.try_recv().expect("OK frame") else {
+        panic!("expected an OK frame");
+    };
+    let ok: Value = serde_json::from_str(&ok).expect("OK frame JSON");
+    assert_eq!(
+        ok,
+        json!(["OK", request.id.to_hex(), false, BINDING_REQUEST_BODY_ONLY])
+    );
+    assert!(frames.try_recv().is_err(), "the request was sent back");
+
+    let http = ingest_event(state, tenant, request.clone(), http_auth(&member))
+        .await
+        .err();
+    assert!(
+        matches!(&http, Some(IngestError::Rejected(m)) if m == BINDING_REQUEST_BODY_ONLY),
+        "{http:?}"
+    );
+    let stored = state
+        .db
+        .get_event_by_id_for_event_write(
+            buzz_db::Scope::Community(tenant.community()),
+            request.id.as_bytes(),
+        )
+        .await
+        .expect("read event");
+    assert!(stored.is_none(), "the request was stored");
+
+    assert_eq!(
+        bindings.submit(&agent, &request).await.0,
+        StatusCode::CREATED
+    );
 }
