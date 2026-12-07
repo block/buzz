@@ -59,7 +59,7 @@ impl Db {
     /// before that rule. Returns the number of definitions retired.
     pub async fn retire_other_workflow_definition_spellings(
         &self,
-        tx: &mut AdmittedTx,
+        tx: &mut CommunityTx,
         owner_pubkey: &[u8],
         workflow_id: Uuid,
     ) -> Result<u64> {
