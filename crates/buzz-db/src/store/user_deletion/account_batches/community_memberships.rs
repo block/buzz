@@ -38,17 +38,23 @@ impl UserDeletionStore {
             .ok_or_else(|| invalid("membership cleanup requires a community"))?;
         let mut raw = self.pool.begin().await?;
         timeouts(&mut raw).await?;
-        // Admission, then the community row, then member rows: the order
-        // owner changes use (`lock_owner_mutation_admission`).
+        // Admission, the invite-admission lock, the community row, then
+        // member rows: the order owner changes use
+        // (`lock_owner_mutation_admission`).
         let mut tx = crate::CommunityTx::admit(
             raw,
             &crate::deletion::DeletionStore::new(self.pool.clone()),
             crate::WriteScope::Home(CommunityId::from_uuid(community)),
         )
         .await?;
+        // First-time agent ownership links (`set_agent_owner`, invite claims)
+        // take this lock. Holding it keeps `options.agents`, the target's
+        // agents excluded from the "another owner remains" check below,
+        // current until commit.
+        crate::relay_invite::lock_admission(tx.conn(), CommunityId::from_uuid(community)).await?;
         // Every owner-set change (transfer, converge, and this removal for
-        // another deleted user) locks the community row first. Holding it
-        // keeps the "another owner remains" check below true until commit.
+        // another deleted user) locks the community row. Holding it keeps the
+        // "another owner remains" check below true until commit.
         sqlx::query("SELECT 1 FROM communities WHERE id=$1 FOR NO KEY UPDATE")
             .bind(community)
             .execute(tx.conn())
@@ -107,6 +113,9 @@ impl UserDeletionStore {
         }
         // Roster lock is last, as in the normal membership write protocol.
         crate::relay_members::write_nip43_membership_snapshot(&mut tx, signer).await?;
+        // Check again under the community-wide roster lock: a roster another
+        // key committed while this batch waited for the lock is visible now.
+        check_signer(tx.conn(), community, signer).await?;
         tx.commit().await?;
         summary.items += 1;
         summary.batches += 1;
