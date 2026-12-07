@@ -28,17 +28,6 @@ impl ProviderAdapter for GitHub {
         SecretPolicy::Required
     }
 
-    fn retained_headers(&self) -> &'static [&'static str] {
-        &[
-            "content-type",
-            DELIVERY_HEADER,
-            EVENT_HEADER,
-            "x-github-hook-id",
-            "x-github-hook-installation-target-id",
-            "x-github-hook-installation-target-type",
-        ]
-    }
-
     fn verify(
         &self,
         headers: &HeaderMap,
@@ -92,7 +81,6 @@ impl ProviderAdapter for GitHub {
         Ok(Verified {
             delivery_id: delivery_id.to_owned(),
             event_type,
-            provider_timestamp: None,
         })
     }
 }
@@ -134,7 +122,6 @@ mod tests {
         let verified = verify(&h, body, &[new.clone(), old.clone()]).unwrap();
         assert_eq!(verified.event_type, "pull_request.opened");
         assert_eq!(verified.delivery_id, "72d3162e-cc78-11e3-81ab-4c9367dc0958");
-        assert_eq!(verified.provider_timestamp, None);
         assert_eq!(
             verify(&h, body, &[new]).unwrap_err(),
             VerifyError::BadSignature

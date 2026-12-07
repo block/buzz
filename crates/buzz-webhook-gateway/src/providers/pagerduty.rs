@@ -13,7 +13,7 @@ const SIGNATURE_HEADER: &str = "x-pagerduty-signature";
 const MAX_SIGNATURES: usize = 8;
 
 /// PagerDuty adapter: delivery id from `event.id`, type from
-/// `event.event_type`, timestamp from `event.occurred_at`.
+/// `event.event_type`.
 pub struct PagerDuty;
 
 fn signatures(header: &str) -> Result<Vec<Vec<u8>>, VerifyError> {
@@ -47,10 +47,6 @@ impl ProviderAdapter for PagerDuty {
         SecretPolicy::Optional
     }
 
-    fn retained_headers(&self) -> &'static [&'static str] {
-        &["content-type", "x-webhook-id", "x-webhook-subscription"]
-    }
-
     fn verify(
         &self,
         headers: &HeaderMap,
@@ -80,15 +76,9 @@ impl ProviderAdapter for PagerDuty {
             .and_then(|v| v.as_str())
             .filter(|t| valid_event_type(t))
             .ok_or(VerifyError::UnsupportedEvent)?;
-        let provider_timestamp = event
-            .get("occurred_at")
-            .and_then(|v| v.as_str())
-            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-            .map(|t| t.with_timezone(&Utc));
         Ok(Verified {
             delivery_id: delivery_id.to_owned(),
             event_type: event_type.to_owned(),
-            provider_timestamp,
         })
     }
 }
@@ -126,10 +116,6 @@ mod tests {
         let verified = verify(&headers(&rotated), BODY, &[current.clone(), previous]).unwrap();
         assert_eq!(verified.delivery_id, "01BRB6ZP4M6T8ZG4X6BP63ZB9P");
         assert_eq!(verified.event_type, "incident.triggered");
-        assert_eq!(
-            verified.provider_timestamp.unwrap().to_rfc3339(),
-            "2024-05-01T12:00:00.169+00:00"
-        );
         assert_eq!(
             verify(&headers(&rotated), BODY, &[current]).unwrap_err(),
             VerifyError::BadSignature
@@ -192,6 +178,6 @@ mod tests {
             std::slice::from_ref(&secret),
         )
         .unwrap();
-        assert_eq!(verified.provider_timestamp, None);
+        assert_eq!(verified.event_type, "incident.resolved");
     }
 }

@@ -248,8 +248,6 @@ async fn seed_message(
             integration_id,
             delivery_id: "d-1".to_owned(),
             event_type: "push".to_owned(),
-            provider_timestamp: None,
-            headers: serde_json::json!({}),
             body: b"{}".to_vec(),
             received_at: t0(),
         })

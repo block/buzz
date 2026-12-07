@@ -18,15 +18,15 @@ impl MessageSigner for SelectedSigner {
 
 #[tokio::test]
 async fn person_owned_subscription() {
-    exercise(Arc::new(MemoryStore::default()), None).await;
+    exercise(Arc::new(MemoryStore::default())).await;
 }
 
-pub(super) async fn exercise(store: Arc<dyn Store>, pool: Option<&sqlx::PgPool>) {
+pub(super) async fn exercise(store: Arc<dyn Store>) {
     let agent = Keys::generate();
     let owner = Keys::generate();
     let integration_id = Uuid::new_v4();
     let channel_id = Uuid::new_v4();
-    let mut registration = Operation {
+    let registration = Operation {
         operation_id: Uuid::new_v4(),
         revision: 1,
         integration_id,
@@ -34,7 +34,7 @@ pub(super) async fn exercise(store: Arc<dyn Store>, pool: Option<&sqlx::PgPool>)
             registration: Some(Registration {
                 agent: agent.public_key(),
                 owner: owner.public_key(),
-                secret: Some(("test".into(), vec![1])),
+                secret: Some(vec![1]),
             }),
             community_host: "relay.example.org".into(),
             provider: Provider::Github,
@@ -42,7 +42,7 @@ pub(super) async fn exercise(store: Arc<dyn Store>, pool: Option<&sqlx::PgPool>)
         },
     };
     assert!(matches!(
-        store.apply(registration.clone(), t0()).await.unwrap(),
+        store.apply(registration, t0()).await.unwrap(),
         ApplyOutcome::Applied(_)
     ));
     let mut subscriptions = crate::channel_subscriptions::fixtures::TestSubscriptions::default();
@@ -54,8 +54,6 @@ pub(super) async fn exercise(store: Arc<dyn Store>, pool: Option<&sqlx::PgPool>)
         integration_id,
         delivery_id: id.into(),
         event_type: "push".into(),
-        provider_timestamp: None,
-        headers: serde_json::json!({}),
         body: b"{}".to_vec(),
         received_at: t0(),
     };
@@ -168,38 +166,4 @@ pub(super) async fn exercise(store: Arc<dyn Store>, pool: Option<&sqlx::PgPool>)
         )
         .await
         .unwrap();
-
-    if let Some(pool) = pool {
-        // A fixture stands in for future channel enrolment. Person authorization
-        // cannot adopt the binding, and the worker still selects the same agent.
-        let channel_owner = Uuid::new_v4();
-        let mixed = sqlx::query("UPDATE webhook_gateway_agent_bindings SET owner_channel_id = $2 WHERE integration_id = $1")
-            .bind(integration_id).bind(channel_owner).execute(pool).await.unwrap_err();
-        assert_eq!(
-            mixed.as_database_error().unwrap().constraint(),
-            Some("webhook_gateway_one_owner")
-        );
-        sqlx::query("UPDATE webhook_gateway_agent_bindings SET owner_pubkey = NULL, owner_channel_id = $2 WHERE integration_id = $1")
-            .bind(integration_id).bind(channel_owner).execute(pool).await.unwrap();
-        registration.mutation = Mutation::ReplaceExpressions {
-            binding: registration.verified_owner(),
-            expressions: Default::default(),
-        };
-        registration.revision += 1;
-        registration.operation_id = Uuid::new_v4();
-        assert_eq!(
-            store.apply(registration, t0()).await.unwrap(),
-            ApplyOutcome::BindingConflict
-        );
-        store.insert_delivery(item("channel")).await.unwrap();
-        fanout.run_once().await.unwrap();
-        let message = claim().await.unwrap().pop().unwrap();
-        assert_eq!(message.required_author, Some(agent.public_key()));
-        let outcome = sender.attempt(&message).await;
-        assert!(matches!(outcome, ForwardOutcome::Accepted { .. }));
-        store
-            .complete_message(&message, outcome, one_second_later())
-            .await
-            .unwrap();
-    }
 }

@@ -324,7 +324,7 @@ async fn create(
     };
     let secret = match request.secret {
         Some(value) => match state.secrets.seal(value.as_bytes()) {
-            Ok(sealed) => Some((state.secrets.current_id().to_owned(), sealed)),
+            Ok(sealed) => Some(sealed),
             Err(_) => return invalid(),
         },
         None => None,

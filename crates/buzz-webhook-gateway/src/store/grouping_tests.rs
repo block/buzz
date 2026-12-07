@@ -55,8 +55,6 @@ pub(crate) async fn exercise_grouped_delivery(store: Arc<dyn Store>) {
                     integration_id: id,
                     delivery_id: stage.into(),
                     event_type: stage.into(),
-                    provider_timestamp: None,
-                    headers: serde_json::json!({}),
                     body: br#"{"incident":"shared-key"}"#.to_vec(),
                     received_at: now - TimeDelta::seconds(2 - index as i64),
                 })

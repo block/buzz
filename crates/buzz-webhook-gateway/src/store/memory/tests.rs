@@ -33,7 +33,6 @@ fn secret(integration_id: Uuid, revision: i64, grace_secs: i64) -> Operation {
         revision,
         mutation: Mutation::PutSecret {
             binding: None,
-            key_id: "k1".into(),
             ciphertext: vec![revision as u8; 8],
             grace: Duration::seconds(grace_secs),
         },
@@ -89,7 +88,13 @@ async fn stale_revisions_and_missing_integrations_are_reported() {
         store.apply(secret(id, 2, 0), at(1)).await.unwrap(),
         ApplyOutcome::StaleRevision { current: 3 }
     );
-    assert!(store.integration(id).await.unwrap().unwrap().enabled);
+    assert!(store
+        .integration(id)
+        .await
+        .unwrap()
+        .unwrap()
+        .disabled_at
+        .is_none());
 }
 
 #[tokio::test]
@@ -149,8 +154,6 @@ async fn claims_lease_due_rows_oldest_first_and_hide_them_until_the_lease_ends()
                 integration_id,
                 delivery_id: id.into(),
                 event_type: "ping".into(),
-                provider_timestamp: None,
-                headers: serde_json::json!({}),
                 body: b"{}".to_vec(),
                 received_at: at(secs),
             })
@@ -206,8 +209,6 @@ async fn deliveries_dedupe_per_integration_and_page_newest_first() {
         integration_id,
         delivery_id: delivery_id.into(),
         event_type: "ping".into(),
-        provider_timestamp: None,
-        headers: serde_json::json!({}),
         body: b"{}".to_vec(),
         received_at: at(secs),
     };
@@ -285,9 +286,11 @@ async fn disable_and_enable_toggle_without_losing_configuration() {
         revision: 2,
         mutation: Mutation::Disable,
     };
-    store.apply(disable, at(1)).await.unwrap();
+    let ApplyOutcome::Applied(result) = store.apply(disable, at(1)).await.unwrap() else {
+        panic!("disable should apply");
+    };
+    assert_eq!(result.response["enabled"], false);
     let disabled = store.integration(id).await.unwrap().unwrap();
-    assert!(!disabled.enabled);
     assert_eq!(disabled.disabled_at, Some(at(1)));
     assert_eq!(disabled.community_host, "acme.communities.example.org");
     let enable = Operation {
@@ -296,9 +299,12 @@ async fn disable_and_enable_toggle_without_losing_configuration() {
         revision: 3,
         mutation: Mutation::Enable,
     };
-    store.apply(enable, at(2)).await.unwrap();
+    let ApplyOutcome::Applied(result) = store.apply(enable, at(2)).await.unwrap() else {
+        panic!("enable should apply");
+    };
+    assert_eq!(result.response["enabled"], true);
     let enabled = store.integration(id).await.unwrap().unwrap();
-    assert!(enabled.enabled && enabled.disabled_at.is_none());
+    assert!(enabled.disabled_at.is_none());
     assert_eq!(enabled.revision, 3);
 }
 
@@ -313,8 +319,6 @@ async fn fanout_settles_each_delivery_once_and_leases_queued_messages() {
             integration_id,
             delivery_id: "d1".into(),
             event_type: "push".into(),
-            provider_timestamp: None,
-            headers: serde_json::json!({}),
             body: b"{}".to_vec(),
             received_at: at(10),
         })

@@ -176,7 +176,6 @@ async fn apply_secret(
             revision: request.revision,
             mutation: Mutation::PutSecret {
                 binding: Some(binding),
-                key_id: state.secrets.current_id().to_owned(),
                 ciphertext,
                 grace: chrono::Duration::zero(),
             },
