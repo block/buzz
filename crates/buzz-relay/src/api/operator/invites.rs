@@ -78,16 +78,6 @@ pub async fn mint_community_invite(
         confirm_never_expires: request.confirm_never_expires,
     })
     .map_err(|error| with_code(error, "invalid_request"))?;
-    if matches!(expiry, InviteExpiry::Never)
-        && state.config.require_relay_membership
-        && !request.confirm_never_expires
-    {
-        return Err(coded_api_error(
-            StatusCode::FORBIDDEN,
-            "never_expires_not_allowed",
-            NEVER_EXPIRES_REFUSAL,
-        ));
-    }
     let community = CommunityId::from_uuid(request.community_id);
     // Archived, deleted and deleting communities have no host here.
     let host = state
@@ -107,6 +97,18 @@ pub async fn mint_community_invite(
             StatusCode::FORBIDDEN,
             "community_not_served",
             "community is not served in single-community mode",
+        ));
+    }
+    if matches!(expiry, InviteExpiry::Never)
+        && !request.confirm_never_expires
+        && crate::members_only::authoritative(&state, community)
+            .await
+            .map_err(|e| internal_error(&e))?
+    {
+        return Err(coded_api_error(
+            StatusCode::FORBIDDEN,
+            "never_expires_not_allowed",
+            NEVER_EXPIRES_REFUSAL,
         ));
     }
     slot.in_community(community);

@@ -50,7 +50,8 @@ pub struct ProfileAdmission<'a> {
     pub label: &'a str,
     /// Unchanged-name refresh interval from the enabled policy.
     pub refresh_seconds: i64,
-    /// Whether the relay requires an explicit `relay_members` row to connect.
+    /// Whether the deployment requires an explicit `relay_members` row to
+    /// connect. A members-only community requires it regardless.
     /// Open relays treat enforced NIP-FI admission as eligibility instead.
     pub membership_required: bool,
 }
@@ -105,6 +106,9 @@ impl Db {
                     SELECT 1 FROM relay_members
                     WHERE community_id = $1 AND pubkey = $2
                 ) AS member,
+                COALESCE((
+                    SELECT require_relay_membership FROM communities WHERE id = $1
+                ), true) AS members_only,
                 EXISTS (
                     SELECT 1 FROM community_bans
                     WHERE community_id = $1 AND pubkey = decode($2, 'hex')
@@ -117,7 +121,8 @@ impl Db {
         .fetch_one(tx.conn())
         .await?;
         if access.try_get::<bool, _>("banned")?
-            || (input.membership_required && !access.try_get::<bool, _>("member")?)
+            || ((input.membership_required || access.try_get::<bool, _>("members_only")?)
+                && !access.try_get::<bool, _>("member")?)
         {
             return Ok(None);
         }
