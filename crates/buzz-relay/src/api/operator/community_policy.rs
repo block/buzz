@@ -2,6 +2,7 @@
 
 use super::*;
 use buzz_db::community_auth::{PolicyOutcome, PolicyRecord, PolicyRequest, UpgradeRequest};
+use buzz_db::Scope;
 
 const PATH: &str = "/operator/communities/nip-fi-policy";
 
@@ -132,7 +133,11 @@ pub async fn set_community_nip_fi_policy(
     };
     match state
         .db
-        .set_community_nip_fi_policy(&intent, preflight)
+        .set_community_nip_fi_policy(
+            Scope::Home(CommunityId::from_uuid(intent.tuple.community_id)),
+            &intent,
+            preflight,
+        )
         .await
         .map_err(unavailable)?
     {
@@ -172,7 +177,7 @@ pub async fn community_nip_fi_policy_status(
         (Some(id), None, None) if !id.is_nil() => {
             let record = state
                 .db
-                .community_auth_policy_status(id, &operator.to_hex())
+                .community_auth_policy_status(Scope::Fleet, id, &operator.to_hex())
                 .await
                 .map_err(unavailable)?
                 .ok_or_else(|| {
@@ -190,7 +195,7 @@ pub async fn community_nip_fi_policy_status(
             }
             let policy = state
                 .db
-                .community_auth_policy_for_host(&host)
+                .community_auth_policy_for_host(Scope::Fleet, &host)
                 .await
                 .map_err(unavailable)?
                 .filter(|p| p.community_id == id)

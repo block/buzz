@@ -24,6 +24,7 @@
 
 mod communities;
 mod deletions;
+mod membership_policy;
 mod nip_fi;
 mod nip_fi_policy;
 mod search_index;
@@ -38,7 +39,7 @@ use anyhow::Result;
 use buzz_core::tenant::{relay_url_authority, TenantContext};
 use buzz_db::{
     partition::{PartitionAuditOutcome, PartitionAuditReport},
-    Db, DbConfig, SessionIdentity,
+    Db, DbConfig, Scope, SessionIdentity,
 };
 use buzz_media::{BucketSnapshot, MediaConfig, MediaStorage, S3AddressingStyle, SweepError};
 use buzz_pubsub::{EventTopic, PubSubManager};
@@ -130,6 +131,8 @@ enum Command {
     },
     /// Change or inspect a community stored NIP-FI requirement.
     NipFiPolicy(nip_fi_policy::Args),
+    /// Open or close a community to non-members, or inspect it.
+    MembershipPolicy(membership_policy::Args),
     /// Durable CLI-only whole-community deletion control plane.
     Deletions {
         #[command(subcommand)]
@@ -251,6 +254,9 @@ async fn run(cli: Cli) -> Result<i32> {
         Command::NipFi { command } => nip_fi::run(command).await,
         // Retain transport/file causes for this operator command without changing
         // the diagnostics of other admin commands. Key parse errors are redacted.
+        Command::MembershipPolicy(args) => membership_policy::run(args)
+            .await
+            .map_err(|e| anyhow::anyhow!("{e:#}")),
         Command::NipFiPolicy(args) => nip_fi_policy::run(args)
             .await
             .map_err(|e| anyhow::anyhow!("{e:#}")),
@@ -485,7 +491,13 @@ async fn cmd_add_member(pubkey_arg: String, role: String) -> Result<i32> {
 
     let tenant = resolve_admin_tenant(&db).await?;
     let write = match db
-        .add_relay_member(tenant.community(), &pubkey_hex, &role, None, &relay_keypair)
+        .add_relay_member(
+            Scope::Home(tenant.community()),
+            &pubkey_hex,
+            &role,
+            None,
+            &relay_keypair,
+        )
         .await
     {
         Ok(write) => write,
@@ -525,10 +537,15 @@ async fn cmd_remove_member(pubkey_arg: String, role_filter: Option<String>) -> R
     let tenant = resolve_admin_tenant(&db).await?;
     use buzz_db::relay_members::RemoveResult;
     let result = if let Some(ref role) = role_filter {
-        db.remove_relay_member_if_role(tenant.community(), &pubkey_hex, role, &relay_keypair)
-            .await
+        db.remove_relay_member_if_role(
+            Scope::Home(tenant.community()),
+            &pubkey_hex,
+            role,
+            &relay_keypair,
+        )
+        .await
     } else {
-        db.remove_relay_member(tenant.community(), &pubkey_hex, &relay_keypair)
+        db.remove_relay_member(Scope::Home(tenant.community()), &pubkey_hex, &relay_keypair)
             .await
     };
 
@@ -588,7 +605,10 @@ async fn publish_member_disconnects(
     let Ok(pubkey) = hex::decode(pubkey_hex) else {
         return false;
     };
-    let agents = match db.list_agents_for_owner(tenant.community(), &pubkey).await {
+    let agents = match db
+        .list_agents_for_owner(Scope::Home(tenant.community()), &pubkey)
+        .await
+    {
         Ok(agents) => agents,
         Err(e) => {
             eprintln!(
@@ -619,7 +639,7 @@ async fn cmd_republish_members() -> Result<i32> {
     let (db, pubsub, relay_keypair) = connect_member_services().await?;
     let tenant = resolve_admin_tenant(&db).await?;
     let write = match db
-        .rewrite_nip43_membership_list(tenant.community(), &relay_keypair)
+        .rewrite_nip43_membership_list(Scope::Home(tenant.community()), &relay_keypair)
         .await
     {
         Ok(write) => write,
@@ -637,7 +657,9 @@ async fn cmd_republish_members() -> Result<i32> {
 
 async fn cmd_list_product_feedback(limit: u16) -> Result<i32> {
     let db = connect_db().await?;
-    let feedback = db.list_product_feedback(i64::from(limit)).await?;
+    let feedback = db
+        .list_product_feedback(Scope::Fleet, i64::from(limit))
+        .await?;
     println!("{}", serde_json::to_string_pretty(&feedback)?);
     Ok(0)
 }
@@ -645,7 +667,9 @@ async fn cmd_list_product_feedback(limit: u16) -> Result<i32> {
 async fn cmd_list_members() -> Result<i32> {
     let db = connect_db().await?;
     let tenant = resolve_admin_tenant(&db).await?;
-    let members = db.list_relay_members(tenant.community()).await?;
+    let members = db
+        .list_relay_members(Scope::Home(tenant.community()))
+        .await?;
 
     if members.is_empty() {
         println!("(no relay members)");
@@ -775,14 +799,17 @@ async fn resolve_admin_tenant(db: &Db) -> Result<TenantContext> {
     // — and `wss://relay.example:8443` would resolve `relay.example`. Sharing
     // the helper keeps buzz-admin byte-identical to the community startup seeds.
     let host = relay_url_authority(&relay_url);
-    let record = db.lookup_community_by_host(&host).await?.ok_or_else(|| {
-        anyhow::anyhow!(
-            "RELAY_URL host '{host}' is not mapped to a community.\n\
+    let record = db
+        .lookup_community_by_host(Scope::Fleet, &host)
+        .await?
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "RELAY_URL host '{host}' is not mapped to a community.\n\
              buzz-admin operates on the configured relay's community; ensure the \
              relay has started and seeded its community (or set RELAY_URL to a \
              mapped host)."
-        )
-    })?;
+            )
+        })?;
     Ok(TenantContext::resolved(record.id, record.host))
 }
 
@@ -829,13 +856,14 @@ async fn reconcile_channels(
         .map_err(|e| anyhow::anyhow!("invalid --channel UUID: {e}"))?;
     let channels = if let Some(target) = target_channel {
         vec![db
-            .get_channel(tenant.community(), target)
+            .get_channel(Scope::Channel(tenant.community(), target))
             .await
             .map_err(|_| {
                 anyhow::anyhow!("channel {target} not found in community {}", tenant.host())
             })?]
     } else {
-        db.list_channels(tenant.community(), None).await?
+        db.list_channels(Scope::Home(tenant.community()), None)
+            .await?
     };
     if channels.is_empty() {
         println!("No channels in database.");
@@ -850,12 +878,15 @@ async fn reconcile_channels(
 
         // Check if kind:39000 already exists
         let existing = db
-            .query_events(&EventQuery {
-                kinds: Some(vec![39000]),
-                d_tag: Some(channel_id_str.clone()),
-                limit: Some(1),
-                ..EventQuery::for_community(tenant.community())
-            })
+            .query_events(
+                Scope::Community(tenant.community()),
+                &EventQuery {
+                    kinds: Some(vec![39000]),
+                    d_tag: Some(channel_id_str.clone()),
+                    limit: Some(1),
+                    ..EventQuery::for_community(tenant.community())
+                },
+            )
             .await
             .unwrap_or_default();
 
@@ -864,7 +895,9 @@ async fn reconcile_channels(
             continue;
         }
 
-        let members = db.get_members(tenant.community(), channel.id).await?;
+        let members = db
+            .get_members(Scope::Channel(tenant.community(), channel.id))
+            .await?;
 
         // A targeted repair is deliberately roster-only. kind:39000 metadata
         // is richer than this legacy backfill builder, and kind:39001 is not
@@ -882,8 +915,11 @@ async fn reconcile_channels(
                     .tags(tags)
                     .sign_with_keys(&relay_keys)
                     .map_err(|e| anyhow::anyhow!("sign kind:39000: {e}"))?;
-                db.replace_addressable_event(tenant.community(), &event, Some(channel.id))
-                    .await?;
+                db.replace_addressable_event(
+                    Scope::Channel(tenant.community(), channel.id),
+                    &event,
+                )
+                .await?;
             }
 
             // kind:39001 — admins
@@ -897,8 +933,11 @@ async fn reconcile_channels(
                     .tags(tags)
                     .sign_with_keys(&relay_keys)
                     .map_err(|e| anyhow::anyhow!("sign kind:39001: {e}"))?;
-                db.replace_addressable_event(tenant.community(), &event, Some(channel.id))
-                    .await?;
+                db.replace_addressable_event(
+                    Scope::Channel(tenant.community(), channel.id),
+                    &event,
+                )
+                .await?;
             }
         }
 
@@ -913,7 +952,7 @@ async fn reconcile_channels(
                 .tags(tags)
                 .sign_with_keys(&relay_keys)
                 .map_err(|e| anyhow::anyhow!("sign kind:39002: {e}"))?;
-            db.replace_addressable_event(tenant.community(), &event, Some(channel.id))
+            db.replace_addressable_event(Scope::Channel(tenant.community(), channel.id), &event)
                 .await?;
         }
 

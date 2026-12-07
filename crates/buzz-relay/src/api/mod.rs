@@ -117,6 +117,7 @@ pub mod relay_members {
     };
     use buzz_auth::DenialClass;
     use buzz_core::{tenant::CommunityId, TenantContext};
+    use buzz_db::Scope;
     use tracing::{debug, info};
 
     use crate::access::AuthReason;
@@ -203,15 +204,18 @@ pub mod relay_members {
     /// assertion; when present it is the only owner considered.
     pub async fn check_relay_membership(
         state: &AppState,
-        community: CommunityId,
+        tenant: &TenantContext,
         pubkey_bytes: &[u8],
         auth_tag_header: Option<&str>,
         signed_auth_created_at: Option<u64>,
         token_owner: Option<nostr::PublicKey>,
     ) -> Result<MembershipDecision, String> {
+        if !crate::members_only::for_tenant(state, tenant).await? {
+            return Ok(MembershipDecision::OpenRelay);
+        }
         check_membership(
             state,
-            community,
+            tenant.community(),
             pubkey_bytes,
             auth_tag_header,
             signed_auth_created_at,
@@ -232,6 +236,9 @@ pub mod relay_members {
         signed_auth_created_at: Option<u64>,
         token_owner: Option<nostr::PublicKey>,
     ) -> Result<MembershipDecision, String> {
+        if !crate::members_only::authoritative(state, community).await? {
+            return Ok(MembershipDecision::OpenRelay);
+        }
         check_membership(
             state,
             community,
@@ -251,9 +258,15 @@ pub mod relay_members {
         writer: bool,
     ) -> buzz_db::Result<bool> {
         if writer {
-            state.db.is_relay_member_writer(community, pubkey_hex).await
+            state
+                .db
+                .is_relay_member_writer(Scope::Home(community), pubkey_hex)
+                .await
         } else {
-            state.db.is_relay_member(community, pubkey_hex).await
+            state
+                .db
+                .is_relay_member(Scope::Home(community), pubkey_hex)
+                .await
         }
     }
 
@@ -266,10 +279,6 @@ pub mod relay_members {
         token_owner: Option<nostr::PublicKey>,
         writer: bool,
     ) -> Result<MembershipDecision, String> {
-        if !state.config.require_relay_membership {
-            return Ok(MembershipDecision::OpenRelay);
-        }
-
         let pubkey_hex = hex::encode(pubkey_bytes);
         let is_member = read_membership(state, community, &pubkey_hex, writer)
             .await
@@ -408,7 +417,7 @@ pub mod relay_members {
         let community = tenant.community();
         let owner = match check_relay_membership(
             state,
-            community,
+            tenant,
             pubkey_bytes,
             auth_tag_header,
             signed_auth_created_at,
@@ -615,7 +624,7 @@ pub mod relay_members {
     ) -> Option<OwnerLink> {
         match state
             .db
-            .get_agent_channel_policy(community, agent.as_bytes())
+            .get_agent_channel_policy(Scope::Home(community), agent.as_bytes())
             .await
         {
             Ok(Some((_, Some(stored)))) if stored.as_slice() == owner.as_bytes() => {
@@ -671,7 +680,7 @@ pub mod relay_members {
         for (role, pubkey) in [("agent", agent), ("owner", owner)] {
             match state
                 .db
-                .ensure_user_for_authorization(tenant.community(), pubkey.as_bytes())
+                .ensure_user_for_authorization(Scope::Home(tenant.community()), pubkey.as_bytes())
                 .await
             {
                 Ok(true) => {
@@ -691,7 +700,7 @@ pub mod relay_members {
         match state
             .db
             .set_agent_owner_for_authorization(
-                tenant.community(),
+                Scope::Home(tenant.community()),
                 agent.as_bytes(),
                 owner.as_bytes(),
             )

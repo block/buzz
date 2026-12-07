@@ -12,6 +12,7 @@
 //! | 9032 | Change role     | owner only           |
 //! | 9033 | Set workspace profile (icon) | admin or owner; on an open relay whose community has no admin/owner row at all, any authenticated sender (see [`may_set_workspace_profile`]) |
 
+use buzz_db::Scope;
 use std::sync::Arc;
 
 use nostr::Event;
@@ -200,7 +201,7 @@ pub(super) async fn handle_relay_admin_event(
     crate::nip_fi_test_hooks::before_command_ban_check(tenant.community()).await;
     let restriction = state
         .db
-        .moderation_restriction_state(tenant.community(), &event.pubkey.to_bytes())
+        .moderation_restriction_state(Scope::Home(tenant.community()), &event.pubkey.to_bytes())
         .await
         // Fail closed: a DB blip must never admit a banned admin.
         .map_err(|e| {
@@ -253,7 +254,7 @@ async fn execute_relay_admin_command(
 
     let sender_member = state
         .db
-        .get_relay_member(tenant.community(), &sender_hex)
+        .get_relay_member(Scope::Home(tenant.community()), &sender_hex)
         .await
         .map_err(|e| format!("database error: {e}"))?;
 
@@ -267,20 +268,17 @@ async fn execute_relay_admin_command(
     if kind == RELAY_ADMIN_SET_WORKSPACE_PROFILE {
         // Steward detection only matters on open relays (closed relays gate on
         // the sender's own role either way), so skip the extra query there.
-        let community_has_steward = if state.config.require_relay_membership {
+        let members_only = crate::members_only::for_tenant(state, tenant).await?;
+        let community_has_steward = if members_only {
             true
         } else {
             state
                 .db
-                .has_admin_or_owner(tenant.community())
+                .has_admin_or_owner(Scope::Home(tenant.community()))
                 .await
                 .map_err(|e| format!("database error: {e}"))?
         };
-        if !may_set_workspace_profile(
-            sender_role,
-            state.config.require_relay_membership,
-            community_has_steward,
-        ) {
+        if !may_set_workspace_profile(sender_role, members_only, community_has_steward) {
             return Err("actor not authorized: must be admin or owner".to_string());
         }
         if sender_role != "admin" && sender_role != "owner" {
@@ -300,7 +298,7 @@ async fn execute_relay_admin_command(
         state
             .db
             .set_community_icon(
-                tenant.community(),
+                Scope::Home(tenant.community()),
                 (!icon.is_empty()).then_some(icon.as_str()),
             )
             .await
@@ -342,7 +340,7 @@ async fn execute_relay_admin_command(
             let write = state
                 .db
                 .add_relay_member_with_default_channels(
-                    tenant.community(),
+                    Scope::Home(tenant.community()),
                     &target_hex,
                     &role,
                     &sender_hex,
@@ -393,7 +391,7 @@ async fn execute_relay_admin_command(
                 state
                     .db
                     .remove_relay_member_if_role(
-                        tenant.community(),
+                        Scope::Home(tenant.community()),
                         &target_hex,
                         "member",
                         &state.relay_keypair,
@@ -404,7 +402,11 @@ async fn execute_relay_admin_command(
                 // Owner path — atomic delete that refuses to remove other owners.
                 state
                     .db
-                    .remove_relay_member(tenant.community(), &target_hex, &state.relay_keypair)
+                    .remove_relay_member(
+                        Scope::Home(tenant.community()),
+                        &target_hex,
+                        &state.relay_keypair,
+                    )
                     .await
                     .map_err(|e| format!("database error: {e}"))?
             };
@@ -479,7 +481,7 @@ async fn execute_relay_admin_command(
             let write = state
                 .db
                 .update_relay_member_role(
-                    tenant.community(),
+                    Scope::Home(tenant.community()),
                     &target_hex,
                     &new_role,
                     &state.relay_keypair,
@@ -491,7 +493,7 @@ async fn execute_relay_admin_command(
                 // Distinguish "owner (protected)" from "doesn't exist"
                 let exists = state
                     .db
-                    .get_relay_member(tenant.community(), &target_hex)
+                    .get_relay_member(Scope::Home(tenant.community()), &target_hex)
                     .await
                     .map_err(|e| format!("database error: {e}"))?;
                 return Err(if exists.is_some() {
@@ -522,6 +524,7 @@ async fn execute_relay_admin_command(
 #[cfg(test)]
 mod postgres_tests {
     use super::*;
+    use buzz_db::Scope;
     use nostr::{EventBuilder, Keys, Kind, Tag};
 
     /// The vulnerability this file's ban gate closes: `ingest_event` exempts
@@ -759,7 +762,7 @@ mod postgres_tests {
             .expect("requires reachable Postgres");
         let db = buzz_db::Db::from_pool(pool.clone());
         let record = db
-            .ensure_configured_community(host)
+            .ensure_configured_community(Scope::Fleet, host)
             .await
             .expect("ensure community");
         let tenant = TenantContext::resolved(record.id, host);
@@ -812,7 +815,7 @@ mod postgres_tests {
     async fn stored_icon(state: &Arc<AppState>, tenant: &TenantContext) -> Option<String> {
         state
             .db
-            .get_community_icon(tenant.community())
+            .get_community_icon(Scope::Home(tenant.community()))
             .await
             .expect("read icon")
     }
@@ -846,7 +849,7 @@ mod postgres_tests {
         state
             .db
             .add_relay_member(
-                tenant.community(),
+                Scope::Home(tenant.community()),
                 &owner.public_key().to_hex(),
                 "owner",
                 None,
@@ -895,7 +898,7 @@ mod postgres_tests {
         state
             .db
             .add_relay_member(
-                tenant.community(),
+                Scope::Home(tenant.community()),
                 &member.public_key().to_hex(),
                 "member",
                 None,
@@ -907,7 +910,7 @@ mod postgres_tests {
         state
             .db
             .add_relay_member(
-                tenant.community(),
+                Scope::Home(tenant.community()),
                 &admin.public_key().to_hex(),
                 "admin",
                 None,
@@ -962,7 +965,7 @@ mod postgres_tests {
             state
                 .db
                 .add_relay_member(
-                    tenant.community(),
+                    Scope::Home(tenant.community()),
                     &keys.public_key().to_hex(),
                     role,
                     None,
@@ -1027,7 +1030,7 @@ mod postgres_tests {
             state
                 .db
                 .add_relay_member(
-                    tenant.community(),
+                    Scope::Home(tenant.community()),
                     &keys.public_key().to_hex(),
                     role,
                     None,
@@ -1040,14 +1043,17 @@ mod postgres_tests {
         for keys in [&member, &agent] {
             state
                 .db
-                .ensure_user(tenant.community(), keys.public_key().as_bytes())
+                .ensure_user(
+                    Scope::Home(tenant.community()),
+                    keys.public_key().as_bytes(),
+                )
                 .await
                 .expect("ensure user");
         }
         assert!(state
             .db
             .set_agent_owner(
-                tenant.community(),
+                Scope::Home(tenant.community()),
                 agent.public_key().as_bytes(),
                 member.public_key().as_bytes(),
             )
@@ -1075,7 +1081,7 @@ mod postgres_tests {
             async move {
                 state
                     .db
-                    .get_relay_member(community, &hex)
+                    .get_relay_member(Scope::Home(community), &hex)
                     .await
                     .expect("read member")
                     .is_some()
@@ -1123,7 +1129,7 @@ mod postgres_tests {
         state
             .db
             .add_relay_member(
-                tenant.community(),
+                Scope::Home(tenant.community()),
                 &owner.public_key().to_hex(),
                 "owner",
                 None,
@@ -1148,7 +1154,7 @@ mod postgres_tests {
                     roles.push(
                         state
                             .db
-                            .get_member_role(community, channel_id, &pubkey)
+                            .get_member_role(Scope::Channel(community, channel_id), &pubkey)
                             .await
                             .expect("member role"),
                     );
@@ -1163,12 +1169,17 @@ mod postgres_tests {
             async move {
                 state
                     .db
-                    .count_events(&buzz_db::EventQuery {
-                        kinds: Some(vec![buzz_core::kind::KIND_MEMBER_ADDED_NOTIFICATION as i32]),
-                        p_tag_hex: Some(target_hex),
-                        global_only: true,
-                        ..buzz_db::EventQuery::for_community(community)
-                    })
+                    .count_events(
+                        Scope::Home(community),
+                        &buzz_db::EventQuery {
+                            kinds: Some(vec![
+                                buzz_core::kind::KIND_MEMBER_ADDED_NOTIFICATION as i32,
+                            ]),
+                            p_tag_hex: Some(target_hex),
+                            global_only: true,
+                            ..buzz_db::EventQuery::for_community(community)
+                        },
+                    )
                     .await
                     .expect("count 44100")
             }
@@ -1212,21 +1223,28 @@ mod postgres_tests {
         for keys in [&owner, &refusing, &owned] {
             state
                 .db
-                .ensure_user(tenant.community(), &keys.public_key().to_bytes())
+                .ensure_user(
+                    Scope::Home(tenant.community()),
+                    &keys.public_key().to_bytes(),
+                )
                 .await
                 .expect("user row");
         }
         for (agent, policy) in [(&refusing, "nobody"), (&owned, "owner_only")] {
             state
                 .db
-                .set_channel_add_policy(tenant.community(), &agent.public_key().to_bytes(), policy)
+                .set_channel_add_policy(
+                    Scope::Home(tenant.community()),
+                    &agent.public_key().to_bytes(),
+                    policy,
+                )
                 .await
                 .expect("agent policy");
         }
         state
             .db
             .set_agent_owner(
-                tenant.community(),
+                Scope::Home(tenant.community()),
                 &owned.public_key().to_bytes(),
                 &owner.public_key().to_bytes(),
             )
@@ -1246,7 +1264,10 @@ mod postgres_tests {
             assert!(
                 state
                     .db
-                    .get_relay_member(tenant.community(), &agent.public_key().to_hex())
+                    .get_relay_member(
+                        Scope::Home(tenant.community()),
+                        &agent.public_key().to_hex()
+                    )
                     .await
                     .expect("relay member")
                     .is_some(),
@@ -1317,7 +1338,7 @@ mod postgres_tests {
             state
                 .db
                 .add_relay_member(
-                    tenant.community(),
+                    Scope::Home(tenant.community()),
                     &keys.public_key().to_hex(),
                     "member",
                     None,
@@ -1330,14 +1351,17 @@ mod postgres_tests {
         for keys in [&member, &agent] {
             state
                 .db
-                .ensure_user(tenant.community(), keys.public_key().as_bytes())
+                .ensure_user(
+                    Scope::Home(tenant.community()),
+                    keys.public_key().as_bytes(),
+                )
                 .await
                 .expect("ensure user");
         }
         assert!(state
             .db
             .set_agent_owner(
-                tenant.community(),
+                Scope::Home(tenant.community()),
                 agent.public_key().as_bytes(),
                 member.public_key().as_bytes(),
             )
@@ -1447,7 +1471,10 @@ mod postgres_tests {
         assert!(
             !f.state
                 .db
-                .is_relay_member_writer(f.tenant.community(), &f.member.public_key().to_hex())
+                .is_relay_member_writer(
+                    Scope::Home(f.tenant.community()),
+                    &f.member.public_key().to_hex()
+                )
                 .await
                 .expect("membership read"),
             "the membership row is gone"
@@ -1455,7 +1482,10 @@ mod postgres_tests {
         assert!(
             f.state
                 .db
-                .get_relay_member(f.tenant.community(), &f.agent.public_key().to_hex())
+                .get_relay_member(
+                    Scope::Home(f.tenant.community()),
+                    &f.agent.public_key().to_hex()
+                )
                 .await
                 .expect("agent membership read")
                 .is_none(),
@@ -1483,7 +1513,7 @@ mod postgres_tests {
             state
                 .db
                 .add_relay_member(
-                    tenant.community(),
+                    Scope::Home(tenant.community()),
                     &keys.public_key().to_hex(),
                     role,
                     None,
@@ -1536,7 +1566,10 @@ mod postgres_tests {
         assert!(
             state
                 .db
-                .moderation_restriction_state(tenant.community(), target.public_key().as_bytes())
+                .moderation_restriction_state(
+                    Scope::Home(tenant.community()),
+                    target.public_key().as_bytes()
+                )
                 .await
                 .expect("restriction read")
                 .banned,
@@ -1560,7 +1593,7 @@ mod postgres_tests {
             state
                 .db
                 .add_relay_member(
-                    tenant.community(),
+                    Scope::Home(tenant.community()),
                     &keys.public_key().to_hex(),
                     role,
                     None,

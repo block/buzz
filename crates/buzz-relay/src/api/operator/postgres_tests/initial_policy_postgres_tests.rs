@@ -1,5 +1,6 @@
 mod postgres_tests {
     use super::super::*;
+    use buzz_db::Scope;
 
     async fn create(
         state: &Arc<AppState>,
@@ -54,13 +55,13 @@ mod postgres_tests {
             assert_eq!(body["requires_nip_fi"], required);
             let record = state
                 .db
-                .lookup_community_by_host(&host)
+                .lookup_community_by_host(Scope::Fleet, &host)
                 .await
                 .unwrap()
                 .unwrap();
             let stored = state
                 .db
-                .community_auth_policy(record.id)
+                .community_auth_policy(Scope::Home(record.id))
                 .await
                 .unwrap()
                 .unwrap();
@@ -82,7 +83,7 @@ mod postgres_tests {
             assert_eq!(
                 state
                     .db
-                    .community_auth_policy(record.id)
+                    .community_auth_policy(Scope::Home(record.id))
                     .await
                     .unwrap()
                     .unwrap(),
@@ -130,14 +131,14 @@ mod postgres_tests {
         assert_eq!(read_json(refusal).await["code"], "nip_fi_binding_required");
         assert!(state
             .db
-            .lookup_community_by_host(&outside)
+            .lookup_community_by_host(Scope::Fleet, &outside)
             .await
             .unwrap()
             .is_none());
         let host = control.replacen("acme.", "policy-3.", 1);
         let record = state
             .db
-            .lookup_community_by_host(&host)
+            .lookup_community_by_host(Scope::Fleet, &host)
             .await
             .unwrap()
             .unwrap();
@@ -145,7 +146,7 @@ mod postgres_tests {
         .bind(record.id.as_uuid()).execute(state.db.pool()).await.unwrap();
         let disabled = state
             .db
-            .community_auth_policy(record.id)
+            .community_auth_policy(Scope::Home(record.id))
             .await
             .unwrap()
             .unwrap();
@@ -167,7 +168,7 @@ mod postgres_tests {
         assert_eq!(
             state
                 .db
-                .community_auth_policy(record.id)
+                .community_auth_policy(Scope::Home(record.id))
                 .await
                 .unwrap()
                 .unwrap(),
@@ -187,7 +188,7 @@ mod postgres_tests {
         assert_eq!(read_json(response).await["code"], "nip_fi_binding_required");
         assert!(state
             .db
-            .lookup_community_by_host(&outside)
+            .lookup_community_by_host(Scope::Fleet, &outside)
             .await
             .unwrap()
             .is_none());

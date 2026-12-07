@@ -6,6 +6,7 @@
 //! community-scoped route binds `communityHost` through the tenant binder and
 //! reads nothing outside that community.
 
+use buzz_db::Scope;
 use std::sync::Arc;
 
 use axum::{
@@ -82,7 +83,7 @@ pub(super) async fn communities(
     }
     let items = state
         .db
-        .admin_list_communities(prefix, after.as_deref(), limit)
+        .admin_list_communities(Scope::Fleet, prefix, after.as_deref(), limit)
         .await?;
     let next_cursor = (items.len() as i64 == limit)
         .then(|| items.last().map(encode_community_cursor))
@@ -135,7 +136,7 @@ pub(super) async fn search_members(
     let community = community_for_host(&state, &query.community_host).await?;
     let items = state
         .db
-        .search_users(community, q, limit)
+        .search_users(Scope::Home(community), q, limit)
         .await?
         .into_iter()
         .map(|user| MemberSearchItem {
@@ -193,11 +194,14 @@ pub(super) async fn lookup_member(
     let pubkey = decode_hex_pubkey(&pubkey_hex)?;
     let pubkey_hex = hex::encode(&pubkey);
     let community = community_for_host(&state, &query.community_host).await?;
-    let profile = state.db.get_user(community, &pubkey).await?;
-    let role = state.db.get_relay_member(community, &pubkey_hex).await?;
+    let profile = state.db.get_user(Scope::Home(community), &pubkey).await?;
+    let role = state
+        .db
+        .get_relay_member(Scope::Home(community), &pubkey_hex)
+        .await?;
     let restriction = state
         .db
-        .moderation_restriction_state(community, &pubkey)
+        .moderation_restriction_state(Scope::Home(community), &pubkey)
         .await?;
     let is_staff = match access {
         AdminAccess::Staff(_) => Some(is_staff(&state, &pubkey).await?),
@@ -248,7 +252,7 @@ pub(super) async fn event_preview(
     let community = community_for_host(&state, &query.community_host).await?;
     state
         .db
-        .admin_get_event_preview(*community.as_uuid(), &id)
+        .admin_get_event_preview(Scope::Fleet, *community.as_uuid(), &id)
         .await?
         .map(Json)
         .ok_or_else(event_not_found)

@@ -145,7 +145,7 @@ buzz-admin          (operator CLI: relay membership + key generation)
 buzz-test-client    (integration test harness + manual CLI)
 ```
 
-**Key architectural principle:** The relay is the single source of truth. `buzz-relay` orchestrates all subsystems by calling them directly — it imports `buzz-db`, `buzz-auth`, `buzz-pubsub`, `buzz-search`, `buzz-audit`, and `buzz-workflow`. However, those subsystems are isolated from each other: `buzz-workflow` never calls `buzz-pubsub`, etc. The one sanctioned exception is `buzz-audit`, which stores its chain through `buzz_db::AuditLog`. `buzz-audit` computes and checks the hashes; `AuditLog` owns the audit pool and the chain's appends and reads. Every crate reaches Postgres only through `buzz-db`, except `buzz-push-gateway`, a separate service that builds its own pool. CI enforces this with `scripts/check-sqlx-boundary.py`: it fails when any other crate depends on SQLx, or turns on the `buzz-db` `test-support` feature, outside `[dev-dependencies]`. Cross-subsystem coordination happens only through the relay. In multi-community mode, the relay also owns propagation of `TenantContext`; service crates should receive community-scoped inputs rather than independently deriving tenancy from client-controlled event tags.
+**Key architectural principle:** The relay is the single source of truth. `buzz-relay` orchestrates all subsystems by calling them directly — it imports `buzz-db`, `buzz-auth`, `buzz-pubsub`, `buzz-search`, `buzz-audit`, and `buzz-workflow`. However, those subsystems are isolated from each other: `buzz-workflow` never calls `buzz-pubsub`, etc. The one sanctioned exception is `buzz-audit`, which stores its chain through `buzz_db::AuditLog`. `buzz-audit` computes and checks the hashes; `AuditLog` owns the audit pool and the chain's appends and reads. Every relay crate reaches Postgres through `buzz-db`. The standalone `buzz-push-gateway` and `buzz-webhook-gateway` services each own a separate database and connection pool. CI enforces this with `scripts/check-sqlx-boundary.py`: it fails when any other crate depends on SQLx, or turns on the `buzz-db` `test-support` feature, outside `[dev-dependencies]`. Cross-subsystem coordination happens only through the relay. In multi-community mode, the relay also owns propagation of `TenantContext`; service crates should receive community-scoped inputs rather than independently deriving tenancy from client-controlled event tags.
 
 ---
 
@@ -656,7 +656,7 @@ Note: Both `TriggerDef` and `ActionDef` use serde internally-tagged enums. Trigg
 | `send_dm` | Direct message to a user (pubkey hex or `{{trigger.author}}`) |
 | `set_channel_topic` | Update channel topic |
 | `add_reaction` | React to the trigger message |
-| `call_webhook` | HTTP POST to external URL (SSRF-protected, redirects disabled, 1 MiB response cap) |
+| `call_webhook` | Request to a public URL (POST by default). HTTPS is required unless the operator enables plain HTTP. The URL supplies the destination host. Workflow-supplied `Host` and `:authority` are rejected. Redirects are disabled and responses are capped at 1 MiB. |
 | `request_approval` | Suspend execution; fields: `from`, `message`, `timeout` (default 24h) |
 | `delay` | Pause execution (max 300 seconds) |
 
@@ -823,6 +823,7 @@ Subcommands:
 | `add-member` | Add a pubkey to the relay membership list (`--pubkey`, `--role`); accepts npub or hex; publishes kind:13534 roster |
 | `remove-member` | Remove a pubkey from the relay membership list (`--pubkey`, optional `--role` guard); publishes kind:13534 roster |
 | `list-members` | List all relay members |
+| `membership-policy` | Close, open or show one community's members-only setting through the signed operator route (`--origin`, `--key-file`, `--community-id`, `--host`, then `close`, `open` or `status`) |
 | `generate-key` | Generate a new Nostr keypair (for bootstrapping) |
 | `deletions` | Submit, inspect, approve, abort, unblock, run, or drain durable whole-community deletion requests |
 | `storage-snapshot` | Run one isolated S3 accounting scan and publish its complete Postgres snapshot |
@@ -923,7 +924,7 @@ HTTP permits key substitution and issuer impersonation.
 ### Webhook Security
 
 - Workflow webhooks: constant-time XOR comparison of stored UUID secret (not HMAC — compares the secret directly, not a body MAC)
-- Outbound webhooks (CallWebhook): SSRF protection + redirects disabled + 1 MiB response cap
+- Outbound `call_webhook` actions require HTTPS by default. Operators can allow HTTP with `BUZZ_WORKFLOW_ALLOW_HTTP_WEBHOOKS=true`. Both modes reject workflow-supplied `Host` and `:authority` headers. The sender checks for private addresses, disables redirects, and limits responses to 1 MiB.
 
 ---
 

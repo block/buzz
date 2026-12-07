@@ -8,6 +8,7 @@
 //! test runs on a current-thread runtime so the shadow task's metrics and log
 //! line land in the test's recorder and log capture.
 
+use buzz_db::Scope;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -115,7 +116,7 @@ impl Fixture {
         let id = self
             .state
             .db
-            .ensure_configured_community(&host)
+            .ensure_configured_community(Scope::Fleet, &host)
             .await
             .expect("ensure community")
             .id;
@@ -899,7 +900,7 @@ async fn outbox_gauges_follow_a_paused_and_resumed_indexer() {
     // Paused indexer: two queued changes, the older from 90 s ago.
     let db = buzz_db::Db::from_pool(pool.clone());
     let community = *db
-        .ensure_configured_community("outbox-gauges.local")
+        .ensure_configured_community(Scope::Fleet, "outbox-gauges.local")
         .await
         .expect("community")
         .id
@@ -1040,7 +1041,7 @@ async fn searches_of_unindexed_kinds_stay_on_postgres() {
         .expect("sign");
     f.state
         .db
-        .insert_event(c.tenant.community(), &profile, None)
+        .insert_event(Scope::Home(c.tenant.community()), &profile)
         .await
         .expect("store the profile");
     let query = |kinds: Option<Vec<i32>>, mode: buzz_search::SearchMode| buzz_search::SearchQuery {

@@ -5,7 +5,6 @@ desktop/src-tauri/target/
 
 # Native non-relay UI builds (not part of the public image)
 desktop/
-mobile/
 
 # Node artifacts (built inside the image; host outputs would invalidate cache)
 node_modules/
@@ -20,6 +19,7 @@ web/dist/
 .vscode/
 .idea/
 .scratch/
+.context/
 
 # Local environment / secrets — never want these in the build context
 .env

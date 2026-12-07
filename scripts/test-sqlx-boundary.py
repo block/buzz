@@ -17,7 +17,7 @@ GUARD = ROOT / "scripts/check-sqlx-boundary.py"
 WORKSPACE = """
 [workspace]
 resolver = "2"
-members = ["buzz-db", "buzz-push-gateway", "app"]
+members = ["buzz-db", "buzz-push-gateway", "buzz-webhook-gateway", "app"]
 
 [workspace.dependencies]
 sqlx = { version = "0.9" }
@@ -42,7 +42,7 @@ def run_guard(root: Path) -> subprocess.CompletedProcess:
 
 class SqlxBoundaryTests(unittest.TestCase):
     def workspace(self, app: str, extra: dict | None = None) -> subprocess.CompletedProcess:
-        """Run the guard on a workspace with buzz-db, buzz-push-gateway and
+        """Run the guard on a workspace with buzz-db, both standalone gateways and
         an `app` crate whose dependency sections are `app`. `extra` maps more
         crate directories to their manifests."""
         crates = {
@@ -52,6 +52,9 @@ class SqlxBoundaryTests(unittest.TestCase):
             ),
             "buzz-push-gateway": manifest(
                 "buzz-push-gateway", "[dependencies]\nsqlx = { workspace = true }"
+            ),
+            "buzz-webhook-gateway": manifest(
+                "buzz-webhook-gateway", "[dependencies]\nsqlx = { workspace = true }"
             ),
             "app": manifest("app", app),
         }
@@ -69,7 +72,7 @@ class SqlxBoundaryTests(unittest.TestCase):
         result = run_guard(ROOT)
         self.assertEqual(result.returncode, 0, result.stderr)
 
-    def test_buzz_db_and_push_gateway_pass(self):
+    def test_buzz_db_and_standalone_gateways_pass(self):
         result = self.workspace("")
         self.assertEqual(result.returncode, 0, result.stderr)
 

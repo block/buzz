@@ -48,6 +48,7 @@ pub struct BackfillStep {
 /// back every other community's backfill. Reads at most `bound` rows, so it
 /// stays cheap however large the queue grows.
 pub async fn outbox_below(pool: &PgPool, bound: i64) -> Result<bool> {
+    // scope-lint: fleet: the indexer checks queue depth across all communities
     let depth: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM ( \
              SELECT 1 FROM search_outbox o \
@@ -67,6 +68,7 @@ pub async fn outbox_below(pool: &PgPool, bound: i64) -> Result<bool> {
 /// `generation`: those whose backfill of it has not completed, including
 /// those not yet started.
 pub async fn remaining(pool: &PgPool, generation: i64) -> Result<u64> {
+    // scope-lint: fleet: counts backfill work left in every community
     let remaining: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM communities c \
          LEFT JOIN search_backfill b ON b.community_id = c.id \
@@ -87,6 +89,7 @@ pub async fn remaining(pool: &PgPool, generation: i64) -> Result<u64> {
 /// needs no community admission: it only removes rows that a community
 /// deletion's purge removes too.
 pub async fn reset(pool: &PgPool) -> Result<u64> {
+    // scope-lint: fleet: an operator reset clears backfill state in every community
     let reset = sqlx::query("DELETE FROM search_backfill")
         .execute(pool)
         .await?;
@@ -110,6 +113,7 @@ pub async fn step(
 ) -> Result<Option<BackfillStep>> {
     let mut refused: Vec<Uuid> = skip.iter().map(|community| *community.as_uuid()).collect();
     for _ in 0..STEP_COMMUNITY_CANDIDATES {
+        // scope-lint: fleet: picks the next community with backfill work
         let candidate: Option<Uuid> = sqlx::query_scalar(
             "SELECT c.id FROM communities c \
              LEFT JOIN search_backfill b ON b.community_id = c.id \
@@ -180,6 +184,7 @@ pub async fn step(
         } else {
             ""
         };
+        // scope-lint: manual: events and search_outbox use community_id = $1; only {below_cursor} varies
         let sql = format!(
             "WITH batch AS ( \
                  SELECT e.id, e.created_at FROM events e \

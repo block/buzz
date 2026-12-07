@@ -18,7 +18,8 @@
 use buzz_core::{
     kind::{
         AUTHOR_ONLY_KINDS, KIND_AGENT_TURN_METRIC, KIND_MEMBER_ADDED_NOTIFICATION,
-        KIND_MEMBER_REMOVED_NOTIFICATION, P_GATED_KINDS,
+        KIND_MEMBER_REMOVED_NOTIFICATION, KIND_PRIVATE_MANAGED_AGENT, KIND_PUSH_LEASE,
+        P_GATED_KINDS,
     },
     CommunityId,
 };
@@ -1906,13 +1907,15 @@ pub async fn very_long_query_is_bounded_before_pg_parse(backend: Backend) {
 /// Set kept in sync with the pre-rewrite skip in `handlers/event.rs:287-290`
 /// on `main`:
 ///   - 1059  = `KIND_GIFT_WRAP`      (NIP-17 ciphertext)
+///   - 30179 = `KIND_PRIVATE_MANAGED_AGENT` (NIP-PMA owner-encrypted aggregate)
 ///   - 30300 = `KIND_EVENT_REMINDER` (in `AUTHOR_ONLY_KINDS`)
+///   - 30350 = `KIND_PUSH_LEASE`     (NIP-PL endpoint-bearing ciphertext)
 ///   - 30622 = `KIND_DM_VISIBILITY`  (per-viewer private hide state)
 ///   - 44100 = `KIND_MEMBER_ADDED_NOTIFICATION`  (p-gated membership notice)
 ///   - 44101 = `KIND_MEMBER_REMOVED_NOTIFICATION` (p-gated membership notice)
 ///   - 44200 = `KIND_AGENT_TURN_METRIC` (NIP-AM: p-gated encrypted turn metrics)
 ///
-/// All seven events are inserted with the same unique token in their content
+/// All nine events are inserted with the same unique token in their content
 /// so a single search query exercises every kind in one round-trip. Only
 /// the kind:9 control must surface — the excluded kinds must not.
 ///
@@ -2016,6 +2019,25 @@ pub async fn excluded_kinds_are_storage_level_unsearchable(backend: Backend) {
     )
     .await;
 
+    // kind:30179 private managed agent and kind:30350 push lease — owner-only
+    // NIP-44 ciphertext (migrations 0033 and 0014) and MUST NOT be searchable.
+    for (offset, kind) in [KIND_PRIVATE_MANAGED_AGENT, KIND_PUSH_LEASE]
+        .into_iter()
+        .enumerate()
+    {
+        insert_event(
+            &pool,
+            c,
+            rand_bytes32(),
+            rand_bytes32(),
+            kind as i32,
+            &format!("owner-only ciphertext — {token}"),
+            None,
+            1_700_000_007 + offset as i64,
+        )
+        .await;
+    }
+
     let svc = fx.service();
     let result = svc
         .search(&SearchQuery {
@@ -2046,7 +2068,9 @@ pub async fn excluded_kinds_are_storage_level_unsearchable(backend: Backend) {
     // Negative (load-bearing): each excluded kind MUST NOT surface.
     for forbidden in [
         1059,
+        KIND_PRIVATE_MANAGED_AGENT as i32,
         30300,
+        KIND_PUSH_LEASE as i32,
         30622,
         KIND_MEMBER_ADDED_NOTIFICATION as i32,
         KIND_MEMBER_REMOVED_NOTIFICATION as i32,

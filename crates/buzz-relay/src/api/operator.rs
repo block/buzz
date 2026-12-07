@@ -6,10 +6,13 @@
 
 mod community_policy;
 mod invites;
+mod membership_policy;
 pub use community_policy::{community_nip_fi_policy_status, set_community_nip_fi_policy};
 pub use invites::mint_community_invite;
+pub use membership_policy::{community_membership_policy, set_community_membership_policy};
 
 use crate::access::{AccessSlot, AuthMethod, AuthResult};
+use buzz_db::Scope;
 use std::sync::Arc;
 
 use axum::{
@@ -195,6 +198,15 @@ fn verify_registration_proof(
     Ok(proof.pubkey.to_bytes().to_vec())
 }
 
+/// A signer whose request passed deployment operator authentication and authorization.
+pub(crate) struct AuthorizedOperator(nostr::PublicKey);
+
+impl AuthorizedOperator {
+    pub(crate) fn to_hex(&self) -> String {
+        self.0.to_hex()
+    }
+}
+
 /// Shared deployment-global operator auth prelude. The canonical management
 /// origin and replay namespace are configuration, never tenant registry state
 /// or an inbound proxy `Host` header.
@@ -206,7 +218,7 @@ async fn authorize_operator_request(
     path: &str,
     raw_query: Option<&str>,
     body: Option<&[u8]>,
-) -> Result<nostr::PublicKey, (StatusCode, Json<Value>)> {
+) -> Result<AuthorizedOperator, (StatusCode, Json<Value>)> {
     let origin = state
         .config
         .relay_operator_api_origin
@@ -225,13 +237,15 @@ async fn authorize_operator_request(
     slot.attempt(AuthMethod::Nip98, Some(pubkey), true);
     check_operator_replay(state, event_id_bytes, slot).await?;
 
-    let pubkey_hex = pubkey.to_hex();
-    if !state
-        .config
-        .relay_operator_pubkeys
-        .iter()
-        .any(|pk| pk == &pubkey_hex)
-    {
+    let authorized = super::admin::is_explicit_relay_operator(state, pubkey.to_bytes())
+        .await
+        .map_err(|error| {
+            slot.finish(AuthResult::Denied(
+                crate::access::AuthReason::RosterUnavailable,
+            ));
+            api_error(error.status, &error.message)
+        })?;
+    if !authorized {
         slot.finish(AuthResult::Denied(crate::access::AuthReason::NotOperator));
         return Err(api_error(
             StatusCode::FORBIDDEN,
@@ -239,7 +253,7 @@ async fn authorize_operator_request(
         ));
     }
     slot.finish(AuthResult::Success);
-    Ok(pubkey)
+    Ok(AuthorizedOperator(pubkey))
 }
 
 /// Authenticate a deployment-global operator listener using its configured
@@ -311,7 +325,7 @@ pub async fn register_listener_pubkeys(
     )?;
     state
         .db
-        .register_operator_listener_pubkeys(listener.as_bytes(), &target_pubkeys)
+        .register_operator_listener_pubkeys(Scope::Fleet, listener.as_bytes(), &target_pubkeys)
         .await
         .map_err(|e| internal_error(&format!("register operator-listener pubkeys: {e}")))?;
     Ok(Json(serde_json::json!({})))
@@ -336,7 +350,7 @@ pub async fn remove_listener_pubkeys(
     let target_pubkeys = parse_listener_pubkeys(&body)?;
     state
         .db
-        .remove_operator_listener_pubkeys(listener.as_bytes(), &target_pubkeys)
+        .remove_operator_listener_pubkeys(Scope::Fleet, listener.as_bytes(), &target_pubkeys)
         .await
         .map_err(|e| internal_error(&format!("remove operator-listener pubkeys: {e}")))?;
     Ok(Json(serde_json::json!({})))
@@ -384,23 +398,21 @@ async fn check_operator_replay(
 
 /// Create a community host and atomically bootstrap its initial owner.
 ///
-/// `POST /operator/communities`, NIP-98 signed by a pubkey in
-/// `RELAY_OPERATOR_PUBKEYS`, body:
+/// `POST /operator/communities`, NIP-98 signed by an explicit deployment operator, body:
 ///
 /// ```json
 /// { "host": "acme.communities.buzz.xyz", "initial_owner_pubkey": "<hex>" }
 /// ```
 ///
 /// The request is authenticated against `RELAY_OPERATOR_API_ORIGIN` and does
-/// not bind the inbound host to a tenant. The operator allowlist is the
-/// authority for this deployment-root control-plane surface.
+/// not bind the inbound host to a tenant.
 pub async fn provision_community(
     State(state): State<Arc<AppState>>,
     slot: AccessSlot,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let pubkey = authorize_operator_request(
+    let operator = authorize_operator_request(
         &state,
         &slot,
         &headers,
@@ -418,7 +430,7 @@ pub async fn provision_community(
         )
     })?;
 
-    match crate::handlers::community_provisioning::provision_community(&state, &pubkey, request)
+    match crate::handlers::community_provisioning::provision_community(&state, &operator, request)
         .await
     {
         Ok(response) => Ok(Json(serde_json::to_value(response).map_err(|e| {
@@ -430,9 +442,6 @@ pub async fn provision_community(
             "community_creation_disabled",
             &msg,
         )),
-        Err(msg) if msg.starts_with("actor not authorized") => {
-            Err(api_error(StatusCode::FORBIDDEN, &msg))
-        }
         Err(msg) if msg.starts_with("nip_fi_binding_required:") => Err(coded_api_error(
             StatusCode::BAD_REQUEST,
             "nip_fi_binding_required",
@@ -445,6 +454,11 @@ pub async fn provision_community(
                 &msg,
             ))
         }
+        Err(msg) if msg.starts_with("relay_key_required:") => Err(coded_api_error(
+            StatusCode::CONFLICT,
+            "relay_key_required",
+            &msg,
+        )),
         Err(msg) if msg.starts_with("limit_reached:") => {
             Err(coded_api_error(StatusCode::CONFLICT, "limit_reached", &msg))
         }
@@ -514,7 +528,7 @@ pub async fn archive_community(
     })?;
     let record = state
         .db
-        .archive_community_owned_by(&normalized_host, &owner, &deployment_host)
+        .archive_community_owned_by(Scope::Fleet, &normalized_host, &owner, &deployment_host)
         .await
         .map_err(|e| internal_error(&format!("archive community: {e}")))?
         .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "community not found"))?;
@@ -574,7 +588,7 @@ pub async fn unarchive_community(
     })?;
     let result = state
         .db
-        .unarchive_community_owned_by(&normalized_host, &owner)
+        .unarchive_community_owned_by(Scope::Fleet, &normalized_host, &owner)
         .await
         .map_err(|e| internal_error(&format!("unarchive community: {e}")))?;
     let record = match result {
@@ -602,8 +616,7 @@ pub async fn unarchive_community(
 
 /// Persist operator-attested owner deletion intent without executing deletion work.
 ///
-/// `POST /operator/communities/delete`, NIP-98 signed by a pubkey in
-/// `RELAY_OPERATOR_PUBKEYS`, body:
+/// `POST /operator/communities/delete`, NIP-98 signed by an explicit deployment operator, body:
 ///
 /// ```json
 /// {
@@ -777,7 +790,7 @@ pub async fn list_joined_communities(
     })?;
     let communities = state
         .db
-        .list_communities_joined_by(&pubkey)
+        .list_communities_joined_by(Scope::Fleet, &pubkey)
         .await
         .map_err(|e| internal_error(&format!("list joined communities: {e}")))?;
     Ok(Json(serde_json::json!({
@@ -816,7 +829,7 @@ pub async fn list_owned_communities(
 
     let page = state
         .db
-        .list_communities_owned_by(&owner_pubkey)
+        .list_communities_owned_by(Scope::Fleet, &owner_pubkey)
         .await
         .map_err(|e| internal_error(&format!("list owned communities: {e}")))?;
 
@@ -836,11 +849,11 @@ pub async fn list_owned_communities(
 
 /// Transfer ownership of a community to a new owner pubkey.
 ///
-/// `POST /operator/communities/transfer`, NIP-98 signed by a pubkey in
-/// `RELAY_OPERATOR_PUBKEYS`, body:
+/// `POST /operator/communities/transfer`, NIP-98 signed by a configured
+/// operator or a signer with an explicit operator role in the Staff roster:
 ///
 /// ```json
-/// { "community_id": "<uuid>", "new_owner_pubkey": "<hex>" }
+/// { "community_id": "<uuid>", "expected_owner_pubkey": "<hex>", "new_owner_pubkey": "<hex>" }
 /// ```
 ///
 /// The previous owner is demoted to `member` (not `admin`). The transfer is
@@ -852,7 +865,7 @@ pub async fn transfer_community(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let _pubkey = authorize_operator_request(
+    authorize_operator_request(
         &state,
         &slot,
         &headers,
@@ -897,7 +910,7 @@ pub async fn transfer_community(
     let write = state
         .db
         .transfer_ownership(
-            community,
+            Scope::Home(community),
             &new_owner_pubkey,
             &expected_owner_pubkey,
             &state.relay_keypair,
@@ -909,7 +922,11 @@ pub async fn transfer_community(
     // to live subscribers. A delivery failure must not turn a success into an
     // HTTP error, and the next fetch is already correct.
     if write.snapshot.is_some() {
-        match state.db.lookup_community_host(community).await {
+        match state
+            .db
+            .lookup_community_host(Scope::Fleet, community)
+            .await
+        {
             Ok(Some(host)) => {
                 let tenant = TenantContext::resolved(community, host);
                 crate::handlers::side_effects::fan_out_nip43_membership_list(
@@ -1003,7 +1020,7 @@ pub async fn community_availability(
         .map_err(|msg| api_error(StatusCode::BAD_REQUEST, &msg))?;
     let existing = state
         .db
-        .lookup_community_by_host_for_management(&normalized_host)
+        .lookup_community_by_host_for_management(Scope::Fleet, &normalized_host)
         .await
         .map_err(|e| internal_error(&format!("check community availability: {e}")))?;
     // A reserved host (a NIP-FI command audience) is refused by create.
@@ -1065,7 +1082,7 @@ pub async fn community_nip_fi_binding(
         .map_err(|msg| api_error(StatusCode::BAD_REQUEST, &msg))?;
     let record = state
         .db
-        .lookup_nip_fi_binding_by_host(&normalized_host)
+        .lookup_nip_fi_binding_by_host(Scope::Fleet, &normalized_host)
         .await
         .map_err(|e| internal_error(&format!("look up NIP-FI binding: {e}")))?
         .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "community not found"))?;
@@ -1254,9 +1271,12 @@ pub async fn no_store_policy_response(
 
 #[cfg(test)]
 mod postgres_tests {
+    use buzz_db::Scope;
     mod creation_policy_postgres_tests;
     mod initial_policy_postgres_tests;
     mod invite_postgres_tests;
+    mod membership_policy_postgres_tests;
+    mod operator_grant_postgres_tests;
     use std::{
         collections::HashSet,
         sync::{Arc, Mutex},
@@ -1513,6 +1533,7 @@ mod postgres_tests {
         state
             .db
             .archive_community_owned_by(
+                Scope::Fleet,
                 host,
                 &owner.public_key().to_hex(),
                 &buzz_core::tenant::relay_url_authority(&state.config.relay_url),
@@ -1546,12 +1567,15 @@ mod postgres_tests {
     ) {
         let snapshot = state
             .db
-            .query_events(&EventQuery {
-                kinds: Some(vec![KIND_NIP43_MEMBERSHIP_LIST as i32]),
-                global_only: true,
-                limit: Some(1),
-                ..EventQuery::for_community(community)
-            })
+            .query_events(
+                Scope::Home(community),
+                &EventQuery {
+                    kinds: Some(vec![KIND_NIP43_MEMBERSHIP_LIST as i32]),
+                    global_only: true,
+                    limit: Some(1),
+                    ..EventQuery::for_community(community)
+                },
+            )
             .await
             .expect("query membership snapshot")
             .into_iter()
@@ -1709,7 +1733,7 @@ mod postgres_tests {
         let owner_before = state
             .db
             .get_relay_member(
-                CommunityId::from_uuid(community_id),
+                Scope::Home(CommunityId::from_uuid(community_id)),
                 &owner.public_key().to_hex(),
             )
             .await
@@ -1787,7 +1811,7 @@ mod postgres_tests {
             state
                 .db
                 .get_relay_member(
-                    CommunityId::from_uuid(community_id),
+                    Scope::Home(CommunityId::from_uuid(community_id)),
                     &owner.public_key().to_hex()
                 )
                 .await
@@ -2864,6 +2888,7 @@ mod postgres_tests {
         state
             .db
             .ensure_configured_community_with_nip_fi_issuers(
+                Scope::Fleet,
                 &host,
                 &[issuer.clone(), "https://unconfigured.example".to_string()],
             )
@@ -2916,7 +2941,11 @@ mod postgres_tests {
         for host in [&nested, &elsewhere] {
             state
                 .db
-                .ensure_configured_community_with_nip_fi_issuers(host, &[NIP_FI_ISSUER.to_string()])
+                .ensure_configured_community_with_nip_fi_issuers(
+                    Scope::Fleet,
+                    host,
+                    &[NIP_FI_ISSUER.to_string()],
+                )
                 .await
                 .expect("seed raw binding");
             let lookup = nip_fi_lookup(Arc::clone(&state), &operator, host).await;
@@ -3050,13 +3079,13 @@ mod postgres_tests {
                 }
                 let row = state
                     .db
-                    .lookup_community_by_host(host)
+                    .lookup_community_by_host(Scope::Fleet, host)
                     .await
                     .expect("lookup");
                 assert_eq!(row.is_some(), created, "create_only={create_only} {host}");
                 let bound = state
                     .db
-                    .nip_fi_bound_hosts(&[host.to_string()])
+                    .nip_fi_bound_hosts(Scope::Fleet, &[host.to_string()])
                     .await
                     .expect("bound hosts");
                 assert_eq!(
@@ -3088,7 +3117,7 @@ mod postgres_tests {
                 .expect("community");
                 assert_eq!(&record.host, host);
                 let issuers = db
-                    .nip_fi_bound_hosts(std::slice::from_ref(host))
+                    .nip_fi_bound_hosts(Scope::Fleet, std::slice::from_ref(host))
                     .await
                     .expect("bound hosts");
                 assert_eq!(!issuers.is_empty(), bound, "start {start}: {host}");
@@ -3114,7 +3143,11 @@ mod postgres_tests {
         };
         state
             .db
-            .ensure_configured_community_with_nip_fi_issuers(&control, &[NIP_FI_ISSUER.to_string()])
+            .ensure_configured_community_with_nip_fi_issuers(
+                Scope::Fleet,
+                &control,
+                &[NIP_FI_ISSUER.to_string()],
+            )
             .await
             .expect("bound control community");
         startup()
@@ -3127,7 +3160,7 @@ mod postgres_tests {
             .expect("connect");
         state
             .db
-            .ensure_configured_community_for_bootstrap(&reserved, &[])
+            .ensure_configured_community_for_bootstrap(Scope::Fleet, &reserved, &[])
             .await
             .expect("reserved community");
         sqlx::query(
@@ -3255,7 +3288,7 @@ mod postgres_tests {
         );
         let community = state
             .db
-            .lookup_community_by_host(&host)
+            .lookup_community_by_host(Scope::Fleet, &host)
             .await
             .expect("active admission lookup")
             .expect("active community")
@@ -3286,7 +3319,7 @@ mod postgres_tests {
         // Archived: close with the archive reason, not `community deleted`.
         state
             .db
-            .archive_community_owned_by(&host, &owner_hex, "protected.example")
+            .archive_community_owned_by(Scope::Fleet, &host, &owner_hex, "protected.example")
             .await
             .expect("archive community")
             .expect("owned community");
@@ -3372,7 +3405,7 @@ mod postgres_tests {
         );
         let community = state
             .db
-            .lookup_community_by_host(&host)
+            .lookup_community_by_host(Scope::Fleet, &host)
             .await
             .expect("active admission lookup")
             .expect("active community")
@@ -3404,7 +3437,12 @@ mod postgres_tests {
 
         state
             .db
-            .archive_community_owned_by(&host, &owner.public_key().to_hex(), "protected.example")
+            .archive_community_owned_by(
+                Scope::Fleet,
+                &host,
+                &owner.public_key().to_hex(),
+                "protected.example",
+            )
             .await
             .expect("archive community")
             .expect("owned community");
@@ -3428,7 +3466,7 @@ mod postgres_tests {
         );
         let deleted_community = state
             .db
-            .lookup_community_by_host(&deleted_host)
+            .lookup_community_by_host(Scope::Fleet, &deleted_host)
             .await
             .expect("active admission lookup")
             .expect("active community")
@@ -3496,7 +3534,7 @@ mod postgres_tests {
         );
         let community = state
             .db
-            .lookup_community_by_host(&host)
+            .lookup_community_by_host(Scope::Fleet, &host)
             .await
             .expect("active admission lookup")
             .expect("active community")
@@ -3519,7 +3557,12 @@ mod postgres_tests {
 
         let archived = state
             .db
-            .archive_community_owned_by(&host, &owner.public_key().to_hex(), "protected.example")
+            .archive_community_owned_by(
+                Scope::Fleet,
+                &host,
+                &owner.public_key().to_hex(),
+                "protected.example",
+            )
             .await
             .expect("archive community")
             .expect("owned community");
@@ -3603,13 +3646,13 @@ mod postgres_tests {
         let owner_hex = owner.public_key().to_hex();
         let archived = state
             .db
-            .archive_community_owned_by(&host, &owner_hex, "protected.example")
+            .archive_community_owned_by(Scope::Fleet, &host, &owner_hex, "protected.example")
             .await
             .expect("archive community")
             .expect("owned community");
         assert!(state
             .db
-            .lookup_community_by_host(&host)
+            .lookup_community_by_host(Scope::Fleet, &host)
             .await
             .expect("archived admission lookup")
             .is_none());
@@ -3661,14 +3704,14 @@ mod postgres_tests {
 
         let active = state
             .db
-            .lookup_community_by_host(&host)
+            .lookup_community_by_host(Scope::Fleet, &host)
             .await
             .expect("restored admission lookup")
             .expect("active community");
         assert_eq!(active.id, archived.id);
         let owner_member = state
             .db
-            .get_relay_member(active.id, &owner_hex)
+            .get_relay_member(Scope::Home(active.id), &owner_hex)
             .await
             .expect("owner lookup")
             .expect("owner remains");
@@ -3692,7 +3735,7 @@ mod postgres_tests {
         );
         let community = state
             .db
-            .lookup_community_by_host(&host)
+            .lookup_community_by_host(Scope::Fleet, &host)
             .await
             .expect("lookup community")
             .expect("community exists");
@@ -3734,7 +3777,7 @@ mod postgres_tests {
         let owner_hex = owner.public_key().to_hex();
         let before_owner_role = state
             .db
-            .get_relay_member(community.id, &owner_hex)
+            .get_relay_member(Scope::Home(community.id), &owner_hex)
             .await
             .expect("read owner before unarchive conflict")
             .expect("owner exists before unarchive conflict")
@@ -3782,7 +3825,7 @@ mod postgres_tests {
         assert_eq!(
             state
                 .db
-                .get_relay_member(community.id, &owner.public_key().to_hex())
+                .get_relay_member(Scope::Home(community.id), &owner.public_key().to_hex())
                 .await
                 .expect("read owner after unarchive conflict")
                 .expect("owner exists after unarchive conflict")
@@ -3791,7 +3834,7 @@ mod postgres_tests {
         );
         assert!(state
             .db
-            .lookup_community_by_host(&host)
+            .lookup_community_by_host(Scope::Fleet, &host)
             .await
             .expect("active lookup after unarchive conflict")
             .is_none());
@@ -3871,7 +3914,7 @@ mod postgres_tests {
         assert!(!first_archived_at.is_null());
         assert!(state
             .db
-            .lookup_community_by_host(&host)
+            .lookup_community_by_host(Scope::Fleet, &host)
             .await
             .expect("active lookup")
             .is_none());
@@ -3896,7 +3939,7 @@ mod postgres_tests {
 
         let owned = state
             .db
-            .list_communities_owned_by(&owner.public_key().to_hex())
+            .list_communities_owned_by(Scope::Fleet, &owner.public_key().to_hex())
             .await
             .expect("owned communities");
         let row = owned
@@ -3930,14 +3973,14 @@ mod postgres_tests {
         );
         let community = state
             .db
-            .lookup_community_by_host(&host)
+            .lookup_community_by_host(Scope::Fleet, &host)
             .await
             .expect("lookup community")
             .expect("community exists");
         let owner_hex = owner.public_key().to_hex();
         let member = state
             .db
-            .get_relay_member(community.id, &owner_hex)
+            .get_relay_member(Scope::Home(community.id), &owner_hex)
             .await
             .expect("lookup owner role")
             .expect("owner member exists");
@@ -3964,7 +4007,7 @@ mod postgres_tests {
         );
         let community = state
             .db
-            .lookup_community_by_host(&host)
+            .lookup_community_by_host(Scope::Fleet, &host)
             .await
             .expect("lookup community")
             .expect("community exists");
@@ -3993,7 +4036,7 @@ mod postgres_tests {
         assert_eq!(
             state
                 .db
-                .get_relay_member(community.id, &owner.public_key().to_hex())
+                .get_relay_member(Scope::Home(community.id), &owner.public_key().to_hex())
                 .await
                 .expect("get owner")
                 .expect("owner exists")
@@ -4002,7 +4045,10 @@ mod postgres_tests {
         );
         assert!(state
             .db
-            .get_relay_member(community.id, &replacement.public_key().to_hex())
+            .get_relay_member(
+                Scope::Home(community.id),
+                &replacement.public_key().to_hex()
+            )
             .await
             .expect("get replacement")
             .is_none());
@@ -4037,7 +4083,7 @@ mod postgres_tests {
             .is_some_and(|error| error.starts_with("limit_reached:")));
         assert!(state
             .db
-            .lookup_community_by_host(&host)
+            .lookup_community_by_host(Scope::Fleet, &host)
             .await
             .expect("look up rejected fresh host")
             .is_none());
@@ -4063,7 +4109,7 @@ mod postgres_tests {
 
         let community = state
             .db
-            .lookup_community_by_host(&host)
+            .lookup_community_by_host(Scope::Fleet, &host)
             .await
             .expect("lookup community")
             .expect("community exists");
@@ -4105,7 +4151,7 @@ mod postgres_tests {
         assert_eq!(
             state
                 .db
-                .get_relay_member(community.id, &new_owner_hex)
+                .get_relay_member(Scope::Home(community.id), &new_owner_hex)
                 .await
                 .expect("get new owner")
                 .expect("new owner exists")
@@ -4116,7 +4162,7 @@ mod postgres_tests {
         assert_eq!(
             state
                 .db
-                .get_relay_member(community.id, &initial_owner_hex)
+                .get_relay_member(Scope::Home(community.id), &initial_owner_hex)
                 .await
                 .expect("get old owner")
                 .expect("old owner exists")
@@ -4160,7 +4206,7 @@ mod postgres_tests {
         );
         let community = state
             .db
-            .lookup_community_by_host(&host)
+            .lookup_community_by_host(Scope::Fleet, &host)
             .await
             .expect("lookup community")
             .expect("community exists");
@@ -4191,7 +4237,7 @@ mod postgres_tests {
         assert_eq!(
             state
                 .db
-                .get_relay_member(community.id, &initial_owner_hex)
+                .get_relay_member(Scope::Home(community.id), &initial_owner_hex)
                 .await
                 .expect("get initial owner")
                 .expect("initial owner exists")
@@ -4200,7 +4246,7 @@ mod postgres_tests {
         );
         assert!(state
             .db
-            .get_relay_member(community.id, &transferee_hex)
+            .get_relay_member(Scope::Home(community.id), &transferee_hex)
             .await
             .expect("get transferee")
             .is_none());
@@ -4224,7 +4270,7 @@ mod postgres_tests {
         );
         let community = state
             .db
-            .lookup_community_by_host(&host)
+            .lookup_community_by_host(Scope::Fleet, &host)
             .await
             .expect("lookup community")
             .expect("community exists");
@@ -4267,14 +4313,14 @@ mod postgres_tests {
         let new_owner_hex = new_owner.public_key().to_hex();
         let before_owner_role = state
             .db
-            .get_relay_member(community.id, &initial_owner_hex)
+            .get_relay_member(Scope::Home(community.id), &initial_owner_hex)
             .await
             .expect("read owner before transfer conflict")
             .expect("owner exists before transfer conflict")
             .role;
         assert!(state
             .db
-            .get_relay_member(community.id, &new_owner_hex)
+            .get_relay_member(Scope::Home(community.id), &new_owner_hex)
             .await
             .expect("read transferee before transfer conflict")
             .is_none());
@@ -4322,7 +4368,10 @@ mod postgres_tests {
         assert_eq!(
             state
                 .db
-                .get_relay_member(community.id, &initial_owner.public_key().to_hex())
+                .get_relay_member(
+                    Scope::Home(community.id),
+                    &initial_owner.public_key().to_hex()
+                )
                 .await
                 .expect("read owner after transfer conflict")
                 .expect("owner exists after transfer conflict")
@@ -4331,7 +4380,7 @@ mod postgres_tests {
         );
         assert!(state
             .db
-            .get_relay_member(community.id, &new_owner.public_key().to_hex())
+            .get_relay_member(Scope::Home(community.id), &new_owner.public_key().to_hex())
             .await
             .expect("read transferee after transfer conflict")
             .is_none());

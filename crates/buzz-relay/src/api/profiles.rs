@@ -8,6 +8,7 @@
 //! relay-signed kind:30382. Pages count people; each person returns their
 //! signed kind:0 and, when they have one, their kind:30382.
 
+use buzz_db::Scope;
 use std::{collections::HashMap, sync::Arc};
 
 use axum::{
@@ -120,7 +121,11 @@ async fn search_inner(
         .collect();
     let stored = state
         .db
-        .get_events_by_ids_at_routed("profile_search_hydrate", tenant.community(), &hit_keys)
+        .get_events_by_ids_at_routed(
+            Scope::Community(tenant.community()),
+            "profile_search_hydrate",
+            &hit_keys,
+        )
         .await
         .map_err(|e| db_read_error("profile search fetch error", &e).into_response())?;
     let mut by_id: HashMap<[u8; 32], &buzz_core::StoredEvent> = stored

@@ -684,6 +684,7 @@ mod postgres_tests {
                     community_id: self.0,
                     requires_nip_fi: false,
                     policy_generation: 0,
+                    require_relay_membership: false,
                 }))
             }
             .boxed()

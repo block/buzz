@@ -11,6 +11,7 @@ use crate::api::invites::{
     NEVER_EXPIRES_REFUSAL,
 };
 use buzz_db::relay_invite::InviteExpiry;
+use buzz_db::Scope;
 
 const PATH: &str = "/operator/communities/invites";
 
@@ -77,21 +78,11 @@ pub async fn mint_community_invite(
         confirm_never_expires: request.confirm_never_expires,
     })
     .map_err(|error| with_code(error, "invalid_request"))?;
-    if matches!(expiry, InviteExpiry::Never)
-        && state.config.require_relay_membership
-        && !request.confirm_never_expires
-    {
-        return Err(coded_api_error(
-            StatusCode::FORBIDDEN,
-            "never_expires_not_allowed",
-            NEVER_EXPIRES_REFUSAL,
-        ));
-    }
     let community = CommunityId::from_uuid(request.community_id);
     // Archived, deleted and deleting communities have no host here.
     let host = state
         .db
-        .lookup_community_host(community)
+        .lookup_community_host(Scope::Fleet, community)
         .await
         .map_err(|e| internal_error(&format!("community invite host lookup: {e}")))?
         .ok_or_else(|| {
@@ -108,13 +99,25 @@ pub async fn mint_community_invite(
             "community is not served in single-community mode",
         ));
     }
+    if matches!(expiry, InviteExpiry::Never)
+        && !request.confirm_never_expires
+        && crate::members_only::authoritative(&state, community)
+            .await
+            .map_err(|e| internal_error(&e))?
+    {
+        return Err(coded_api_error(
+            StatusCode::FORBIDDEN,
+            "never_expires_not_allowed",
+            NEVER_EXPIRES_REFUSAL,
+        ));
+    }
     slot.in_community(community);
     // The mint checks the actor's role and restriction, and the community's
     // deletion state, in one transaction. It does not re-check archiving: an
     // invite minted while an archive lands cannot be claimed while archived.
     let invite = state
         .db
-        .mint_relay_invite_as_admin(community, &actor, expiry, max_uses)
+        .mint_relay_invite_as_admin(Scope::Home(community), &actor, expiry, max_uses)
         .await
         .map_err(|error| match error {
             buzz_db::DbError::InviteIssuerNotAdmin => {

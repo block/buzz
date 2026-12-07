@@ -1,5 +1,6 @@
 //! NIP-11 relay information document.
 
+use buzz_db::Scope;
 use serde::{Deserialize, Serialize};
 
 #[cfg(test)]
@@ -283,6 +284,10 @@ impl RelayInfo {
             "buzz-unlisted-channels".to_string(),
             // kind:9050 edits an existing Solo member's access.
             "buzz-solo-member-role".to_string(),
+            // kind:41011 `["history","agents"]`: agents join this DM in place,
+            // or nothing changes. A relay without it ignores or refuses the
+            // tag, so a client checks this before sending it.
+            "buzz-dm-agents".to_string(),
         ];
         let gif = gif_provider.map(|provider| {
             supported_extensions.push("buzz-gif".to_string());
@@ -474,8 +479,16 @@ pub(crate) async fn nip11_document(
             ));
         }
     }
-    let (relay_self, advertise_nip43) = nip11_facts(state);
     let tenant = policy.tenant(raw_host);
+    let members_only = match tenant.as_ref() {
+        Some(tenant) => crate::members_only::for_tenant(state, tenant)
+            .await
+            .map_err(|_| {
+                crate::nip_fi_core::http_denial(buzz_auth::DenialClass::AuthorizationUnavailable)
+            })?,
+        None => state.config.require_relay_membership,
+    };
+    let (relay_self, advertise_nip43) = nip11_facts(state, members_only);
     let icon = match tenant.as_ref() {
         Some(tenant) => workspace_icon_for_tenant(state, tenant).await,
         None => None,
@@ -497,6 +510,7 @@ pub(crate) async fn nip11_document(
     info.requires_nip_fi = policy.required;
     info.workflow_agent_mentions = state.config.workflow_agent_mentions;
     info.artifacts["incremental"] = crate::api::artifact_sync::capability();
+    info.artifacts["summary"] = serde_json::json!({ "version": 1 });
     if let Some(tenant) = tenant.as_ref() {
         if let Some(profile) = crate::verified_profiles::discovery(state, tenant).await {
             if let Some(fi) = info.federated_identity.as_mut() {
@@ -569,7 +583,7 @@ async fn workspace_icon_for_tenant(
 ) -> Option<String> {
     state
         .db
-        .get_community_icon(tenant.community())
+        .get_community_icon(Scope::Home(tenant.community()))
         .await
         .ok()
         .flatten()
@@ -582,15 +596,18 @@ async fn workspace_icon_for_tenant(
 ///   and NIP-43, among others. Ephemeral keys are excluded because they
 ///   change on restart, leaving previously-signed events unverifiable.
 /// - `advertise_nip43`: whether to list NIP-43 in `supported_nips`. True
-///   only when membership is actually enforced AND we have a stable key
+///   only when this community enforces membership AND we have a stable key
 ///   (NIP-43 events must be verifiable against `self`).
 ///
 /// Centralised so the content-negotiated root handler and the dedicated
 /// `/info` endpoint can't drift apart.
-pub(crate) fn nip11_facts(state: &crate::state::AppState) -> (Option<String>, bool) {
+pub(crate) fn nip11_facts(
+    state: &crate::state::AppState,
+    members_only: bool,
+) -> (Option<String>, bool) {
     let has_stable_key = state.config.relay_private_key.is_some();
     let relay_self = has_stable_key.then(|| state.relay_keypair.public_key().to_hex());
-    let advertise_nip43 = has_stable_key && state.config.require_relay_membership;
+    let advertise_nip43 = has_stable_key && members_only;
     (relay_self, advertise_nip43)
 }
 
@@ -892,6 +909,7 @@ mod tests {
         assert!(extensions.contains(&"buzz-search-from".to_string()));
         assert!(extensions.contains(&"buzz-unlisted-channels".to_string()));
         assert!(extensions.contains(&"buzz-solo-member-role".to_string()));
+        assert!(extensions.contains(&"buzz-dm-agents".to_string()));
     }
 
     /// NIP-WP → NIP-11 mirror: a set workspace icon is served in the standard
