@@ -1,0 +1,23 @@
+image:
+  repository: ghcr.io/block/buzz-webhook-gateway
+  # Replace with a published image tag or set image.digest before installation.
+  tag: "REPLACE_WITH_IMAGE_TAG"
+  digest: ""
+  pullSecrets: []
+
+replicaCount: 1
+existingSecret: buzz-webhook-gateway
+serviceAccountName: ""
+podAnnotations: {}
+resources: {}
+# Additional gateway configuration in Kubernetes EnvVar format.
+extraEnv: []
+
+migration:
+  existingSecret: buzz-webhook-gateway-migrations
+  runtimeDatabaseRole: buzz_webhook_gateway
+  podAnnotations: {}
+  resources: {}
+
+networkPolicy:
+  enabled: true
