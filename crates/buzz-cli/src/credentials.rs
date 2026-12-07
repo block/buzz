@@ -202,17 +202,14 @@ fn evidence_source(
 /// JSON; all validation and signature verification happen on the strict path.
 fn parse_auth_tag(input: &str, public_key: &PublicKey) -> Result<AuthTag, CliError> {
     let json = crate::normalize_auth_tag_input(input);
-    // This input edge verifies who signed the tag. The relay authorizes its use.
+    let tag = buzz_sdk::nip_oa::parse_auth_tag(&json)
+        .map_err(|e| CliError::Auth(format!("BUZZ_AUTH_TAG is malformed: {e}")))?;
     buzz_sdk::nip_oa::verify_auth_tag(&json, public_key).map_err(|e| {
         CliError::Auth(format!(
             "BUZZ_AUTH_TAG verification failed for pubkey {}: {e}",
             public_key.to_hex()
         ))
     })?;
-    let fields: Vec<String> = serde_json::from_str(&json)
-        .map_err(|e| CliError::Auth(format!("BUZZ_AUTH_TAG is malformed: {e}")))?;
-    let tag = Tag::parse(fields)
-        .map_err(|e| CliError::Auth(format!("BUZZ_AUTH_TAG is malformed: {e}")))?;
     // Canonical wire form derives from the parsed-and-verified tag
     // (same shape as buzz-acp's RestClient), never from raw input.
     let canonical = serde_json::to_string(tag.as_slice())
@@ -577,6 +574,14 @@ fn customer_id(secret_key_bytes: &[u8], relay_url: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn malformed_auth_tag_reports_a_syntax_error() {
+        let result = parse_auth_tag("[]", &Keys::generate().public_key());
+        assert!(
+            matches!(result, Err(CliError::Auth(message)) if message.starts_with("BUZZ_AUTH_TAG is malformed:"))
+        );
+    }
 
     #[test]
     fn credential_input_accepts_plain_tags_for_only_the_signed_agent() {
