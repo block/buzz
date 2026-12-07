@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use buzz_auth::LimitType;
 use buzz_core::{StoredEvent, TenantContext};
 use buzz_db::scheduled_send::{
-    CancelTarget, DueNipFi, DueSchedule, MarkSentOutcome, PendingSchedule,
+    CancelTarget, DueNipFi, DueSchedule, MarkSentOutcome, OwnerProvenance, PendingSchedule,
 };
 use buzz_db::{DbError, SessionLeader};
 use futures_util::StreamExt;
@@ -407,6 +407,7 @@ pub(crate) async fn run_leader_loop_with_params(
     let mut disconnect_watermark = DisconnectSweepWatermark::default();
     let mut release_cursor: Option<DueSchedule> = None;
     let mut continuation_attempted_release = false;
+    let mut rescan_used = false;
     let mut draining_pass: Option<(tokio::task::JoinHandle<PassTaskResult>, Instant)> = None;
     let mut consecutive_failures: u32 = 0;
     record_leader_gauge(false);
@@ -445,6 +446,7 @@ pub(crate) async fn run_leader_loop_with_params(
                 leader = None;
                 release_cursor = None;
                 continuation_attempted_release = false;
+                rescan_used = false;
                 record_leader_gauge(false);
             }
         }
@@ -456,6 +458,7 @@ pub(crate) async fn run_leader_loop_with_params(
                     disconnect_watermark.reset();
                     release_cursor = None;
                     continuation_attempted_release = false;
+                    rescan_used = false;
                     consecutive_failures = 0;
                     record_leader_gauge(true);
                 }
@@ -569,20 +572,23 @@ pub(crate) async fn run_leader_loop_with_params(
                         release_cursor = Some(next_cursor);
                         continue;
                     }
-                    // After a continuation drains, run one immediate head scan
-                    // only if this continuation cycle actually attempted a
-                    // release (disabled-community skips do not count). That
-                    // picks up rows sorting before the cursor promptly without
-                    // spinning a zero-sleep loop when 2,000+ disabled rows sit
-                    // in the release window.
+                    // After a continuation drains, allow at most one immediate
+                    // head rescan per poll/wake cycle, and only when this
+                    // continuation cycle actually attempted a release
+                    // (disabled-community skips do not count). That picks up
+                    // rows sorting before the cursor promptly while making
+                    // cross-cycle hot loops impossible even under continuous
+                    // trickles behind disabled communities.
                     let cycle_attempted_release =
                         continuation_attempted_release || outcome.had_attempted_release;
                     continuation_attempted_release = false;
-                    if was_continuation && cycle_attempted_release {
+                    if was_continuation && cycle_attempted_release && !rescan_used {
+                        rescan_used = true;
                         continue;
                     }
                     leader_poll
                 };
+                rescan_used = false;
                 if stepped_down {
                     if sleep_or_cancel(wait, &cancel).await {
                         break;
@@ -598,6 +604,7 @@ pub(crate) async fn run_leader_loop_with_params(
             Ok(Ok((Err(e), wm))) => {
                 disconnect_watermark = wm;
                 continuation_attempted_release = false;
+                rescan_used = false;
                 consecutive_failures = consecutive_failures.saturating_add(1);
                 error!(consecutive_failures, "scheduled send pass failed: {e}");
                 if consecutive_failures >= FAILED_PASS_STEP_DOWN_THRESHOLD {
@@ -624,6 +631,7 @@ pub(crate) async fn run_leader_loop_with_params(
             Ok(Err(join_err)) => {
                 disconnect_watermark = DisconnectSweepWatermark::default();
                 continuation_attempted_release = false;
+                rescan_used = false;
                 if leader.take().is_some() {
                     record_leader_gauge(false);
                     error!("scheduled send pass task terminated abnormally: {join_err}");
@@ -643,6 +651,7 @@ pub(crate) async fn run_leader_loop_with_params(
                 draining_pass = Some((pass_handle, Instant::now() + PASS_WATCHDOG_TIMEOUT));
                 disconnect_watermark = DisconnectSweepWatermark::default();
                 continuation_attempted_release = false;
+                rescan_used = false;
                 if leader.take().is_some() {
                     record_leader_gauge(false);
                     error!(
@@ -945,6 +954,14 @@ pub(crate) async fn release_due_pass_bounded(
     max_pages: usize,
     cancel: &CancellationToken,
 ) -> Result<ReleasePassResult, DbError> {
+    if state.config.relay_private_key.is_none() {
+        return Ok(ReleasePassResult {
+            had_attempted_release: false,
+            had_unclaimed_error: false,
+            had_healthy_release: false,
+            next_release_cursor: None,
+        });
+    }
     let had_attempted_release = AtomicBool::new(false);
     let had_unclaimed_error = AtomicBool::new(false);
     let had_healthy_release = AtomicBool::new(false);
@@ -1186,8 +1203,13 @@ fn deferral_held_until(not_before: i64, now: i64, deferral: &ReleaseDeferral) ->
             (now - not_before).clamp(*RETRY_SECS.start(), *RETRY_SECS.end())
         }
     };
-    now.saturating_add(retry_in)
-        .min(not_before.saturating_add(RELEASE_WINDOW + 1))
+    // Always strictly greater than `now`, even when `now` is already past
+    // `not_before + RELEASE_WINDOW` (for example, if `end_unsent` failed
+    // transiently after expiry), so `claimed_until` is never written in the past.
+    let cap = not_before
+        .saturating_add(RELEASE_WINDOW + 1)
+        .max(now.saturating_add(1));
+    now.saturating_add(retry_in).min(cap)
 }
 
 /// Attempt to release `due` and classify the outcome so user rate-limit
@@ -1393,13 +1415,14 @@ async fn release_with_clock(
     // Always run the authoritative relay-membership check so both the
     // deployment-wide `require_relay_membership` floor and per-community
     // `communities.require_relay_membership` (#10170) are enforced at release.
-    // Honor owner membership fallback only when the admitting NIP-FI token
-    // itself supplied `owner` (`due.owner_from_nip_fi_token`) or when
-    // `allow_nip_oa_auth` is enabled, matching live-post enforcement.
-    let membership_owner = if due.owner_from_nip_fi_token || state.config.allow_nip_oa_auth {
-        due_owner_pk
-    } else {
-        None
+    // Honor owner membership fallback only when `owner` was cryptographically
+    // proven at acceptance — always for NIP-FI tokens, and for NIP-OA `auth`
+    // tags only while `allow_nip_oa_auth` is enabled — matching live posts
+    // exactly (never for unverified `users.agent_owner_pubkey` fallbacks).
+    let membership_owner = match due.owner_provenance {
+        OwnerProvenance::NipFi => due_owner_pk,
+        OwnerProvenance::NipOa if state.config.allow_nip_oa_auth => due_owner_pk,
+        OwnerProvenance::NipOa | OwnerProvenance::None => None,
     };
     let decision = crate::api::relay_members::check_relay_membership_authoritative(
         state,
@@ -1783,6 +1806,9 @@ mod tests {
             deferral_held_until(t, t + 30, &ReleaseDeferral::Other("blip".into())),
             t + 60
         );
+        // Past-window deferrals still claim strictly in the future (`> now`).
+        let past = t + RELEASE_WINDOW + 10;
+        assert!(deferral_held_until(t, past, &ReleaseDeferral::Other("db".into())) > past);
     }
 
     #[test]

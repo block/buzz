@@ -890,10 +890,11 @@ async fn release_denies_removed_relay_member_owner_and_non_allowlisted_author() 
     );
     assert!(stored(&b4, &[&msg4]).await.is_empty());
 
-    // Case 5: NIP-FI-admitted send (`issuer` set) with stored linked owner but
-    // `owner_from_nip_fi_token = false` and `allow_nip_oa_auth = false` must
-    // NOT inherit owner membership once the agent loses direct membership,
-    // whereas `owner_from_nip_fi_token = true` releases via `ViaOwner`.
+    // Case 5: `owner_provenance` gating matches live-post enforcement:
+    //   - `none` (stored `users.agent_owner_pubkey` fallback) NEVER grants
+    //     `ViaOwner` membership, even when `allow_nip_oa_auth = true`.
+    //   - `nip_oa` grants `ViaOwner` membership only when `allow_nip_oa_auth = true`.
+    //   - `nip_fi` grants `ViaOwner` membership even when `allow_nip_oa_auth = false`.
     let owner4 = Keys::generate();
     let owner4_hex = owner4.public_key().to_hex();
     let agent4 = b4.author.public_key().to_bytes();
@@ -943,34 +944,66 @@ async fn release_denies_removed_relay_member_owner_and_non_allowlisted_author() 
             )
             .await
             .expect("re-add agent4 direct member");
-    let msg5_linked = note(
+    let msg5_linked_off = note(
         &b4,
         b4.channel,
         due4 + 30,
-        "linked owner not from token",
+        "linked owner with allow_nip_oa_auth=false",
         &[],
     );
-    let addr5_linked = schedule(&b4, &msg5_linked).await;
+    let addr5_linked_off = schedule(&b4, &msg5_linked_off).await;
+    let msg5_nip_oa_off = note(
+        &b4,
+        b4.channel,
+        due4 + 35,
+        "nip-oa owner with allow_nip_oa_auth=false",
+        &[],
+    );
+    let addr5_nip_oa_off = schedule(&b4, &msg5_nip_oa_off).await;
     let msg5_token = note(&b4, b4.channel, due4 + 45, "owner from nip-fi token", &[]);
     let addr5_token = schedule(&b4, &msg5_token).await;
-    // Mark both rows as NIP-FI-admitted (`issuer` set), with only `addr5_token`
-    // having `owner_from_nip_fi_token = true`.
+    let msg5_linked_on = note(
+        &b4,
+        b4.channel,
+        due4 + 130,
+        "linked owner with allow_nip_oa_auth=true",
+        &[],
+    );
+    let addr5_linked_on = schedule(&b4, &msg5_linked_on).await;
+    let msg5_nip_oa_on = note(
+        &b4,
+        b4.channel,
+        due4 + 135,
+        "nip-oa owner with allow_nip_oa_auth=true",
+        &[],
+    );
+    let addr5_nip_oa_on = schedule(&b4, &msg5_nip_oa_on).await;
+
     sqlx::query(
         "UPDATE scheduled_sends \
          SET issuer = 'https://idp.example', iat_secs = $3, iat_nanos = 0, \
-             admitted_at_secs = $3, admitted_at_nanos = 0, owner_from_nip_fi_token = false \
+             admitted_at_secs = $3, admitted_at_nanos = 0, owner_provenance = 'none' \
          WHERE community_id = $1 AND schedule_id = $2",
     )
     .bind(community4.as_uuid())
-    .bind(&addr5_linked)
+    .bind(&addr5_linked_off)
     .bind(b4.now)
     .execute(b4.f.state.db.pool())
     .await
-    .expect("mark addr5_linked issuer");
+    .expect("mark addr5_linked_off issuer");
+    sqlx::query(
+        "UPDATE scheduled_sends SET owner_provenance = 'nip_oa' \
+         WHERE community_id = $1 AND schedule_id = ANY($2)",
+    )
+    .bind(community4.as_uuid())
+    .bind(vec![addr5_nip_oa_off.clone(), addr5_nip_oa_on.clone()])
+    .execute(b4.f.state.db.pool())
+    .await
+    .expect("mark nip_oa rows");
     sqlx::query(
         "UPDATE scheduled_sends \
          SET issuer = 'https://idp.example', iat_secs = $3, iat_nanos = 0, \
-             admitted_at_secs = $3, admitted_at_nanos = 0, owner_from_nip_fi_token = true \
+             admitted_at_secs = $3, admitted_at_nanos = 0, owner_provenance = 'nip_fi' \
          WHERE community_id = $1 AND schedule_id = $2",
     )
     .bind(community4.as_uuid())
@@ -985,16 +1018,41 @@ async fn release_denies_removed_relay_member_owner_and_non_allowlisted_author() 
             .remove_relay_member(buzz_db::Scope::Home(community4), &author4_hex, &relay_keys4)
             .await
             .expect("remove agent4 direct member");
+
+    // With `allow_nip_oa_auth = false`: only `nip_fi` releases via `ViaOwner`.
     pass(&b4.f.state, due4 + 60).await;
     assert_eq!(
-        outcome(&b4, &addr5_linked).await,
+        outcome(&b4, &addr5_linked_off).await,
         Some("failed:not_permitted".to_string()),
-        "issuer-set send with non-token owner must not bypass allow_nip_oa_auth=false"
+        "unproven linked owner must not bypass allow_nip_oa_auth=false"
+    );
+    assert_eq!(
+        outcome(&b4, &addr5_nip_oa_off).await,
+        Some("failed:not_permitted".to_string()),
+        "nip-oa owner must not release when allow_nip_oa_auth=false"
     );
     assert_eq!(
         outcome(&b4, &addr5_token).await,
         sent(&msg5_token),
         "NIP-FI token owner must still honor ViaOwner membership"
+    );
+
+    // With `allow_nip_oa_auth = true`: proven `nip_oa` releases via `ViaOwner`,
+    // while unproven `users.agent_owner_pubkey` (`owner_provenance = 'none'`)
+    // is still denied — matching live posts exactly.
+    let state_nip_oa_on = with_config(&b4.f.state, |cfg| {
+        cfg.allow_nip_oa_auth = true;
+    });
+    pass(&state_nip_oa_on, due4 + 160).await;
+    assert_eq!(
+        outcome(&b4, &addr5_linked_on).await,
+        Some("failed:not_permitted".to_string()),
+        "unproven linked owner (owner_provenance=none) must not inherit ViaOwner even when allow_nip_oa_auth=true"
+    );
+    assert_eq!(
+        outcome(&b4, &addr5_nip_oa_on).await,
+        sent(&msg5_nip_oa_on),
+        "proven nip-oa owner must honor ViaOwner when allow_nip_oa_auth=true"
     );
 }
 

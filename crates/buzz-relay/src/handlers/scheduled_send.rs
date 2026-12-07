@@ -7,7 +7,7 @@ use std::sync::Arc;
 use buzz_core::kind::KIND_SCHEDULE_STATUS;
 use buzz_core::{CommunityId, StoredEvent, TenantContext};
 use buzz_db::scheduled_send::{
-    ActiveSchedule, InstructionOutcome, NipFiAdmissionContext, ScheduleInstruction,
+    ActiveSchedule, InstructionOutcome, NipFiAdmissionContext, OwnerProvenance, ScheduleInstruction,
 };
 use buzz_feature_flags::{BooleanFlag, EvaluationContext};
 use buzz_pubsub::EventTopic;
@@ -612,14 +612,25 @@ pub(crate) async fn accept(
             super::ingest::check_scheduled_message(state, tracer, tenant, message, auth.clone())
                 .await
                 .map_err(scheduled_message_refusal)?;
-            let owner_from_nip_fi_token = deferred
+            let owner_provenance = if deferred
                 .and_then(|d| d.nip_fi.as_ref())
-                .is_some_and(|fi| fi.owner.is_some() && fi.owner == stored_owner);
+                .is_some_and(|fi| fi.owner.is_some() && fi.owner == stored_owner)
+            {
+                OwnerProvenance::NipFi
+            } else if deferred.is_some_and(|d| {
+                d.nip_oa_auth_tag.is_some()
+                    && d.admitted_owner.is_some()
+                    && d.admitted_owner == stored_owner
+            }) {
+                OwnerProvenance::NipOa
+            } else {
+                OwnerProvenance::None
+            };
             Some(ActiveSchedule {
                 not_before,
                 channel_id: channel,
                 owner: stored_owner,
-                owner_from_nip_fi_token,
+                owner_provenance,
             })
         }
     };

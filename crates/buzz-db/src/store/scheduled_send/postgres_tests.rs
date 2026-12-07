@@ -101,7 +101,7 @@ const ACTIVE: ActiveSchedule = ActiveSchedule {
     not_before: T,
     channel_id: Uuid::from_u128(1),
     owner: None,
-    owner_from_nip_fi_token: false,
+    owner_provenance: OwnerProvenance::None,
 };
 
 async fn new_community(db: &Db, prefix: &str) -> CommunityId {
@@ -718,7 +718,7 @@ async fn fenced_community_does_not_starve_statuses_and_retention_keeps_unpublish
                     not_before,
                     channel_id,
                     owner: None,
-                    owner_from_nip_fi_token: false,
+                    owner_provenance: OwnerProvenance::None,
                 },
                 None,
                 T - 6_000,

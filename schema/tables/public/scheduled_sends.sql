@@ -27,7 +27,7 @@ CREATE TABLE scheduled_sends (
     admitted_at_secs BIGINT,
     admitted_at_nanos INTEGER CHECK (admitted_at_nanos IS NULL OR (admitted_at_nanos >= 0 AND admitted_at_nanos < 1000000000)),
     owner BYTEA CHECK (owner IS NULL OR length(owner) = 32),
-    owner_from_nip_fi_token BOOLEAN NOT NULL DEFAULT FALSE,
+    owner_provenance TEXT NOT NULL DEFAULT 'none' CHECK (owner_provenance IN ('none', 'nip_fi', 'nip_oa')),
     ended_at BIGINT,
     status_id BYTEA CHECK (status_id IS NULL OR length(status_id) = 32),
     status_created_at BIGINT,
@@ -38,7 +38,7 @@ CREATE TABLE scheduled_sends (
     CONSTRAINT scheduled_sends_iat_complete CHECK ((iat_secs IS NULL) = (iat_nanos IS NULL)),
     CONSTRAINT scheduled_sends_issuer_has_admitted CHECK ((issuer IS NULL) = (admitted_at_secs IS NULL)),
     CONSTRAINT scheduled_sends_admitted_complete CHECK ((admitted_at_secs IS NULL) = (admitted_at_nanos IS NULL)),
-    CONSTRAINT scheduled_sends_token_owner_complete CHECK (NOT (owner_from_nip_fi_token AND (issuer IS NULL OR owner IS NULL)))
+    CONSTRAINT scheduled_sends_owner_provenance_complete CHECK (NOT (owner_provenance <> 'none' AND owner IS NULL) AND NOT (owner_provenance = 'nip_fi' AND issuer IS NULL))
 );
 CREATE INDEX idx_scheduled_sends_pending_due
     ON scheduled_sends (not_before, community_id, author, schedule_id) WHERE state = 'pending';

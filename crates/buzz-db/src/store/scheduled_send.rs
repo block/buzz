@@ -230,6 +230,55 @@ pub struct ScheduleInstruction<'a> {
     pub max_pending: i32,
 }
 
+/// How `scheduled_sends.owner` was established at acceptance.
+///
+/// Release-time relay membership (`ViaOwner`) honors `owner` only when it was
+/// cryptographically proven at acceptance — always for [`Self::NipFi`], and
+/// only while `allow_nip_oa_auth` is enabled for [`Self::NipOa`] — matching
+/// live-post enforcement. Owners populated from `users.agent_owner_pubkey`
+/// without a proven token or NIP-OA tag record [`Self::None`] so they still
+/// enforce ban/mute/disconnect checks without granting `ViaOwner` membership.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum OwnerProvenance {
+    /// Owner absent or loaded from `users.agent_owner_pubkey` without proof at acceptance.
+    #[default]
+    None,
+    /// Owner supplied directly by the admitting NIP-FI assertion.
+    NipFi,
+    /// Owner proven by a verified NIP-OA `auth` tag at acceptance.
+    NipOa,
+}
+
+impl OwnerProvenance {
+    /// Wire/DB representation stored in `scheduled_sends.owner_provenance`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::NipFi => "nip_fi",
+            Self::NipOa => "nip_oa",
+        }
+    }
+
+    /// Parse `scheduled_sends.owner_provenance`, failing closed to [`Self::None`]
+    /// on any unrecognized value.
+    pub fn from_db_str(value: &str) -> Self {
+        match value {
+            "nip_fi" => Self::NipFi,
+            "nip_oa" => Self::NipOa,
+            _ => Self::None,
+        }
+    }
+
+    /// Clamp provenance to satisfy `scheduled_sends_owner_provenance_complete`.
+    fn clamped(self, has_owner: bool, has_issuer: bool) -> Self {
+        match self {
+            Self::NipFi if has_owner && has_issuer => Self::NipFi,
+            Self::NipOa if has_owner => Self::NipOa,
+            _ => Self::None,
+        }
+    }
+}
+
 /// What an active instruction records beside its event.
 #[derive(Clone, Copy, Debug)]
 pub struct ActiveSchedule {
@@ -237,11 +286,10 @@ pub struct ActiveSchedule {
     pub not_before: i64,
     /// Channel the message is addressed to.
     pub channel_id: Uuid,
-    /// The owner verified for an agent author at acceptance, if any.
+    /// The owner recorded for an agent author at acceptance, if any.
     pub owner: Option<[u8; 32]>,
-    /// Whether `owner` was supplied directly by the admitting NIP-FI assertion
-    /// (as opposed to `x-auth-tag` / NIP-OA or `users.agent_owner_pubkey`).
-    pub owner_from_nip_fi_token: bool,
+    /// How `owner` was proven at acceptance (NIP-FI token, NIP-OA tag, or none).
+    pub owner_provenance: OwnerProvenance,
 }
 
 /// What became of an instruction offered to [`Db::store_schedule_instruction`].
@@ -333,12 +381,12 @@ pub struct DueSchedule {
     pub instruction_id: Vec<u8>,
     /// `created_at` of the stored instruction (seconds), for partition-pruned lookup.
     pub instruction_created_at: i64,
-    /// Verified owner recorded at acceptance for an agent author, if any.
+    /// Owner recorded at acceptance for an agent author, if any.
     pub owner: Option<Vec<u8>>,
-    /// Whether `owner` was supplied directly by the admitting NIP-FI assertion
-    /// (so release-time membership may honor `ViaOwner` even when
-    /// `allow_nip_oa_auth` is off, matching live-post enforcement).
-    pub owner_from_nip_fi_token: bool,
+    /// How `owner` was proven at acceptance (so release-time membership honors
+    /// `ViaOwner` only for proven NIP-FI or NIP-OA credentials, matching live
+    /// posts).
+    pub owner_provenance: OwnerProvenance,
     /// Admitting NIP-FI issuer, if accepted under NIP-FI.
     pub issuer: Option<String>,
     /// Verified NIP-FI assertion `iat` (seconds), if any.
@@ -763,13 +811,14 @@ async fn write_instruction(
         if pending >= i64::from(instruction.max_pending) {
             return Ok((InstructionOutcome::QuotaExceeded, false));
         }
-        let owner_from_nip_fi_token =
-            active.owner_from_nip_fi_token && issuer.is_some() && active.owner.is_some();
+        let owner_provenance = active
+            .owner_provenance
+            .clamped(active.owner.is_some(), issuer.is_some());
         sqlx::query(
             "INSERT INTO scheduled_sends (community_id, author, schedule_id, generation, state, \
                  not_before, instruction_id, instruction_created_at, instruction_stored, \
                  channel_id, issuer, iat_secs, iat_nanos, admitted_at_secs, admitted_at_nanos, \
-                 owner, owner_from_nip_fi_token) \
+                 owner, owner_provenance) \
              VALUES ($1, $2, $3, 1, 'pending', $4, $5, $6, true, $7, $8, $9, $10, $11, $12, $13, $14)",
         )
         .bind(community.as_uuid())
@@ -785,7 +834,7 @@ async fn write_instruction(
         .bind(admitted_at_secs)
         .bind(admitted_at_nanos)
         .bind(active.owner.as_ref().map(<[u8; 32]>::as_slice))
-        .bind(owner_from_nip_fi_token)
+        .bind(owner_provenance.as_str())
         .execute(tx.conn())
         .await?;
         insert_schedule_event(tx, event).await?;
@@ -795,13 +844,14 @@ async fn write_instruction(
     // Row is locked FOR UPDATE and verified pending at `head.generation`.
     let replaced = match instruction.active {
         Some(active) => {
-            let owner_from_nip_fi_token =
-                active.owner_from_nip_fi_token && issuer.is_some() && active.owner.is_some();
+            let owner_provenance = active
+                .owner_provenance
+                .clamped(active.owner.is_some(), issuer.is_some());
             sqlx::query(
                 "UPDATE scheduled_sends SET generation = $5, not_before = $6, instruction_id = $7, \
                      instruction_created_at = $8, channel_id = $9, issuer = $10, iat_secs = $11, \
                      iat_nanos = $12, admitted_at_secs = $13, admitted_at_nanos = $14, \
-                     owner = $15, owner_from_nip_fi_token = $16, claimed_until = NULL \
+                     owner = $15, owner_provenance = $16, claimed_until = NULL \
                  WHERE community_id = $1 AND author = $2 AND schedule_id = $3 \
                    AND state = 'pending' AND generation = $4",
             )
@@ -820,7 +870,7 @@ async fn write_instruction(
             .bind(admitted_at_secs)
             .bind(admitted_at_nanos)
             .bind(active.owner.as_ref().map(<[u8; 32]>::as_slice))
-            .bind(owner_from_nip_fi_token)
+            .bind(owner_provenance.as_str())
         }
         None => sqlx::query(
             "UPDATE scheduled_sends SET generation = $5, state = 'author_cancelled', \
@@ -1294,7 +1344,7 @@ impl Db {
         let rows = sqlx::query(
             "SELECT s.community_id, c.host, c.requires_nip_fi, s.author, s.schedule_id, \
                     s.generation, s.not_before, s.instruction_id, s.instruction_created_at, \
-                    s.owner, s.owner_from_nip_fi_token, s.issuer, s.iat_secs, s.iat_nanos, \
+                    s.owner, s.owner_provenance, s.issuer, s.iat_secs, s.iat_nanos, \
                     s.admitted_at_secs, s.admitted_at_nanos \
              FROM scheduled_sends s JOIN communities c ON c.id = s.community_id \
              WHERE c.deleted_at IS NULL AND c.deletion_state = 'active' \
@@ -1313,6 +1363,7 @@ impl Db {
         .await?;
         rows.iter()
             .map(|row| {
+                let owner_provenance_raw: String = row.try_get("owner_provenance")?;
                 Ok(DueSchedule {
                     community_id: CommunityId::from_uuid(row.try_get("community_id")?),
                     host: row.try_get("host")?,
@@ -1324,7 +1375,7 @@ impl Db {
                     instruction_id: row.try_get("instruction_id")?,
                     instruction_created_at: row.try_get("instruction_created_at")?,
                     owner: row.try_get("owner")?,
-                    owner_from_nip_fi_token: row.try_get("owner_from_nip_fi_token")?,
+                    owner_provenance: OwnerProvenance::from_db_str(&owner_provenance_raw),
                     issuer: row.try_get("issuer")?,
                     iat_secs: row.try_get("iat_secs")?,
                     iat_nanos: row.try_get("iat_nanos")?,
