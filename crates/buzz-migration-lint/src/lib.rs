@@ -2,8 +2,9 @@
 #![warn(missing_docs)]
 //! Static lint for the migration and schema rules in `docs/database.md`.
 //!
-//! The lint reads `migrations/`, `schema/`, `crates/buzz-push-gateway/migrations/`
-//! and `crates/buzz-push-gateway/schema/` as text. It needs no database and no
+//! The lint reads `migrations/`, `schema/`, `crates/buzz-push-gateway/migrations/`,
+//! `crates/buzz-push-gateway/schema/` and `crates/buzz-webhook-gateway/migrations/`
+//! as text. It needs no database and no
 //! dependencies. [`lint`] returns every violation as a `path:line: message` or
 //! `path: message` string. The `buzz-migration-lint` binary (`just
 //! migration-lint`) prints them, and `repository_passes_migration_lint` runs
@@ -45,6 +46,9 @@ const RELAY_MIGRATIONS: &str = "migrations";
 /// The push gateway's migration directory. Its migrations follow the same
 /// rules as the relay's, with their own exemption cutoffs.
 const GATEWAY_MIGRATIONS: &str = "crates/buzz-push-gateway/migrations";
+/// The webhook gateway's migration directory. Every one of its migrations
+/// follows the rules, with no exemption cutoffs.
+const WEBHOOK_GATEWAY_MIGRATIONS: &str = "crates/buzz-webhook-gateway/migrations";
 
 /// The last relay migration that predates Rule 6 (`lock_timeout`).
 const RELAY_LAST_WITHOUT_LOCK_TIMEOUT: i64 = 66;
@@ -64,6 +68,7 @@ pub fn lint(repo_root: &Path) -> Vec<String> {
 
     let relay = load_migrations(repo_root, RELAY_MIGRATIONS, &mut violations);
     let gateway = load_migrations(repo_root, GATEWAY_MIGRATIONS, &mut violations);
+    let webhook_gateway = load_migrations(repo_root, WEBHOOK_GATEWAY_MIGRATIONS, &mut violations);
 
     lock_timeout_rule(
         RELAY_MIGRATIONS,
@@ -89,6 +94,20 @@ pub fn lint(repo_root: &Path) -> Vec<String> {
         GATEWAY_LAST_SCHEMA_OBJECT_RETIREMENT_MIGRATION,
         &mut violations,
     );
+    lock_timeout_rule(
+        WEBHOOK_GATEWAY_MIGRATIONS,
+        &webhook_gateway,
+        0,
+        &mut violations,
+    );
+    schema_objects_rule(
+        WEBHOOK_GATEWAY_MIGRATIONS,
+        &webhook_gateway,
+        0,
+        &mut violations,
+    );
+    gateway_tenancy_rule(&gateway, &mut violations);
+    gateway_tenancy_rule(&webhook_gateway, &mut violations);
     data_writes_rule(&relay, &mut violations);
     tenant_rules(&relay, &mut violations);
 
@@ -169,9 +188,11 @@ fn migrations_after<'a>(
     version: i64,
     violations: &mut Vec<String>,
 ) -> Vec<&'a Migration> {
-    if !migrations
-        .iter()
-        .any(|migration| migration.version == version)
+    // Version 0 exempts nothing, so it need not exist.
+    if version > 0
+        && !migrations
+            .iter()
+            .any(|migration| migration.version == version)
     {
         violations.push(format!("{dir}: migration {version} is missing"));
         return Vec::new();
@@ -181,6 +202,25 @@ fn migrations_after<'a>(
         .iter()
         .filter(|migration| migration.version > version)
         .collect()
+}
+
+/// A gateway keeps its own database outside relay community tenancy, and
+/// runs its own migrator outside the relay's schema/destruction lock. A
+/// gateway migration that names `community_id` has started to hold relay
+/// tenant data, which belongs under the relay's migrations instead.
+fn gateway_tenancy_rule(migrations: &[Migration], violations: &mut Vec<String>) {
+    for migration in migrations {
+        for (index, line) in migration.sql.lines().enumerate() {
+            if line.to_ascii_lowercase().contains("community_id") {
+                violations.push(format!(
+                    "{}:{}: gateway migrations must not mention community_id; community \
+                     data belongs in the relay's migrations, under its schema/destruction lock",
+                    migration.path,
+                    index + 1,
+                ));
+            }
+        }
+    }
 }
 
 fn lock_timeout_rule(
