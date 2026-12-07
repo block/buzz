@@ -7,8 +7,8 @@ use tracing::{debug, warn};
 
 use buzz_core::filter::filters_match;
 use buzz_core::kind::{
-    is_unshared_gated_event, AUTHOR_ONLY_KINDS, KIND_AGENT_ENGRAM, KIND_DELETION,
-    KIND_HUDDLE_LIVENESS, P_GATED_KINDS, RESULT_GATED_KINDS, SHARED_GATED_KINDS,
+    is_unshared_gated_event, AUTHOR_ONLY_KINDS, KIND_AGENT_ENGRAM, KIND_HUDDLE_LIVENESS,
+    P_GATED_KINDS, RESULT_GATED_KINDS, SHARED_GATED_KINDS,
 };
 use buzz_core::tenant::TenantContext;
 use buzz_db::EventQuery;
@@ -586,12 +586,8 @@ pub async fn handle_admitted_req(
                         &named_only,
                     ),
                 );
-                // Shared-gated visibility pushdown: set reader bytes so query_events
-                // appends the SQL visibility clause before ORDER/LIMIT, preventing
-                // newer private events from starving older shared ones off the page.
-                if filter_can_match_shared_gated_kinds(filter) {
-                    params.shared_gated_reader = Some(pubkey_bytes.clone());
-                }
+                // SQL visibility pushdown (author-only and shared-gated kinds) before ORDER/LIMIT.
+                params.reader = Some(pubkey_bytes.clone());
                 (idx, per_filter_channel, params)
             })
             .collect();
@@ -2040,22 +2036,6 @@ pub(crate) fn engram_filters_authorized(filters: &[Filter], authed_pubkey_hex: &
 
         filter.generic_tags.get(&p_tag).is_some_and(|values| {
             !values.is_empty() && values.iter().all(|v| v == authed_pubkey_hex)
-        })
-    })
-}
-
-/// Returns `true` if the filter CAN match author-only kinds — meaning it either
-/// has no `kinds` constraint (wildcard) or includes at least one author-only kind.
-///
-/// Used by the COUNT handler to force the fallback path (per-event filtering)
-/// instead of the fast `count_events()` which cannot exclude other authors'
-/// author-only events from the aggregate count.
-pub(crate) fn filter_can_match_author_only_kinds(filter: &Filter) -> bool {
-    filter.kinds.as_ref().is_none_or(|ks| {
-        ks.iter().any(|k| {
-            let k = k.as_u16() as u32;
-            // Deletions of author-only events inherit their privacy.
-            k == KIND_DELETION || AUTHOR_ONLY_KINDS.contains(&k)
         })
     })
 }
@@ -4030,21 +4010,7 @@ mod tests {
     }
 
     #[test]
-    fn count_fallback_covers_filters_that_can_match_private_deletions() {
-        assert!(filter_can_match_author_only_kinds(&Filter::new()));
-        assert!(filter_can_match_author_only_kinds(
-            &Filter::new().id(nostr::EventId::all_zeros())
-        ));
-        assert!(filter_can_match_author_only_kinds(
-            &Filter::new().kinds([nostr::Kind::EventDeletion, nostr::Kind::TextNote])
-        ));
-        assert!(!filter_can_match_author_only_kinds(
-            &Filter::new().kind(nostr::Kind::TextNote)
-        ));
-    }
-
-    #[test]
-    fn push_lease_requires_self_author_filter_and_count_fallback() {
+    fn push_lease_requires_self_author_filter() {
         let (owner, other, _) = three_pubkeys();
         let owner_key = nostr::PublicKey::from_hex(&owner).unwrap();
         let other_key = nostr::PublicKey::from_hex(&other).unwrap();
@@ -4062,7 +4028,6 @@ mod tests {
         ));
         assert!(!author_only_filters_authorized(&[foreign], &owner));
         assert!(!author_only_filters_authorized(&[bare], &owner));
-        assert!(filter_can_match_author_only_kinds(&own));
     }
 
     #[test]
