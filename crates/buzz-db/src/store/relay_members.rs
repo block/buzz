@@ -3130,6 +3130,13 @@ mod postgres_tests {
         )
         .await
         .expect("hold list lock");
+        // The join waits on the community-wide lock, the first of the two.
+        let lock_key: i64 =
+            sqlx::query_scalar("SELECT hashtextextended('nip43-roster:' || $1::text, 0)")
+                .bind(community.as_uuid())
+                .fetch_one(&pool)
+                .await
+                .expect("list lock key");
 
         let join = tokio::spawn({
             let pool = pool.clone();
