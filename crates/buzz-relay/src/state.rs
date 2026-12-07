@@ -1463,6 +1463,9 @@ pub struct ChannelAccess {
     pub implicit: Vec<Uuid>,
     member: Arc<buzz_db::channel_members::ChannelSet>,
     open: Option<Arc<OpenChannels>>,
+    /// Whether this request read the member half itself, after it arrived,
+    /// rather than taking a cached entry.
+    member_read: bool,
 }
 
 impl ChannelAccess {
@@ -2807,7 +2810,7 @@ impl AppState {
         pubkey: &[u8],
     ) -> Result<ChannelAccess, buzz_db::DbError> {
         let user = user_scope(community_id, pubkey)?;
-        let member = self
+        let (member, member_read) = self
             .member_channels(
                 (community_id, pubkey.to_vec()),
                 self.db.get_member_channels_read_at(user),
@@ -2826,11 +2829,63 @@ impl AppState {
             implicit,
             member,
             open: Some(open),
+            member_read,
         })
     }
 
+    /// Re-reads `access`'s member half from the database, skipping the cached
+    /// entry, and rebuilds its implicit set. The open half is kept. A member
+    /// half this request already read itself (a cache miss) is kept as is.
+    ///
+    /// For a request that must see the reader's own just-accepted membership
+    /// write (a strong read), such as a system channel it just created. Its
+    /// own writes are member rows, so a fresh member half finds them even on a
+    /// pod that has not yet received the write's invalidation. The read is
+    /// the reader's own: it never waits on another request's read, which may
+    /// have begun before the write. It also drops a membership this pod still
+    /// caches after a removal elsewhere.
+    pub async fn refresh_member_channels(
+        &self,
+        community_id: CommunityId,
+        pubkey: &[u8],
+        access: &mut ChannelAccess,
+    ) -> Result<(), buzz_db::DbError> {
+        if access.member_read {
+            return Ok(());
+        }
+        let user = user_scope(community_id, pubkey)?;
+        self.refresh_member_channels_from(
+            (community_id, pubkey.to_vec()),
+            self.db.get_member_channels_read_at(user),
+            access,
+        )
+        .await
+    }
+
+    /// [`Self::refresh_member_channels`] with the member half from `read`.
+    async fn refresh_member_channels_from(
+        &self,
+        key: (CommunityId, Vec<u8>),
+        read: impl std::future::Future<
+            Output = Result<
+                buzz_db::ReadAt<buzz_db::channel_members::ChannelSet>,
+                buzz_db::DbError,
+            >,
+        >,
+        access: &mut ChannelAccess,
+    ) -> Result<(), buzz_db::DbError> {
+        access.member = self.read_member_channels(key, read).await?;
+        access.member_read = true;
+        access.implicit = access.member.implicit.clone();
+        if let Some(open) = &access.open {
+            buzz_db::channel_members::merge_channel_ids(&mut access.implicit, &open.ids);
+        }
+        Ok(())
+    }
+
     /// The member half for `key` from [`Self::member_channels_cache`] while it
-    /// is younger than [`MEMBER_CHANNELS_MAX_AGE`], else from `read`.
+    /// is younger than [`MEMBER_CHANNELS_MAX_AGE`], else from `read`, and
+    /// whether it came from `read`.
     ///
     /// A read answers its own request, but is cached only if no invalidation
     /// for its key ran while it read. Otherwise a read that saw a membership
@@ -2845,16 +2900,46 @@ impl AppState {
                 buzz_db::DbError,
             >,
         >,
-    ) -> Result<Arc<buzz_db::channel_members::ChannelSet>, buzz_db::DbError> {
+    ) -> Result<(Arc<buzz_db::channel_members::ChannelSet>, bool), buzz_db::DbError> {
         if let Some(cached) = self
             .member_channels_cache
             .get(&key)
             .filter(|member| member.read_at.elapsed() < MEMBER_CHANNELS_MAX_AGE)
         {
             metrics::counter!("buzz_accessible_channels_cache_hits_total").increment(1);
-            return Ok(cached.set);
+            return Ok((cached.set, false));
         }
         metrics::counter!("buzz_accessible_channels_cache_misses_total").increment(1);
+        Ok((self.read_member_channels(key, read).await?, true))
+    }
+
+    /// [`Self::member_channels`] without whether it read.
+    #[cfg(test)]
+    async fn member_channels_set(
+        &self,
+        key: (CommunityId, Vec<u8>),
+        read: impl std::future::Future<
+            Output = Result<
+                buzz_db::ReadAt<buzz_db::channel_members::ChannelSet>,
+                buzz_db::DbError,
+            >,
+        >,
+    ) -> Result<Arc<buzz_db::channel_members::ChannelSet>, buzz_db::DbError> {
+        Ok(self.member_channels(key, read).await?.0)
+    }
+
+    /// Reads the member half for `key` and caches it if no invalidation for
+    /// `key` ran while it read (see [`Self::member_channels`]).
+    async fn read_member_channels(
+        &self,
+        key: (CommunityId, Vec<u8>),
+        read: impl std::future::Future<
+            Output = Result<
+                buzz_db::ReadAt<buzz_db::channel_members::ChannelSet>,
+                buzz_db::DbError,
+            >,
+        >,
+    ) -> Result<Arc<buzz_db::channel_members::ChannelSet>, buzz_db::DbError> {
         let load = self.member_channels_loads.begin(&key);
         let read = read.await?;
         let member = MemberChannels {
@@ -4888,6 +4973,107 @@ pub(crate) mod tests {
 
     mod member_channel_invalidation_tests;
 
+    /// A lookup reports whether it read the member half itself: a miss reads,
+    /// a fresh hit does not. A strong read relies on this to skip a second
+    /// member read on a cold cache.
+    /// Mutation: report a miss as a hit in `member_channels` → RED.
+    #[tokio::test]
+    async fn a_member_lookup_reports_whether_it_read() {
+        use buzz_db::channel_members::ChannelSet;
+        let state = test_state().await;
+        let key = (
+            CommunityId::from_uuid(Uuid::from_u128(0xAAAD)),
+            vec![8u8; 32],
+        );
+        let (_, read) = state
+            .member_channels(key.clone(), async { Ok(read_now(ChannelSet::default())) })
+            .await
+            .expect("read");
+        assert!(read, "a miss reads");
+        let (_, read) = state
+            .member_channels(key, async { panic!("a fresh hit must not read") })
+            .await
+            .expect("hit");
+        assert!(!read, "a hit does not read");
+    }
+
+    /// A strong read's member refresh skips a member half its request already
+    /// read, and otherwise reads. The database is unreachable, so a read
+    /// fails.
+    /// Mutation: drop the `member_read` check in `refresh_member_channels` →
+    /// RED.
+    #[tokio::test]
+    async fn a_member_refresh_skips_a_half_its_request_read() {
+        let state =
+            test_state_with_unreachable_database_url("postgres://buzz@127.0.0.1:1/buzz").await;
+        let community = CommunityId::from_uuid(Uuid::from_u128(0xAAAE));
+        let pubkey = nostr::Keys::generate().public_key().to_bytes().to_vec();
+        let mut read_here = ChannelAccess {
+            member_read: true,
+            ..Default::default()
+        };
+        state
+            .refresh_member_channels(community, &pubkey, &mut read_here)
+            .await
+            .expect("a member half this request read is kept");
+        let mut cached = ChannelAccess::default();
+        assert!(
+            state
+                .refresh_member_channels(community, &pubkey, &mut cached)
+                .await
+                .is_err(),
+            "a cached member half is read again"
+        );
+    }
+
+    /// A strong read's member refresh that straddles a membership
+    /// invalidation answers its own request but is not cached, and it marks
+    /// the half as read by this request.
+    /// Mutation: publish without the fence in `read_member_channels`, or
+    /// insert into the cache directly in `refresh_member_channels_from` → RED.
+    #[tokio::test]
+    async fn a_member_refresh_that_straddles_an_invalidation_is_not_cached() {
+        use buzz_db::channel_members::ChannelSet;
+        let state = test_state().await;
+        let community = CommunityId::from_uuid(Uuid::from_u128(0xAAAF));
+        let pubkey = vec![9u8; 32];
+        let key = (community, pubkey.clone());
+        let stale = ChannelSet {
+            implicit: Vec::new(),
+            named_only: vec![(Uuid::from_u128(2), "system".to_owned())],
+        };
+        let (release, held) = tokio::sync::oneshot::channel::<()>();
+        let refresh = {
+            let state = state.clone();
+            let key = key.clone();
+            let stale = stale.clone();
+            tokio::spawn(async move {
+                let mut access = ChannelAccess::default();
+                state
+                    .refresh_member_channels_from(
+                        key,
+                        async move {
+                            held.await.ok();
+                            Ok(read_now(stale))
+                        },
+                        &mut access,
+                    )
+                    .await
+                    .map(|()| access)
+            })
+        };
+        until_loading(&state.member_channels_loads, &key).await;
+        state.invalidate_membership_local(community, Uuid::from_u128(2), &pubkey);
+        release.send(()).expect("the refresh is waiting");
+        let access = refresh.await.expect("join").expect("read");
+        assert_eq!(*access.member, stale, "the refresh answers its request");
+        assert!(access.member_read);
+        assert!(
+            state.member_channels_cache.get(&key).is_none(),
+            "a refresh that straddles an invalidation is not cached"
+        );
+    }
+
     /// Overlapping member reads for one key share a load token, so the first
     /// to finish is cached even while a later miss is still reading. Main
     /// cached every completed read; a newer miss must not stop an older one
@@ -4912,7 +5098,7 @@ pub(crate) mod tests {
             let first = first.clone();
             tokio::spawn(async move {
                 state
-                    .member_channels(key, async move {
+                    .member_channels_set(key, async move {
                         held_a.await.ok();
                         Ok(read_now(first))
                     })
@@ -4926,7 +5112,7 @@ pub(crate) mod tests {
             let key = key.clone();
             tokio::spawn(async move {
                 state
-                    .member_channels(key, async move {
+                    .member_channels_set(key, async move {
                         started_b.send(()).ok();
                         std::future::pending::<()>().await;
                         Ok(read_now(ChannelSet::default()))
@@ -4948,7 +5134,7 @@ pub(crate) mod tests {
         );
         b.abort();
         let served = state
-            .member_channels(key.clone(), async { Ok(read_now(ChannelSet::default())) })
+            .member_channels_set(key.clone(), async { Ok(read_now(ChannelSet::default())) })
             .await
             .expect("read");
         assert_eq!(*served, first, "the next lookup is a hit on A's set");
@@ -4978,11 +5164,11 @@ pub(crate) mod tests {
                 .expect("the monotonic clock is older than the max age"),
         };
         state
-            .member_channels(key.clone(), async { Ok(aged) })
+            .member_channels_set(key.clone(), async { Ok(aged) })
             .await
             .expect("read");
         let next = state
-            .member_channels(key.clone(), async { Ok(read_now(ChannelSet::default())) })
+            .member_channels_set(key.clone(), async { Ok(read_now(ChannelSet::default())) })
             .await
             .expect("read");
         assert_eq!(
@@ -4991,7 +5177,7 @@ pub(crate) mod tests {
             "a snapshot past its age at publication is read again"
         );
         let again = state
-            .member_channels(key, async { Ok(read_now(old)) })
+            .member_channels_set(key, async { Ok(read_now(old)) })
             .await
             .expect("read");
         assert_eq!(

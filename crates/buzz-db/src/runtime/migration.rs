@@ -165,6 +165,7 @@ async fn build_indexes_before_migration(
                 sqlx::raw_sql("SET LOCAL lock_timeout = '1s'; SET LOCAL statement_timeout = '5s'")
                     .execute(&mut *tx)
                     .await?;
+                // scope-lint: fleet: CREATE INDEX from the fixed prebuild list is schema work for every community
                 sqlx::raw_sql(*definition).execute(&mut *tx).await?;
                 tx.commit().await?;
             }
@@ -261,6 +262,7 @@ async fn reject_legacy_nip_rs_cardinality_ambiguity(conn: &mut PgConnection) -> 
         return Ok(());
     }
 
+    // scope-lint: fleet: startup migration guard checks the whole database
     let ambiguous: bool = sqlx::query_scalar(
         "SELECT EXISTS (\
              SELECT 1 FROM events e \

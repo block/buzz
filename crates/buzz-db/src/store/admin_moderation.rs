@@ -216,6 +216,7 @@ pub async fn list_reports(
     limit: i64,
 ) -> Result<Vec<AdminReport>> {
     let (cursor_time, cursor_id) = cursor.unzip();
+    // scope-lint: fleet: operator moderation queue lists reports in every community
     let rows = sqlx::query(
         r#"
         SELECT r.id, r.community_id, c.host AS community_host,
@@ -275,6 +276,7 @@ async fn get_report(
     hidden_kinds: &[i32],
     private_deletion_ks: &[String],
 ) -> Result<Option<AdminReportDetail>> {
+    // scope-lint: fleet: operator report lookup by row id across communities
     let row = sqlx::query(
         r#"
         SELECT r.id, r.community_id, c.host AS community_host,

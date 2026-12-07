@@ -434,6 +434,12 @@ pub async fn handle_side_effects(
 /// the target exists.
 pub(crate) const DELETION_TARGET_DENIED: &str = "deletion target not found or not deletable by you";
 
+/// A deletion refused when its authority, rechecked at commit, no longer
+/// holds: the client's denial, not a relay failure.
+#[derive(Debug, thiserror::Error)]
+#[error("{DELETION_TARGET_DENIED}")]
+pub(crate) struct DeletionRefused;
+
 /// The kind 5 target `target_id`, including a soft-deleted one, when `actor`
 /// is its effective author or that author's owning human; `None` when the
 /// target is missing or `actor` has no authority over it.
@@ -468,13 +474,17 @@ pub(crate) async fn authorized_standard_deletion_target(
 
 /// Whether `actor` may delete `author`'s event in `channel_id` with kind 9005:
 /// the author while still a member or the channel is open (a removed member
-/// of a private channel loses this), a channel owner/admin, or the owning
-/// human of the author agent, even when that human is not a channel member.
+/// of a private channel loses this), the owning human of the author agent
+/// (even when that human is not a channel member), or anyone the community
+/// moderation policy authorizes to delete messages in this channel. Authority
+/// that comes only from the community, not the channel, covers
+/// [`COMMUNITY_REMOVABLE_KINDS`](super::moderation_authz::COMMUNITY_REMOVABLE_KINDS).
 async fn may_delete_channel_event(
     tenant: &TenantContext,
     state: &Arc<AppState>,
     event: &Event,
     channel_id: Uuid,
+    target_kind: u32,
     author: &[u8],
     actor: &[u8],
 ) -> anyhow::Result<bool> {
@@ -495,16 +505,40 @@ async fn may_delete_channel_event(
     {
         return Ok(true);
     }
-    Ok(actor_is_channel_owner_or_admin(
-        &state
-            .db
-            .get_members(Scope::Channel(tenant.community(), channel_id))
-            .await?,
-        actor,
-    ) || state
+    if state
         .db
         .is_agent_owner(Scope::Home(tenant.community()), author, actor)
-        .await?)
+        .await?
+    {
+        return Ok(true);
+    }
+    match super::moderation_authz::authorize_moderation_action(
+        tenant,
+        state,
+        actor,
+        Some(channel_id),
+        super::moderation_authz::ModerationTarget::Pubkey(author),
+        super::moderation_authz::ModerationAction::DeleteMessage,
+    )
+    .await
+    {
+        Ok(super::moderation_authz::ModerationAuthority::ChannelRole) => Ok(true),
+        // Community authority covers messages; anything else still needs the
+        // channel-local role the actor may hold as well.
+        Ok(_) => Ok(
+            super::moderation_authz::COMMUNITY_REMOVABLE_KINDS.contains(&target_kind)
+                || matches!(
+                    state
+                        .db
+                        .get_member_role(Scope::Channel(tenant.community(), channel_id), actor)
+                        .await?
+                        .as_deref(),
+                    Some("owner" | "admin")
+                ),
+        ),
+        Err(e) if e.is::<super::moderation_authz::ModerationDenied>() => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 /// Validate a standard NIP-09 deletion event before it is stored.
@@ -862,35 +896,17 @@ pub async fn validate_admin_event(
 
             // `auto_join` is a community setting, not a channel one: the
             // relay joins every new community member into the channel. So it
-            // takes the actor's *relay* role (owner or admin), not a channel
-            // role, and the actor need not be a channel member. Only a
-            // stream channel can be a default channel; the open-and-
-            // unarchived requirement (just open, for `false`) is decided in
-            // the write, under the channel row lock, on the state the event
-            // leaves behind.
-            let mut sets_auto_join = false;
-            for t in event.tags.iter() {
-                if t.kind().to_string() == "auto_join" {
-                    match t.content() {
-                        Some("true") | Some("false") => sets_auto_join = true,
-                        Some(v) => {
-                            return Err(anyhow::anyhow!(
-                                "invalid auto_join value: {v} (must be \"true\" or \"false\")"
-                            ));
-                        }
-                        None => {
-                            return Err(anyhow::anyhow!("auto_join tag must have a value"));
-                        }
-                    }
-                }
-            }
+            // takes the actor's community authority (owner or admin), not a
+            // channel role, and the actor need not be a channel member. Only
+            // a stream channel can be a default channel; the open-and-
+            // unarchived requirement (just open, for `false`) and the
+            // authority are decided again in the write, under the channel row
+            // lock, on the state the event leaves behind.
+            let sets_auto_join = bool_metadata_tag(event, "auto_join")?.is_some();
             if sets_auto_join {
-                let relay_role = state
-                    .db
-                    .get_relay_member(Scope::Home(tenant.community()), &event.pubkey.to_hex())
-                    .await?
-                    .map(|m| m.role);
-                if !matches!(relay_role.as_deref(), Some("owner" | "admin")) {
+                let authority =
+                    community_authority(state, tenant.community(), &event.pubkey.to_hex()).await?;
+                if !authority.is_steward() {
                     return Err(anyhow::anyhow!(
                         "actor not authorized: auto_join requires a relay owner or admin"
                     ));
@@ -934,8 +950,8 @@ pub async fn validate_admin_event(
 
             // name/about/archived/visibility/ttl/labels/join_role/unlisted
             // require owner/admin; topic/purpose allow any member who may
-            // post; auto_join was decided above by relay role, so an event
-            // carrying only that tag needs neither.
+            // post; auto_join was decided above by community authority, so an
+            // event carrying only that tag needs neither.
             let has_member_tag = event
                 .tags
                 .iter()
@@ -1046,6 +1062,7 @@ pub async fn validate_admin_event(
                     state,
                     event,
                     channel_id,
+                    event_kind_u32(&target_event.event),
                     &author,
                     &actor_bytes,
                 )
@@ -1549,6 +1566,40 @@ const MEMBER_METADATA_TAGS: &[&str] = &["topic", "purpose"];
 /// kind:9002 tags that a relay owner or admin may change, whatever their
 /// channel role.
 const RELAY_ROLE_METADATA_TAGS: &[&str] = &["auto_join"];
+
+/// The value of a kind:9002 `["<name>", "true"|"false"]` tag, refusing any
+/// other value. `None` when the event has no such tag.
+fn bool_metadata_tag(event: &Event, name: &str) -> anyhow::Result<Option<bool>> {
+    let mut value = None;
+    for t in event.tags.iter().filter(|t| t.kind().to_string() == name) {
+        value = Some(match t.content() {
+            Some("true") => true,
+            Some("false") => false,
+            Some(v) => {
+                return Err(anyhow::anyhow!(
+                    "invalid {name} value: {v} (must be \"true\" or \"false\")"
+                ));
+            }
+            None => return Err(anyhow::anyhow!("{name} tag must have a value")),
+        });
+    }
+    Ok(value)
+}
+
+/// The community role and grants of `pubkey_hex` in `community`. A pubkey
+/// with no roster row has no authority.
+pub(crate) async fn community_authority(
+    state: &AppState,
+    community: buzz_core::CommunityId,
+    pubkey_hex: &str,
+) -> anyhow::Result<buzz_core::community::CommunityAuthority> {
+    Ok(state
+        .db
+        .get_relay_member(Scope::Home(community), pubkey_hex)
+        .await?
+        .map(|member| member.authority())
+        .unwrap_or_default())
+}
 
 /// True when `kind` is a kind:9002 tag that changes channel metadata.
 fn is_metadata_tag(kind: &str) -> bool {
@@ -2463,6 +2514,9 @@ pub(crate) async fn persist_edit_metadata(
         is_rename_only(event) && actor_is_relay_operator(state, event.pubkey.to_bytes()).await?;
     edit.channel_authority = edit.operator_rename
         && actor_has_channel_authority(state, tenant.community(), channel_id, &actor_bytes).await?;
+    // Settings that take community authority are decided again at commit,
+    // with the actor's role and grants read under the membership-list lock.
+    edit.community_authority_relay = Some(state.relay_keypair.public_key());
 
     let now = chrono::Utc::now();
     let mut notices = Vec::new();
@@ -3647,16 +3701,69 @@ pub(crate) async fn persist_deletion(
             })
         })
         .collect::<anyhow::Result<_>>()?;
+    let actor = event.pubkey.to_bytes().to_vec();
+    let removed_author = match planned.first() {
+        Some(p) if is_group_deletion => {
+            moderated_author(tenant, state, event, channel_id, &actor, &p.target).await?
+        }
+        _ => None,
+    };
+    // A moderated removal repeats its authorization with both standings
+    // locked in the deletion's transaction.
+    let channel_role = match (&removed_author, channel_id) {
+        (Some(_), Some(channel_id)) => {
+            state
+                .db
+                .get_member_role(Scope::Channel(tenant.community(), channel_id), &actor)
+                .await?
+        }
+        _ => None,
+    };
+    let rule = super::moderation_authz::standing_rule(
+        super::moderation_authz::ModerationAction::DeleteMessage,
+        channel_role,
+    );
+    let relay_pubkey = state.relay_keypair.public_key().to_bytes();
+    let standing = removed_author
+        .as_deref()
+        .map(|author| buzz_db::relay_members::StandingCheck {
+            actor: &actor,
+            target: author,
+            relay_pubkey: &relay_pubkey,
+            allows: &rule,
+        });
+    let reason_code = extract_tag_value(event, "reason_code");
+    let public_reason = extract_tag_value(event, "public_reason");
+    let audit = removed_author
+        .as_ref()
+        .map(|author| buzz_db::moderation::NewAction {
+            actor_pubkey: &actor,
+            action: "delete_message",
+            target_pubkey: Some(author),
+            target_event_id: planned.first().map(|p| p.id.as_slice()),
+            channel_id,
+            reason_code: reason_code.as_deref(),
+            public_reason: public_reason.as_deref(),
+            private_reason: None,
+            matched_principal: None,
+            actor_authority: None,
+        });
     let (stored, inserted, deleted, pin_lists) = state
         .db
-        .insert_deletion_event(
+        .insert_deletion_event_with_audit(
             Scope::channel_or_home(tenant.community(), channel_id),
             event,
             thread_meta,
             &targets,
             &state.relay_keypair,
+            audit,
+            standing.as_ref(),
         )
-        .await?;
+        .await
+        .map_err(|e| match e {
+            buzz_db::DbError::AccessDenied(_) => anyhow::Error::new(DeletionRefused),
+            e => e.into(),
+        })?;
     for list in &pin_lists {
         super::pins::dispatch_list(tenant, state, list).await;
     }
@@ -3682,6 +3789,45 @@ pub(crate) async fn persist_deletion(
         }
     }
     Ok((stored, inserted || repaired))
+}
+
+/// The author of `target` when `actor` removes it as a moderator: neither its
+/// author nor the owner of its author agent.
+async fn moderated_author(
+    tenant: &TenantContext,
+    state: &Arc<AppState>,
+    event: &Event,
+    channel_id: Option<Uuid>,
+    actor: &[u8],
+    target: &StoredEvent,
+) -> anyhow::Result<Option<Vec<u8>>> {
+    let author = effective_message_author(&target.event, &state.relay_keypair.public_key());
+    // Unmoderated only when the removal qualifies through the same path
+    // `may_delete_channel_event` accepted without community authority.
+    let self_delete = match channel_id {
+        Some(channel_id) if author_delete_can_use_self_delete_path(&author, actor, event) => {
+            super::ingest::check_channel_membership(
+                tenant.community(),
+                state,
+                channel_id,
+                actor,
+                None,
+                super::ingest::ChannelWrite::Post,
+            )
+            .await
+            .is_ok()
+        }
+        _ => false,
+    };
+    if self_delete
+        || state
+            .db
+            .is_agent_owner(Scope::Home(tenant.community()), &author, actor)
+            .await?
+    {
+        return Ok(None);
+    }
+    Ok(Some(author))
 }
 
 /// The kind 5 `e` targets that exist. Ingest has already checked authority over
@@ -3964,12 +4110,6 @@ fn has_moderation_delete_metadata(event: &Event) -> bool {
 
 fn author_delete_can_use_self_delete_path(author: &[u8], actor: &[u8], event: &Event) -> bool {
     author == actor && !has_moderation_delete_metadata(event)
-}
-
-fn actor_is_channel_owner_or_admin(members: &[MemberRecord], actor: &[u8]) -> bool {
-    members
-        .iter()
-        .any(|m| m.pubkey == actor && (m.role == "owner" || m.role == "admin"))
 }
 
 #[cfg(test)]
@@ -5286,37 +5426,5 @@ mod tests {
         assert!(!author_delete_can_use_self_delete_path(
             &actor, &actor, &event
         ));
-    }
-
-    #[test]
-    fn member_role_is_not_owner_or_admin_for_moderation_metadata() {
-        let channel_id = Uuid::new_v4();
-        let actor = vec![7_u8; 32];
-        let members = vec![MemberRecord {
-            channel_id,
-            pubkey: actor.clone(),
-            role: "member".to_string(),
-            joined_at: chrono::Utc::now(),
-            invited_by: None,
-            removed_at: None,
-        }];
-
-        assert!(!actor_is_channel_owner_or_admin(&members, &actor));
-    }
-
-    #[test]
-    fn admin_role_is_owner_or_admin_for_moderation_metadata() {
-        let channel_id = Uuid::new_v4();
-        let actor = vec![7_u8; 32];
-        let members = vec![MemberRecord {
-            channel_id,
-            pubkey: actor.clone(),
-            role: "admin".to_string(),
-            joined_at: chrono::Utc::now(),
-            invited_by: None,
-            removed_at: None,
-        }];
-
-        assert!(actor_is_channel_owner_or_admin(&members, &actor));
     }
 }

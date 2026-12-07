@@ -72,6 +72,7 @@ pub(super) async fn collect(
     ids: &[Vec<u8>],
     max: u32,
 ) -> Result<()> {
+    // scope-lint: manual: table names are fixed consts; template has WHERE community_id = $1
     let sql = format!("SELECT {} AS key, encode(sha256(convert_to(to_jsonb(t)::text,'UTF8')),'hex') AS fingerprint FROM {} t \
         WHERE community_id=$1 AND ({}) AND cardinality($2::bytea[])>=0 AND cardinality($3::bytea[])>=0 \
         ORDER BY {} LIMIT $4", table.key, table.name, table.selector, table.key);
@@ -134,6 +135,7 @@ pub(super) async fn apply(
     let changed = if op.snapshot.is_some() {
         events::replace_snapshot(tx, scope, op, replacements).await?
     } else {
+        // scope-lint: manual: table names are fixed consts; template has WHERE community_id = $1
         let sql = format!(
             "DELETE FROM {} t WHERE community_id=$1 AND ({}) AND encode(sha256(convert_to(to_jsonb(t)::text,'UTF8')),'hex')=$3",
             op.table.name, op.table.identity

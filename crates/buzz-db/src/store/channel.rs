@@ -1363,6 +1363,7 @@ async fn lock_channel_row(
     admission: bool,
     ttl: TtlLock,
 ) -> Result<ChannelSettingsWriter<'_>> {
+    // scope-lint: manual: channels WHERE community_id = $1 AND id = $2; {} is a column predicate
     let community_id = tx.community();
     if admission {
         crate::channel_members::acquire_channel_membership_lock(
@@ -1412,6 +1413,7 @@ async fn update_channel_on(
     mut updates: ChannelUpdate,
     sender: &[u8],
 ) -> Result<()> {
+    // scope-lint: manual: UPDATE channels WHERE community_id = $n; SET list is columns only
     w.check_covers(&updates)?;
     if updates.visibility.as_deref() == Some(ChannelVisibility::Open.as_str())
         && w.previous_visibility() == ChannelVisibility::Private.as_str()
@@ -1737,6 +1739,11 @@ pub struct ChannelMetadataEdit {
     /// Set when the actor is the channel's owner or admin. An operator rename
     /// without it applies only to a listed channel.
     pub channel_authority: bool,
+    /// The relay's pubkey, set for a user-signed edit: settings that take
+    /// community authority, such as `auto_join`, are then decided again at
+    /// commit from the actor's role and grants, read under this relay's
+    /// membership-list lock.
+    pub community_authority_relay: Option<nostr::PublicKey>,
 }
 
 /// The result of [`Db::apply_channel_metadata_event`].
@@ -1867,7 +1874,9 @@ pub(crate) async fn apply_channel_metadata_event(
         archived,
         operator_rename: _,
         channel_authority: _,
+        community_authority_relay,
     } = edit;
+    let needs_steward = columns.auto_join.is_some();
     let actor = event.pubkey.to_bytes();
     if !columns.is_empty() {
         update_channel_on(&mut locked, columns, &actor).await?;
@@ -1888,6 +1897,24 @@ pub(crate) async fn apply_channel_metadata_event(
                 .await?;
         if message_inserted {
             crate::insert_mentions_in_transaction(locked.tx(), message, Some(channel_id)).await?;
+        }
+    }
+    // Decided last, after the channel TTL and row locks and any `communities`
+    // update above: the membership-list lock is the final lock every roster
+    // writer takes (a grant change locks roster rows, then the list; an
+    // ownership transfer the community row, then owner rows, then the list),
+    // so taking it here, last, cannot close a cycle with any of them.
+    if let Some(relay) = community_authority_relay.filter(|_| needs_steward) {
+        let authority = crate::relay_members::community_authority_at_commit(
+            locked.tx(),
+            relay.as_bytes(),
+            event.pubkey.as_bytes(),
+        )
+        .await?;
+        if !authority.is_steward() {
+            return Err(DbError::AccessDenied(
+                "actor not authorized: community authority changed".to_string(),
+            ));
         }
     }
     tx.commit().await?;
@@ -2001,6 +2028,7 @@ pub async fn reap_expired_ephemeral_channels(pool: &PgPool) -> Result<Vec<Reaped
         crate::observability::WriterOperation::Maintenance,
     )
     .await?;
+    // scope-lint: fleet: the TTL reaper finds expired channels in every community
     let communities: Vec<Uuid> = sqlx::query_scalar(
         "SELECT DISTINCT ch.community_id FROM channels AS ch \
          JOIN communities AS c ON ch.community_id = c.id \
@@ -3937,8 +3965,7 @@ mod scope_tests {
     #[tokio::test]
     async fn channel_and_membership_calls_reject_a_scope_of_the_wrong_kind() {
         let pool = sqlx::postgres::PgPoolOptions::new()
-            .connect_lazy("postgres://scope:scope@127.0.0.1:1/scope")
-            .expect("lazy pool");
+            .connect_lazy_with(sqlx::postgres::PgConnectOptions::new());
         pool.close().await;
         let db = Db::from_pool(pool);
         let community = CommunityId::from_uuid(Uuid::new_v4());

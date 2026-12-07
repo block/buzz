@@ -278,6 +278,12 @@ A relay older than this feature that rebuilds the roster leaves the `grant`
 tags out until the next change. The relay records grant changes in its
 membership table and publishes them in the roster.
 
+Relays that enforce community moderator grants for message removal and timeouts
+advertise `buzz-community-moderation` in the NIP-11 `supported_extensions` list.
+The separate `buzz-community-maintainers` extension advertises grant storage
+and maintainer actions. A relay can accept a moderator grant before it supports
+moderator enforcement.
+
 ### Group Discovery
 
 The relay emits NIP-29 group state events when channels are created, updated, or membership changes.
