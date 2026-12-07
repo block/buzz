@@ -77,6 +77,14 @@ approval still counts after its assertion lapses. Off and shadow judge
 approvals as before. Open changes need fresh human approvals after a
 community switches to enforce.
 
+Nobody who brought a commit to the repository may approve its promotion,
+and who brought it is read from `git_landed` push receipts. Attribution
+starts with the first push the relay recorded. A repository whose history
+predates the upgrade, or was imported, has no receipts for those commits,
+so their committers are not excluded. Until that history is attributed,
+pick reviewers for it who did not write it. Keep a repository's receipts
+when restoring or migrating it.
+
 ### Which reads produce `git_read`
 
 A `git_read` entry proves an authorized read attempt, not delivery. The read

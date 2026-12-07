@@ -79,6 +79,18 @@
 (* is every key that brought a commit to a ref of the repo), ref patterns  *)
 (* (rules name refs), and secrets found after a push landed (removing     *)
 (* them is an operator purge).                                            *)
+(*                                                                         *)
+(* Where the relay is narrower or the module is broader:                   *)
+(*   - Init sets brought = pushed: every commit's introducer is known.     *)
+(*     The relay knows only pushes it recorded, so history from before     *)
+(*     the upgrade, or imported, has no introducer to exclude.             *)
+(*   - Every read is recorded here.  The relay records reads only of a     *)
+(*     governed repo; an ungoverned one has nothing to prove.              *)
+(*   - The "evidence" door is the design target.  The relay's doors are    *)
+(*     fetch and state; signed evidence (kind:9061) is private audit data  *)
+(*     with no read door yet.                                              *)
+(*   - Nothing here admits or unbans.  Adding authority cannot make an     *)
+(*     accepted push illegal, so the relay does not fence it.              *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets
 

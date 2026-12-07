@@ -487,7 +487,8 @@ fn key_facts(
     let key = ids.key(hex_key);
     gate::KeyFacts {
         key,
-        admitted: read.admitted(open),
+        // The strict rule the land enforces, so the proof covers it.
+        admitted: read.git_admitted(open),
         role: role(read.key.channel_role.as_deref()),
         who: match &read.owner {
             Some((owner, f)) => gate::Who::Agent(gate::Owner {
