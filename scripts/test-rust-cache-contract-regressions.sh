@@ -121,6 +121,16 @@ jobs:
       - uses: ./.github/actions/cache
 YAML
 expect_failure 'rust-cache must stay on the v2.9.1 digest'
+write_cache_workflow <<'YAML'
+name: Same-repository cache wrapper
+on: workflow_dispatch
+jobs:
+  cache:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: $/.github/actions/cache
+YAML
+expect_failure 'rust-cache must stay on the v2.9.1 digest'
 
 cat > "$tmp/.github/actions/cache/action.yml" <<YAML
 name: Safe preferred cache wrapper

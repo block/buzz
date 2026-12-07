@@ -64,7 +64,7 @@ pub(super) fn is_video_file(buf: &[u8]) -> bool {
 
 /// HEIC/HEIF compatible-brand codes that mark an ISO-BMFF file as a still
 /// HEIF image. Mirrors mobile's `_heicBrands` set in
-/// `mobile/lib/shared/relay/media_upload.dart` so detection stays consistent
+/// `lib/shared/relay/media_upload.dart` in block/buzz-mobile so detection stays consistent
 /// across platforms — deliberately broader than the `infer` crate, which only
 /// recognizes `heic`/`heix` majors (or `mif1`/`msf1` with a `heic` compatible
 /// brand) and would miss `hevc`/`hevx`/`heim`/`heis`.
@@ -785,6 +785,7 @@ mod tests {
             max_image_bytes: 50 * 1024 * 1024,
             max_gif_bytes: 10 * 1024 * 1024,
             max_video_bytes: 524_288_000,
+            max_video_duration_secs: 1800,
             max_file_bytes: 104_857_600,
             public_base_url: String::new(),
             upload_records_enabled: false,

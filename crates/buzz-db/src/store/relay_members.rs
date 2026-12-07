@@ -807,6 +807,7 @@ pub(crate) async fn owner_quota_in_transaction(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     owner_pubkey: &str,
 ) -> Result<OwnerQuota> {
+    // scope-lint: fleet: counts every community one owner holds, for the owner quota
     let (active, lifetime): (i64, i64) = sqlx::query_as(
         r#"
         WITH owned AS (
@@ -1196,6 +1197,7 @@ pub(crate) async fn write_nip43_membership_snapshot(
     // unconditionally. A superseded list is deleted, not soft-deleted.
     let (_, supersede_sql) =
         replaceable::replacement_sql(false, replaceable::hard_deletes_superseded(kind_i32));
+    // scope-lint: manual: replacement_sql supersede: events and event_mentions pin community_id = $1
     sqlx::query(supersede_sql)
         .bind(community_id.as_uuid())
         .bind(kind_i32)
@@ -1422,6 +1424,33 @@ impl Db {
             }
             RouteDecision::Writer => is_relay_member(&self.pool, community, pubkey).await,
         }
+    }
+
+    /// The subset of `pubkeys` (hex) with a roster row in `community`, read
+    /// from the writer in one query.
+    ///
+    /// Scope: [`Scope::Home`].
+    #[datastore_span(name = "relay_members_among_writer", system = "postgresql")]
+    pub async fn relay_members_among_writer(
+        &self,
+        scope: Scope,
+        pubkeys: &[String],
+    ) -> Result<std::collections::HashSet<String>> {
+        let community = scope.home_key()?;
+        let mut conn = observability::acquire_writer(
+            &self.pool,
+            observability::WriterOperation::Authorization,
+        )
+        .await?;
+        Ok(sqlx::query_scalar(
+            "SELECT pubkey FROM relay_members WHERE community_id = $1 AND pubkey = ANY($2)",
+        )
+        .bind(community.as_uuid())
+        .bind(pubkeys)
+        .fetch_all(&mut *conn)
+        .await?
+        .into_iter()
+        .collect())
     }
 
     /// Writer-authoritative [`Db::is_relay_member`]: never replica-routed.

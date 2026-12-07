@@ -239,7 +239,7 @@ impl GitAuth {
         crate::nip_fi_test_hooks::before_git_membership(tenant.community()).await;
         match crate::api::relay_members::check_relay_membership(
             state,
-            tenant.community(),
+            &tenant,
             pubkey.as_bytes(),
             auth_tag,
             Some(signed_auth_created_at),

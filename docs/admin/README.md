@@ -57,6 +57,16 @@ operator origin and an authorized operator’s NIP-98 signature over the full re
 The relay authenticates the operator, not a Builderlab end-user session; the
 operator is responsible for choosing the appropriate member pubkey.
 
+`POST /operator/communities/membership-policy` with body
+`{"community_id": "<uuid>", "expected_host": "<host>", "require_relay_membership": true}`
+closes a community to non-members (`false` reopens it) and drops this pod's
+live non-member sessions; other pods drop theirs on their next sweep.
+`GET /operator/communities/membership-policy?community_id=<uuid>&expected_host=<host>`
+returns the stored and effective setting. `buzz-admin membership-policy` wraps
+both (`close`, `open`, `status`). Open communities do not add users to
+`relay_members`, so closing one drops everyone not on the roster: add members
+first.
+
 #### Auto-discovery via NIP-11
 
 When `BUZZ_ADMIN_HOST` is set, the relay advertises the admin API origin in its
@@ -278,7 +288,7 @@ Choose the mode that fits your deployment:
   `BUZZ_ADMIN_AUTH=nip98` and add the operator pubkey(s) — never split these
   across separate rollouts, as a mode-flip without operators configured leaves
   no-one able to authenticate.
-- **Network-layer mode (e.g. Block's `bb-public` behind WARP+Okta):** set
+- **Network-layer mode (e.g. a relay behind an authenticating proxy or VPN):** set
   `BUZZ_ADMIN_AUTH=disabled` in your deploy config, then roll the new version.
 
 **Upgrading from a token-mode release:** token authentication was removed.

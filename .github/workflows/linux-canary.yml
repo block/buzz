@@ -81,7 +81,13 @@ jobs:
       - name: Mark workspace safe for git (containerized job)
         run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
 
-      - uses: cashapp/activate-hermit@cea9af7913204a965fd488637a8d1811bba2e616 # v1
+      # cashapp/activate-hermit's step, inlined: it nests an unpinned actions/cache.
+
+      - name: Activate Hermit
+
+        shell: bash
+
+        run: ./bin/hermit env --raw >> "$GITHUB_ENV"
 
       - name: Install appimagetool
         run: |

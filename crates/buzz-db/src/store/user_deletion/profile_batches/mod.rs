@@ -198,6 +198,7 @@ impl UserDeletionStore {
                     "SET LOCAL lock_timeout='3s'",
                     "SET LOCAL TIME ZONE 'UTC'",
                 ] {
+                    // scope-lint: manual: SET LOCAL session settings read no table
                     sqlx::query(setting).execute(&mut *raw).await?;
                 }
                 lock(&mut raw, &plan.scope).await?;

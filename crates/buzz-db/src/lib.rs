@@ -24,6 +24,7 @@
 // Test code may use the production bans in clippy.toml.
 #![cfg_attr(test, allow(clippy::disallowed_methods, clippy::disallowed_macros))]
 
+// scope-lint: manual: mention delete binds community_id = $1; every caller retire SQL does too
 /// Wrap `$retire`, an `UPDATE`/`DELETE` on `events` that retires a
 /// coordinate's previous head, so the same statement drops those rows' mention
 /// index entries. Mention-index reads (`#p` filters and feeds) never return a
@@ -106,9 +107,9 @@ pub use store::{
     admin_moderation, allowlist, api_token, archived_identities, artifact, artifact_sync,
     audit_log, channel, channel_members, community, community_auth, deletion, dm, entity_deletion,
     event, feed, git_repo, group_discovery, leader_lock, media, membership_snapshot, moderation,
-    nip_fi_binding, operator_listener, partition, personal_read, pins, product_feedback, push,
-    reaction, read_state, relay_admin_actions, relay_invite, relay_members, relay_operators,
-    reminder, replaceable, search, search_backfill, search_index, search_outbox,
+    nip_fi_binding, nip_fi_disconnect, operator_listener, partition, personal_read, pins,
+    product_feedback, push, reaction, read_state, relay_admin_actions, relay_invite, relay_members,
+    relay_operators, reminder, replaceable, search, search_backfill, search_index, search_outbox,
     storage_accounting, thread, thread_window, user, user_deletion, user_deletion_fences, workflow,
 };
 
@@ -126,6 +127,9 @@ pub use event::{ChannelHeadPrecondition, ChannelHeadWriteStatus, DeletionTarget}
 pub use event::{EventQuery, DEFAULT_MAX_PAGE_LIMIT};
 pub use leader_lock::SessionLeader;
 pub use nip_fi_binding::{NipFiBindingRecord, NipFiUnbind, RowCapExceeded};
+pub use nip_fi_disconnect::{
+    NipFiClaimOutcome, NipFiCommandClaim, NipFiDisconnectMode, StoredNipFiDeny,
+};
 pub use reaction::ReactionEventInsertOutcome;
 pub use reminder::DueReminder;
 pub use search::SearchStore;

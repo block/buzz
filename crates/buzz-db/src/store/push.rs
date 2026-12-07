@@ -877,6 +877,7 @@ where
             acquire_operation_connection(pool, crate::observability::WriterOperation::Maintenance)
                 .await?;
         // Exclude fenced tenants so they cannot occupy the queue head.
+        // scope-lint: fleet: picks the next community with due push work
         let candidate: Option<Uuid> = sqlx::query_scalar(
             "SELECT q.community_id FROM push_match_queue q \
              JOIN communities c ON c.id = q.community_id \
@@ -1001,6 +1002,7 @@ pub async fn reap_exhausted_matches(pool: &PgPool) -> Result<u64> {
     let mut connection =
         acquire_operation_connection(pool, crate::observability::WriterOperation::Maintenance)
             .await?;
+    // scope-lint: fleet: finds the communities to sweep; deletes run per community
     let communities: Vec<Uuid> = sqlx::query_scalar(
         "SELECT DISTINCT community_id FROM push_match_queue WHERE attempts >= $1 \
          AND (state='pending' OR (state='matching' AND lease_until < now()))",
@@ -1275,7 +1277,9 @@ pub async fn author_admitted(
                     SELECT 1 FROM community_bans b \
                     WHERE b.community_id = $1 AND b.pubkey IN (SELECT pubkey FROM principals) \
                       AND b.banned AND (b.ban_expires_at IS NULL OR b.ban_expires_at > now())) \
-            AND (NOT $3 OR EXISTS ( \
+            AND (NOT ($3 OR COALESCE(( \
+                    SELECT require_relay_membership FROM communities WHERE id = $1), true)) \
+                 OR EXISTS ( \
                     SELECT 1 FROM relay_members rm \
                     WHERE rm.community_id = $1 AND rm.pubkey IN ( \
                         SELECT encode(p.pubkey, 'hex') FROM principals p \

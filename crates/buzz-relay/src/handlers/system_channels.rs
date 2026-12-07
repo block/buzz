@@ -293,6 +293,15 @@ pub(crate) fn filter_live_scope(
     }
 }
 
+/// Whether any of `filters` could need a named-only channel added to its
+/// scope: it opts in to system channels or names a channel outside
+/// `implicit`.
+pub(crate) fn filters_need_named_only_channels(filters: &[Filter], implicit: &[Uuid]) -> bool {
+    filters
+        .iter()
+        .any(|filter| filter_needs_named_only_channels(filter, implicit))
+}
+
 /// The named-only channels the reader can read, narrowed to the token's
 /// channel scope, when at least one filter could use them. Returns an empty
 /// set when no filter opts in or names a channel outside the implicit set.
@@ -304,31 +313,24 @@ pub(crate) fn filter_live_scope(
 /// the opt-in, which needs exactly those, and every name it holds. Only a
 /// request that names a channel outside both sets, such as an unlisted open
 /// channel, reads the database, so a fleet reconnect costs no extra read per
-/// client.
-///
-/// `None` reads the database regardless, for a request that must see the
-/// caller's own just-accepted write (a strong read).
+/// client. A request that must see the reader's own just-accepted membership
+/// write refreshes the member half first
+/// ([`AppState::refresh_member_channels`]).
 pub(crate) async fn readable_named_only_channels_for_filters(
     state: &AppState,
     community: CommunityId,
     pubkey: &[u8],
     filters: &[Filter],
     implicit: &[Uuid],
-    cached: Option<&crate::state::ChannelAccess>,
+    cached: &crate::state::ChannelAccess,
     token_channel_ids: Option<&[Uuid]>,
 ) -> Result<NamedOnlyChannels, buzz_db::DbError> {
-    if !filters
-        .iter()
-        .any(|filter| filter_needs_named_only_channels(filter, implicit))
-    {
+    if !filters_need_named_only_channels(filters, implicit) {
         return Ok(NamedOnlyChannels::default());
     }
     let named = named_outside(filters, implicit);
-    let cached = cached.filter(|cached| {
-        let ids: HashSet<Uuid> = cached.named_only().map(|(id, _)| *id).collect();
-        named.iter().all(|id| ids.contains(id))
-    });
-    let mut readable = if let Some(cached) = cached {
+    let cached_ids: HashSet<Uuid> = cached.named_only().map(|(id, _)| *id).collect();
+    let mut readable = if named.iter().all(|id| cached_ids.contains(id)) {
         metrics::counter!("buzz_named_only_channel_reads_total", "source" => "cache").increment(1);
         NamedOnlyChannels::from_typed(
             cached
@@ -702,7 +704,7 @@ mod tests {
             .expect("both halves are cached");
         assert_eq!(access.implicit, [stream]);
 
-        let read_with = |filters: Vec<Filter>, token: Option<Vec<Uuid>>, cached: bool| {
+        let read = |filters: Vec<Filter>, token: Option<Vec<Uuid>>| {
             let state = state.clone();
             let reader = reader.clone();
             let access = access.clone();
@@ -713,13 +715,12 @@ mod tests {
                     &reader,
                     &filters,
                     &access.implicit,
-                    cached.then_some(&access),
+                    &access,
                     token.as_deref(),
                 )
                 .await
             }
         };
-        let read = |filters: Vec<Filter>, token: Option<Vec<Uuid>>| read_with(filters, token, true);
         let discovery = filter(serde_json::json!({
             "kinds": [39002], "#p": [hex::encode(&reader)], "#t": ["system"]
         }));
@@ -749,12 +750,8 @@ mod tests {
 
         let outside = filter(serde_json::json!({"kinds": [9], "#h": [unknown.to_string()]}));
         assert!(
-            read(vec![discovery.clone(), outside], None).await.is_err(),
+            read(vec![discovery, outside], None).await.is_err(),
             "a name outside the cached sets reads the database"
-        );
-        assert!(
-            read_with(vec![discovery], None, false).await.is_err(),
-            "without the cache, discovery reads the database"
         );
     }
 }
