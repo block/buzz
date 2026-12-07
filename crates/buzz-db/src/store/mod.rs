@@ -55,7 +55,7 @@ mod event_follow_up_postgres_tests;
 mod event_floor_postgres_tests;
 
 #[cfg(test)]
-mod home_channel_reader_tests;
+mod home_channel_postgres_tests;
 
 /// Home feed queries.
 pub mod feed;

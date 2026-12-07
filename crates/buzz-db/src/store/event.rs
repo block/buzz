@@ -3954,7 +3954,7 @@ mod e_tag_filter_shape_tests {
                     assert!(text.contains("channel_id = ANY($"), "{text}");
                     assert!(!text.contains("channel_id IN ("), "{text}");
                     assert_eq!(
-                        text.contains("channel_id IS NULL OR channel_id = '00000000-0000-0000-0000-000000000000'::uuid) OR "),
+                        text.contains("channel_id IS NULL OR "),
                         include_global,
                         "{text}"
                     );
