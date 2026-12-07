@@ -212,3 +212,92 @@ async fn membership_delete_removes_acceptance_recorded_after_acceptance_batch() 
     .unwrap();
     assert_eq!(member, 0);
 }
+
+/// Owner changes lock the community row first. Owner removal holds that lock
+/// from before its "another owner remains" check until it commits, so a
+/// concurrent demotion of the other owner cannot leave the community with no
+/// owner.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn owner_removal_waits_for_a_concurrent_owner_change() {
+    let f = Fixture::new().await;
+    let community = f.options.community;
+    let other_owner = "22".repeat(32);
+    sqlx::query("UPDATE relay_members SET role='owner' WHERE community_id=$1 AND pubkey=ANY($2)")
+        .bind(community)
+        .bind(vec![TARGET.to_owned(), other_owner.clone()])
+        .execute(&f.pool)
+        .await
+        .unwrap();
+
+    // An owner change in flight: it holds the community row and demotes the
+    // only other owner, but has not committed yet.
+    let mut holder = f.pool.begin().await.unwrap();
+    let holder_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *holder)
+        .await
+        .unwrap();
+    sqlx::query("SELECT 1 FROM communities WHERE id=$1 FOR NO KEY UPDATE")
+        .bind(community)
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE relay_members SET role='member' WHERE community_id=$1 AND pubkey=$2")
+        .bind(community)
+        .bind(&other_owner)
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+
+    let store = f.store();
+    let options = AccountBatchOptions {
+        community,
+        pubkey: TARGET.to_owned(),
+        batch_size: f.options.batch_size,
+        max_items: f.options.max_items,
+    };
+    let run = tokio::spawn(async move {
+        store
+            .run_account_batches(&options, ExecutionMode::Delete, &mut Vec::new(), None)
+            .await
+    });
+    // The membership batch waits on the community row, before it checks the
+    // other owners.
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let blocked: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM pg_stat_activity \
+                 WHERE $1 = ANY(pg_blocking_pids(pid)) \
+                 AND query LIKE '%FROM communities WHERE id=$1 FOR NO KEY UPDATE%')",
+            )
+            .bind(holder_pid)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+            if blocked {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("owner removal waits on the community row");
+    holder.commit().await.unwrap();
+
+    let error = run.await.unwrap().unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("community owner handoff required"),
+        "{error}"
+    );
+    let role: Option<String> = sqlx::query_scalar(
+        "SELECT role::text FROM relay_members WHERE community_id=$1 AND pubkey=$2",
+    )
+    .bind(community)
+    .bind(TARGET)
+    .fetch_optional(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(role.as_deref(), Some("owner"), "the last owner stays");
+}

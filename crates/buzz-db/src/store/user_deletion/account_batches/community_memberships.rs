@@ -38,24 +38,25 @@ impl UserDeletionStore {
             .ok_or_else(|| invalid("membership cleanup requires a community"))?;
         let mut raw = self.pool.begin().await?;
         timeouts(&mut raw).await?;
-        // Serialize changes to the owner set before removing any membership.
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-            .bind(crate::deletion::community_deletion_lock_key(
-                CommunityId::from_uuid(community),
-            ))
-            .execute(&mut *raw)
-            .await?;
-        if let Some((lease, id)) = stage {
-            validate_stage(&mut raw, lease, id, options).await?;
-        }
-        ownership::recheck(&mut raw, options, true).await?;
-        // Admission precedes the member row lock, matching membership writers.
+        // Admission, then the community row, then member rows: the order
+        // owner changes use (`lock_owner_mutation_admission`).
         let mut tx = crate::CommunityTx::admit(
             raw,
             &crate::deletion::DeletionStore::new(self.pool.clone()),
             crate::WriteScope::Home(CommunityId::from_uuid(community)),
         )
         .await?;
+        // Every owner-set change (transfer, converge, and this removal for
+        // another deleted user) locks the community row first. Holding it
+        // keeps the "another owner remains" check below true until commit.
+        sqlx::query("SELECT 1 FROM communities WHERE id=$1 FOR NO KEY UPDATE")
+            .bind(community)
+            .execute(tx.conn())
+            .await?;
+        if let Some((lease, id)) = stage {
+            validate_stage(tx.conn(), lease, id, options).await?;
+        }
+        ownership::recheck(tx.conn(), options, true).await?;
         let keys = select(tx.conn(), options, op, None, true, summary).await?;
         if keys.is_empty() {
             tx.commit().await?;
@@ -83,6 +84,7 @@ impl UserDeletionStore {
             .await?;
         // The selected row is locked: a concurrent ownership grant cannot turn
         // this target into an owner between this predicate and the delete.
+        // The community row lock keeps the other owners in place.
         let removed = sqlx::query(
             "DELETE FROM relay_members WHERE community_id=$1 AND pubkey=$2 AND (role<>'owner' OR EXISTS (
                 SELECT 1 FROM relay_members m WHERE m.community_id=$1 AND m.role='owner'
