@@ -84,9 +84,11 @@ pub(crate) fn lookup_key(query: &EventQuery) -> Option<LookupKey> {
         channel_ids: _,
         channel_ids_include_global,
         max_limit,
-        shared_gated_reader,
-        // Unread: author-only kinds are never shareable (`latest_state_global`).
-        author_only_reader: _,
+        // Unread: the reader changes the SQL only for shared-gated kinds,
+        // author-only kinds and kind 5. `latest_state_global` admits none of
+        // them (kind 5 is not replaceable), so both reader clauses are skipped
+        // for every shareable kind set and readers can share one result.
+        reader: _,
         notice_channel_types,
         exact_match,
     } = query;
@@ -102,7 +104,6 @@ pub(crate) fn lookup_key(query: &EventQuery) -> Option<LookupKey> {
         || d_tag_values.is_some()
         || custom_tag.is_some()
         || max_limit.is_some()
-        || shared_gated_reader.is_some()
         // An explicit `#h` filter, which reads channel rows by request.
         || !channel_ids_include_global;
     if unshareable {
@@ -113,6 +114,7 @@ pub(crate) fn lookup_key(query: &EventQuery) -> Option<LookupKey> {
         u32::try_from(*kind).is_ok_and(|kind| {
             crate::handlers::ingest::is_global_only_kind(kind)
                 && !buzz_core::kind::AUTHOR_ONLY_KINDS.contains(&kind)
+                && !buzz_core::kind::SHARED_GATED_KINDS.contains(&kind)
                 && (buzz_core::kind::is_replaceable(kind)
                     || buzz_core::kind::is_parameterized_replaceable(kind))
         })
@@ -392,8 +394,8 @@ mod tests {
             ("an id list", |q| q.ids = Some(vec![author(3)]), false),
             ("a mention", |q| q.p_tag_hex = Some("ab".into()), false),
             (
-                "a reader-specific visibility clause",
-                |q| q.shared_gated_reader = Some(author(4)),
+                "a shared-gated kind",
+                |q| q.kinds = Some(vec![buzz_core::kind::SHARED_GATED_KINDS[0] as i32]),
                 false,
             ),
             ("a raised page clamp", |q| q.max_limit = Some(5_001), false),
@@ -417,7 +419,7 @@ mod tests {
         other_viewer.channel_ids = Some(vec![uuid::Uuid::from_u128(10), uuid::Uuid::from_u128(11)]);
         assert_eq!(lookup_key(&first), lookup_key(&other_viewer));
         let mut other_reader = profile_lookup();
-        other_reader.author_only_reader = Some(author(5));
+        other_reader.reader = Some(author(5));
         assert_eq!(lookup_key(&first), lookup_key(&other_reader));
 
         let order = |authors: Vec<Vec<u8>>| {

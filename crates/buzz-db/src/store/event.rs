@@ -120,24 +120,16 @@ pub struct EventQuery {
     /// the COUNT fallback path, which needs to fetch all matching events for
     /// post-filter counting. When None, the default clamp applies.
     pub max_limit: Option<i64>,
-    /// Shared-gated visibility reader: when set, append an SQL visibility
-    /// clause for every kind in [`SHARED_GATED_KINDS`] before ORDER/LIMIT so
-    /// private events are excluded from the candidate page rather than
-    /// discarded after it.
-    ///
-    /// The clause is: `AND (kind NOT IN (...) OR pubkey = $reader OR <shared>)`,
-    /// where the `IN` list is [`SHARED_GATED_KINDS`] and `<shared>` requires a
-    /// tag whose element 0 is `shared` and element 1 is `true`. Containment on
-    /// the GIN index (migration 0004, jsonb_path_ops) is the fast first pass;
-    /// containment alone would also admit decoys like `["x","shared","true"]`.
+    /// The reading user, for the two SQL visibility clauses applied before
+    /// ORDER/LIMIT, so a hidden row can neither take a page slot nor reveal
+    /// its existence or `created_at` through an empty page.
     /// `event_visible_to_reader` remains the post-filter.
-    pub shared_gated_reader: Option<Vec<u8>>,
-    /// Author-only visibility reader: [`AUTHOR_ONLY_KINDS`] events, and NIP-09
-    /// deletions whose `k` tag names one, are returned only when this reader
-    /// wrote them; `None` hides them all. Applied before ORDER/LIMIT so a hidden row can neither take
-    /// a page slot nor reveal its existence or `created_at` through an empty
-    /// page. `event_visible_to_reader` remains the post-filter.
-    pub author_only_reader: Option<Vec<u8>>,
+    ///
+    /// - [`SHARED_GATED_KINDS`]: only rows this reader wrote or that carry an
+    ///   exact `["shared","true"]` tag. `None` leaves them unfiltered.
+    /// - [`AUTHOR_ONLY_KINDS`], and NIP-09 deletions whose `k` tag names one:
+    ///   only rows this reader wrote. `None` hides them all.
+    pub reader: Option<Vec<u8>>,
     /// The channel types whose membership notices (44100/44101) the query may
     /// return: the filter's `#t` values
     /// ([`buzz_core::filter::notice_channel_types`]). `None` means the legacy
@@ -182,8 +174,7 @@ impl EventQuery {
             channel_ids: None,
             channel_ids_include_global: true,
             max_limit: None,
-            shared_gated_reader: None,
-            author_only_reader: None,
+            reader: None,
             notice_channel_types: None,
             exact_match: false,
         }
@@ -948,7 +939,12 @@ fn push_event_filters(qb: &mut QueryBuilder<sqlx::Postgres>, col_prefix: &str, q
     // The shared match is positional, like the other tag pushdowns: plain
     // containment would admit a private event carrying ["x","shared","true"],
     // which then wastes a page slot before the post-filter drops it.
-    if let Some(ref reader_bytes) = q.shared_gated_reader {
+    if let Some(reader_bytes) = q.reader.as_ref().filter(|_| {
+        q.kinds.as_deref().is_none_or(|ks| {
+            ks.iter()
+                .any(|k| SHARED_GATED_KINDS.iter().any(|s| *s as i32 == *k))
+        })
+    }) {
         qb.push(format!(" AND ({col_prefix}kind NOT IN ("));
         let mut sep = qb.separated(", ");
         for kind in SHARED_GATED_KINDS {
@@ -1406,7 +1402,7 @@ fn plans_with_bound_values(q: &EventQuery) -> bool {
 // scope-lint: manual: pushes kind/pubkey/tag tests on the caller's row; reads no table
 /// AND hide [`AUTHOR_ONLY_KINDS`] events, and NIP-09 deletions whose `k` tag
 /// names one (`is_author_only_event_kind`), unless
-/// [`EventQuery::author_only_reader`] wrote them. With no reader they are all
+/// [`EventQuery::reader`] wrote them. With no reader they are all
 /// hidden. Skipped when the requested kinds can match neither.
 fn push_author_only_visibility(
     qb: &mut QueryBuilder<sqlx::Postgres>,
@@ -1432,7 +1428,7 @@ fn push_author_only_visibility(
     let kinds: Vec<String> = AUTHOR_ONLY_KINDS.iter().map(u32::to_string).collect();
     push_exact_tag_match(qb, col_prefix, "k", &kinds);
     qb.push("))");
-    if let Some(ref reader) = q.author_only_reader {
+    if let Some(ref reader) = q.reader {
         qb.push(format!(" OR {col_prefix}pubkey = "));
         qb.push_bind(reader.clone());
     }
@@ -5015,7 +5011,7 @@ mod postgres_tests {
         let mut q = EventQuery::for_community(community);
         q.kinds = Some(vec![kind as i32]);
         q.pubkey = Some(author.public_key().to_bytes().to_vec());
-        q.shared_gated_reader = Some(reader.public_key().to_bytes().to_vec());
+        q.reader = Some(reader.public_key().to_bytes().to_vec());
         q.limit = Some(1);
         let rows = query_events(&pool, &q).await.unwrap();
         assert_eq!(rows.len(), 1);
@@ -5065,7 +5061,7 @@ mod postgres_tests {
                 q.kinds = Some(vec![0, kind as i32]);
                 q.pubkey = Some(victim.public_key().to_bytes().to_vec());
                 q.until = DateTime::from_timestamp((now - i as u64) as i64, 0);
-                q.author_only_reader = as_reader.map(|k| k.public_key().to_bytes().to_vec());
+                q.reader = as_reader.map(|k| k.public_key().to_bytes().to_vec());
                 q.limit = Some(1);
                 let rows = query_events(&pool, &q).await.unwrap();
                 assert_eq!(rows.len(), 1, "kind {kind}");
@@ -5089,7 +5085,7 @@ mod postgres_tests {
         let mut q = EventQuery::for_community(community);
         q.kinds = Some(vec![0, KIND_DELETION as i32]);
         q.pubkey = Some(victim.public_key().to_bytes().to_vec());
-        q.author_only_reader = Some(reader.public_key().to_bytes().to_vec());
+        q.reader = Some(reader.public_key().to_bytes().to_vec());
         q.limit = Some(1);
         let rows = query_events(&pool, &q).await.unwrap();
         assert_eq!(rows[0].event.id, decoy.id);
