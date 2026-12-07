@@ -635,22 +635,10 @@ mod postgres_tests {
             haystack.matches(needle).count()
         }
 
-        // Build the needles so this test's own source never matches them.
-        let migrate_macro = ["sqlx", "::migrate!"].concat();
-        let migrator_run = ["MIGRATOR", ".run("].concat();
-        let migrator_run_to = ["MIGRATOR", ".run_to("].concat();
-
-        let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        let this_file = manifest_dir.join("src/runtime/migration.rs");
-        let crates_dir = manifest_dir.parent().expect("workspace crates dir");
-        // The push and webhook gateways migrate their own dedicated databases;
-        // they never hold relay tenant tables, so they are exempt from the
-        // relay schema/destruction lock. The community_id check below keeps
-        // that exemption honest.
-        let gateways =
-            ["buzz-push-gateway", "buzz-webhook-gateway"].map(|name| crates_dir.join(name));
-        for gateway in &gateways {
-            let migrations = gateway.join("migrations");
+        // A crate with a dedicated database can run its own migrator if its
+        // migrations contain no relay community tables.
+        fn checked_migrator_path(crate_dir: &std::path::Path) -> std::path::PathBuf {
+            let migrations = crate_dir.join("migrations");
             for entry in std::fs::read_dir(&migrations).expect("read gateway migrations") {
                 let path = entry.expect("read gateway migration entry").path();
                 let sql = std::fs::read_to_string(&path).expect("read gateway migration");
@@ -661,8 +649,20 @@ mod postgres_tests {
                     path.display()
                 );
             }
+            crate_dir.join("src/postgres.rs")
         }
-        let gateway_exceptions = gateways.map(|gateway| gateway.join("src/postgres.rs"));
+
+        // Build the needles so this test's own source never matches them.
+        let migrate_macro = ["sqlx", "::migrate!"].concat();
+        let migrator_run = ["MIGRATOR", ".run("].concat();
+        let migrator_run_to = ["MIGRATOR", ".run_to("].concat();
+
+        let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let this_file = manifest_dir.join("src/runtime/migration.rs");
+        let crates_dir = manifest_dir.parent().expect("workspace crates dir");
+        let push_gateway_migrator = checked_migrator_path(&crates_dir.join("buzz-push-gateway"));
+        let webhook_gateway_migrator =
+            checked_migrator_path(&crates_dir.join("buzz-webhook-gateway"));
         let mut files = Vec::new();
         rust_sources(crates_dir, &mut files);
         for path in &files {
@@ -679,7 +679,7 @@ mod postgres_tests {
                     "migration.rs must embed the migrator once, run it once in production, \
                      and have one test-only and one production bounded run"
                 );
-            } else if gateway_exceptions.contains(path) {
+            } else if *path == push_gateway_migrator || *path == webhook_gateway_migrator {
                 continue;
             } else {
                 assert_eq!(
