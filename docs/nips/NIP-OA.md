@@ -88,6 +88,101 @@ Clients SHOULD display provenance only when the `auth` tag verifies successfully
 Clients SHOULD ignore an invalid `auth` tag for protocol purposes.
 Clients MUST NOT display owner provenance when the `auth` tag is invalid.
 
+## Group Ownership
+
+A relay MAY let a group, rather than one person, own an agent key.
+Group ownership does not use the `auth` tag; the relay records a binding and signs a receipt.
+A key has at most one owner: a personal owner or a group, never both.
+
+### Binding Request
+
+A person with the `owner`, `admin` or `member` role on a group signs a kind `24246` request.
+It is ephemeral: the relay never stores or fans it out.
+
+```json
+{
+  "kind": 24246,
+  "pubkey": "<creator pubkey>",
+  "content": "",
+  "tags": [
+    ["op", "bind"],
+    ["p", "<agent pubkey>"],
+    ["a", "39000:<relay pubkey>:<group id>"],
+    ["u", "https://<community host>/agent-bindings"],
+    ["ref", "<opaque reference>"]
+  ]
+}
+```
+
+`a` names the group by the address of its relay-signed kind `39000` event.
+`u` names the endpoint, which ties the request to one community.
+`ref` is optional, at most 256 bytes, and stored without interpretation.
+Each tag appears at most once, and `created_at` MUST be within 300 seconds of the relay's clock.
+
+The agent's host submits `{"request": <request>}` to `POST /agent-bindings` on the community host.
+The agent key signs the NIP-98 header, which proves possession of it.
+The header MUST carry a `payload` tag with the SHA-256 of the body, and the relay checks it against its replay set.
+The request's `p` MUST equal the NIP-98 signer.
+The route is exempt from community membership, since the agent key has none yet.
+
+### Relay Checks
+
+The relay checks, in one transaction:
+
+1. The group is a live group in this community: not archived and not deleted.
+2. The creator currently holds `owner`, `admin` or `member` on it.
+3. The agent key is fresh: no personal owner, no community or channel membership, not archived, and not banned or timed out.
+
+A new binding returns `201`.
+Binding the same key to the same group again returns `200` with the same binding and receipt, even for a new request.
+Refusals carry an `error` code:
+
+| Status | Code | Meaning |
+|---|---|---|
+| 403 | `not_group_member` | The creator holds no qualifying role on the group |
+| 403 | `group_unavailable` | The group is missing, archived or deleted, or the binding is suspended |
+| 403 | `agent_key_not_fresh` | The key already has an owner, membership or restriction |
+| 409 | `binding_conflict` | The key is bound to another group |
+| 409 | `binding_retired` | The key's binding is retired |
+
+Once a key is bound, the relay refuses to record a personal owner for it with `agent_key_group_bound`.
+
+### Receipt
+
+The relay signs a kind `39010` receipt, replaceable by `d`.
+Only the relay may publish kind `39010`.
+
+```json
+{
+  "kind": 39010,
+  "pubkey": "<relay pubkey>",
+  "content": "",
+  "tags": [
+    ["d", "<agent pubkey>"],
+    ["p", "<agent pubkey>"],
+    ["owner", "group"],
+    ["a", "39000:<relay pubkey>:<group id>"],
+    ["state", "active"],
+    ["binding", "<binding id>"],
+    ["rev", "1"],
+    ["creator", "<creator pubkey>"],
+    ["e", "<request id>"],
+    ["-"]
+  ]
+}
+```
+
+Community members read one agent's receipt with `{"kinds":[39010],"#d":["<agent pubkey>"]}` and a group's agents with `{"kinds":[39010],"#a":["39000:<relay pubkey>:<group id>"]}`.
+Verifiers SHOULD check the signature against the relay's NIP-11 `self` key.
+
+### Lifecycle
+
+`state` is `active`, `suspended` or `retired`.
+Archiving the group suspends its bindings, and restoring it makes them active again.
+Deleting the group suspends them permanently.
+Each change increments `rev`, replaces the receipt and closes a suspended agent's live sessions.
+`binding` stays the same for the life of the key.
+
 ## Security Properties
 
 The owner key and the agent key are independent keys.

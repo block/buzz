@@ -22,11 +22,14 @@ async fn incremental_resets_for_first_artifact_during_channel_transition() {
         let owner = f.owner.public_key().to_bytes();
         let transition = tokio::spawn(async move {
             if delete_channel {
-                assert!(
-                    buzz_db::channel::soft_delete_channel(&pool, community, home)
-                        .await
-                        .unwrap()
-                );
+                assert!(buzz_db::channel::soft_delete_channel(
+                    &pool,
+                    community,
+                    home,
+                    &nostr::Keys::generate()
+                )
+                .await
+                .unwrap());
             } else {
                 buzz_db::channel::update_channel(
                     &pool,

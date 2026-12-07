@@ -422,12 +422,16 @@ async fn set_agent_owner_with_operation(
 
 /// Record the first personal owner and its side effects under the admission lock.
 /// Callers validate the claim and ensure both users exist before writing.
+/// Returns `DbError::AgentKeyGroupBound` when a group owns the key.
 pub(super) async fn write_personal_owner_in_transaction(
     tx: &mut CommunityTx,
     agent_pubkey: &[u8],
     owner_pubkey: &[u8],
 ) -> Result<bool> {
     let community = tx.community();
+    if crate::agent_binding::is_bound(tx.conn(), community, agent_pubkey).await? {
+        return Err(crate::error::DbError::AgentKeyGroupBound);
+    }
     let updated = sqlx::query(
         "UPDATE users SET agent_owner_pubkey = $3 \
          WHERE community_id = $1 AND pubkey = $2 AND agent_owner_pubkey IS NULL",

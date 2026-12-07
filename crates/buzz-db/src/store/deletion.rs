@@ -106,6 +106,7 @@ pub const PURGE_BATCH_ROWS: i64 = 5_000;
 /// or absent and are not listed here.
 pub const EXPECTED_SCOPED_TABLES: &[&str] = &[
     "nip_fi_profile_heads",
+    "agent_group_bindings",
     "api_tokens",
     "archived_identities",
     "artifact_heads",
@@ -218,6 +219,7 @@ const PROVENANCE_TABLES: [(&str, &str, &str); 2] = [
 /// ([`EXPECTED_SCOPED_TABLES`] gates it).
 pub const PURGE_SCOPED_TABLES: &[&str] = &[
     "nip_fi_profile_heads",
+    "agent_group_bindings",
     "personal_read_frontiers",
     "personal_read_accounts",
     "workflow_approvals",
@@ -10993,6 +10995,64 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         assert_eq!(deleted.get("git_grants"), Some(&1));
         assert_eq!(grants(community).await, 0);
         assert_eq!(grants(bystander).await, 1);
+    }
+
+    /// Once a community is fenced for deletion, admission refuses a new agent
+    /// binding, and the purge removes the community's bindings.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn agent_group_bindings_are_fenced_and_purged() {
+        let (db, store) = store().await;
+        let (request, inventory) = inventoried_request(&db, &store).await;
+        let community = request.community_id;
+        let relay = nostr::Keys::generate();
+        let owner = nostr::Keys::generate().public_key().to_bytes();
+        let group = Uuid::new_v4();
+        crate::channel::create_channel_with_id(
+            &db.pool,
+            community,
+            group,
+            "bound-group",
+            buzz_core::channel::ChannelType::Group,
+            buzz_core::channel::ChannelVisibility::Open,
+            None,
+            &owner,
+            None,
+            &[],
+        )
+        .await
+        .expect("group");
+        let bind = |agent: [u8; 32]| {
+            let (pool, relay) = (db.pool.clone(), relay.clone());
+            async move {
+                crate::agent_binding::bind_agent_to_group(
+                    &pool,
+                    community,
+                    crate::agent_binding::BindRequest {
+                        agent_pubkey: &agent,
+                        group_channel_id: group,
+                        creator_pubkey: &owner,
+                        request_event_id: &[7; 32],
+                        reference: None,
+                    },
+                    &relay,
+                )
+                .await
+            }
+        };
+        assert!(matches!(
+            bind(nostr::Keys::generate().public_key().to_bytes())
+                .await
+                .expect("bind"),
+            crate::agent_binding::BindOutcome::Bound { .. }
+        ));
+
+        let token = fence_and_drain(&store, &request, &inventory).await;
+        bind(nostr::Keys::generate().public_key().to_bytes())
+            .await
+            .expect_err("a fenced community admits no binding");
+        let deleted = store.purge_postgres(&token).await.expect("purge postgres");
+        assert_eq!(deleted.get("agent_group_bindings"), Some(&1));
     }
 
     /// Approve, claim, fence, drain and remove bindings, leaving the request

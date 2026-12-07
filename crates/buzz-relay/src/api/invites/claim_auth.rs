@@ -71,6 +71,9 @@ pub(super) fn map_claim_error(
         buzz_db::DbError::InviteOwnerMismatch => {
             api_error(StatusCode::FORBIDDEN, "invite_owner_mismatch")
         }
+        buzz_db::DbError::AgentKeyGroupBound => {
+            api_error(StatusCode::FORBIDDEN, "agent_key_group_bound")
+        }
         e => internal_error(&format!("invite claim: {e}")),
     }
 }

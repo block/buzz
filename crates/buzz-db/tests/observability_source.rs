@@ -2046,7 +2046,7 @@ fn event_insert_hook_inventory_carries_the_insert_timestamp() {
     let mut expected = [
         "event.rs: async fn insert_event_on(",
         "event.rs: pub(crate) async fn insert_event_with_thread_metadata_tx(",
-        "replaceable.rs: async fn replace_parameterized_event_in_transaction_impl(",
+        "replaceable.rs: pub(crate) async fn replace_parameterized_event_in_transaction_impl(",
         "replaceable.rs: pub(crate) async fn replace_addressable_event_under_lock(",
         "channel_members.rs: pub async fn replace_member_event(",
         "relay_members.rs: pub(crate) async fn write_nip43_membership_snapshot(",
@@ -4302,7 +4302,7 @@ const SEARCH_OUTBOX_EXEMPT_EVENT_WRITERS: [(&str, &str); 12] = [
          soft_delete_event_and_update_thread_in_tx, which queues",
     ),
     (
-        "store/replaceable.rs: async fn replace_parameterized_event_in_transaction_impl(",
+        "store/replaceable.rs: pub(crate) async fn replace_parameterized_event_in_transaction_impl(",
         "replaceable and addressable kinds, plus the module's supersede macros",
     ),
     (

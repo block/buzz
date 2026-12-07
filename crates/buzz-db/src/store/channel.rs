@@ -8,6 +8,7 @@ use chrono::{DateTime, Utc};
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
+use crate::agent_binding::{change_group_bindings, BindingMove};
 use crate::error::{DbError, Result};
 use crate::{Db, Scope};
 use buzz_core::{CommunityId, StoredEvent};
@@ -1891,6 +1892,9 @@ pub struct ChannelMetadataWrite {
     pub inserted: bool,
     /// The channel's visibility before this event (`"open"` or `"private"`).
     pub previous_visibility: String,
+    /// Agent bindings the event suspended or restored by archiving or
+    /// restoring a group.
+    pub binding_changes: Vec<crate::agent_binding::BindingChange>,
 }
 
 /// The refusal of a private-to-open change on a channel that holds, or once
@@ -1921,6 +1925,7 @@ async fn has_member_besides_sender_and_agents(
     .await?)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn apply_channel_metadata_event(
     pool: &PgPool,
     push_enqueue: Option<crate::runtime::push_enqueue::PushEnqueue>,
@@ -1929,6 +1934,7 @@ pub(crate) async fn apply_channel_metadata_event(
     event: &nostr::Event,
     edit: ChannelMetadataEdit,
     system_messages: &[nostr::Event],
+    relay_keys: &nostr::Keys,
 ) -> Result<ChannelMetadataWrite> {
     let mut tx = crate::begin_community_event_write_transaction(
         pool,
@@ -1957,6 +1963,7 @@ pub(crate) async fn apply_channel_metadata_event(
             stored,
             inserted,
             previous_visibility,
+            binding_changes: Vec::new(),
         });
     }
     // Decide the archive state and an operator's right to rename here,
@@ -2051,8 +2058,16 @@ pub(crate) async fn apply_channel_metadata_event(
     if let Some(purpose) = purpose {
         set_purpose_on(&mut locked, &purpose, &actor).await?;
     }
+    let mut binding_changes = Vec::new();
     if let Some(archive) = archived {
         set_archived_on(&mut locked, archive).await?;
+        binding_changes = change_group_bindings(
+            locked.tx(),
+            channel_id,
+            BindingMove::archive(archive),
+            relay_keys,
+        )
+        .await?;
     }
     // The same writes as `Db::insert_event`.
     for message in system_messages {
@@ -2068,6 +2083,7 @@ pub(crate) async fn apply_channel_metadata_event(
         stored,
         inserted,
         previous_visibility,
+        binding_changes,
     })
 }
 
@@ -2079,9 +2095,10 @@ pub async fn soft_delete_channel(
     pool: &PgPool,
     community_id: CommunityId,
     channel_id: Uuid,
+    relay_keys: &nostr::Keys,
 ) -> Result<bool> {
     Ok(
-        soft_delete_channel_capturing_members(pool, community_id, channel_id)
+        soft_delete_channel_capturing_members(pool, community_id, channel_id, relay_keys)
             .await?
             .is_some(),
     )
@@ -2094,6 +2111,8 @@ pub struct DeletedChannel {
     pub channel_type: String,
     /// The pubkeys of its active members, oldest first.
     pub members: Vec<Vec<u8>>,
+    /// Agent bindings suspended because the deleted channel was their group.
+    pub binding_changes: Vec<crate::agent_binding::BindingChange>,
 }
 
 /// [`soft_delete_channel`], also returning who was a member at the deletion's
@@ -2105,6 +2124,7 @@ pub async fn soft_delete_channel_capturing_members(
     pool: &PgPool,
     community_id: CommunityId,
     channel_id: Uuid,
+    relay_keys: &nostr::Keys,
 ) -> Result<Option<DeletedChannel>> {
     let mut tx = crate::begin_community_write_transaction(
         pool,
@@ -2134,6 +2154,8 @@ pub async fn soft_delete_channel_capturing_members(
     .fetch_all(writer.tx.conn())
     .await?;
     soft_delete_on(&mut writer).await?;
+    let binding_changes =
+        change_group_bindings(writer.tx, channel_id, BindingMove::Suspend, relay_keys).await?;
     drop(writer);
     crate::scheduled_send::cancel_schedules_in_transaction(
         &mut tx,
@@ -2146,6 +2168,7 @@ pub async fn soft_delete_channel_capturing_members(
     Ok(Some(DeletedChannel {
         channel_type,
         members,
+        binding_changes,
     }))
 }
 
@@ -2350,6 +2373,7 @@ impl Db {
         event: &nostr::Event,
         edit: ChannelMetadataEdit,
         system_messages: &[nostr::Event],
+        relay_keys: &nostr::Keys,
     ) -> Result<ChannelMetadataWrite> {
         let (community_id, channel_id) = scope.channel_key()?;
         apply_channel_metadata_event(
@@ -2360,6 +2384,7 @@ impl Db {
             event,
             edit,
             system_messages,
+            relay_keys,
         )
         .await
     }
@@ -2607,9 +2632,13 @@ impl Db {
     ///
     /// Scope: [`Scope::Channel`].
     #[datastore_span(name = "soft_delete_channel", system = "postgresql")]
-    pub async fn soft_delete_channel(&self, scope: Scope) -> Result<bool> {
+    pub async fn soft_delete_channel(
+        &self,
+        scope: Scope,
+        relay_keys: &nostr::Keys,
+    ) -> Result<bool> {
         let (community_id, channel_id) = scope.channel_key()?;
-        soft_delete_channel(&self.pool, community_id, channel_id).await
+        soft_delete_channel(&self.pool, community_id, channel_id, relay_keys).await
     }
 
     /// See [`soft_delete_channel_capturing_members`].
@@ -2619,9 +2648,11 @@ impl Db {
     pub async fn soft_delete_channel_capturing_members(
         &self,
         scope: Scope,
+        relay_keys: &nostr::Keys,
     ) -> Result<Option<DeletedChannel>> {
         let (community_id, channel_id) = scope.channel_key()?;
-        soft_delete_channel_capturing_members(&self.pool, community_id, channel_id).await
+        soft_delete_channel_capturing_members(&self.pool, community_id, channel_id, relay_keys)
+            .await
     }
 
     /// Archive ephemeral channels whose TTL deadline has passed.
@@ -3755,7 +3786,13 @@ mod postgres_tests {
         crate::test_support::wait_for_lock_wait(&pool, "join-before-delete").await;
         let delete_pool = crate::test_support::named_pool("delete-after-join").await;
         let delete = tokio::spawn(async move {
-            soft_delete_channel_capturing_members(&delete_pool, community, channel_id).await
+            soft_delete_channel_capturing_members(
+                &delete_pool,
+                community,
+                channel_id,
+                &nostr::Keys::generate(),
+            )
+            .await
         });
         crate::test_support::wait_for_lock_wait(&pool, "delete-after-join").await;
         snapshot.release().await.expect("release membership lock");
@@ -3780,12 +3817,15 @@ mod postgres_tests {
         )
         .await
         .is_err());
-        assert!(
-            soft_delete_channel_capturing_members(&pool, community, channel_id)
-                .await
-                .expect("second delete")
-                .is_none()
-        );
+        assert!(soft_delete_channel_capturing_members(
+            &pool,
+            community,
+            channel_id,
+            &nostr::Keys::generate()
+        )
+        .await
+        .expect("second delete")
+        .is_none());
     }
 
     #[tokio::test]
@@ -3816,10 +3856,15 @@ mod postgres_tests {
                 .expect("capture locked roster");
         let delete_pool = crate::test_support::named_pool("delete-vs-roster").await;
         let channel_id = channel.id;
-        let delete =
-            tokio::spawn(
-                async move { soft_delete_channel(&delete_pool, community, channel_id).await },
-            );
+        let delete = tokio::spawn(async move {
+            soft_delete_channel(
+                &delete_pool,
+                community,
+                channel_id,
+                &nostr::Keys::generate(),
+            )
+            .await
+        });
         crate::test_support::wait_for_lock_wait(&pool, "delete-vs-roster").await;
         assert!(
             !delete.is_finished(),
@@ -3829,7 +3874,7 @@ mod postgres_tests {
         assert!(delete.await.expect("delete task").expect("delete"));
 
         assert!(
-            !soft_delete_channel(&pool, community, channel.id)
+            !soft_delete_channel(&pool, community, channel.id, &nostr::Keys::generate())
                 .await
                 .expect("second delete"),
             "a second delete finds no live channel"

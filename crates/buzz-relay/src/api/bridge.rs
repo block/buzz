@@ -581,6 +581,24 @@ pub(crate) fn verify_nip98_exempt_invite_claim(
     )
 }
 
+/// NIP-FI-exempt NIP-98 verifier for the agent-binding path.
+///
+/// The signer is a pending agent key, which has no community identity yet,
+/// so the path is outside the NIP-FI state machine like an invite claim.
+/// [FI-TRACE-AUTHORITY-EXEMPT]
+pub(crate) fn verify_nip98_exempt_agent_binding(
+    slot: &AccessSlot,
+    headers: &HeaderMap,
+    method: &str,
+    url: &str,
+    body: Option<&[u8]>,
+) -> BridgeAuthResult {
+    verify_bridge_auth_with_options(
+        slot, headers, method, url, body, true, // always NIP-98; no X-Pubkey dev fallback
+        true, // the body must be covered by a payload tag
+    )
+}
+
 /// NIP-FI-exempt NIP-98 verifier for operator-management endpoints.
 ///
 /// Operator endpoints use a separate auth origin and are structurally outside
@@ -12094,7 +12112,8 @@ pub(crate) mod postgres_tests {
                 .expect("local Postgres and Redis");
             // A schema whose `users` table can be taken away after the link,
             // so only the owner-to-agent lookup fails at revoke time. It
-            // carries `communities` so writes pass community write admission,
+            // carries `agent_group_bindings` for the owner write's bound
+            // check, `communities` so writes pass community write admission,
             // and `events` and `event_mentions` for the member list each
             // membership change writes and the superseded list it deletes.
             let db_url = crate::test_support::database_url();
@@ -12102,6 +12121,8 @@ pub(crate) mod postgres_tests {
             sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
                 "CREATE SCHEMA {schema}; \
                  CREATE TABLE {schema}.users (LIKE public.users INCLUDING ALL); \
+                 CREATE TABLE {schema}.agent_group_bindings \
+                     (LIKE public.agent_group_bindings INCLUDING ALL); \
                  CREATE TABLE {schema}.community_bans (LIKE public.community_bans INCLUDING ALL); \
                  CREATE TABLE {schema}.relay_invites (LIKE public.relay_invites INCLUDING ALL); \
                  CREATE TABLE {schema}.relay_members (LIKE public.relay_members INCLUDING ALL); \

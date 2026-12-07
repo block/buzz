@@ -1,0 +1,563 @@
+//! Group ownership of agent keys (NIP-OA): binding rows and the relay-signed
+//! kind:39010 record of each one.
+//!
+//! A binding and a personal owner exclude each other. Both are written under
+//! the community's admission lock, and each writer refuses when the other
+//! already holds the key.
+
+use buzz_core::kind::{KIND_AGENT_OWNERSHIP, KIND_NIP29_GROUP_METADATA};
+use buzz_core::{CommunityId, StoredEvent};
+use chrono::{DateTime, Utc};
+use nostr::{EventBuilder, Kind, Tag, Timestamp};
+use sqlx::{PgPool, Row};
+use uuid::Uuid;
+
+use crate::replaceable::{ParameterizedReplacePrecondition, ParameterizedReplaceStatus};
+use crate::{CommunityTx, DbError, Result};
+
+/// Lifecycle state of a group binding.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BindingState {
+    /// The owning group is live and the agent may act for it.
+    Active,
+    /// The owning group is archived or deleted.
+    Suspended,
+    /// Terminal: the key can never be bound or personally owned again.
+    Retired,
+}
+
+impl BindingState {
+    /// Wire and column value.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Suspended => "suspended",
+            Self::Retired => "retired",
+        }
+    }
+
+    fn parse(value: &str) -> Result<Self> {
+        match value {
+            "active" => Ok(Self::Active),
+            "suspended" => Ok(Self::Suspended),
+            "retired" => Ok(Self::Retired),
+            other => Err(DbError::InvalidData(format!(
+                "unknown agent binding state {other:?}"
+            ))),
+        }
+    }
+}
+
+/// How a group's archive, restore or delete moves its bindings.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum BindingMove {
+    /// Archived or deleted: active bindings become suspended.
+    Suspend,
+    /// Restored: suspended bindings become active.
+    Restore,
+}
+
+impl BindingMove {
+    /// The move for archiving (`true`) or restoring (`false`) a group.
+    pub(crate) fn archive(archived: bool) -> Self {
+        if archived {
+            Self::Suspend
+        } else {
+            Self::Restore
+        }
+    }
+
+    fn states(self) -> (BindingState, BindingState) {
+        match self {
+            Self::Suspend => (BindingState::Active, BindingState::Suspended),
+            Self::Restore => (BindingState::Suspended, BindingState::Active),
+        }
+    }
+}
+
+/// One agent key's group binding.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AgentGroupBinding {
+    /// The bound agent key.
+    pub agent_pubkey: Vec<u8>,
+    /// The owning group.
+    pub group_channel_id: Uuid,
+    /// Current lifecycle state.
+    pub state: BindingState,
+    /// Stable id, assigned once per agent key.
+    pub binding_id: Uuid,
+    /// Incremented on every state change.
+    pub rev: i32,
+    /// The group member who requested the binding (audit only).
+    pub creator_pubkey: Vec<u8>,
+    /// Id of the kind:24246 request that created the binding.
+    pub request_event_id: Vec<u8>,
+    /// Opaque caller reference from the request's `ref` tag.
+    pub reference: Option<String>,
+}
+
+/// A verified kind:24246 bind request.
+#[derive(Clone, Copy, Debug)]
+pub struct BindRequest<'a> {
+    /// The agent key, proven by the caller's NIP-98 signature.
+    pub agent_pubkey: &'a [u8],
+    /// The group named in the request's `a` tag.
+    pub group_channel_id: Uuid,
+    /// The request's signer.
+    pub creator_pubkey: &'a [u8],
+    /// The request's event id.
+    pub request_event_id: &'a [u8],
+    /// The request's optional `ref` tag.
+    pub reference: Option<&'a str>,
+}
+
+/// Why the relay refused a bind request.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BindRefusal {
+    /// The creator is not a current owner, admin or member of the group.
+    NotGroupMember,
+    /// The group is missing, deleted, archived or not a group.
+    GroupUnavailable,
+    /// The key already has an owner, a membership, a restriction or an archive.
+    AgentKeyNotFresh,
+    /// The key is bound to another group.
+    BindingConflict,
+    /// The key's binding is retired.
+    BindingRetired,
+}
+
+impl BindRefusal {
+    /// Stable error code for the HTTP response.
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::NotGroupMember => "not_group_member",
+            Self::GroupUnavailable => "group_unavailable",
+            Self::AgentKeyNotFresh => "agent_key_not_fresh",
+            Self::BindingConflict => "binding_conflict",
+            Self::BindingRetired => "binding_retired",
+        }
+    }
+}
+
+/// Result of a bind request.
+#[derive(Clone, Debug)]
+pub enum BindOutcome {
+    /// The key is bound to the requested group.
+    Bound {
+        /// The binding row.
+        binding: AgentGroupBinding,
+        /// The live kind:39010 record of it.
+        receipt: Box<StoredEvent>,
+        /// False when an earlier request already made this binding.
+        created: bool,
+    },
+    /// The request was refused and nothing was written.
+    Refused(BindRefusal),
+}
+
+/// A binding whose state a group lifecycle change moved, with its new record.
+#[derive(Clone, Debug)]
+pub struct BindingChange {
+    /// The binding after the change.
+    pub binding: AgentGroupBinding,
+    /// The kind:39010 record written for it.
+    pub receipt: StoredEvent,
+}
+
+/// Bind `request.agent_pubkey` to `request.group_channel_id`.
+///
+/// Lock order: admission, then the group's membership lock (shared), then the
+/// group row `FOR SHARE`, then the binding row. The admission lock orders it
+/// against every personal-owner writer, the membership lock against role
+/// changes, and the row lock against archive and delete.
+pub async fn bind_agent_to_group(
+    pool: &PgPool,
+    community: CommunityId,
+    request: BindRequest<'_>,
+    relay_keys: &nostr::Keys,
+) -> Result<BindOutcome> {
+    let mut tx = crate::begin_community_write_transaction(
+        pool,
+        community,
+        crate::observability::WriterOperation::Authorization,
+    )
+    .await?;
+    crate::relay_invite::lock_admission(tx.conn(), community).await?;
+    crate::channel_members::acquire_channel_membership_lock_shared(
+        tx.conn(),
+        community,
+        request.group_channel_id,
+    )
+    .await?;
+    if let Some(refusal) = check_group_and_creator(&mut tx, &request).await? {
+        return Ok(BindOutcome::Refused(refusal));
+    }
+    if let Some(existing) = lock_binding(&mut tx, request.agent_pubkey).await? {
+        return existing_binding_outcome(tx, existing, &request, relay_keys).await;
+    }
+    if !agent_key_is_fresh(&mut tx, request.agent_pubkey).await? {
+        return Ok(BindOutcome::Refused(BindRefusal::AgentKeyNotFresh));
+    }
+    let binding = insert_binding(&mut tx, &request).await?;
+    let receipt = write_receipt(&mut tx, &binding, relay_keys).await?;
+    tx.commit().await?;
+    Ok(BindOutcome::Bound {
+        binding,
+        receipt: Box::new(receipt),
+        created: true,
+    })
+}
+
+async fn check_group_and_creator(
+    tx: &mut CommunityTx,
+    request: &BindRequest<'_>,
+) -> Result<Option<BindRefusal>> {
+    let community = tx.community();
+    let live_group: Option<bool> = sqlx::query_scalar(
+        "SELECT channel_type = 'group' AND archived_at IS NULL FROM channels \
+         WHERE community_id = $1 AND id = $2 AND deleted_at IS NULL FOR SHARE",
+    )
+    .bind(community.as_uuid())
+    .bind(request.group_channel_id)
+    .fetch_optional(tx.conn())
+    .await?;
+    if live_group != Some(true) {
+        return Ok(Some(BindRefusal::GroupUnavailable));
+    }
+    let creator_qualifies: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM channel_members \
+         WHERE community_id = $1 AND channel_id = $2 AND pubkey = $3 \
+           AND removed_at IS NULL AND role IN ('owner', 'admin', 'member'))",
+    )
+    .bind(community.as_uuid())
+    .bind(request.group_channel_id)
+    .bind(request.creator_pubkey)
+    .fetch_one(tx.conn())
+    .await?;
+    Ok((!creator_qualifies).then_some(BindRefusal::NotGroupMember))
+}
+
+async fn existing_binding_outcome(
+    mut tx: CommunityTx,
+    existing: AgentGroupBinding,
+    request: &BindRequest<'_>,
+    relay_keys: &nostr::Keys,
+) -> Result<BindOutcome> {
+    let refusal = match existing.state {
+        BindingState::Retired => Some(BindRefusal::BindingRetired),
+        _ if existing.group_channel_id != request.group_channel_id => {
+            Some(BindRefusal::BindingConflict)
+        }
+        BindingState::Suspended => Some(BindRefusal::GroupUnavailable),
+        BindingState::Active => None,
+    };
+    if let Some(refusal) = refusal {
+        return Ok(BindOutcome::Refused(refusal));
+    }
+    let receipt = match live_receipt(&mut tx, relay_keys, &existing.agent_pubkey).await? {
+        Some(receipt) => receipt,
+        None => write_receipt(&mut tx, &existing, relay_keys).await?,
+    };
+    tx.commit().await?;
+    Ok(BindOutcome::Bound {
+        binding: existing,
+        receipt: Box::new(receipt),
+        created: false,
+    })
+}
+
+/// Whether nothing in the community has claimed the key yet: no personal
+/// owner, relay or channel membership, active restriction, or archive.
+async fn agent_key_is_fresh(tx: &mut CommunityTx, agent_pubkey: &[u8]) -> Result<bool> {
+    let community = tx.community();
+    let agent_hex = hex::encode(agent_pubkey);
+    let claimed: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM users \
+             WHERE community_id = $1 AND pubkey = $2 AND agent_owner_pubkey IS NOT NULL) \
+         OR EXISTS (SELECT 1 FROM relay_members WHERE community_id = $1 AND pubkey = $3) \
+         OR EXISTS (SELECT 1 FROM channel_members WHERE community_id = $1 AND pubkey = $2) \
+         OR EXISTS (SELECT 1 FROM archived_identities WHERE community_id = $1 AND pubkey = $3)",
+    )
+    .bind(community.as_uuid())
+    .bind(agent_pubkey)
+    .bind(&agent_hex)
+    .fetch_one(tx.conn())
+    .await?;
+    if claimed {
+        return Ok(false);
+    }
+    Ok(!crate::relay_invite::principal_restricted(tx.conn(), community, &agent_hex).await?)
+}
+
+const BINDING_COLUMNS: &str = "agent_pubkey, group_channel_id, state, binding_id, rev, \
+     creator_pubkey, request_event_id, ref";
+
+fn row_to_binding(row: &sqlx::postgres::PgRow) -> Result<AgentGroupBinding> {
+    Ok(AgentGroupBinding {
+        agent_pubkey: row.try_get("agent_pubkey")?,
+        group_channel_id: row.try_get("group_channel_id")?,
+        state: BindingState::parse(row.try_get("state")?)?,
+        binding_id: row.try_get("binding_id")?,
+        rev: row.try_get("rev")?,
+        creator_pubkey: row.try_get("creator_pubkey")?,
+        request_event_id: row.try_get("request_event_id")?,
+        reference: row.try_get("ref")?,
+    })
+}
+
+async fn lock_binding(
+    tx: &mut CommunityTx,
+    agent_pubkey: &[u8],
+) -> Result<Option<AgentGroupBinding>> {
+    let community = tx.community();
+    // scope-lint: manual: WHERE community_id = $1; BINDING_COLUMNS is a column list
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT {BINDING_COLUMNS} FROM agent_group_bindings \
+         WHERE community_id = $1 AND agent_pubkey = $2 FOR UPDATE"
+    )))
+    .bind(community.as_uuid())
+    .bind(agent_pubkey)
+    .fetch_optional(tx.conn())
+    .await?;
+    row.as_ref().map(row_to_binding).transpose()
+}
+
+async fn insert_binding(
+    tx: &mut CommunityTx,
+    request: &BindRequest<'_>,
+) -> Result<AgentGroupBinding> {
+    let community = tx.community();
+    sqlx::query("INSERT INTO users (community_id, pubkey) VALUES ($1, $2) ON CONFLICT DO NOTHING")
+        .bind(community.as_uuid())
+        .bind(request.agent_pubkey)
+        .execute(tx.conn())
+        .await?;
+    // scope-lint: manual: inserts community_id = $1; BINDING_COLUMNS is a column list
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO agent_group_bindings \
+         (community_id, agent_pubkey, group_channel_id, state, creator_pubkey, request_event_id, ref) \
+         VALUES ($1, $2, $3, 'active', $4, $5, $6) RETURNING {BINDING_COLUMNS}"
+    )))
+    .bind(community.as_uuid())
+    .bind(request.agent_pubkey)
+    .bind(request.group_channel_id)
+    .bind(request.creator_pubkey)
+    .bind(request.request_event_id)
+    .bind(request.reference)
+    .fetch_one(tx.conn())
+    .await?;
+    row_to_binding(&row)
+}
+
+/// Whether the key has a group binding in any state. Personal-owner writers
+/// call it under the admission lock.
+pub(crate) async fn is_bound(
+    conn: &mut sqlx::PgConnection,
+    community: CommunityId,
+    agent_pubkey: &[u8],
+) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM agent_group_bindings \
+         WHERE community_id = $1 AND agent_pubkey = $2)",
+    )
+    .bind(community.as_uuid())
+    .bind(agent_pubkey)
+    .fetch_one(&mut *conn)
+    .await?)
+}
+
+/// The subset of `pubkeys` that has a group binding in any state, read on
+/// the primary like the owner lookup it accompanies.
+pub async fn bound_pubkeys(
+    pool: &PgPool,
+    community: CommunityId,
+    pubkeys: &[Vec<u8>],
+) -> Result<Vec<Vec<u8>>> {
+    if pubkeys.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut connection = crate::observability::acquire_writer(
+        pool,
+        crate::observability::WriterOperation::Authorization,
+    )
+    .await?;
+    Ok(sqlx::query_scalar(
+        "SELECT agent_pubkey FROM agent_group_bindings \
+         WHERE community_id = $1 AND agent_pubkey = ANY($2)",
+    )
+    .bind(community.as_uuid())
+    .bind(pubkeys)
+    .fetch_all(&mut *connection)
+    .await?)
+}
+
+/// Apply `change` to every binding of `group_channel_id`, and write each
+/// changed one's new kind:39010 in the caller's transaction. A channel that is
+/// not a group has no bindings, so nothing changes.
+///
+/// Channel archive, restore and delete call it after locking the channel row,
+/// so the change commits or rolls back with the channel's.
+pub(crate) async fn change_group_bindings(
+    tx: &mut CommunityTx,
+    group_channel_id: Uuid,
+    change: BindingMove,
+    relay_keys: &nostr::Keys,
+) -> Result<Vec<BindingChange>> {
+    let community = tx.community();
+    let (from, to) = change.states();
+    // scope-lint: manual: WHERE community_id = $1; BINDING_COLUMNS is a column list
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "UPDATE agent_group_bindings SET state = $4, rev = rev + 1, updated_at = now() \
+         WHERE community_id = $1 AND group_channel_id = $2 AND state = $3 \
+         RETURNING {BINDING_COLUMNS}"
+    )))
+    .bind(community.as_uuid())
+    .bind(group_channel_id)
+    .bind(from.as_str())
+    .bind(to.as_str())
+    .fetch_all(tx.conn())
+    .await?;
+    let mut changes = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let binding = row_to_binding(row)?;
+        let receipt = write_receipt(tx, &binding, relay_keys).await?;
+        changes.push(BindingChange { binding, receipt });
+    }
+    Ok(changes)
+}
+
+/// The `a` coordinate of a group's relay-signed kind:39000 metadata.
+pub fn group_address(relay_pubkey: &nostr::PublicKey, group_channel_id: Uuid) -> String {
+    format!(
+        "{KIND_NIP29_GROUP_METADATA}:{}:{group_channel_id}",
+        relay_pubkey.to_hex()
+    )
+}
+
+async fn live_receipt(
+    tx: &mut CommunityTx,
+    relay_keys: &nostr::Keys,
+    agent_pubkey: &[u8],
+) -> Result<Option<StoredEvent>> {
+    let community = tx.community();
+    let row = sqlx::query(
+        "SELECT id, pubkey, created_at, kind, tags, content, sig, received_at, channel_id \
+         FROM events WHERE community_id = $1 AND kind = $2 AND pubkey = $3 AND d_tag = $4 \
+           AND deleted_at IS NULL \
+         ORDER BY created_at DESC, id ASC LIMIT 1",
+    )
+    .bind(community.as_uuid())
+    .bind(KIND_AGENT_OWNERSHIP as i32)
+    .bind(relay_keys.public_key().to_bytes().as_slice())
+    .bind(hex::encode(agent_pubkey))
+    .fetch_optional(tx.conn())
+    .await?;
+    match row {
+        Some(row) => crate::event::row_to_stored_event(row),
+        None => Ok(None),
+    }
+}
+
+/// Sign and store the binding's kind:39010, replacing the live one.
+/// `created_at` is at least one second past every earlier record for the key,
+/// so each state change replaces the last even within one second.
+async fn write_receipt(
+    tx: &mut CommunityTx,
+    binding: &AgentGroupBinding,
+    relay_keys: &nostr::Keys,
+) -> Result<StoredEvent> {
+    let community = tx.community();
+    let agent_hex = hex::encode(&binding.agent_pubkey);
+    let newest: Option<DateTime<Utc>> = sqlx::query_scalar(
+        "SELECT max(created_at) FROM events \
+         WHERE community_id = $1 AND kind = $2 AND pubkey = $3 AND d_tag = $4",
+    )
+    .bind(community.as_uuid())
+    .bind(KIND_AGENT_OWNERSHIP as i32)
+    .bind(relay_keys.public_key().to_bytes().as_slice())
+    .bind(&agent_hex)
+    .fetch_one(tx.conn())
+    .await?;
+    let now = Timestamp::now().as_secs();
+    let created_at = newest
+        .map(|newest| (newest.timestamp() as u64 + 1).max(now))
+        .unwrap_or(now);
+    let event = EventBuilder::new(Kind::Custom(KIND_AGENT_OWNERSHIP as u16), "")
+        .tags(receipt_tags(binding, &agent_hex, relay_keys)?)
+        .custom_created_at(Timestamp::from(created_at))
+        .sign_with_keys(relay_keys)
+        .map_err(|e| DbError::InvalidData(format!("failed to sign kind:39010: {e}")))?;
+    let written = crate::replaceable::replace_parameterized_event_in_transaction_impl(
+        tx,
+        &event,
+        &agent_hex,
+        None,
+        ParameterizedReplacePrecondition::Unconditional,
+    )
+    .await?;
+    if written.status != ParameterizedReplaceStatus::Inserted {
+        return Err(DbError::InvalidData(format!(
+            "kind:39010 for {agent_hex} was not stored: {:?}",
+            written.status
+        )));
+    }
+    Ok(written.event)
+}
+
+fn receipt_tags(
+    binding: &AgentGroupBinding,
+    agent_hex: &str,
+    relay_keys: &nostr::Keys,
+) -> Result<Vec<Tag>> {
+    let address = group_address(&relay_keys.public_key(), binding.group_channel_id);
+    let rev = binding.rev.to_string();
+    let binding_id = binding.binding_id.to_string();
+    let creator = hex::encode(&binding.creator_pubkey);
+    let request = hex::encode(&binding.request_event_id);
+    [
+        vec!["d", agent_hex],
+        vec!["p", agent_hex],
+        vec!["owner", "group"],
+        vec!["a", address.as_str()],
+        vec!["state", binding.state.as_str()],
+        vec!["binding", binding_id.as_str()],
+        vec!["rev", rev.as_str()],
+        vec!["creator", creator.as_str()],
+        vec!["e", request.as_str()],
+        vec!["-"],
+    ]
+    .into_iter()
+    .map(|parts| {
+        Tag::parse(parts)
+            .map_err(|e| DbError::InvalidData(format!("failed to build kind:39010 tag: {e}")))
+    })
+    .collect()
+}
+
+impl crate::Db {
+    /// Bind an agent key to a group under the admission lock and return the
+    /// binding with its relay-signed kind:39010.
+    ///
+    /// Scope: [`crate::Scope::Home`].
+    #[buzz_datastore_tracing::datastore_span(name = "bind_agent_to_group", system = "postgresql")]
+    pub async fn bind_agent_to_group(
+        &self,
+        scope: crate::Scope,
+        request: BindRequest<'_>,
+        relay_keys: &nostr::Keys,
+    ) -> Result<BindOutcome> {
+        bind_agent_to_group(&self.pool, scope.home_key()?, request, relay_keys).await
+    }
+
+    /// The subset of `pubkeys` that a group owns, in any binding state.
+    ///
+    /// Scope: [`crate::Scope::Home`].
+    #[buzz_datastore_tracing::datastore_span(name = "bound_agent_pubkeys", system = "postgresql")]
+    pub async fn bound_agent_pubkeys(
+        &self,
+        scope: crate::Scope,
+        pubkeys: &[Vec<u8>],
+    ) -> Result<Vec<Vec<u8>>> {
+        bound_pubkeys(&self.pool, scope.home_key()?, pubkeys).await
+    }
+}

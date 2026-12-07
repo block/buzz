@@ -330,11 +330,14 @@ async fn incremental_resets_when_a_move_source_loses_access() {
         .unwrap();
         assert_eq!(heads, 0);
         if delete_channel {
-            assert!(
-                buzz_db::channel::soft_delete_channel(&f.pool, f.community, f.home)
-                    .await
-                    .unwrap()
-            );
+            assert!(buzz_db::channel::soft_delete_channel(
+                &f.pool,
+                f.community,
+                f.home,
+                &nostr::Keys::generate()
+            )
+            .await
+            .unwrap());
         } else {
             buzz_db::channel::update_channel(
                 &f.pool,

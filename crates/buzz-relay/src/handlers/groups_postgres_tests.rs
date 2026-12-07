@@ -15,8 +15,8 @@ use super::group_state_postgres_tests::{
     metadata_event_id, req_event_ids, state, try_make_group,
 };
 use super::groups::{
-    GROUP_ADMIN_ADDS_REQUIRED, GROUP_CREATION_OFF, GROUP_MUST_BE_LISTED, GROUP_MUST_BE_OPEN,
-    GROUP_NEVER_EXPIRES, GROUP_PEOPLE_ONLY, GROUP_TAKES_NO_POSTS,
+    GROUP_ADMIN_ADDS_REQUIRED, GROUP_AGENT_GUEST_ONLY, GROUP_CREATION_OFF, GROUP_MUST_BE_LISTED,
+    GROUP_MUST_BE_OPEN, GROUP_NEVER_EXPIRES, GROUP_PEOPLE_ONLY, GROUP_TAKES_NO_POSTS,
 };
 use crate::handlers::ingest::ingest_event;
 use crate::state::AppState;
@@ -260,7 +260,7 @@ async fn a_group_holds_only_people_added_by_its_admins() {
             &[&["h", &h], &["p", &agent_hex]],
         )
         .await,
-        GROUP_PEOPLE_ONLY,
+        GROUP_AGENT_GUEST_ONLY,
     );
     let other_hex = other.public_key().to_hex();
     refused_with(
@@ -338,6 +338,80 @@ async fn a_group_holds_only_people_added_by_its_admins() {
             "{members:?}"
         );
     }
+}
+
+/// A key bound to a group is an agent: it may be put in a group only as a
+/// guest, and no group create may name it as creator or member.
+/// Mutation: drop the `bound_agent_pubkeys` read from the kind:9000 put or
+/// from `require_people` → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_bound_key_may_be_in_a_group_only_as_a_guest() {
+    let state = state().await;
+    let tenant = community(&state, "groups-bound-agent").await;
+    let (owner, agent) = (Keys::generate(), Keys::generate());
+    let group = make_group(&state, &tenant, &owner, &[]).await;
+    let outcome = state
+        .db
+        .bind_agent_to_group(
+            buzz_db::Scope::Home(tenant.community()),
+            buzz_db::agent_binding::BindRequest {
+                agent_pubkey: &agent.public_key().to_bytes(),
+                group_channel_id: group,
+                creator_pubkey: &owner.public_key().to_bytes(),
+                request_event_id: &[7; 32],
+                reference: None,
+            },
+            &state.relay_keypair,
+        )
+        .await
+        .expect("bind");
+    assert!(matches!(
+        outcome,
+        buzz_db::agent_binding::BindOutcome::Bound { .. }
+    ));
+    let (h, agent_hex) = (group.to_string(), agent.public_key().to_hex());
+
+    for role in ["member", "admin"] {
+        refused_with(
+            try_publish(
+                &state,
+                &tenant,
+                &owner,
+                9000,
+                &[&["h", &h], &["p", &agent_hex, role]],
+            )
+            .await,
+            GROUP_AGENT_GUEST_ONLY,
+        );
+    }
+    try_publish(
+        &state,
+        &tenant,
+        &owner,
+        9000,
+        &[&["h", &h], &["p", &agent_hex, "guest"]],
+    )
+    .await
+    .expect("owner adds the agent as a guest");
+    let roster = group_state_tags(&state, &tenant, group, 39002).await;
+    assert!(
+        roster
+            .iter()
+            .any(|tag| tag[0] == "p" && tag[1] == agent_hex),
+        "{roster:?}"
+    );
+
+    refused_with(
+        try_create_group(&state, &tenant, &agent, &[]).await.1,
+        GROUP_PEOPLE_ONLY,
+    );
+    refused_with(
+        try_create_group(&state, &tenant, &owner, &[&["p", &agent_hex]])
+            .await
+            .1,
+        GROUP_PEOPLE_ONLY,
+    );
 }
 
 /// Anyone in the community reads a group by naming it or with
