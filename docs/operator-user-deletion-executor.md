@@ -384,7 +384,16 @@ own uploads are global targets; an agent's uploads are targets only in communiti
 where that human currently owns it. A missing profile or a different owner in
 another community does not authorize cleanup there. Ownership rows must remain
 until media and other dependent handlers finish.
-Candidate hashes come from `media_uploaders`, `media_uploaded` audit entries,
+
+Preview and deletion discover candidates from the relay's `media_uploaders`
+and `media_uploaded` audit records. For each candidate the worker checks
+historical storage claims to protect shared files. An empty result means
+the relay has no known uploads for the target. If tracking or backfill is
+incomplete, an empty result cannot establish that the user never uploaded.
+Set `BUZZ_MEDIA_FULL_S3_SCAN=true` to also discover candidates from historical
+S3 upload records. This bucket-wide scan defaults to false.
+
+With historical S3 discovery, candidate hashes come from `media_uploaders`, `media_uploaded` audit entries,
 and storage upload claims. A bounded database query combines candidate discovery
 with outside-uploader classification. Storage-only candidates receive the same
 hash-restricted database check in batches. Current membership is not a safe
@@ -396,7 +405,7 @@ file, including the same agent's uploads in an unowned community. No per-file
 owner-list query is made. The report retains its deduplicated `target_pubkeys`;
 community ownership is used internally for every media decision.
 
-Storage discovery scans `_uploads/` for target claims, then reads candidate
+Historical S3 discovery scans `_uploads/` for target claims, then reads candidate
 claims in a second `_uploads/` listing to protect outside claims encountered
 before a target claim. Blob and thumbnail versions are listed by `{hash}.`
 prefix, never by an empty bucket prefix. A separate `_meta/` listing covers
