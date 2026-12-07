@@ -35,6 +35,8 @@ mod event_hydration;
 pub mod git_visibility;
 /// Per-community NIP-FI issuer bindings.
 pub mod nip_fi_binding;
+/// Operator-global NIP-FI command replay seen-set and durable disconnect store.
+pub mod nip_fi_disconnect;
 /// Recent-first passes for newest-first `events` page reads.
 pub(crate) mod recent_pass;
 /// In-transaction parent checks for channel, user and relay-member references.

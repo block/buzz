@@ -204,15 +204,18 @@ pub mod relay_members {
     /// assertion; when present it is the only owner considered.
     pub async fn check_relay_membership(
         state: &AppState,
-        community: CommunityId,
+        tenant: &TenantContext,
         pubkey_bytes: &[u8],
         auth_tag_header: Option<&str>,
         signed_auth_created_at: Option<u64>,
         token_owner: Option<nostr::PublicKey>,
     ) -> Result<MembershipDecision, String> {
+        if !crate::members_only::for_tenant(state, tenant).await? {
+            return Ok(MembershipDecision::OpenRelay);
+        }
         check_membership(
             state,
-            community,
+            tenant.community(),
             pubkey_bytes,
             auth_tag_header,
             signed_auth_created_at,
@@ -233,6 +236,9 @@ pub mod relay_members {
         signed_auth_created_at: Option<u64>,
         token_owner: Option<nostr::PublicKey>,
     ) -> Result<MembershipDecision, String> {
+        if !crate::members_only::authoritative(state, community).await? {
+            return Ok(MembershipDecision::OpenRelay);
+        }
         check_membership(
             state,
             community,
@@ -273,10 +279,6 @@ pub mod relay_members {
         token_owner: Option<nostr::PublicKey>,
         writer: bool,
     ) -> Result<MembershipDecision, String> {
-        if !state.config.require_relay_membership {
-            return Ok(MembershipDecision::OpenRelay);
-        }
-
         let pubkey_hex = hex::encode(pubkey_bytes);
         let is_member = read_membership(state, community, &pubkey_hex, writer)
             .await
@@ -415,7 +417,7 @@ pub mod relay_members {
         let community = tenant.community();
         let owner = match check_relay_membership(
             state,
-            community,
+            tenant,
             pubkey_bytes,
             auth_tag_header,
             signed_auth_created_at,

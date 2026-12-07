@@ -287,7 +287,10 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
-      - uses: cashapp/activate-hermit@cea9af7913204a965fd488637a8d1811bba2e616 # v1
+      # cashapp/activate-hermit's step, inlined: it nests an unpinned actions/cache.
+      - name: Activate Hermit
+        shell: bash
+        run: ./bin/hermit env --raw >> "$GITHUB_ENV"
       # pgschema has no --version; --help exits 0 once Hermit has fetched it.
       - name: Fetch Hermit tools
         run: scripts/ci-hermit-retry.sh ./bin/pgschema --help
@@ -622,14 +625,6 @@ jobs:
             --archive-file target/ci/backend-integration-tests.tar.zst \
             -E 'package(buzz-relay) and (test(/^rejection::/) or test(/^admission::/))' \
             --run-ignored all
-      - name: NIP-FI cross-pod command replay regressions
-        env:
-          BUZZ_TEST_REDIS_URL: redis://localhost:6379
-        run: |
-          cargo nextest run \
-            --archive-file target/ci/backend-integration-tests.tar.zst \
-            -E 'package(buzz-relay) and test(/^api::nip_fi::route_integration_tests::external_infra_redis::/)' \
-            --run-ignored ignored-only
       - name: Mesh ready-registry index regressions
         env:
           BUZZ_TEST_REDIS_URL: redis://localhost:6379

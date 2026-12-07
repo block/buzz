@@ -108,9 +108,9 @@ pub use store::{
     audit_log, channel, channel_members, community, community_auth, deletion, dm, entity_deletion,
     event, feed, git_evidence, git_grants, git_land, git_receipts, git_repo, git_visibility,
     governance, group_discovery, leader_lock, media, membership_snapshot, moderation,
-    nip_fi_binding, operator_listener, partition, personal_read, pins, product_feedback, push,
-    reaction, read_state, relay_admin_actions, relay_invite, relay_members, relay_operators,
-    reminder, replaceable, search, search_backfill, search_index, search_outbox,
+    nip_fi_binding, nip_fi_disconnect, operator_listener, partition, personal_read, pins,
+    product_feedback, push, reaction, read_state, relay_admin_actions, relay_invite, relay_members,
+    relay_operators, reminder, replaceable, search, search_backfill, search_index, search_outbox,
     storage_accounting, thread, thread_window, user, user_deletion, user_deletion_fences, workflow,
 };
 
@@ -128,6 +128,9 @@ pub use event::{ChannelHeadPrecondition, ChannelHeadWriteStatus, DeletionTarget}
 pub use event::{EventQuery, DEFAULT_MAX_PAGE_LIMIT};
 pub use leader_lock::SessionLeader;
 pub use nip_fi_binding::{NipFiBindingRecord, NipFiUnbind, RowCapExceeded};
+pub use nip_fi_disconnect::{
+    NipFiClaimOutcome, NipFiCommandClaim, NipFiDisconnectMode, StoredNipFiDeny,
+};
 pub use reaction::ReactionEventInsertOutcome;
 pub use reminder::DueReminder;
 pub use search::SearchStore;

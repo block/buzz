@@ -1460,13 +1460,13 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     }
 
     // NIP-FI deny restoration + cross-pod consumer.  One task owns both: it
-    // keeps admission closed until the deny map is restored from Redis for
+    // keeps admission closed until the deny map is restored from Postgres for
     // the current subscription, applies remote deny entries (same max(until)
     // rule, closing matching sessions), and restores again after any lost
     // subscription or lag.  See `run_nip_fi_disconnect_consumer`.
     {
         let sources = buzz_relay::api::nip_fi::restore_sources(
-            state.redis_pool.clone(),
+            state.db.clone(),
             state.config.nip_fi.mode,
             state.config.nip_fi.accept_shadow_disconnects,
         );
@@ -1475,6 +1475,13 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
             nip_fi_disconnect_rx,
             nip_fi_subscription,
             sources,
+        ));
+    }
+
+    if state.config.nip_fi.mode.evaluates() {
+        tokio::spawn(buzz_relay::nip_fi_store::run_nip_fi_store_pruner(
+            state.db.clone(),
+            jwks_refresh_cancel.child_token(),
         ));
     }
 

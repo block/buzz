@@ -24,6 +24,7 @@
 
 mod communities;
 mod deletions;
+mod membership_policy;
 mod nip_fi;
 mod nip_fi_policy;
 mod search_index;
@@ -134,6 +135,8 @@ enum Command {
     },
     /// Change or inspect a community stored NIP-FI requirement.
     NipFiPolicy(nip_fi_policy::Args),
+    /// Open or close a community to non-members, or inspect it.
+    MembershipPolicy(membership_policy::Args),
     /// Durable CLI-only whole-community deletion control plane.
     Deletions {
         #[command(subcommand)]
@@ -256,6 +259,9 @@ async fn run(cli: Cli) -> Result<i32> {
         Command::NipFi { command } => nip_fi::run(command).await,
         // Retain transport/file causes for this operator command without changing
         // the diagnostics of other admin commands. Key parse errors are redacted.
+        Command::MembershipPolicy(args) => membership_policy::run(args)
+            .await
+            .map_err(|e| anyhow::anyhow!("{e:#}")),
         Command::NipFiPolicy(args) => nip_fi_policy::run(args)
             .await
             .map_err(|e| anyhow::anyhow!("{e:#}")),
@@ -405,6 +411,7 @@ fn storage_config_from_env() -> Result<MediaConfig> {
         max_image_bytes: 1,
         max_gif_bytes: 1,
         max_video_bytes: 1,
+        max_video_duration_secs: 1800,
         max_file_bytes: 1,
         public_base_url: "http://storage-snapshot.invalid/media".to_string(),
         upload_records_enabled: false,

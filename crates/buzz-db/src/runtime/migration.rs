@@ -51,8 +51,8 @@ pub(crate) async fn run_migrations_through(pool: &PgPool, target: i64) -> Result
 /// the historical fence objects. These fixtures never migrate further.
 #[cfg(test)]
 pub(crate) async fn add_catalog_schema_after_fence_retirement(pool: &PgPool) -> Result<()> {
-    // Tenant tables (0106, 0107, 0116) and upload lease attribution (0111).
-    for version in [106, 107, 111, 116] {
+    // Tenant tables (0106, 0107, 0118) and upload lease attribution (0111).
+    for version in [106, 107, 111, 118] {
         let migration = MIGRATOR
             .iter()
             .find(|migration| migration.version == version)
@@ -1588,6 +1588,8 @@ mod postgres_tests {
             "search_outbox",
             "search_backfill",
             "search_index_generations",
+            "nip_fi_command_replays",
+            "nip_fi_disconnects",
         ] {
             assert_eq!(
                 columns(&desired, table).await,
@@ -2786,15 +2788,15 @@ mod postgres_tests {
 
     #[tokio::test]
     #[ignore = "requires Postgres"]
-    async fn migration_0114_verifies_a_prebuilt_governance_head_index() {
+    async fn migration_0116_verifies_a_prebuilt_governance_head_index() {
         let pool = connect_test_pool().await;
         reset_public_schema(&pool).await;
-        run_migrations_through(&pool, 113).await.unwrap();
+        run_migrations_through(&pool, 115).await.unwrap();
         sqlx::query("CREATE INDEX idx_audit_governance_head ON audit_log (created_at)")
             .execute(&pool)
             .await
             .unwrap();
-        let error = run_migrations_through(&pool, 114).await.unwrap_err();
+        let error = run_migrations_through(&pool, 116).await.unwrap_err();
         assert!(
             error
                 .to_string()
@@ -2811,9 +2813,9 @@ mod postgres_tests {
         .execute(&pool)
         .await
         .unwrap();
-        run_migrations_through(&pool, 114)
+        run_migrations_through(&pool, 116)
             .await
-            .expect("0114 applies over a verified prebuild");
+            .expect("0116 applies over a verified prebuild");
     }
 
     /// Verify migration 0044 applies cleanly against a DB that has rows in
