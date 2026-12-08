@@ -22,6 +22,13 @@ ulid = "1"
 uuid = { workspace = true }
 axum = { workspace = true }
 s3 = { version = "0.37", package = "rust-s3", default-features = false, features = ["tokio-rustls-tls", "fail-on-err", "tags"] }
+# rust-s3's `tokio-rustls-tls` feature selects reqwest 0.12's `rustls-tls`, which trusts only the compiled-in
+# webpki roots: the S3 client then ignores the system trust store and SSL_CERT_FILE, so an S3-compatible endpoint
+# behind a private CA cannot be verified. This dependency exists only to enable native roots on that same reqwest
+# (Cargo feature unification), so the S3 client loads them in addition to the bundled roots, as the workspace's
+# reqwest 0.13 clients already do via the platform verifier. Every S3 user in the workspace depends on this crate.
+# If rust-s3 moves off reqwest 0.12, this must move with it.
+reqwest-s3-roots = { package = "reqwest", version = "0.12", default-features = false, features = ["rustls-tls-native-roots"] }
 infer = "0.19"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
 blurhash = "0.2"
