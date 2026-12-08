@@ -455,14 +455,16 @@ PagerDuty integrations use `"provider":"pagerduty"`. Sign the body with
 
 Internal services use `"provider":"internal"`. Send `X-Internal-Signature: v1=<hex HMAC-SHA256>`,
 computed over the exact request body with the integration's secret. During rotation,
-the header can carry up to eight comma-separated `v1=<hex>` signatures. This
-example identifies delivery `build-42` with event type `build.completed`.
+the header can carry up to eight comma-separated `v1=<hex>` signatures.
+
+The only required JSON field is a top-level string `event_id`. Reuse it when retrying
+a delivery. Other fields are available to subscription filters and message expressions
+under `payload`, for example `payload.result`. The gateway sets `event.type` to
+`webhook` for all internal deliveries.
 
 ```json
-{"event_id":"build-42","event":{"event_type":"build.completed","data":{"result":"passed"}}}
+{"event_id":"build-42","result":"passed"}
 ```
-
-Reuse the top-level `event_id` when retrying a delivery so the gateway can deduplicate it.
 
 ## Limits
 

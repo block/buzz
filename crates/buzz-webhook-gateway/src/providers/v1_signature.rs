@@ -1,8 +1,7 @@
-//! Shared verification for providers that sign a JSON event envelope with v1 HMACs.
-use super::{
-    header_str, matching_secret, valid_delivery_id, valid_event_type, VerificationSecret, Verified, VerifyError,
-};
+//! Verification for comma-separated v1 HMAC-SHA256 signatures over the raw body.
+use super::{header_str, matching_secret, VerificationSecret, VerifyError};
 use axum::http::HeaderMap;
+use uuid::Uuid;
 
 const MAX_SIGNATURES: usize = 8;
 
@@ -30,29 +29,11 @@ fn signatures(header: &str) -> Result<Vec<Vec<u8>>, VerifyError> {
 
 pub(super) fn verify(
     signature_header: &str,
-    delivery_id_pointer: &str,
     headers: &HeaderMap,
     body: &[u8],
     secrets: &[VerificationSecret],
-) -> Result<Verified, VerifyError> {
+) -> Result<Uuid, VerifyError> {
     let header = header_str(headers, signature_header).ok_or(VerifyError::MissingSignature)?;
     let signatures = signatures(header)?;
-    let secret_id = matching_secret(secrets, body, &signatures).ok_or(VerifyError::BadSignature)?;
-    let payload: serde_json::Value =
-        serde_json::from_slice(body).map_err(|_| VerifyError::UnsupportedEvent)?;
-    let delivery_id = payload
-        .pointer(delivery_id_pointer)
-        .and_then(|v| v.as_str())
-        .filter(|id| valid_delivery_id(id))
-        .ok_or(VerifyError::UnsupportedEvent)?;
-    let event_type = payload
-        .pointer("/event/event_type")
-        .and_then(|v| v.as_str())
-        .filter(|t| valid_event_type(t))
-        .ok_or(VerifyError::UnsupportedEvent)?;
-    Ok(Verified {
-        delivery_id: delivery_id.to_owned(),
-        event_type: event_type.to_owned(),
-        secret_id,
-    })
+    matching_secret(secrets, body, &signatures).ok_or(VerifyError::BadSignature)
 }

@@ -12,7 +12,7 @@ pub mod github;
 pub mod internal;
 /// PagerDuty v3 webhook verification.
 pub mod pagerduty;
-mod signed_event;
+mod v1_signature;
 
 /// Upper bound on a provider delivery id; longer values are malformed.
 pub const MAX_DELIVERY_ID_BYTES: usize = 256;

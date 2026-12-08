@@ -1,13 +1,15 @@
 //! Internal services sign the raw webhook body with a v1 HMAC.
-use super::{signed_event, ProviderAdapter, SecretPolicy, VerificationSecret, Verified, VerifyError};
+use super::{
+    v1_signature, valid_delivery_id, ProviderAdapter, SecretPolicy, VerificationSecret, Verified,
+    VerifyError,
+};
 use crate::store::Provider;
 use axum::http::HeaderMap;
 use chrono::{DateTime, Duration, Utc};
 
 const SIGNATURE_HEADER: &str = "x-internal-signature";
 
-/// Internal service adapter: delivery id from the top-level `event_id`, type from
-/// `event.event_type`.
+/// Internal services identify a delivery by its top-level `event_id`.
 pub struct Internal;
 
 impl ProviderAdapter for Internal {
@@ -27,6 +29,18 @@ impl ProviderAdapter for Internal {
         _now: DateTime<Utc>,
         _tolerance: Duration,
     ) -> Result<Verified, VerifyError> {
-        signed_event::verify(SIGNATURE_HEADER, "/event_id", headers, body, secrets)
+        let secret_id = v1_signature::verify(SIGNATURE_HEADER, headers, body, secrets)?;
+        let payload: serde_json::Value =
+            serde_json::from_slice(body).map_err(|_| VerifyError::UnsupportedEvent)?;
+        let delivery_id = payload
+            .get("event_id")
+            .and_then(|v| v.as_str())
+            .filter(|id| valid_delivery_id(id))
+            .ok_or(VerifyError::UnsupportedEvent)?;
+        Ok(Verified {
+            secret_id,
+            delivery_id: delivery_id.to_owned(),
+            event_type: "webhook".to_owned(),
+        })
     }
 }

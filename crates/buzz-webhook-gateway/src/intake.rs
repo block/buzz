@@ -375,7 +375,7 @@ mod tests {
     #[tokio::test]
     async fn internal_deliveries_require_the_internal_signature_and_deduplicate_by_event_id() {
         let fx = fixture(Provider::Internal, 100).await;
-        let body = br#"{"event_id":"build-42","event":{"event_type":"build.completed"}}"#;
+        let body = br#"{"event_id":"build-42"}"#;
         let post = |header: &'static str, secret: &[u8], body: &'static [u8]| {
             let req = Request::post(format!("/v1/webhooks/{}", fx.id))
                 .header("host", HOST_NAME)
@@ -403,7 +403,16 @@ mod tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         let stored = fx.store.delivery(fx.id, "build-42").unwrap();
-        assert_eq!(stored.delivery.event_type, "build.completed");
+        assert_eq!(stored.delivery.event_type, "webhook");
+
+        let custom = br#"{"event_id":"build-43","event":{"event_type":123},"result":"passed"}"#;
+        let response = post("x-internal-signature", b"whsec", custom)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        let stored = fx.store.delivery(fx.id, "build-43").unwrap();
+        assert_eq!(stored.delivery.event_type, "webhook");
+        assert_eq!(stored.delivery.body, custom);
     }
 
     #[tokio::test]

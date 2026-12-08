@@ -1,7 +1,10 @@
 //! PagerDuty v3 webhooks sign the raw body with HMAC-SHA256 and send one or
 //! more `v1=<hex>` signatures in `X-PagerDuty-Signature`; during a
 //! provider-side rotation both the old and new signature are present.
-use super::{signed_event, ProviderAdapter, SecretPolicy, VerificationSecret, Verified, VerifyError};
+use super::{
+    v1_signature, valid_delivery_id, valid_event_type, ProviderAdapter, SecretPolicy,
+    VerificationSecret, Verified, VerifyError,
+};
 use crate::store::Provider;
 use axum::http::HeaderMap;
 use chrono::{DateTime, Duration, Utc};
@@ -29,7 +32,24 @@ impl ProviderAdapter for PagerDuty {
         _now: DateTime<Utc>,
         _tolerance: Duration,
     ) -> Result<Verified, VerifyError> {
-        signed_event::verify(SIGNATURE_HEADER, "/event/id", headers, body, secrets)
+        let secret_id = v1_signature::verify(SIGNATURE_HEADER, headers, body, secrets)?;
+        let payload: serde_json::Value =
+            serde_json::from_slice(body).map_err(|_| VerifyError::UnsupportedEvent)?;
+        let delivery_id = payload
+            .pointer("/event/id")
+            .and_then(|v| v.as_str())
+            .filter(|id| valid_delivery_id(id))
+            .ok_or(VerifyError::UnsupportedEvent)?;
+        let event_type = payload
+            .pointer("/event/event_type")
+            .and_then(|v| v.as_str())
+            .filter(|t| valid_event_type(t))
+            .ok_or(VerifyError::UnsupportedEvent)?;
+        Ok(Verified {
+            secret_id,
+            delivery_id: delivery_id.to_owned(),
+            event_type: event_type.to_owned(),
+        })
     }
 }
 
@@ -119,6 +139,7 @@ mod tests {
         let secret = b"s".to_vec();
         for body in [
             &b"not json"[..],
+            br#"{"event":{"id":"x"}}"#,
             br#"{"event":{"event_type":"incident.triggered"}}"#,
             br#"{"event":{"id":"x","event_type":"Incident Triggered"}}"#,
             br#"{"event":{"id":"","event_type":"incident.triggered"}}"#,
