@@ -172,6 +172,8 @@ CREATE EXTENSION IF NOT EXISTS pgcrypto;
 \i seeds/search_index_generations.sql
 
 \i tables/public/media_uploaders.sql
+\i tables/public/media_backfill_requests.sql
+\i seeds/media_backfill_requests.sql
 \i tables/public/media_publications.sql
 \i tables/public/nip_fi_command_replays.sql
 \i seeds/nip_fi_command_replays.sql
@@ -179,3 +181,6 @@ CREATE EXTENSION IF NOT EXISTS pgcrypto;
 \i seeds/nip_fi_disconnects.sql
 
 \i tables/public/scheduled_sends.sql
+
+\i tables/public/channel_heads.sql
+\i tables/public/thread_heads.sql
