@@ -331,6 +331,22 @@ fn floor_on(i: &Input, c: &Cmd, x: Rule) -> (out: bool)
     x.git_ref == c.git_ref && match x.scope { Scope::All => true, Scope::Label(l) => contains(&i.labels, l) }
 }
 
+/// Executable equality with a proof-visible result for rule lookup.
+fn same_requirement(a: Req, b: Req) -> (out: bool)
+    ensures out == (a == b),
+{
+    match a {
+        Req::AdminPush => matches!(b, Req::AdminPush),
+        Req::NoForce => matches!(b, Req::NoForce),
+        Req::NoDelete => matches!(b, Req::NoDelete),
+        Req::Review => matches!(b, Req::Review),
+        Req::FreshTarget => matches!(b, Req::FreshTarget),
+        Req::Check => matches!(b, Req::Check),
+        Req::CodeOwners => matches!(b, Req::CodeOwners),
+        Req::Unknown => matches!(b, Req::Unknown),
+    }
+}
+
 pub fn has_rule(i: &Input, c: &Cmd, req: Req) -> (out: bool)
     ensures out == has_requirement(*i, *c, req),
 {
@@ -340,7 +356,7 @@ pub fn has_rule(i: &Input, c: &Cmd, req: Req) -> (out: bool)
             forall|k: int| 0 <= k < j ==> !(floor_governs(*i, *c, i.floor[k]) && i.floor[k].req == req),
         decreases i.floor.len() - j,
     {
-        if floor_on(i, c, i.floor[j]) && i.floor[j].req == req { return true; }
+        if floor_on(i, c, i.floor[j]) && same_requirement(i.floor[j].req, req) { return true; }
         j += 1;
     }
     let mut j: usize = 0;
@@ -350,7 +366,7 @@ pub fn has_rule(i: &Input, c: &Cmd, req: Req) -> (out: bool)
             forall|k: int| 0 <= k < j ==> !(i.repo_rules[k].git_ref == c.git_ref && i.repo_rules[k].req == req),
         decreases i.repo_rules.len() - j,
     {
-        if i.repo_rules[j].git_ref == c.git_ref && i.repo_rules[j].req == req { return true; }
+        if i.repo_rules[j].git_ref == c.git_ref && same_requirement(i.repo_rules[j].req, req) { return true; }
         j += 1;
     }
     false
