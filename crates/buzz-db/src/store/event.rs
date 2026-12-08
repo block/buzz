@@ -5136,27 +5136,36 @@ mod postgres_tests {
         // Two replies in the same second, paged one at a time: the cursor's
         // `id >` tiebreak moves the second page to the larger id.
         let mut same_second = Vec::new();
-        for _ in 0..2 {
-            let ev = reply(9, None, now + 20);
-            db.insert_event_with_thread_metadata(
-                Scope::Channel(community, channel),
-                &ev,
-                Some(ThreadMetadataParams {
-                    event_id: ev.id.as_bytes(),
-                    event_created_at: ts(&ev),
-                    channel_id: channel,
-                    parent_event_id: Some(root_id),
-                    parent_event_created_at: Some(ts(&root)),
-                    root_event_id: Some(root_id),
-                    root_event_created_at: Some(ts(&root)),
-                    depth: 1,
-                    broadcast: false,
-                }),
-            )
-            .await
-            .unwrap();
+        for content in ["a", "b"] {
+            // Distinct content: same signer, tags and second would hash to
+            // one id, and the second insert would be a no-op.
+            let ev = EventBuilder::new(Kind::Custom(9), content)
+                .tags(reply(9, None, now + 20).tags.to_vec())
+                .custom_created_at(nostr::Timestamp::from(now + 20))
+                .sign_with_keys(&keys)
+                .unwrap();
+            let (_, inserted) = db
+                .insert_event_with_thread_metadata(
+                    Scope::Channel(community, channel),
+                    &ev,
+                    Some(ThreadMetadataParams {
+                        event_id: ev.id.as_bytes(),
+                        event_created_at: ts(&ev),
+                        channel_id: channel,
+                        parent_event_id: Some(root_id),
+                        parent_event_created_at: Some(ts(&root)),
+                        root_event_id: Some(root_id),
+                        root_event_created_at: Some(ts(&root)),
+                        depth: 1,
+                        broadcast: false,
+                    }),
+                )
+                .await
+                .unwrap();
+            assert!(inserted, "each same-second reply is a new row");
             same_second.push(ev);
         }
+        assert_ne!(same_second[0].id, same_second[1].id);
         same_second.sort_by(|a, b| a.id.as_bytes().cmp(b.id.as_bytes()));
         let mut page = q.clone();
         page.limit = Some(1);
