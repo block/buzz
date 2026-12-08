@@ -27,9 +27,10 @@
 //! that reads active membership rows (`removed_at IS NULL`) must also say
 //! which roles it means, for example `role <> 'writer'`. A statement that
 //! wants every member, writers included (rosters, write authority, DMs,
-//! counts), carries `// scope-lint: roster: <reason>` instead. The rule
-//! sees static SQL only; dynamic SQL is checked by hand under its `manual`
-//! comment.
+//! counts), carries `// scope-lint: roster: <reason>` instead. Each `roster`
+//! comment covers one such statement in its block, so every further one
+//! needs its own comment. The rule sees static SQL only; dynamic SQL is checked by hand
+//! under its `manual` comment.
 //!
 //! A comment covers the rest of the block it sits in, or the next item when
 //! it sits outside any block. Inside a block or above a function, a
@@ -143,12 +144,14 @@ pub fn check(scan: Scan, tenant: &HashSet<String>) -> Report {
     for site in &scan.sites {
         if let SiteKind::Sql(text) = &site.kind {
             if reads_membership_for_access(text) {
+                // Each `roster` comment covers one membership read, so a
+                // read added later in its block needs its own.
                 let roster = scan
                     .annotations
                     .iter()
                     .enumerate()
-                    .filter(|(_, annotation)| {
-                        annotation.mark == Mark::Roster && annotation.covers(site)
+                    .filter(|(index, annotation)| {
+                        annotation.mark == Mark::Roster && annotation.covers(site) && !used[*index]
                     })
                     .max_by_key(|(_, annotation)| annotation.line);
                 match roster {
@@ -499,6 +502,26 @@ mod tests {
                 "{other:?}: {errors:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_roster_comment_covers_only_the_next_membership_read() {
+        let unfiltered = "SELECT channel_id FROM channel_members \
+                          WHERE community_id = $1 AND pubkey = $2 AND removed_at IS NULL";
+        let errors = run(
+            vec![sql(2, unfiltered), sql(3, unfiltered)],
+            vec![mark(1, Mark::Roster, 6)],
+        );
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(
+            errors[0].starts_with("lib.rs:3: reads active channel_members rows"),
+            "{errors:?}"
+        );
+        let errors = run(
+            vec![sql(2, unfiltered), sql(4, unfiltered)],
+            vec![mark(1, Mark::Roster, 6), mark(3, Mark::Roster, 6)],
+        );
+        assert!(errors.is_empty(), "{errors:?}");
     }
 
     #[test]
