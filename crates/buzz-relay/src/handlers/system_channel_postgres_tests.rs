@@ -2173,8 +2173,9 @@ async fn store_directly(f: &Fixture, channel: Uuid, event: &nostr::Event) {
 /// Mutation: drop the relay-key arm of `filter_to_query_params` → RED (the
 /// stranger-signed row is read). Drop any `narrow_system_discovery` call (REQ,
 /// `/query`, COUNT, `/count`) → RED on that path (the ordinary channel's row
-/// tagged `system` is read). Leave `#p` out of its SQL tag match → RED (the
-/// open channel's newer roster fills the page and the reader's own is cut).
+/// tagged `system` is read). Leave `#p` out of its SQL tag match, or push
+/// only a single `#p` value → RED (a newer open roster fills the page and a
+/// matching roster is cut).
 /// Remove group state from `is_relay_only_kind` → RED (a client publishes it).
 #[tokio::test]
 #[ignore = "requires Postgres and Redis"]
@@ -2212,9 +2213,13 @@ async fn group_state_reads_by_relay_key_and_system_ids() {
             .sign_with_keys(&reader)
             .expect("sign");
         let refused = ingest_event(&f.state, &f.tenant, event, http_auth(&reader)).await;
+        let error = match refused {
+            Ok(_) => panic!("a client kind:{kind} was accepted"),
+            Err(error) => format!("{error:?}"),
+        };
         assert!(
-            matches!(&refused, Err(error) if format!("{error:?}").contains("relay-only")),
-            "a client kind:{kind}: {refused:?}"
+            error.contains("relay-only"),
+            "a client kind:{kind}: {error}"
         );
     }
 
@@ -2282,7 +2287,7 @@ async fn group_state_reads_by_relay_key_and_system_ids() {
     );
     assert_eq!(
         bridge_ids(bridge(&f, &reader, "/query", json!([rosters])).await),
-        vec![mine_roster],
+        vec![mine_roster.clone()],
         "/query roster"
     );
 
@@ -2302,5 +2307,49 @@ async fn group_state_reads_by_relay_key_and_system_ids() {
         .await
         .is_empty(),
         "outsider rosters"
+    );
+
+    // Every `#p` value is matched in SQL, before the limit. A newer open
+    // system roster that names neither value must not fill the page.
+    let third = Keys::generate();
+    let newest = create_channel(&f.state, &f.tenant, &third, &[&["channel_type", "system"]]).await;
+    edit_channel(
+        &f.state,
+        &f.tenant,
+        &third,
+        newest,
+        &[&["visibility", "open"]],
+    )
+    .await
+    .expect("open the newest system channel");
+    let newest_roster = EventBuilder::new(Kind::Custom(39002), "")
+        .tags([
+            Tag::parse(["d", &newest.to_string()]).unwrap(),
+            Tag::parse(["t", "system"]).unwrap(),
+            Tag::parse(["p", &third.public_key().to_hex()]).unwrap(),
+        ])
+        .custom_created_at(nostr::Timestamp::now() + 180)
+        .sign_with_keys(&f.state.relay_keypair)
+        .expect("sign");
+    store_directly(&f, newest, &newest_roster).await;
+    let open_roster = group_state_id(&f, open, 39002).await;
+    let either = json!({
+        "kinds": [39002],
+        "#p": [reader_hex, other.public_key().to_hex()],
+        "#t": ["system"],
+        "limit": 2,
+    });
+    let expected = sorted(vec![mine_roster, open_roster]);
+    assert_eq!(
+        sorted(req(&f, &reader, either.clone()).await),
+        expected,
+        "REQ two #p values"
+    );
+    assert_eq!(
+        sorted(bridge_ids(
+            bridge(&f, &reader, "/query", json!([either])).await
+        )),
+        expected,
+        "/query two #p values"
     );
 }

@@ -783,6 +783,8 @@ Schema migrations are embedded in the relay binary via `sqlx::migrate!` and run 
 
 **Per-community members-only.** Close a community with the membership-policy route or `buzz-admin membership-policy close` only after every relay pod runs a release that has it; an older pod ignores the setting and keeps admitting non-members. Rolling the relay back to such a release reopens every closed community.
 
+**Channel discovery signed by another key.** Reads of channel discovery events (kinds 39000–39003) that name no author now return only events the active relay key signed. If you ever ran `buzz-admin reconcile-channels` without a relay key, or changed `BUZZ_RELAY_PRIVATE_KEY`, run `buzz-admin reconcile-channels` once after the upgrade. It needs the active key and republishes every channel whose discovery metadata the key has not signed.
+
 Apply migrations before rolling the relay; for large installations, prefer a controlled `buzz-admin migrate` job with PostgreSQL lock monitoring before the code rollout.
 
 If you prefer decoupling migrations from serving, set `migrate.autoMigrate=false`. **In that mode the chart does not run migrations for you** — you own running `buzz-admin migrate` (separate Pod / one-shot Job) against the database before every `helm install` / `helm upgrade`. Readiness probes only verify DB connectivity, not schema freshness, so a pod will appear healthy against an unmigrated schema and fail under load. A pre-upgrade Helm Job for this is on the chart roadmap; the values knob `migrate.preUpgradeJob.enabled` is reserved.
