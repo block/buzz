@@ -303,6 +303,7 @@ impl Fixture {
             "schema",
             "crates/buzz-push-gateway/migrations",
             "crates/buzz-push-gateway/schema",
+            "crates/buzz-webhook-gateway/migrations",
         ] {
             copy_dir(&repo.join(dir), &root.join(dir));
         }
@@ -376,9 +377,10 @@ fn lint_reports_planted_violations_and_honors_each_cutoff() {
     /// `(prefix, fragment)` of the one expected violation, or `None`.
     type Expected = Option<(&'static str, &'static str)>;
     const GATEWAY: &str = "crates/buzz-push-gateway/migrations";
+    const WEBHOOK: &str = "crates/buzz-webhook-gateway/migrations";
     const FOREIGN_KEY: &str = "ALTER TABLE push_gateway_delegations ADD COLUMN planted UUID \
          REFERENCES push_gateway_installations (id);";
-    let cases: [(&str, Plant, Expected); 18] = [
+    let cases: [(&str, Plant, Expected); 22] = [
         ("unchanged", |_| {}, None),
         (
             "function in 0104 is exempt",
@@ -471,6 +473,45 @@ fn lint_reports_planted_violations_and_honors_each_cutoff() {
             Some((
                 "crates/buzz-push-gateway/schema/tables/public/push_gateway_delegations.sql:",
                 ": REFERENCES",
+            )),
+        ),
+        (
+            "community_id in a gateway migration",
+            |f| {
+                Fixture::append(
+                    &f.file_with_prefix(GATEWAY, "0009_"),
+                    "ALTER TABLE push_gateway_delegations ADD COLUMN community_id UUID;",
+                )
+            },
+            Some((
+                "crates/buzz-push-gateway/migrations/0009_",
+                "must not mention community_id",
+            )),
+        ),
+        (
+            "community_id in a webhook gateway migration",
+            |f| {
+                Fixture::append(
+                    &f.file_with_prefix(WEBHOOK, "0001_"),
+                    "CREATE TABLE planted (community_id UUID);",
+                )
+            },
+            Some((
+                "crates/buzz-webhook-gateway/migrations/0001_",
+                "must not mention community_id",
+            )),
+        ),
+        (
+            "community_id outside a gateway's SQL files is allowed",
+            |f| f.write(&format!("{WEBHOOK}/NOTES.md"), "community_id\n"),
+            None,
+        ),
+        (
+            "webhook gateway migration without a lock_timeout",
+            |f| Fixture::prepend(&f.file_with_prefix(WEBHOOK, "0001_"), "SELECT 1;\n"),
+            Some((
+                "crates/buzz-webhook-gateway/migrations/0001_",
+                ": docs/database.md Rule 6",
             )),
         ),
         (

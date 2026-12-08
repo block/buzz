@@ -2104,6 +2104,11 @@ pub async fn excluded_kinds_are_storage_level_unsearchable(backend: Backend) {
 /// those private hits before the relay post-filter rejects them. Catch that
 /// drift here by inserting one row per author-only kind and proving only the
 /// public kind:9 control is searchable.
+///
+/// Exception: the NIP-SL instruction kind (30360) is not in the schema
+/// skip-set, because `search_tsv` cannot learn a kind without rewriting
+/// `events`. The search query excludes it by kind, and this test passes for
+/// it through that predicate, not through a NULL `search_tsv`.
 pub async fn author_only_kinds_are_storage_level_unsearchable(backend: Backend) {
     let (pool, fx) = Fixture::setup(backend).await;
 
@@ -2165,7 +2170,8 @@ pub async fn author_only_kinds_are_storage_level_unsearchable(backend: Backend) 
         assert!(
             !kinds.contains(&(kind as i32)),
             "AUTHOR_ONLY kind:{kind} MUST NOT be searchable — \
-             schema skip-set is missing this kind. AUTHOR_ONLY_KINDS={AUTHOR_ONLY_KINDS:?}, \
+             neither the schema skip-set nor the search query's kind \
+             exclusion covers this kind. AUTHOR_ONLY_KINDS={AUTHOR_ONLY_KINDS:?}, \
              hits={kinds:?}",
         );
     }
@@ -2195,6 +2201,11 @@ pub async fn author_only_kinds_are_storage_level_unsearchable(backend: Backend) 
 /// Ephemeral kinds (20000–29999) are skipped: they are never stored, so the
 /// storage-layer defense does not apply to them regardless of the schema
 /// CASE. `p_gated_filters_authorized` remains their sole defense by design.
+///
+/// Exception: the NIP-SL status kind (30361) is not in the schema skip-set,
+/// because `search_tsv` cannot learn a kind without rewriting `events`. The
+/// search query excludes it by kind, and this test passes for it through
+/// that predicate, not through a NULL `search_tsv`.
 ///
 /// Companion to `author_only_kinds_are_storage_level_unsearchable`: that test
 /// covers `AUTHOR_ONLY_KINDS` drift; this one covers `P_GATED_KINDS`
@@ -2272,8 +2283,9 @@ pub async fn p_gated_persistent_kinds_have_storage_null_tsvector(backend: Backen
         assert!(
             !kinds.contains(&(kind as i32)),
             "P_GATED persistent kind:{kind} MUST NOT be searchable — \
-             schema NULL tsvector skip-set is missing this kind. Defense \
-             reduces to L2 (filter-level `#p` gate) alone. \
+             neither the schema NULL tsvector skip-set nor the search \
+             query's kind exclusion covers this kind. Defense reduces to \
+             L2 (filter-level `#p` gate) alone. \
              P_GATED_KINDS={P_GATED_KINDS:?}, hits={kinds:?}",
         );
     }

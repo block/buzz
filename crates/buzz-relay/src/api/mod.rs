@@ -18,7 +18,7 @@ pub mod profiles;
 pub mod workflows;
 
 // Re-export imeta helpers used by ingest pipeline.
-pub use crate::handlers::imeta::{validate_imeta_tags, verify_imeta_blobs};
+pub use crate::handlers::imeta::{validate_imeta_tags, verify_imeta_blobs, ImetaBlobError};
 
 use axum::{http::StatusCode, response::Json};
 
@@ -341,15 +341,13 @@ pub mod relay_members {
 
     /// Enforce relay membership for a pubkey, with NIP-OA agent delegation fallback.
     ///
-    /// Returns `Ok(Some(owner_pubkey))` when the agent is not a direct member but
-    /// its NIP-OA owner *is* — access is granted via delegation.
+    /// On open relays (`require_relay_membership = false`) no membership check
+    /// is performed; the ban check and owner recording still run.
     ///
-    /// On open relays (`require_relay_membership = false`), returns `Ok(None)`
-    /// immediately — no membership check is performed. Callers that need NIP-OA
-    /// owner extraction on open relays should call [`extract_nip_oa_owner`] directly.
-    ///
-    /// Returns `Ok(None)` when the caller is a direct member (closed relay) or when
-    /// no NIP-OA tag is present/applicable (open relay without auth tag).
+    /// Returns `Ok(Some(owner))` when the request proved an agent owner: a
+    /// verified NIP-FI agent token, membership through the owner, or a valid
+    /// NIP-OA tag on a direct member. That owner is recorded before return.
+    /// Returns `Ok(None)` when the request proved no owner.
     pub(crate) async fn enforce_relay_membership(
         state: &AppState,
         tenant: &TenantContext,
@@ -495,7 +493,7 @@ pub mod relay_members {
                 }
             }
         }
-        Ok(owner)
+        Ok(recorded)
     }
 
     /// Refuse a community-banned principal (own ban or its agent owner's) on

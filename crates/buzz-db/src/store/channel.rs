@@ -2086,8 +2086,9 @@ pub struct DeletedChannel {
 
 /// [`soft_delete_channel`], also returning who was a member at the deletion's
 /// serialization point: read under the same membership lock, so a join either
-/// commits first and is included, or waits and is then refused. `None` when the
-/// channel was already deleted or never existed.
+/// commits first and is included, or waits and is then refused. Cancels any
+/// pending NIP-SL scheduled sends for `channel_id` in the same transaction.
+/// `None` when the channel was already deleted or never existed.
 pub async fn soft_delete_channel_capturing_members(
     pool: &PgPool,
     community_id: CommunityId,
@@ -2121,6 +2122,14 @@ pub async fn soft_delete_channel_capturing_members(
     .fetch_all(writer.tx.conn())
     .await?;
     soft_delete_on(&mut writer).await?;
+    drop(writer);
+    crate::scheduled_send::cancel_schedules_in_transaction(
+        &mut tx,
+        crate::scheduled_send::CancelTarget::Channel(channel_id),
+        "channel_deleted",
+        chrono::Utc::now().timestamp(),
+    )
+    .await?;
     tx.commit().await?;
     Ok(Some(DeletedChannel {
         channel_type,

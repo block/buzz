@@ -626,6 +626,10 @@ fn describe_ws_read_metrics() {
         "buzz_ws_reads_total",
         "WebSocket REQ (including NIP-AR sync) and COUNT frames received, by type, whatever the log level"
     );
+    metrics::describe_counter!(
+        "buzz_reads_total",
+        "HTTP /query and /count reads and WebSocket REQ, COUNT and sync reads, by transport, actor_type (agent, human, unknown) and filter shape"
+    );
     metrics::describe_histogram!(
         "buzz_ws_read_seconds",
         metrics::Unit::Seconds,
@@ -633,11 +637,137 @@ fn describe_ws_read_metrics() {
     );
 }
 
-/// Export every WebSocket read series at zero.
+/// Export every WebSocket read series and every read-attribution series at zero.
 fn initialize_ws_read_metric_series() {
     for kind in WS_READ_TYPES {
         metrics::counter!("buzz_ws_reads_total", "type" => kind).increment(0);
     }
+    for transport in READ_TRANSPORTS {
+        for actor in ACTOR_TYPES {
+            for shape in ReadShape::ALL {
+                record_reads(transport, actor, shape, 0);
+            }
+        }
+    }
+}
+
+/// The `transport` label of [`record_read`].
+const READ_TRANSPORTS: [&str; 2] = ["http", "ws"];
+
+/// Every `actor_type` label value: see [`actor_type`].
+const ACTOR_TYPES: [&str; 3] = ["agent", "human", "unknown"];
+
+/// The `actor_type` metric label for a caller. `agent`: admitted with an
+/// agent owner (a verified NIP-OA tag or NIP-FI agent token, or on a socket
+/// the stored owner). `human`: admitted without one. `unknown`: not yet
+/// admitted. Metric-labeling only, never used for authorization.
+pub(crate) const fn actor_type(admitted_agent: Option<bool>) -> &'static str {
+    match admitted_agent {
+        Some(true) => "agent",
+        Some(false) => "human",
+        None => "unknown",
+    }
+}
+
+/// The `shape` label of a read: the most specific tag any of its filters
+/// selects on, in this order. `mentions`: `#p`. `dtag`: `#d`. `etag_atag`:
+/// `#e` or `#a`. `channel`: `#h`. `other`: none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum ReadShape {
+    Mentions,
+    Dtag,
+    EtagAtag,
+    Channel,
+    Other,
+}
+
+impl ReadShape {
+    const ALL: [Self; 5] = [
+        Self::Mentions,
+        Self::Dtag,
+        Self::EtagAtag,
+        Self::Channel,
+        Self::Other,
+    ];
+
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Mentions => "mentions",
+            Self::Dtag => "dtag",
+            Self::EtagAtag => "etag_atag",
+            Self::Channel => "channel",
+            Self::Other => "other",
+        }
+    }
+
+    /// The shape of one filter's single-letter tag name.
+    const fn of_tag(tag: char) -> Self {
+        match tag {
+            'p' => Self::Mentions,
+            'd' => Self::Dtag,
+            'e' | 'a' => Self::EtagAtag,
+            'h' => Self::Channel,
+            _ => Self::Other,
+        }
+    }
+
+    /// The shape of a read made of parsed `filters`.
+    pub(crate) fn of_filters(filters: &[nostr::Filter]) -> Self {
+        filters
+            .iter()
+            .flat_map(|filter| filter.generic_tags.keys())
+            .map(|tag| Self::of_tag(tag.as_char()))
+            .min()
+            .unwrap_or(Self::Other)
+    }
+
+    /// The shape of raw JSON filters, by their `#x` keys.
+    pub(crate) fn of_raw<'a>(filters: impl IntoIterator<Item = &'a serde_json::Value>) -> Self {
+        Self::of_names(
+            filters
+                .into_iter()
+                .filter_map(serde_json::Value::as_object)
+                .flat_map(|filter| filter.keys())
+                .filter_map(|key| key.strip_prefix('#')),
+        )
+    }
+
+    /// The shape of a parsed NIP-AR sync: its channels plus its predicates.
+    pub(crate) fn of_sync(sync: &buzz_core::artifact_sync::ArtifactSyncFilter) -> Self {
+        Self::of_names(sync.tags.iter().map(|(name, _)| name.as_str())).min(Self::Channel)
+    }
+
+    /// The most specific shape among tag names; only single letters count.
+    fn of_names<'a>(names: impl IntoIterator<Item = &'a str>) -> Self {
+        names
+            .into_iter()
+            .filter_map(|name| {
+                let mut letters = name.chars();
+                match (letters.next(), letters.next()) {
+                    (Some(tag), None) => Some(Self::of_tag(tag)),
+                    _ => None,
+                }
+            })
+            .min()
+            .unwrap_or(Self::Other)
+    }
+}
+
+fn record_reads(transport: &'static str, actor: &'static str, shape: ReadShape, n: u64) {
+    metrics::counter!(
+        "buzz_reads_total",
+        "transport" => transport,
+        "actor_type" => actor,
+        "shape" => shape.as_str(),
+    )
+    .increment(n);
+}
+
+/// Count one read (an HTTP `/query` or `/count`, or a WebSocket REQ, COUNT
+/// or sync) by `transport`, the caller's [`actor_type`] and its [`ReadShape`].
+/// Every label is a fixed set, so the counter has 30 series.
+pub(crate) fn record_read(transport: &'static str, actor: &'static str, shape: ReadShape) {
+    record_reads(transport, actor, shape, 1);
 }
 
 /// Count one parsed WebSocket REQ, sync or COUNT frame, before admission.
@@ -1439,6 +1569,88 @@ mod contract_tests {
         assert!(
             scrape.contains("buzz_ws_reads_total{type=\"count\"} 1"),
             "{scrape}"
+        );
+    }
+
+    #[test]
+    fn read_shape_takes_the_most_specific_tag_of_any_filter() {
+        use super::ReadShape;
+        let parsed = |json: serde_json::Value| -> Vec<nostr::Filter> {
+            serde_json::from_value(json).expect("filters")
+        };
+        let cases = [
+            (serde_json::json!([{"kinds": [1]}]), ReadShape::Other),
+            (serde_json::json!([{"#h": ["c"]}]), ReadShape::Channel),
+            (serde_json::json!([{"#a": ["x"]}]), ReadShape::EtagAtag),
+            (
+                serde_json::json!([{"#e": ["x"]}, {"#h": ["c"]}]),
+                ReadShape::EtagAtag,
+            ),
+            (
+                serde_json::json!([{"#d": ["x"], "#e": ["y"]}]),
+                ReadShape::Dtag,
+            ),
+            (
+                serde_json::json!([{"#h": ["c"]}, {"#d": ["x"], "#p": ["abababababababababababababababababababababababababababababababab"]}]),
+                ReadShape::Mentions,
+            ),
+            // Tag names are case-sensitive: `#P` is not a mention read.
+            (serde_json::json!([{"#P": ["x"]}]), ReadShape::Other),
+            (serde_json::json!([]), ReadShape::Other),
+        ];
+        for (filters, shape) in cases {
+            assert_eq!(
+                ReadShape::of_raw(filters.as_array().unwrap()),
+                shape,
+                "{filters}"
+            );
+            assert_eq!(
+                ReadShape::of_filters(&parsed(filters.clone())),
+                shape,
+                "{filters}"
+            );
+        }
+        // A NIP-AR sync gets the shape its raw filter gets.
+        let channel = uuid::Uuid::new_v4().to_string();
+        for (sync, shape) in [
+            (
+                serde_json::json!({"artifact": "current", "#h": [channel]}),
+                ReadShape::Channel,
+            ),
+            (
+                serde_json::json!({"artifact": "current", "#h": [channel], "#d": ["x"], "#type": ["t"]}),
+                ReadShape::Dtag,
+            ),
+        ] {
+            let parsed = buzz_core::artifact_sync::parse_sync(&sync).expect("valid sync");
+            assert_eq!(ReadShape::of_sync(&parsed), shape, "{sync}");
+            assert_eq!(ReadShape::of_raw([&sync]), shape, "{sync}");
+        }
+        // Raw artifact reads carry keys `nostr::Filter` would reject.
+        let artifact = serde_json::json!([{"artifact": "current", "#p": ["abababababababababababababababababababababababababababababababab"], "#1": ["x"]}]);
+        assert_eq!(
+            ReadShape::of_raw(artifact.as_array().unwrap()),
+            ReadShape::Mentions
+        );
+    }
+
+    #[test]
+    fn read_counter_exports_every_fixed_series_at_zero() {
+        let (recorder, handle) = super::readiness_test_recorder();
+        metrics::with_local_recorder(&recorder, super::initialize_ws_read_metric_series);
+        let zeros = handle
+            .render()
+            .lines()
+            .filter(|line| line.starts_with("buzz_reads_total{") && line.ends_with(" 0"))
+            .count();
+        assert_eq!(zeros, 2 * 3 * 5);
+        assert_eq!(
+            [
+                super::actor_type(Some(true)),
+                super::actor_type(Some(false)),
+                super::actor_type(None),
+            ],
+            super::ACTOR_TYPES
         );
     }
 

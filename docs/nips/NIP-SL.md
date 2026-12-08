@@ -77,7 +77,7 @@ A client MUST NOT publish the message directly while its send is pending.
 
 Once a send has ended, its address is closed. The relay MUST refuse every later instruction there for at least `status_retention` after the send ended, and for as long as it stores a status or a cancel for the address. A new attempt uses a fresh `d`.
 
-[NIP-09](09.md) does not apply to `kind:30360`. A relay MUST NOT delete an instruction or change a send because of a deletion request, and SHOULD reject a request that names a `kind:30360` event or address.
+[NIP-09](09.md) does not apply to `kind:30360`. A relay MUST NOT delete an instruction or change a send because of a deletion request, and SHOULD reject a request that names a `kind:30360` event or address (unlike background device metadata such as NIP-PL leases, silently returning `OK true` for a `kind:5` deletion of a scheduled message would mislead a client into assuming the message will not post).
 
 ## Relay behavior
 
@@ -116,7 +116,7 @@ A relay that does not know whether it stored an instruction, as after a storage 
 3. It MUST store the message and mark the send `sent` in one atomic change, and that change MUST apply only if the send is still pending at the generation being released. A replacement or a cancel therefore either commits first, and the old message is never posted, or is refused with `invalid: send ended`. A relay MUST NOT answer `OK true` to a cancel and then post the message.
 4. It then does everything it does for a message posted live: delivery, push, mentions, thread counters and search. The stored event is the author's signed event, unchanged.
 
-A refusal listed under `failed` in [Status](#status) ends the send at once, even one that would clear inside the window, as a timeout can. The relay tries again only after a rate limit or a transient error. The relay MUST NOT release after `T + release_window`: a send that is still pending then ends as `missed`. If the message is already stored at release, the send ends as `sent` with that event's id.
+A refusal listed under `failed` in [Status](#status) ends the send at once, even one that would clear inside the window, as a timeout can. The relay tries again only after a rate limit or a transient error. The relay MUST NOT release after `T + release_window`: a send that is still pending then ends as `missed`. Likewise, if Send Later is disabled for a community (or its feature-flag service is unavailable) across `[T, T + release_window]`, sends due during that window are not released and end as `missed` once `T + release_window` has passed. If the message is already stored at release, the send ends as `sent` with that event's id.
 
 A relay SHOULD release as soon after `T` as its checks allow. It MAY spread out sends that share one `T`, but SHOULD NOT use the rest of the window to delay a release it could make. Clients MUST NOT assume that a message posts at exactly `T`.
 
@@ -159,9 +159,8 @@ When a send ends, the relay publishes one status. The exception is the author's 
 | `cancelled` | `banned` | The author or the author's owner is banned in the community |
 | `cancelled` | `disconnected` | A NIP-FI disconnect record fences the admission that carried the send ([Federated identity](#federated-identity)) |
 | `cancelled` | `channel_deleted` | The channel is deleted |
-| `cancelled` | `withdrawn` | The relay operator ends the send before a version change that could not keep it |
 
-The relay cancels a send in the same atomic change that records the ban, the disconnect or the channel deletion. For a disconnect, that is before it answers the issuer. It MUST apply the `banned` and `channel_deleted` rows again at release, which catches an instruction that was being accepted while the ban or the deletion was recorded. An owner here is the owner stored with the send ([Acceptance checks](#acceptance-checks)).
+The relay cancels a send in the same atomic change that records a ban or a channel deletion, and MUST apply the `banned` and `channel_deleted` checks again at release to catch an instruction accepted concurrently. For a NIP-FI disconnect, the disconnect command closes live sessions immediately and writes a durable disconnect record; the relay enforces that record on acceptance, cancels matching pending sends asynchronously, and MUST re-check it inside the release transaction so a fenced send never releases. An owner here is the owner stored with the send ([Acceptance checks](#acceptance-checks)).
 
 A cancelled send stays cancelled: lifting a ban or restoring access MUST NOT make it pending again. Deleting an account or a community removes its sends along with the other data, and the relay publishes no status for them.
 
@@ -227,11 +226,11 @@ So one request can return all of an author's instructions in a community: at mos
 
 ## Support
 
-Until this draft has an upstream NIP number, relays MUST NOT list it in [NIP-11](11.md) `supported_nips`. A relay advertises send later for the community that a NIP-11 request resolves to, with `"buzz-send-later"` in `supported_extensions` and this descriptor:
+Until this draft has an upstream NIP number, relays MUST NOT list it in [NIP-11](11.md) `supported_nips`. A relay advertises send later for the community that a NIP-11 request resolves to, with `"nip-sl"` in `supported_extensions` and this descriptor:
 
 ```jsonc
 {
-  "supported_extensions": ["buzz-send-later"],
+  "supported_extensions": ["nip-sl"],
   "send_later": {
     "v": 1,
     "accepting": true,
@@ -259,7 +258,7 @@ A relay MUST NOT serve the descriptor without a NIP-11 `self` key, and MUST NOT 
 
 A client MUST treat the descriptor as absent in any of these cases:
 
-- `supported_extensions` does not contain `"buzz-send-later"`.
+- `supported_extensions` does not contain `"nip-sl"`.
 - The NIP-11 document has no `self`, or `self` is not 64 lowercase hex characters.
 - `v` is not `1`.
 - `v`, `accepting`, `kinds`, `limitation` or a limit in [Limits summary](#limits-summary) is missing or has the wrong type.
@@ -276,9 +275,11 @@ That delivers a late message, but a reader that records a channel as read up to 
 
 ## Federated identity
 
-In a community that requires NIP-FI, a send is a deferred action under [Deferred actions](NIP-FI.md#deferred-actions), because the relay releases it without a session. Each accepted generation is an acceptance of the deferred action, so the relay stores the admission that carried it. That section defines which sends a disconnect command cancels: those of the target key and of every key it owns, accepted under the command's issuer and within its scope, in every community. It also defines when check 12 refuses an instruction. A relay MUST NOT enable send later in such a community unless it implements that section.
+In any community served by a relay that evaluates NIP-FI (whether NIP-FI is currently required or optional for that community), a send is a deferred action under [Deferred actions](NIP-FI.md#deferred-actions), because the relay releases it without a session. Each accepted generation carried on a NIP-FI admission stores that admission metadata. That section defines which sends a disconnect command cancels: those of the target key and of every key it owns, accepted under the command's issuer and within its scope, in every community. It also defines when check 12 refuses an instruction, and requires refusing a replacement of an already-fenced pending send even from a fresh login. A relay MUST NOT enable send later while any process answering disconnect commands against the same storage does not implement that section.
 
-Nothing else in NIP-FI ends an accepted send. At release the relay does not contact the issuer, require a recent assertion or evaluate the community's issuer policy again. An issuer that only stops issuing assertions does not stop a pending send.
+If a community transitions from optional NIP-FI to required NIP-FI while issuer-less sends scheduled before the switch are still pending, the relay MUST refuse to release those issuer-less sends at release time (ending them as `failed` with reason `rejected`, so their text remains recoverable under `text_retention` for the author to resend after authenticating with NIP-FI).
+
+Nothing else in NIP-FI ends an accepted send. At release the relay does not contact the issuer or require a fresh assertion. An issuer that only stops issuing assertions does not stop a pending send.
 
 ## Security
 
