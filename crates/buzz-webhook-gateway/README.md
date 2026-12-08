@@ -14,9 +14,11 @@ provider ──POST /v1/webhooks/{integration}──▶ intake: Host check, HMAC
                                            forwarder: sign and publish the message, reply or edit to the community relay
 ```
 
-The gateway serves webhook deliveries, owner configuration, Kubernetes probes
-(`/_liveness` and `/_readiness`), and Prometheus scrapes (`/metrics`) on port 8080 by default. Readiness returns HTTP 503 during shutdown or when
-PostgreSQL fails to respond within one second.
+The gateway serves webhook deliveries and owner configuration on port 8080 by default.
+Kubernetes probes (`/_liveness` and `/_readiness`) and Prometheus scrapes (`/metrics`)
+use the private listener on port 8081, configurable with `BUZZ_WEBHOOK_PRIVATE_ADDR`.
+Readiness returns HTTP 503 during shutdown or when PostgreSQL fails to respond within
+one second.
 
 On the owner API, `PUT /v1/integrations/{id}` replaces the complete set of CEL
 expressions. Send a new `operation_id`, a higher `revision`, and the desired
@@ -175,15 +177,16 @@ DATABASE_URL=$ADMIN_URL BUZZ_WEBHOOK_RUNTIME_DATABASE_ROLE=gateway_runtime \
 
 DATABASE_URL=$RUNTIME_URL \
 BUZZ_WEBHOOK_LISTEN_ADDR=127.0.0.1:8480 \
+BUZZ_WEBHOOK_PRIVATE_ADDR=127.0.0.1:8081 \
 BUZZ_WEBHOOK_SIGNING_KEY=$(cat $GW/gateway.sk) \
 BUZZ_WEBHOOK_SECRET_KEYRING="k1:$(cat $GW/keyring)" \
 BUZZ_WEBHOOK_MANAGEMENT_ORIGINS='{"https://gateway.example.org":"localhost"}' \
 BUZZ_WEBHOOK_RELAY_SCHEME=http BUZZ_WEBHOOK_PUBLIC_SCHEME=http RUST_LOG=info \
   nohup ./target/debug/buzz-webhook-gateway > $GW/gateway.log 2>&1 &
-sleep 2 && curl -s http://127.0.0.1:8480/_readiness
+sleep 2 && curl -s http://127.0.0.1:8081/_readiness
 ```
 
-The local example uses port 8480 for all gateway requests.
+The local example uses port 8480 for intake and management requests, and port 8081 for health and metrics.
 
 ### 5. Create a channel
 
