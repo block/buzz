@@ -12,7 +12,6 @@ import {
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test, { after } from "node:test";
-import { policy as mobilePolicy } from "../mobile/scripts/check-file-sizes.mjs";
 import { policy as webPolicy } from "../web/scripts/check-file-sizes.mjs";
 import {
   allowedLineCount,
@@ -132,10 +131,6 @@ test("local base resolution uses the branch merge-base and fails without origin/
 
 const entrypointCases = [
   {
-    surface: "mobile",
-    files: [{ relativeFile: "lib/oversized.dart", maxLines: 1200 }],
-  },
-  {
     surface: "web",
     files: [
       { relativeFile: "src/app/oversized.ts", maxLines: 1000 },
@@ -201,7 +196,6 @@ test("counts empty, LF, and CRLF content with the existing semantics", () => {
 
 test("surface entrypoints expose the exact ordered production policies", () => {
   const policies = [
-    [mobilePolicy, [["lib", [".dart"], 1200]]],
     [
       webPolicy,
       [

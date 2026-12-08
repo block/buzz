@@ -65,7 +65,6 @@ on:
     tags: ["relay-v[0-9]*"]
     paths:
       - "**"
-      - "!mobile/**"
       - "!docs/**"
       - "!bin/**"
       - "!sidecars/**"

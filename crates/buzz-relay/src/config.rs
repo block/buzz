@@ -297,7 +297,7 @@ pub struct Config {
     /// Unlike `relay_owner_pubkey` (a role *within* the deployment community),
     /// operators span tenants: they may create new communities and bootstrap
     /// initial owners, but hold no implicit tenant membership row.
-    /// Empty (the default) disables community provisioning entirely — fail closed.
+    /// When empty, only explicit Staff operators can use the management endpoints.
     ///
     /// Set via `RELAY_OPERATOR_PUBKEYS` as a comma-separated list of 64-char
     /// hex pubkeys. Invalid entries are rejected at startup (config error), not
@@ -373,6 +373,8 @@ pub struct Config {
     ///
     /// Default: `any`. Set via `BUZZ_WORKFLOW_AGENT_MENTIONS=any|owner`.
     pub workflow_agent_mentions: buzz_workflow::AgentMentions,
+    /// Permit plain HTTP for outbound workflow webhooks. Defaults to false.
+    pub workflow_allow_http_webhooks: bool,
 
     /// Optional override for ephemeral channel TTL (in seconds).
     /// When set, any channel created with a TTL tag will use this value instead
@@ -436,11 +438,12 @@ pub struct Config {
     pub admin: Option<AdminConfig>,
 
     /// Optional path to the web UI `dist/` directory.
-    /// When set, the relay serves the invite landing page and its static assets.
+    /// When set, the relay serves the invite landing page, the `/open/` link
+    /// page and their static assets.
     /// When unset, no static file serving happens (relay behaves as before).
     pub web_dir: Option<std::path::PathBuf>,
     /// Whether the configured web bundle serves Git browser routes in addition
-    /// to the public invite landing page. Defaults to false.
+    /// to the public invite and `/open/` link pages. Defaults to false.
     pub serve_git_web_gui: bool,
 
     /// NIP-FI federated-identity enforcement configuration.
@@ -517,6 +520,38 @@ fn positive_u64_from_env(name: &str, default: u64) -> Result<u64, ConfigError> {
         Err(std::env::VarError::NotPresent) => Ok(default),
         Err(std::env::VarError::NotUnicode(_)) => Err(ConfigError::InvalidValue(format!(
             "{name} must be valid Unicode"
+        ))),
+    }
+}
+
+const MAX_VIDEO_DURATION_SECS_VAR: &str = "BUZZ_MAX_VIDEO_DURATION_SECS";
+
+/// Reads `BUZZ_MAX_VIDEO_DURATION_SECS`. A malformed, zero, or out-of-range
+/// value fails startup instead of silently keeping the default limit.
+fn max_video_duration_secs_from_env() -> Result<u32, ConfigError> {
+    parse_max_video_duration_secs(std::env::var(MAX_VIDEO_DURATION_SECS_VAR))
+}
+
+fn parse_max_video_duration_secs(
+    raw: Result<String, std::env::VarError>,
+) -> Result<u32, ConfigError> {
+    const NAME: &str = MAX_VIDEO_DURATION_SECS_VAR;
+    match raw {
+        Ok(raw) => raw
+            .parse::<u32>()
+            .ok()
+            .filter(|secs| *secs > 0)
+            .ok_or_else(|| {
+                ConfigError::InvalidValue(format!(
+                    "{NAME} must be a positive integer no greater than {}",
+                    u32::MAX
+                ))
+            }),
+        Err(std::env::VarError::NotPresent) => {
+            Ok(buzz_media::config::DEFAULT_MAX_VIDEO_DURATION_SECS)
+        }
+        Err(std::env::VarError::NotUnicode(_)) => Err(ConfigError::InvalidValue(format!(
+            "{NAME} must be valid Unicode"
         ))),
     }
 }
@@ -1188,6 +1223,7 @@ impl Config {
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(500 * 1024 * 1024),
+            max_video_duration_secs: max_video_duration_secs_from_env()?,
             max_file_bytes: std::env::var("BUZZ_MAX_FILE_BYTES")
                 .ok()
                 .and_then(|v| v.parse().ok())
@@ -1651,6 +1687,7 @@ impl Config {
             media_uploads_per_minute,
             audit_enabled,
             workflow_agent_mentions,
+            workflow_allow_http_webhooks: parse_optional_bool("BUZZ_WORKFLOW_ALLOW_HTTP_WEBHOOKS")?,
             ephemeral_ttl_override,
             git_repo_path,
             git_pack_cache_path,
@@ -1972,6 +2009,67 @@ mod tests {
         }
     }
 
+    #[test]
+    fn max_video_duration_parse_defaults_and_rejects_bad_values() {
+        use std::env::VarError;
+        assert_eq!(
+            parse_max_video_duration_secs(Err(VarError::NotPresent)).unwrap(),
+            1800
+        );
+        assert_eq!(
+            parse_max_video_duration_secs(Ok("3600".into())).unwrap(),
+            3600
+        );
+        assert_eq!(
+            parse_max_video_duration_secs(Ok("4294967295".into())).unwrap(),
+            u32::MAX
+        );
+        // Invalid values are checked through the pure parser so no test ever
+        // puts an invalid value into the shared process environment.
+        for invalid in ["0", "-1", "30m", "", " 60", "4294967296"] {
+            assert!(
+                matches!(
+                    parse_max_video_duration_secs(Ok(invalid.into())),
+                    Err(ConfigError::InvalidValue(message))
+                    if message.contains(MAX_VIDEO_DURATION_SECS_VAR)
+                ),
+                "{invalid:?}"
+            );
+        }
+    }
+
+    /// Restores one environment variable on drop, including after a failed
+    /// assertion.
+    struct RestoreEnv {
+        name: &'static str,
+        before: Option<String>,
+    }
+
+    impl Drop for RestoreEnv {
+        fn drop(&mut self) {
+            match self.before.take() {
+                Some(value) => std::env::set_var(self.name, value),
+                None => std::env::remove_var(self.name),
+            }
+        }
+    }
+
+    #[test]
+    fn config_from_env_reads_max_video_duration() {
+        let (_fi, _cfg) = env_guards();
+        let _restore = RestoreEnv {
+            name: MAX_VIDEO_DURATION_SECS_VAR,
+            before: std::env::var(MAX_VIDEO_DURATION_SECS_VAR).ok(),
+        };
+        // Only valid values go into the environment: other tests may call
+        // `Config::from_env()` without these locks.
+        std::env::set_var(MAX_VIDEO_DURATION_SECS_VAR, "3600");
+        assert_eq!(
+            Config::from_env().unwrap().media.max_video_duration_secs,
+            3600
+        );
+    }
+
     // The three `source=database` startup guards. Mutation: dropping any one
     // lets that configuration start.
     #[test]
@@ -2154,7 +2252,7 @@ mod tests {
         );
         assert!(
             config.relay_operator_pubkeys.is_empty(),
-            "relay_operator_pubkeys should default empty (provisioning disabled)"
+            "relay_operator_pubkeys should default empty"
         );
         assert!(
             !config.allow_nip_oa_auth,
@@ -3016,6 +3114,27 @@ mod tests {
             std::env::set_var("BUZZ_AUDIT_ENABLED", value);
         } else {
             std::env::remove_var("BUZZ_AUDIT_ENABLED");
+        }
+    }
+
+    #[test]
+    fn workflow_http_webhooks_require_operator_opt_in() {
+        const NAME: &str = "BUZZ_WORKFLOW_ALLOW_HTTP_WEBHOOKS";
+        let _guards = env_guards();
+        let previous = std::env::var_os(NAME);
+        for (value, expected) in [(None, false), (Some("false"), false), (Some("true"), true)] {
+            match value {
+                Some(value) => std::env::set_var(NAME, value),
+                None => std::env::remove_var(NAME),
+            }
+            assert_eq!(
+                Config::from_env().unwrap().workflow_allow_http_webhooks,
+                expected
+            );
+        }
+        match previous {
+            Some(value) => std::env::set_var(NAME, value),
+            None => std::env::remove_var(NAME),
         }
     }
 

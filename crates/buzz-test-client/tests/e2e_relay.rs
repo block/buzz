@@ -326,6 +326,39 @@ async fn test_invite_mint_and_claim_admits_new_pubkey() {
     );
 }
 
+/// A never-expiring link mints with a null expiry, admits a joiner, and stops
+/// admitting once revoked by its code.
+#[tokio::test]
+#[ignore]
+async fn test_never_expiring_invite_claims_then_revokes() {
+    let owner = test_owner_keys();
+    seed_relay_owner(&owner).await;
+
+    let mint_response = invite_post(&owner, "/api/invites", r#"{"never_expires":true}"#).await;
+    assert_eq!(mint_response.status(), reqwest::StatusCode::OK);
+    let mint_json: serde_json::Value = mint_response.json().await.expect("mint JSON");
+    assert_eq!(mint_json.get("expires_at"), Some(&serde_json::Value::Null));
+    let code = mint_json
+        .get("code")
+        .and_then(serde_json::Value::as_str)
+        .expect("mint response includes code");
+    let claim_body = serde_json::json!({ "code": code }).to_string();
+
+    let claim_response = invite_post(&Keys::generate(), "/api/invites/claim", &claim_body).await;
+    assert_eq!(claim_response.status(), reqwest::StatusCode::OK);
+    let claim_json: serde_json::Value = claim_response.json().await.expect("claim JSON");
+    assert_eq!(
+        claim_json.get("status").and_then(serde_json::Value::as_str),
+        Some("joined")
+    );
+
+    let revoke_response = invite_post(&owner, "/api/invites/revoke", &claim_body).await;
+    assert_eq!(revoke_response.status(), reqwest::StatusCode::OK);
+
+    let refused = invite_post(&Keys::generate(), "/api/invites/claim", &claim_body).await;
+    assert_eq!(refused.status(), reqwest::StatusCode::FORBIDDEN);
+}
+
 /// Claiming an invite joins the new member to the community's default
 /// channels: the relay owner flags one, the claim puts the claimer on its
 /// kind:39002 roster and stores one relay-signed kind:44100 for them, and a
@@ -547,6 +580,54 @@ async fn test_send_event_and_receive_via_subscription() {
 
     client_a.disconnect().await.expect("disconnect A");
     client_b.disconnect().await.expect("disconnect B");
+}
+
+/// Live events keep a subscription id that needs JSON escaping.
+#[tokio::test]
+#[ignore]
+async fn test_live_event_keeps_escaped_sub_id() {
+    let url = relay_url();
+    let kind: u16 = 9;
+    let keys = Keys::generate();
+    let channel = create_test_channel(&keys).await;
+    let mut client = BuzzTestClient::connect(&url, &keys).await.expect("connect");
+
+    let sid = sub_id(r#"quote"back\slash"#);
+    let filter = Filter::new()
+        .kind(Kind::Custom(kind))
+        .custom_tags(SingleLetterTag::lowercase(Alphabet::H), [channel.as_str()]);
+    client
+        .subscribe(&sid, vec![filter])
+        .await
+        .expect("subscribe");
+    client
+        .collect_until_eose(&sid, Duration::from_secs(5))
+        .await
+        .expect("EOSE");
+
+    let content = format!("live {}", Uuid::new_v4());
+    let ok = client
+        .send_text_message(&keys, &channel, &content, kind)
+        .await
+        .expect("send");
+    assert!(ok.accepted, "relay rejected event: {}", ok.message);
+
+    match client
+        .recv_event(Duration::from_secs(5))
+        .await
+        .expect("recv")
+    {
+        RelayMessage::Event {
+            subscription_id,
+            event,
+        } => {
+            assert_eq!(subscription_id, sid);
+            assert_eq!(event.content, content);
+        }
+        other => panic!("Expected Event, got {other:?}"),
+    }
+
+    client.disconnect().await.expect("disconnect");
 }
 
 #[tokio::test]

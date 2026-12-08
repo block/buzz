@@ -1,0 +1,1 @@
+-- Desired schema for the webhook gateway. The initial gateway owns no tables.

@@ -26,13 +26,11 @@ jobs:
     outputs:
       rust: ${{ steps.selection.outputs.rust }}
       web: ${{ steps.selection.outputs.web }}
-      mobile: ${{ steps.selection.outputs.mobile }}
-      mobile-native: ${{ steps.selection.outputs.mobile-native }}
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
           fetch-depth: 2
-      - uses: cashapp/activate-hermit@cea9af7913204a965fd488637a8d1811bba2e616 # v1
+      - uses: $/.github/actions/setup
       # The first call of each Hermit tool downloads it. A stalled Node download
       # hung the selection step until this job's cap cancelled every gate. One
       # invocation fetches both tools, so its worst case (under 6 minutes)
@@ -72,6 +70,7 @@ jobs:
               - 'deny.toml'
               - '.github/workflows/ci.yml'
               - '.github/workflows/_ci-*.yml'
+              - '.github/actions/**'
               - 'docker-compose.yml'
               - 'docker-compose.ci.yml'
               - 'scripts/run-tests.sh'
@@ -81,56 +80,14 @@ jobs:
               - 'scripts/ci-hermit-retry.sh'
               - 'Justfile'
             web:
-              - 'web/**'
-              - 'pnpm-lock.yaml'
-            mobile:
-              - 'mobile/**'
-              # Cross-client vectors that mobile tests read from the repo root.
-              - 'test-fixtures/**'
-              - 'bin/flutter'
-              - 'bin/dart'
-              - 'bin/.flutter-*.pkg'
-              - 'Justfile'
-              - 'scripts/test-mobile-gateway-recipes.sh'
-              - 'scripts/test-mobile-pagination.sh'
-              - 'scripts/test-mobile-pagination-accessibility.sh'
-              - 'scripts/test-mobile-carousel.sh'
-              - 'scripts/test-mobile-member-picker.sh'
-              - 'scripts/test-mobile-setting-menu.sh'
-              - 'scripts/test-mobile-create-channel-accessibility.sh'
-              - 'scripts/mobile-release.sh'
-              - 'scripts/mobile-release-source.sh'
-              - 'scripts/mobile-worktree-overrides.sh'
-              - 'scripts/mobile-worktree-clean.sh'
-              - 'scripts/release-rulesets.sh'
-              - 'scripts/test-mobile-release-contract.sh'
-              - 'scripts/test-mobile-worktree-overrides.sh'
-              - 'scripts/ci-hermit-retry.sh'
-              - '.github/workflows/ci.yml'
-              - '.github/workflows/_ci-*.yml'
-            # What the Mobile Swift Native lane compiles and runs. Dart-only
-            # changes skip its simulator build; the Release lane still builds
-            # iOS for every mobile change.
-            mobile-native:
-              - 'mobile/ios/**'
-              - 'mobile/packages/**'
-              # Native code loads fonts and emoji data from the Flutter asset
-              # bundle, and the Xcode build runs a script from mobile/scripts.
-              - 'mobile/assets/**'
-              - 'mobile/scripts/**'
-              - 'mobile/pubspec.yaml'
-              - 'mobile/pubspec.lock'
-              - 'bin/flutter'
-              - 'bin/dart'
-              - 'bin/.flutter-*.pkg'
-              - 'scripts/test-mobile-pagination.sh'
-              - 'scripts/test-mobile-pagination-accessibility.sh'
-              - 'scripts/test-mobile-carousel.sh'
-              - 'scripts/test-mobile-member-picker.sh'
-              - 'scripts/test-mobile-setting-menu.sh'
-              - 'scripts/test-mobile-create-channel-accessibility.sh'
               - '.github/workflows/ci.yml'
               - '.github/workflows/_ci-clients.yml'
+              - '.github/actions/**'
+              - 'scripts/ci-hermit-retry.sh'
+              - 'scripts/ci-apt-retry.sh'
+              - 'Justfile'
+              - 'web/**'
+              - 'pnpm-lock.yaml'
       - name: Select runtime suites conservatively at the PR file-list limit
         id: selection
         env:
@@ -145,10 +102,6 @@ jobs:
         run: scripts/test-release-ref-contract.sh
       - name: Relay image eligibility contract
         run: scripts/test-relay-image-eligibility-workflow.sh
-      - name: Mobile release contract
-        run: scripts/test-mobile-release-contract.sh
-      - name: Mobile worktree identity contract
-        run: scripts/test-mobile-worktree-overrides.sh
       - name: Codex security review contract
         run: just security-review-check
       - name: Rust cache contract
@@ -178,11 +131,11 @@ jobs:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
       - name: Check for dead API token references in client code
         run: |
-          # Fail if dead API token patterns reappear in mobile, docs, or config.
+          # Fail if dead API token patterns reappear in docs or config.
           # Relay crates are excluded — they still use token auth internally.
           PATTERNS='TokenScope|MintTokenResponse|hasApiToken|spr_tok_'
-          PATHS='mobile/test/ mobile/lib/ .env.example'
-          EXCLUDES='--exclude-dir=node_modules --exclude-dir=.dart_tool'
+          PATHS='.env.example'
+          EXCLUDES='--exclude-dir=node_modules'
           if grep -rn $EXCLUDES -E "$PATTERNS" $PATHS 2>/dev/null; then
             echo "::error::Dead API token references found in client code. See above."
             exit 1
@@ -193,7 +146,7 @@ jobs:
     name: Rust
     needs: [changes]
     if: github.event_name == 'push' || needs.changes.outputs.rust == 'true'
-    uses: ./.github/workflows/_ci-rust.yml
+    uses: $/.github/workflows/_ci-rust.yml
     with:
       rust: ${{ needs.changes.outputs.rust == 'true' }}
       lane: required
@@ -202,7 +155,7 @@ jobs:
     name: Rust Cross-Compile
     needs: [changes]
     if: github.event_name == 'push' || needs.changes.outputs.rust == 'true'
-    uses: ./.github/workflows/_ci-rust.yml
+    uses: $/.github/workflows/_ci-rust.yml
     with:
       rust: ${{ needs.changes.outputs.rust == 'true' }}
       lane: cross-compile
@@ -211,7 +164,7 @@ jobs:
     name: Relay Artifact Producer
     needs: [changes]
     if: github.event_name == 'push' || needs.changes.outputs.rust == 'true'
-    uses: ./.github/workflows/_ci-relay.yml
+    uses: $/.github/workflows/_ci-relay.yml
     with:
       rust: ${{ needs.changes.outputs.rust == 'true' }}
       lane: artifacts
@@ -220,7 +173,7 @@ jobs:
     name: PostgreSQL Domain
     needs: [changes, relay-artifacts-domain]
     if: github.event_name == 'push' || needs.changes.outputs.rust == 'true'
-    uses: ./.github/workflows/_ci-relay.yml
+    uses: $/.github/workflows/_ci-relay.yml
     with:
       rust: ${{ needs.changes.outputs.rust == 'true' }}
       lane: postgres
@@ -229,7 +182,7 @@ jobs:
     name: Relay and PostgreSQL
     needs: [changes, relay-artifacts-domain]
     if: github.event_name == 'push' || needs.changes.outputs.rust == 'true'
-    uses: ./.github/workflows/_ci-relay.yml
+    uses: $/.github/workflows/_ci-relay.yml
     with:
       rust: ${{ needs.changes.outputs.rust == 'true' }}
       lane: required
@@ -237,26 +190,10 @@ jobs:
   clients:
     name: Clients
     needs: [changes]
-    if: github.event_name == 'push' || needs.changes.outputs.web == 'true' || needs.changes.outputs.mobile == 'true'
-    uses: ./.github/workflows/_ci-clients.yml
+    if: github.event_name == 'push' || needs.changes.outputs.web == 'true'
+    uses: $/.github/workflows/_ci-clients.yml
     with:
       web: ${{ needs.changes.outputs.web == 'true' }}
-      mobile: ${{ needs.changes.outputs.mobile == 'true' }}
-      lane: required
-
-  mobile-swift-domain:
-    name: Mobile Swift Domain
-    needs: [changes]
-    if: needs.changes.outputs.mobile == 'true'
-    uses: ./.github/workflows/_ci-clients.yml
-    with:
-      web: ${{ needs.changes.outputs.web == 'true' }}
-      mobile: ${{ needs.changes.outputs.mobile == 'true' }}
-      # Pull requests skip the Native lane for changes outside its paths. A
-      # push still runs it for every mobile change, so a Dart change that
-      # breaks a native test fails on its own commit.
-      mobile_native: ${{ github.event_name == 'push' || needs.changes.outputs.mobile-native == 'true' }}
-      lane: mobile-swift
 
   # Advisory flake check: repeats the tests a pull request changes. Its lanes
   # skip when no test changed and none of the required gates below reads them;
@@ -264,13 +201,13 @@ jobs:
   flake-check:
     name: Flake Check
     if: github.event_name == 'pull_request'
-    uses: ./.github/workflows/_ci-flake.yml
+    uses: $/.github/workflows/_ci-flake.yml
 
   security-domain:
     name: Security Domain
     needs: [changes]
     if: github.event_name == 'push' || needs.changes.outputs.rust == 'true'
-    uses: ./.github/workflows/_ci-security.yml
+    uses: $/.github/workflows/_ci-security.yml
     with:
       rust: ${{ needs.changes.outputs.rust == 'true' }}
 
@@ -384,20 +321,6 @@ jobs:
         env:
           SELECTION_RESULT: ${{ needs.changes.result }}
           RESULT: ${{ needs.clients.outputs.web_result }}
-        run: test "$SELECTION_RESULT" = success && test "$RESULT" = success
-
-  mobile:
-    name: Mobile
-    if: always() && (needs.changes.result != 'success' || ((github.event_name == 'push' || needs.changes.outputs.mobile == 'true')))
-    needs: [changes, clients]
-    runs-on: ubuntu-26.04
-    timeout-minutes: 5
-    permissions: {}
-    steps:
-      - name: Check Mobile result
-        env:
-          SELECTION_RESULT: ${{ needs.changes.result }}
-          RESULT: ${{ needs.clients.outputs.mobile_result }}
         run: test "$SELECTION_RESULT" = success && test "$RESULT" = success
 
   security:

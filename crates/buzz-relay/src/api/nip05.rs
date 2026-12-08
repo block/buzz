@@ -1,5 +1,6 @@
 //! NIP-05 identity verification endpoint.
 
+use buzz_db::Scope;
 use std::sync::Arc;
 
 use axum::{
@@ -46,7 +47,7 @@ pub async fn nostr_nip05(
             let domain = extract_domain(tenant.host());
             match state
                 .db
-                .get_user_by_nip05(tenant.community(), &name, &domain)
+                .get_user_by_nip05(Scope::Home(tenant.community()), &name, &domain)
                 .await
             {
                 Ok(Some(user)) => {

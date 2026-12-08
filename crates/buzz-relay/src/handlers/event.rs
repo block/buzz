@@ -1,5 +1,6 @@
 //! EVENT handler — WS dispatcher → ingest pipeline → fan-out.
 
+use buzz_db::Scope;
 use std::{collections::HashMap, sync::Arc};
 
 use axum::body::Bytes;
@@ -63,7 +64,12 @@ fn record_event_processing(start: std::time::Instant, outcome: &'static str) {
 }
 
 fn event_frame_for_sub(sub_id: &str, event_json: &str) -> String {
-    format!(r#"["EVENT","{}",{}]"#, sub_id, event_json)
+    // A JSON `Value` displays as JSON, so quotes and backslashes are escaped.
+    format!(
+        r#"["EVENT",{},{}]"#,
+        serde_json::Value::from(sub_id),
+        event_json
+    )
 }
 
 fn event_frame_bytes_for_sub(sub_id: &str, event_json: &str) -> Arc<Bytes> {
@@ -1192,7 +1198,7 @@ async fn set_agent_presence(
         let candidates: Vec<Vec<u8>> = unknown.iter().map(|a| a.to_bytes().to_vec()).collect();
         let linked = state
             .db
-            .owned_agents_among(community, &owner_bytes, &candidates)
+            .owned_agents_among(Scope::Home(community), &owner_bytes, &candidates)
             .await
             .map_err(|e| {
                 warn!(event_id = %event.id.to_hex(), "agent presence owner lookup failed: {e}");
@@ -1429,7 +1435,11 @@ async fn handle_agent_observer_event(
             None => {
                 let result = state
                     .db
-                    .is_agent_owner(conn.tenant.community(), &agent_bytes, &owner_bytes)
+                    .is_agent_owner(
+                        Scope::Home(conn.tenant.community()),
+                        &agent_bytes,
+                        &owner_bytes,
+                    )
                     .await;
                 match result {
                     Ok(v) => {
@@ -1592,6 +1602,15 @@ mod tests {
                 .as_ref(),
             expected.as_bytes()
         );
+    }
+
+    #[test]
+    fn fanout_event_frame_escapes_sub_id() {
+        for sub_id in [r#"quote"d"#, r"back\slash", r#"a","b"#] {
+            let frame = super::event_frame_for_sub(sub_id, r#"{"id":"abc"}"#);
+            let parsed: serde_json::Value = serde_json::from_str(&frame).expect(&frame);
+            assert_eq!(parsed, serde_json::json!(["EVENT", sub_id, {"id": "abc"}]));
+        }
     }
 
     #[test]
@@ -3503,6 +3522,7 @@ mod tests {
     // `state.config.database_url` (set by `DATABASE_URL` env var in CI, same
     // source `test_state()` uses — no hard-coded URL).
     mod postgres_tests {
+        use buzz_db::Scope;
 
         /// An authenticated WebSocket connection for `keys` in `tenant`, and
         /// the receiver its OK frames land on.
@@ -3593,7 +3613,7 @@ mod tests {
             let host = format!("ws-ban-gate-{}.test", uuid::Uuid::new_v4().simple());
             let community = state
                 .db
-                .ensure_configured_community(&host)
+                .ensure_configured_community(Scope::Fleet, &host)
                 .await
                 .expect("ensure community")
                 .id;
@@ -3602,14 +3622,14 @@ mod tests {
             for keys in [&owner, &agent] {
                 state
                     .db
-                    .ensure_user(community, keys.public_key().as_bytes())
+                    .ensure_user(Scope::Home(community), keys.public_key().as_bytes())
                     .await
                     .expect("ensure user");
             }
             state
                 .db
                 .set_agent_owner(
-                    community,
+                    Scope::Home(community),
                     agent.public_key().as_bytes(),
                     owner.public_key().as_bytes(),
                 )
@@ -3618,7 +3638,13 @@ mod tests {
             let owner_bytes = owner.public_key().to_bytes();
             state
                 .db
-                .ban_community_member(community, &owner_bytes, &owner_bytes, None, None)
+                .ban_community_member(
+                    Scope::Home(community),
+                    &owner_bytes,
+                    &owner_bytes,
+                    None,
+                    None,
+                )
                 .await
                 .expect("ban owner");
             (state, tenant, owner, agent)
@@ -3685,7 +3711,7 @@ mod tests {
             let host = format!("ws-cache-gate-{}.test", uuid::Uuid::new_v4().simple());
             let community = state
                 .db
-                .ensure_configured_community(&host)
+                .ensure_configured_community(Scope::Fleet, &host)
                 .await
                 .expect("ensure community")
                 .id;
@@ -3693,7 +3719,7 @@ mod tests {
             let user = nostr::Keys::generate();
             state
                 .db
-                .ensure_user(community, user.public_key().as_bytes())
+                .ensure_user(Scope::Home(community), user.public_key().as_bytes())
                 .await
                 .expect("ensure user");
             (state, tenant, user)

@@ -7,8 +7,8 @@ use tracing::{debug, warn};
 
 use buzz_core::filter::filters_match;
 use buzz_core::kind::{
-    is_unshared_gated_event, AUTHOR_ONLY_KINDS, KIND_AGENT_ENGRAM, KIND_DELETION,
-    KIND_HUDDLE_LIVENESS, P_GATED_KINDS, RESULT_GATED_KINDS, SHARED_GATED_KINDS,
+    is_unshared_gated_event, AUTHOR_ONLY_KINDS, KIND_AGENT_ENGRAM, KIND_HUDDLE_LIVENESS,
+    P_GATED_KINDS, RESULT_GATED_KINDS, SHARED_GATED_KINDS,
 };
 use buzz_core::tenant::TenantContext;
 use buzz_db::EventQuery;
@@ -183,7 +183,7 @@ pub async fn handle_admitted_req(
         &pubkey_bytes,
         &filters,
         &accessible_channels,
-        Some(&cached_access),
+        &cached_access,
         token_channel_ids.as_deref(),
     )
     .await
@@ -586,12 +586,8 @@ pub async fn handle_admitted_req(
                         &named_only,
                     ),
                 );
-                // Shared-gated visibility pushdown: set reader bytes so query_events
-                // appends the SQL visibility clause before ORDER/LIMIT, preventing
-                // newer private events from starving older shared ones off the page.
-                if filter_can_match_shared_gated_kinds(filter) {
-                    params.shared_gated_reader = Some(pubkey_bytes.clone());
-                }
+                // SQL visibility pushdown (author-only and shared-gated kinds) before ORDER/LIMIT.
+                params.reader = Some(pubkey_bytes.clone());
                 (idx, per_filter_channel, params)
             })
             .collect();
@@ -606,7 +602,9 @@ pub async fn handle_admitted_req(
             |(idx, per_filter_channel, params)| {
                 let db = db.clone();
                 async move {
-                    let filter_events = db.query_events_routed("req_historical", &params).await;
+                    let filter_events = db
+                        .query_events_routed(params.scope(), "req_historical", &params)
+                        .await;
                     (idx, per_filter_channel, filter_events)
                 }
             },
@@ -663,7 +661,11 @@ pub async fn handle_admitted_req(
                     }
                     s.into_iter().collect()
                 };
-                let channel_communities = match state.db.communities_of_channels(&distinct).await {
+                let channel_communities = match state
+                    .db
+                    .communities_of_channels(buzz_db::Scope::Fleet, &distinct)
+                    .await
+                {
                     Ok(m) => m,
                     Err(e) => {
                         warn!(
@@ -854,7 +856,10 @@ pub(crate) async fn confirm_requested_channel_access(
     }
     let members: HashSet<uuid::Uuid> = state
         .db
-        .membership_pairs(community, &unconfirmed, &[pubkey.to_vec()])
+        .membership_pairs(
+            buzz_db::Scope::Channels(community, unconfirmed.to_vec()),
+            &[pubkey.to_vec()],
+        )
         .await?
         .into_iter()
         .map(|(channel_id, _)| channel_id)
@@ -1063,8 +1068,8 @@ async fn handle_search_req(
                 let events = match state
                     .db
                     .get_events_by_ids_at_routed(
+                        buzz_db::Scope::Community(tenant.community()),
                         "req_search_hydrate",
-                        tenant.community(),
                         &hit_keys,
                     )
                     .await
@@ -1120,18 +1125,21 @@ async fn handle_search_req(
                         }
                         s.into_iter().collect()
                     };
-                    let channel_communities =
-                        match state.db.communities_of_channels(&distinct).await {
-                            Ok(m) => m,
-                            Err(e) => {
-                                warn!(
-                                    sub_id = %sub_id,
-                                    error_kind = %e.kind(),
-                                    "conformance row-community lookup failed"
-                                );
-                                std::collections::HashMap::new()
-                            }
-                        };
+                    let channel_communities = match state
+                        .db
+                        .communities_of_channels(buzz_db::Scope::Fleet, &distinct)
+                        .await
+                    {
+                        Ok(m) => m,
+                        Err(e) => {
+                            warn!(
+                                sub_id = %sub_id,
+                                error_kind = %e.kind(),
+                                "conformance row-community lookup failed"
+                            );
+                            std::collections::HashMap::new()
+                        }
+                    };
                     crate::conformance::record_read_by_id_rows(
                         &state.tracer,
                         state_snap,
@@ -1664,7 +1672,10 @@ async fn handle_huddle_liveness_req(
     crate::nip_fi_test_hooks::before_liveness_query(conn.tenant.community());
     let linked_sessions = match state
         .db
-        .huddle_started_links(conn.tenant.community(), parent_channel_ids, &session_ids)
+        .huddle_started_links(
+            buzz_db::Scope::Channels(conn.tenant.community(), parent_channel_ids.to_vec()),
+            &session_ids,
+        )
         .await
     {
         Ok(links) => links,
@@ -2029,22 +2040,6 @@ pub(crate) fn engram_filters_authorized(filters: &[Filter], authed_pubkey_hex: &
     })
 }
 
-/// Returns `true` if the filter CAN match author-only kinds — meaning it either
-/// has no `kinds` constraint (wildcard) or includes at least one author-only kind.
-///
-/// Used by the COUNT handler to force the fallback path (per-event filtering)
-/// instead of the fast `count_events()` which cannot exclude other authors'
-/// author-only events from the aggregate count.
-pub(crate) fn filter_can_match_author_only_kinds(filter: &Filter) -> bool {
-    filter.kinds.as_ref().is_none_or(|ks| {
-        ks.iter().any(|k| {
-            let k = k.as_u16() as u32;
-            // Deletions of author-only events inherit their privacy.
-            k == KIND_DELETION || AUTHOR_ONLY_KINDS.contains(&k)
-        })
-    })
-}
-
 /// Returns `true` if the filter CAN match any kind in [`SHARED_GATED_KINDS`] —
 /// meaning it either has no `kinds` constraint (wildcard) or explicitly includes
 /// one of them.
@@ -2181,6 +2176,46 @@ pub(crate) fn author_only_filters_authorized(filters: &[Filter], authed_pubkey_h
 mod tests {
     use super::*;
     use nostr::{Alphabet, Filter, SingleLetterTag};
+
+    /// Each channel pin on a history query maps to the scope that names it.
+    #[test]
+    fn channel_scoped_query_names_every_key_it_reads() {
+        let community = buzz_core::tenant::CommunityId::from_uuid(uuid::Uuid::new_v4());
+        let readable = uuid::Uuid::new_v4();
+        let unreadable = uuid::Uuid::new_v4();
+        let h = SingleLetterTag::lowercase(Alphabet::H);
+        let scoped = |filter: &Filter, accessible: &[uuid::Uuid]| {
+            let mut query = EventQuery::for_community(community);
+            apply_channel_scope_to_query(&mut query, filter, None, accessible);
+            query.scope()
+        };
+
+        // No #h, readable channels: those channels plus channel-less rows.
+        assert_eq!(
+            scoped(&Filter::new(), &[readable]),
+            buzz_db::Scope::Channels(community, vec![readable, buzz_db::HOME_CHANNEL_ID]),
+        );
+        // No #h, nothing readable: only channel-less rows.
+        assert_eq!(
+            scoped(&Filter::new(), &[]),
+            buzz_db::Scope::Channels(community, vec![buzz_db::HOME_CHANNEL_ID]),
+        );
+        // Explicit #h narrowed to nothing readable: no keys at all.
+        let only_unreadable = Filter::new().custom_tag(h, unreadable.to_string());
+        assert_eq!(
+            scoped(&only_unreadable, &[readable]),
+            buzz_db::Scope::Channels(community, Vec::new()),
+        );
+
+        // One pinned channel.
+        let mut query = EventQuery::for_community(community);
+        query.channel_id = Some(readable);
+        assert_eq!(query.scope(), buzz_db::Scope::Channel(community, readable));
+
+        // No pin at all: every channel in the community.
+        let query = EventQuery::for_community(community);
+        assert_eq!(query.scope(), buzz_db::Scope::Community(community));
+    }
 
     fn lifecycle_conn() -> (
         ConnectionState,
@@ -3975,21 +4010,7 @@ mod tests {
     }
 
     #[test]
-    fn count_fallback_covers_filters_that_can_match_private_deletions() {
-        assert!(filter_can_match_author_only_kinds(&Filter::new()));
-        assert!(filter_can_match_author_only_kinds(
-            &Filter::new().id(nostr::EventId::all_zeros())
-        ));
-        assert!(filter_can_match_author_only_kinds(
-            &Filter::new().kinds([nostr::Kind::EventDeletion, nostr::Kind::TextNote])
-        ));
-        assert!(!filter_can_match_author_only_kinds(
-            &Filter::new().kind(nostr::Kind::TextNote)
-        ));
-    }
-
-    #[test]
-    fn push_lease_requires_self_author_filter_and_count_fallback() {
+    fn push_lease_requires_self_author_filter() {
         let (owner, other, _) = three_pubkeys();
         let owner_key = nostr::PublicKey::from_hex(&owner).unwrap();
         let other_key = nostr::PublicKey::from_hex(&other).unwrap();
@@ -4007,7 +4028,6 @@ mod tests {
         ));
         assert!(!author_only_filters_authorized(&[foreign], &owner));
         assert!(!author_only_filters_authorized(&[bare], &owner));
-        assert!(filter_can_match_author_only_kinds(&own));
     }
 
     #[test]
@@ -4855,7 +4875,7 @@ mod tests {
                 .sign_with_keys(&author)
                 .expect("sign bare");
             for event in [&root, &bare] {
-                db.insert_event(community, event, Some(channel))
+                db.insert_event(buzz_db::Scope::Channel(community, channel), event)
                     .await
                     .expect("insert event");
             }
@@ -4867,7 +4887,7 @@ mod tests {
                 .pubkeys([alice.public_key(), bob.public_key()]);
             let params = filter_to_query_params(&filter, Some(channel), community);
             let ids: Vec<_> = db
-                .query_events_routed("req_historical", &params)
+                .query_events_routed(params.scope(), "req_historical", &params)
                 .await
                 .expect("query")
                 .into_iter()

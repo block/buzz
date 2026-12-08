@@ -20,7 +20,6 @@ import {
   hunkRanges,
   ITERATIONS,
   infraTest,
-  parseDartReport,
   parseJunit,
   runners,
   rustFeatureGraphs,
@@ -112,24 +111,20 @@ test("classification follows each runner's test file layout", () => {
   for (const [file, runner] of [
     ["crates/buzz-core/src/filter.rs", "rust"],
     ["crates/buzz-test-client/tests/e2e_relay.rs", "rust"],
-    ["mobile/test/features/invites/invite_join_provider_test.dart", "dart"],
   ])
     assert.equal(classify(file), runner, file);
   for (const file of [
     "crates/buzz-core/Cargo.toml",
     "crates/buzz-feature-flags/tests/fixtures/relay-feature-selection/src/main.rs",
     "crates/buzz-core/build.rs",
-    "mobile/lib/main.dart",
-    "mobile/test/helpers.dart",
     "scripts/flake-check.test.mjs",
     "web/src/x.test.mjs",
     // Selections are shell-split downstream; refuse unusual names.
-    "mobile/test/odd name_test.dart",
     "crates/buzz-core/src/$(id).rs",
   ])
     assert.equal(classify(file), undefined, file);
   // One output and one lane per runner.
-  assert.deepEqual(runners, ["rust", "dart"]);
+  assert.deepEqual(runners, ["rust"]);
 });
 
 test("-U0 hunks map to new-side ranges, with deletions attached to the preceding line and their old-side lines kept", () => {
@@ -491,8 +486,7 @@ test("select, through its entry point, repeats the binaries including a changed 
     /\| crates\/buzz-agent\/tests\/common\/mod\.rs \| rust \| helper for: anthropic_continuation, fake_llm, permission_boundary, regressions: \d+ test\(s\) \|/,
   );
   // One output per runner, as the workflow reads them.
-  assert.deepEqual(Object.keys(helper.outputs), ["rust", "dart"]);
-  assert.deepEqual(helper.outputs.dart, []);
+  assert.deepEqual(Object.keys(helper.outputs), ["rust"]);
   const binaries = new Set(
     helper.outputs.rust.map((entry) => entry.split("::")[0]),
   );
@@ -759,93 +753,6 @@ test("reports give per-test statuses per iteration", () => {
       ["buzz-core::e2e d", "failed"],
     ]),
   );
-  const event = (value) => JSON.stringify(value);
-  assert.deepEqual(
-    parseDartReport(
-      [
-        event({ type: "start", protocolVersion: "0.1.1" }),
-        event({ type: "suite", suite: { id: 7, path: "/m/test/a_test.dart" } }),
-        event({
-          type: "testStart",
-          test: { id: 1, name: "loading /m/test/a_test.dart", url: null },
-        }),
-        event({
-          type: "testDone",
-          testID: 1,
-          result: "success",
-          hidden: true,
-          skipped: false,
-        }),
-        event({
-          type: "testStart",
-          test: {
-            id: 2,
-            name: "group renders",
-            suiteID: 7,
-            url: "package:flutter_test/src/widget_tester.dart",
-          },
-        }),
-        event({
-          type: "testStart",
-          test: {
-            id: 3,
-            name: "group fails",
-            url: "file:///m/test/a_test.dart",
-          },
-        }),
-        event({
-          type: "testStart",
-          test: { id: 4, name: "later", url: "file:///m/test/b_test.dart" },
-        }),
-        event({
-          type: "testStart",
-          test: {
-            id: 5,
-            name: "widget renders",
-            url: "package:flutter_test/src/widget_tester.dart",
-            root_url: "file:///m/test/b_test.dart",
-          },
-        }),
-        "not json",
-        event({
-          type: "testDone",
-          testID: 2,
-          result: "success",
-          hidden: false,
-          skipped: false,
-        }),
-        event({
-          type: "testDone",
-          testID: 3,
-          result: "error",
-          hidden: false,
-          skipped: false,
-        }),
-        event({
-          type: "testDone",
-          testID: 4,
-          result: "success",
-          hidden: false,
-          skipped: true,
-        }),
-        event({
-          type: "testDone",
-          testID: 5,
-          result: "success",
-          hidden: false,
-          skipped: false,
-        }),
-        event({ type: "done", success: false }),
-      ].join("\n"),
-      "/m/",
-    ),
-    new Map([
-      ["test/a_test.dart › group renders", "passed"],
-      ["test/a_test.dart › group fails", "failed"],
-      ["test/b_test.dart › later", "skipped"],
-      ["test/b_test.dart › widget renders", "passed"],
-    ]),
-  );
 });
 
 test("repeat invocations mirror the lanes they stand in for", () => {
@@ -884,6 +791,14 @@ test("repeat invocations mirror the lanes they stand in for", () => {
     }
     graphs[crate].push({ features: features?.split(",") ?? [] });
   }
+  // The workspace unit run also enables reqwest through the relay dependency.
+  if (runsWorkspaceUnit) {
+    assert.match(
+      read("../crates/buzz-relay/Cargo.toml"),
+      /^buzz-workflow = \{ workspace = true, features = \["reqwest"\] \}$/m,
+    );
+    graphs["buzz-workflow"] = [{ features: ["reqwest"] }];
+  }
   assert.deepEqual(
     rustFeatureGraphs,
     Object.fromEntries(
@@ -904,7 +819,7 @@ test("repeat invocations mirror the lanes they stand in for", () => {
   const ci = read("../.github/workflows/ci.yml");
   assert.match(
     ci,
-    /^ {2}flake-check:\n(?: {4}.*\n)*? {4}if: github\.event_name == 'pull_request'\n(?: {4}.*\n)*? {4}uses: \.\/\.github\/workflows\/_ci-flake\.yml\n/m,
+    /^ {2}flake-check:\n(?: {4}.*\n)*? {4}if: github\.event_name == 'pull_request'\n(?: {4}.*\n)*? {4}uses: \$\/\.github\/workflows\/_ci-flake\.yml\n/m,
   );
   assert.doesNotMatch(ci, /needs: \[[^\]]*flake/);
 });

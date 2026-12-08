@@ -392,8 +392,8 @@ jobs:
             You are reviewing pull request #${{ needs.prepare-review.outputs.pr_number }}
             for Buzz, an open-source, Nostr-based collaboration platform. Buzz includes
             a multi-tenant Rust relay, Postgres event store and search, Redis pub/sub,
-            git smart HTTP hosting, workflow and agent execution surfaces, a browser
-            client, and a Flutter mobile client.
+            git smart HTTP hosting, workflow and agent execution surfaces, and a browser
+            client.
 
             The full pull request checkout and git history are available as untrusted
             review data under `${{ github.workspace }}/${{ env.REVIEW_REPOSITORY }}`.

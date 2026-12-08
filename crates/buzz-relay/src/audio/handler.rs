@@ -12,6 +12,7 @@
 //! ```
 
 use crate::access::{auth_error_code, AuthAttempt, AuthLine, AuthMethod, AuthResult};
+use buzz_db::Scope;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -980,7 +981,7 @@ async fn run_active_audio_connection(
     let mut nip_oa_owner = None;
     let relay_refusal = match crate::api::relay_members::check_relay_membership(
         &state,
-        tenant.community(),
+        &tenant,
         pubkey.as_bytes(),
         auth_tag_json.as_deref(),
         Some(signed_auth_created_at),
@@ -1135,6 +1136,9 @@ async fn run_active_audio_connection(
     // either closes this socket or is seen by the read.
     if let Some(owner) = nip_oa_owner {
         control.bind_owner(owner.to_bytes());
+        if token_owner.is_none() {
+            control.bind_nip_oa_owner(owner.to_bytes());
+        }
     }
     control.bind_pubkey(pubkey.to_bytes());
     let owner =
@@ -1330,7 +1334,11 @@ async fn run_active_audio_connection(
     // handles the same-room case.
     #[cfg(test)]
     crate::nip_fi_test_hooks::before_room_archive_recheck(tenant.community()).await;
-    match state.db.get_channel(tenant.community(), channel_id).await {
+    match state
+        .db
+        .get_channel(Scope::Channel(tenant.community(), channel_id))
+        .await
+    {
         Ok(ch) if ch.archived_at.is_some() => {
             shadow_attempt.refused();
             debug!(channel_id = %channel_id, "channel archived before room join");
@@ -2497,40 +2505,43 @@ impl crate::audio::room::RoomEndHandler for CommittedRoomEnd {
         }
         match state
             .db
-            .archive_channel_if(self.tenant.community(), room.channel_id, || async {
-                let Some(generation) = self.owner_generation else {
-                    return Ok(true);
-                };
-                let Some(mesh) = state.mesh() else {
-                    return Ok(false);
-                };
-                if !mesh.owners.owns_generation(room.channel_id, generation) {
-                    return Ok(false);
-                }
-                let fenced = buzz_relay_mesh::FencedHeader {
-                    session_id: room.channel_id,
-                    generation,
-                    owner_runtime_id: mesh.local_runtime_id,
-                };
-                let checked = tokio::time::timeout(
-                    Duration::from_secs(5),
-                    mesh.effective_directory()
-                        .validate(self.tenant.community(), &fenced),
-                )
-                .await;
-                match checked {
-                    Ok(Ok(())) => Ok(mesh.owners.owns_generation(room.channel_id, generation)),
-                    Ok(Err(
-                        buzz_relay_mesh::MeshError::StaleGeneration { .. }
-                        | buzz_relay_mesh::MeshError::NoActiveLease { .. }
-                        | buzz_relay_mesh::MeshError::OwnerMismatch { .. }
-                        | buzz_relay_mesh::MeshError::FutureGeneration { .. },
-                    )) => Ok(false),
-                    _ => Err(buzz_db::DbError::AccessDenied(
-                        "Huddle ownership could not be verified".into(),
-                    )),
-                }
-            })
+            .archive_channel_if(
+                Scope::Channel(self.tenant.community(), room.channel_id),
+                || async {
+                    let Some(generation) = self.owner_generation else {
+                        return Ok(true);
+                    };
+                    let Some(mesh) = state.mesh() else {
+                        return Ok(false);
+                    };
+                    if !mesh.owners.owns_generation(room.channel_id, generation) {
+                        return Ok(false);
+                    }
+                    let fenced = buzz_relay_mesh::FencedHeader {
+                        session_id: room.channel_id,
+                        generation,
+                        owner_runtime_id: mesh.local_runtime_id,
+                    };
+                    let checked = tokio::time::timeout(
+                        Duration::from_secs(5),
+                        mesh.effective_directory()
+                            .validate(self.tenant.community(), &fenced),
+                    )
+                    .await;
+                    match checked {
+                        Ok(Ok(())) => Ok(mesh.owners.owns_generation(room.channel_id, generation)),
+                        Ok(Err(
+                            buzz_relay_mesh::MeshError::StaleGeneration { .. }
+                            | buzz_relay_mesh::MeshError::NoActiveLease { .. }
+                            | buzz_relay_mesh::MeshError::OwnerMismatch { .. }
+                            | buzz_relay_mesh::MeshError::FutureGeneration { .. },
+                        )) => Ok(false),
+                        _ => Err(buzz_db::DbError::AccessDenied(
+                            "Huddle ownership could not be verified".into(),
+                        )),
+                    }
+                },
+            )
             .await
         {
             Ok(true) => {}
@@ -3233,7 +3244,7 @@ async fn check_membership_for_admission(
     // Load channel first — reject archived channels before any membership check.
     let channel = state
         .db
-        .get_channel(tenant.community(), channel_id)
+        .get_channel(Scope::Channel(tenant.community(), channel_id))
         .await
         .map_err(|e| match e {
             buzz_db::DbError::ChannelNotFound(_) => AdmissionRefusal::Denied("channel not found"),
@@ -3252,8 +3263,7 @@ async fn check_membership_for_admission(
         let linked = state
             .db
             .huddle_started_link_exists(
-                tenant.community(),
-                parent_id,
+                Scope::Channel(tenant.community(), parent_id),
                 channel_id,
                 &channel.created_by,
             )
@@ -3279,7 +3289,7 @@ async fn check_membership_for_admission(
     } else {
         parent_record = state
             .db
-            .get_channel(tenant.community(), lifecycle_parent_id)
+            .get_channel(Scope::Channel(tenant.community(), lifecycle_parent_id))
             .await
             .map_err(|e| match e {
                 buzz_db::DbError::ChannelNotFound(_) => {
@@ -3351,7 +3361,9 @@ async fn check_membership_for_admission(
     }
 
     // Auto-add path: private ephemeral channel + caller is member of parent.
-    if channel.ttl_seconds.is_some() {
+    // With `admin_adds` on, only the huddle's owners and admins add anyone,
+    // so nobody is auto-added on the parent's authority.
+    if channel.ttl_seconds.is_some() && !channel.admin_adds {
         let parent_member = state
             .is_member_cached(tenant.community(), lifecycle_parent_id, pubkey_bytes)
             .await
@@ -3542,9 +3554,11 @@ async fn commit_participant_join(
 
     // 2. Begin a caller-owned DB transaction admitted for this community,
     //    before any channel-row or huddle-link lock below.
+    //    The join writes the 48101 to the parent and locks both channels,
+    //    so it is a whole-community write.
     let mut tx = state
         .db
-        .begin_event_write_transaction(tenant.community())
+        .begin_event_write_transaction(buzz_db::WriteScope::Community(tenant.community()))
         .await?;
 
     // 3. Lock order. Every writer that takes more than one of a channel's
@@ -3680,6 +3694,18 @@ async fn commit_participant_join(
         .await?;
 
         if still_absent {
+            // `admin_adds` turned on since the pre-join check: no auto-add.
+            let admin_adds = buzz_db::channel_members::channel_write_settings_in_transaction(
+                membership.tx(),
+                channel_id,
+            )
+            .await?
+            .is_none_or(|settings| settings.admin_adds);
+            if admin_adds {
+                retire_shadow();
+                let _ = tx.rollback().await;
+                return Err(JoinCommitError::MembershipLost);
+            }
             membership
                 .insert_auto_membership(channel_id, pubkey_bytes, channel_created_by.as_slice())
                 .await?;
@@ -3690,7 +3716,7 @@ async fn commit_participant_join(
     // 4e. Joining is a write. Apply the pre-join write rule again, to the
     //     state these locks hold: in the huddle and in its lifecycle parent,
     //     an active member needs a role that may post, and a non-member needs
-    //     an open channel whose `join_role` is `member`. A non-member of a
+    //     an open channel whose `join_role` is `member`, without `admin_adds`. A non-member of a
     //     private scope has lost the membership the pre-join check saw (the
     //     auto-add above already made a private huddle's joiner a member).
     for scope in locked_channels.iter().copied() {
@@ -3710,13 +3736,14 @@ async fn commit_participant_join(
                 )
                 .await?;
                 match settings {
-                    Some((visibility, _)) if visibility != "open" => {
+                    Some(settings) if settings.visibility != "open" => {
                         Some(JoinCommitError::MembershipLost)
                     }
-                    Some((visibility, join_role))
+                    Some(settings)
                         if crate::handlers::ingest::non_member_may_post(
-                            &visibility,
-                            &join_role,
+                            &settings.visibility,
+                            &settings.join_role,
+                            settings.admin_adds,
                         ) =>
                     {
                         None
@@ -3899,7 +3926,10 @@ async fn commit_participant_join(
         // Best-effort mention insertion — outside the gate, failure is a warn.
         if let Err(e) = state
             .db
-            .insert_mentions(tenant.community(), &event, Some(parent_channel_id))
+            .insert_mentions(
+                buzz_db::Scope::Channel(tenant.community(), parent_channel_id),
+                &event,
+            )
             .await
         {
             warn!(event_id = %event_id_hex, "audio: failed to insert 48101 mentions: {e}");
@@ -4039,7 +4069,10 @@ async fn emit_participant_event(
     //    for the duration of the Redis pub/sub delivery and are lost forever.
     let stored = match state
         .db
-        .insert_event(tenant.community(), &event, Some(parent_channel_id))
+        .insert_event(
+            Scope::Channel(tenant.community(), parent_channel_id),
+            &event,
+        )
         .await
     {
         Ok((stored, true)) => stored,
@@ -4479,6 +4512,10 @@ mod tests {
             nostr::Keys::generate(),
             media_storage,
         );
+        // The nil community these tests bind is open, so the members-only
+        // read never reaches the unreachable database.
+        let mut state = state;
+        state.nip_fi_policy = Arc::new(crate::nip_fi_policy::OptionalPolicy);
         Arc::new(state)
     }
 
@@ -5530,7 +5567,10 @@ mod tests {
         let assertion = deadline.map(|deadline| {
             buzz_auth::VerifiedAssertion::for_test(Some(key.public_key()), vec![deadline])
         });
-        let state = audio_test_state().await;
+        let mut state = audio_test_state().await;
+        Arc::get_mut(&mut state)
+            .expect("unshared state")
+            .nip_fi_policy = Arc::new(crate::nip_fi_policy::OpenPolicy(community_uuid));
         let community = buzz_core::tenant::CommunityId::from_uuid(community_uuid);
         let tenant =
             buzz_core::tenant::TenantContext::resolved(community, "test.local".to_string());
@@ -7217,10 +7257,14 @@ mod tests {
         let assertion = VerifiedAssertion::for_test(Some(key.public_key()), vec![deadline]);
 
         // State with deny map; key is absent (not denied).
-        let state = audio_deny_state(None).await;
+        let mut state = audio_deny_state(None).await;
 
         // Unique community so hook and registry slots don't collide with parallel tests.
         let community = buzz_core::tenant::CommunityId::from_uuid(uuid::Uuid::new_v4());
+        std::sync::Arc::get_mut(&mut state)
+            .expect("unshared state")
+            .nip_fi_policy =
+            std::sync::Arc::new(crate::nip_fi_policy::OpenPolicy(*community.as_uuid()));
         let tenant =
             buzz_core::tenant::TenantContext::resolved(community, "test.local".to_string());
 
@@ -7454,9 +7498,12 @@ mod tests {
         }
 
         // State with deny map; key is absent (not denied) — the check must pass.
-        let state = audio_deny_state(None).await;
+        let mut state = audio_deny_state(None).await;
 
         let community = buzz_core::tenant::CommunityId::from_uuid(uuid::Uuid::new_v4());
+        Arc::get_mut(&mut state)
+            .expect("unshared state")
+            .nip_fi_policy = Arc::new(crate::nip_fi_policy::OpenPolicy(*community.as_uuid()));
         let tenant =
             buzz_core::tenant::TenantContext::resolved(community, "test.local".to_string());
 
@@ -8229,6 +8276,7 @@ mod tests {
 
     mod postgres_tests {
         use super::*;
+        use buzz_db::Scope;
 
         /// iat > C straddling a cutoff at the deny check: the scan skips it, the
         /// handler completes a real audio join, and redelivery never closes it.
@@ -8403,7 +8451,9 @@ mod tests {
 
         /// Joining a huddle is a write. For an ephemeral huddle the joiner
         /// needs a writing role in the huddle itself and in its lifecycle
-        /// parent, at the pre-join check and again at commit.
+        /// parent, at the pre-join check and again at commit. A private
+        /// huddle with `admin_adds` on auto-adds nobody.
+        /// Mutation: drop either `admin_adds` auto-add guard → RED.
         #[tokio::test]
         #[ignore = "requires Postgres — runs in postgres-ci nextest lane"]
         async fn huddle_join_needs_a_write_role_in_the_huddle_and_its_parent() {
@@ -8678,6 +8728,53 @@ mod tests {
                     }
                 );
             }
+            // With `admin_adds` on in the private huddle, a parent member is
+            // not auto-added: refused at the pre-join check, and at commit
+            // when it was turned on after that check.
+            let set_child_admin_adds = |admin_adds: bool| {
+                let pool = pool.clone();
+                async move {
+                    sqlx::query(
+                        "UPDATE channels SET admin_adds = $3 \
+                         WHERE community_id = $1 AND id = $2",
+                    )
+                    .bind(community_uuid)
+                    .bind(child_id)
+                    .bind(admin_adds)
+                    .execute(&pool)
+                    .await
+                    .expect("set huddle admin_adds");
+                }
+            };
+            set_role(parent_id, Some("member")).await;
+            set_role(child_id, None).await;
+            set_child_admin_adds(true).await;
+            assert!(matches!(
+                admit().await,
+                Err(AdmissionRefusal::Denied("not a member"))
+            ));
+            set_child_admin_adds(false).await;
+            let Ok(admission @ MembershipAdmission::AutoAddRequired { .. }) = admit().await else {
+                panic!("a parent member is auto-added while admin_adds is off");
+            };
+            set_child_admin_adds(true).await;
+            let result = commit(child_id, parent_id, admission).await;
+            assert!(
+                matches!(result, Err(JoinCommitError::MembershipLost)),
+                "admin_adds turned on before the commit: {result:?}"
+            );
+            assert_eq!(
+                state
+                    .db
+                    .get_member_role(
+                        buzz_db::Scope::Channel(tenant.community(), child_id),
+                        &joiner
+                    )
+                    .await
+                    .expect("read huddle role"),
+                None,
+                "no auto-added huddle membership"
+            );
             let rows: i64 = sqlx::query_scalar(
                 "SELECT COUNT(*) FROM events \
                  WHERE community_id = $1 AND channel_id = $2 AND kind = 48101",
@@ -8768,7 +8865,7 @@ mod tests {
                             state
                                 .db
                                 .ban_community_member(
-                                    community,
+                                    Scope::Home(community),
                                     &owner_bytes,
                                     &owner_bytes,
                                     None,
@@ -8782,14 +8879,14 @@ mod tests {
                             for key in [agent.public_key(), prior] {
                                 state
                                     .db
-                                    .ensure_user(community, key.as_bytes())
+                                    .ensure_user(Scope::Home(community), key.as_bytes())
                                     .await
                                     .expect("ensure user");
                             }
                             assert!(state
                                 .db
                                 .set_agent_owner(
-                                    community,
+                                    Scope::Home(community),
                                     agent.public_key().as_bytes(),
                                     prior.as_bytes()
                                 )
@@ -9702,7 +9799,10 @@ mod tests {
             );
 
             // ── Archive now succeeds — lock is released ───────────────────────
-            let archive_after_commit = state.db.archive_channel(community_id, channel_id).await;
+            let archive_after_commit = state
+                .db
+                .archive_channel(Scope::Channel(community_id, channel_id))
+                .await;
             assert!(
                 archive_after_commit.is_ok(),
                 "F2b: archive must succeed after join transaction commits; \
@@ -9910,7 +10010,7 @@ mod tests {
             // ── Archive now succeeds ──────────────────────────────────────────
             let archive_after_commit = state
                 .db
-                .archive_channel(community_id, child_channel_id)
+                .archive_channel(Scope::Channel(community_id, child_channel_id))
                 .await;
             assert!(
                 archive_after_commit.is_ok(),
@@ -11656,7 +11756,7 @@ mod tests {
             // empty audio map. Remote removal invokes this same finalizer.
             assert!(state
                 .db
-                .get_channel(community, channel_id)
+                .get_channel(Scope::Channel(community, channel_id))
                 .await
                 .unwrap()
                 .archived_at
@@ -11833,7 +11933,7 @@ mod tests {
                 if archived_first {
                     state
                         .db
-                        .archive_channel(community, channel_id)
+                        .archive_channel(Scope::Channel(community, channel_id))
                         .await
                         .unwrap();
                 }
@@ -11873,7 +11973,7 @@ mod tests {
                 );
                 assert!(state
                     .db
-                    .get_channel(community, channel_id)
+                    .get_channel(Scope::Channel(community, channel_id))
                     .await
                     .unwrap()
                     .archived_at
@@ -16238,7 +16338,7 @@ mod tests {
                 state
                     .db
                     .is_agent_owner(
-                        tenant.community(),
+                        Scope::Home(tenant.community()),
                         agent.public_key().as_bytes(),
                         owner.public_key().as_bytes(),
                     )
@@ -16313,7 +16413,7 @@ mod tests {
                     state
                         .db
                         .add_relay_member(
-                            community,
+                            Scope::Home(community),
                             &owner.public_key().to_hex(),
                             "member",
                             None,
@@ -16328,7 +16428,7 @@ mod tests {
                         state
                             .db
                             .add_relay_member(
-                                community,
+                                Scope::Home(community),
                                 &agent.public_key().to_hex(),
                                 "member",
                                 None,
@@ -16340,7 +16440,13 @@ mod tests {
                         let owner_bytes = owner.public_key().to_bytes();
                         state
                             .db
-                            .ban_community_member(community, &owner_bytes, &owner_bytes, None, None)
+                            .ban_community_member(
+                                Scope::Home(community),
+                                &owner_bytes,
+                                &owner_bytes,
+                                None,
+                                None,
+                            )
                             .await
                             .expect("ban owner");
                     }
@@ -16350,7 +16456,7 @@ mod tests {
                             state
                                 .db
                                 .ensure_user_for_authorization(
-                                    community,
+                                    Scope::Home(community),
                                     key.public_key().as_bytes(),
                                 )
                                 .await
@@ -16359,7 +16465,7 @@ mod tests {
                         assert!(state
                             .db
                             .set_agent_owner_for_authorization(
-                                community,
+                                Scope::Home(community),
                                 agent.public_key().as_bytes(),
                                 prior.public_key().as_bytes(),
                             )
@@ -16384,7 +16490,7 @@ mod tests {
                     assert!(state
                         .db
                         .is_agent_owner(
-                            community,
+                            Scope::Home(community),
                             agent.public_key().as_bytes(),
                             owner.public_key().as_bytes(),
                         )
@@ -16409,7 +16515,7 @@ mod tests {
                         !state
                             .db
                             .is_agent_owner(
-                                community,
+                                Scope::Home(community),
                                 agent.public_key().as_bytes(),
                                 owner.public_key().as_bytes(),
                             )
@@ -16442,14 +16548,17 @@ mod tests {
             for key in [&agent, &prior_owner] {
                 state
                     .db
-                    .ensure_user_for_authorization(tenant.community(), key.public_key().as_bytes())
+                    .ensure_user_for_authorization(
+                        Scope::Home(tenant.community()),
+                        key.public_key().as_bytes(),
+                    )
                     .await
                     .expect("seed user");
             }
             assert!(state
                 .db
                 .set_agent_owner_for_authorization(
-                    tenant.community(),
+                    Scope::Home(tenant.community()),
                     agent.public_key().as_bytes(),
                     prior_owner.public_key().as_bytes(),
                 )
@@ -16492,7 +16601,7 @@ mod tests {
             state
                 .db
                 .ban_community_member(
-                    tenant.community(),
+                    Scope::Home(tenant.community()),
                     &member_key.public_key().to_bytes(),
                     &nostr::Keys::generate().public_key().to_bytes(),
                     None,
@@ -16617,7 +16726,7 @@ mod tests {
             state
                 .db
                 .ban_community_member(
-                    community,
+                    Scope::Home(community),
                     &member_bytes,
                     &nostr::Keys::generate().public_key().to_bytes(),
                     None,
@@ -16682,7 +16791,7 @@ mod tests {
             state
                 .db
                 .ban_community_member(
-                    tenant.community(),
+                    Scope::Home(tenant.community()),
                     &agent.public_key().to_bytes(),
                     &nostr::Keys::generate().public_key().to_bytes(),
                     None,
@@ -16764,7 +16873,7 @@ mod tests {
                 !state
                     .db
                     .is_agent_owner(
-                        community,
+                        Scope::Home(community),
                         agent.public_key().as_bytes(),
                         owner.public_key().as_bytes(),
                     )

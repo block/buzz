@@ -9,6 +9,7 @@ use axum::{
 };
 use buzz_auth::{DenialClass, NipFiMode};
 use buzz_db::community_auth::CommunityAuthPolicy;
+use buzz_db::Scope;
 use futures_util::future::{BoxFuture, FutureExt};
 
 pub(crate) const POLICY_READ_BUDGET: std::time::Duration = std::time::Duration::from_millis(500);
@@ -26,7 +27,7 @@ impl PolicySource for buzz_db::Db {
         host: &'a str,
     ) -> BoxFuture<'a, Result<Option<CommunityAuthPolicy>, ()>> {
         async move {
-            self.community_auth_policy_lease_for_host(host)
+            self.community_auth_policy_lease_for_host(Scope::Fleet, host)
                 .await
                 .map_err(|_| ())
         }
@@ -205,7 +206,9 @@ pub(crate) async fn bind_for_upgrade(
     }
     let binding = tokio::time::timeout(
         POLICY_READ_BUDGET,
-        state.db.community_auth_binding_for_host(&host),
+        state
+            .db
+            .community_auth_binding_for_host(Scope::Fleet, &host),
     )
     .await;
     let (row, policy) = match binding {
@@ -297,6 +300,30 @@ impl PolicySource for OptionalPolicy {
                 community_id: uuid::Uuid::nil(),
                 requires_nip_fi: false,
                 policy_generation: 0,
+                require_relay_membership: false,
+            }))
+        }
+        .boxed()
+    }
+}
+
+/// An open, NIP-FI-optional policy for one community, so admission skips
+/// the members-only database read.
+#[cfg(test)]
+pub(crate) struct OpenPolicy(pub uuid::Uuid);
+#[cfg(test)]
+impl PolicySource for OpenPolicy {
+    fn lookup<'a>(
+        &'a self,
+        _host: &'a str,
+    ) -> BoxFuture<'a, Result<Option<CommunityAuthPolicy>, ()>> {
+        let community_id = self.0;
+        async move {
+            Ok(Some(CommunityAuthPolicy {
+                community_id,
+                requires_nip_fi: false,
+                policy_generation: 0,
+                require_relay_membership: false,
             }))
         }
         .boxed()

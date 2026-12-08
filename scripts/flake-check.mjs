@@ -1,5 +1,5 @@
 // Advisory pull-request flake check. `select` maps a diff to the tests it
-// changed, per runner; `rust` and `dart` repeat a selection and report every
+// changed, per runner; `rust` repeats a selection and reports every
 // iteration.
 import { spawnSync } from "node:child_process";
 import {
@@ -20,7 +20,7 @@ export const ITERATIONS = 10;
 // sweeping refactor rather than a test change worth ten repetitions, so the
 // lane skips rather than overrunning its timeout.
 export const MAX_OUTPUT_BYTES = 64 * 1024;
-export const runners = ["rust", "dart"];
+export const runners = ["rust"];
 // A test file of the root cargo workspace's crates (crates/*), which the
 // `rust` lane repeats with nextest.
 const rustLayout = /^(crates\/[^/]+)\/(src|tests)\/((?!fixtures\/).*)\.rs$/;
@@ -52,18 +52,18 @@ export const infraTest = (binaryName, name) =>
 export const rustFeatureGraphs = {
   "buzz-core": [{ features: [] }, { features: ["http-client"] }],
   "buzz-feature-flags": [{ features: ["launchdarkly"] }],
+  "buzz-workflow": [{ features: ["reqwest"] }],
   "buzz-push-gateway": [
     { features: [] },
     { features: ["personal-dev-app-attest"] },
   ],
 };
 
-// Mirrors the root cargo workspace's packages and mobile's test directory.
-// Paths are later split on whitespace in a shell, so admit only plain names.
+// Mirrors the root cargo workspace's packages. Paths are later split on
+// whitespace in a shell, so admit only plain names.
 export function classify(file) {
   if (!/^[\w./@-]+$/.test(file)) return undefined;
   if (rustFile(file)) return "rust";
-  if (/^mobile\/test\/.*_test\.dart$/.test(file)) return "dart";
   return undefined;
 }
 
@@ -568,7 +568,7 @@ function select(base = "HEAD^1", head = "HEAD") {
       "",
       ...(rows.length
         ? ["| File | Runner | Selection |", "| --- | --- | --- |", ...rows]
-        : ["No Rust or Flutter test files changed."]),
+        : ["No Rust test files changed."]),
       "",
       "",
     ].join("\n"),
@@ -833,78 +833,10 @@ function repeatRust(entries, iterations) {
   if (unlisted.length) process.exitCode = 1;
 }
 
-// Per-test statuses of a `dart test` JSON report (one event per line), keyed
-// `<file> › <name>`. Hidden entries are the runner's own file-loading steps.
-// A test declared through a helper (every `testWidgets` is) has the helper's
-// `package:` URL as its `url`, so its file comes from its suite, else from
-// `root_url`.
-export function parseDartReport(text, mobileRoot = `${root}mobile/`) {
-  const started = new Map();
-  const suites = new Map();
-  const statuses = new Map();
-  for (const line of text.split("\n")) {
-    let event;
-    try {
-      event = JSON.parse(line);
-    } catch {
-      continue;
-    }
-    if (event.type === "suite") suites.set(event.suite.id, event.suite.path);
-    if (event.type === "testStart") started.set(event.test.id, event.test);
-    if (event.type !== "testDone" || event.hidden) continue;
-    const test = started.get(event.testID);
-    if (!test) continue;
-    const url = test.root_url ?? test.url;
-    const source = suites.get(test.suiteID) ??
-      (url?.startsWith("file:") ? fileURLToPath(url) : url ?? "unknown");
-    const file = source.replace(mobileRoot, "");
-    statuses.set(
-      `${file} › ${test.name}`,
-      event.skipped
-        ? "skipped"
-        : event.result === "success"
-          ? "passed"
-          : "failed",
-    );
-  }
-  return statuses;
-}
-
-// `flutter test` has no repeat flag; each iteration recompiles only the
-// selected files, as the sharded mobile lane does.
-function repeatDart(files, iterations) {
-  const dir = resultsDir("dart");
-  const runs = [];
-  // The Justfile unsets these so a worktree's git context never reaches flutter.
-  const { GIT_DIR, GIT_WORK_TREE, ...env } = process.env;
-  for (let i = 1; i <= iterations; i += 1) {
-    const reportFile = `${dir}/iter-${i}.json`;
-    const result = run(
-      "flutter",
-      [
-        "test",
-        `--file-reporter=json:${reportFile}`,
-        ...files.map((file) => file.replace(/^mobile\//, "")),
-      ],
-      { cwd: `${root}mobile`, env, stdio: "inherit" },
-    );
-    let statuses = new Map();
-    try {
-      statuses = parseDartReport(readFileSync(reportFile, "utf8"));
-    } catch {
-      statuses = new Map();
-    }
-    const ok = result.status === 0 && statuses.size > 0;
-    runs.push({ ok, statuses });
-    progress(i, iterations, ok);
-  }
-  report("Flake check (Flutter)", runs);
-}
-
 function main() {
   const [command, ...args] = process.argv.slice(2);
   if (command === "select" && args.length <= 2) return select(...args);
-  const repeat = { rust: repeatRust, dart: repeatDart }[command];
+  const repeat = { rust: repeatRust }[command];
   if (repeat) {
     const iterations = Number(
       args
@@ -916,7 +848,7 @@ function main() {
       return repeat(entries, iterations);
   }
   throw new Error(
-    "usage: flake-check select [base] [head] | rust|dart [--iterations=N] <entry…>",
+    "usage: flake-check select [base] [head] | rust [--iterations=N] <entry…>",
   );
 }
 

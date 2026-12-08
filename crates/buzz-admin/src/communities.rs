@@ -2,6 +2,7 @@
 
 use anyhow::{Context, Result};
 use buzz_core::tenant::{normalize_host, relay_url_authority, TenantContext, MAX_HOST_LEN};
+use buzz_db::Scope;
 use buzz_db::{ArchivedCommunityRecord, UnarchivedCommunityRecord};
 use buzz_pubsub::conn_control::ConnControl;
 use buzz_pubsub::PubSubManager;
@@ -88,7 +89,7 @@ async fn archive(
 
     let db = crate::connect_db().await?;
     let record = db
-        .archive_community_owned_by(&host, &owner_pubkey, &deployment_host)
+        .archive_community_owned_by(Scope::Fleet, &host, &owner_pubkey, &deployment_host)
         .await?
         .ok_or_else(|| {
             anyhow::anyhow!(
@@ -135,7 +136,7 @@ async fn unarchive(
 
     let db = crate::connect_db().await?;
     let record = match db
-        .unarchive_community_owned_by(&host, &owner_pubkey)
+        .unarchive_community_owned_by(Scope::Fleet, &host, &owner_pubkey)
         .await?
     {
         buzz_db::UnarchiveCommunityResult::Unarchived(record) => record,
