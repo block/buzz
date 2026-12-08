@@ -180,12 +180,12 @@ impl ProvenCaller {
         const SUMMARIZED: [&str; 9] = [
             "kinds", "authors", "ids", "#h", "#p", "since", "until", "limit", "search",
         ];
-        let predicates = |v: &'_ Value| -> &'_ Value {
+        fn predicates(v: &Value) -> &Value {
             match v.get("artifact").and_then(Value::as_str) {
                 Some("incremental" | "summary") => v.get("query").unwrap_or(v),
                 _ => v,
             }
-        };
+        }
         self.count_read(crate::metrics::ReadShape::of_raw(
             raw.iter().map(predicates),
         ));

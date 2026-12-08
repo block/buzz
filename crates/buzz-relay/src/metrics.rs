@@ -671,7 +671,7 @@ pub(crate) const fn actor_type(admitted_agent: Option<bool>) -> &'static str {
 
 /// The `shape` label of a read: the most specific tag any of its filters
 /// selects on, in this order. `mentions`: `#p`. `dtag`: `#d`. `etag_atag`:
-/// `#e` or `#a`. `channel`: `#h` (and every NIP-AR sync). `other`: none.
+/// `#e` or `#a`. `channel`: `#h`. `other`: none.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum ReadShape {
     Mentions,
