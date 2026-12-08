@@ -1,0 +1,23 @@
+# syntax=docker/dockerfile:1.7
+# Same pinned native build/runtime bases as the webhook gateway.
+FROM rust:1.98-bookworm@sha256:93ce27a88655056a51dbdd8f5f2d7ddc071c7b0070fb288a37b5a285fc83971e AS builder
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends cmake \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /build
+COPY . .
+RUN cargo build --locked --release -p buzz-metrics-ingest --bin buzz-metrics-ingest \
+    && strip target/release/buzz-metrics-ingest
+
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
+LABEL org.opencontainers.image.source="https://github.com/block/buzz" \
+      org.opencontainers.image.title="Buzz Metrics Ingest" \
+      org.opencontainers.image.description="NIP-98 authenticated client telemetry intake for OTLP collectors" \
+      org.opencontainers.image.licenses="Apache-2.0"
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=builder /build/target/release/buzz-metrics-ingest /usr/local/bin/buzz-metrics-ingest
+USER 65532:65532
+EXPOSE 8080 8081
+ENTRYPOINT ["/usr/local/bin/buzz-metrics-ingest"]

@@ -1,0 +1,37 @@
+[package]
+name = "buzz-metrics-ingest"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Authenticated, schema-validated client telemetry intake for OTLP collectors"
+
+[features]
+integration-tests = []
+
+[dependencies]
+axum = { workspace = true }
+base64 = { workspace = true }
+buzz-auth = { path = "../buzz-auth" }
+buzz-core = { path = "../buzz-core" }
+buzz-pubsub = { path = "../buzz-pubsub" }
+hex = { workspace = true }
+ipnet = "2"
+metrics = { workspace = true }
+metrics-exporter-prometheus = { workspace = true }
+nostr = { workspace = true }
+redis = { workspace = true }
+reqwest = { workspace = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+url = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+tower = { workspace = true }
