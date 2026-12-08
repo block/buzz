@@ -291,8 +291,10 @@ When present, either object also carries `message_data_json`. The signed event
 must contain exactly one `message-data` tag with that string. When the field is
 absent, the signed event must omit the tag.
 
-The gateway verifies the returned event and saves it before publication. A
-retry reuses that signed event. If its timestamp expires, the gateway checks
+The gateway verifies the returned event and measures its serialized WebSocket
+frame. Frames over 512 KiB fail the outbox row before the gateway saves or
+sends the event. For events within the limit, the gateway saves the signed
+event before publication and reuses it on retry. If its timestamp expires, the gateway checks
 the relay for its ID before requesting a fresh signature. The same agent
 authenticates the profile and subscription reads. Each gateway process shares one
 WebSocket per community and remote source agent across subscription updates,
@@ -304,7 +306,8 @@ uses NIP-42 alone, set `BUZZ_WEBHOOK_SIGNER_ASSERTIONS=false`.
 
 A remote-only deployment can omit `BUZZ_WEBHOOK_SIGNING_KEY`. When both are
 configured, the local key serves legacy registrations without a bound agent.
-A refusal by the remote custodian fails or retries the bound agent's request.
+An HTTP 413 from `sign-message` fails the outbox row on the first attempt.
+Transient custody failures such as HTTP 503 retry with backoff.
 
 ### 7. Send a webhook
 
