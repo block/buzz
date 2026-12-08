@@ -273,8 +273,8 @@ the row plays the part A3 gives the pointer: at most one swap predicated on
 the same manifest commits. Packs and the manifest are still written to the
 object store first (§Push steps 4–6), content-addressed and inert until the
 row names them. Only the pointer changes role. The announcement creates it
-once, create-only (`If-None-Match: *`) and outside any serving lease, naming the
-seed: the canonical empty manifest with HEAD `refs/heads/main` and no publish
+once, create-only (`If-None-Match: *`) under the announcement's serving-write
+lease, naming the seed: the canonical empty manifest with HEAD `refs/heads/main` and no publish
 stamp. After that it is a cache written after commit, still by CAS, and only by
 a land under its serving lease: a read or a write's load writes nothing to the
 object store. Each manifest names its parent, so a reader tells a trailing
