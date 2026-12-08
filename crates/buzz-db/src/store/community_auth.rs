@@ -168,6 +168,53 @@ const RECEIPT: &str = "SELECT u.operation_id, u.target_community_id, u.expected_
     LEFT JOIN communities c ON c.id = u.target_community_id
     WHERE u.operation_id = $1";
 
+/// Most concurrent host-policy reads per process. The relay single-flights
+/// reads per host, so this bounds distinct hosts refreshing at once.
+const HOST_POLICY_POOL_SIZE: u32 = 2;
+/// Every host-policy statement finishes inside the relay's 500 ms read budget.
+const HOST_POLICY_STATEMENT_TIMEOUT: &str = "400";
+
+/// Connect the pool for host-policy reads
+/// ([`Db::community_auth_policy_lease_for_host`],
+/// [`Db::community_auth_binding_for_host`]).
+///
+/// Every HTTP request and WebSocket upgrade can need one of these reads
+/// within the relay's 500 ms budget, and a cached lease lasts only 1 s. On
+/// the serving pool, a reconnect storm after a rollout drain queues them
+/// behind request traffic: every read misses its budget, nothing is cached,
+/// and every request on the pod fails as authorization unavailable. A pool
+/// of their own keeps these reads independent of serving load.
+///
+/// It reuses the writer's credentials and connection lifetime, so it
+/// follows writer failover. It skips the writer `after_connect` policy:
+/// it only reads, so it installs only its own short timeouts. It is lazy,
+/// so a writer outage cannot make startup depend on it, and keeps one
+/// connection warm so a read rarely pays for a dial.
+pub(crate) fn connect_host_policy_pool(writer: &sqlx::PgPool) -> sqlx::PgPool {
+    sqlx::postgres::PgPoolOptions::new()
+        .max_connections(HOST_POLICY_POOL_SIZE)
+        .min_connections(1)
+        .acquire_timeout(std::time::Duration::from_millis(500))
+        .max_lifetime(writer.options().get_max_lifetime())
+        .after_connect(|conn, _meta| {
+            Box::pin(async move {
+                sqlx::query(
+                    "SELECT set_config('statement_timeout', $1, false), \
+                            set_config('idle_in_transaction_session_timeout', $1, false)",
+                )
+                .bind(HOST_POLICY_STATEMENT_TIMEOUT)
+                .execute(&mut *conn)
+                .await?;
+                Ok(())
+            })
+        })
+        .connect_lazy_with(
+            (*writer.connect_options())
+                .clone()
+                .application_name("buzz-host-policy"),
+        )
+}
+
 impl Db {
     /// Read a cacheable serving policy under the host's shared lease lock.
     ///
@@ -186,7 +233,7 @@ impl Db {
         scope.fleet_key()?;
         let host = buzz_core::tenant::normalize_host(host);
         let connection = crate::observability::acquire_writer(
-            &self.pool,
+            &self.host_policy_pool,
             crate::observability::WriterOperation::Authorization,
         )
         .await?;
@@ -229,7 +276,7 @@ impl Db {
     ) -> Result<Option<(crate::CommunityRecord, CommunityAuthPolicy)>> {
         scope.fleet_key()?;
         let mut connection = crate::observability::acquire_writer(
-            &self.pool,
+            &self.host_policy_pool,
             crate::observability::WriterOperation::TenantResolution,
         )
         .await?;

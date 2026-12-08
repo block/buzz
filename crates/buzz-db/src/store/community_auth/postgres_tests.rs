@@ -1041,3 +1041,45 @@ async fn policy_disable_serializes_behind_enable_drain() {
         2
     );
 }
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn host_policy_reads_do_not_queue_behind_a_saturated_serving_pool() {
+    let db = Db::from_pool(
+        sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(std::time::Duration::from_secs(5))
+            .connect(&crate::test_support::database_url())
+            .await
+            .unwrap(),
+    );
+    let host = format!("auth-{}.example", Uuid::new_v4().simple());
+    let owner = Keys::generate().public_key().to_hex();
+    let _ = db
+        .create_community_with_owner_and_nip_fi_issuers(
+            Scope::Fleet,
+            &host,
+            &owner,
+            &[ISSUER.to_owned()],
+            &Keys::generate(),
+        )
+        .await
+        .unwrap();
+    let _held = db.pool.acquire().await.unwrap();
+    let budget = std::time::Duration::from_millis(500);
+
+    let lease = tokio::time::timeout(
+        budget,
+        db.community_auth_policy_lease_for_host(Scope::Fleet, &host),
+    )
+    .await
+    .expect("lease read queued behind the serving pool");
+    assert!(lease.unwrap().is_some());
+    let binding = tokio::time::timeout(
+        budget,
+        db.community_auth_binding_for_host(Scope::Fleet, &host),
+    )
+    .await
+    .expect("binding read queued behind the serving pool");
+    assert!(binding.unwrap().is_some());
+}
