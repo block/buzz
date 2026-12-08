@@ -26,6 +26,36 @@ const SWEEP_PAGE: i64 = 200;
 /// publishing.
 const IN_FLIGHT_GRACE: chrono::Duration = chrono::Duration::minutes(1);
 
+/// The default startup sweep window, in hours.
+const DEFAULT_LOOKBACK_HOURS: i64 = 72;
+
+/// The startup sweep window, in hours, from
+/// `BUZZ_DISCOVERY_REPAIR_LOOKBACK_HOURS`. Unset means the default; an
+/// invalid value logs a warning and uses the default. Zero or less disables
+/// the sweep.
+pub fn lookback_hours_from_env(value: Result<String, std::env::VarError>) -> i64 {
+    let parsed = match value {
+        Ok(value) => value.parse::<i64>().ok(),
+        Err(std::env::VarError::NotPresent) => return DEFAULT_LOOKBACK_HOURS,
+        Err(std::env::VarError::NotUnicode(_)) => None,
+    };
+    if parsed.is_none() {
+        warn!(
+            setting = "BUZZ_DISCOVERY_REPAIR_LOOKBACK_HOURS",
+            fallback_hours = DEFAULT_LOOKBACK_HOURS,
+            "invalid discovery repair lookback; using default"
+        );
+    }
+    parsed.unwrap_or(DEFAULT_LOOKBACK_HOURS)
+}
+
+/// The sweep window for `hours`. There is no upper bound: an operator who
+/// changed the relay key sets a window that covers the oldest channel. A
+/// value too large for a duration means every channel.
+pub fn lookback(hours: i64) -> chrono::Duration {
+    chrono::Duration::try_hours(hours).unwrap_or(chrono::Duration::MAX)
+}
+
 /// Publish `channel_id`'s discovery events again if any of them is missing.
 /// Returns whether it published. Healthy channels cost one indexed read and
 /// no writes. `path` names the caller in the republish metric.
@@ -73,7 +103,13 @@ pub(crate) async fn reconcile_missing_channel_discovery_paged(
 ) -> anyhow::Result<ReconcileSummary> {
     let relay_pubkey = state.relay_keypair.public_key().to_bytes();
     let now = Utc::now();
-    let created_since = now - lookback;
+    // A window wider than the epoch covers every channel. Clamping keeps a
+    // huge lookback from overflowing and gives Postgres a valid timestamp.
+    let created_since = now
+        .checked_sub_signed(lookback)
+        .map_or(DateTime::UNIX_EPOCH, |since| {
+            since.max(DateTime::UNIX_EPOCH)
+        });
     let created_before = now - IN_FLIGHT_GRACE;
     let mut cursor: Option<(DateTime<Utc>, Uuid)> = None;
     let mut summary = ReconcileSummary::default();

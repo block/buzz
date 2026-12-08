@@ -974,10 +974,18 @@ pub const KIND_VERIFIED_PROFILE: u32 = 30382;
 
 /// Returns `true` if `kind` may only be authored by the relay.
 /// Client submission of these kinds must be rejected.
+///
+/// NIP-29 group state (39000–39003) is relay-only, so every stored
+/// group-state event carries the relay's key. The relay's group-state reads
+/// rely on this: they look rows up by that key.
 pub const fn is_relay_only_kind(kind: u32) -> bool {
     matches!(
         kind,
         KIND_VERIFIED_PROFILE
+            | KIND_NIP29_GROUP_METADATA
+            | KIND_NIP29_GROUP_ADMINS
+            | KIND_NIP29_GROUP_MEMBERS
+            | KIND_NIP29_GROUP_ROLES
             | KIND_ARTIFACT_REMOVAL
             | KIND_NIP43_MEMBERSHIP_LIST
             | KIND_IA_ARCHIVED_LIST
@@ -1089,6 +1097,13 @@ mod tests {
         assert!(is_relay_only_kind(KIND_IA_ARCHIVED_LIST));
         assert!(!is_relay_only_kind(KIND_IA_ARCHIVE_REQUEST));
         assert!(!is_relay_only_kind(KIND_IA_UNARCHIVE_REQUEST));
+    }
+
+    #[test]
+    fn nip29_group_state_is_relay_only() {
+        for kind in KIND_NIP29_GROUP_METADATA..=KIND_NIP29_GROUP_ROLES {
+            assert!(is_relay_only_kind(kind), "kind {kind}");
+        }
     }
 
     #[test]
