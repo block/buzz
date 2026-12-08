@@ -105,6 +105,18 @@ pub struct Preview {
     pub text: String,
 }
 
+/// Where the person last read a conversation or thread through.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct ReadPosition {
+    /// The message the scope was read through, lowercase hex. `None` when the
+    /// scope was never read, and for a position stored before the relay
+    /// recorded the message.
+    pub through_id: Option<String>,
+    /// The relay arrival of that message, Unix seconds, not its author's
+    /// `created_at`. `None` when the scope was never read.
+    pub through_at: Option<i64>,
+}
+
 /// One row of the list.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Row {
@@ -127,6 +139,10 @@ pub struct Row {
     pub unread: bool,
     /// `default` or `muted`.
     pub state: &'static str,
+    /// Where the scope was last read through: conversation and thread rows
+    /// only, and both fields are present there. `None` on a mention.
+    #[serde(flatten)]
+    pub read: Option<ReadPosition>,
     /// Arrival in microseconds: the exact sort key, for cursors.
     #[serde(skip)]
     pub sort_at: i64,

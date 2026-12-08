@@ -69,7 +69,8 @@ those views draw; filter and re-sort the rows on the client.
    "at":1731550000,
    "preview":{"id":"<64-hex>","pubkey":"<64-hex>","created_at":1731549990,
      "text":"first 256 characters"},
-   "unread":true,"state":"default"}],
+   "unread":true,"state":"default",
+   "through_id":"<64-hex>|null","through_at":1731549995}],
  "removed":[{"kind":"channel","id":"<uuid>"}],
  "totals":{"channel":2,"dm":0,"solo":0,"thread":1,"mention":1},
  "next":"<cursor>|null","marker":"<opaque>|null","reset":false}
@@ -115,6 +116,24 @@ not this API.
   - A `muted` conversation or thread is never unread. A mention row inside it
     is still unread and still counted: a mention gets through a mute.
 - **`state`** is `default` or `muted`.
+- **`through_id`** and **`through_at`** are where you last read the scope
+  through, on conversation and thread rows (a mention row has neither). They
+  are what `mark_through` stored, so a read made on another device shows up in
+  the next `since` read. `through_id` is the message, lowercase hex.
+  `through_at` is that message's relay arrival in Unix seconds, the same clock
+  as `at`: not the author's `created_at`, and not when you made the read. A
+  "new messages" divider goes after the message with `through_id`.
+  - Both are `null` while the scope was never read, and while your account's
+    start floors a position stored before it (such as your own message posted
+    before then): the floor is not a read, so it is not reported.
+  - `through_at` can be set while `through_id` is `null`: for a position stored
+    before the relay recorded the message, and after a `mark_unread` with a
+    message that moved the position back, to the instant before that message
+    arrived. Events carry only `created_at`, not their relay arrival, so a
+    client has nothing to compare `through_at` with: with `through_id` null,
+    show the unread state and no divider. A `mark_unread` with a message
+    the position is already before leaves both as they were.
+  - A `mark_unread` without a message leaves both as they were.
 
 A row has no mention count. To mark a conversation or thread as holding an
 unread mention, look at the unread mention rows: each carries `channel_id`, and
@@ -581,9 +600,14 @@ WebSocket frames.
 Version 2 includes the intents `mark_read`, `mark_unread` with a
 `message_id`, and `carry_unread`.
 
+`through_id` and `through_at` were added to version 2 rows without a new
+version: a response field is additive, and a client that finds a version other
+than the one it speaks shows no read state, so a bump would blind it. A relay
+that predates them omits both keys (not `null`).
+
 Not in this version: a window of rows around a given message, search cursors,
-reading NIP-RS on the relay, per-row mention counts, reply counts, the message
-a scope was last read through, following a thread you are not part of, and
+reading NIP-RS on the relay, per-row mention counts, reply counts,
+following a thread you are not part of, and
 a server-side unread filter for
 conversations and threads (the client holds that whole list and filters it).
 Each was left out because no view draws it yet; add it when one does.

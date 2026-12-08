@@ -451,8 +451,50 @@ mod tests {
             }),
             unread: true,
             state: "default",
+            read: Some(activity::ReadPosition::default()),
             sort_at: 1_700_000_000_000_000 - i as i64,
         }
+    }
+
+    /// A conversation or thread row always names where it was read through,
+    /// null when never read or stored before the message was recorded; a
+    /// mention row names nothing.
+    #[test]
+    fn a_row_serializes_its_read_position_or_none() {
+        let wire = |kind, read| {
+            let mut row = row(0, "text");
+            row.kind = kind;
+            row.read = read;
+            serde_json::to_value(row).unwrap()
+        };
+        let read = |through_id: Option<&str>, through_at: Option<i64>| {
+            Some(activity::ReadPosition {
+                through_id: through_id.map(str::to_owned),
+                through_at,
+            })
+        };
+        for kind in [
+            RowKind::Channel,
+            RowKind::Dm,
+            RowKind::Solo,
+            RowKind::Thread,
+        ] {
+            let never = wire(kind, read(None, None));
+            assert_eq!(never["through_id"], Value::Null, "{kind:?}");
+            assert_eq!(never["through_at"], Value::Null, "{kind:?}");
+            assert!(never.as_object().unwrap().contains_key("through_id"));
+            assert!(never.as_object().unwrap().contains_key("through_at"));
+            let through = wire(kind, read(Some(&"ef".repeat(32)), Some(1_700_000_005)));
+            assert_eq!(through["through_id"], json!("ef".repeat(32)));
+            assert_eq!(through["through_at"], json!(1_700_000_005));
+            // Stored before the message was recorded: a time and no message.
+            let early = wire(kind, read(None, Some(1_700_000_005)));
+            assert_eq!(early["through_id"], Value::Null);
+            assert_eq!(early["through_at"], json!(1_700_000_005));
+        }
+        let mention = wire(RowKind::Mention, None);
+        let fields = mention.as_object().unwrap();
+        assert!(!fields.contains_key("through_id") && !fields.contains_key("through_at"));
     }
 
     #[test]

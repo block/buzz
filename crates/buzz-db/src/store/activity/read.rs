@@ -63,7 +63,9 @@ fn conversations_sql() -> String {
                     OR (e.id IS NOT NULL AND h.head_pubkey <> $2 AND h.head_received_at >
                         GREATEST(COALESCE(f.through_timestamp, '-infinity'),
                             COALESCE($4::timestamptz, 'infinity')))) AS unread,
-                COALESCE(f.state, 'default') AS state
+                COALESCE(f.state, 'default') AS state,
+                CASE WHEN f.through_timestamp >= $4 THEN f.through_message_id END AS through_id,
+                CASE WHEN f.through_timestamp >= $4 THEN f.through_timestamp END AS through_at
             FROM channel_members cm
             JOIN channels c ON c.community_id = cm.community_id AND c.id = cm.channel_id
             LEFT JOIN channel_heads h ON h.community_id = c.community_id AND h.channel_id = c.id
@@ -95,7 +97,9 @@ fn threads_sql() -> String {
                 AND e.id IS NOT NULL AND h.activity_pubkey <> $2 AND h.activity_at >
                     GREATEST(COALESCE(f.through_timestamp, '-infinity'),
                         COALESCE($4::timestamptz, 'infinity')))) AS unread,
-        f.state
+        f.state,
+        CASE WHEN f.through_timestamp >= $4 THEN f.through_message_id END AS through_id,
+        CASE WHEN f.through_timestamp >= $4 THEN f.through_timestamp END AS through_at
     FROM personal_read_frontiers f
     JOIN channel_members cm ON cm.community_id = $1 AND cm.channel_id = f.channel_id
         AND cm.pubkey = $2 AND cm.removed_at IS NULL
@@ -342,6 +346,15 @@ fn row(row: &PgRow) -> Result<Row> {
         "muted" => "muted",
         _ => "default",
     };
+    let read = match kind {
+        RowKind::Mention => None,
+        _ => Some(ReadPosition {
+            through_id: hex("through_id")?,
+            through_at: row
+                .try_get::<Option<DateTime<Utc>>, _>("through_at")?
+                .map(|at| at.timestamp()),
+        }),
+    };
     Ok(Row {
         kind,
         id: row.try_get("id")?,
@@ -351,6 +364,7 @@ fn row(row: &PgRow) -> Result<Row> {
         preview,
         unread: row.try_get("unread")?,
         state,
+        read,
         sort_at: sort_at.timestamp_micros(),
     })
 }

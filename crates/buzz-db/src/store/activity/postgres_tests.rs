@@ -2627,3 +2627,150 @@ async fn activity_carry_closes_on_any_mark_or_unread_and_on_nothing_else() {
         assert!(!carry_open_then_reopen(&f).await, "{intent:?} left it open");
     }
 }
+
+impl Fixture {
+    /// Make my frontier for a scope look as it did before migration 0058:
+    /// a read time, no message.
+    async fn forget_through_message(&self, root: Option<&Event>) {
+        let done = sqlx::query(
+            "UPDATE personal_read_frontiers SET through_message_id = NULL \
+             WHERE community_id = $1 AND actor = $2 AND channel_id = $3 AND root_id = $4",
+        )
+        .bind(self.community.as_uuid())
+        .bind(self.me.public_key().to_bytes().as_slice())
+        .bind(self.channel)
+        .bind(root.map_or_else(Vec::new, |root| root.id.as_bytes().to_vec()))
+        .execute(&self.pool)
+        .await
+        .expect("clear through_message_id");
+        assert_eq!(done.rows_affected(), 1);
+    }
+}
+
+fn position(id: Option<&Event>, at: Option<i64>) -> Option<ReadPosition> {
+    Some(ReadPosition {
+        through_id: id.map(|event| event.id.to_hex()),
+        through_at: at,
+    })
+}
+
+/// A position stored before the account started is floored, so it is not
+/// reported: my own message from before then reads as never read.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_position_under_the_account_floor_is_not_reported() {
+    let f = fixture().await;
+    f.post(&f.me, "mine", 10).await;
+    for (text, at) in [("one", 20), ("two", 30), ("three", 40)] {
+        f.post(&f.other, text, at).await;
+    }
+    f.list().await;
+    let row = f.conversation().await;
+    assert!(!row.unread);
+    assert_eq!(row.read, position(None, None));
+}
+
+/// A conversation or thread row carries the message it was read through and
+/// that message's relay arrival: null when never read, a time without a
+/// message for a position stored before migration 0058. Mentions carry none.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_rows_carry_the_read_position() {
+    let f = fixture().await;
+    f.list().await;
+    let first = f.post(&f.other, "first", 10).await;
+    let theirs = f.post(&f.other, "their topic", 20).await;
+    let answer = f.reply(&f.other, &theirs, "an answer", 30).await;
+    let mute = ReadIntent::SetState {
+        target: f.target(Some(&theirs)),
+        state: ReadState::Muted,
+    };
+    assert_eq!(f.intent(mute).await, IntentOutcome::Applied);
+    let thread_key = theirs.id.to_hex();
+
+    // Never read: both fields are null, on the first page and after a state
+    // change created the thread's frontier.
+    let none = position(None, None);
+    assert_eq!(f.conversation().await.read, none);
+    assert_eq!(f.row(&thread_key).await.read, none);
+
+    // Read: the message and its relay arrival, which is the sort key of the
+    // row that showed it, not the author's signed time.
+    let channel_arrival = f.conversation().await.at;
+    let thread_arrival = f.row(&thread_key).await.at;
+    assert_ne!(channel_arrival, first.created_at.as_secs() as i64);
+    let marker = f.list().await.marker.expect("marker");
+    assert_eq!(f.mark_through(None, &theirs).await, IntentOutcome::Applied);
+    assert_eq!(
+        f.mark_through(Some(&theirs), &answer).await,
+        IntentOutcome::Applied
+    );
+    assert_eq!(
+        f.conversation().await.read,
+        position(Some(&theirs), Some(channel_arrival))
+    );
+    assert_eq!(
+        f.row(&thread_key).await.read,
+        position(Some(&answer), Some(thread_arrival))
+    );
+
+    // A read made since a marker brings the position in the `since` read.
+    let page = f
+        .read(&Query {
+            select: Select::Since(marker),
+            ..all()
+        })
+        .await;
+    let read = |key: &str| {
+        page.rows
+            .iter()
+            .find(|row| row.id == key)
+            .unwrap_or_else(|| panic!("row {key} in the since read"))
+            .read
+            .clone()
+    };
+    assert_eq!(
+        read(&f.channel.to_string()),
+        position(Some(&theirs), Some(channel_arrival))
+    );
+    assert_eq!(
+        read(&thread_key),
+        position(Some(&answer), Some(thread_arrival))
+    );
+
+    // Stored before 0058: the time stays, the message is null.
+    f.forget_through_message(None).await;
+    f.forget_through_message(Some(&theirs)).await;
+    assert_eq!(
+        f.conversation().await.read,
+        position(None, Some(channel_arrival))
+    );
+    assert_eq!(
+        f.row(&thread_key).await.read,
+        position(None, Some(thread_arrival))
+    );
+
+    // "Mark unread from here" moves the time back to just before that message
+    // and has no message to name.
+    let from_here = ReadIntent::MarkUnread {
+        target: f.target(None),
+        message_id: Some(theirs.id.to_hex()),
+    };
+    assert_eq!(f.intent(from_here).await, IntentOutcome::Applied);
+    let moved = f.conversation().await;
+    assert!(moved.unread);
+    let Some(ReadPosition {
+        through_id: None,
+        through_at: Some(at),
+    }) = moved.read
+    else {
+        panic!("a time and no message, got {:?}", moved.read);
+    };
+    assert!(at <= channel_arrival);
+
+    // A mention row is not a scope: it carries no position.
+    let ping = f.event(&f.other, 9, "ping", 40, vec![f.tag_me()]);
+    f.store(&ping, f.channel, None).await;
+    let feed = f.mentions(None, DEFAULT_LIMIT, false).await;
+    assert!(feed.rows.len() == 1 && feed.rows[0].read.is_none());
+}

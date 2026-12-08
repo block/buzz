@@ -342,14 +342,16 @@ async fn accessory_batch_outcomes_are_independent_and_return_applied_rows() {
     let result = request(state.clone(), &host, &path, "GET", Some(&auth), b"").await;
     assert_eq!(result.0, StatusCode::OK, "{}", result.1);
     // The whole row: nothing else is sent.
-    let row = |unread: bool| {
+    let row = |unread: bool, read: bool| {
         json!({"kind":"channel","id":channel,"channel_id":channel,
             "at":result_at(&result.1),
             "preview":{"id":event,"pubkey":author,"created_at":created_at,
                 "text":"read state"},
-            "unread":unread,"state":"default"})
+            "unread":unread,"state":"default",
+            "through_id":read.then(|| json!(event)),
+            "through_at":read.then(|| result_at(&result.1))})
     };
-    assert_eq!(result.1["rows"], json!([row(true)]));
+    assert_eq!(result.1["rows"], json!([row(true, false)]));
     assert_eq!(result.1["removed"], json!([]));
     assert_eq!(
         result.1["totals"],
@@ -376,7 +378,10 @@ async fn accessory_batch_outcomes_are_independent_and_return_applied_rows() {
     );
     // One updated row per applied channel; the blocked and the unjoined
     // channels have none.
-    assert_eq!(result.1["rows"], json!([row(false)]));
+    assert_eq!(result.1["rows"], json!([row(false, true)]));
+    let auth = proof(&actor, &host, &path, "GET", None);
+    let listed = request(state.clone(), &host, &path, "GET", Some(&auth), b"").await;
+    assert_eq!(listed.1["rows"], json!([row(false, true)]));
 
     // The other intents: a manual unread, then muting.
     for (intent, unread, state_name) in [
