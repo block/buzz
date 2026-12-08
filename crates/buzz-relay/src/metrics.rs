@@ -115,8 +115,10 @@ const LATENCY_BUCKETS_MS: [f64; 11] = [
 const DURATION_BUCKETS_S: [f64; 10] = [0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 5.0];
 
 /// Datastore operation buckets: [`DURATION_BUCKETS_S`] plus edges between 1s
-/// and 30s, so the writer acquire timeout (3s), lock timeout (5s) and event
-/// read deadline (20s) land in their own buckets instead of one 1s–5s bucket.
+/// and 30s. They add resolution around the default writer acquire timeout
+/// (3s), lock timeout (5s) and event read deadline (20s). With the shared
+/// edges, every sample from 1s to 5s fell in one bucket and nothing above 5s
+/// had a finite bucket.
 const DB_OPERATION_DURATION_BUCKETS_S: [f64; 15] = [
     0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 3.0, 5.0, 10.0, 20.0, 30.0,
 ];
