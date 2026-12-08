@@ -240,6 +240,11 @@ fn nip_gg_names_every_kind_and_wire_variant() {
     for t in tags {
         assert!(nip.contains(&t), "NIP-GG does not name {t}");
     }
+    // A client must not read a cut grant list as complete.
+    assert!(
+        nip.contains(r#""truncated":false}"#),
+        "git_grants truncated"
+    );
     for level in [GrantAction::Read, GrantAction::Push, GrantAction::Manage] {
         let name = serde_json::to_value(&level).unwrap();
         assert!(

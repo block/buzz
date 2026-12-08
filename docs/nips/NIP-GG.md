@@ -280,8 +280,14 @@ grants for a repository can be listed through the bridge:
 // response
 {"git_grants":1,"community_id":"<UUID>","repo":"<coordinate>","grants":[
   {"id":"<grant event ID>","scope":"<coordinate>|*","owner":"<key>","agent":"<key>",
-   "level":"push","expires_at":"<RFC 3339>"|null,"created_at":"<RFC 3339>"}]}
+   "level":"push","expires_at":"<RFC 3339>"|null,"created_at":"<RFC 3339>"}],
+ "truncated":false}
 ```
+
+`grants` is newest first and holds at most 200 entries. `truncated` is
+`true` when more live grants are visible to the reader than were returned. A
+client MUST NOT present a truncated list as complete, for example as proof
+that an agent holds no grant.
 
 ## Relay behavior
 
