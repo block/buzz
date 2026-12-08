@@ -1418,8 +1418,10 @@ async fn handle_agent_observer_event(
                     ("error", "error: internal server error".to_string())
                 }
                 IngestError::Rejected(m) | IngestError::CanvasConflict(m) => ("invalid", m),
-                // `into_legacy` never returns `Ban`; it would fail closed here.
-                IngestError::Ban { .. } => ("error", "error: internal error".to_string()),
+                // `into_legacy` never returns `Ban` or `NipFiDenied`; fail closed here.
+                IngestError::Ban { .. } | IngestError::NipFiDenied(_) => {
+                    ("error", "error: internal error".to_string())
+                }
             };
             reject(reason);
             write.ok(&conn, event_id_hex, false, &message);
