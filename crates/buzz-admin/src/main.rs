@@ -888,7 +888,6 @@ async fn reconcile_channel_discovery(
 
     for channel in channels {
         let channel_id_str = channel.id.to_string();
-        let scope = Scope::Channel(community, channel.id);
 
         if !roster_only {
             let existing = db
@@ -909,7 +908,9 @@ async fn reconcile_channel_discovery(
             }
         }
 
-        let members = db.get_members(scope).await?;
+        let members = db
+            .get_members(Scope::Channel(community, channel.id))
+            .await?;
 
         // A targeted repair is deliberately roster-only. kind:39000 metadata
         // is richer than this legacy backfill builder, and kind:39001 is not
@@ -925,7 +926,8 @@ async fn reconcile_channel_discovery(
                 .tags(tags)
                 .sign_with_keys(relay_keys)
                 .map_err(|e| anyhow::anyhow!("sign kind:39000: {e}"))?;
-            db.replace_addressable_event(scope, &event).await?;
+            db.replace_addressable_event(Scope::Channel(community, channel.id), &event)
+                .await?;
 
             let tags = buzz_db::channel::group_admins_tags(
                 &channel_id_str,
@@ -936,7 +938,8 @@ async fn reconcile_channel_discovery(
                 .tags(tags)
                 .sign_with_keys(relay_keys)
                 .map_err(|e| anyhow::anyhow!("sign kind:39001: {e}"))?;
-            db.replace_addressable_event(scope, &event).await?;
+            db.replace_addressable_event(Scope::Channel(community, channel.id), &event)
+                .await?;
         }
 
         let tags = buzz_db::channel::group_members_tags(
@@ -948,7 +951,8 @@ async fn reconcile_channel_discovery(
             .tags(tags)
             .sign_with_keys(relay_keys)
             .map_err(|e| anyhow::anyhow!("sign kind:39002: {e}"))?;
-        db.replace_addressable_event(scope, &event).await?;
+        db.replace_addressable_event(Scope::Channel(community, channel.id), &event)
+            .await?;
 
         reconciled += 1;
     }
