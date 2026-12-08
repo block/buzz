@@ -85,8 +85,9 @@ async fn exercise(store: Arc<dyn Store>) {
         body: serde_json::to_vec(&payload).unwrap(),
         received_at: t0(),
     };
-    let payload =
-        |channel: Uuid| json!({"destination_channel_id":channel,"message":"build passed"});
+    // Exercise the same oversized-for-the-old-outbox text through both stores.
+    let message = "x".repeat(32 * 1024);
+    let payload = |channel: Uuid| json!({"destination_channel_id":channel,"message":message});
     let first = Uuid::new_v4();
     let second = Uuid::new_v4();
     let a = delivery("first", payload(first));
@@ -141,7 +142,7 @@ async fn exercise(store: Arc<dyn Store>) {
                 (*request_key, event.pubkey),
                 (agent.public_key(), agent.public_key())
             );
-            assert_eq!(event.content, "build passed");
+            assert_eq!(event.content, message);
             assert_eq!(event.kind, CHANNEL_MESSAGE_KIND);
             let h = event.tags.iter().find(|t| t.as_slice()[0] == "h").unwrap();
             assert!(expected.remove(&h.as_slice()[1]));

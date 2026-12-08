@@ -1,11 +1,9 @@
 //! Evaluating checked expressions against a delivery, within a [`Budget`].
 //!
-//! An expression's cost is bounded three ways: its syntax tree by compile
-//! ([`MAX_EXPRESSION_BYTES`](super::MAX_EXPRESSION_BYTES) and the depth
-//! limit), its loops by the budget's iteration count and time, which the
-//! interpreter checks on every comprehension iteration, and a message
-//! expression's result by the budget's output size. Without loops, an expression's work is bounded by its
-//! size and the payload's.
+//! Compilation bounds the syntax tree by [`MAX_EXPRESSION_BYTES`](super::MAX_EXPRESSION_BYTES)
+//! and depth. The interpreter checks the iteration and time budgets on each
+//! comprehension iteration. Routing values and structured message data also
+//! have an output size limit.
 //!
 //! The time limit also bounds memory: an expression that copies the payload on
 //! each iteration allocates until the deadline stops it.
@@ -52,7 +50,7 @@ pub struct Budget {
     pub max_iterations: u64,
     /// Longest evaluation.
     pub timeout: Duration,
-    /// Longest rendered message, in UTF-8 bytes.
+    /// Longest routing value or serialized message data, in UTF-8 bytes.
     pub max_output_bytes: usize,
 }
 
@@ -96,9 +94,6 @@ impl MessageExpr {
     /// The message text this expression renders for `delivery`.
     pub fn render(&self, delivery: &Delivery, budget: &Budget) -> Result<String, EvalError> {
         match evaluate(self.expression(), delivery, budget)? {
-            Value::String(text) if text.len() > budget.max_output_bytes => {
-                Err(EvalError::TooLarge(budget.max_output_bytes))
-            }
             Value::String(text) => Ok(text.to_string()),
             _ => Err(EvalError::WrongResult("a string")),
         }
@@ -300,15 +295,6 @@ mod tests {
             render("payload.number", &BUDGET),
             Err(EvalError::WrongResult("a string"))
         );
-        let tight = Budget {
-            max_output_bytes: 13,
-            ..BUDGET
-        };
-        assert!(render("payload.title", &tight).is_ok());
-        assert_eq!(
-            render(r#"payload.title + "!""#, &tight),
-            Err(EvalError::TooLarge(13))
-        );
     }
 
     #[test]
@@ -324,6 +310,16 @@ mod tests {
             Ok(r#"{"labels":["sev1"],"number":42}"#.to_owned())
         );
         assert_eq!(render("payload.title"), Ok(r#""Fix the build""#.to_owned()));
+        let tight = Budget {
+            max_output_bytes: 13,
+            ..BUDGET
+        };
+        assert_eq!(
+            compile_message_data_expr("payload.title")
+                .unwrap()
+                .render(&delivery, &tight),
+            Err(EvalError::TooLarge(13))
+        );
         assert!(matches!(
             render("payload.missing"),
             Err(EvalError::Failed(_))

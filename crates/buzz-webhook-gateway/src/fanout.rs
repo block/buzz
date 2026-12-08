@@ -35,8 +35,7 @@ use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use tokio::task::JoinSet;
 
-/// The limits on each subscription expression. A message is capped at the
-/// outbox column's 16 KiB.
+/// Evaluation limits. The output size budget applies to routing values and structured data.
 pub const BUDGET: Budget = Budget {
     max_iterations: 10_000,
     timeout: std::time::Duration::from_millis(100),
@@ -133,7 +132,7 @@ fn directed(delivery: &ClaimedDelivery, input: &Delivery) -> Result<FanoutOutcom
         .channel_expr
         .as_deref()
         .ok_or_else(|| failed("missing channel_expr"))?;
-    let channel = uuid::Uuid::parse_str(&render(source, input)?)
+    let channel = uuid::Uuid::parse_str(&render_routing_value(source, input)?)
         .ok()
         .filter(|id| !id.is_nil())
         .ok_or_else(|| failed("channel_expr must return a non-nil channel UUID"))?;
@@ -173,6 +172,14 @@ fn render(source: &str, input: &Delivery) -> Result<String, EvalError> {
         .render(input, &BUDGET)
 }
 
+fn render_routing_value(source: &str, input: &Delivery) -> Result<String, EvalError> {
+    let value = render(source, input)?;
+    if value.len() > BUDGET.max_output_bytes {
+        return Err(EvalError::TooLarge(BUDGET.max_output_bytes));
+    }
+    Ok(value)
+}
+
 /// An expression that compiled when it was written can still fail to compile
 /// now; only a parser that could not start is worth a retry.
 fn compile_failure(error: CompileError) -> EvalError {
@@ -196,7 +203,7 @@ fn message_for(delivery: &ClaimedDelivery, input: &Delivery) -> Result<Rendered,
         .expressions
         .group_key_expr
         .as_deref()
-        .map(|source| render(source, input))
+        .map(|source| render_routing_value(source, input))
         .transpose()?;
     if group_key.as_deref() == Some("") {
         return Err(EvalError::Failed(

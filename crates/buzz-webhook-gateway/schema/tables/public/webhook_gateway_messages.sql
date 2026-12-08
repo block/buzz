@@ -3,7 +3,7 @@ CREATE TABLE webhook_gateway_messages (
     delivery_id TEXT NOT NULL CHECK (length(delivery_id) BETWEEN 1 AND 256),
     subscription_id UUID NOT NULL,
     channel_id UUID NOT NULL,
-    content TEXT NOT NULL CHECK (length(content) <= 16384),
+    content TEXT NOT NULL,
     state TEXT NOT NULL CHECK (state IN ('queued', 'accepted', 'failed')),
     event_id TEXT CHECK (event_id IS NULL OR length(event_id) = 64),
     attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),

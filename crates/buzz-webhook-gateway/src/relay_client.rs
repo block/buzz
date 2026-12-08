@@ -73,7 +73,7 @@ pub enum SubmitResult {
 }
 
 const RESPONSE_LIMIT_BYTES: usize = 4096;
-/// A lookup returns at most two events of at most 16 KiB of content each.
+/// Maximum serialized response read from an HTTP relay lookup.
 const LOOKUP_RESPONSE_LIMIT_BYTES: usize = 256 * 1024;
 const SUBMIT_TIMEOUT: Duration = Duration::from_secs(10);
 
