@@ -1013,6 +1013,193 @@ async fn handle_dm_hide(
     })
 }
 
+/// Caller attributes used to evaluate workflow edit and manual-trigger authorization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WorkflowActorContext {
+    /// Caller is the workflow's `owner_pubkey`.
+    is_owner: bool,
+    /// Caller is the verified human owner of an agent-owned workflow.
+    is_owner_agent_owner: bool,
+    /// Caller is a verified agent owned by the workflow's owner.
+    is_owners_agent: bool,
+    /// Caller holds the channel `owner` or `admin` role.
+    is_channel_admin: bool,
+    /// Caller is an active channel member who can post (`role.can_post()`).
+    can_post_in_channel: bool,
+}
+
+impl WorkflowActorContext {
+    /// Workflow owner, or the verified human owner of an agent-owned workflow.
+    fn is_principal_owner(&self) -> bool {
+        self.is_owner || self.is_owner_agent_owner
+    }
+
+    /// Whether this actor matches the workflow's `editors` policy (independent
+    /// of elevated action checks).
+    fn matches_editors(&self, editors: buzz_workflow::WorkflowEditors) -> bool {
+        match editors {
+            buzz_workflow::WorkflowEditors::Owner => self.is_principal_owner(),
+            buzz_workflow::WorkflowEditors::OwnerAndAgents => {
+                self.is_principal_owner() || self.is_owners_agent
+            }
+            buzz_workflow::WorkflowEditors::ChannelAdmins => {
+                self.is_principal_owner() || self.is_channel_admin
+            }
+            buzz_workflow::WorkflowEditors::ChannelMembers => {
+                self.is_principal_owner() || self.can_post_in_channel
+            }
+        }
+    }
+}
+
+/// Pure authorization decision for updating an existing workflow definition.
+fn authorize_workflow_edit(
+    actor: WorkflowActorContext,
+    existing_def: &buzz_workflow::WorkflowDef,
+    new_def: &buzz_workflow::WorkflowDef,
+    owner_is_channel_admin: bool,
+) -> Result<(), &'static str> {
+    if !actor.can_post_in_channel || !actor.matches_editors(existing_def.editors) {
+        return Err("forbidden: workflow belongs to a different owner or channel");
+    }
+    if new_def.editors != existing_def.editors && !actor.is_principal_owner() {
+        return Err("forbidden: only the workflow owner may change workflow editors");
+    }
+    if new_def.requires_elevated_authority() {
+        if !actor.is_channel_admin {
+            return Err(
+                "forbidden: workflows with call_webhook or send_dm actions require the channel owner or admin role",
+            );
+        }
+        if !actor.is_owner && !owner_is_channel_admin {
+            return Err(
+                "forbidden: workflows with call_webhook or send_dm actions require the workflow owner to hold the channel owner or admin role",
+            );
+        }
+    } else if existing_def.requires_elevated_authority()
+        && !actor.is_principal_owner()
+        && !actor.is_channel_admin
+    {
+        return Err(
+            "forbidden: workflows with call_webhook or send_dm actions require the channel owner or admin role",
+        );
+    }
+    Ok(())
+}
+
+/// Pure authorization decision for manually triggering an existing workflow.
+///
+/// Returns [`WORKFLOW_NOT_FOUND`] whenever the caller is neither the owner nor
+/// an authorized channel editor, so unauthorized callers cannot probe workflow
+/// UUID existence.
+fn authorize_workflow_trigger(
+    actor: WorkflowActorContext,
+    def: &buzz_workflow::WorkflowDef,
+) -> Result<(), &'static str> {
+    if actor.is_owner {
+        return Ok(());
+    }
+    if !actor.can_post_in_channel || !actor.matches_editors(def.editors) {
+        return Err(WORKFLOW_NOT_FOUND);
+    }
+    if def.requires_elevated_authority() && !actor.is_channel_admin {
+        return Err(
+            "forbidden: workflows with call_webhook or send_dm actions require the channel owner or admin role",
+        );
+    }
+    Ok(())
+}
+
+async fn load_workflow_actor_context(
+    state: &Arc<AppState>,
+    community_id: buzz_core::CommunityId,
+    owner_pubkey: &[u8],
+    actor_pubkey: &[u8],
+    caller_role: Option<&str>,
+    editors: buzz_workflow::WorkflowEditors,
+) -> Result<WorkflowActorContext, IngestError> {
+    let is_owner = owner_pubkey == actor_pubkey;
+    let is_channel_admin = matches!(caller_role, Some("owner") | Some("admin"));
+    let can_post_in_channel = caller_role
+        .and_then(|r| r.parse::<buzz_db::channel::MemberRole>().ok())
+        .is_some_and(|r| r.can_post());
+
+    let is_owner_agent_owner = if is_owner {
+        false
+    } else {
+        state
+            .db
+            .is_agent_owner(Scope::Home(community_id), owner_pubkey, actor_pubkey)
+            .await
+            .map_err(|e| IngestError::Internal(format!("error: agent owner check: {e}")))?
+    };
+    let is_owners_agent = if is_owner
+        || is_owner_agent_owner
+        || editors != buzz_workflow::WorkflowEditors::OwnerAndAgents
+    {
+        false
+    } else {
+        state
+            .db
+            .is_agent_owner(Scope::Home(community_id), actor_pubkey, owner_pubkey)
+            .await
+            .map_err(|e| IngestError::Internal(format!("error: agent owner check: {e}")))?
+    };
+
+    Ok(WorkflowActorContext {
+        is_owner,
+        is_owner_agent_owner,
+        is_owners_agent,
+        is_channel_admin,
+        can_post_in_channel,
+    })
+}
+
+async fn validate_existing_workflow_edit(
+    state: &Arc<AppState>,
+    community_id: buzz_core::CommunityId,
+    channel_id: Uuid,
+    existing: &buzz_db::workflow::WorkflowRecord,
+    new_def: &buzz_workflow::WorkflowDef,
+    actor_pubkey: &[u8],
+    caller_role: Option<&str>,
+) -> Result<Vec<u8>, IngestError> {
+    if existing.channel_id != Some(channel_id) {
+        return Err(IngestError::Rejected(
+            "forbidden: workflow belongs to a different owner or channel".into(),
+        ));
+    }
+    let existing_def: buzz_workflow::WorkflowDef =
+        serde_json::from_value(existing.definition.clone()).map_err(|e| {
+            IngestError::Internal(format!("error: corrupt workflow definition: {e}"))
+        })?;
+    let actor = load_workflow_actor_context(
+        state,
+        community_id,
+        &existing.owner_pubkey,
+        actor_pubkey,
+        caller_role,
+        existing_def.editors,
+    )
+    .await?;
+    let owner_is_channel_admin = if new_def.requires_elevated_authority() && !actor.is_owner {
+        let owner_role = state
+            .db
+            .get_member_role(
+                Scope::Channel(community_id, channel_id),
+                &existing.owner_pubkey,
+            )
+            .await
+            .map_err(|e| IngestError::Internal(format!("error: owner role check: {e}")))?;
+        matches!(owner_role.as_deref(), Some("owner") | Some("admin"))
+    } else {
+        actor.is_channel_admin
+    };
+    authorize_workflow_edit(actor, &existing_def, new_def, owner_is_channel_admin)
+        .map_err(|msg| IngestError::Rejected(msg.into()))?;
+    Ok(existing.owner_pubkey.clone())
+}
+
 async fn handle_workflow_def(
     tenant: &TenantContext,
     state: &Arc<AppState>,
@@ -1020,6 +1207,7 @@ async fn handle_workflow_def(
     auth: &IngestAuth,
 ) -> Result<IngestResult, IngestError> {
     let self_bytes = auth.pubkey().to_bytes().to_vec();
+    let community_id = tenant.community();
 
     // 1. Extract channel and the canonical workflow UUID from the NIP-33 d-tag.
     let channel_id_str = extract_h_tag(event)
@@ -1034,7 +1222,7 @@ async fn handle_workflow_def(
 
     // 2. Validate caller has channel access (minimum: is a member)
     let is_member = state
-        .is_member_cached(tenant.community(), channel_id, &self_bytes)
+        .is_member_cached(community_id, channel_id, &self_bytes)
         .await
         .map_err(|e| IngestError::Internal(format!("error: membership check: {e}")))?;
     if !is_member {
@@ -1045,11 +1233,13 @@ async fn handle_workflow_def(
     // A workflow acts as its owner in this channel, so saving one is a write:
     // a guest may not. Every run-creation door rechecks the same rule
     // (`check_owner_authority`), so a later demotion also stops the runs.
-    let may_write = state
+    let caller_role = state
         .db
-        .get_member_role(Scope::Channel(tenant.community(), channel_id), &self_bytes)
+        .get_member_role(Scope::Channel(community_id, channel_id), &self_bytes)
         .await
-        .map_err(|e| IngestError::Internal(format!("error: role check: {e}")))?
+        .map_err(|e| IngestError::Internal(format!("error: role check: {e}")))?;
+    let may_write = caller_role
+        .as_deref()
         .and_then(|r| r.parse::<buzz_db::channel::MemberRole>().ok())
         .is_some_and(|r| r.can_post());
     if !may_write {
@@ -1067,36 +1257,64 @@ async fn handle_workflow_def(
     // require elevated channel authority to save — plain membership is not
     // enough, because the workflow will forward channel content outward with
     // the owner's standing authority. Fail-closed on lookup errors.
-    if def.requires_elevated_authority() {
-        let role = state
-            .db
-            .get_member_role(Scope::Channel(tenant.community(), channel_id), &self_bytes)
-            .await
-            .map_err(|e| IngestError::Internal(format!("error: role check: {e}")))?;
-        if !matches!(role.as_deref(), Some("owner") | Some("admin")) {
-            return Err(IngestError::Rejected(
-                "forbidden: workflows with call_webhook or send_dm actions require the channel owner or admin role"
-                    .into(),
-            ));
-        }
+    if def.requires_elevated_authority()
+        && !matches!(caller_role.as_deref(), Some("owner") | Some("admin"))
+    {
+        return Err(IngestError::Rejected(
+            "forbidden: workflows with call_webhook or send_dm actions require the channel owner or admin role"
+                .into(),
+        ));
     }
 
-    let mut definition_json: serde_json::Value = serde_json::from_str(&definition_json_str)
-        .map_err(|e| IngestError::Internal(format!("error: json parse of definition: {e}")))?;
-
-    let existing_workflow = match state
+    // Pre-lock authorization fast path: reject unauthorized edits before
+    // opening a write transaction or modifying the events table.
+    match state
         .db
-        .get_workflow(Scope::Community(tenant.community()), workflow_id)
+        .get_workflow(Scope::Community(community_id), workflow_id)
         .await
     {
         Ok(workflow) => {
-            if workflow.owner_pubkey != self_bytes || workflow.channel_id != Some(channel_id) {
-                return Err(IngestError::Rejected(
-                    "forbidden: workflow belongs to a different owner or channel".into(),
-                ));
-            }
-            Some(workflow)
+            validate_existing_workflow_edit(
+                state,
+                community_id,
+                channel_id,
+                &workflow,
+                &def,
+                &self_bytes,
+                caller_role.as_deref(),
+            )
+            .await?;
         }
+        Err(DbError::NotFound(_)) => {}
+        Err(e) => {
+            return Err(IngestError::Internal(format!(
+                "error: db get_workflow: {e}"
+            )));
+        }
+    }
+
+    // Persist the command event — acquires the workflow-scoped advisory lock
+    // on `tx` across all authors for this `d` UUID.
+    let tx = match persist_command_event(&state.db, tenant, event, None).await? {
+        PersistResult::Duplicate => {
+            return Ok(IngestResult {
+                event_id: event.id.to_hex(),
+                accepted: true,
+                message: "duplicate: already processed".into(),
+            });
+        }
+        PersistResult::Inserted(tx) => tx,
+    };
+
+    // Re-read and re-authorize under the advisory lock held by `tx` so a
+    // concurrent `editors` narrowing or creation race cannot bypass checks
+    // (dropping `tx` on error rolls back the event replacement cleanly).
+    let existing_workflow = match state
+        .db
+        .get_workflow(Scope::Community(community_id), workflow_id)
+        .await
+    {
+        Ok(workflow) => Some(workflow),
         Err(DbError::NotFound(_)) => None,
         Err(e) => {
             return Err(IngestError::Internal(format!(
@@ -1104,6 +1322,24 @@ async fn handle_workflow_def(
             )));
         }
     };
+    let effective_owner_pubkey = match existing_workflow.as_ref() {
+        Some(workflow) => {
+            validate_existing_workflow_edit(
+                state,
+                community_id,
+                channel_id,
+                workflow,
+                &def,
+                &self_bytes,
+                caller_role.as_deref(),
+            )
+            .await?
+        }
+        None => self_bytes.clone(),
+    };
+
+    let mut definition_json: serde_json::Value = serde_json::from_str(&definition_json_str)
+        .map_err(|e| IngestError::Internal(format!("error: json parse of definition: {e}")))?;
 
     // Preserve the existing webhook secret across updates. A new secret is
     // returned only when the workflow first gains a webhook trigger.
@@ -1131,21 +1367,9 @@ async fn handle_workflow_def(
         .map_err(|e| IngestError::Internal(format!("error: json serialize: {e}")))?;
     let hash = compute_definition_hash(&definition_json_final);
 
-    // Persist the command event — returns open transaction
-    let tx = match persist_command_event(&state.db, tenant, event, None).await? {
-        PersistResult::Duplicate => {
-            return Ok(IngestResult {
-                event_id: event.id.to_hex(),
-                accepted: true,
-                message: "duplicate: already processed".into(),
-            });
-        }
-        PersistResult::Inserted(tx) => tx,
-    };
-
-    // 4. Execute: upsert by the NIP-33 d-tag UUID. A retry updates the same
-    // row instead of creating another enabled workflow that would fan out on
-    // every matching event. The workflow's community is the request's
+    // 4. Execute: upsert by the NIP-33 d-tag UUID, preserving the original
+    // `owner_pubkey` so co-editor or agent-owner saves never silently transfer
+    // workflow ownership. The workflow's community is the request's
     // server-bound tenant — never re-derived from the (client-supplied) channel
     // id. `community_of_channel(channel_id)` is ambiguous when the same channel
     // UUID exists in two communities and could mint the workflow under the wrong
@@ -1154,7 +1378,6 @@ async fn handle_workflow_def(
     // which fails closed if the client named a channel that belongs to a
     // different community — the same guarantee the `(community_id, channel_id)`
     // composite FK enforces on insert, surfaced here as a clean rejection.
-    let community_id = tenant.community();
     state
         .db
         .get_channel_for_event_write(Scope::Channel(community_id, channel_id))
@@ -1166,7 +1389,7 @@ async fn handle_workflow_def(
         .upsert_workflow(
             Scope::Channel(community_id, channel_id),
             workflow_id,
-            &self_bytes,
+            &effective_owner_pubkey,
             &workflow_name,
             &definition_json_final,
             &hash,
@@ -1236,13 +1459,40 @@ async fn handle_workflow_trigger(
         .await
         .map_err(|_| IngestError::Rejected(WORKFLOW_NOT_FOUND.into()))?;
 
+    let def: buzz_workflow::WorkflowDef = serde_json::from_value(workflow.definition.clone())
+        .map_err(|e| IngestError::Internal(format!("error: corrupt workflow definition: {e}")))?;
+
     // 3. Manual triggers execute with the workflow owner's authority, so only
-    // the owner may start them. Channel membership alone is insufficient: a
-    // member could otherwise invoke another user's webhook or message actions.
-    // Anyone else is told the workflow is not found, so the response never
-    // reveals whether a workflow ID exists.
+    // the owner, an agent-owned workflow's verified human owner, or an
+    // authorized editor under `def.editors` may start them. Anyone else is
+    // told the workflow is not found, so the response never reveals whether a
+    // workflow ID exists.
     if workflow.owner_pubkey != self_bytes {
-        return Err(IngestError::Rejected(WORKFLOW_NOT_FOUND.into()));
+        let Some(wf_channel_id) = workflow.channel_id else {
+            return Err(IngestError::Rejected(WORKFLOW_NOT_FOUND.into()));
+        };
+        let is_member = state
+            .is_member_cached(community_id, wf_channel_id, &self_bytes)
+            .await
+            .map_err(|e| IngestError::Internal(format!("error: membership check: {e}")))?;
+        if !is_member {
+            return Err(IngestError::Rejected(WORKFLOW_NOT_FOUND.into()));
+        }
+        let caller_role = state
+            .db
+            .get_member_role(Scope::Channel(community_id, wf_channel_id), &self_bytes)
+            .await
+            .map_err(|e| IngestError::Internal(format!("error: role check: {e}")))?;
+        let actor = load_workflow_actor_context(
+            state,
+            community_id,
+            &workflow.owner_pubkey,
+            &self_bytes,
+            caller_role.as_deref(),
+            def.editors,
+        )
+        .await?;
+        authorize_workflow_trigger(actor, &def).map_err(|msg| IngestError::Rejected(msg.into()))?;
     }
 
     // SEC-006: manual triggers must honor the workflow's lifecycle state and
@@ -1254,8 +1504,6 @@ async fn handle_workflow_trigger(
             "forbidden: workflow is disabled or inactive".into(),
         ));
     }
-    let def: buzz_workflow::WorkflowDef = serde_json::from_value(workflow.definition.clone())
-        .map_err(|e| IngestError::Internal(format!("error: corrupt workflow definition: {e}")))?;
     let Some(wf_channel_id) = workflow.channel_id else {
         // No channel scope means no channel authority to verify — fail closed.
         return Err(IngestError::Rejected(
@@ -1876,6 +2124,319 @@ mod postgres_tests {
                 .expect("non-workflow revision tag"),
             None
         );
+    }
+
+    fn test_workflow_def(
+        editors: buzz_workflow::WorkflowEditors,
+        elevated: bool,
+    ) -> buzz_workflow::WorkflowDef {
+        let editors_yaml = match editors {
+            buzz_workflow::WorkflowEditors::Owner => "owner",
+            buzz_workflow::WorkflowEditors::OwnerAndAgents => "owner_and_agents",
+            buzz_workflow::WorkflowEditors::ChannelAdmins => "channel_admins",
+            buzz_workflow::WorkflowEditors::ChannelMembers => "channel_members",
+        };
+        let step_yaml = if elevated {
+            "  - id: s1\n    action: call_webhook\n    url: https://example.com/hook\n"
+        } else {
+            "  - id: s1\n    action: send_message\n    text: hello\n"
+        };
+        buzz_workflow::WorkflowEngine::parse_yaml(&format!(
+            "name: test\neditors: {editors_yaml}\ntrigger:\n  on: message_posted\nsteps:\n{step_yaml}"
+        ))
+        .expect("parse test workflow")
+        .0
+    }
+
+    fn actor_ctx(
+        is_owner: bool,
+        is_owner_agent_owner: bool,
+        is_owners_agent: bool,
+        is_channel_admin: bool,
+        can_post_in_channel: bool,
+    ) -> WorkflowActorContext {
+        WorkflowActorContext {
+            is_owner,
+            is_owner_agent_owner,
+            is_owners_agent,
+            is_channel_admin,
+            can_post_in_channel,
+        }
+    }
+
+    #[test]
+    fn workflow_edit_authorization_matrix() {
+        use buzz_workflow::WorkflowEditors::{
+            ChannelAdmins, ChannelMembers, Owner, OwnerAndAgents,
+        };
+
+        let owner = actor_ctx(true, false, false, false, true);
+        let agent_owner = actor_ctx(false, true, false, false, true);
+        let owners_agent = actor_ctx(false, false, true, false, true);
+        let admin = actor_ctx(false, false, false, true, true);
+        let member = actor_ctx(false, false, false, false, true);
+        let guest = actor_ctx(false, false, false, false, false);
+
+        for (editors, allowed) in [
+            (
+                Owner,
+                vec![
+                    (owner, true),
+                    (agent_owner, true),
+                    (owners_agent, false),
+                    (admin, false),
+                    (member, false),
+                    (guest, false),
+                ],
+            ),
+            (
+                OwnerAndAgents,
+                vec![
+                    (owner, true),
+                    (agent_owner, true),
+                    (owners_agent, true),
+                    (admin, false),
+                    (member, false),
+                    (guest, false),
+                ],
+            ),
+            (
+                ChannelAdmins,
+                vec![
+                    (owner, true),
+                    (agent_owner, true),
+                    (owners_agent, false),
+                    (admin, true),
+                    (member, false),
+                    (guest, false),
+                ],
+            ),
+            (
+                ChannelMembers,
+                vec![
+                    (owner, true),
+                    (agent_owner, true),
+                    (owners_agent, true),
+                    (admin, true),
+                    (member, true),
+                    (guest, false),
+                ],
+            ),
+        ] {
+            let def = test_workflow_def(editors, false);
+            for (actor, expect_ok) in allowed {
+                let res = authorize_workflow_edit(actor, &def, &def, false);
+                assert_eq!(
+                    res.is_ok(),
+                    expect_ok,
+                    "editors={editors:?}, actor={actor:?}, res={res:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn workflow_edit_editors_change_restricted_to_principal_owner() {
+        use buzz_workflow::WorkflowEditors::{
+            ChannelAdmins, ChannelMembers, Owner, OwnerAndAgents,
+        };
+
+        let owner = actor_ctx(true, false, false, false, true);
+        let agent_owner = actor_ctx(false, true, false, false, true);
+        let owners_agent = actor_ctx(false, false, true, false, true);
+        let admin = actor_ctx(false, false, false, true, true);
+        let member = actor_ctx(false, false, false, false, true);
+
+        let owner_def = test_workflow_def(Owner, false);
+        let agents_def = test_workflow_def(OwnerAndAgents, false);
+        let admins_def = test_workflow_def(ChannelAdmins, false);
+        let members_def = test_workflow_def(ChannelMembers, false);
+
+        // Owner and agent's human owner may change editors.
+        assert!(authorize_workflow_edit(owner, &owner_def, &admins_def, false).is_ok());
+        assert!(authorize_workflow_edit(agent_owner, &owner_def, &members_def, false).is_ok());
+        assert!(authorize_workflow_edit(agent_owner, &members_def, &owner_def, false).is_ok());
+
+        // Non-owner editors may not widen or narrow editors.
+        for (actor, existing, incoming) in [
+            (admin, &admins_def, &members_def),
+            (admin, &admins_def, &owner_def),
+            (member, &members_def, &owner_def),
+            (owners_agent, &agents_def, &members_def),
+        ] {
+            let err = authorize_workflow_edit(actor, existing, incoming, false)
+                .expect_err("co-editor must not change editors");
+            assert_eq!(
+                err,
+                "forbidden: only the workflow owner may change workflow editors"
+            );
+        }
+    }
+
+    #[test]
+    fn workflow_edit_elevated_authority_checks() {
+        use buzz_workflow::WorkflowEditors::{ChannelAdmins, ChannelMembers, OwnerAndAgents};
+
+        let owner_member = actor_ctx(true, false, false, false, true);
+        let admin = actor_ctx(false, false, false, true, true);
+        let member = actor_ctx(false, false, false, false, true);
+        let owners_agent_member = actor_ctx(false, false, true, false, true);
+
+        let plain_members = test_workflow_def(ChannelMembers, false);
+        let elevated_members = test_workflow_def(ChannelMembers, true);
+        let elevated_admins = test_workflow_def(ChannelAdmins, true);
+        let plain_admins = test_workflow_def(ChannelAdmins, false);
+        let elevated_agents = test_workflow_def(OwnerAndAgents, true);
+
+        // Admin co-editor editing admin-owned elevated workflow is allowed.
+        assert!(authorize_workflow_edit(admin, &elevated_admins, &elevated_admins, true).is_ok());
+
+        // Non-admin co-editor cannot add elevated actions.
+        assert!(authorize_workflow_edit(member, &plain_members, &elevated_members, true).is_err());
+
+        // Non-admin co-editor cannot modify an existing elevated workflow (even to remove the action).
+        assert!(authorize_workflow_edit(member, &elevated_members, &plain_members, true).is_err());
+        assert!(authorize_workflow_edit(
+            owners_agent_member,
+            &elevated_agents,
+            &elevated_agents,
+            true
+        )
+        .is_err());
+
+        // Admin co-editor cannot add elevated actions to a non-admin owner's workflow.
+        let err = authorize_workflow_edit(admin, &plain_admins, &elevated_admins, false)
+            .expect_err("elevated workflow requires owner to hold admin/owner role");
+        assert!(err.contains("workflow owner"), "unexpected err: {err}");
+
+        // Demoted principal owner can still remove an elevated action to downgrade the workflow.
+        assert!(
+            authorize_workflow_edit(owner_member, &elevated_members, &plain_members, false).is_ok()
+        );
+    }
+
+    #[test]
+    fn workflow_trigger_authorization_matrix() {
+        use buzz_workflow::WorkflowEditors::{
+            ChannelAdmins, ChannelMembers, Owner, OwnerAndAgents,
+        };
+
+        let owner = actor_ctx(true, false, false, false, true);
+        let agent_owner = actor_ctx(false, true, false, false, true);
+        let agent_owner_guest = actor_ctx(false, true, false, false, false);
+        let owners_agent = actor_ctx(false, false, true, false, true);
+        let admin = actor_ctx(false, false, false, true, true);
+        let member = actor_ctx(false, false, false, false, true);
+
+        let owner_def = test_workflow_def(Owner, false);
+        let agents_def = test_workflow_def(OwnerAndAgents, false);
+        let admins_def = test_workflow_def(ChannelAdmins, false);
+        let members_def = test_workflow_def(ChannelMembers, false);
+        let elevated_members = test_workflow_def(ChannelMembers, true);
+
+        // Owner always passes.
+        assert!(authorize_workflow_trigger(owner, &owner_def).is_ok());
+        // Agent owner in channel can trigger agent's workflow; guest/non-member cannot.
+        assert!(authorize_workflow_trigger(agent_owner, &owner_def).is_ok());
+        assert_eq!(
+            authorize_workflow_trigger(agent_owner_guest, &owner_def),
+            Err(WORKFLOW_NOT_FOUND)
+        );
+        // Owner's agent can trigger OwnerAndAgents, not Owner.
+        assert_eq!(
+            authorize_workflow_trigger(owners_agent, &owner_def),
+            Err(WORKFLOW_NOT_FOUND)
+        );
+        assert!(authorize_workflow_trigger(owners_agent, &agents_def).is_ok());
+        // Channel admin / member follow editors policy and get WORKFLOW_NOT_FOUND when excluded.
+        assert_eq!(
+            authorize_workflow_trigger(admin, &owner_def),
+            Err(WORKFLOW_NOT_FOUND)
+        );
+        assert!(authorize_workflow_trigger(admin, &admins_def).is_ok());
+        assert_eq!(
+            authorize_workflow_trigger(member, &admins_def),
+            Err(WORKFLOW_NOT_FOUND)
+        );
+        assert!(authorize_workflow_trigger(member, &members_def).is_ok());
+        // Elevated workflows require admin/owner role even for channel_members co-editors.
+        let err = authorize_workflow_trigger(member, &elevated_members)
+            .expect_err("non-admin must not trigger elevated workflow");
+        assert!(
+            err.contains("channel owner or admin"),
+            "unexpected err: {err}"
+        );
+        assert!(authorize_workflow_trigger(admin, &elevated_members).is_ok());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn workflow_persistence_supports_cross_author_cas_updates() {
+        let (db, tenant) = persistence_test_context().await;
+        let owner_keys = Keys::generate();
+        let editor_keys = Keys::generate();
+        let workflow_id = Uuid::new_v4();
+        let created_at = Timestamp::now().as_secs();
+
+        let create = workflow_event(&owner_keys, workflow_id, created_at, None, "create");
+        let PersistResult::Inserted(tx) = persist_command_event(&db, &tenant, &create, None)
+            .await
+            .expect("persist owner create")
+        else {
+            panic!("first create must insert");
+        };
+        tx.commit().await.expect("commit owner create");
+
+        // Co-editor updates using the owner's revision as expected-revision.
+        let editor_update = workflow_event(
+            &editor_keys,
+            workflow_id,
+            created_at + 1,
+            Some(&create.id.to_hex()),
+            "co-editor-update",
+        );
+        let PersistResult::Inserted(tx) = persist_command_event(&db, &tenant, &editor_update, None)
+            .await
+            .expect("persist co-editor CAS update")
+        else {
+            panic!("co-editor update must insert");
+        };
+        tx.commit().await.expect("commit co-editor update");
+
+        // Owner trying to update against the stale pre-editor revision fails CAS.
+        let stale_owner_update = workflow_event(
+            &owner_keys,
+            workflow_id,
+            created_at + 2,
+            Some(&create.id.to_hex()),
+            "stale-owner-update",
+        );
+        let err = match persist_command_event(&db, &tenant, &stale_owner_update, None).await {
+            Err(err) => err,
+            Ok(_) => panic!("stale revision must fail CAS"),
+        };
+        assert!(matches!(
+            err,
+            IngestError::Rejected(ref message)
+                if message == "conflict: workflow changed since it was loaded"
+        ));
+
+        // Owner updating against the co-editor's revision succeeds.
+        let fresh_owner_update = workflow_event(
+            &owner_keys,
+            workflow_id,
+            created_at + 2,
+            Some(&editor_update.id.to_hex()),
+            "fresh-owner-update",
+        );
+        let PersistResult::Inserted(tx) =
+            persist_command_event(&db, &tenant, &fresh_owner_update, None)
+                .await
+                .expect("persist owner CAS update after co-editor")
+        else {
+            panic!("owner update against co-editor revision must insert");
+        };
+        tx.commit().await.expect("commit fresh owner update");
     }
 
     /// A command write that fails after checkout exports the database

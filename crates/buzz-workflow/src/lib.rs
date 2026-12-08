@@ -41,7 +41,7 @@ pub mod schema;
 pub use action_sink::{ActionSink, ActionSinkError, SentMessage};
 pub use error::{PartialProgress, WorkflowError};
 pub use executor::ExecutionResult;
-pub use schema::{ActionDef, Step, TriggerDef, WorkflowDef};
+pub use schema::{ActionDef, Step, TriggerDef, WorkflowDef, WorkflowEditors};
 
 /// Tracing target for withheld agent mentions. It sits under `buzz_relay` so
 /// the relay's default log filter shows it without enabling other workflow logs.

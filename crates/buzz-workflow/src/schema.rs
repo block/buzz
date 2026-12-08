@@ -9,6 +9,31 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::WorkflowError;
 
+/// Who may edit and manually trigger a workflow besides its owner.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkflowEditors {
+    /// Only the workflow owner (and, for an agent-owned workflow, the agent's
+    /// verified human owner).
+    #[default]
+    Owner,
+    /// The workflow owner, their verified agents, and (if agent-owned) the
+    /// agent's verified human owner.
+    OwnerAndAgents,
+    /// Channel owners and admins, plus the workflow owner (and agent owner).
+    ChannelAdmins,
+    /// Any non-guest channel member who can post in the channel, plus the
+    /// workflow owner (and agent owner).
+    ChannelMembers,
+}
+
+impl WorkflowEditors {
+    /// Returns `true` when only the workflow owner may edit the workflow.
+    pub fn is_owner(&self) -> bool {
+        matches!(self, Self::Owner)
+    }
+}
+
 /// Top-level workflow definition, authored in YAML and stored as canonical JSON.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkflowDef {
@@ -24,6 +49,13 @@ pub struct WorkflowDef {
     /// Whether this workflow is active. Defaults to `true`.
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// Who may edit and manually trigger this workflow besides its owner.
+    ///
+    /// Defaults to `owner` so existing workflows remain single-owner unless
+    /// explicitly opted into sharing. Only the workflow owner (or the verified
+    /// human owner of an agent-owned workflow) may change this field.
+    #[serde(default, skip_serializing_if = "WorkflowEditors::is_owner")]
+    pub editors: WorkflowEditors,
 }
 
 fn default_true() -> bool {
@@ -1014,5 +1046,43 @@ mod tests {
             trigger,
             TriggerDef::DiffPosted { filter: Some(_) }
         ));
+    }
+
+    #[test]
+    fn editors_defaults_to_owner_and_omits_from_json() {
+        let yaml = "name: Personal\ntrigger:\n  on: message_posted\nsteps:\n  - id: s1\n    action: send_message\n    text: hi\n";
+        let (def, json) = parse_yaml(yaml).expect("parse default editors");
+        assert_eq!(def.editors, WorkflowEditors::Owner);
+        assert!(
+            !json.contains("\"editors\""),
+            "default owner editors should be omitted from canonical JSON: {json}"
+        );
+        let reparsed: WorkflowDef = serde_json::from_str(&json).expect("json round-trip");
+        assert_eq!(reparsed.editors, WorkflowEditors::Owner);
+    }
+
+    #[test]
+    fn editors_variants_parse_and_roundtrip_json() {
+        for (raw, expected) in [
+            ("owner", WorkflowEditors::Owner),
+            ("owner_and_agents", WorkflowEditors::OwnerAndAgents),
+            ("channel_admins", WorkflowEditors::ChannelAdmins),
+            ("channel_members", WorkflowEditors::ChannelMembers),
+        ] {
+            let yaml = format!(
+                "name: Shared\neditors: {raw}\ntrigger:\n  on: message_posted\nsteps:\n  - id: s1\n    action: send_message\n    text: hi\n"
+            );
+            let (def, json) = parse_yaml(&yaml).expect("parse editors variant");
+            assert_eq!(def.editors, expected);
+            let reparsed: WorkflowDef = serde_json::from_str(&json).expect("json round-trip");
+            assert_eq!(reparsed.editors, expected);
+        }
+    }
+
+    #[test]
+    fn editors_rejects_unknown_value() {
+        let yaml = "name: Bad\neditors: everyone\ntrigger:\n  on: message_posted\nsteps:\n  - id: s1\n    action: send_message\n    text: hi\n";
+        let err = parse_yaml(yaml).unwrap_err();
+        assert!(matches!(err, WorkflowError::InvalidYaml(_)));
     }
 }

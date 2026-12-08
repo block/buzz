@@ -96,6 +96,18 @@ pub(crate) fn event_replacement_lock_key(
     hash as i64
 }
 
+/// Derive the transaction-scoped advisory-lock key for a workflow definition
+/// (`kind:30620`), keyed by `(community_id, d_tag)` across authors so
+/// authorized co-editors and workflow deletions serialize on the same lock.
+pub(crate) fn workflow_def_lock_key(community_id: CommunityId, d_tag: &str) -> i64 {
+    event_replacement_lock_key(
+        community_id,
+        buzz_core::kind::KIND_WORKFLOW_DEF as i32,
+        &[],
+        Some(d_tag.as_bytes()),
+    )
+}
+
 /// Replace a parameterized event in a caller-owned transaction.
 ///
 /// This function acquires a transaction-scoped advisory lock but never commits
@@ -117,12 +129,17 @@ async fn replace_parameterized_event_in_transaction_impl(
         .ok_or(DbError::InvalidTimestamp(created_at_secs))?;
     let received_at = Utc::now();
 
-    let lock_key = event_replacement_lock_key(
-        community_id,
-        kind_i32,
-        pubkey_bytes.as_slice(),
-        Some(d_tag.as_bytes()),
-    );
+    let is_workflow_def = kind_i32 == buzz_core::kind::KIND_WORKFLOW_DEF as i32;
+    let lock_key = if is_workflow_def {
+        workflow_def_lock_key(community_id, d_tag)
+    } else {
+        event_replacement_lock_key(
+            community_id,
+            kind_i32,
+            pubkey_bytes.as_slice(),
+            Some(d_tag.as_bytes()),
+        )
+    };
     observability::observe_event_lock(
         LockType::Replacement,
         kind_i32,
@@ -135,17 +152,34 @@ async fn replace_parameterized_event_in_transaction_impl(
     let tags_json = serde_json::to_value(&event.tags)?;
     let is_nip_rs = crate::event::is_nip_rs_event(tx.conn(), kind_i32, d_tag, &tags_json).await?;
 
-    let existing: Option<(DateTime<Utc>, Vec<u8>)> = sqlx::query_as(
-        "SELECT created_at, id FROM events \
-         WHERE community_id = $1 AND kind = $2 AND pubkey = $3 AND d_tag = $4 AND deleted_at IS NULL \
-         ORDER BY created_at DESC, id ASC LIMIT 1",
-    )
-    .bind(community_id.as_uuid())
-    .bind(kind_i32)
-    .bind(pubkey_bytes.as_slice())
-    .bind(d_tag)
-    .fetch_optional(tx.conn())
-    .await?;
+    // Workflow definitions (kind:30620) are uniquely identified by their `d`
+    // UUID within a community, so authorized edits by a co-editor or an
+    // agent's owner supersede the previous author's live revision and compare
+    // `expected-revision` against that single live head.
+    let existing: Option<(DateTime<Utc>, Vec<u8>)> = if is_workflow_def {
+        sqlx::query_as(
+            "SELECT created_at, id FROM events \
+             WHERE community_id = $1 AND kind = $2 AND d_tag = $3 AND deleted_at IS NULL \
+             ORDER BY created_at DESC, id ASC LIMIT 1",
+        )
+        .bind(community_id.as_uuid())
+        .bind(kind_i32)
+        .bind(d_tag)
+        .fetch_optional(tx.conn())
+        .await?
+    } else {
+        sqlx::query_as(
+            "SELECT created_at, id FROM events \
+             WHERE community_id = $1 AND kind = $2 AND pubkey = $3 AND d_tag = $4 AND deleted_at IS NULL \
+             ORDER BY created_at DESC, id ASC LIMIT 1",
+        )
+        .bind(community_id.as_uuid())
+        .bind(kind_i32)
+        .bind(pubkey_bytes.as_slice())
+        .bind(d_tag)
+        .fetch_optional(tx.conn())
+        .await?
+    };
     let watermark: Option<(DateTime<Utc>, Vec<u8>)> = if is_nip_rs {
         sqlx::query_as(
             "SELECT created_at, event_id FROM parameterized_event_watermarks \
@@ -232,20 +266,24 @@ async fn replace_parameterized_event_in_transaction_impl(
         crate::channel_members::guard_channel_roster_event(tx, kind_i32, channel_id, &tags_json)
             .await?;
         if existing.is_some() {
-            // Every live version is at or before the incoming event (dominance
-            // was checked above). Each is removed by its own stored shape, so
-            // a retention-free head superseded by a nonconforming event is
-            // still purged, and a nonconforming head keeps legacy retention.
-            // Superseded versions leave with their mention rows.
-            crate::event::remove_coordinate_versions_in_tx(
-                tx,
-                kind_i32,
-                pubkey_bytes.as_slice(),
-                d_tag,
-                created_at,
-                crate::event::CoordinateRemoval::Supersede,
-            )
-            .await?;
+            if is_workflow_def {
+                crate::event::supersede_workflow_def_versions_in_tx(tx, d_tag, created_at).await?;
+            } else {
+                // Every live version is at or before the incoming event (dominance
+                // was checked above). Each is removed by its own stored shape, so
+                // a retention-free head superseded by a nonconforming event is
+                // still purged, and a nonconforming head keeps legacy retention.
+                // Superseded versions leave with their mention rows.
+                crate::event::remove_coordinate_versions_in_tx(
+                    tx,
+                    kind_i32,
+                    pubkey_bytes.as_slice(),
+                    d_tag,
+                    created_at,
+                    crate::event::CoordinateRemoval::Supersede,
+                )
+                .await?;
+            }
         }
 
         let sig_bytes = event.sig.serialize();

@@ -23,7 +23,7 @@ use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use crate::error::WorkflowError;
-use crate::schema::{ActionDef, Step, WorkflowDef};
+use crate::schema::{ActionDef, Step, WorkflowDef, WorkflowEditors};
 use crate::WorkflowEngine;
 
 /// Data extracted from the triggering event, passed to every step.
@@ -536,16 +536,21 @@ fn resolve_send_message_channel(
     Ok(trigger_channel.trim().to_string())
 }
 
-/// Whether every step of `def` is an action that takes no input from outside
-/// the owner's control. An allowlist: any other action, including one added
-/// later, makes the definition ineligible to direct agents.
+/// Whether `def` remains strictly under its owner's control: single-owner
+/// editing (`editors: owner`) and every step is an action that takes no input
+/// from outside the owner's control.
+///
+/// An allowlist: any non-owner `editors` setting or any other action,
+/// including one added later, makes the definition ineligible to direct
+/// the owner's agents with `buzz:workflow-mention` authority.
 pub fn definition_may_direct_agents(def: &WorkflowDef) -> bool {
-    def.steps.iter().all(|step| {
-        matches!(
-            step.action,
-            ActionDef::SendMessage { .. } | ActionDef::Delay { .. }
-        )
-    })
+    def.editors == WorkflowEditors::Owner
+        && def.steps.iter().all(|step| {
+            matches!(
+                step.action,
+                ActionDef::SendMessage { .. } | ActionDef::Delay { .. }
+            )
+        })
 }
 
 /// Whether a run's recorded cause lets its messages direct the owner's agents:
@@ -2305,6 +2310,26 @@ mod tests {
             assert!(
                 !definition_may_direct_agents(&def_with_steps(&format!("{send}{other}"))),
                 "{other}"
+            );
+        }
+    }
+
+    #[test]
+    fn shared_editors_definitions_may_not_direct_agents() {
+        let base_steps = "  - id: send\n    action: send_message\n    text: '@Agent go'\n";
+        let owner_def = def_with_steps(base_steps);
+        assert!(definition_may_direct_agents(&owner_def));
+
+        for editors in [
+            WorkflowEditors::OwnerAndAgents,
+            WorkflowEditors::ChannelAdmins,
+            WorkflowEditors::ChannelMembers,
+        ] {
+            let mut shared = owner_def.clone();
+            shared.editors = editors;
+            assert!(
+                !definition_may_direct_agents(&shared),
+                "editors={editors:?} must withhold owner agent-direction authority"
             );
         }
     }

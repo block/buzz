@@ -252,6 +252,40 @@ pub(crate) async fn remove_coordinate_versions_in_tx(
     Ok(purged > 0 || soft_deleted > 0)
 }
 
+/// Supersede all live `kind:30620` workflow definition events for
+/// `(community_id, d_tag)` across authors, removing their mention rows in the
+/// same statement.
+///
+/// Workflow definitions are uniquely identified by their `d` UUID within a
+/// community, so an authorized edit by a co-editor or an agent's owner must
+/// replace the previous author's live revision rather than leaving two live
+/// heads for the same workflow.
+pub(crate) async fn supersede_workflow_def_versions_in_tx(
+    tx: &mut CommunityTx,
+    d_tag: &str,
+    created_at_or_before: DateTime<Utc>,
+) -> Result<bool> {
+    let community_id = tx.community();
+    let soft_deleted: i64 = sqlx::query_scalar(
+        "WITH superseded AS ( \
+             UPDATE events SET deleted_at = NOW() \
+             WHERE community_id = $1 AND kind = $2 AND d_tag = $3 AND deleted_at IS NULL \
+             AND created_at <= $4 RETURNING id \
+         ), superseded_mentions AS ( \
+             DELETE FROM event_mentions mention USING superseded \
+             WHERE mention.community_id = $1 AND mention.event_id = superseded.id \
+         ) \
+         SELECT count(*) FROM superseded",
+    )
+    .bind(community_id.as_uuid())
+    .bind(buzz_core::kind::KIND_WORKFLOW_DEF as i32)
+    .bind(d_tag)
+    .bind(created_at_or_before)
+    .fetch_one(tx.conn())
+    .await?;
+    Ok(soft_deleted > 0)
+}
+
 // scope-lint: manual: DELETE events and event_mentions both bind community_id = $1
 /// Purge live retention-free rows matching `$target`, plus their mention rows,
 /// and return the number of events removed.
