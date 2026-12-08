@@ -817,10 +817,10 @@ async fn reconcile_channels(
     channel_arg: Option<String>,
     relay_key_arg: Option<String>,
 ) -> Result<()> {
-    let db = connect_db().await?;
+    use buzz_core::kind::KIND_NIP29_GROUP_ADMINS;
 
-    // Authorless group-state reads return only rows the active relay key
-    // signed, so every event this command writes must use that key.
+    // Reads of group state that name no author return only rows the active
+    // relay key signed, so every event this command writes must use it.
     let key_hex = relay_key_arg
         .or_else(|| std::env::var("BUZZ_RELAY_PRIVATE_KEY").ok())
         .ok_or_else(|| {
@@ -829,6 +829,7 @@ async fn reconcile_channels(
     let relay_keys =
         Keys::parse(&key_hex).map_err(|e| anyhow::anyhow!("invalid relay key: {e}"))?;
 
+    let db = connect_db().await?;
     let tenant = resolve_admin_tenant(&db).await?;
     let target_channel = channel_arg
         .as_deref()
@@ -851,245 +852,95 @@ async fn reconcile_channels(
         return Ok(());
     }
 
-    let (reconciled, skipped) = reconcile_channel_discovery(
-        &db,
-        tenant.community(),
-        &channels,
-        target_channel.is_some(),
-        &relay_keys,
-    )
-    .await?;
-    println!(
-        "Reconciled {reconciled} channels ({skipped} already had events, {} total).",
-        channels.len()
-    );
-    Ok(())
-}
-
-/// Publishes discovery events (kinds 39000–39002) signed by `relay_keys`.
-///
-/// Without `roster_only`, a channel is skipped only when the relay key has
-/// already signed its kind:39000. A channel whose only metadata has another
-/// signer, such as a previous relay key, gets all three kinds again.
-/// With `roster_only`, only kind:39002 is replaced. Returns
-/// `(reconciled, skipped)`.
-async fn reconcile_channel_discovery(
-    db: &Db,
-    community: buzz_core::CommunityId,
-    channels: &[buzz_db::channel::ChannelRecord],
-    roster_only: bool,
-    relay_keys: &Keys,
-) -> Result<(u32, u32)> {
-    use buzz_core::kind::KIND_NIP29_GROUP_ADMINS;
-    use buzz_db::event::EventQuery;
-
     let mut reconciled = 0u32;
     let mut skipped = 0u32;
 
-    for channel in channels {
+    for channel in &channels {
         let channel_id_str = channel.id.to_string();
 
-        if !roster_only {
-            let existing = db
-                .query_events(
-                    Scope::Community(community),
-                    &EventQuery {
-                        kinds: Some(vec![39000]),
-                        pubkey: Some(relay_keys.public_key().to_bytes().to_vec()),
-                        d_tag: Some(channel_id_str.clone()),
-                        limit: Some(1),
-                        ..EventQuery::for_community(community)
-                    },
+        // Skip a channel that already has every discovery kind under the
+        // relay key, the same probe the relay's startup repair uses.
+        if target_channel.is_none()
+            && !db
+                .channel_missing_discovery(
+                    Scope::Channel(tenant.community(), channel.id),
+                    &relay_keys.public_key().to_bytes(),
                 )
-                .await?;
-            if !existing.is_empty() {
-                skipped += 1;
-                continue;
-            }
+                .await?
+        {
+            skipped += 1;
+            continue;
         }
 
         let members = db
-            .get_members(Scope::Channel(community, channel.id))
+            .get_members(Scope::Channel(tenant.community(), channel.id))
             .await?;
 
         // A targeted repair is deliberately roster-only. kind:39000 metadata
         // is richer than this legacy backfill builder, and kind:39001 is not
         // part of the stale-roster incident; replacing either can destroy
         // canonical state. Full backfill still creates all three event kinds
-        // for channels with no relay-signed discovery metadata.
-        if !roster_only {
-            let tags = buzz_db::channel::group_metadata_tags(channel, &members)
-                .into_iter()
-                .map(Tag::parse)
-                .collect::<Result<Vec<_>, _>>()?;
-            let event = EventBuilder::new(Kind::Custom(39000), "")
-                .tags(tags)
-                .sign_with_keys(relay_keys)
-                .map_err(|e| anyhow::anyhow!("sign kind:39000: {e}"))?;
-            db.replace_addressable_event(Scope::Channel(community, channel.id), &event)
+        // for channels with no discovery metadata.
+        if target_channel.is_none() {
+            // kind:39000 — channel metadata
+            {
+                let tags = buzz_db::channel::group_metadata_tags(channel, &members)
+                    .into_iter()
+                    .map(Tag::parse)
+                    .collect::<Result<Vec<_>, _>>()?;
+                let event = EventBuilder::new(Kind::Custom(39000), "")
+                    .tags(tags)
+                    .sign_with_keys(&relay_keys)
+                    .map_err(|e| anyhow::anyhow!("sign kind:39000: {e}"))?;
+                db.replace_addressable_event(
+                    Scope::Channel(tenant.community(), channel.id),
+                    &event,
+                )
                 .await?;
+            }
 
-            let tags = buzz_db::channel::group_admins_tags(
-                &channel_id_str,
-                &channel.identity(),
-                &members,
-            )?;
-            let event = EventBuilder::new(Kind::Custom(KIND_NIP29_GROUP_ADMINS as u16), "")
-                .tags(tags)
-                .sign_with_keys(relay_keys)
-                .map_err(|e| anyhow::anyhow!("sign kind:39001: {e}"))?;
-            db.replace_addressable_event(Scope::Channel(community, channel.id), &event)
+            // kind:39001 — admins
+            {
+                let tags = buzz_db::channel::group_admins_tags(
+                    &channel_id_str,
+                    &channel.identity(),
+                    &members,
+                )?;
+                let event = EventBuilder::new(Kind::Custom(KIND_NIP29_GROUP_ADMINS as u16), "")
+                    .tags(tags)
+                    .sign_with_keys(&relay_keys)
+                    .map_err(|e| anyhow::anyhow!("sign kind:39001: {e}"))?;
+                db.replace_addressable_event(
+                    Scope::Channel(tenant.community(), channel.id),
+                    &event,
+                )
                 .await?;
+            }
         }
 
-        let tags = buzz_db::channel::group_members_tags(
-            &channel_id_str,
-            Some(&channel.identity()),
-            &members,
-        )?;
-        let event = EventBuilder::new(Kind::Custom(39002), "")
-            .tags(tags)
-            .sign_with_keys(relay_keys)
-            .map_err(|e| anyhow::anyhow!("sign kind:39002: {e}"))?;
-        db.replace_addressable_event(Scope::Channel(community, channel.id), &event)
-            .await?;
+        // kind:39002 — members
+        {
+            let tags = buzz_db::channel::group_members_tags(
+                &channel_id_str,
+                Some(&channel.identity()),
+                &members,
+            )?;
+            let event = EventBuilder::new(Kind::Custom(39002), "")
+                .tags(tags)
+                .sign_with_keys(&relay_keys)
+                .map_err(|e| anyhow::anyhow!("sign kind:39002: {e}"))?;
+            db.replace_addressable_event(Scope::Channel(tenant.community(), channel.id), &event)
+                .await?;
+        }
 
         reconciled += 1;
     }
 
-    Ok((reconciled, skipped))
-}
-
-#[cfg(test)]
-mod reconcile_postgres_tests {
-    use super::*;
-    use buzz_core::CommunityId;
-    use buzz_db::channel::{ChannelType, ChannelVisibility};
-    use buzz_db::event::EventQuery;
-    use buzz_db::DbConfig;
-    use uuid::Uuid;
-
-    async fn db() -> Db {
-        let database_url = std::env::var("BUZZ_TEST_DATABASE_URL")
-            .unwrap_or_else(|_| DbConfig::default().database_url);
-        Db::new(&DbConfig {
-            database_url,
-            min_connections: 0,
-            acquire_timeout_secs: 30,
-            ..DbConfig::default()
-        })
-        .await
-        .expect("connect to test DB")
-    }
-
-    /// Live discovery event ids for `channel` that `key` signed, by kind.
-    async fn signed_by(
-        db: &Db,
-        community: CommunityId,
-        channel: Uuid,
-        key: &Keys,
-    ) -> Vec<(i32, String)> {
-        let events = db
-            .query_events(
-                Scope::Community(community),
-                &EventQuery {
-                    kinds: Some(vec![39000, 39001, 39002]),
-                    pubkey: Some(key.public_key().to_bytes().to_vec()),
-                    d_tag: Some(channel.to_string()),
-                    ..EventQuery::for_community(community)
-                },
-            )
-            .await
-            .expect("query discovery");
-        let mut rows: Vec<_> = events
-            .iter()
-            .map(|e| (i32::from(e.event.kind.as_u16()), e.event.id.to_hex()))
-            .collect();
-        rows.sort();
-        rows
-    }
-
-    /// A backfill once signed with another key (an ephemeral or previous
-    /// relay key) leaves rows that authorless reads no longer return. A run
-    /// with the active key must republish that channel and skip a channel
-    /// the active key already signed, without touching membership.
-    #[tokio::test]
-    #[ignore = "requires Postgres"]
-    async fn reconcile_republishes_discovery_another_key_signed() {
-        let db = db().await;
-        let community = db
-            .ensure_configured_community(
-                Scope::Fleet,
-                &format!("reconcile-{}.example", Uuid::new_v4().simple()),
-            )
-            .await
-            .expect("community")
-            .id;
-        let owner = Keys::generate();
-        db.ensure_user(Scope::Home(community), owner.public_key().as_bytes())
-            .await
-            .expect("owner");
-        let mut channels = Vec::new();
-        for name in ["stale", "current"] {
-            let channel = db
-                .create_channel(
-                    Scope::Home(community),
-                    name,
-                    ChannelType::Stream,
-                    ChannelVisibility::Open,
-                    None,
-                    owner.public_key().as_bytes(),
-                    None,
-                )
-                .await
-                .expect("channel");
-            channels.push(channel);
-        }
-        let (stale, current) = (channels[0].id, channels[1].id);
-        let relay = Keys::generate();
-        let previous = Keys::generate();
-        reconcile_channel_discovery(&db, community, &channels[..1], false, &previous)
-            .await
-            .expect("seed previous signer");
-        reconcile_channel_discovery(&db, community, &channels[1..], false, &relay)
-            .await
-            .expect("seed relay signer");
-        assert!(signed_by(&db, community, stale, &relay).await.is_empty());
-        let current_rows = signed_by(&db, community, current, &relay).await;
-        assert_eq!(current_rows.len(), 3);
-        let members_before = db
-            .get_members(Scope::Channel(community, stale))
-            .await
-            .expect("members")
-            .len();
-
-        let outcome = reconcile_channel_discovery(&db, community, &channels, false, &relay)
-            .await
-            .expect("reconcile");
-
-        assert_eq!(outcome, (1, 1));
-        let kinds: Vec<i32> = signed_by(&db, community, stale, &relay)
-            .await
-            .into_iter()
-            .map(|(kind, _)| kind)
-            .collect();
-        assert_eq!(kinds, vec![39000, 39001, 39002]);
-        assert_eq!(
-            signed_by(&db, community, current, &relay).await,
-            current_rows
-        );
-        assert_eq!(
-            db.get_members(Scope::Channel(community, stale))
-                .await
-                .expect("members")
-                .len(),
-            members_before
-        );
-        let rerun = reconcile_channel_discovery(&db, community, &channels, false, &relay)
-            .await
-            .expect("rerun");
-        assert_eq!(rerun, (0, 2));
-    }
+    println!(
+        "Reconciled {reconciled} channels ({skipped} already had events, {} total).",
+        channels.len()
+    );
+    Ok(())
 }
 
 #[cfg(test)]

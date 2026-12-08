@@ -236,3 +236,70 @@ async fn the_sweep_republishes_recent_channels_missing_any_discovery_kind() {
         );
     }
 }
+
+/// Reads that name no author return only discovery the relay key signed. A
+/// channel whose discovery another key signed (a previous relay key, or a
+/// backfill run without one) is missing from them. The sweep treats it as
+/// missing and republishes every kind under the relay key once its window
+/// covers the channel, which the chart's upgrade note relies on.
+/// Mutation: make the sweep's probe ignore the signer → RED (the channel
+/// counts as present and is never republished).
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_wide_sweep_republishes_discovery_another_key_signed() {
+    let state = state().await;
+    let tenant = community(&state, "discovery-previous-key").await;
+    let owner = Keys::generate();
+    let previous = Keys::generate();
+    let channel = create_channel(&state, &tenant, &owner, &[]).await;
+    // Older than the default 72-hour window.
+    backdate(&state, &tenant, channel, 60 * 24 * 200).await;
+    let members_before = state
+        .db
+        .get_members(buzz_db::Scope::Channel(tenant.community(), channel))
+        .await
+        .expect("members")
+        .len();
+    drop_discovery(&state, &tenant, channel, &[39000, 39001, 39002]).await;
+    for kind in [39000u16, 39001, 39002] {
+        let event = EventBuilder::new(Kind::Custom(kind), "")
+            .tags([Tag::parse(["d", &channel.to_string()]).expect("d tag")])
+            .sign_with_keys(&previous)
+            .expect("sign");
+        state
+            .db
+            .replace_addressable_event(buzz_db::Scope::Channel(tenant.community(), channel), &event)
+            .await
+            .expect("store previous-key discovery");
+    }
+    assert!(live_discovery(&state, &tenant, channel).await.is_empty());
+
+    reconcile_missing_channel_discovery_paged(&state, chrono::Duration::hours(72), 10)
+        .await
+        .expect("default sweep");
+    assert!(
+        live_discovery(&state, &tenant, channel).await.is_empty(),
+        "the default window does not reach the channel"
+    );
+
+    let summary =
+        reconcile_missing_channel_discovery_paged(&state, chrono::Duration::days(365), 10)
+            .await
+            .expect("wide sweep");
+    assert!(summary.repaired >= 1, "{summary:?}");
+    let live = live_discovery(&state, &tenant, channel).await;
+    assert_eq!(
+        live.keys().copied().collect::<Vec<_>>(),
+        [39000, 39001, 39002]
+    );
+    assert_eq!(live[&39002].1, vec![owner.public_key().to_hex()]);
+    assert_eq!(
+        state
+            .db
+            .get_members(buzz_db::Scope::Channel(tenant.community(), channel))
+            .await
+            .expect("members")
+            .len(),
+        members_before
+    );
+}

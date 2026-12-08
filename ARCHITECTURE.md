@@ -827,7 +827,7 @@ Subcommands:
 | `generate-key` | Generate a new Nostr keypair (for bootstrapping) |
 | `deletions` | Submit, inspect, approve, abort, unblock, run, or drain durable whole-community deletion requests |
 | `storage-snapshot` | Run one isolated S3 accounting scan and publish its complete Postgres snapshot |
-| `reconcile-channels` | Emit kind:39000–39002 discovery events, signed by the relay key, for channels that have no relay-signed kind:39000 (idempotent; requires `--relay-key` or `BUZZ_RELAY_PRIVATE_KEY`) |
+| `reconcile-channels` | Emit kind:39000–39002 discovery events, signed by the relay key, for channels missing any of them that the relay key signed, or republish one channel's kind:39002 roster with `--channel` (requires `--relay-key` or `BUZZ_RELAY_PRIVATE_KEY`) |
 
 The `buzz-admin` binary is shipped in the relay Docker image (`/usr/local/bin/buzz-admin`) and is the recommended way to manage relay membership in production. Use `./run.sh add-member`, `./run.sh remove-member`, and `./run.sh list-members` in Docker Compose deployments.
 
