@@ -40,7 +40,7 @@ async fn delivery_admission_is_ordered_with_secret_rotation() {
     };
 
     let mut shared = store.pool().begin().await.unwrap();
-    sqlx::query("SELECT pg_advisory_xact_lock_shared(hashtext($1::text))")
+    sqlx::query("SELECT pg_advisory_xact_lock_shared(hashtextextended($1::text, 0))")
         .bind(integration_id)
         .execute(&mut *shared)
         .await
@@ -59,6 +59,14 @@ async fn delivery_admission_is_ordered_with_secret_rotation() {
 
     let mut tx = store.pool().begin().await.unwrap();
     lock_integration(&mut tx, integration_id).await.unwrap();
+    let acquired: bool = sqlx::query_scalar(
+        "SELECT pg_try_advisory_xact_lock_shared(hashtextextended($1::text, 0))",
+    )
+    .bind(integration_id)
+    .fetch_one(store.pool())
+    .await
+    .unwrap();
+    assert!(!acquired, "rotation and deletion must lock the 64-bit key");
     let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
         .fetch_one(&mut *tx)
         .await

@@ -492,3 +492,11 @@ On relevant pushes to `main`, it publishes them together as
 includes the multi-architecture digest for pinning a deployment.
 
 The workflow also publishes a [Helm chart](../../deploy/charts/buzz-webhook-gateway/README.md) configured to use the image from the same commit.
+
+### Upgrade across the 64-bit advisory lock change
+
+Stop all gateway replicas that share the database before starting replicas with
+the new lock key. For Helm, scale the gateway to `replicaCount: 0`, wait for all
+gateway pods to exit, then upgrade the image and restore the replica count.
+Apply the same sequence when rolling back across this change. Admission,
+rotation, and deletion coordinate only when every replica uses the same key.
