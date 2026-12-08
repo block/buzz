@@ -39,7 +39,9 @@ pub(crate) async fn check_media_references_readonly(
     state: &AppState,
     event: &Event,
 ) -> Result<(), IngestError> {
-    authorize_media_references(tenant, state, event).await.map(drop)
+    authorize_media_references(tenant, state, event)
+        .await
+        .map(drop)
 }
 
 pub(crate) async fn authorize_media_references(
