@@ -1846,7 +1846,6 @@ async fn git_visibility_routes_history_and_count_to_primary() {
     let reader = crate::git_visibility::Reader {
         pubkey,
         channel_ids: None,
-        relay: nostr::Keys::generate().public_key().to_bytes(),
     };
     let issue = buzz_core::kind::KIND_GIT_ISSUE as i32;
     let mut kindless_id = EventQuery::for_community(community);

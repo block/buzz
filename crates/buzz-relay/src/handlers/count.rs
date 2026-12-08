@@ -226,7 +226,6 @@ pub async fn handle_count(
                 filter,
                 &pubkey,
                 token_channel_ids.as_deref(),
-                &state,
                 conn.tenant.community(),
             )
             .await;
@@ -303,7 +302,6 @@ pub async fn handle_count(
                 filter,
                 &pubkey,
                 token_channel_ids.as_deref(),
-                &state,
                 conn.tenant.community(),
             )
             .await;

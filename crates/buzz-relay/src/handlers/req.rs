@@ -606,7 +606,6 @@ pub async fn handle_admitted_req(
                     params.kinds.as_deref(),
                     &pubkey,
                     token_channel_ids.as_deref(),
-                    &state,
                 );
                 params.before_id = before_ids.get(idx).cloned().flatten();
                 apply_channel_scope_to_query(
@@ -1037,12 +1036,8 @@ async fn handle_search_req(
         let since = filter.since.map(|s| s.as_secs() as i64);
         let until = filter.until.map(|u| u.as_secs() as i64);
 
-        let git_reader = git_metadata_reader(
-            kinds.as_deref(),
-            reader_pubkey_bytes,
-            token_channel_ids,
-            state,
-        );
+        let git_reader =
+            git_metadata_reader(kinds.as_deref(), reader_pubkey_bytes, token_channel_ids);
 
         // Paginate: keep fetching pages until we've emitted `limit` results or
         // exhausted the search result set. Post-filtering discards an unpredictable
@@ -1259,7 +1254,6 @@ pub async fn build_event_query_from_filter(
     filter: &Filter,
     pubkey_bytes: &[u8; 32],
     channel_ids: Option<&[uuid::Uuid]>,
-    state: &AppState,
     community: buzz_core::CommunityId,
 ) -> EventQuery {
     let channel_id = extract_channel_id_from_filter(filter);
@@ -1269,8 +1263,7 @@ pub async fn build_event_query_from_filter(
         community,
         &state.relay_keypair.public_key(),
     );
-    query.git_reader =
-        git_metadata_reader(query.kinds.as_deref(), pubkey_bytes, channel_ids, state);
+    query.git_reader = git_metadata_reader(query.kinds.as_deref(), pubkey_bytes, channel_ids);
     query
 }
 
@@ -1279,7 +1272,6 @@ pub(crate) fn git_metadata_reader(
     kinds: Option<&[i32]>,
     pubkey: &[u8; 32],
     channel_ids: Option<&[uuid::Uuid]>,
-    state: &AppState,
 ) -> Option<buzz_db::git_visibility::Reader> {
     if !buzz_db::git_visibility::can_match(kinds) {
         return None;
@@ -1287,7 +1279,6 @@ pub(crate) fn git_metadata_reader(
     Some(buzz_db::git_visibility::Reader {
         pubkey: *pubkey,
         channel_ids: channel_ids.map(<[_]>::to_vec),
-        relay: state.relay_keypair.public_key().to_bytes(),
     })
 }
 

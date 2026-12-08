@@ -2346,7 +2346,6 @@ async fn query_member_events(
             filter,
             &pubkey.to_bytes(),
             None,
-            state,
             tenant.community(),
         )
         .await;
@@ -2743,7 +2742,6 @@ async fn count_member_events(
                 filter,
                 &pubkey.to_bytes(),
                 None,
-                state,
                 tenant.community(),
             )
             .await;
@@ -2815,7 +2813,6 @@ async fn count_member_events(
                 filter,
                 &pubkey.to_bytes(),
                 None,
-                state,
                 tenant.community(),
             )
             .await;
@@ -3003,7 +3000,7 @@ async fn handle_bridge_search(
         let until = filter.until.map(|u| u.as_secs() as i64);
 
         let git_reader =
-            crate::handlers::req::git_metadata_reader(kinds.as_deref(), pubkey_bytes, None, state);
+            crate::handlers::req::git_metadata_reader(kinds.as_deref(), pubkey_bytes, None);
         let search_query = buzz_search::SearchQuery {
             community: tenant.community(),
             q: search_text,
@@ -12319,7 +12316,6 @@ pub(crate) mod postgres_tests {
             &filter,
             &[0; 32],
             None,
-            &state,
             tenant.community(),
         )
         .await;

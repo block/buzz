@@ -248,10 +248,9 @@ async fn check_fanout_access(
             .into_iter()
             .filter_map(|id| state.conn_manager.git_subscription_reader(id))
             .collect();
-        let relay = state.relay_keypair.public_key().to_bytes();
         let allowed = match state
             .db
-            .git_metadata_recipients(community_id, stored_event, &recipients, &relay)
+            .git_metadata_recipients(community_id, stored_event, &recipients)
             .await
         {
             Ok(ids) => ids.into_iter().collect::<std::collections::HashSet<_>>(),

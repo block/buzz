@@ -124,9 +124,12 @@ when it serves or delivers NIP-34 events. Local private bindings require active
 channel membership. That covers NIP-34 events only. The desktop app sends pull
 request and issue comments, inline code comments, reviews and assignments as
 kind:1 notes, so they stay visible to the whole community even when the repo is
-private. Foreign-repo discussions remain visible. Announcing a repo
-into a private channel restricts earlier discussions of that repo on this
-relay. Copies already delivered stay with their recipients, and name reservation
+private. Resolved foreign-repo discussions remain visible. Git discussions
+with missing or out-of-budget ancestry are withheld. Ref-state follows the
+repo's channel across relay-key rotations. If the name reservation is gone,
+retained local announcements for the name still restrict its audience.
+Announcing a repo into a private channel restricts earlier discussions of
+that repo on this relay. Copies already delivered stay with their recipients, and name reservation
 and discussion readback can reveal that a private coordinate exists. An
 operator-enforced private-only publishing policy is a separate feature.
 
