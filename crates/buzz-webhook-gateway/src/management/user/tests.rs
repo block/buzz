@@ -789,6 +789,23 @@ async fn secret_can_be_added_after_creation_with_the_next_revision() {
 }
 
 #[tokio::test]
+async fn registration_rejects_combined_group_action() {
+    let h = Harness::new().await;
+    let mut config = h.configure("pagerduty", 1);
+    config["group_key_expr"] = "payload.incident".into();
+    config["group_key_action"] = "update_message_and_reply_in_thread".into();
+    assert_eq!(
+        h.save("POST", "/v1/integrations", &config).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    config["group_key_action"] = "update_message".into();
+    assert_eq!(
+        h.save("POST", "/v1/integrations", &config).await.0,
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
 async fn provider_that_needs_its_secret_up_front_refuses_creation_without_one() {
     let h = Harness::new().await;
     let config = h.configure("github", 1);

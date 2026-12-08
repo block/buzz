@@ -65,7 +65,7 @@ its verification secrets and returns `{"deleted":true}`. A repeat delete returns
   "delivery_mode": "channel_subscriptions",
   "message_expr": "payload.action",
   "group_key_expr": "payload.issue.node_id",
-  "group_key_action": "update_message_and_reply_in_thread"
+  "group_key_action": "update_message"
 }
 ```
 
@@ -240,8 +240,6 @@ controls what happens when another delivery has the same key in the same channel
 
 - `reply_in_thread` (default) posts a reply in the original thread.
 - `update_message` edits the original message.
-- `update_message_and_reply_in_thread` edits the original message and then
-  posts the same rendered text as a reply in its thread.
 
 For example, a PagerDuty integration can set
 `group_key_expr` to `payload.event.data.id` to group an incident's lifecycle.

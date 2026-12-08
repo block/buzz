@@ -211,32 +211,6 @@ impl OutboxStore for PostgresStore {
         outcome: ForwardOutcome,
         now: DateTime<Utc>,
     ) -> Result<(), StoreError> {
-        // Keep the same row and group position until both events are accepted.
-        // Clear the edit's signing state so reply recovery looks up only the reply.
-        if message.needs_thread_reply() && matches!(outcome, ForwardOutcome::Accepted { .. }) {
-            sqlx::query(
-                "WITH edited AS (
-                     UPDATE webhook_gateway_messages
-                     SET group_key_action = 'reply_in_thread', signed_at = NULL, signed_event = NULL, event_id = NULL,
-                         last_error = NULL, next_attempt_at = $5
-                     WHERE integration_id = $1 AND delivery_id = $2 AND subscription_id = $3
-                       AND state = 'queued' AND attempts = $4 AND signed_at IS NOT NULL
-                     RETURNING group_id
-                 )
-                 UPDATE webhook_gateway_message_groups g
-                 SET last_signed_at = $6, updated_at = $5
-                 FROM edited WHERE g.id = edited.group_id",
-            )
-            .bind(message.key.integration_id)
-            .bind(&message.key.delivery_id)
-            .bind(message.key.subscription_id)
-            .bind(message.attempts)
-            .bind(now)
-            .bind(message.signed_at)
-            .execute(&self.pool)
-            .await?;
-            return Ok(());
-        }
         let (state, event_id, error, next_attempt_at, restamp) = match outcome {
             ForwardOutcome::Accepted { event_id } => {
                 (DeliveryState::Accepted, Some(event_id), None, None, false)

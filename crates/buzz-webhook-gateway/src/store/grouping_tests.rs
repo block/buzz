@@ -16,10 +16,6 @@ pub(crate) async fn exercise_grouped_delivery(store: Arc<dyn Store>) {
     let actions = [
         (Uuid::new_v4(), GroupKeyAction::ReplyInThread),
         (Uuid::new_v4(), GroupKeyAction::UpdateMessage),
-        (
-            Uuid::new_v4(),
-            GroupKeyAction::UpdateMessageAndReplyInThread,
-        ),
     ];
     let channels = [Uuid::new_v4(), Uuid::new_v4()];
     let now = Utc::now().with_nanosecond(0).unwrap();
@@ -137,9 +133,10 @@ pub(crate) async fn exercise_grouped_delivery(store: Arc<dyn Store>) {
     // Keep the replies leased while advancing to the next whole second.
     let next = now + TimeDelta::seconds(1);
     let edits = claim(next).await.unwrap();
-    assert_eq!(edits.len(), 4);
-    let replies = replies.into_iter().chain(edits);
-    for reply in replies {
+    assert_eq!(edits.len(), channels.len());
+    let retry_at = next + TimeDelta::seconds(1);
+    let mut sent = std::collections::HashMap::new();
+    for reply in replies.into_iter().chain(edits) {
         let id = &expected[&(reply.key.integration_id, reply.channel_id)];
         let action = actions
             .iter()
@@ -163,59 +160,19 @@ pub(crate) async fn exercise_grouped_delivery(store: Arc<dyn Store>) {
                 assert_eq!(event.kind.as_u16(), 9);
                 assert_eq!(tag.as_slice(), ["e", id.as_str(), "", "reply"]);
             }
-            GroupKeyAction::UpdateMessage | GroupKeyAction::UpdateMessageAndReplyInThread => {
+            GroupKeyAction::UpdateMessage => {
                 assert_eq!(event.kind.as_u16(), 40003);
                 assert_eq!(tag.as_slice(), ["e", id.as_str()]);
                 assert!(event.created_at.as_secs() > now.timestamp() as u64);
             }
         }
-        store
-            .complete_message(&reply, accepted(event.id.to_hex()), next)
-            .await
-            .unwrap();
-        if action == GroupKeyAction::UpdateMessageAndReplyInThread {
-            // A delayed failure from the edit cannot cancel the pending reply.
-            store
-                .complete_message(
-                    &reply,
-                    ForwardOutcome::Failed {
-                        event_id: Some(event.id.to_hex()),
-                        error: "stale edit outcome".into(),
-                    },
-                    next,
-                )
-                .await
-                .unwrap();
-        }
-    }
-
-    let followups = claim(next).await.unwrap();
-    assert_eq!(followups.len(), channels.len());
-    let retry_at = next + TimeDelta::seconds(1);
-    let mut sent = std::collections::HashMap::new();
-    for reply in followups {
-        assert_eq!(reply.key.integration_id, actions[2].0);
-        let root = &expected[&(reply.key.integration_id, reply.channel_id)];
-        assert_eq!(
-            reply.follow_up,
-            Some(FollowUp {
-                action: GroupKeyAction::ReplyInThread,
-                root_event_id: root.clone()
-            })
-        );
-        assert!(reply.event_id.is_none());
-        let event = build_message_event(&signer, &reply).await.unwrap();
-        assert_eq!(event.kind.as_u16(), 9);
-        assert_eq!(event.content, "pagerduty: resolved");
-        let tag = event.tags.iter().find(|t| t.as_slice()[0] == "e").unwrap();
-        assert_eq!(tag.as_slice(), ["e", root.as_str(), "", "reply"]);
         sent.insert(reply.key.clone(), event.id);
         store
             .complete_message(
                 &reply,
                 ForwardOutcome::Retry {
                     event_id: Some(event.id.to_hex()),
-                    error: "lost reply acknowledgement".into(),
+                    error: "lost acknowledgement".into(),
                     next_attempt_at: retry_at,
                 },
                 next,

@@ -48,8 +48,6 @@ pub enum GroupKeyAction {
     ReplyInThread,
     /// Edit the original message.
     UpdateMessage,
-    /// Edit the original message, then post the same content in its thread.
-    UpdateMessageAndReplyInThread,
 }
 
 /// An integration's delivery settings and CEL expressions.
@@ -117,7 +115,6 @@ impl IntegrationConfig {
         hasher.update(match self.group_key_action {
             GroupKeyAction::ReplyInThread => b"reply_in_thread".as_slice(),
             GroupKeyAction::UpdateMessage => b"update_message",
-            GroupKeyAction::UpdateMessageAndReplyInThread => b"update_message_and_reply_in_thread",
         });
     }
 }
@@ -170,10 +167,6 @@ mod tests {
             },
             IntegrationConfig {
                 group_key_action: GroupKeyAction::UpdateMessage,
-                ..base.clone()
-            },
-            IntegrationConfig {
-                group_key_action: GroupKeyAction::UpdateMessageAndReplyInThread,
                 ..base.clone()
             },
         ];

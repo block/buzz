@@ -41,7 +41,7 @@ fn builder(message: &ClaimedMessage) -> EventBuilder {
         }) => EventBuilder::new(CHANNEL_MESSAGE_KIND, &message.content)
             .tag(Tag::custom(TagKind::e(), [root.as_str(), "", "reply"])),
         Some(FollowUp {
-            action: GroupKeyAction::UpdateMessage | GroupKeyAction::UpdateMessageAndReplyInThread,
+            action: GroupKeyAction::UpdateMessage,
             root_event_id: root,
         }) => EventBuilder::new(Kind::Custom(40003), &message.content)
             .tag(Tag::custom(TagKind::e(), [root.as_str()])),

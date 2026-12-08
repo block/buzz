@@ -116,9 +116,10 @@ impl RemoteSigner {
                 9,
                 Some(("root_event_id", vec!["e", root, "", "reply"])),
             ),
-            Some((_, root)) => ("edit", 40003, Some(("target_event_id", vec!["e", root]))),
+            Some((GroupKeyAction::UpdateMessage, root)) => {
+                ("edit", 40003, Some(("target_event_id", vec!["e", root])))
+            }
         };
-        // A row with edit-and-reply produces two independent operations.
         let digest = Sha256::digest(format!("{}:{kind}", message_tag(message)));
         let mut bytes = [0; 16];
         bytes.copy_from_slice(&digest[..16]);

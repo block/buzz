@@ -102,21 +102,12 @@ pub struct ClaimedMessage {
     pub received_at: DateTime<Utc>,
     pub attempts: i32,
     /// The `created_at` every attempt signs with, set by the first claim and
-    /// kept until [`ForwardOutcome::Restamp`] or a new reply clears it.
+    /// kept until [`ForwardOutcome::Restamp`] clears it.
     pub signed_at: DateTime<Utc>,
     /// Signed wire event committed before the first remote publication.
     pub signed_event: Option<nostr::Event>,
     /// The event an earlier attempt sent, if one reported back.
     pub event_id: Option<String>,
-}
-
-impl ClaimedMessage {
-    /// Whether accepting this event must queue a reply before settling the row.
-    pub(crate) fn needs_thread_reply(&self) -> bool {
-        self.follow_up.as_ref().is_some_and(|follow_up| {
-            follow_up.action == super::GroupKeyAction::UpdateMessageAndReplyInThread
-        })
-    }
 }
 
 /// Durable delivery settlement and the per-channel message outbox.

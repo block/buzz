@@ -624,18 +624,10 @@ impl OutboxStore for MemoryStore {
         match outcome {
             ForwardOutcome::Accepted { event_id } => {
                 row.last_error = None;
-                if let Some(group) = row.group.as_mut().filter(|_| message.needs_thread_reply()) {
-                    group.action = super::GroupKeyAction::ReplyInThread;
-                    row.signed_at = None;
-                    row.signed_event = None;
-                    row.event_id = None;
-                    row.next_attempt_at = Some(now);
-                } else {
-                    row.state = DeliveryState::Accepted;
-                    row.event_id = Some(event_id.clone());
-                    row.completed_at = Some(now);
-                    row.next_attempt_at = None;
-                }
+                row.state = DeliveryState::Accepted;
+                row.event_id = Some(event_id.clone());
+                row.completed_at = Some(now);
+                row.next_attempt_at = None;
                 if let Some(MessageGroup { id, .. }) = row.group.clone() {
                     let group = s
                         .groups
