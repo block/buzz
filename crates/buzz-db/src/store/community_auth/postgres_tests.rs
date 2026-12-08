@@ -1065,6 +1065,12 @@ async fn lease_fill_does_not_queue_behind_serving_or_upgrade_reads() {
         )
         .await
         .unwrap();
+    // Dial the lease connection first, so the budget below measures queueing.
+    assert!(db
+        .community_auth_policy_lease_for_host(Scope::Fleet, &host)
+        .await
+        .unwrap()
+        .is_some());
     let _held = db.pool.acquire().await.unwrap();
     // A reconnect burst: many upgrade binding reads waiting at once.
     let upgrades: Vec<_> = (0..16)

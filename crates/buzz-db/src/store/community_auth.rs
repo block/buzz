@@ -169,8 +169,9 @@ const RECEIPT: &str = "SELECT u.operation_id, u.target_community_id, u.expected_
     WHERE u.operation_id = $1";
 
 /// Most concurrent lease reads per process. The relay single-flights them
-/// per host, so this bounds distinct hosts refreshing at once.
-const HOST_POLICY_POOL_SIZE: u32 = 2;
+/// per host, so this bounds distinct hosts refreshing at once; 4 leaves
+/// headroom for a rollout storm on a pod serving many hosts.
+const HOST_POLICY_POOL_SIZE: u32 = 4;
 /// Every lease statement finishes inside the relay's 500 ms read budget.
 const HOST_POLICY_STATEMENT_TIMEOUT: &str = "400";
 
@@ -188,10 +189,13 @@ const HOST_POLICY_STATEMENT_TIMEOUT: &str = "400";
 /// It reuses the writer's credentials and connection lifetime, so it
 /// follows writer failover. It skips the writer `after_connect` policy:
 /// it only reads, so it installs only its own short timeouts. It is lazy,
-/// so a writer outage cannot make startup depend on it.
+/// so a writer outage cannot make startup depend on it, and keeps one
+/// connection warm. Acquires bypass the writer pool metrics, as the fence
+/// probe's do, so its waits never read as serving-pool pressure.
 pub(crate) fn connect_host_policy_pool(writer: &sqlx::PgPool) -> sqlx::PgPool {
     sqlx::postgres::PgPoolOptions::new()
         .max_connections(HOST_POLICY_POOL_SIZE)
+        .min_connections(1)
         .acquire_timeout(std::time::Duration::from_millis(500))
         .max_lifetime(writer.options().get_max_lifetime())
         .after_connect(|conn, _meta| {
@@ -230,18 +234,15 @@ impl Db {
     ) -> Result<Option<CommunityAuthPolicy>> {
         scope.fleet_key()?;
         let host = buzz_core::tenant::normalize_host(host);
-        let connection = crate::observability::acquire_writer(
-            &self.host_policy_pool,
-            crate::observability::WriterOperation::Authorization,
+        let connection = self.host_policy_pool.acquire().await?;
+        // The pool's session sets the 400 ms statement timeout.
+        let mut tx = sqlx::Transaction::begin(
+            connection,
+            Some(sqlx::SqlStr::from_static(
+                "BEGIN ISOLATION LEVEL READ COMMITTED",
+            )),
         )
         .await?;
-        let mut tx = sqlx::Transaction::begin(connection, None).await?;
-        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query("SET LOCAL statement_timeout = '400ms'")
-            .execute(&mut *tx)
-            .await?;
         let acquired: bool =
             sqlx::query_scalar("SELECT pg_try_advisory_xact_lock_shared($1, hashtext($2))")
                 .bind(POLICY_LEASE_NAMESPACE)
