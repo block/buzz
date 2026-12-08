@@ -22,9 +22,10 @@ static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("../../migrations");
 /// and act on it). Every migration statement executes on the same backend
 /// that owns the lock — see [`with_exclusive_schema_destruction_lock`] for
 /// why that binding, not the explicit unlock, is the safety contract.
-/// Migration execution must never bypass this wrapper — a source lint
-/// (`migration_execution_cannot_bypass_schema_destruction_lock`) enforces
-/// that `MIGRATOR.run` has no other call site.
+/// Migration execution must never bypass this wrapper: buzz-scope-lint
+/// keeps every other file from building a migrator, and
+/// `migration_execution_cannot_bypass_schema_destruction_lock` keeps this
+/// file's run sites inside it.
 pub async fn run_migrations(pool: &PgPool) -> Result<()> {
     with_exclusive_schema_destruction_lock(pool, |mut conn| async move {
         let outcome = run_migrations_locked(&mut conn).await;
@@ -619,90 +620,34 @@ mod postgres_tests {
 
     #[test]
     fn migration_execution_cannot_bypass_schema_destruction_lock() {
-        fn rust_sources(dir: &std::path::Path, files: &mut Vec<std::path::PathBuf>) {
-            for entry in std::fs::read_dir(dir).expect("read workspace source dir") {
-                let path = entry.expect("read workspace source entry").path();
-                if path.is_dir() {
-                    if path.file_name().is_some_and(|name| name == "target") {
-                        continue;
-                    }
-                    rust_sources(&path, files);
-                } else if path.extension().is_some_and(|ext| ext == "rs") {
-                    files.push(path);
-                }
-            }
-        }
-        fn count(haystack: &str, needle: &str) -> usize {
-            haystack.matches(needle).count()
-        }
-
-        // A crate with a dedicated database can run its own migrator if its
-        // migrations contain no relay community tables.
-        fn checked_migrator_path(crate_dir: &std::path::Path) -> std::path::PathBuf {
-            let migrations = crate_dir.join("migrations");
-            for entry in std::fs::read_dir(&migrations).expect("read gateway migrations") {
-                let path = entry.expect("read gateway migration entry").path();
-                let sql = std::fs::read_to_string(&path).expect("read gateway migration");
-                assert!(
-                    !sql.to_ascii_lowercase().contains("community_id"),
-                    "{} defines community-scoped data; its migrator would bypass the \
-                     schema/destruction lock and must move under buzz-db migrations",
-                    path.display()
-                );
-            }
-            crate_dir.join("src/postgres.rs")
-        }
-
         // Build the needles so this test's own source never matches them.
-        let migrate_macro = ["sqlx", "::migrate!"].concat();
         let migrator_run = ["MIGRATOR", ".run("].concat();
         let migrator_run_to = ["MIGRATOR", ".run_to("].concat();
+        let locked_fn = ["run_migrations_locked", "("].concat();
 
-        let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        let this_file = manifest_dir.join("src/runtime/migration.rs");
-        let crates_dir = manifest_dir.parent().expect("workspace crates dir");
-        let push_gateway_migrator = checked_migrator_path(&crates_dir.join("buzz-push-gateway"));
-        let webhook_gateway_migrator =
-            checked_migrator_path(&crates_dir.join("buzz-webhook-gateway"));
-        let mut files = Vec::new();
-        rust_sources(crates_dir, &mut files);
-        for path in &files {
-            let source = std::fs::read_to_string(path).expect("read rust source");
-            let (macro_hits, run_hits, run_to_hits) = (
-                count(&source, &migrate_macro),
-                count(&source, &migrator_run),
-                count(&source, &migrator_run_to),
-            );
-            if *path == this_file {
-                assert_eq!(
-                    (macro_hits, run_hits, run_to_hits),
-                    (1, 1, 2),
-                    "migration.rs must embed the migrator once, run it once in production, \
-                     and have one test-only and one production bounded run"
-                );
-            } else if *path == push_gateway_migrator || *path == webhook_gateway_migrator {
-                continue;
-            } else {
-                assert_eq!(
-                    (macro_hits, run_hits, run_to_hits),
-                    (0, 0, 0),
-                    "{} embeds or runs a SQLx migrator outside the schema/destruction \
-                     lock contract; route migration execution through \
-                     buzz_db migration::run_migrations",
-                    path.display()
-                );
-            }
-        }
-
-        // Within migration.rs, the single run site must sit inside
-        // `run_migrations_locked`, and the only public entry point must wrap
-        // it in the exclusive session lock.
+        let this_file =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/runtime/migration.rs");
         let source = std::fs::read_to_string(&this_file).expect("read migration.rs");
+        assert_eq!(
+            (
+                source.matches(&migrator_run).count(),
+                source.matches(&migrator_run_to).count(),
+                source.matches(&locked_fn).count(),
+            ),
+            (1, 2, 2),
+            "migration.rs must run the migrator once in production, have one test-only and \
+             one production bounded run, and call run_migrations_locked from one place"
+        );
+
+        // The single run site must sit inside `run_migrations_locked`, whose
+        // only caller is the public entry point's exclusive-lock closure.
+        // buzz-scope-lint allows no migrator but the private `MIGRATOR` static.
         let entry = source
             .find("pub async fn run_migrations(")
             .expect("public migration entry point");
         let locked = source
-            .find("async fn run_migrations_locked(")
+            // A private item: a `pub` one would let other modules run it unlocked.
+            .find(&format!("\nasync fn {locked_fn}"))
             .expect("locked migration body");
         let wrapper = source
             .find("async fn with_exclusive_schema_destruction_lock")
@@ -711,9 +656,12 @@ mod postgres_tests {
         let run_to_site = source
             .find(&migrator_run_to)
             .expect("bounded test migrator run site");
+        let locked_call_site = source.find(&locked_fn).expect("locked migration call");
         assert!(
-            source[entry..locked].contains("with_exclusive_schema_destruction_lock("),
-            "run_migrations must delegate through the exclusive schema/destruction lock"
+            source[entry..locked_call_site].contains("with_exclusive_schema_destruction_lock(")
+                && locked_call_site < locked,
+            "run_migrations_locked must be called only inside run_migrations' exclusive \
+             schema/destruction lock"
         );
         let production_run_to_site = source[run_to_site + 1..]
             .find(&migrator_run_to)
