@@ -1854,7 +1854,7 @@ mod tests {
                     })),
                 )
             })
-            .layer(axum::extract::DefaultBodyLimit::max(MAX_BULK_BYTES));
+            .layer(axum::extract::DefaultBodyLimit::disable());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind");
