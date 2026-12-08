@@ -5271,8 +5271,9 @@ mod external_infra {
         .unwrap();
         assert_eq!(stages, ["land"; 3], "every land receipt names its stage");
 
-        // A land whose cache write was lost leaves the cache one land behind;
-        // the next writer advances it rather than refusing.
+        // A land whose cache write was lost leaves the cache one land behind.
+        // The next writer builds on the row and leaves the cache for its own
+        // land, which writes it under the serving lease.
         let a = f.snapshot().await;
         assert_eq!(f.set(&f.owner, "main", None).await.0, StatusCode::OK);
         assert_eq!(receipts("git_landed").await, 1);
@@ -5284,7 +5285,7 @@ mod external_infra {
             .put_pointer(
                 &pointer,
                 a.digest.as_bytes(),
-                Precond::IfMatch(b.etag.clone()),
+                Precond::IfMatch(b.etag.clone().expect("the cache exists")),
             )
             .await
             .unwrap();
@@ -5294,14 +5295,30 @@ mod external_infra {
             .unwrap()
             .unwrap();
         assert_eq!(digest, b.digest, "the row is the commit point");
-        let (_, cached) = f
-            .state
-            .git_store
-            .get_pointer(&pointer)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(&cached[..], b.digest.as_bytes(), "the cache caught up");
+        let cached = || async {
+            let (_, cached) = f
+                .state
+                .git_store
+                .get_pointer(&pointer)
+                .await
+                .unwrap()
+                .unwrap();
+            cached
+        };
+        assert_eq!(
+            &cached().await[..],
+            a.digest.as_bytes(),
+            "reading the committed state writes nothing"
+        );
+        assert_eq!(f.set(&f.owner, "legacy", None).await.0, StatusCode::OK);
+        let b = f.snapshot().await;
+        assert_eq!(
+            &cached().await[..],
+            b.digest.as_bytes(),
+            "the land caught the cache up"
+        );
+        assert_eq!(f.set(&f.owner, "main", None).await.0, StatusCode::OK);
+        assert_eq!(receipts("git_landed").await, 3);
 
         // Re-announcing the repository in another channel moves no authority.
         let moved = EventBuilder::new(Kind::Custom(30617), "")
@@ -5333,7 +5350,7 @@ mod external_infra {
         .await
         .unwrap();
         let b = f.snapshot().await;
-        assert_eq!(receipts("git_landed").await, 2);
+        assert_eq!(receipts("git_landed").await, 4);
 
         // A pointer written outside the land stops every write.
         let mut foreign = b.manifest.clone();
@@ -6359,10 +6376,11 @@ mod external_infra {
     /// built directly on the row: reads serve it and writes build on it. A
     /// governed one refuses writes with 409 and reads serve the row, hiding
     /// m1, until an operator reconciles it. So does an ungoverned one whose
-    /// cache is more than one legacy push past the row.
+    /// cache forked from an older state; a chain of legacy pushes on the
+    /// row is adopted whole.
     #[tokio::test]
     #[ignore = "requires isolated Postgres, Redis and MinIO"]
-    async fn a_legacy_pointer_publish_is_adopted_only_when_ungoverned_and_direct() {
+    async fn a_legacy_pointer_publish_is_adopted_only_when_ungoverned_and_built_on_the_row() {
         use super::super::super::land::{committed_for_read, committed_for_write, coordinate};
         for governed in [false, true] {
             let f = Fixture::new().await;
@@ -6428,20 +6446,58 @@ mod external_infra {
             assert!(read.1.refs.contains_key("refs/heads/second"), "reads adopt");
             assert_eq!(read.0, d2, "a read names the manifest it serves");
             assert_eq!(row().await.as_deref(), Some(d2.as_str()));
-            // Two legacy pushes past the row: the cache's parent is not the
-            // row, so nothing is adopted.
+            // Two legacy pushes past the row: the chain from the cache reaches
+            // the row, so both are adopted.
             let (_, d3) = legacy_publish(&f, "third").await;
-            let (m4, _) = legacy_publish(&f, "fourth").await;
+            let (m4, d4) = legacy_publish(&f, "fourth").await;
             assert_eq!(m4.parent.as_deref(), Some(d3.as_str()));
+            let (_, digest, _) = committed_for_write(&f.state, &f.tenant, &repo)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(digest, d4, "a chain of legacy pushes is adopted");
+            assert_eq!(row().await.as_deref(), Some(d4.as_str()));
+            // A legacy push that forked from an older state is not built on
+            // the row, so nothing is adopted.
+            let mut fork = m4.clone();
+            fork.parent = Some(d2.clone());
+            fork.published_at = Some(m4.published_at.unwrap_or(0) + 1);
+            let key = f
+                .state
+                .git_store
+                .put_manifest(&fork.canonical_bytes().unwrap())
+                .await
+                .unwrap();
+            let pointer = super::super::super::manifest::pointer_key(
+                f.tenant.community(),
+                &repo.owner,
+                &repo.name,
+            );
+            let (etag, _) = f
+                .state
+                .git_store
+                .get_pointer(&pointer)
+                .await
+                .unwrap()
+                .unwrap();
+            f.state
+                .git_store
+                .put_pointer(
+                    &pointer,
+                    key.strip_prefix("manifests/").unwrap().as_bytes(),
+                    super::super::super::store::Precond::IfMatch(etag),
+                )
+                .await
+                .unwrap();
             assert_eq!(
                 committed_for_write(&f.state, &f.tenant, &repo)
                     .await
                     .map(|_| ())
-                    .expect_err("an indirect legacy publish refuses")
+                    .expect_err("a forked legacy publish refuses")
                     .status(),
                 StatusCode::CONFLICT
             );
-            assert_eq!(row().await.as_deref(), Some(d2.as_str()));
+            assert_eq!(row().await.as_deref(), Some(d4.as_str()));
         }
     }
 
@@ -6453,7 +6509,7 @@ mod external_infra {
     async fn hydrate_with_commit(
         f: &Fixture,
         loaded: Option<(
-            super::super::super::store::ETag,
+            Option<super::super::super::store::ETag>,
             String,
             super::super::super::manifest::Manifest,
         )>,
@@ -6819,6 +6875,66 @@ mod external_infra {
             (get, after_get == behind, rp, after_rp == behind_rp),
             (StatusCode::OK, true, StatusCode::OK, true),
             "(GET status, GET left the pointer, receive-pack status, receive-pack left the pointer)"
+        );
+    }
+
+    /// 6. Only the exact announce-time seed trails the row. An empty
+    /// parentless cache with another HEAD, or with a publish stamp, carries a
+    /// choice the row lacks: a push is refused and the pointer is kept.
+    /// (Wren, lane A review.)
+    #[tokio::test]
+    #[ignore = "requires isolated Postgres, Redis and MinIO"]
+    async fn r9_only_the_exact_seed_trails() {
+        use super::super::super::manifest::{pointer_key, Manifest};
+        use super::super::super::store::{CasOutcome, Precond};
+        let f = Fixture::new().await;
+        let m1 = f.snapshot().await.digest;
+        assert_eq!(
+            row(&f).await.as_deref(),
+            Some(m1.as_str()),
+            "the row is at M1"
+        );
+        let key = pointer_key(
+            f.tenant.community(),
+            &f.owner.public_key().to_hex(),
+            &f.repo,
+        );
+        let release = Manifest {
+            head: "refs/heads/release".into(),
+            ..Manifest::seed()
+        };
+        let stamped = Manifest {
+            published_at: Some(1),
+            ..Manifest::seed()
+        };
+        let mut outcomes = Vec::new();
+        for (name, empty) in [("other-head", release), ("stamped", stamped)] {
+            let stored = f
+                .state
+                .git_store
+                .put_manifest(&empty.canonical_bytes().unwrap())
+                .await
+                .unwrap();
+            let digest = stored.strip_prefix("manifests/").unwrap();
+            let (etag, _) = f.state.git_store.get_pointer(&key).await.unwrap().unwrap();
+            let won = f
+                .state
+                .git_store
+                .put_pointer(&key, digest.as_bytes(), Precond::IfMatch(etag))
+                .await
+                .unwrap();
+            assert!(matches!(won, CasOutcome::Won(_)), "{name}");
+            let before = pointer_now(&f).await;
+            let push = next_push(&f, name).await;
+            outcomes.push((name, push, pointer_now(&f).await == before));
+        }
+        assert_eq!(
+            outcomes,
+            vec![
+                ("other-head", Err(StatusCode::CONFLICT), true),
+                ("stamped", Err(StatusCode::CONFLICT), true),
+            ],
+            "(cache, next push, pointer kept) for empty caches that are not the seed"
         );
     }
 

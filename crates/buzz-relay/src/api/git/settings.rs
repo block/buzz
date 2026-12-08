@@ -74,7 +74,8 @@ struct SetDefaultBranch {
 struct DefaultBranchSnapshot {
     tenant: TenantContext,
     repo: RepoCoordinate,
-    etag: ETag,
+    /// The cache's ETag, which the land's cache write is conditioned on.
+    etag: Option<ETag>,
     digest: String,
     manifest: Manifest,
 }
@@ -257,7 +258,7 @@ impl DefaultBranchSnapshot {
                 &state.git_store,
                 &self.tenant,
                 &self.repo,
-                Some(&self.etag),
+                self.etag.as_ref(),
                 &digest,
             )
             .await;

@@ -4352,7 +4352,7 @@ pub(crate) async fn seed_repo_announcement(
 /// The first push's `cas_publish` overwrites this with the real symbolic
 /// HEAD observed in the receive-pack workspace via standard CAS, so the
 /// default is a stand-in, not a permanent commitment.
-const DEFAULT_HEAD: &str = "refs/heads/main";
+const DEFAULT_HEAD: &str = crate::api::git::manifest::SEED_HEAD;
 
 /// Seed the manifest-pointer for a newly-announced repo with an empty manifest.
 ///
@@ -4367,21 +4367,13 @@ async fn seed_manifest_pointer(
     owner_hex: &str,
     repo_id: &str,
 ) -> anyhow::Result<()> {
-    use crate::api::git::manifest::{pointer_key, Manifest, MANIFEST_VERSION};
+    use crate::api::git::manifest::{pointer_key, Manifest};
     use crate::api::git::store::{CasOutcome, Precond};
-    use std::collections::BTreeMap;
 
     // The empty manifest. All empty manifests across all repos share canonical
     // bytes — by design — so `put_manifest` is idempotent at the store level
     // too.
-    let empty = Manifest {
-        version: MANIFEST_VERSION,
-        head: DEFAULT_HEAD.to_string(),
-        refs: BTreeMap::new(),
-        packs: Vec::new(),
-        parent: None,
-        published_at: None,
-    };
+    let empty = Manifest::seed();
     empty
         .validate()
         .map_err(|e| anyhow::anyhow!("empty manifest failed validation: {e}"))?;

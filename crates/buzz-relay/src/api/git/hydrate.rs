@@ -234,6 +234,7 @@ pub async fn hydrate_for_write(
     options: HydrationOptions<'_>,
 ) -> Result<(HydratedRepo, ParentState), HydrateError> {
     let loaded = load_pointer(store, ctx, owner, repo).await?;
+    let loaded = loaded.map(|(etag, digest, manifest)| (Some(etag), digest, manifest));
     hydrate_loaded_for_write(store, loaded, options).await
 }
 
@@ -241,7 +242,7 @@ pub async fn hydrate_for_write(
 /// such as the committed state the governed land reads.
 pub async fn hydrate_loaded_for_write(
     store: &GitStore,
-    loaded: Option<(ETag, String, Manifest)>,
+    loaded: Option<(Option<ETag>, String, Manifest)>,
     options: HydrationOptions<'_>,
 ) -> Result<(HydratedRepo, ParentState), HydrateError> {
     match loaded {

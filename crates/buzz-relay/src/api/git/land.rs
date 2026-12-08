@@ -12,13 +12,14 @@
 //! committed change always has its notice and a failed notice lands nothing.
 //!
 //! The repository row's manifest is the committed state; the object-store
-//! pointer is a cache of it, written after commit. Each manifest names its
-//! parent, so a reader tells a cache that is one land behind (a relay died
-//! between commit and cache write) from a write the row never made (a relay
-//! that predates governed lands). The second is adopted when it was built
-//! directly on the row and the repository is ungoverned; otherwise writes
-//! refuse until an operator reconciles it. Old relays are drained before new
-//! ones take writes, so this covers only the pushes of the drain.
+//! pointer is a cache of it, written after commit and only under the serving
+//! lease. Each manifest names its parent, so a reader tells a cache that
+//! trails the row (a relay died between commit and cache write, or the
+//! announce-time seed beat a first push's cache write) from writes the row
+//! never made (a relay that predates governed lands). Those are adopted when
+//! they were built on the row and the repository is ungoverned; otherwise
+//! writes refuse until an operator reconciles it. Old relays are drained
+//! before new ones take writes, so this covers only the pushes of the drain.
 //!
 //! The pre-receive hook still answers the client early with the same rules;
 //! this is the decision that binds, taken under the authority in force at
@@ -581,48 +582,43 @@ pub(super) async fn write_cache(
     }
 }
 
-/// The committed state a write builds on: the row's manifest, with the cache
-/// advanced to it if it is one land behind. `None` for a repository with no
+/// How many manifests a cache may trail the row by, or legacy pushes lead
+/// it by, and still be followed. Past it, writes refuse with 409.
+const CHAIN_HOPS: usize = 32;
+
+/// The committed state a write builds on: the row's manifest, and the cache
+/// ETag the land's cache write is conditioned on. A cache that trails the
+/// row is left for that write, which runs under the serving lease; this
+/// writes nothing to the object store. `None` for a repository with no
 /// state yet.
 pub(super) async fn committed_for_write(
     state: &AppState,
     tenant: &TenantContext,
     repo: &RepoCoordinate,
-) -> Result<Option<(ETag, String, Manifest)>, Response> {
+) -> Result<Option<(Option<ETag>, String, Manifest)>, Response> {
     let store = &state.git_store;
     let cache = load_pointer(store, tenant, &repo.owner, &repo.name)
         .await
         .map_err(|e| hydrate_failed(repo, e))?;
     let Some(row) = row_manifest(state, tenant, repo, cache.as_ref()).await? else {
-        return Ok(cache);
+        return Ok(cache.map(|(etag, digest, manifest)| (Some(etag), digest, manifest)));
     };
-    let cache_digest = cache.as_ref().map(|(_, digest, _)| digest.as_str());
-    if cache_digest == Some(row.as_str()) {
-        return Ok(cache);
-    }
-    if adopted(state, tenant, repo, &row, cache.as_ref()).await? {
-        return Ok(cache);
+    if cache.as_ref().is_some_and(|(_, digest, _)| *digest == row) {
+        return Ok(cache.map(|(etag, digest, manifest)| (Some(etag), digest, manifest)));
     }
     let manifest = read_manifest(store, repo, &row).await?;
-    if manifest.parent.as_deref() != cache_digest {
-        error!(repo = %repo, committed = %row, cache = ?cache_digest, "git: object-store pointer was written outside the land");
-        return Err((
-            StatusCode::CONFLICT,
-            "repository state was changed outside this relay's commit point; writes are refused until an operator reconciles it",
-        )
-            .into_response());
+    if trails(store, repo, &manifest, cache.as_ref()).await? {
+        return Ok(Some((cache.map(|(etag, _, _)| etag), row, manifest)));
     }
-    let pointer = pointer_key(tenant.community(), &repo.owner, &repo.name);
-    let precond = cache
-        .as_ref()
-        .map_or(Precond::IfNoneMatchStar, |(e, _, _)| {
-            Precond::IfMatch(e.clone())
-        });
-    match store.put_pointer(&pointer, row.as_bytes(), precond).await {
-        Ok(CasOutcome::Won(etag)) => Ok(Some((etag, row, manifest))),
-        Ok(CasOutcome::LostRace) => Err(superseded()),
-        Err(e) => Err(hydrate_failed(repo, e.into())),
+    if adopted(state, tenant, repo, &row, cache.as_ref()).await? {
+        return Ok(cache.map(|(etag, digest, manifest)| (Some(etag), digest, manifest)));
     }
+    error!(repo = %repo, committed = %row, cache = ?cache.as_ref().map(|c| &c.1), "git: object-store pointer was written outside the land");
+    Err((
+        StatusCode::CONFLICT,
+        "repository state was changed outside this relay's commit point; writes are refused until an operator reconciles it",
+    )
+        .into_response())
 }
 
 /// The committed manifest a read serves, and its digest: the row's, else
@@ -632,29 +628,71 @@ pub(super) async fn committed_for_read(
     tenant: &TenantContext,
     repo: &RepoCoordinate,
 ) -> Result<Option<(String, Manifest)>, Response> {
+    let store = &state.git_store;
     let row = state
         .db
         .git_repo_manifest(tenant.community(), repo)
         .await
         .map_err(unavailable)?;
-    let cache = load_pointer(&state.git_store, tenant, &repo.owner, &repo.name)
+    let cache = load_pointer(store, tenant, &repo.owner, &repo.name)
         .await
         .map_err(|e| hydrate_failed(repo, e))?;
-    match (row, cache) {
-        (Some(row), Some((_, digest, manifest))) if row == digest => Ok(Some((digest, manifest))),
-        (Some(row), cache) if adopted(state, tenant, repo, &row, cache.as_ref()).await? => {
-            Ok(cache.map(|(_, digest, manifest)| (digest, manifest)))
-        }
-        (Some(row), _) => {
-            let manifest = read_manifest(&state.git_store, repo, &row).await?;
-            Ok(Some((row, manifest)))
-        }
-        (None, cache) => Ok(cache.map(|(_, digest, manifest)| (digest, manifest))),
+    let Some(row) = row else {
+        return Ok(cache.map(|(_, digest, manifest)| (digest, manifest)));
+    };
+    if let Some((_, digest, manifest)) = cache.as_ref().filter(|(_, digest, _)| *digest == row) {
+        return Ok(Some((digest.clone(), manifest.clone())));
+    }
+    // Only adoption can serve the cache instead of the row, so a read walks
+    // from the cache alone: a cache the row descends from can't descend from
+    // the row, and the row stays readable when its ancestors are not.
+    match adopted(state, tenant, repo, &row, cache.as_ref()).await {
+        Ok(true) => return Ok(cache.map(|(_, digest, manifest)| (digest, manifest))),
+        Ok(false) => {}
+        Err(_) => warn!(repo = %repo, "git: adoption check failed; serving the committed row"),
+    }
+    let manifest = read_manifest(store, repo, &row).await?;
+    Ok(Some((row, manifest)))
+}
+
+/// Whether `cache` trails the committed `row`: it holds no state (absent,
+/// or exactly the announce-time seed, which can win its race with a first
+/// push's cache write), or it is an ancestor of the row within
+/// [`CHAIN_HOPS`] (lands whose cache writes were lost).
+async fn trails(
+    store: &GitStore,
+    repo: &RepoCoordinate,
+    row: &Manifest,
+    cache: Option<&(ETag, String, Manifest)>,
+) -> Result<bool, Response> {
+    match cache {
+        None => Ok(true),
+        Some((_, _, cached)) if cached.is_seed() => Ok(true),
+        Some((_, digest, _)) => descends(store, repo, row, digest).await,
     }
 }
 
-/// Whether the row now holds `cache`: a manifest published outside the land
-/// directly on `row`, adopted because the repository is ungoverned.
+/// Whether `ancestor` is among `from`'s first [`CHAIN_HOPS`] parents.
+async fn descends(
+    store: &GitStore,
+    repo: &RepoCoordinate,
+    from: &Manifest,
+    ancestor: &str,
+) -> Result<bool, Response> {
+    let mut parent = from.parent.clone();
+    for _ in 0..CHAIN_HOPS {
+        match parent {
+            None => return Ok(false),
+            Some(digest) if digest == ancestor => return Ok(true),
+            Some(digest) => parent = read_manifest(store, repo, &digest).await?.parent,
+        }
+    }
+    Ok(false)
+}
+
+/// Whether the row now holds `cache`: manifests a relay that predates
+/// governed lands published outside the land on top of `row`, within
+/// [`CHAIN_HOPS`], adopted because the repository is ungoverned.
 async fn adopted(
     state: &AppState,
     tenant: &TenantContext,
@@ -662,10 +700,12 @@ async fn adopted(
     row: &str,
     cache: Option<&(ETag, String, Manifest)>,
 ) -> Result<bool, Response> {
-    let Some((_, digest, manifest)) = cache.filter(|(_, _, m)| m.parent.as_deref() == Some(row))
-    else {
+    let Some((_, digest, manifest)) = cache else {
         return Ok(false);
     };
+    if !descends(&state.git_store, repo, manifest, row).await? {
+        return Ok(false);
+    }
     let adopted = state
         .db
         .git_repo_adopt(tenant.community(), repo, row, digest)

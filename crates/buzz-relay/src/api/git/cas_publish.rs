@@ -251,9 +251,11 @@ impl ParentState {
     /// `cas_publish` means there's one place where `ParentState`
     /// invariants live; centralizing the I/O in `hydrate` means we read
     /// the pointer once per push, not twice.
-    pub fn from_loaded(etag: ETag, digest: String, parent: Manifest) -> Self {
+    /// `etag` is the cache's, which may trail `digest` (the committed
+    /// state); `None` when the cache is absent.
+    pub fn from_loaded(etag: Option<ETag>, digest: String, parent: Manifest) -> Self {
         Self {
-            if_match: Some(etag),
+            if_match: etag,
             parent_digest: Some(digest),
             parent,
         }

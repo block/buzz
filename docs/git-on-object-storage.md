@@ -272,10 +272,18 @@ transaction that reads the authority, decides the push and writes its receipt
 the row plays the part A3 gives the pointer: at most one swap predicated on
 the same manifest commits. Packs and the manifest are still written to the
 object store first (§Push steps 4–6), content-addressed and inert until the
-row names them. Only the pointer changes role: it becomes a cache written
-after commit, still by CAS. Each manifest names its parent, so a reader tells a
-cache one land behind (advanced on the next read or write) from a pointer
-written outside the land, on which writes are refused. A3 still governs the
+row names them. Only the pointer changes role. The announcement creates it
+once, create-only (`If-None-Match: *`) and outside any serving lease, naming the
+seed: the canonical empty manifest with HEAD `refs/heads/main` and no publish
+stamp. After that it is a cache written after commit, still by CAS, and only by
+a land under its serving lease: a read or a write's load writes nothing to the
+object store. Each manifest names its parent, so a reader tells a trailing
+cache from a pointer written outside the land, on which writes are refused. A
+cache trails when it is absent, is exactly that seed (which can win the
+pointer after a first push commits; an empty manifest with another HEAD or a
+stamp is not the seed), or is an ancestor of the row's manifest within 32
+parents (lost cache writes); the row is served and the next land advances the
+cache. A3 still governs the
 cache and every write from a relay that predates the land. A refused land
 answers with git's own report, every `ok` for a ref the push changed rewritten
 to `ng <ref> <reason>`, so the client prints why and is never told `ok` for a
@@ -289,8 +297,9 @@ writes the pointer without touching the row. Drain every such relay before
 any current relay takes writes; legacy and current writers must not serve
 the same community at once. A legacy write that gets through anyway shows up
 as a pointer whose manifest the row never committed. For an ungoverned
-repository, a manifest built directly on the row's manifest is adopted: the
-row moves to it on the next read or write. Anything else, and any such
+repository, a chain of legacy pushes built on the row's manifest, within 32
+parents, is adopted: the row moves to its tip on the next read or write.
+Anything else (a fork, a longer chain), and any such
 write to a governed repository, refuses every further push and
 default-branch change with 409 ("repository state was changed outside this
 relay's commit point"), while reads keep serving the row's committed
