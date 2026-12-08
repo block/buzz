@@ -128,6 +128,8 @@ private. Resolved foreign-repo discussions remain visible. Git discussions
 with missing or out-of-budget ancestry are withheld. Ref-state follows the
 repo's channel across relay-key rotations. If the name reservation is gone,
 retained local announcements for the name still restrict its audience.
+A foreign ref-state notice that shares a local private repository's name
+also requires membership in that repository's channel.
 Announcing a repo into a private channel restricts earlier discussions of
 that repo on this relay. Copies already delivered stay with their recipients, and name reservation
 and discussion readback can reveal that a private coordinate exists. An

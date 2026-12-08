@@ -669,21 +669,35 @@ async fn nip34_patch_series_inherits_repository_audience() {
     let ordinary = signed(
         &member,
         1,
-        "ordinary fixture",
+        "ordinaryvisibilityfixture",
         &[&["e", &tip.id.to_hex()]],
         at + 4,
     );
     publish(&state, &tenant, &member, &ordinary).await;
-    assert_eq!(
-        req_event_ids(
-            &state,
-            &tenant,
-            &outsider,
-            json!({"ids": [ordinary.id.to_hex()]})
-        )
-        .await,
-        [ordinary.id.to_hex()]
-    );
+    let id_filter = json!({"ids": [ordinary.id.to_hex()]});
+    let search_filter = json!({"kinds": [1], "search": "ordinaryvisibilityfixture"});
+    for reader in [&member, &outsider] {
+        for filter in [&id_filter, &search_filter] {
+            assert_eq!(
+                req_event_ids(&state, &tenant, reader, filter.clone()).await,
+                [ordinary.id.to_hex()]
+            );
+            assert_eq!(
+                bridge(&state, &tenant, reader, "/query", filter.clone()).await,
+                json!([ordinary])
+            );
+        }
+        assert_eq!(count(&state, &tenant, reader, id_filter.clone()).await, 1);
+    }
+    let mut member_live = subscribe(&state, &tenant, &member, &ordinary);
+    let mut outsider_live = subscribe(&state, &tenant, &outsider, &ordinary);
+    let stored = StoredEvent::new(ordinary.clone(), None);
+    super::event::fan_out_event_to_local_subscribers(&state, tenant.community(), &stored).await;
+    expect_delivery(&mut member_live, &ordinary);
+    expect_delivery(&mut outsider_live, &ordinary);
+    super::event::deliver_pubsub_event(&state, tenant.community(), &stored).await;
+    expect_delivery(&mut member_live, &ordinary);
+    expect_delivery(&mut outsider_live, &ordinary);
 
     // The existing tip is two links from its repository coordinate.
     let mut ancestor = tip.id;
@@ -716,6 +730,96 @@ async fn nip34_patch_series_inherits_repository_audience() {
             );
         }
     }
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn nip34_mixed_ancestry_waits_for_parents_and_retains_tombstones() {
+    let state = state_with_ingest_limits().await;
+    let tenant = community(&state, "nip34-mixed-ancestry").await;
+    let member = Keys::generate();
+    let outsider = Keys::generate();
+    let channel = create_channel(&state, &tenant, &member, &[&["visibility", "private"]]).await;
+    let at = Timestamp::now().as_secs() - 30;
+    let announcement = signed(
+        &member,
+        30617,
+        "",
+        &[&["d", "mixed"], &["buzz-channel", &channel.to_string()]],
+        at,
+    );
+    publish(&state, &tenant, &member, &announcement).await;
+    let coordinate = format!("30617:{}:mixed", member.public_key().to_hex());
+    let root = signed(&member, 1618, "", &[&["a", &coordinate]], at + 1);
+    let update = signed(&member, 1619, "", &[&["E", &root.id.to_hex()]], at + 2);
+    let status = signed(&member, 1630, "", &[&["e", &update.id.to_hex()]], at + 3);
+    let applied = signed(&member, 1631, "", &[&["q", &status.id.to_hex()]], at + 4);
+    let tip = signed(
+        &member,
+        1617,
+        "mixedancestryfixture",
+        &[&["e", &applied.id.to_hex()]],
+        at + 5,
+    );
+    let mut member_live = subscribe(&state, &tenant, &member, &tip);
+    let mut outsider_live = subscribe(&state, &tenant, &outsider, &tip);
+    publish(&state, &tenant, &member, &tip).await;
+    let stored = StoredEvent::new(tip.clone(), None);
+    super::event::fan_out_event_to_local_subscribers(&state, tenant.community(), &stored).await;
+    super::event::deliver_pubsub_event(&state, tenant.community(), &stored).await;
+    for (reader, live) in [(&member, &mut member_live), (&outsider, &mut outsider_live)] {
+        let filter = json!({"ids": [tip.id.to_hex()]});
+        assert!(
+            live.try_recv().is_err(),
+            "unresolved child was delivered live"
+        );
+        assert!(req_event_ids(&state, &tenant, reader, filter.clone())
+            .await
+            .is_empty());
+        assert_eq!(count(&state, &tenant, reader, filter.clone()).await, 0);
+        assert_eq!(
+            bridge(&state, &tenant, reader, "/query", filter).await,
+            json!([])
+        );
+    }
+    for ancestor in [&applied, &status, &update, &root] {
+        publish(&state, &tenant, &member, ancestor).await;
+        super::event::fan_out_event_to_local_subscribers(&state, tenant.community(), &stored).await;
+        assert!(outsider_live.try_recv().is_err());
+        super::event::deliver_pubsub_event(&state, tenant.community(), &stored).await;
+        assert!(outsider_live.try_recv().is_err());
+    }
+    assert_metadata_audience(
+        &state,
+        &tenant,
+        &member,
+        &outsider,
+        &tip,
+        Some("mixedancestryfixture"),
+    )
+    .await;
+
+    let scope = Scope::Home(tenant.community());
+    assert!(state
+        .db
+        .soft_delete_event_and_update_thread(scope.clone(), root.id.as_bytes(), None, None)
+        .await
+        .unwrap());
+    assert!(state
+        .db
+        .get_events_by_ids(scope, &[root.id.as_bytes()])
+        .await
+        .unwrap()
+        .is_empty());
+    assert_metadata_audience(
+        &state,
+        &tenant,
+        &member,
+        &outsider,
+        &tip,
+        Some("mixedancestryfixture"),
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -770,19 +874,27 @@ async fn nip34_ref_state_keeps_repository_audience_after_rotation() {
             .unwrap(),
         Some(private)
     );
-    // Start a new relay state on the same database with a different signer.
-    let after = state_with_ingest_limits().await;
-    assert_ne!(notice.pubkey, after.relay_keypair.public_key());
-    assert_metadata_audience(&after, &tenant, &member, &outsider, &notice, None).await;
+    // Each application state starts with a fresh signer on the same database.
+    drop(before);
+    let second = state_with_ingest_limits().await;
+    let second_key = second.relay_keypair.public_key();
+    assert_ne!(notice.pubkey, second_key);
+    assert_metadata_audience(&second, &tenant, &member, &outsider, &notice, None).await;
+    drop(second);
+
+    let third = state_with_ingest_limits().await;
+    assert_ne!(notice.pubkey, third.relay_keypair.public_key());
+    assert_ne!(second_key, third.relay_keypair.public_key());
+    assert_metadata_audience(&third, &tenant, &member, &outsider, &notice, None).await;
 
     // A failed cache seed can release the name after both events commit.
     assert_eq!(
-        after
+        third
             .db
             .release_repo_name(home, "rotating", &member.public_key().to_hex())
             .await
             .unwrap(),
         1
     );
-    assert_metadata_audience(&after, &tenant, &member, &outsider, &notice, None).await;
+    assert_metadata_audience(&third, &tenant, &member, &outsider, &notice, None).await;
 }
