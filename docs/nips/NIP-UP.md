@@ -36,7 +36,9 @@ A client stores preferences on a relay only when the relay's [NIP-11](11.md) doc
 | --- | --- | --- | --- | --- |
 | Preferences channel | user, in each community | the user | `user-preferences` | the user's 64-character lowercase hex pubkey |
 
-The user's client creates the channel with a kind:9007 that carries `["channel_type", "system"]`, both labels as `t` tags, and no `visibility` or `ttl` tag. The channel MUST be private and MUST NOT have a TTL. The user MUST NOT change its labels.
+The user's client creates the channel with a kind:9007 that carries `["channel_type", "system"]`, both labels as `t` tags, and no `visibility` or `ttl` tag, with the channel's `admin_adds` setting on (NIP-CL), so that only the user and the admins the user names can add anyone. The channel MUST be private and MUST NOT have a TTL. The user MUST NOT change its labels.
+
+Right after creating it, the user's client writes the channel's **designation**: the `meta.channel` record (see "Records"), signed by the user, whose value is `{"channel": "<channel id>", "user": "<user pubkey>"}`. Labels are only a hint, since any owner or admin of a channel can change them. The designation is what makes a channel the user's preferences channel, and only the user can sign it.
 
 ### Discovery
 
@@ -54,7 +56,14 @@ A member that is not the user finds the channels it belongs to, opting in to sys
 
 then reads those channels' kind:39000 by `#d`.
 
-In both cases the client keeps only channels whose type is `system`, whose kind:39000 has the NIP-29 `private` tag and no `public` tag, whose labels include `user-preferences`, and whose `P` equals the subject label. It MUST NOT put the family label in the same `#t` filter as the subject label, because values in one filter combine with OR. When more than one channel remains for one user, every client uses the oldest, by NIP-CL's "Choosing one channel" rule. A client creates the channel only when this query returns none, and MUST NOT delete or archive a channel because it was not selected.
+In both cases the client keeps only channels whose type is `system`, whose kind:39000 has the NIP-29 `private` tag and no `public` tag, whose labels include `user-preferences`, and whose `P` equals the subject label. It MUST NOT put the family label in the same `#t` filter as the subject label, because values in one filter combine with OR. These are the **candidates**. The client then reads each candidate's `meta.channel` record (see "Meta records"):
+
+- signed by the user and naming that candidate: the candidate is **designated**;
+- signed by the user and naming another channel: the user's client merged this candidate into that channel, and the client uses that channel instead, if it can read it;
+- absent: the candidate is not a preferences channel, whoever labeled it;
+- anything else: the candidate is unavailable.
+
+The client uses the oldest designated candidate, by NIP-CL's "Choosing one channel" rule. When the user's client finds more than one, it rewrites the `meta.channel` record of each of the others to name the oldest, so that a member that can see only a newer one does not use a different channel from the user's. A member that can read no designated candidate has no preferences channel. The user's client creates a channel only when no candidate has a `meta.channel` record; it repairs an unavailable one rather than create another. No client deletes or archives a candidate.
 
 An agent acts on the preferences of a user only when that user is the agent's owner, as its [NIP-OA](NIP-OA.md) attestation names, or when the user asked it to in a request the agent can verify. Membership alone tells the agent it may, not that it should.
 
@@ -64,7 +73,7 @@ The user adds a member with the `member` role to let it edit preferences, or wit
 
 Adding a member is a disclosure decision: every member reads the whole set, including mutes and the names of the user's sections. A client that adds a member SHOULD say so.
 
-The channel's role rules are those of NIP-AP "Membership": only the user, as owner, or an admin can remove someone else or change a role, and no member can remove or demote the user. A member with a writing role can add a key that is not yet in the channel as a `member`, `bot` or `guest`, subject to that key's add policy, so a member can widen who reads the set. The roster shows each change.
+The channel's role rules are those of NIP-AP "Membership": only the user, as owner, or an admin can remove someone else or change a role, and no member can remove or demote the user. Because the channel has `admin_adds` on, a member cannot add anyone either, so giving an agent edit access does not let it share the set further. A user who wants someone else to manage the roster makes them an admin. The roster shows each change.
 
 ## Records
 
@@ -87,7 +96,7 @@ Each preference is one artifact of type `buzz.user-preference`:
 }
 ```
 
-- **Key.** The `d` tag of the `kind:30078` record this artifact replaces, for example `channel-workspaces` or `read-state:<slot>`. It is 1 to 128 characters from `a-z`, `0-9`, `.`, `:`, `_` and `-`. A preference that has no `kind:30078` record yet takes a new key under the same rule.
+- **Key.** The `d` tag of the `kind:30078` record this artifact replaces, for example `channel-workspaces` or `read-state:<slot>`. It is 1 to 128 characters from `a-z`, `0-9`, `.`, `:`, `_` and `-`. A preference that has no `kind:30078` record yet takes a new key under the same rule. Keys starting with `meta.` are reserved for this NIP (see "Meta records").
 - **`d`.** NIP-AR's standard derivation (NIP-AR, "Deterministic identity and the ensure flow") with `h` = the preferences channel, `type` = `buzz.user-preference` and `key` = the key. Two writers that add the same key use the same `d`.
 - **Title.** The key. Only members and the relay can read it.
 - **Content.** A UTF-8 JSON object with exactly the fields `schema`, `key` and `value`. `schema` is `user-preference/v1`. `value` is the JSON value that the `kind:30078` record's content decrypts to, unchanged. Its format belongs to the client family that defines the key, not to this NIP, so moving a record changes where it lives and who can edit it, not what it says.
@@ -97,43 +106,58 @@ Each preference is one artifact of type `buzz.user-preference`:
 
 A reader accepts a record only when its `d`, `type` and `h` match the channel it was read from and its content's `key` matches `d`. A record that does not parse, has an unknown `schema`, or breaks these rules is **invalid**: the reader skips it, keeps the other records, and treats that key as unavailable rather than absent.
 
+### Meta records
+
+Two kinds of record describe the channel itself rather than a preference:
+
+| Key | Value | Written |
+| --- | --- | --- |
+| `meta.channel` | `{"channel": "<channel id>", "user": "<user pubkey>"}` | once, when the channel is created (see "Preferences channel") |
+| `meta.moved.<family>` | `{"family": "<family>"}` | once, when a family's move is complete (see "Moving to the channel") |
+
+The families are `sidebar`, `templates`, `thread-follows` and `read-state`.
+
+A reader accepts a meta record only when its head is signed by the user. A meta record is in one of the NIP-AP "Artifact state" states. Only **absent** means "not yet": no designation, or a family not yet moved. A meta record that is invalid, deleted, or whose head another member signed makes the channel (see "Discovery") or the family **unavailable**: the reader shows the error and MUST NOT fall back to the `kind:30078` records. The user's client repairs it by writing the same value again, signed by the user.
+
 ## Writing
 
 Every edit is a new NIP-AR revision that names the current revision in `prev`. Before an edit, a writer reads the current revision. On conflict, it re-reads, reapplies its change to the new value, and publishes again; it MUST NOT resubmit with only `prev` replaced. Where a key's format already defines a merge for concurrent writers (for example read-state frontiers), the writer uses it. Otherwise the edit fails and the writer shows the conflict.
 
-A writer that is not one of the user's clients MUST NOT write a key whose format it does not implement. An agent tool that files a conversation writes `channel-workspaces` with that key's rules; it does not write read state.
+A writer that is not one of the user's clients MUST NOT write a key whose format it does not implement, a key of a family that has not moved, or a meta record. An agent tool that files a conversation writes `channel-workspaces` with that key's rules, once `meta.moved.sidebar` is present; it does not write read state.
 
 ## Reading
 
-A reader holds the set with one NIP-AR sync of the preferences channel, filtered by type. A key whose artifact is present uses its value. A key whose artifact is absent has no stored preference. A reader MUST NOT fall back to the `kind:30078` record for a key once the user's client has moved that family (see "Moving to the channel"), because that record no longer changes.
+A reader holds the set with one NIP-AR sync of the preferences channel, filtered by type. In a family whose `meta.moved.<family>` record is present, a key whose artifact is present uses its value, and a key whose artifact is absent or deleted has no stored preference. A reader MUST NOT fall back to the `kind:30078` record for a key in a moved family, because that record no longer changes. Losing access to the channel, or the relay no longer advertising the support in "Relay support", makes a moved family unavailable; the user's client does not go back to writing `kind:30078` records for it.
 
 A member that is not the user reads the same set. It sees the user's layout as the user does, not its own.
 
 ## Moving to the channel
 
-The user's client moves one family of keys at a time:
+The user's client moves one family of keys at a time. Until the family's `meta.moved.<family>` record exists, the user's clients keep reading and writing its `kind:30078` records, and the channel's copies are not used.
 
-1. It finds the preferences channel, or creates it if Discovery returns none.
-2. For each `kind:30078` record in the family, it creates the artifact with the record's value by NIP-AR's ensure flow. If the artifact already exists and is live, it leaves it unchanged.
-3. Once every create in the family is confirmed, it reads and writes that family only in the channel.
+1. It finds the preferences channel, or creates and designates it if Discovery returns none.
+2. For each `kind:30078` record in the family, it **imports** the record: it sends `create` with the record's value. If the key's artifact already exists, live or deleted, it does not restore it or replace it here.
+3. It reads each `kind:30078` record in the family again, and for each key whose channel copy is live and differs, sends `update` with the current value. This picks up edits made on another device during the import. A key whose channel copy is deleted stays deleted: an import never undoes a deletion.
+4. It writes `meta.moved.<family>`, signed by the user. This is the commit point. From then on, every client reads and writes the family only in the channel, and no client imports its `kind:30078` records again.
 
-The client MAY keep writing the `kind:30078` records for a release, so that older clients of the same user keep a current copy. Writes that older clients make after the move are not read back. A client that moves a family MUST NOT delete its `kind:30078` records until the user's other clients no longer read them.
+Steps 2 and 3 are safe to repeat, so a client that stops partway runs them again from the start; another of the user's clients can finish the move. A `create` of `meta.moved.<family>` that conflicts with an existing live head signed by the user means another client finished first. Members other than the user's clients do not move families, and treat a family whose meta record is absent as unavailable.
 
 Families move in this order, each when its client is ready:
 
 1. **Sidebar:** `channel-sections`, `channel-workspaces`, `channel-stars`, `channel-mutes`, `channel-sort`, `channel-filter`, `channel-workspace-sort` and `channel-workspace-filter`. These change only when the user acts, and they are what agents most need to edit.
 2. **Channel templates:** the records tagged `buzz-channel-kit-v1`, `buzz-me-kit-v1`, `buzz-channel-kit-v2`, `buzz-team-payload-v1` and `buzz-team-text-v1`.
-3. **Thread follows and read state** ([NIP-RS](NIP-RS.md)): `thread-follows:<slot>` and `read-state:<slot>` with their override and unread records. These are written as the user reads, many times a day on every device, and NIP-AR keeps every revision until retention expires it. A client moves them only once the community's retention policy bounds that history. Until then they stay `kind:30078` records, and the preferences channel holds none of them.
+3. **Thread follows and read state** ([NIP-RS](NIP-RS.md)): `thread-follows:<slot>` and `read-state:<slot>` with their override and unread records. These are written as the user reads, many times a day on every device, and NIP-AR keeps every revision until retention expires it. They stay `kind:30078` records until a relay can advertise, in its NIP-11 document, that it expires earlier artifact revisions in the channel; that advertisement is not yet defined. Until then no client moves them, and the preferences channel holds none of them.
 
 ## Older clients
 
-Clients that do not implement this NIP do not see the preferences channel, because NIP-CL leaves system channels out of reads that do not name them. They keep reading and writing the `kind:30078` records, so they show the layout as it was when the user's newer client last wrote it.
+Clients that do not implement this NIP do not see the preferences channel, because NIP-CL leaves system channels out of reads that do not name them. They keep reading and writing the `kind:30078` records, so they show the layout as it was when the user's newer client last wrote it, and edits made in them after a family moved are not read back. A client that moves a family MAY keep writing its `kind:30078` records for a release, so that older clients keep a current copy, and MUST NOT delete them until the user's other clients no longer read them. To roll back, a client copies each moved key's current value back to its `kind:30078` record and deletes `meta.moved.<family>`; that makes the family unavailable in newer clients until it is moved again.
 
 ## Security considerations
 
 - **The relay can read preferences.** They are not encrypted. A user who needs a preference hidden from the relay keeps it as an encrypted `kind:30078` record, and no member can then read it.
 - **Readers trust the roster, not signers.** Any member with a writing role can change any preference, including mutes, which can hide messages from the user. Keep the roster to the user's own agents and the people the user trusts with their layout.
-- **Labels grant nothing.** An owner or admin of another system channel that the user created can label it `user-preferences` with the user's key. If that channel is older, readers use it. Give `admin` in the user's system channels only to people who could manage their preferences.
+- **Labels grant nothing.** An owner or admin of another system channel that the user created can label it `user-preferences` with the user's key. Readers ignore it, because it has no designation signed by the user, so the user's client never moves preferences into it.
+- **A member can make the set unavailable.** A writer can revise or delete a meta record. That makes the channel or a family unavailable until the user's client writes it again; it cannot redirect readers, because a meta record counts only when the user signed its head.
 - **A writer can take a key.** A member that knows the channel's ID can derive a key's `d` and use it first in another channel, so that key cannot be created here. Removing the member does not undo it. Clients report the failed create.
 - **Values are untrusted input.** A preference names channels, sections and settings. Writing one grants no access to a channel it names, and a reader still checks the user's membership before it shows a channel.
 - **Removals are history.** Every revision stays under the community's retention policy, so a removed section name can still be read by members and the relay.
