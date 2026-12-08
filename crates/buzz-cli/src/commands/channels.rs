@@ -22,35 +22,36 @@ use crate::validate::{
 /// Stable, scriptable projection of a kind:39000 channel-metadata event: the
 /// JSON object `channels list`, `get` and `search` print for each channel.
 #[derive(Debug, Default, serde::Serialize)]
-struct ChannelSummary {
-    channel_id: String,
-    name: Option<String>,
-    /// Value of the first `t` tag (`stream`, `forum`, `dm`, `workflow`, `system`).
-    channel_type: Option<String>,
+pub(crate) struct ChannelSummary {
+    pub(crate) channel_id: String,
+    pub(crate) name: Option<String>,
+    /// Value of the first `t` tag (`stream`, `forum`, `dm`, `workflow`, `system`,
+    /// `group`).
+    pub(crate) channel_type: Option<String>,
     /// `open` or `private`, from the single-element `["public"]` or
     /// `["private"]` tag; the same values `--visibility` takes.
     visibility: Option<String>,
     /// Values of the `t` tags after the first, in event order.
-    labels: Vec<String>,
+    pub(crate) labels: Vec<String>,
     /// Whether the relay marked the channel `["archived", "true"]`.
-    archived: bool,
+    pub(crate) archived: bool,
     /// Whether only owners and admins may add people, from the bare
     /// `["admin_adds"]` flag.
     admin_adds: bool,
     /// The NIP-29 `about` tag.
-    description: Option<String>,
+    pub(crate) description: Option<String>,
     topic: Option<String>,
     purpose: Option<String>,
     /// Seconds without a message before the channel archives, from `["ttl", ...]`.
     ttl_seconds: Option<i64>,
     /// When the channel was created, from the `created_at` tag (NIP-CL).
-    created_at: Option<u64>,
+    pub(crate) created_at: Option<u64>,
     /// When the channel metadata last changed: the event's own `created_at`.
-    updated_at: Option<u64>,
+    pub(crate) updated_at: Option<u64>,
 }
 
 impl ChannelSummary {
-    fn from_event(event: &serde_json::Value) -> Self {
+    pub(crate) fn from_event(event: &serde_json::Value) -> Self {
         let mut summary = Self {
             updated_at: event.get("created_at").and_then(|v| v.as_u64()),
             ..Self::default()
@@ -706,7 +707,7 @@ const ADMIN_ADDS_EXTENSION: &str = "buzz-admin-adds";
 
 /// Whether the relay's NIP-11 document lists `extension` in
 /// `supported_extensions`.
-async fn relay_supports(client: &BuzzClient, extension: &str) -> Result<bool, CliError> {
+pub(crate) async fn relay_supports(client: &BuzzClient, extension: &str) -> Result<bool, CliError> {
     let raw = client.get_public("/info").await?;
     let info: serde_json::Value = serde_json::from_str(&raw)
         .map_err(|e| CliError::Other(format!("invalid NIP-11 response: {e}")))?;
