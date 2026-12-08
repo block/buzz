@@ -565,15 +565,24 @@ impl Db {
 
 #[cfg(test)]
 mod lock_probe_postgres_tests {
-    //! Probe for the #10050 review: an intent's open transaction locks no
-    //! shared conversation row. A port of main's
-    //! personal_read_intent_does_not_lock_shared_conversation_rows.
+    //! An intent's open transaction locks no shared conversation row:
+    //! ingest and the legacy writers never wait on a person's read intent.
     use super::*;
     use crate::channel::{ChannelType, ChannelVisibility};
     use nostr::{EventBuilder, Keys, Kind};
     use sqlx::PgPool;
 
-    async fn held_intent(make: impl Fn(Uuid, &nostr::Event) -> ReadIntent) {
+    /// A private channel with a TTL, both people in it, and one message.
+    struct Probe {
+        pool: PgPool,
+        db: Db,
+        community: CommunityId,
+        channel: Uuid,
+        me: Keys,
+        message: nostr::Event,
+    }
+
+    async fn probe() -> Probe {
         let pool = PgPool::connect(&crate::test_support::database_url())
             .await
             .expect("connect");
@@ -626,15 +635,80 @@ mod lock_probe_postgres_tests {
             .await
             .expect("store anchor");
 
+        Probe {
+            pool,
+            db,
+            community,
+            channel,
+            me,
+            message,
+        }
+    }
+
+    /// Ingest stores a message within 2 s, and the legacy writers take the
+    /// channel, event and membership rows within 100 ms each.
+    async fn assert_shared_rows_free(probe: &Probe) {
+        // Ingest in the channel, TTL refresh included, while the intent is open.
+        let incoming = EventBuilder::new(Kind::Custom(9), "concurrent ingest")
+            .sign_with_keys(&Keys::generate())
+            .expect("sign");
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            probe.db.insert_event(
+                crate::Scope::Channel(probe.community, probe.channel),
+                &incoming,
+            ),
+        )
+        .await
+        .expect("ingest waited on the open intent")
+        .expect("ingest");
+        let mut legacy = probe.pool.begin().await.expect("begin legacy");
+        sqlx::query("SET LOCAL lock_timeout='100ms'")
+            .execute(&mut *legacy)
+            .await
+            .expect("lock timeout");
+        sqlx::query(
+            "UPDATE channels SET ttl_deadline=clock_timestamp()+interval '1 day' \
+             WHERE community_id=$1 AND id=$2",
+        )
+        .bind(probe.community.as_uuid())
+        .bind(probe.channel)
+        .execute(&mut *legacy)
+        .await
+        .expect("channel row free");
+        sqlx::query(
+            "UPDATE events SET deleted_at=clock_timestamp() WHERE community_id=$1 AND id=$2",
+        )
+        .bind(probe.community.as_uuid())
+        .bind(probe.message.id.as_bytes().as_slice())
+        .execute(&mut *legacy)
+        .await
+        .expect("event row free");
+        sqlx::query(
+            "UPDATE channel_members SET removed_at=clock_timestamp() \
+             WHERE community_id=$1 AND channel_id=$2 AND pubkey=$3",
+        )
+        .bind(probe.community.as_uuid())
+        .bind(probe.channel)
+        .bind(probe.me.public_key().to_bytes().as_slice())
+        .execute(&mut *legacy)
+        .await
+        .expect("membership row free");
+        legacy.rollback().await.expect("rollback legacy");
+    }
+
+    async fn held_intent(make: impl Fn(Uuid, &nostr::Event) -> ReadIntent) {
+        let probe = probe().await;
+        let community = probe.community;
         let mut held = crate::begin_community_write_transaction(
-            &pool,
+            &probe.pool,
             community,
             observability::WriterOperation::EventWrite,
         )
         .await
         .expect("begin");
         deadlines(held.conn()).await.expect("deadlines");
-        let actor = me.public_key().to_bytes();
+        let actor = probe.me.public_key().to_bytes();
         let (seq, carry_open) = lock_account(&mut held, community, &actor)
             .await
             .expect("lock account");
@@ -644,7 +718,7 @@ mod lock_probe_postgres_tests {
             seq,
             carry_open,
         };
-        let intent = make(channel, &message);
+        let intent = make(probe.channel, &probe.message);
         let ops = operands(&intent).expect("operands");
         assert_eq!(
             apply(&mut held, account, &intent, &ops)
@@ -652,50 +726,7 @@ mod lock_probe_postgres_tests {
                 .expect("apply"),
             IntentOutcome::Applied
         );
-        // Ingest in the channel, TTL refresh included, while the intent is open.
-        let incoming = EventBuilder::new(Kind::Custom(9), "concurrent ingest")
-            .sign_with_keys(&Keys::generate())
-            .expect("sign");
-        tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            db.insert_event(crate::Scope::Channel(community, channel), &incoming),
-        )
-        .await
-        .expect("ingest waited on the open intent")
-        .expect("ingest");
-        let mut legacy = pool.begin().await.expect("begin legacy");
-        sqlx::query("SET LOCAL lock_timeout='100ms'")
-            .execute(&mut *legacy)
-            .await
-            .expect("lock timeout");
-        sqlx::query(
-            "UPDATE channels SET ttl_deadline=clock_timestamp()+interval '1 day' \
-             WHERE community_id=$1 AND id=$2",
-        )
-        .bind(community.as_uuid())
-        .bind(channel)
-        .execute(&mut *legacy)
-        .await
-        .expect("channel row free");
-        sqlx::query(
-            "UPDATE events SET deleted_at=clock_timestamp() WHERE community_id=$1 AND id=$2",
-        )
-        .bind(community.as_uuid())
-        .bind(message.id.as_bytes().as_slice())
-        .execute(&mut *legacy)
-        .await
-        .expect("event row free");
-        sqlx::query(
-            "UPDATE channel_members SET removed_at=clock_timestamp() \
-             WHERE community_id=$1 AND channel_id=$2 AND pubkey=$3",
-        )
-        .bind(community.as_uuid())
-        .bind(channel)
-        .bind(me.public_key().to_bytes().as_slice())
-        .execute(&mut *legacy)
-        .await
-        .expect("membership row free");
-        legacy.rollback().await.expect("rollback legacy");
+        assert_shared_rows_free(&probe).await;
         held.rollback().await.expect("rollback held");
     }
 
