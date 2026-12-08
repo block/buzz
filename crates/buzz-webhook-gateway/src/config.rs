@@ -21,8 +21,10 @@ pub struct KeyConfig {
 
 #[derive(Debug, Clone)]
 pub struct Config {
-    /// Public listener for deliveries, owner requests, Kubernetes probes and metrics.
+    /// Public listener for deliveries and owner requests.
     pub listen_addr: SocketAddr,
+    /// Private listener for health probes and metrics.
+    pub private_addr: SocketAddr,
     pub database_url: String,
     /// Nostr key the gateway signs webhook-call events with.
     pub signing_keys: Option<Keys>,
@@ -91,6 +93,12 @@ impl Config {
             .unwrap_or("0.0.0.0:8080")
             .parse()
             .map_err(|_| ConfigError::Invalid("BUZZ_WEBHOOK_LISTEN_ADDR"))?;
+        let private_addr = env
+            .get("BUZZ_WEBHOOK_PRIVATE_ADDR")
+            .map(String::as_str)
+            .unwrap_or("0.0.0.0:8081")
+            .parse()
+            .map_err(|_| ConfigError::Invalid("BUZZ_WEBHOOK_PRIVATE_ADDR"))?;
         let signer_url = env
             .get("BUZZ_WEBHOOK_SIGNER_URL")
             .map(|value| {
@@ -160,6 +168,7 @@ impl Config {
         Ok(Self {
             management_origins,
             listen_addr,
+            private_addr,
             database_url: req(env, "DATABASE_URL")?.to_owned(),
             signing_keys,
             signer_url,
@@ -302,6 +311,7 @@ mod tests {
     fn defaults_apply_when_optional_variables_are_absent() {
         let c = Config::from_map(&base()).unwrap();
         assert_eq!(c.listen_addr.port(), 8080);
+        assert_eq!(c.private_addr.to_string(), "0.0.0.0:8081");
         assert_eq!(c.relay_scheme, RelayScheme::Https);
         assert_eq!(c.public_scheme, RelayScheme::Https);
         assert_eq!(c.max_body_bytes, 1 << 20);
@@ -311,6 +321,16 @@ mod tests {
         assert_eq!(c.retention_days, 14);
         assert_eq!(c.rate_limit_per_minute, 600);
         assert_eq!(c.secret_keyring.len(), 1);
+    }
+
+    #[test]
+    fn private_address_can_be_overridden() {
+        let mut env = base();
+        env.insert("BUZZ_WEBHOOK_PRIVATE_ADDR".into(), "127.0.0.1:9091".into());
+        assert_eq!(
+            Config::from_map(&env).unwrap().private_addr.to_string(),
+            "127.0.0.1:9091"
+        );
     }
 
     #[test]
@@ -333,6 +353,7 @@ mod tests {
     fn invalid_values_are_rejected() {
         let cases = [
             ("BUZZ_WEBHOOK_LISTEN_ADDR", "not-an-addr"),
+            ("BUZZ_WEBHOOK_PRIVATE_ADDR", "not-an-addr"),
             ("BUZZ_WEBHOOK_SIGNING_KEY", "zz"),
             ("BUZZ_WEBHOOK_SECRET_KEYRING", "k1:short"),
             ("BUZZ_WEBHOOK_RELAY_SCHEME", "ftp"),

@@ -30,10 +30,14 @@ docker run --rm --read-only --network "$network" \
 BUZZ_WEBHOOK_SIGNING_KEY=$(openssl rand -hex 32)
 BUZZ_WEBHOOK_SECRET_KEYRING="smoke:$(openssl rand -base64 32)"
 export BUZZ_WEBHOOK_SIGNING_KEY BUZZ_WEBHOOK_SECRET_KEYRING
-gateway=$(docker run -d --read-only --network "$network" -p 127.0.0.1::8080 \
+gateway=$(docker run -d --read-only --network "$network" -p 127.0.0.1::8080 -p 127.0.0.1::8081 \
   -e DATABASE_URL=postgres://gateway_runtime:smoke@db/gateway \
   -e BUZZ_WEBHOOK_SIGNING_KEY -e BUZZ_WEBHOOK_SECRET_KEYRING "$image")
-address=$(docker port "$gateway" 8080/tcp)
+address=$(docker port "$gateway" 8081/tcp)
+public_address=$(docker port "$gateway" 8080/tcp)
 curl --fail --silent --show-error --retry 15 --retry-all-errors --retry-delay 1 --max-time 3 \
   "http://$address/_readiness" || { docker logs "$gateway"; exit 1; }
 curl --fail --silent --show-error --max-time 3 "http://$address/_liveness"
+for path in /_liveness /_readiness /metrics; do
+  [[ $(curl --silent --show-error --max-time 3 -o /dev/null -w "%{http_code}" "http://$public_address$path") == 404 ]]
+done
