@@ -1829,10 +1829,12 @@ mod tests {
     #[tokio::test]
     async fn unknown_upstream_error_type_sentinel_never_reaches_error_or_bulk_reason() {
         let sentinel = "upstream_sentinel_xyz";
+        // Read the bulk body before replying so the mock does not close
+        // the connection while the client is still uploading.
         let app = axum::Router::new()
             .route(
                 "/_bulk",
-                axum::routing::post(move || async move {
+                axum::routing::post(move |_body: axum::body::Bytes| async move {
                     axum::Json(json!({
                         "errors": true,
                         "items": [{
@@ -1851,7 +1853,8 @@ mod tests {
                         "error": { "type": sentinel, "reason": "secret query text" }
                     })),
                 )
-            });
+            })
+            .layer(axum::extract::DefaultBodyLimit::max(MAX_BULK_BYTES));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind");
