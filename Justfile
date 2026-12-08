@@ -107,11 +107,13 @@ sqlx-boundary-check:
     python3 scripts/check-sqlx-boundary.py
     python3 scripts/test-sqlx-boundary.py
 
-# Fail when a buzz-db statement on a tenant table does not filter on
-# community_id (see crates/buzz-scope-lint), and test that check.
+# Fail when a buzz-db or buzz-relay statement on a tenant table does not
+# filter on community_id, or a SQLx migrator escapes buzz-db's locked
+# migration runner (see crates/buzz-scope-lint), and test that check.
 scope-lint-check:
     cargo test -q -p buzz-scope-lint
     cargo run -q -p buzz-scope-lint -- crates/buzz-db
+    cargo run -q -p buzz-scope-lint -- crates/buzz-relay
 
 # Fail when a migration or a desired-state schema file breaks a rule in
 # docs/database.md: new triggers, functions or foreign keys, data writes,
