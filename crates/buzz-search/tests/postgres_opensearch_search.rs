@@ -3561,7 +3561,11 @@ async fn fan_out_divergence_cases_split_and_recover_through_indexer() {
         g2.write_alias.clone(),
         AliasFault::TransientItemFailure(g2.index_name.clone()),
     );
-    assert!(indexer.drain().await.is_err());
+    let report = indexer
+        .drain()
+        .await
+        .expect("building transient failure must not fail active drain");
+    assert_eq!(report.failed, 1);
     assert_eq!(
         outbox_rows_for_event(db.pool(), community, m1.id.as_bytes()).await,
         vec![(Some(2), false)]
@@ -3624,7 +3628,11 @@ async fn fan_out_divergence_cases_split_and_recover_through_indexer() {
             AliasFault::TransientItemFailure(g2.index_name.clone()),
         );
     }
-    assert!(indexer.drain().await.is_err());
+    let report = indexer
+        .drain()
+        .await
+        .expect("building transient failure must not fail active drain");
+    assert_eq!(report.failed, 1);
     assert_eq!(
         outbox_rows_for_event(db.pool(), community, m3.id.as_bytes()).await,
         vec![(Some(1), true), (Some(2), false)]
@@ -3935,4 +3943,167 @@ async fn building_settle_does_not_pause_active_indexing() {
     if let Ok(Some(gen3)) = db.search_index_store().get(3).await {
         let _ = base.at(&gen3).delete().await;
     }
+}
+
+/// Repeated transient failures on a `building` generation must back off and
+/// defer that generation independently so its retry rows at the queue head
+/// never starve newer live rows destined for the healthy `active` generation.
+#[tokio::test]
+#[ignore = "requires Postgres and OpenSearch"]
+async fn building_transient_failures_do_not_starve_active_indexing() {
+    let db = sync_db().await;
+    let upstream = opensearch_url();
+    let faults = std::sync::Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
+    let (proxy_url, proxy_task) =
+        start_alias_proxy(upstream, std::sync::Arc::clone(&faults), None).await;
+    let prefix = format!("test-{}-", Uuid::new_v4().simple());
+    let base = SearchIndex::new(&OpenSearchConfig {
+        url: proxy_url,
+        basic_auth: None,
+        aws_sigv4: None,
+        index_prefix: prefix,
+    })
+    .expect("OpenSearch client");
+    let community = search_suite::mk_community(db.pool(), "starve.example").await;
+    let keys = Keys::generate();
+
+    let g1 = base.generation_names(1);
+    let g2 = base.generation_names(2);
+    sqlx::query(
+        "INSERT INTO search_index_generations \
+             (generation, index_name, write_alias, mapping_version, state, index_created_at) \
+         VALUES \
+             (1, $1, $2, $5, 'active', now()), \
+             (2, $3, $4, $5, 'building', now())",
+    )
+    .bind(&g1.index_name)
+    .bind(&g1.write_alias)
+    .bind(&g2.index_name)
+    .bind(&g2.write_alias)
+    .bind(buzz_search::opensearch::MAPPING_VERSION as i32)
+    .execute(db.pool())
+    .await
+    .expect("seed generations");
+
+    let gen1 = db
+        .search_index_store()
+        .get(1)
+        .await
+        .expect("get 1")
+        .expect("gen 1");
+    let gen2 = db
+        .search_index_store()
+        .get(2)
+        .await
+        .expect("get 2")
+        .expect("gen 2");
+    let idx1 = base.at(&gen1);
+    let idx2 = base.at(&gen2);
+    idx1.ensure().await.expect("create gen 1");
+    idx2.ensure().await.expect("create gen 2");
+
+    // Batch size of 2 so 5 queued rows span multiple batches and leave more
+    // than a full batch of gen-2 retry rows at the queue head.
+    let indexer = Indexer::new(db.clone(), base.clone()).with_batch_size(2);
+    let svc1 = SearchService::with_opensearch(
+        buzz_db::SearchStore::from_pool(db.pool().clone()),
+        idx1.clone(),
+    );
+    let svc2 = SearchService::with_opensearch(
+        buzz_db::SearchStore::from_pool(db.pool().clone()),
+        idx2.clone(),
+    );
+
+    faults.lock().await.insert(
+        g2.write_alias.clone(),
+        AliasFault::TransientItemFailure(g2.index_name.clone()),
+    );
+
+    let mut first_wave = Vec::new();
+    for i in 0..5 {
+        let m = message(&keys, &format!("starvewaveone{i}"));
+        db.insert_event(Scope::Home(community), &m)
+            .await
+            .expect("insert first wave");
+        first_wave.push(m);
+    }
+
+    let report = indexer
+        .drain()
+        .await
+        .expect("first drain must complete active despite building failures");
+    assert!(report.failed > 0);
+    idx1.refresh().await.expect("refresh 1");
+    idx2.refresh().await.expect("refresh 2");
+    for (i, m) in first_wave.iter().enumerate() {
+        assert_eq!(
+            find(&svc1, community, &format!("starvewaveone{i}")).await,
+            vec![*m.id.as_bytes()],
+            "active must index every batch in the first wave, not stop after batch 1"
+        );
+        assert!(find(&svc2, community, &format!("starvewaveone{i}"))
+            .await
+            .is_empty());
+        assert_eq!(
+            outbox_rows_for_event(db.pool(), community, m.id.as_bytes()).await,
+            vec![(Some(2), false)]
+        );
+    }
+
+    // Queue head now holds 5 gen-2 retry rows (> 2 full batches) while gen 2
+    // is still failing. Insert newer live rows and drain again: gen 2's probe
+    // fails, defers gen 2, and the worker must still reach and index the new
+    // live rows into active.
+    let mut second_wave = Vec::new();
+    for i in 0..2 {
+        let m = message(&keys, &format!("starvewavetwo{i}"));
+        db.insert_event(Scope::Home(community), &m)
+            .await
+            .expect("insert second wave");
+        second_wave.push(m);
+    }
+    let report = indexer
+        .drain()
+        .await
+        .expect("second drain must still index new live rows into active");
+    assert!(report.failed > 0);
+    idx1.refresh().await.expect("refresh 1");
+    for (i, m) in second_wave.iter().enumerate() {
+        assert_eq!(
+            find(&svc1, community, &format!("starvewavetwo{i}")).await,
+            vec![*m.id.as_bytes()],
+            "gen-2 retry rows at queue head must not starve newer active rows"
+        );
+        assert_eq!(
+            outbox_rows_for_event(db.pool(), community, m.id.as_bytes()).await,
+            vec![(Some(2), false)]
+        );
+    }
+
+    // Once building recovers, every queued row catches up and the outbox empties.
+    faults.lock().await.clear();
+    indexer.drain().await.expect("building catches up");
+    idx2.refresh().await.expect("refresh 2");
+    for (i, m) in first_wave.iter().enumerate() {
+        assert_eq!(
+            find(&svc2, community, &format!("starvewaveone{i}")).await,
+            vec![*m.id.as_bytes()]
+        );
+        assert!(outbox_rows_for_event(db.pool(), community, m.id.as_bytes())
+            .await
+            .is_empty());
+    }
+    for (i, m) in second_wave.iter().enumerate() {
+        assert_eq!(
+            find(&svc2, community, &format!("starvewavetwo{i}")).await,
+            vec![*m.id.as_bytes()]
+        );
+        assert!(outbox_rows_for_event(db.pool(), community, m.id.as_bytes())
+            .await
+            .is_empty());
+    }
+
+    idx1.delete().await.expect("delete gen 1");
+    idx2.delete().await.expect("delete gen 2");
+    proxy_task.abort();
 }
