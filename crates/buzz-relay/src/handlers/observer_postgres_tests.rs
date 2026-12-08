@@ -150,17 +150,53 @@ impl Fixture {
 
     /// A kind 24200 frame from `from` to `to`; `agent` names the agent.
     fn frame(&self, from: &Keys, to: &Keys, frame: &str, created_at: Timestamp) -> Event {
-        let content = encrypt_observer_payload(from, &to.public_key(), &json!({"type": "test"}))
-            .expect("encrypt");
+        self.frame_with(
+            from,
+            to,
+            frame,
+            created_at,
+            &json!({"type": "test"}),
+            Vec::new(),
+        )
+    }
+
+    /// [`Self::frame`] with an explicit payload and `extra` tags after the
+    /// routing tags.
+    fn frame_with(
+        &self,
+        from: &Keys,
+        to: &Keys,
+        frame: &str,
+        created_at: Timestamp,
+        payload: &Value,
+        extra: Vec<Tag>,
+    ) -> Event {
+        let content = encrypt_observer_payload(from, &to.public_key(), payload).expect("encrypt");
+        let mut tags = vec![
+            Tag::parse(["p", &to.public_key().to_hex()]).expect("p"),
+            Tag::parse([OBSERVER_AGENT_TAG, &self.agent.public_key().to_hex()]).expect("agent"),
+            Tag::parse([OBSERVER_FRAME_TAG, frame]).expect("frame"),
+        ];
+        tags.extend(extra);
         EventBuilder::new(Kind::Custom(KIND_AGENT_OBSERVER_FRAME as u16), content)
-            .tags([
-                Tag::parse(["p", &to.public_key().to_hex()]).expect("p"),
-                Tag::parse([OBSERVER_AGENT_TAG, &self.agent.public_key().to_hex()]).expect("agent"),
-                Tag::parse([OBSERVER_FRAME_TAG, frame]).expect("frame"),
-            ])
+            .tags(tags)
             .custom_created_at(created_at)
             .sign_with_keys(from)
             .expect("sign frame")
+    }
+
+    /// Uses up `limiter`'s budget for this fixture's agent in the current
+    /// one-second window, as 100 earlier frames would.
+    fn exhaust(&self, control: bool) {
+        let limiter = if control {
+            &self.state.observer_control_rate_limiter
+        } else {
+            &self.state.observer_rate_limiter
+        };
+        limiter.insert(
+            (self.tenant.community(), self.agent.public_key().to_bytes()),
+            (100, std::time::Instant::now()),
+        );
     }
 
     /// `POST /events` with a payload-bound NIP-98 proof signed by `caller`,
@@ -363,4 +399,108 @@ async fn agent_telemetry_over_nip98_reaches_its_owner() {
         0,
         "observer frames are never stored"
     );
+}
+
+/// Over HTTP, where the 1 MiB body limit is the only other bound, a frame
+/// with more tags or bytes than a real frame needs is refused with 400 and
+/// not delivered, while a frame carrying the largest plaintext buzz-acp
+/// packs (a full batch envelope) still goes through.
+/// Mutation: drop `check_observer_frame_size` from
+/// `publish_agent_observer_frame` → RED (the padded frame is accepted).
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn oversized_frame_over_http_is_refused() {
+    let f = Fixture::new().await;
+    let (conn, mut rx) = f.live_conn(&f.owner);
+    f.req(
+        &conn,
+        &mut rx,
+        json!({"kinds": [KIND_AGENT_OBSERVER_FRAME], "#p": [f.owner.public_key().to_hex()]}),
+    )
+    .await
+    .expect("the owner subscribes to its own telemetry");
+
+    for (tags, refusal) in [
+        (40, "invalid: observer frame has too many tags"),
+        (8, "invalid: observer frame too large"),
+    ] {
+        let padding = (0..tags)
+            .map(|i| Tag::parse(["x", &format!("{i}-{}", "y".repeat(16 * 1024))]).expect("x"))
+            .collect();
+        let padded = f.frame_with(
+            &f.agent,
+            &f.owner,
+            OBSERVER_FRAME_TELEMETRY,
+            Timestamp::now(),
+            &json!({"type": "test"}),
+            padding,
+        );
+        let (status, body) = f.post(&f.agent, &padded).await;
+        assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{body}");
+        assert!(
+            body["error"]
+                .as_str()
+                .is_some_and(|e| e.starts_with(refusal)),
+            "{tags} padding tags: {body}"
+        );
+    }
+
+    // `{"pad":"…","type":"test"}` at 65,408 bytes, the largest plaintext the
+    // nostr crate's NIP-44 encrypts; it pads to the largest ciphertext.
+    let pad = "z".repeat(65_536 - 128 - 24);
+    let largest = f.frame_with(
+        &f.agent,
+        &f.owner,
+        OBSERVER_FRAME_TELEMETRY,
+        Timestamp::now(),
+        &json!({"type": "test", "pad": pad}),
+        vec![Tag::parse(["h", &Uuid::new_v4().to_string()]).expect("h")],
+    );
+    assert_eq!(
+        largest.content.len(),
+        buzz_core::observer::NIP44_MAX_CONTENT_LEN,
+        "the frame carries the largest NIP-44 content"
+    );
+    let (status, body) = f.post(&f.agent, &largest).await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+    assert_eq!(delivered(&mut rx).await, vec![largest.id.to_hex()]);
+}
+
+/// A rate-limited frame over HTTP is 429, not 400. Telemetry and control
+/// count separately: the agent's spent telemetry budget leaves its owner's
+/// control frames through, until the control budget is spent too.
+/// Mutation: map `rate-limited` back to 400 in `rejected_status` → RED;
+/// share one bucket for both directions → RED (the control frame is 429).
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn rate_limited_frames_over_http_are_429() {
+    let f = Fixture::new().await;
+    f.exhaust(false);
+    let telemetry = f.frame(
+        &f.agent,
+        &f.owner,
+        OBSERVER_FRAME_TELEMETRY,
+        Timestamp::now(),
+    );
+    let (status, body) = f.post(&f.agent, &telemetry).await;
+    assert_eq!(status, axum::http::StatusCode::TOO_MANY_REQUESTS, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .is_some_and(|e| e.starts_with("rate-limited:")),
+        "{body}"
+    );
+
+    let stop = f.frame(&f.owner, &f.agent, OBSERVER_FRAME_CONTROL, Timestamp::now());
+    let (status, body) = f.post(&f.owner, &stop).await;
+    assert_eq!(
+        status,
+        axum::http::StatusCode::OK,
+        "telemetry must not starve control: {body}"
+    );
+
+    f.exhaust(true);
+    let again = f.frame(&f.owner, &f.agent, OBSERVER_FRAME_CONTROL, Timestamp::now());
+    let (status, body) = f.post(&f.owner, &again).await;
+    assert_eq!(status, axum::http::StatusCode::TOO_MANY_REQUESTS, "{body}");
 }
