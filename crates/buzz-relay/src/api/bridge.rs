@@ -151,18 +151,19 @@ impl ProvenCaller {
         })
     }
 
-    /// Count this read in `buzz_reads_total` by the caller's actor type and
-    /// the shape of its raw `filters`.
-    pub(crate) fn count_read(&self, filters: &[Value]) {
+    /// Count this read in `buzz_reads_total` by the caller's actor type.
+    fn count_read(&self, shape: crate::metrics::ReadShape) {
         crate::metrics::record_read(
             "http",
             crate::metrics::actor_type(self.admitted_agent),
-            crate::metrics::ReadShape::of_raw(filters),
+            shape,
         );
     }
 
-    /// Record the filters the request reads.
+    /// Record and count the parsed filters the request reads, with the
+    /// same shape a WebSocket REQ or COUNT of these filters gets.
     pub(crate) fn read(&self, filters: &[nostr::Filter]) {
+        self.count_read(crate::metrics::ReadShape::of_filters(filters));
         self.slot.read(filters);
     }
 
@@ -173,18 +174,26 @@ impl ProvenCaller {
     /// dimensions do not parse leaves the line without a summary. An
     /// incremental read is summarized by the query it wraps. Skipped below
     /// WARN, the level a failed or aborted request logs at.
+    /// The read is counted once routed, by the tags of the predicates it
+    /// selects on (the wrapped query for summary and incremental reads).
     fn read_artifact(&self, raw: &[Value]) {
         const SUMMARIZED: [&str; 9] = [
             "kinds", "authors", "ids", "#h", "#p", "since", "until", "limit", "search",
         ];
+        let predicates = |v: &'_ Value| -> &'_ Value {
+            match v.get("artifact").and_then(Value::as_str) {
+                Some("incremental" | "summary") => v.get("query").unwrap_or(v),
+                _ => v,
+            }
+        };
+        self.count_read(crate::metrics::ReadShape::of_raw(
+            raw.iter().map(predicates),
+        ));
         if !tracing::enabled!(target: crate::access::TARGET, tracing::Level::WARN) {
             return;
         }
         let standard = |v: &Value| -> Value {
-            let v = match v.get("artifact").and_then(Value::as_str) {
-                Some("incremental" | "summary") => v.get("query").unwrap_or(v),
-                _ => v,
-            };
+            let v = predicates(v);
             let mut kept = serde_json::Map::new();
             if let Some(obj) = v.as_object() {
                 for key in SUMMARIZED {
@@ -1856,7 +1865,6 @@ async fn query_member_events(
     // depth_limit, feed_types) that nostr::Filter silently drops.
     let raw_filters: Vec<Value> = serde_json::from_slice(body)
         .map_err(|e| api_error(StatusCode::BAD_REQUEST, &format!("invalid filters: {e}")))?;
-    caller.count_read(&raw_filters);
     if membership_snapshot::requested(&raw_filters) {
         caller.read_artifact(&raw_filters);
         return membership_snapshot::query(
@@ -2600,7 +2608,6 @@ async fn count_member_events(
     let pubkey_bytes = pubkey.to_bytes().to_vec();
     let raw: Vec<Value> = serde_json::from_slice(body)
         .map_err(|e| api_error(StatusCode::BAD_REQUEST, &format!("invalid filters: {e}")))?;
-    caller.count_read(&raw);
     let routed = || caller.read_artifact(&raw);
     if let Some(result) = super::artifact::query(state, tenant, &pubkey, &raw, true, routed).await {
         return result;
@@ -6990,10 +6997,13 @@ pub(crate) mod postgres_tests {
     /// actor and filter shape. A signed read with a valid NIP-OA tag is
     /// `agent`. The proof is per request: the same agent key, already linked
     /// to its owner, is `human` on a later read without the tag. A refused
-    /// read counts nothing.
+    /// read, or one whose filters fail to parse, counts nothing. A NIP-AR read
+    /// is shaped by the predicates it selects on, also inside a summary or
+    /// incremental wrapper, as the same sync over WebSocket is.
     /// Mutations: drop `admitted_agent` from `ProvenCaller::admit_member`,
     /// return the delegation-only owner from the membership gate, classify by
-    /// the stored owner, or drop either `count_read` call → RED.
+    /// the stored owner, drop either `count_read` call, count before the
+    /// filter parse, or shape the wrapper instead of its query → RED.
     #[tokio::test(flavor = "current_thread")]
     #[ignore = "requires Postgres"]
     async fn bridge_reads_are_counted_by_actor_and_shape() {
@@ -7012,8 +7022,51 @@ pub(crate) mod postgres_tests {
         let (recorder, handle) = crate::metrics::readiness_test_recorder();
         let _guard = metrics::set_default_local_recorder(&recorder);
 
+        let channel = uuid::Uuid::new_v4().to_string();
+        let current = serde_json::json!({"artifact": "current", "#h": [channel], "#d": [channel]});
+        let artifact_reads = [
+            ("/query", serde_json::json!([current])),
+            ("/count", serde_json::json!([current])),
+            (
+                "/query",
+                serde_json::json!([{"artifact": "summary", "query": current, "bodyContains": "x"}]),
+            ),
+            (
+                "/query",
+                serde_json::json!([{"artifact": "incremental", "query": current}]),
+            ),
+        ];
+        for (route, filters) in artifact_reads {
+            let body = serde_json::to_vec(&filters).expect("artifact filters");
+            let url = format!("https://{host}{route}");
+            let status = oneshot_request(
+                state.clone(),
+                "POST",
+                route,
+                &host,
+                make_nip98_headers(&human, &url, "POST", &body),
+                &body,
+            )
+            .await;
+            assert_ne!(status, StatusCode::UNAUTHORIZED, "{route} {filters}");
+        }
         for route in ["/query", "/count"] {
             let url = format!("https://{host}{route}");
+            // Admitted, but the filter does not parse.
+            let invalid = br##"[{"kinds":[1],"#p":null}]"##.as_slice();
+            assert_eq!(
+                oneshot_request(
+                    state.clone(),
+                    "POST",
+                    route,
+                    &host,
+                    make_nip98_headers(&human, &url, "POST", invalid),
+                    invalid,
+                )
+                .await,
+                StatusCode::BAD_REQUEST,
+                "{route}"
+            );
             let mut tagged = make_nip98_headers(&agent, &url, "POST", &mentions);
             tagged.insert("x-auth-tag", tag.parse().expect("header value"));
             let cases = [
@@ -7043,6 +7096,7 @@ pub(crate) mod postgres_tests {
             counted_http_reads(&handle.render()),
             [
                 r#"buzz_reads_total{transport="http",actor_type="agent",shape="mentions"} 2"#,
+                r#"buzz_reads_total{transport="http",actor_type="human",shape="dtag"} 4"#,
                 r#"buzz_reads_total{transport="http",actor_type="human",shape="other"} 4"#,
             ]
         );

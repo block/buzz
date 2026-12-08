@@ -1422,15 +1422,23 @@ async fn handle_text_message(text: String, conn: Arc<ConnectionState>, state: Ar
 
     use crate::metrics::ReadShape;
     let read = match &msg {
-        ClientMessage::Req { filters, .. } => Some(("req", ReadShape::of_filters(filters))),
-        ClientMessage::Count { filters, .. } => Some(("count", ReadShape::of_filters(filters))),
-        ClientMessage::ArtifactSync { .. } => Some(("sync", ReadShape::Channel)),
+        ClientMessage::Req { filters, .. } => Some(("req", Some(ReadShape::of_filters(filters)))),
+        ClientMessage::Count { filters, .. } => {
+            Some(("count", Some(ReadShape::of_filters(filters))))
+        }
+        // An invalid sync is answered with CLOSED and is not counted as a
+        // read, like a REQ whose filters fail to parse.
+        ClientMessage::ArtifactSync { filter, .. } => {
+            Some(("sync", filter.as_ref().ok().map(ReadShape::of_sync)))
+        }
         _ => None,
     };
     if let Some((kind, shape)) = read {
         crate::metrics::record_ws_read(kind);
-        let actor = crate::metrics::actor_type(state.conn_manager.admitted_agent(conn.conn_id));
-        crate::metrics::record_read("ws", actor, shape);
+        if let Some(shape) = shape {
+            let actor = crate::metrics::actor_type(state.conn_manager.admitted_agent(conn.conn_id));
+            crate::metrics::record_read("ws", actor, shape);
+        }
     }
 
     if let Err(reason) = enforce_ws_admission(&msg, &conn, &state).await {
@@ -3194,9 +3202,12 @@ pub(crate) mod tests {
 
     /// Each WebSocket read counts in `buzz_reads_total` by the socket's
     /// admission (`agent` with an admitted owner, `human` without one,
-    /// `unknown` before AUTH) and by its filter shape, `#p` first.
+    /// `unknown` before AUTH) and by its filter shape, `#p` first. A NIP-AR
+    /// sync is shaped by its predicates like any other filter; an invalid
+    /// sync is not counted.
     /// Mutations: drop the `admitted` check or the owner check in
-    /// `admitted_agent`, or drop the `record_read` call → RED.
+    /// `admitted_agent`, drop the `record_read` call, or shape every sync as
+    /// `channel` → RED.
     #[tokio::test(flavor = "current_thread")]
     async fn ws_reads_are_counted_by_actor_and_shape() {
         let (recorder, handle) = crate::metrics::readiness_test_recorder();
@@ -3251,6 +3262,16 @@ pub(crate) mod tests {
                 serde_json::json!(["COUNT", "c", {"kinds": [7], "#e": ["abababababababababababababababababababababababababababababababab"]}]),
                 1,
             ),
+            (
+                &agent,
+                serde_json::json!(["REQ", "s", {"artifact": "current", "#h": [channel], "#d": [channel]}]),
+                1,
+            ),
+            (
+                &agent,
+                serde_json::json!(["REQ", "x", {"artifact": "current", "#d": [channel]}]),
+                1,
+            ),
         ];
         for (conn, frame, n) in frames {
             for _ in 0..n {
@@ -3259,19 +3280,23 @@ pub(crate) mod tests {
         }
 
         let scrape = handle.render();
-        for (actor, shape, count) in [
-            ("unknown", "other", 1),
-            ("human", "dtag", 2),
-            ("agent", "mentions", 3),
-            ("agent", "etag_atag", 1),
-        ] {
-            assert!(
-                scrape.contains(&format!(
-                    "buzz_reads_total{{transport=\"ws\",actor_type=\"{actor}\",shape=\"{shape}\"}} {count}\n"
-                )),
-                "{actor} {shape}: {scrape}"
-            );
-        }
+        let mut counted: Vec<&str> = scrape
+            .lines()
+            .filter(|line| {
+                line.starts_with(r#"buzz_reads_total{transport="ws""#) && !line.ends_with(" 0")
+            })
+            .collect();
+        counted.sort_unstable();
+        assert_eq!(
+            counted,
+            [
+                r#"buzz_reads_total{transport="ws",actor_type="agent",shape="dtag"} 1"#,
+                r#"buzz_reads_total{transport="ws",actor_type="agent",shape="etag_atag"} 1"#,
+                r#"buzz_reads_total{transport="ws",actor_type="agent",shape="mentions"} 3"#,
+                r#"buzz_reads_total{transport="ws",actor_type="human",shape="dtag"} 2"#,
+                r#"buzz_reads_total{transport="ws",actor_type="unknown",shape="other"} 1"#,
+            ]
+        );
     }
 
     #[derive(Debug, Default)]

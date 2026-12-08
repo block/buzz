@@ -721,14 +721,32 @@ impl ReadShape {
             .unwrap_or(Self::Other)
     }
 
-    pub(crate) fn of_raw(filters: &[serde_json::Value]) -> Self {
-        filters
-            .iter()
-            .filter_map(serde_json::Value::as_object)
-            .flat_map(|filter| filter.keys())
-            .filter_map(|key| match key.as_bytes() {
-                [b'#', tag] => Some(Self::of_tag(char::from(*tag))),
-                _ => None,
+    /// The shape of raw JSON filters, by their `#x` keys.
+    pub(crate) fn of_raw<'a>(filters: impl IntoIterator<Item = &'a serde_json::Value>) -> Self {
+        Self::of_names(
+            filters
+                .into_iter()
+                .filter_map(serde_json::Value::as_object)
+                .flat_map(|filter| filter.keys())
+                .filter_map(|key| key.strip_prefix('#')),
+        )
+    }
+
+    /// The shape of a parsed NIP-AR sync: its channels plus its predicates.
+    pub(crate) fn of_sync(sync: &buzz_core::artifact_sync::ArtifactSyncFilter) -> Self {
+        Self::of_names(sync.tags.iter().map(|(name, _)| name.as_str())).min(Self::Channel)
+    }
+
+    /// The most specific shape among tag names; only single letters count.
+    fn of_names<'a>(names: impl IntoIterator<Item = &'a str>) -> Self {
+        names
+            .into_iter()
+            .filter_map(|name| {
+                let mut letters = name.chars();
+                match (letters.next(), letters.next()) {
+                    (Some(tag), None) => Some(Self::of_tag(tag)),
+                    _ => None,
+                }
             })
             .min()
             .unwrap_or(Self::Other)
@@ -1591,6 +1609,22 @@ mod contract_tests {
                 shape,
                 "{filters}"
             );
+        }
+        // A NIP-AR sync gets the shape its raw filter gets.
+        let channel = uuid::Uuid::new_v4().to_string();
+        for (sync, shape) in [
+            (
+                serde_json::json!({"artifact": "current", "#h": [channel]}),
+                ReadShape::Channel,
+            ),
+            (
+                serde_json::json!({"artifact": "current", "#h": [channel], "#d": ["x"], "#type": ["t"]}),
+                ReadShape::Dtag,
+            ),
+        ] {
+            let parsed = buzz_core::artifact_sync::parse_sync(&sync).expect("valid sync");
+            assert_eq!(ReadShape::of_sync(&parsed), shape, "{sync}");
+            assert_eq!(ReadShape::of_raw([&sync]), shape, "{sync}");
         }
         // Raw artifact reads carry keys `nostr::Filter` would reject.
         let artifact = serde_json::json!([{"artifact": "current", "#p": ["abababababababababababababababababababababababababababababababab"], "#1": ["x"]}]);
