@@ -33,12 +33,14 @@
 -- After the delete script has run, candidate_rows is 0 on every line.
 --
 -- With `-v list=1` it prints the candidate rows instead, one per line:
--- community id, created_at and event id (hex), ordered by community.
+-- community id, created_at, event id (hex) and the row's event_mentions
+-- count, ordered by community. The delete script sizes its batches by that
+-- count.
 --
--- It reads every relay-signed row of these kinds in the scoped communities.
--- The summary also reads each candidate's TOAST to measure it, so on a large
--- deployment run it on a replica, or scope it with `community_host`. The
--- list reads no TOAST.
+-- It reads every relay-signed row of these kinds in the scoped communities,
+-- and counts each candidate's event_mentions rows. The summary also reads
+-- each candidate's TOAST to measure it, so on a large deployment run it on a
+-- replica, or scope it with `community_host`. The list reads no TOAST.
 --
 --   psql -X -v ON_ERROR_STOP=1 -v relay_pubkey=<relay pubkey, 64 hex> \
 --     [-v community_host=<community host>] [-v list=1] \
@@ -82,10 +84,14 @@ classified AS (
     FROM ranked r
 )
 \if :{?list}
-SELECT community_id, created_at, encode(id, 'hex') AS id
-FROM classified
-WHERE superseded AND NOT reported
-ORDER BY community_id, created_at, id;
+SELECT c.community_id, c.created_at, encode(c.id, 'hex') AS id,
+       (
+           SELECT count(*) FROM event_mentions m
+           WHERE m.community_id = c.community_id AND m.event_id = c.id
+       ) AS mention_rows
+FROM classified c
+WHERE c.superseded AND NOT c.reported
+ORDER BY c.community_id, c.created_at, c.id;
 \else
 SELECT host, kind,
        count(*) AS rows,

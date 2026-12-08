@@ -566,3 +566,174 @@ async fn a_failed_batch_skips_only_its_community() {
     assert_eq!(locked.ids(&pool).await, sorted(locked_rows));
     assert_eq!(free.ids(&pool).await, vec![free_head]);
 }
+
+/// Seeds one 13534 list: soft-deleted rows below a live head, the i-th with
+/// `mentions[i]` mention rows. Returns the soft-deleted ids and the head.
+async fn seed_list(pool: &PgPool, seed: &mut Seed, mentions: &[usize]) -> (Vec<Vec<u8>>, Vec<u8>) {
+    let mut old = Vec::new();
+    for (i, n) in mentions.iter().enumerate() {
+        let id = seed
+            .row(pool, 13534, RELAY, None, 100 + i as i64, 0x50, true)
+            .await;
+        for m in 0..*n {
+            seed.mention(pool, &id, &format!("{m:064x}")).await;
+        }
+        old.push(id);
+    }
+    let head = seed.row(pool, 13534, RELAY, None, 1000, 0x50, false).await;
+    (old, head)
+}
+
+/// --rehearse runs every batch, then rolls it back. It reports what each
+/// batch would delete and leaves every row.
+///
+/// Mutation: commit the rehearsal batches → RED.
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn rehearse_rolls_back_every_batch() {
+    let (pool, scratch) = ScratchDb::migrated(&admin_url().await, "relay_lists_rehearse").await;
+    let db_url = database_url(scratch.name()).await;
+    let mut seed = Seed::new(&pool).await;
+    seed_list(&pool, &mut seed, &[2, 0, 1]).await;
+    let (rows, mentioned) = (seed.ids(&pool).await, seed.mentioned(&pool).await);
+
+    let run = script(
+        &db_url,
+        &["--rehearse", "--batch-size", "2", &hex::encode(RELAY)],
+    )
+    .output()
+    .unwrap();
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr),
+    );
+    assert!(run.status.success(), "{stderr}");
+    assert!(
+        stdout.contains(
+            "rehearsal, every batch rolled back: listed 3 candidates; \
+             would delete 3 events and 3 event_mentions rows"
+        ) && stdout.contains("remaining candidates 3")
+            && stdout.contains("ran 2 batches"),
+        "{stdout}"
+    );
+    assert!(
+        stderr.contains(&format!(
+            "batch 2 in community {}: would delete 1 events and 1 event_mentions rows",
+            seed.community
+        )),
+        "{stderr}"
+    );
+    assert_eq!(seed.ids(&pool).await, rows);
+    assert_eq!(seed.mentioned(&pool).await, mentioned);
+}
+
+/// A rehearsal fails when a batch fails, so it can prove the timeouts.
+///
+/// Mutation: let a rehearsal succeed after a failed batch → RED.
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_rehearsal_with_a_failed_batch_fails() {
+    let (pool, scratch) =
+        ScratchDb::migrated(&admin_url().await, "relay_lists_rehearse_fail").await;
+    let db_url = database_url(scratch.name()).await;
+    let mut seed = Seed::new(&pool).await;
+    seed_list(&pool, &mut seed, &[0]).await;
+
+    let executor = hold_deletion_lock(&pool, seed.community).await;
+    let mut run = script(&db_url, &["--rehearse", &hex::encode(RELAY)]);
+    run.env("LOCK_TIMEOUT", "200ms");
+    let output = tokio::task::spawn_blocking(move || run.output())
+        .await
+        .unwrap()
+        .unwrap();
+    executor.rollback().await.unwrap();
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains(&format!("a batch in community {} failed", seed.community)),
+        "{stderr}"
+    );
+}
+
+/// --max-mentions closes a batch before the row that would take it over the
+/// limit, and a row over the limit goes alone.
+///
+/// Mutation: ignore the mention limit → RED.
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn max_mentions_bounds_the_mention_rows_of_a_batch() {
+    let (pool, scratch) = ScratchDb::migrated(&admin_url().await, "relay_lists_mentions").await;
+    let db_url = database_url(scratch.name()).await;
+    let mut seed = Seed::new(&pool).await;
+    // Batches: the first three rows (3 mentions), the 6-mention row alone,
+    // then the last row.
+    let (_, head) = seed_list(&pool, &mut seed, &[1, 1, 1, 6, 1]).await;
+
+    let run = script(&db_url, &["--max-mentions", "4", &hex::encode(RELAY)])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert!(
+        stdout.contains("deleted 5 events and 10 event_mentions rows")
+            && stdout.contains("remaining candidates 0")
+            && stdout.contains("ran 3 batches"),
+        "{stdout}"
+    );
+    assert_eq!(seed.ids(&pool).await, vec![head]);
+}
+
+/// --max-batches stops early. The run succeeds and reports what remains; the
+/// next run goes on.
+///
+/// Mutation: ignore the batch limit → RED.
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn max_batches_stops_after_the_limit() {
+    let (pool, scratch) = ScratchDb::migrated(&admin_url().await, "relay_lists_max_batches").await;
+    let db_url = database_url(scratch.name()).await;
+    let mut seed = Seed::new(&pool).await;
+    let (old, head) = seed_list(&pool, &mut seed, &[0, 0, 0]).await;
+    let relay_hex = hex::encode(RELAY);
+
+    let run = script(
+        &db_url,
+        &["--batch-size", "1", "--max-batches", "2", &relay_hex],
+    )
+    .output()
+    .unwrap();
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert!(
+        stdout.contains("deleted 2 events")
+            && stdout.contains("remaining candidates 1")
+            && stdout.contains("stopped after 2 batches"),
+        "{stdout}"
+    );
+    // The plan orders by created_at, so the newest old row is left.
+    assert_eq!(
+        seed.ids(&pool).await,
+        sorted(vec![old[2].clone(), head.clone()])
+    );
+
+    let again = script(&db_url, &[&relay_hex]).output().unwrap();
+    assert!(
+        again.status.success(),
+        "{}",
+        String::from_utf8_lossy(&again.stderr)
+    );
+    assert_eq!(seed.ids(&pool).await, vec![head]);
+}
