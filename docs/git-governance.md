@@ -281,6 +281,9 @@ caught by the proof. `KeyFacts::who` holds one `Owner`, so the input
 describes at most one level of ownership. The TLA+ model's `TypeOK` makes
 the same assumption (every owner is a person), so the adapter has to give it
 the controlling person.
+<!-- INTEGRATION (lane I): once the adapter resolves the controller, say so:
+the adapter supplies the controlling person, bounded to 16 edges, and refuses
+a longer or cyclic chain before decide. Match Wren's wording. -->
 
 **The refinement is bounded.** TLC checks that the row protocol refines
 `GitGovernance.tla` and `GitRefDB.tla` (`MCGitGovernanceLand.tla`) for one
@@ -295,9 +298,14 @@ evidence and grant list limits, `MAX_BROUGHT`).
 pointer, the row. It leaves out the object-store cache, the empty seed
 written at announcement, the cache repair and the adoption of a legacy push,
 and `GitPushPath.qnt` starts from a stamped manifest. Those transitions are
-covered by tests, not by a model. In it, a COMMIT whose acknowledgement is lost has an unknown
-outcome, not a failure: the relay answers 503, and the change may have
-landed.
+covered by tests, not by a model.
+
+In `GitPushPath.qnt`, a COMMIT that returns an error has an unknown outcome,
+not a failure: it may have committed with its acknowledgement lost. The
+relay answers 503 "outcome unknown: the change may have landed; fetch to
+check" for that error alone (`land.rs`, `outcome_unknown`). A lost
+acknowledgement can't be produced in a test, so a unit test pins the source
+instead.
 
 **Metadata resolution is outside the models.** `GitGovernance` starts from a
 resolved repository. Raw NIP-34 reads resolve the repository from the event
@@ -327,5 +335,7 @@ documented as unsupported:
   their committers are not excluded from review
   ([Receipts](#receipts)). A push whose commit walk passes `MAX_BROUGHT`
   attributes every earlier introducer of the repository.
+  <!-- INTEGRATION: if Eva takes Wren's admission limit (Will 4847165989),
+  this becomes: such a push is refused before the land. -->
 - Code-owner and reviewer-group requirements have no input yet. The adapter
   maps them to `Unknown`, which denies.

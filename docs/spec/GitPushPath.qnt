@@ -216,9 +216,10 @@ module buzzgit {
   // PUT lands; `protect` then discards the result and returns 503. With
   // FIX_ATOMIC_EVENT the 30618 is inserted in the same transaction: a failed
   // insert rolls back the CAS and the client is told every ref failed.
-  // The COMMIT itself can succeed in the database while its acknowledgement
-  // is lost (land.rs maps the error to 503): the land happened, and the relay
-  // cannot know it.
+  // The COMMIT itself can return an error, which land.rs answers with 503
+  // "outcome unknown". Either the database made it durable and the
+  // acknowledgement was lost ("lostAck"), or nothing committed ("aborted"):
+  // the relay sees the same error in both cases.
   action commit(p: int): bool = all {
     val pr = push.get(p)
     all {
@@ -228,12 +229,14 @@ module buzzgit {
       nondet leaseLostAfterCas = Set(true, false).oneOf()
       nondet skew = Set(0, 1).oneOf() // per-instance clock offset
       nondet insertFails = Set(true, false).oneOf()
-      nondet ackLost = Set(true, false).oneOf()
+      nondet commitError = Set("none", "lostAck", "aborted").oneOf()
       nondet id = EVENT_IDS.exclude(events.map(e => e.id)).oneOf()
       val okRefs = pr.report.keys().filter(r => pr.report.get(r) == "ok")
       val parentStamp = manifests.get(ptr).stamp
       val stamp = if (FIX_TIMESTAMPS) max(now + skew, parentStamp + 1) else now + skew
-      val rolledBack = FIX_ATOMIC_EVENT and insertFails
+      // Without FIX_ATOMIC_EVENT nothing after the CAS is in one transaction.
+      val commitFailed = FIX_ATOMIC_EVENT and not(insertFails) and commitError != "none"
+      val rolledBack = FIX_ATOMIC_EVENT and (insertFails or commitError == "aborted")
       val failed = pr.targets.mapBy(_ => "fail")
       val unknown = pr.targets.mapBy(_ => if (FIX_UNKNOWN_ACK) "unknown" else "fail")
       all {
@@ -242,18 +245,18 @@ module buzzgit {
           else manifests.put(nextVersion, { refs: pr.ws, stamp: stamp }),
         nextVersion' = if (rolledBack) nextVersion else nextVersion + 1,
         landed' = if (rolledBack) landed else landed.union(okRefs.map(r => (p, r))),
-        events' = if (FIX_ATOMIC_EVENT and not(insertFails))
+        events' = if (FIX_ATOMIC_EVENT and not(rolledBack))
             events.union(Set({ createdAt: eventStamp(stamp), id: id, refs: pr.ws }))
           else events,
         // On lease loss: 503 "community write lease lost"; without
         // FIX_ATOMIC_EVENT no 30618 is emitted.
         push' = push.set(p,
-          if (rolledBack)
+          if (commitFailed)
+            { ...pr, phase: "done", told: unknown }
+          else if (rolledBack)
             { ...pr, phase: "done", told: failed }
           else if (leaseLostAfterCas and not(FIX_LEASE))
             { ...pr, phase: "done", told: failed }
-          else if (FIX_ATOMIC_EVENT and ackLost)
-            { ...pr, phase: "done", told: unknown }
           else if (FIX_ATOMIC_EVENT)
             { ...pr, phase: "done", told: visible(pr) }
           else

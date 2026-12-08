@@ -287,7 +287,7 @@ pub(super) async fn land(
             error!(repo = %change.repo, error = %e, "git land: receipt failed; nothing landed");
             internal()
         })?;
-    tx.commit().await.map_err(unavailable)?;
+    tx.commit().await.map_err(outcome_unknown)?;
     trace.receipts();
     if let (Some(notice), Some(stored)) = (&change.notice, stored) {
         crate::handlers::event::deliver_relay_event(state, notice.tenant, &stored).await;
@@ -855,6 +855,18 @@ fn unavailable(e: buzz_db::DbError) -> Response {
     (StatusCode::SERVICE_UNAVAILABLE, "authorization unavailable").into_response()
 }
 
+/// A COMMIT that returned an error may still have committed: its
+/// acknowledgement can be lost after the database made it durable. The
+/// client is told the outcome is unknown, never that nothing landed.
+fn outcome_unknown(e: buzz_db::DbError) -> Response {
+    error!(error = %e, "git land: COMMIT failed; the change may have landed");
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        "outcome unknown: the change may have landed; fetch to check",
+    )
+        .into_response()
+}
+
 fn internal() -> Response {
     (StatusCode::INTERNAL_SERVER_ERROR, "git backend error").into_response()
 }
@@ -1005,6 +1017,29 @@ mod tests {
         let out = cmd.output().await.expect("spawn git");
         assert!(out.status.success(), "git {args:?}");
         String::from_utf8(out.stdout).unwrap().trim().to_string()
+    }
+
+    /// The land's COMMIT, and only it, answers with the unknown outcome: a
+    /// lost acknowledgement cannot be produced in a test, so the source is
+    /// pinned (docs/spec/GitPushPath.qnt, FIX_UNKNOWN_ACK).
+    #[test]
+    fn only_the_commit_answers_that_the_outcome_is_unknown() {
+        let source = include_str!("land.rs");
+        let code = &source[..source
+            .find("#[cfg(test)]\nmod tests")
+            .expect("tests module")];
+        let commits: Vec<_> = code.match_indices(".commit().await").collect();
+        assert_eq!(commits.len(), 1, "the land has one COMMIT");
+        let rest = &code[commits[0].0..];
+        assert!(
+            rest.starts_with(".commit().await.map_err(outcome_unknown)?;"),
+            "the COMMIT's error is the unknown outcome"
+        );
+        assert_eq!(
+            code.matches("outcome_unknown)").count(),
+            1,
+            "nothing before the COMMIT claims an unknown outcome"
+        );
     }
 
     /// A Git that never answers ends at the deadline, as a no: the update is

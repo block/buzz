@@ -1032,13 +1032,15 @@ what clients observe:
 The module `fixed` is the implementation: the publish decision of §Push step
 3, a landed conditional write kept when the lease lapses after it, events
 stamped with the manifest's `published_at`, and each event committed with the
-land that installs its manifest, so a failed insert lands nothing. The land's
-COMMIT can also succeed in the database while its acknowledgement is lost; the
-relay then answers 503 (`land.rs`, `unavailable`) for a change that may have
-landed. The model lets any COMMIT lose its acknowledgement and treats that
-response as an unknown outcome, which `noFalseFailure` does not count as a
-failure. A client that gets it must fetch to learn what landed. The other modules each restore one
-earlier behavior, so that a counterexample is attributed to one defect.
+land that installs its manifest, so a failed insert lands nothing. The
+land's COMMIT can also return an error, either after the database made it
+durable and the acknowledgement was lost, or with nothing committed. The
+relay cannot tell which, so it answers 503 "outcome unknown" (`land.rs`,
+`outcome_unknown`), a body no earlier failure uses. The model lets any COMMIT
+fail either way and tells the client the outcome is unknown, which
+`noFalseFailure` does not count as a failure. A client that gets it must
+fetch to learn what landed. The other modules each restore one earlier
+behavior, so that a counterexample is attributed to one defect.
 
 | Module | Restores | Result |
 |---|---|---|
@@ -1048,7 +1050,7 @@ earlier behavior, so that a counterexample is attributed to one defect.
 | `leaseBugOnly` | a landed write reported as a failure when the lease lapses | violates `noFalseFailure` |
 | `timestampBugOnly` | events stamped with the emitting instance's clock | violates `refStateMatchesPointer` |
 | `eventLossOnly` | the event inserted after the land, where a failed insert loses it | violates `refStateMatchesPointer` and `noFalseFailure` |
-| `ackLossAsFailureOnly` | a COMMIT whose acknowledgement was lost read as a failure | violates `noFalseFailure` |
+| `ackLossAsFailureOnly` | a failed COMMIT answered as a failure | violates `noFalseFailure` |
 | `current` | all four original behaviors | violates `safety` |
 
 The results were obtained with Quint 0.33.0 in two ways. Random simulation
