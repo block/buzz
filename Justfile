@@ -329,15 +329,12 @@ relay: bootstrap _ensure-migrations
     set -euo pipefail
     export PATH="{{justfile_directory()}}/bin:$PATH"
     _caller_os_url="${BUZZ_OPENSEARCH_URL-}"
-    _caller_os_preview="${BUZZ_OPENSEARCH_PREVIEW-}"
     set -o allexport
     source .env
     set +o allexport
     [[ -n "$_caller_os_url" ]] && export BUZZ_OPENSEARCH_URL="$_caller_os_url"
-    [[ -n "$_caller_os_preview" ]] && export BUZZ_OPENSEARCH_PREVIEW="$_caller_os_preview"
     if [[ -n "{{search}}" ]]; then
         export BUZZ_OPENSEARCH_URL="${BUZZ_OPENSEARCH_URL:-http://localhost:9200}"
-        export BUZZ_OPENSEARCH_PREVIEW="${BUZZ_OPENSEARCH_PREVIEW:-true}"
     fi
     cargo run -p buzz-relay
 
@@ -351,15 +348,12 @@ relay-web: bootstrap _ensure-migrations
     set -euo pipefail
     export PATH="{{justfile_directory()}}/bin:$PATH"
     _caller_os_url="${BUZZ_OPENSEARCH_URL-}"
-    _caller_os_preview="${BUZZ_OPENSEARCH_PREVIEW-}"
     set -o allexport
     source .env
     set +o allexport
     [[ -n "$_caller_os_url" ]] && export BUZZ_OPENSEARCH_URL="$_caller_os_url"
-    [[ -n "$_caller_os_preview" ]] && export BUZZ_OPENSEARCH_PREVIEW="$_caller_os_preview"
     if [[ -n "{{search}}" ]]; then
         export BUZZ_OPENSEARCH_URL="${BUZZ_OPENSEARCH_URL:-http://localhost:9200}"
-        export BUZZ_OPENSEARCH_PREVIEW="${BUZZ_OPENSEARCH_PREVIEW:-true}"
     fi
     [[ -d node_modules ]] || pnpm install
     pnpm -C web build
@@ -414,15 +408,12 @@ relay-release: bootstrap _ensure-migrations
     #!/usr/bin/env bash
     set -euo pipefail
     _caller_os_url="${BUZZ_OPENSEARCH_URL-}"
-    _caller_os_preview="${BUZZ_OPENSEARCH_PREVIEW-}"
     set -o allexport
     source .env
     set +o allexport
     [[ -n "$_caller_os_url" ]] && export BUZZ_OPENSEARCH_URL="$_caller_os_url"
-    [[ -n "$_caller_os_preview" ]] && export BUZZ_OPENSEARCH_PREVIEW="$_caller_os_preview"
     if [[ -n "{{search}}" ]]; then
         export BUZZ_OPENSEARCH_URL="${BUZZ_OPENSEARCH_URL:-http://localhost:9200}"
-        export BUZZ_OPENSEARCH_PREVIEW="${BUZZ_OPENSEARCH_PREVIEW:-true}"
     fi
     cargo run -p buzz-relay --release
 
