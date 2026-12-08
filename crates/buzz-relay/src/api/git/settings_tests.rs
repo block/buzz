@@ -1837,6 +1837,22 @@ mod external_infra {
             parent: &super::super::super::cas_publish::ParentState,
             issuer_until: Option<chrono::DateTime<chrono::Utc>>,
         ) -> super::super::super::land::Verdict {
+            self.land_push_with(pusher, push, parent, issuer_until, true)
+                .await
+                .0
+        }
+
+        /// As `land_push_by`, writing the cache after a land only when
+        /// `cache`, as a land whose post-commit cache write failed does not.
+        /// Returns the verdict and the manifest it landed.
+        async fn land_push_with(
+            &self,
+            pusher: &Keys,
+            push: &super::super::super::hydrate::HydratedRepo,
+            parent: &super::super::super::cas_publish::ParentState,
+            issuer_until: Option<chrono::DateTime<chrono::Utc>>,
+            cache: bool,
+        ) -> (super::super::super::land::Verdict, String) {
             let workspace = super::super::super::cas_publish::snapshot_workspace(push.path())
                 .await
                 .unwrap();
@@ -1906,7 +1922,7 @@ mod external_infra {
             )
             .await
             .unwrap();
-            if verdict == super::super::super::land::Verdict::Landed {
+            if cache && verdict == super::super::super::land::Verdict::Landed {
                 super::super::super::land::write_cache(
                     &self.state.git_store,
                     &self.tenant,
@@ -1917,7 +1933,7 @@ mod external_infra {
                 .await;
             }
             serving_write.finish().await.unwrap();
-            verdict
+            (verdict, prepared.digest().to_owned())
         }
 
         /// Publish `body` for `document` as `signer`, through ingest; the
@@ -6427,6 +6443,414 @@ mod external_infra {
             );
             assert_eq!(row().await.as_deref(), Some(d2.as_str()));
         }
+    }
+
+    // ---- PR 9873 r9 lane A: stranded repositories ----------------------
+
+    /// Hydrate `loaded` as receive-pack does into a fresh scratch dir named
+    /// `dir`, and point `branch` at a new commit on top of `main` (or on
+    /// nothing, for an empty repository).
+    async fn hydrate_with_commit(
+        f: &Fixture,
+        loaded: Option<(
+            super::super::super::store::ETag,
+            String,
+            super::super::super::manifest::Manifest,
+        )>,
+        dir: &str,
+        branch: &str,
+    ) -> (
+        super::super::super::hydrate::HydratedRepo,
+        super::super::super::cas_publish::ParentState,
+    ) {
+        let scratch = f.scratch.path().join(dir);
+        std::fs::create_dir(&scratch).unwrap();
+        let (push, parent) = super::super::super::hydrate::hydrate_loaded_for_write(
+            &f.state.git_store,
+            loaded,
+            super::super::super::hydrate::HydrationOptions {
+                pack_cache: &f.state.git_pack_cache,
+                scratch_dir: &scratch,
+                max_pack_bytes: 1024 * 1024,
+                max_repo_bytes: 2 * 1024 * 1024,
+            },
+        )
+        .await
+        .unwrap();
+        // A commit of its own: one file named for `branch`, on `main` if any.
+        let work = scratch.join("work");
+        std::fs::create_dir(&work).unwrap();
+        std::fs::write(work.join(format!("{branch}.txt")), branch).unwrap();
+        let wt = format!("--work-tree={}", work.display());
+        if parent.parent.refs.contains_key("refs/heads/main") {
+            git(push.path(), &[&wt, "read-tree", "refs/heads/main"]).await;
+        }
+        git(push.path(), &[&wt, "add", "-A"]).await;
+        let tree = git(push.path(), &[&wt, "write-tree"]).await;
+        let mut args = vec![
+            "-c",
+            "user.name=lane-a",
+            "-c",
+            "user.email=lane-a@example.invalid",
+            "commit-tree",
+            tree.trim(),
+            "-m",
+            branch,
+        ];
+        if parent.parent.refs.contains_key("refs/heads/main") {
+            args.extend(["-p", "refs/heads/main"]);
+        }
+        let commit = git(push.path(), &args).await;
+        git(
+            push.path(),
+            &["update-ref", &format!("refs/heads/{branch}"), commit.trim()],
+        )
+        .await;
+        (push, parent)
+    }
+
+    /// The next push as receive-pack makes it: load the committed state
+    /// (`transport.rs:1537`), hydrate it, add `branch`, land. `Err` is the
+    /// status the load refused with.
+    async fn next_push(
+        f: &Fixture,
+        branch: &str,
+    ) -> Result<super::super::super::land::Verdict, StatusCode> {
+        let repo = super::super::super::land::coordinate(&f.owner.public_key().to_hex(), &f.repo);
+        let loaded = super::super::super::land::committed_for_write(&f.state, &f.tenant, &repo)
+            .await
+            .map_err(|r| r.status())?;
+        let (push, parent) =
+            hydrate_with_commit(f, loaded, &format!("next-{branch}"), branch).await;
+        Ok(f.land_push(&push, &parent).await)
+    }
+
+    /// The pointer's version and body.
+    async fn pointer_now(f: &Fixture) -> Option<(String, String)> {
+        let key = super::super::super::manifest::pointer_key(
+            f.tenant.community(),
+            &f.owner.public_key().to_hex(),
+            &f.repo,
+        );
+        f.state
+            .git_store
+            .get_pointer(&key)
+            .await
+            .unwrap()
+            .map(|(etag, body)| (etag.0, String::from_utf8(body.to_vec()).unwrap()))
+    }
+
+    async fn manifest_at(f: &Fixture, digest: &str) -> super::super::super::manifest::Manifest {
+        super::super::super::manifest::Manifest::from_bytes(
+            &f.state
+                .git_store
+                .get(&format!("manifests/{digest}"))
+                .await
+                .unwrap(),
+        )
+        .unwrap()
+    }
+
+    async fn row(f: &Fixture) -> Option<String> {
+        f.state
+            .db
+            .git_repo_manifest(
+                f.tenant.community(),
+                &super::super::super::land::coordinate(&f.owner.public_key().to_hex(), &f.repo),
+            )
+            .await
+            .unwrap()
+    }
+
+    /// Point `f` at a fresh repository `f.owner` announces in `f.channel`,
+    /// stored as ingest stores it (the reservation commits, no pointer yet).
+    fn announce_fresh(f: &mut Fixture, at: nostr::Timestamp) -> nostr::Event {
+        f.repo = format!("repo-{}", uuid::Uuid::new_v4().simple());
+        announcement_of(f, at)
+    }
+
+    fn announcement_of(f: &Fixture, at: nostr::Timestamp) -> nostr::Event {
+        EventBuilder::new(Kind::Custom(30617), "")
+            .tags([
+                Tag::parse(["d", &f.repo]).unwrap(),
+                Tag::parse(["buzz-channel", &f.channel.to_string()]).unwrap(),
+            ])
+            .custom_created_at(at)
+            .sign_with_keys(&f.owner)
+            .unwrap()
+    }
+
+    async fn store_announcement(f: &Fixture, event: &nostr::Event) -> buzz_db::git_repo::Announced {
+        f.state
+            .db
+            .store_git_repo_announcement(
+                f.tenant.community(),
+                event,
+                &f.repo,
+                Some(f.channel),
+                10,
+                crate::handlers::side_effects::initial_ref_state(
+                    &f.state,
+                    &f.tenant,
+                    &event.pubkey,
+                    &f.repo,
+                ),
+            )
+            .await
+            .unwrap()
+    }
+
+    /// What the owner sees after the race: the next push, the default-branch
+    /// GET, and the default-branch set.
+    async fn writable(
+        f: &Fixture,
+    ) -> (
+        Result<super::super::super::land::Verdict, StatusCode>,
+        StatusCode,
+        StatusCode,
+    ) {
+        let get = f.call(&f.owner, None, None).await.0;
+        let digest = row(f).await.unwrap_or_default();
+        let set = f
+            .call(
+                &f.owner,
+                Some(json!({"branch": "main", "expected_manifest": digest})),
+                None,
+            )
+            .await
+            .0;
+        let push = next_push(f, "after").await;
+        (push, get, set)
+    }
+
+    /// 1. A first push loads the committed state while its announcement is
+    /// between commit and pointer seed: no cache, no row manifest. It lands
+    /// M1 (parent `None`); then the seed's create-only PUT beats the land's
+    /// cache write. The repository must stay writable.
+    /// (Wes 4846921596, Will 4847165964.)
+    #[tokio::test]
+    #[ignore = "requires isolated Postgres, Redis and MinIO"]
+    async fn r9_seed_wins_after_a_fresh_push() {
+        use super::super::super::land::{committed_for_write, coordinate, write_cache, Verdict};
+        let mut f = Fixture::new().await;
+        let event = announce_fresh(&mut f, nostr::Timestamp::now());
+        let announced = store_announcement(&f, &event).await;
+        assert!(announced.inserted && announced.reserved);
+        let gate = Arc::new(crate::handlers::side_effects::GitRepoAnnouncementGate::default());
+        let seeding = {
+            let (state, tenant, gate) = (f.state.clone(), f.tenant.clone(), gate.clone());
+            tokio::spawn(async move {
+                crate::handlers::side_effects::seed_repo_announcement(
+                    &tenant,
+                    &event,
+                    &state,
+                    (&announced).into(),
+                    &crate::handlers::side_effects::GitRepoAnnouncementHooks {
+                        post_lease_gate: Some(gate),
+                    },
+                )
+                .await
+            })
+        };
+        gate.reached.notified().await;
+        let repo = coordinate(&f.owner.public_key().to_hex(), &f.repo);
+        let loaded = committed_for_write(&f.state, &f.tenant, &repo)
+            .await
+            .unwrap();
+        assert!(loaded.is_none(), "no cache and no row manifest yet");
+        let (push, parent) = hydrate_with_commit(&f, loaded, "first", "main").await;
+        let (verdict, m1) = f
+            .land_push_with(&f.owner, &push, &parent, None, false)
+            .await;
+        assert_eq!(verdict, Verdict::Landed);
+        assert_eq!(manifest_at(&f, &m1).await.parent, None);
+        // The seed wins the pointer, then the land's cache write loses.
+        gate.resume.notify_one();
+        seeding.await.unwrap().unwrap();
+        write_cache(&f.state.git_store, &f.tenant, &repo, None, &m1).await;
+        let (_, cached) = pointer_now(&f).await.expect("the seed wrote the pointer");
+        let seed = manifest_at(&f, &cached).await;
+        assert!(
+            cached != m1 && seed.parent.is_none() && seed.refs.is_empty(),
+            "the regime: cache is the empty seed, row is M1"
+        );
+        assert_eq!(row(&f).await.as_deref(), Some(m1.as_str()));
+        assert_eq!(
+            writable(&f).await,
+            (Ok(Verdict::Landed), StatusCode::OK, StatusCode::OK),
+            "(next push, default-branch GET, default-branch set) after the seed won"
+        );
+    }
+
+    /// 2. A first land commits row M1 but its cache write fails, so no
+    /// pointer exists. A same-owner re-announce then seeds the empty pointer
+    /// E through `ensure_manifest_pointer`. The next push must land.
+    /// (Wes 4846921596, second paragraph.)
+    #[tokio::test]
+    #[ignore = "requires isolated Postgres, Redis and MinIO"]
+    async fn r9_reannounce_after_a_lost_cache_write() {
+        use super::super::super::land::Verdict;
+        let mut f = Fixture::new().await;
+        let now = nostr::Timestamp::now().as_secs();
+        let first = announce_fresh(&mut f, nostr::Timestamp::from(now - 10));
+        // Reserved with no pointer, as when the announcement's seed has not run.
+        let announced = store_announcement(&f, &first).await;
+        assert!(announced.reserved);
+        assert_eq!(pointer_now(&f).await, None);
+        let (push, parent) = hydrate_with_commit(&f, None, "first", "main").await;
+        let (verdict, m1) = f
+            .land_push_with(&f.owner, &push, &parent, None, false)
+            .await;
+        assert_eq!(verdict, Verdict::Landed);
+        assert_eq!(row(&f).await.as_deref(), Some(m1.as_str()));
+        assert_eq!(pointer_now(&f).await, None, "the cache write was lost");
+        // Same-owner re-announce: AlreadyOwned, so ensure_manifest_pointer.
+        let again = announcement_of(&f, nostr::Timestamp::from(now));
+        let reannounced = store_announcement(&f, &again).await;
+        assert!(!reannounced.reserved);
+        crate::handlers::side_effects::seed_repo_announcement(
+            &f.tenant,
+            &again,
+            &f.state,
+            (&reannounced).into(),
+            &Default::default(),
+        )
+        .await
+        .unwrap();
+        let (_, cached) = pointer_now(&f).await.expect("the re-announce seeded");
+        assert!(cached != m1 && manifest_at(&f, &cached).await.refs.is_empty());
+        assert_eq!(
+            next_push(&f, "after").await,
+            Ok(Verdict::Landed),
+            "the next push after the re-announce seeded E over row M1"
+        );
+    }
+
+    /// 3. A relay that predates the land pushes twice (M2 on M1, M3 on M2)
+    /// by the pointer alone while the row is at M1 and the repository is
+    /// ungoverned. Reads must serve M3 and a push must land on it.
+    /// (Will 4847165983.)
+    #[tokio::test]
+    #[ignore = "requires isolated Postgres, Redis and MinIO"]
+    async fn r9_legacy_push_two_hops() {
+        use super::super::super::land::{committed_for_read, coordinate, Verdict};
+        let f = Fixture::new().await;
+        let repo = coordinate(&f.owner.public_key().to_hex(), &f.repo);
+        let m1 = f.snapshot().await.digest;
+        assert_eq!(row(&f).await.as_deref(), Some(m1.as_str()));
+        let (_, m2) = legacy_publish(&f, "legacy-two").await;
+        let (m3_manifest, m3) = legacy_publish(&f, "legacy-three").await;
+        assert_eq!(
+            manifest_at(&f, &m2).await.parent.as_deref(),
+            Some(m1.as_str())
+        );
+        assert_eq!(m3_manifest.parent.as_deref(), Some(m2.as_str()));
+        assert_eq!(row(&f).await.as_deref(), Some(m1.as_str()));
+        let read = committed_for_read(&f.state, &f.tenant, &repo)
+            .await
+            .map(|served| served.map(|(digest, _)| digest))
+            .map_err(|r| r.status());
+        let push = next_push(&f, "after").await;
+        let landed_on = manifest_at(&f, &row(&f).await.unwrap()).await.parent;
+        assert_eq!(
+            (read, push, landed_on),
+            (Ok(Some(m3.clone())), Ok(Verdict::Landed), Some(m3.clone())),
+            "(read serves, next push, landed on) with M1 <- M2 <- M3 legacy on the pointer"
+        );
+    }
+
+    /// 4. With the row one land ahead of the cache, neither door that holds
+    /// no serving lease writes the pointer: the default-branch GET
+    /// (`settings.rs:88`) and receive-pack before it takes its lease
+    /// (`transport.rs:1537` vs `:2324`, driven by a request with no
+    /// commands, which never takes one). (Wes 4846921690.)
+    #[tokio::test]
+    #[ignore = "requires isolated Postgres, Redis and MinIO"]
+    async fn r9_no_pointer_write_outside_a_lease() {
+        use super::super::super::store::{CasOutcome, Precond};
+        let f = Fixture::new().await;
+        let owner = f.owner.public_key().to_hex();
+        let pointer =
+            super::super::super::manifest::pointer_key(f.tenant.community(), &owner, &f.repo);
+        let a = f.snapshot().await;
+        assert_eq!(f.set(&f.owner, "main", None).await.0, StatusCode::OK);
+        let row_b = row(&f).await.unwrap();
+        assert_ne!(a.digest, row_b);
+        let rewind = || async {
+            let (etag, _) = f
+                .state
+                .git_store
+                .get_pointer(&pointer)
+                .await
+                .unwrap()
+                .unwrap();
+            let won = f
+                .state
+                .git_store
+                .put_pointer(&pointer, a.digest.as_bytes(), Precond::IfMatch(etag))
+                .await
+                .unwrap();
+            assert!(matches!(won, CasOutcome::Won(_)));
+            pointer_now(&f).await
+        };
+        // The default-branch GET.
+        let behind = rewind().await;
+        let get = f.call(&f.owner, None, None).await.0;
+        let after_get = pointer_now(&f).await;
+        // receive-pack with no commands: authorized, loads, hydrates,
+        // runs receive-pack, changes no ref, never takes its lease.
+        let behind_rp = rewind().await;
+        let repo_url = format!("http://{}/git/{owner}/{}", f.tenant.host(), f.repo);
+        let request = Request::builder()
+            .method("POST")
+            .uri(format!("/git/{owner}/{}/git-receive-pack", f.repo))
+            .header("host", f.tenant.host())
+            .header("authorization", token(&f.owner, "GET", &repo_url, None))
+            .header("content-type", "application/x-git-receive-pack-request")
+            .body(Body::from("0000"))
+            .unwrap();
+        let rp = super::super::super::transport::git_router(f.state.clone())
+            .oneshot(request)
+            .await
+            .unwrap()
+            .status();
+        let after_rp = pointer_now(&f).await;
+        assert_eq!(
+            (get, after_get == behind, rp, after_rp == behind_rp),
+            (StatusCode::OK, true, StatusCode::OK, true),
+            "(GET status, GET left the pointer, receive-pack status, receive-pack left the pointer)"
+        );
+    }
+
+    /// 5. Two lands in a row lose their cache writes: the row is at M2
+    /// (parent M1, parent M0) and the cache still at M0. A push must land.
+    #[tokio::test]
+    #[ignore = "requires isolated Postgres, Redis and MinIO"]
+    async fn r9_two_lost_cache_writes_in_a_row() {
+        use super::super::super::land::Verdict;
+        let f = Fixture::new().await;
+        let m0 = f.snapshot().await;
+        let cache = pointer_now(&f).await;
+        let mut loaded = Some((m0.etag.clone(), m0.digest.clone(), m0.manifest.clone()));
+        let mut chain = vec![m0.digest.clone()];
+        for branch in ["lost-one", "lost-two"] {
+            let (push, parent) = hydrate_with_commit(&f, loaded.take(), branch, branch).await;
+            let (verdict, digest) = f
+                .land_push_with(&f.owner, &push, &parent, None, false)
+                .await;
+            assert_eq!(verdict, Verdict::Landed, "{branch}");
+            let manifest = manifest_at(&f, &digest).await;
+            assert_eq!(manifest.parent.as_ref(), chain.last());
+            loaded = Some((m0.etag.clone(), digest.clone(), manifest));
+            chain.push(digest);
+        }
+        assert_eq!(row(&f).await.as_ref(), chain.last(), "row at M2");
+        assert_eq!(pointer_now(&f).await, cache, "cache still at M0");
+        assert_eq!(
+            next_push(&f, "after").await,
+            Ok(Verdict::Landed),
+            "the next push with the row two lands ahead of the cache"
+        );
     }
 
     /// The land's last refusal in the fixture repo: its reasons.
