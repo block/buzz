@@ -384,11 +384,11 @@ Start the relay with local OpenSearch in one command (auto-starts the
 `BUZZ_OPENSEARCH_URL=http://localhost:9200` and `BUZZ_OPENSEARCH_PREVIEW=true`):
 
 ```sh
-just search=1 relay           # or `just search=1 dev` with the desktop app
+just search=1 relay
 ```
 
 Or uncomment `BUZZ_OPENSEARCH_URL=http://localhost:9200` and
-`BUZZ_OPENSEARCH_PREVIEW=true` in `.env` — `just relay` and `just dev` will
+`BUZZ_OPENSEARCH_PREVIEW=true` in `.env` — `just relay` will
 then start `buzz-opensearch` automatically.
 
 Inspect the index or run the full Postgres + OpenSearch search test suite:

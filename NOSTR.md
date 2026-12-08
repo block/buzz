@@ -396,6 +396,8 @@ A relay that creates groups advertises `buzz-groups` in NIP-11
 yet`. A client offers groups, creating, listing and managing them, only on a
 relay that advertises `buzz-groups`.
 
+The CLI manages groups with `buzz groups create|list|get|update|add|remove`.
+
 ### Group Discovery
 
 The relay emits NIP-29 group state events when channels are created, updated, or membership changes.
