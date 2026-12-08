@@ -79,6 +79,12 @@ const NEW_INDEX_SETTLE: Duration = Duration::from_secs(30);
 /// queued until an operator replaces the index.
 pub const UNAVAILABLE_GAUGE: &str = "buzz_search_index_unavailable";
 
+/// Gauge the indexer lease holder sets each pass to the count of unparked
+/// `search_outbox` rows tagged for the `building` generation (`0` when no
+/// build is running). Surfaces backlog accumulating while a `building`
+/// generation is skipped (settling, backing off, or broken).
+pub const BUILDING_OUTBOX_DEPTH_GAUGE: &str = "buzz_search_building_outbox_depth";
+
 /// Longest wait after repeated failures.
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
 
@@ -341,12 +347,24 @@ impl Indexer {
     /// or the outbox is full.
     ///
     /// Call it only on the lease holder, as [`Indexer::run`] does, so a
-    /// fleet queues each stored event once. Fills the recorded active
-    /// generation (adopting the index from before generations if none is
-    /// recorded).
+    /// fleet queues each stored event once. Fills the recorded `building`
+    /// generation if one exists, otherwise the `active` generation (adopting
+    /// the index from before generations if none is recorded).
     pub async fn backfill(&self) -> Result<u64, IndexerError> {
-        let target = self.tool_active_target().await?;
-        self.backfill_into(target.generation.generation).await
+        let targets = self.tool_targets().await?;
+        let generation = targets
+            .iter()
+            .find(|t| t.generation.state == IndexState::Building)
+            .or_else(|| {
+                targets
+                    .iter()
+                    .find(|t| t.generation.state == IndexState::Active)
+            })
+            .map(|t| t.generation.generation)
+            .ok_or_else(|| {
+                SearchError::Engine("no writable search index generation is recorded".into())
+            })?;
+        self.backfill_into(generation).await
     }
 
     async fn backfill_into(&self, generation: i64) -> Result<u64, IndexerError> {
@@ -1081,6 +1099,7 @@ impl Indexer {
     fn clear_lease_gauges(&self) {
         self.clear_published_parked();
         metrics::gauge!(UNAVAILABLE_GAUGE).set(0.0);
+        metrics::gauge!(BUILDING_OUTBOX_DEPTH_GAUGE).set(0.0);
     }
 
     /// Reset previously published `buzz_search_outbox_parked` gauges to 0 when
@@ -1098,16 +1117,21 @@ impl Indexer {
     }
 
     /// Set `buzz_search_backfill_remaining_communities` from the stored
-    /// progress of the active generation (every community when none is
-    /// recorded): on taking the lease, after clearing progress, and after
-    /// every backfill.
+    /// progress of the `building` generation while one exists, otherwise the
+    /// `active` generation (every community when none is recorded): on taking
+    /// the lease, after clearing progress, and after every backfill.
     async fn publish_backfill_progress(&self) {
-        let remaining = match self.db.search_index_store().active().await {
+        let remaining = match self.db.search_index_store().writable().await {
             // Generation numbers start at 1, so no progress counts for 0.
-            Ok(active) => {
+            Ok(writable) => {
+                let target_generation = writable
+                    .iter()
+                    .find(|g| g.state == IndexState::Building)
+                    .or_else(|| writable.iter().find(|g| g.state == IndexState::Active))
+                    .map_or(0, |g| g.generation);
                 self.db
                     .search_outbox_store()
-                    .backfill_remaining(active.map_or(0, |active| active.generation))
+                    .backfill_remaining(target_generation)
                     .await
             }
             Err(error) => Err(error),
@@ -1120,17 +1144,26 @@ impl Indexer {
         }
     }
 
-    /// The recorded active generation, adopting the index from before
-    /// generations if none is recorded, for [`Indexer::backfill`].
-    /// Never creates an index or waits.
-    async fn tool_active_target(&self) -> Result<Target, IndexerError> {
-        let generation = match self.db.search_index_store().active().await? {
-            Some(generation) => generation,
-            None => self.adopt().await?.ok_or_else(|| {
-                SearchError::Engine("no search index is recorded or found to adopt".into())
-            })?,
+    /// Set [`BUILDING_OUTBOX_DEPTH_GAUGE`] from the count of unparked outbox
+    /// rows tagged for the `building` generation, or `0` when no build exists.
+    async fn publish_building_outbox_depth(&self) {
+        let depth = match self.db.search_index_store().writable().await {
+            Ok(writable) => {
+                if let Some(building) = writable.iter().find(|g| g.state == IndexState::Building) {
+                    self.db
+                        .search_outbox_store()
+                        .generation_queued_count(building.generation)
+                        .await
+                } else {
+                    Ok(0)
+                }
+            }
+            Err(error) => Err(error),
         };
-        self.tool_checked_target(generation).await
+        match depth {
+            Ok(depth) => metrics::gauge!(BUILDING_OUTBOX_DEPTH_GAUGE).set(depth as f64),
+            Err(error) => warn!(%error, "could not read building search outbox depth"),
+        }
     }
 
     /// Every recorded writable generation (`active` and `building`), adopting
@@ -1437,11 +1470,30 @@ impl Indexer {
         }
 
         if generation.created_age.is_none() {
-            // The index exists now: its settle time starts here.
-            self.db
+            // The index exists now: its settle time starts here. If the
+            // generation is no longer writable (e.g. `abort` retired it while
+            // we were creating the index), delete the orphan index and skip it.
+            let still_writable = self
+                .db
                 .search_index_store()
                 .mark_created(generation.generation)
                 .await?;
+            if !still_writable {
+                warn!(
+                    index = %generation.index_name,
+                    generation = generation.generation,
+                    "search index generation is no longer writable after index creation; deleting orphan index"
+                );
+                if let Err(err) = self.index.at(&generation).delete().await {
+                    warn!(
+                        index = %generation.index_name,
+                        generation = generation.generation,
+                        error = %err,
+                        "failed to delete orphan search index"
+                    );
+                }
+                return Ok(Ok(None));
+            }
             generation.created_age = Some(Duration::ZERO);
         }
 
@@ -1503,13 +1555,23 @@ impl Indexer {
             .ok_or_else(|| {
                 SearchError::Engine("no active search index generation prepared".into())
             })?;
-        let backfilled = self.backfill_into(active_generation).await?;
+        // Backfill the settled `building` generation when present; otherwise
+        // `active`. If a `building` generation exists in Postgres but is still
+        // settling (omitted from `targets`), `search_backfill::step`'s
+        // transaction fence sees `building != active` and does nothing.
+        let backfill_generation = targets
+            .iter()
+            .find(|t| t.generation.state == IndexState::Building)
+            .map(|t| t.generation.generation)
+            .unwrap_or(active_generation);
+        let backfilled = self.backfill_into(backfill_generation).await?;
         let drained = self
             .drain_with_lease(Some(lease), &targets, building_backoff)
             .await;
         if lease.is_lost() {
             return Ok(PassOutcome::LeaseLost);
         }
+        self.publish_building_outbox_depth().await;
         if matches!(drained, Err(IndexerError::Throttled)) {
             return Err(IndexerError::Throttled);
         }
@@ -1598,6 +1660,7 @@ impl Indexer {
                         parked_recovering = false;
                         failures = 0;
                         self.publish_backfill_progress().await;
+                        self.publish_building_outbox_depth().await;
                         self.publish_parked_counts().await;
                     }
                     Ok(None) => failures = 0,

@@ -4228,3 +4228,803 @@ async fn mixed_whole_request_400_and_503_isolates_building_from_active() {
     idx2.delete().await.expect("delete gen 2");
     proxy_task.abort();
 }
+
+/// Helper: bootstrap a clean active generation 1 with a completed backfill,
+/// returning `(base, gen1, indexer)`.
+async fn bootstrap_bluegreen_active(
+    db: &Db,
+) -> (SearchIndex, buzz_db::search_index::IndexGeneration, Indexer) {
+    sqlx::query("DELETE FROM search_index_generations")
+        .execute(db.pool())
+        .await
+        .expect("clear generations");
+    sqlx::query("DELETE FROM search_backfill")
+        .execute(db.pool())
+        .await
+        .expect("clear backfill");
+    sqlx::query("DELETE FROM search_outbox")
+        .execute(db.pool())
+        .await
+        .expect("clear outbox");
+
+    let base = SearchIndex::new(&OpenSearchConfig {
+        url: opensearch_url(),
+        basic_auth: None,
+        aws_sigv4: None,
+        index_prefix: format!("test-{}-", Uuid::new_v4().simple()),
+    })
+    .expect("OpenSearch client");
+    let names1 = base.generation_names(1);
+    let gen1 = db
+        .search_index_store()
+        .register_first(names1, MAPPING_VERSION as i32, false)
+        .await
+        .expect("register gen 1");
+    let idx1 = base.at(&gen1);
+    idx1.ensure().await.expect("create gen 1 index");
+    db.search_index_store()
+        .mark_created(1)
+        .await
+        .expect("mark gen 1 created");
+
+    let indexer = Indexer::new(db.clone(), base.clone()).with_new_index_settle(Duration::ZERO);
+    // Complete backfill & drain for gen 1 across all active communities.
+    while db
+        .search_outbox_store()
+        .backfill_remaining(1)
+        .await
+        .expect("remaining")
+        > 0
+    {
+        indexer.backfill().await.expect("backfill gen 1");
+        indexer.drain().await.expect("drain gen 1");
+    }
+    (base, gen1, indexer)
+}
+
+/// Full zero-downtime blue/green lifecycle:
+/// - `start` refuses while active backfill is incomplete, then succeeds once complete.
+/// - `start` refuses a second time and `replace` refuses while building exists.
+/// - Live searches on `active` succeed with zero errors throughout the build.
+/// - Live inserts, edits, and deletes during the build reach BOTH `active` and `building`.
+/// - `promote` atomically switches `active -> retiring`, `building -> active` with `promoted_at`.
+/// - `SearchService` switches reads to the promoted generation within `CACHE_AGE` (5s).
+/// - `retire` refuses during the 65s drain window, then succeeds once the window has elapsed.
+#[tokio::test]
+#[ignore = "requires Postgres and OpenSearch"]
+async fn bluegreen_start_live_dual_write_promote_and_retire_drain_window() {
+    let db = sync_db().await;
+    let community = search_suite::mk_community(db.pool(), "bluegreen-lifecycle.example").await;
+    let keys = Keys::generate();
+    let ch = channel(&db, community, &keys).await;
+
+    // Seed initial messages before gen 1 is created.
+    let pre1 = channel_message(&keys, ch, 9, "bluegreenpreexisting alpha", &[], -30);
+    let pre2 = channel_message(&keys, ch, 9, "bluegreenpreexisting beta", &[], -20);
+    db.insert_event(Scope::Channel(community, ch), &pre1)
+        .await
+        .expect("insert pre1");
+    db.insert_event(Scope::Channel(community, ch), &pre2)
+        .await
+        .expect("insert pre2");
+
+    let (base, gen1, indexer) = bootstrap_bluegreen_active(&db).await;
+    let idx1 = base.at(&gen1);
+    idx1.refresh().await.expect("refresh gen 1");
+
+    // Verify `start` refuses if active's backfill is incomplete.
+    sqlx::query("DELETE FROM search_backfill WHERE community_id = $1")
+        .bind(community.as_uuid())
+        .execute(db.pool())
+        .await
+        .expect("clear community backfill");
+    let err = generations::start(&db, &base)
+        .await
+        .expect_err("start must refuse when active backfill is incomplete");
+    assert!(matches!(err, GenerationError::Refused(_)));
+
+    // Restore gen 1 backfill to complete.
+    indexer.backfill().await.expect("backfill gen 1");
+    indexer.drain().await.expect("drain gen 1");
+    assert_eq!(
+        db.search_outbox_store()
+            .backfill_remaining(1)
+            .await
+            .expect("remaining"),
+        0
+    );
+
+    // Start blue/green rebuild -> gen 2 `building`.
+    let gen2 = generations::start(&db, &base)
+        .await
+        .expect("start building gen 2");
+    assert_eq!(gen2.generation, 2);
+    assert_eq!(gen2.state, buzz_db::search_index::IndexState::Building);
+
+    // Second `start` and `replace` while building exists both refuse.
+    assert!(matches!(
+        generations::start(&db, &base).await,
+        Err(GenerationError::Refused(_))
+    ));
+    assert!(matches!(
+        generations::replace(&db, &base, 1).await,
+        Err(GenerationError::Refused(_))
+    ));
+
+    // Create a SearchService using the recorded active generation (gen 1).
+    let svc = SearchService::with_opensearch_switch(
+        buzz_db::SearchStore::from_pool(db.pool().clone()),
+        base.clone(),
+        std::sync::Arc::new(BackendFlag(2)),
+    )
+    .with_index_registry(db.search_index_store());
+    assert_eq!(
+        find(&svc, community, "bluegreenpreexisting").await.len(),
+        2,
+        "active gen 1 keeps serving searches while gen 2 is building"
+    );
+
+    // Run the indexer task so it creates gen 2, backfills it, and dual-writes live events.
+    let task = tokio::spawn(indexer.clone().run());
+
+    // Wait for gen 2 to be created and backfilled.
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let g2 = db.search_index_store().get(2).await.expect("get gen 2");
+            let rem = db
+                .search_outbox_store()
+                .backfill_remaining(2)
+                .await
+                .expect("remaining");
+            let ready = db
+                .search_outbox_store()
+                .promote_readiness(2)
+                .await
+                .expect("readiness");
+            if g2.is_some_and(|g| g.created_age.is_some()) && rem == 0 && ready.building_queued == 0
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("indexer created and backfilled gen 2");
+
+    // Live insert, edit, and delete during the build.
+    let live_insert = channel_message(&keys, ch, 9, "liveinsertduringbuild", &[], -5);
+    let live_to_edit = channel_message(&keys, ch, 9, "beforeeditduringbuild", &[], -4);
+    let live_to_delete = channel_message(&keys, ch, 9, "livedeleteduringbuild", &[], -3);
+    for ev in [&live_insert, &live_to_edit, &live_to_delete] {
+        db.insert_event(Scope::Channel(community, ch), ev)
+            .await
+            .expect("insert live event");
+    }
+    // Edit `live_to_edit` via kind 40003.
+    let target = live_to_edit.id.to_hex();
+    let edit_ev = channel_message(
+        &keys,
+        ch,
+        40003,
+        "aftereditduringbuild",
+        &[&["e", &target]],
+        -2,
+    );
+    db.insert_event(Scope::Channel(community, ch), &edit_ev)
+        .await
+        .expect("apply live edit");
+    // Delete `live_to_delete`.
+    delete(&db, community, &keys, ch, &live_to_delete).await;
+
+    // Wait for outbox to drain to both gen 1 and gen 2.
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let depth = search_outbox::depth(db.pool()).await.expect("depth");
+            if depth == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("live insert/edit/delete drained to both generations");
+    task.abort();
+
+    // Verify BOTH gen 1 and gen 2 have the exact same state for pre-existing,
+    // live insert, live edit (new text, not old), and live delete (absent).
+    let idx2 = base.at(&gen2);
+    idx1.refresh().await.expect("refresh gen 1");
+    idx2.refresh().await.expect("refresh gen 2");
+    for (label, idx) in [("gen 1 (active)", &idx1), ("gen 2 (building)", &idx2)] {
+        let s = SearchService::with_opensearch(
+            buzz_db::SearchStore::from_pool(db.pool().clone()),
+            idx.clone(),
+        );
+        assert_eq!(
+            find(&s, community, "bluegreenpreexisting").await.len(),
+            2,
+            "{label}: pre-existing docs"
+        );
+        assert_eq!(
+            find(&s, community, "liveinsertduringbuild").await,
+            vec![*live_insert.id.as_bytes()],
+            "{label}: live insert"
+        );
+        assert_eq!(
+            find(&s, community, "aftereditduringbuild").await,
+            vec![*live_to_edit.id.as_bytes()],
+            "{label}: live edit new text"
+        );
+        assert_eq!(
+            find(&s, community, "beforeeditduringbuild").await,
+            Vec::<[u8; 32]>::new(),
+            "{label}: live edit old text gone"
+        );
+        assert_eq!(
+            find(&s, community, "livedeleteduringbuild").await,
+            Vec::<[u8; 32]>::new(),
+            "{label}: live delete absent"
+        );
+    }
+
+    // Promote gen 2 with all guards enabled.
+    let report = generations::promote(&db, &base, 2, generations::PromoteOptions::default())
+        .await
+        .expect("promote gen 2");
+    assert_eq!(report.demoted, 1);
+    assert_eq!(report.active.generation, 2);
+    assert_eq!(
+        report.active.state,
+        buzz_db::search_index::IndexState::Active
+    );
+    assert!(report.active.promoted_age.is_some());
+    let parity = report.parity.expect("parity counts");
+    assert_eq!(parity.active_docs, parity.building_docs);
+    assert!(parity.building_docs >= 4);
+
+    // Verify SearchService converges to gen 2 within CACHE_AGE (5s) with no failed searches.
+    // Delete a sentinel only from gen 1? No — insert a doc directly into gen 2?
+    // Even simpler: live write after promote goes only to gen 2 (gen 1 is retiring),
+    // and SearchService finds it once its 5s cache refreshes.
+    let post_promote = message_at(&keys, "postpromotesentinel", 0);
+    db.insert_event(Scope::Home(community), &post_promote)
+        .await
+        .expect("insert post_promote");
+    indexer.drain().await.expect("drain post_promote");
+    idx2.refresh().await.expect("refresh gen 2");
+
+    tokio::time::timeout(Duration::from_secs(7), async {
+        loop {
+            let hits = find(&svc, community, "postpromotesentinel").await;
+            if hits == vec![*post_promote.id.as_bytes()] {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .expect("SearchService switched reads to promoted gen 2 within CACHE_AGE");
+
+    // `retire` must refuse gen 1 immediately because the 65s drain window has not elapsed.
+    let err = generations::retire(&db, &base, 1)
+        .await
+        .expect_err("retire must refuse before 65s drain window");
+    assert!(
+        matches!(&err, GenerationError::Refused(msg) if msg.contains("drain window")),
+        "expected drain window refusal, got: {err}"
+    );
+    assert!(
+        raw_exists(idx1.index_name()).await,
+        "refused retire must not delete gen 1"
+    );
+
+    // Backdate gen 2's promoted_at past the 65s drain window on the Postgres clock,
+    // then confirm `retire` deletes gen 1 and marks it retired.
+    sqlx::query(
+        "UPDATE search_index_generations SET promoted_at = now() - interval '66 seconds' \
+         WHERE generation = 2",
+    )
+    .execute(db.pool())
+    .await
+    .expect("backdate promoted_at");
+
+    assert_eq!(
+        generations::retire(&db, &base, 1)
+            .await
+            .expect("retire after drain window"),
+        Retired::Now
+    );
+    assert!(!raw_exists(idx1.index_name()).await);
+    assert_eq!(
+        db.search_index_store()
+            .get(1)
+            .await
+            .expect("get gen 1")
+            .expect("row")
+            .state,
+        buzz_db::search_index::IndexState::Retired
+    );
+
+    idx2.delete().await.expect("cleanup gen 2");
+}
+
+/// `abort` deletes the building index, marks it retired, restores
+/// `search_backfill` to `active` as complete so `active` is NOT re-backfilled,
+/// and leaves `active` untouched.
+#[tokio::test]
+#[ignore = "requires Postgres and OpenSearch"]
+async fn bluegreen_abort_deletes_building_without_rebackfilling_active() {
+    let db = sync_db().await;
+    let community = search_suite::mk_community(db.pool(), "bluegreen-abort.example").await;
+    let keys = Keys::generate();
+    let msg = message_at(&keys, "abortkeepsactiveintact", -20);
+    db.insert_event(Scope::Home(community), &msg)
+        .await
+        .expect("insert msg");
+
+    let (base, gen1, indexer) = bootstrap_bluegreen_active(&db).await;
+    let idx1 = base.at(&gen1);
+    idx1.refresh().await.expect("refresh gen 1");
+
+    let gen2 = generations::start(&db, &base).await.expect("start gen 2");
+    let idx2 = base.at(&gen2);
+    idx2.ensure().await.expect("create gen 2");
+    db.search_index_store()
+        .mark_created(2)
+        .await
+        .expect("mark gen 2 created");
+
+    // Backfill gen 2 (leaving search_backfill pointing at gen 2 and outbox
+    // rows tagged with gen 2).
+    let queued = indexer.backfill().await.expect("backfill gen 2");
+    assert!(queued >= 1);
+
+    // Abort gen 2 without draining its tagged outbox rows first.
+    let active = generations::abort(&db, &base, 2)
+        .await
+        .expect("abort gen 2");
+    assert_eq!(active, 1);
+    assert!(!raw_exists(idx2.index_name()).await);
+    assert_eq!(
+        db.search_index_store()
+            .get(2)
+            .await
+            .expect("get gen 2")
+            .expect("row")
+            .state,
+        buzz_db::search_index::IndexState::Retired
+    );
+
+    // `active` backfill must still be complete (0 remaining) and running
+    // `indexer.backfill()` must queue 0 rows.
+    assert_eq!(
+        db.search_outbox_store()
+            .backfill_remaining(1)
+            .await
+            .expect("remaining gen 1"),
+        0
+    );
+    assert_eq!(
+        indexer.backfill().await.expect("backfill after abort"),
+        0,
+        "abort must not trigger a re-backfill of active"
+    );
+
+    // Draining drops the leftover gen-2-tagged outbox rows cleanly without
+    // writing to gen 1 or failing.
+    indexer
+        .drain()
+        .await
+        .expect("drain drops retired gen 2 rows");
+    assert_eq!(search_outbox::depth(db.pool()).await.expect("depth"), 0);
+
+    // Active gen 1 still serves the original message.
+    let svc = SearchService::with_opensearch(
+        buzz_db::SearchStore::from_pool(db.pool().clone()),
+        idx1.clone(),
+    );
+    assert_eq!(
+        find(&svc, community, "abortkeepsactiveintact").await,
+        vec![*msg.id.as_bytes()]
+    );
+
+    idx1.delete().await.expect("cleanup gen 1");
+}
+
+/// Every `promote` guard refuses when violated and honors its explicit
+/// override; parked `NULL` rows from before `start` do not block; parity
+/// passes under small refresh lag and fails when a seeded share is missing.
+#[tokio::test]
+#[ignore = "requires Postgres and OpenSearch"]
+async fn bluegreen_promote_guards_and_overrides() {
+    let db = sync_db().await;
+    let community = search_suite::mk_community(db.pool(), "bluegreen-guards.example").await;
+    let keys = Keys::generate();
+
+    // Seed 25 messages so parity tolerance (max(1%, 10) = 10) is meaningful.
+    let mut events = Vec::new();
+    for i in 0..25 {
+        let ev = message_at(&keys, &format!("parityguarddoc number{i}"), -(30 + i));
+        db.insert_event(Scope::Home(community), &ev)
+            .await
+            .expect("insert");
+        events.push(ev);
+    }
+
+    let (base, gen1, indexer) = bootstrap_bluegreen_active(&db).await;
+    let idx1 = base.at(&gen1);
+    idx1.refresh().await.expect("refresh gen 1");
+
+    // Start gen 2 (not yet created).
+    let gen2 = generations::start(&db, &base).await.expect("start gen 2");
+    let idx2 = base.at(&gen2);
+
+    // Guard 1a: uncreated building index -> refused.
+    assert!(matches!(
+        generations::promote(&db, &base, 2, generations::PromoteOptions::default()).await,
+        Err(GenerationError::Refused(ref m)) if m.contains("not been created")
+    ));
+
+    // Create gen 2, mark created, but do NOT backfill yet -> Guard 1b refuses.
+    idx2.ensure().await.expect("create gen 2");
+    db.search_index_store()
+        .mark_created(2)
+        .await
+        .expect("mark created");
+    assert!(matches!(
+        generations::promote(&db, &base, 2, generations::PromoteOptions::default()).await,
+        Err(GenerationError::Refused(ref m)) if m.contains("left to backfill")
+    ));
+    // Override `--skip-backfill-check` bypasses Guard 1b and reaches Guard 4
+    // (empty building index while active has 25 docs).
+    assert!(matches!(
+        generations::promote(
+            &db,
+            &base,
+            2,
+            generations::PromoteOptions {
+                skip_backfill_check: true,
+                ..generations::PromoteOptions::default()
+            },
+        )
+        .await,
+        Err(GenerationError::Refused(ref m)) if m.contains("is empty while active generation 1 has 25 documents")
+    ));
+
+    // Backfill gen 2 (queues tagged rows) without draining -> Guard 2a refuses.
+    indexer.backfill().await.expect("backfill gen 2");
+    assert!(matches!(
+        generations::promote(&db, &base, 2, generations::PromoteOptions::default()).await,
+        Err(GenerationError::Refused(ref m)) if m.contains("unparked outbox rows")
+    ));
+    // Override `--skip-outbox-check` bypasses Guard 2a and reaches Guard 4.
+    assert!(matches!(
+        generations::promote(
+            &db,
+            &base,
+            2,
+            generations::PromoteOptions {
+                skip_outbox_check: true,
+                ..generations::PromoteOptions::default()
+            },
+        )
+        .await,
+        Err(GenerationError::Refused(ref m)) if m.contains("is empty while active generation 1 has 25 documents")
+    ));
+
+    // Drain gen 2 so all 25 docs are in gen 2, then delete 15 docs from gen 2
+    // (deficit 15 > allowed 10) so Guard 4 holds off promotion while we verify
+    // Guards 2b & 3 and their overrides.
+    indexer.drain().await.expect("drain gen 2");
+    let removed_ids: Vec<[u8; 32]> = events[..15].iter().map(|e| *e.id.as_bytes()).collect();
+    let v = search_outbox::next_index_version(db.pool())
+        .await
+        .expect("version");
+    idx2.write(community, &[], &removed_ids, v)
+        .await
+        .expect("delete 15 docs from gen 2");
+    idx2.refresh().await.expect("refresh gen 2");
+
+    // Guard 2b: old NULL-generation row (> max_lag) -> refuses; `--skip-outbox-check` bypasses it.
+    let sentinel = message_at(&keys, "oldnulllagsentinel", -1);
+    sqlx::query(
+        "INSERT INTO search_outbox (community_id, event_id, event_created_at, generation, created_at) \
+         VALUES ($1, $2, now(), NULL, now() - interval '120 seconds')",
+    )
+    .bind(community.as_uuid())
+    .bind(sentinel.id.as_bytes().as_slice())
+    .execute(db.pool())
+    .await
+    .expect("insert old null row");
+    assert!(matches!(
+        generations::promote(&db, &base, 2, generations::PromoteOptions::default()).await,
+        Err(GenerationError::Refused(ref m)) if m.contains("live outbox lag")
+    ));
+    assert!(matches!(
+        generations::promote(
+            &db,
+            &base,
+            2,
+            generations::PromoteOptions {
+                skip_outbox_check: true,
+                ..generations::PromoteOptions::default()
+            },
+        )
+        .await,
+        Err(GenerationError::Refused(ref m)) if m.contains("deficit 15")
+    ));
+    sqlx::query("DELETE FROM search_outbox WHERE event_id = $1")
+        .bind(sentinel.id.as_bytes().as_slice())
+        .execute(db.pool())
+        .await
+        .expect("remove old null row");
+
+    // Guard 3: parked building-tagged row -> refuses; `--skip-parked-check` bypasses it.
+    sqlx::query(
+        "INSERT INTO search_outbox (community_id, event_id, event_created_at, generation, parked_at) \
+         VALUES ($1, $2, now(), 2, now())",
+    )
+    .bind(community.as_uuid())
+    .bind(sentinel.id.as_bytes().as_slice())
+    .execute(db.pool())
+    .await
+    .expect("insert building parked row");
+    assert!(matches!(
+        generations::promote(&db, &base, 2, generations::PromoteOptions::default()).await,
+        Err(GenerationError::Refused(ref m)) if m.contains("parked outbox rows")
+    ));
+    assert!(matches!(
+        generations::promote(
+            &db,
+            &base,
+            2,
+            generations::PromoteOptions {
+                skip_parked_check: true,
+                ..generations::PromoteOptions::default()
+            },
+        )
+        .await,
+        Err(GenerationError::Refused(ref m)) if m.contains("deficit 15")
+    ));
+    sqlx::query("DELETE FROM search_outbox WHERE event_id = $1")
+        .bind(sentinel.id.as_bytes().as_slice())
+        .execute(db.pool())
+        .await
+        .expect("remove building parked row");
+
+    // Seed a parked NULL row (from before start) — must NOT block promote.
+    sqlx::query(
+        "INSERT INTO search_outbox (community_id, event_id, event_created_at, generation, created_at, parked_at) \
+         VALUES ($1, $2, now(), NULL, now() - interval '1 hour', now() - interval '1 hour')",
+    )
+    .bind(community.as_uuid())
+    .bind(sentinel.id.as_bytes().as_slice())
+    .execute(db.pool())
+    .await
+    .expect("insert null parked row");
+
+    // Guard 4 (parity): deficit 15 > allowed 10 -> refuses!
+    assert!(matches!(
+        generations::promote(&db, &base, 2, generations::PromoteOptions::default()).await,
+        Err(GenerationError::Refused(ref m)) if m.contains("deficit 15")
+    ));
+
+    // Explicit override `--skip-parity-check` allows promote even with the deficit
+    // (and proves the parked NULL row did not block).
+    let report = generations::promote(
+        &db,
+        &base,
+        2,
+        generations::PromoteOptions {
+            skip_parity_check: true,
+            ..generations::PromoteOptions::default()
+        },
+    )
+    .await
+    .expect("promote with skip_parity_check");
+    assert_eq!(report.active.generation, 2);
+    assert!(report.parity.is_none());
+
+    // Cleanup.
+    sqlx::query("DELETE FROM search_outbox WHERE event_id = $1")
+        .bind(sentinel.id.as_bytes().as_slice())
+        .execute(db.pool())
+        .await
+        .expect("cleanup null parked row");
+    idx1.delete().await.expect("cleanup gen 1");
+    idx2.delete().await.expect("cleanup gen 2");
+}
+
+/// Community deletion sees both `active` and `building` via `search_index::live`
+/// and purges documents from both indexes.
+#[tokio::test]
+#[ignore = "requires Postgres and OpenSearch"]
+async fn bluegreen_community_deletion_purges_both_active_and_building() {
+    let db = sync_db().await;
+    let community = search_suite::mk_community(db.pool(), "bluegreen-purge.example").await;
+    let keys = Keys::generate();
+    let msg = message_at(&keys, "purgeacrossbothgens", -10);
+    db.insert_event(Scope::Home(community), &msg)
+        .await
+        .expect("insert");
+
+    let (base, gen1, indexer) = bootstrap_bluegreen_active(&db).await;
+    let gen2 = generations::start(&db, &base).await.expect("start gen 2");
+    let idx1 = base.at(&gen1);
+    let idx2 = base.at(&gen2);
+    idx2.ensure().await.expect("create gen 2");
+    db.search_index_store()
+        .mark_created(2)
+        .await
+        .expect("mark created");
+    indexer.backfill().await.expect("backfill gen 2");
+    indexer.drain().await.expect("drain gen 2");
+    idx1.refresh().await.expect("refresh gen 1");
+    idx2.refresh().await.expect("refresh gen 2");
+
+    assert_eq!(
+        idx1.count_community_documents(community)
+            .await
+            .expect("count gen 1"),
+        1
+    );
+    assert_eq!(
+        idx2.count_community_documents(community)
+            .await
+            .expect("count gen 2"),
+        1
+    );
+
+    // `search_index::live` must include both `active` (1) and `building` (2).
+    let live = buzz_db::search_index::live(db.pool())
+        .await
+        .expect("live generations");
+    let live_ids: Vec<i64> = live.iter().map(|g| g.generation).collect();
+    assert_eq!(live_ids, vec![1, 2]);
+
+    // Purge every live generation using the same path community deletion uses.
+    for gen_row in &live {
+        let idx = base.at(gen_row);
+        let ids = idx
+            .list_community_event_ids(community, None, 100)
+            .await
+            .expect("list ids");
+        let v = search_outbox::next_index_version(db.pool())
+            .await
+            .expect("version");
+        idx.write(community, &[], &ids, v)
+            .await
+            .expect("purge docs");
+        idx.refresh().await.expect("refresh");
+        assert_eq!(
+            idx.count_community_documents(community)
+                .await
+                .expect("count after purge"),
+            0,
+            "generation {} must have 0 docs after purge",
+            gen_row.generation
+        );
+    }
+
+    idx1.delete().await.expect("cleanup gen 1");
+    idx2.delete().await.expect("cleanup gen 2");
+}
+
+/// While a `building` generation is skipped (here, its index was deleted after
+/// creation), live writes still index into `active`, tagged rows accumulate
+/// for `building` even past the backfill bound, the lease holder reports their
+/// count on `buzz_search_building_outbox_depth`, and `abort` lets a drain
+/// drop every tagged row and reset the gauge to `0`.
+#[tokio::test]
+#[ignore = "requires Postgres and OpenSearch"]
+async fn bluegreen_stalled_build_surfaces_backlog_gauge_and_abort_drains_it() {
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let scrape = recorder.handle();
+    let _recorder = metrics::set_default_local_recorder(&recorder);
+    let building_depth = || {
+        scrape.render().lines().find_map(|line| {
+            line.strip_prefix("buzz_search_building_outbox_depth ")
+                .map(str::to_owned)
+        })
+    };
+
+    let db = sync_db().await;
+    let community = search_suite::mk_community(db.pool(), "bluegreen-stalled.example").await;
+    let keys = Keys::generate();
+
+    let (base, gen1, _) = bootstrap_bluegreen_active(&db).await;
+    let idx1 = base.at(&gen1);
+    idx1.refresh().await.expect("refresh gen 1");
+
+    // Start gen 2 (`building`), mark it created, then delete its OpenSearch
+    // index so `prepare_generation` skips it as missing on every pass.
+    let gen2 = generations::start(&db, &base).await.expect("start gen 2");
+    let idx2 = base.at(&gen2);
+    idx2.ensure().await.expect("create gen 2");
+    db.search_index_store()
+        .mark_created(2)
+        .await
+        .expect("mark gen 2 created");
+    idx2.delete().await.expect("delete gen 2 to stall build");
+
+    // Insert 5 live events — more than the small backfill bound (2).
+    let mut events = Vec::new();
+    for i in 0..5 {
+        let ev = message_at(&keys, &format!("stalledbuildliveevent token{i}"), -(10 + i));
+        db.insert_event(Scope::Home(community), &ev)
+            .await
+            .expect("insert live event");
+        events.push(ev);
+    }
+
+    // Run the real lease-holding indexer loop with a small backfill bound.
+    let task = tokio::spawn(
+        Indexer::new(db.clone(), base.clone())
+            .with_new_index_settle(Duration::ZERO)
+            .with_backfill_bound(2)
+            .run(),
+    );
+
+    // Wait until all 5 live events are narrowed to gen 2 (meaning active has
+    // indexed them) and the lease holder has published the gauge as "5".
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let tagged: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM search_outbox WHERE generation = 2 AND parked_at IS NULL",
+            )
+            .fetch_one(db.pool())
+            .await
+            .expect("count tagged");
+            let untagged: i64 =
+                sqlx::query_scalar("SELECT count(*) FROM search_outbox WHERE generation IS NULL")
+                    .fetch_one(db.pool())
+                    .await
+                    .expect("count untagged");
+            if tagged == 5 && untagged == 0 && building_depth().as_deref() == Some("5") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("active must index all 5 events and gauge must report 5 tagged rows");
+
+    // 1. Every live event is searchable in `active`.
+    idx1.refresh().await.expect("refresh gen 1");
+    let svc = SearchService::with_opensearch(
+        buzz_db::SearchStore::from_pool(db.pool().clone()),
+        idx1.clone(),
+    );
+    let hits = find(&svc, community, "stalledbuildliveevent").await;
+    assert_eq!(
+        hits.len(),
+        5,
+        "all 5 live events must be searchable in active despite stalled building generation"
+    );
+
+    // 2. Gauge equals the exact number of tagged rows left.
+    assert_eq!(building_depth().as_deref(), Some("5"));
+
+    // 3. After `abort`, the next drain empties the outbox and resets the gauge to 0.
+    generations::abort(&db, &base, 2)
+        .await
+        .expect("abort stalled gen 2");
+
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let total: i64 = sqlx::query_scalar("SELECT count(*) FROM search_outbox")
+                .fetch_one(db.pool())
+                .await
+                .expect("count total outbox");
+            if total == 0 && building_depth().as_deref() == Some("0") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("abort + drain must empty search_outbox and reset building depth gauge to 0");
+
+    task.abort();
+    idx1.delete().await.expect("cleanup gen 1");
+}
