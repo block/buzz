@@ -3057,6 +3057,30 @@ pub struct WebhookQuery {
     pub secret: Option<String>,
 }
 
+/// Build the [`buzz_workflow::executor::TriggerContext`] for an inbound
+/// workflow webhook request.
+fn build_webhook_trigger_context(
+    channel_id: Option<uuid::Uuid>,
+    received_at_secs: i64,
+    body_json: Option<&Value>,
+) -> buzz_workflow::executor::TriggerContext {
+    let mut trigger_ctx = buzz_workflow::executor::TriggerContext {
+        channel_id: channel_id.map(|ch| ch.to_string()).unwrap_or_default(),
+        timestamp: received_at_secs.to_string(),
+        ..Default::default()
+    };
+    if let Some(Value::Object(map)) = body_json {
+        for (k, v) in map {
+            let val_str = match v {
+                Value::String(s) => s.clone(),
+                other => other.to_string(),
+            };
+            trigger_ctx.webhook_fields.insert(k.clone(), val_str);
+        }
+    }
+    trigger_ctx
+}
+
 /// Webhook trigger endpoint. No user auth — the webhook secret authenticates the caller.
 ///
 /// Prefers `X-Webhook-Secret` header over `?secret=` query param (headers aren't logged
@@ -3134,22 +3158,11 @@ pub async fn workflow_webhook(
         };
 
     // Build trigger context from webhook body fields.
-    let mut trigger_ctx = buzz_workflow::executor::TriggerContext {
-        channel_id: workflow
-            .channel_id
-            .map(|ch| ch.to_string())
-            .unwrap_or_default(),
-        ..Default::default()
-    };
-    if let Some(Value::Object(ref map)) = body_json {
-        for (k, v) in map {
-            let val_str = match v {
-                Value::String(s) => s.clone(),
-                other => other.to_string(),
-            };
-            trigger_ctx.webhook_fields.insert(k.clone(), val_str);
-        }
-    }
+    let trigger_ctx = build_webhook_trigger_context(
+        workflow.channel_id,
+        chrono::Utc::now().timestamp(),
+        body_json.as_ref(),
+    );
     let trigger_ctx_json = serde_json::to_value(&trigger_ctx).ok();
 
     // SEC-006: the webhook secret authenticates the *caller*, but the run
@@ -3640,6 +3653,38 @@ mod moderation_refusal_tests {
         assert_eq!(
             super::moderation_refusal(&refused),
             AuthResult::Denied(AuthReason::NotModerator)
+        );
+    }
+}
+
+#[cfg(test)]
+mod workflow_webhook_context_tests {
+    use serde_json::json;
+    use std::collections::HashMap;
+    use uuid::Uuid;
+
+    #[test]
+    fn webhook_trigger_populates_timestamp_and_payload_fields() {
+        let channel_id = Uuid::new_v4();
+        let body = json!({ "repo": "buzz", "timestamp": "spoofed" });
+        let ctx = super::build_webhook_trigger_context(
+            Some(channel_id),
+            1_704_456_000, // 2024-01-05T12:00:00Z
+            Some(&body),
+        );
+        assert_eq!(ctx.channel_id, channel_id.to_string());
+        assert_eq!(ctx.timestamp, "1704456000");
+        assert_eq!(ctx.get_field("repo"), Some("buzz"));
+        // Standard `timestamp` field takes precedence over webhook body keys.
+        assert_eq!(ctx.get_field("timestamp"), Some("1704456000"));
+        assert_eq!(
+            buzz_workflow::executor::resolve_template(
+                "{{trigger.repo}} @ {{trigger.timestamp | date('%Y-%m-%d %H:%M UTC')}}",
+                &ctx,
+                &HashMap::new(),
+            )
+            .expect("date filter resolves webhook trigger timestamp"),
+            "buzz @ 2024-01-05 12:00 UTC"
         );
     }
 }

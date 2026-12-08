@@ -1208,6 +1208,33 @@ async fn handle_workflow_def(
 /// Trigger rejection for a missing workflow and for one the sender does not own.
 const WORKFLOW_NOT_FOUND: &str = "invalid: workflow not found or not triggerable by you";
 
+/// Build the [`TriggerContext`] for a manual workflow trigger command.
+fn build_manual_trigger_context(
+    channel_id: Option<Uuid>,
+    author_pubkey: &[u8],
+    created_at_secs: u64,
+    content: &str,
+) -> TriggerContext {
+    let mut trigger_ctx = TriggerContext {
+        channel_id: channel_id.map(|id| id.to_string()).unwrap_or_default(),
+        author: hex::encode(author_pubkey),
+        timestamp: created_at_secs.to_string(),
+        ..Default::default()
+    };
+    if !content.is_empty() {
+        if let Ok(serde_json::Value::Object(map)) = serde_json::from_str(content) {
+            for (k, v) in map {
+                let val_str = match v {
+                    serde_json::Value::String(s) => s,
+                    other => other.to_string(),
+                };
+                trigger_ctx.webhook_fields.insert(k, val_str);
+            }
+        }
+    }
+    trigger_ctx
+}
+
 async fn handle_workflow_trigger(
     tenant: &TenantContext,
     state: &Arc<AppState>,
@@ -1285,25 +1312,12 @@ async fn handle_workflow_trigger(
     };
 
     // 4. Execute: create workflow run
-    let mut trigger_ctx = TriggerContext {
-        channel_id: workflow
-            .channel_id
-            .map(|id| id.to_string())
-            .unwrap_or_default(),
-        author: hex::encode(&self_bytes),
-        ..Default::default()
-    };
-    if !event.content.is_empty() {
-        if let Ok(serde_json::Value::Object(map)) = serde_json::from_str(&event.content) {
-            for (k, v) in map {
-                let val_str = match v {
-                    serde_json::Value::String(s) => s,
-                    other => other.to_string(),
-                };
-                trigger_ctx.webhook_fields.insert(k, val_str);
-            }
-        }
-    }
+    let trigger_ctx = build_manual_trigger_context(
+        workflow.channel_id,
+        &self_bytes,
+        event.created_at.as_secs(),
+        &event.content,
+    );
     let trigger_ctx_json = serde_json::to_value(&trigger_ctx).ok();
 
     let event_id_bytes = event.id.as_bytes().to_vec();
@@ -1875,6 +1889,33 @@ mod postgres_tests {
             parse_expected_workflow_revision(KIND_DM_OPEN as i32, Some("not-hex"))
                 .expect("non-workflow revision tag"),
             None
+        );
+    }
+
+    #[test]
+    fn manual_workflow_trigger_populates_timestamp_and_payload_fields() {
+        let channel_id = Uuid::new_v4();
+        let author = [0xab; 32];
+        let ctx = build_manual_trigger_context(
+            Some(channel_id),
+            &author,
+            1_704_456_000, // 2024-01-05T12:00:00Z
+            r#"{"env":"staging","timestamp":"spoofed"}"#,
+        );
+        assert_eq!(ctx.channel_id, channel_id.to_string());
+        assert_eq!(ctx.author, hex::encode(author));
+        assert_eq!(ctx.timestamp, "1704456000");
+        assert_eq!(ctx.get_field("env"), Some("staging"));
+        // Standard `timestamp` field takes precedence over payload keys.
+        assert_eq!(ctx.get_field("timestamp"), Some("1704456000"));
+        assert_eq!(
+            buzz_workflow::executor::resolve_template(
+                "{{trigger.timestamp | date}} ({{trigger.env}})",
+                &ctx,
+                &HashMap::new(),
+            )
+            .expect("date filter resolves manual trigger timestamp"),
+            "2024-01-05 (staging)"
         );
     }
 
