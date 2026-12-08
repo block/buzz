@@ -1481,10 +1481,12 @@ pub async fn upload_pack(
 ///
 /// Handles push — client sends ref updates + pack data.
 ///
-/// Authorization: NIP-98 authenticates the pusher. The pre-receive hook
-/// installed into the hydrated tempdir calls back to the internal policy
-/// endpoint for ref-level authorization (channel role + protection rules
-/// from kind:30617).
+/// Authorization: NIP-98 authenticates the pusher, and the read gate
+/// ([`authorize_git_read`]) admits it before any work, so a key that may not
+/// read the repository costs no hydration and leaves no receipt. The
+/// pre-receive hook installed into the hydrated tempdir then calls back to
+/// the internal policy endpoint for ref-level authorization (channel role +
+/// protection rules from kind:30617).
 ///
 /// **Push flow (spec §Push steps 1–8):**
 /// 1. Validate ids; acquire global git permit (bounds concurrent
@@ -1513,6 +1515,20 @@ pub async fn receive_pack(
     body: Body,
 ) -> Result<Response, Response> {
     let repo_name = validate_repo_id(&params.owner, &params.repo)?;
+    // The advertisement's gate, again at this door: the reused NIP-98 token
+    // means it cannot stand in for this request, and a key that may not
+    // read the repository must not reach the load, hydration, receive-pack
+    // or the hook's receipted refusal.
+    let open = community_open(&state, &auth.tenant).await?;
+    authorize_git_read(
+        &state.db,
+        auth.tenant.community(),
+        &auth.pubkey,
+        &params.owner,
+        repo_name,
+        open,
+    )
+    .await?;
     let body = decode_git_request_body(&headers, body, state.config.git_max_pack_bytes);
     let pusher_hex = hex::encode(auth.pubkey.to_bytes());
     let _permit = acquire_git_permit(&state, "receive_pack")?;
@@ -7274,27 +7290,19 @@ mod off_mode_precedence_tests {
                         );
                     }
 
-                    // ── git-receive-pack (POST): same-key admission → git busy 503 ─
+                    // ── git-receive-pack (POST): same-key admission → 404 ─────
                     //
-                    // Every `git_semaphore` permit is held, so an admitted request
-                    // stops at `receive_pack` → `acquire_git_permit`, which returns
-                    // exactly 503, `Retry-After: 5`, body `git service busy`, no
-                    // Content-Type, no challenge — before hydration, the
-                    // subprocess, or finalize.  Any NIP-FI denial (401
+                    // receive-pack gates the caller with `authorize_git_read`
+                    // before the permit, hydration or the subprocess (Will
+                    // 4847166082), as upload-pack does, so an admitted request
+                    // for this absent repo stops there with exactly 404
+                    // `repository not found`. Any NIP-FI denial (401
                     // `authentication required\n`, 403 `evidence rejected\n` /
                     // `authorization denied\n`, 503 `authorization unavailable\n`)
                     // happens in `GitAuth` before the handler and cannot produce
                     // these bytes.
                     {
-                        let held: Vec<_> = std::iter::from_fn(|| {
-                            Arc::clone(&state.git_semaphore).try_acquire_owned().ok()
-                        })
-                        .collect();
-                        assert!(
-                            !held.is_empty(),
-                            "fixture must hold at least one git permit"
-                        );
-                        let (s_rp, h_rp, b_rp) = send_pack_request(
+                        let (s_rp, _, b_rp) = send_pack_request(
                             Arc::clone(&state),
                             "git-receive-pack",
                             vec![
@@ -7306,30 +7314,16 @@ mod off_mode_precedence_tests {
                             ],
                         )
                         .await;
-                        drop(held);
                         assert_eq!(
                             s_rp,
-                            axum::http::StatusCode::SERVICE_UNAVAILABLE,
-                            "git-receive-pack: admitted request MUST reach acquire_git_permit \
-                             → 503 busy. Body: {b_rp:?}"
-                        );
-                        assert_eq!(
-                            h_rp.get("retry-after").and_then(|v| v.to_str().ok()),
-                            Some("5"),
-                            "git-receive-pack: busy 503 carries Retry-After: 5"
-                        );
-                        assert!(
-                            h_rp.get("content-type").is_none(),
-                            "git-receive-pack: busy 503 carries no Content-Type"
-                        );
-                        assert!(
-                            h_rp.get("www-authenticate").is_none(),
-                            "git-receive-pack: busy 503 carries no challenge"
+                            axum::http::StatusCode::NOT_FOUND,
+                            "git-receive-pack: same-key admission MUST reach authorize_git_read \
+                             → 404 (repo absent). Body: {b_rp:?}"
                         );
                         assert_eq!(
                             b_rp.as_ref(),
-                            b"git service busy",
-                            "git-receive-pack: exact busy body from acquire_git_permit"
+                            b"repository not found",
+                            "git-receive-pack: same-key admitted 404 body must be exact"
                         );
                     }
 

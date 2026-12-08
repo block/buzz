@@ -4600,6 +4600,44 @@ mod external_infra {
         }
     }
 
+    /// receive-pack authorizes the caller before it loads, hydrates or runs
+    /// anything: a key that may not read the repository is refused at the
+    /// door like the advertisement refuses it, while the owner's identical
+    /// request still runs. (Will 4847166082.)
+    #[tokio::test]
+    #[ignore = "requires isolated Postgres, Redis and MinIO"]
+    async fn receive_pack_refuses_a_non_reader_before_any_work() {
+        let f = Fixture::new().await;
+        let owner = f.owner.public_key().to_hex();
+        let repo_url = format!("http://{}/git/{owner}/{}", f.tenant.host(), f.repo);
+        let post = |key: &Keys| {
+            Request::builder()
+                .method("POST")
+                .uri(format!("/git/{owner}/{}/git-receive-pack", f.repo))
+                .header("host", f.tenant.host())
+                .header("authorization", token(key, "GET", &repo_url, None))
+                .header("content-type", "application/x-git-receive-pack-request")
+                .body(Body::from("0000"))
+                .unwrap()
+        };
+        let mut seen = Vec::new();
+        for (who, key) in [("stranger", Keys::generate()), ("owner", f.owner.clone())] {
+            let response = super::super::super::transport::git_router(f.state.clone())
+                .oneshot(post(&key))
+                .await
+                .unwrap();
+            seen.push((who, response.status()));
+        }
+        assert_eq!(
+            seen,
+            vec![
+                ("stranger", StatusCode::NOT_FOUND),
+                ("owner", StatusCode::OK)
+            ],
+            "(caller, receive-pack status) for a request with no commands"
+        );
+    }
+
     /// As above, through receive-pack itself: `git push` of a branch whose
     /// secret sits below its tip is refused with the reason, moves nothing,
     /// and upload-pack serves nothing it brought; a clean push lands and is
