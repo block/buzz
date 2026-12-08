@@ -488,6 +488,11 @@ async fn insert_channel_rows(
 /// that name to finish, then fails if it committed.
 const LISTED_NAME_INDEX: &str = "idx_channels_listed_name";
 
+/// The unique index on a group's name, ignoring case (migration 0122). A
+/// group may share a listed channel's name, since a group is mentioned with
+/// `@` and a channel with `#`.
+const GROUP_NAME_INDEX: &str = "idx_channels_group_name";
+
 /// SQL that is true for a channel the channel directory lists: the predicate
 /// of [`LISTED_NAME_INDEX`]. An archived channel is still listed.
 pub(crate) const LISTED_CHANNEL_SQL: &str =
@@ -499,15 +504,18 @@ pub(crate) const LISTED_CHANNEL_SQL: &str =
 const STARTER_CHANNEL_NAMES: [&str; 2] = ["general", "welcome-everyone"];
 
 /// The channel types that may turn `admin_adds` on. Other types admit people
-/// on paths that never read it: a DM grows by kind:41011, for one.
-const ADMIN_ADDS_CHANNEL_TYPES: [ChannelType; 2] = [ChannelType::Stream, ChannelType::Forum];
+/// on paths that never read it: a DM grows by kind:41011, for one. A group
+/// always has it on.
+const ADMIN_ADDS_CHANNEL_TYPES: [ChannelType; 3] =
+    [ChannelType::Stream, ChannelType::Forum, ChannelType::Group];
 
 /// The refusal for [`admin_adds_strands_starter`].
 const ADMIN_ADDS_STARTER_REFUSAL: &str =
     "admin_adds is not available on the general and welcome-everyone channels";
 
 /// The refusal for a channel type outside [`ADMIN_ADDS_CHANNEL_TYPES`].
-const ADMIN_ADDS_TYPE_REFUSAL: &str = "admin_adds is only available on stream and forum channels";
+const ADMIN_ADDS_TYPE_REFUSAL: &str =
+    "admin_adds is only available on stream, forum and group channels";
 
 /// Whether a channel of `channel_type` may carry an `admin_adds` setting.
 fn admin_adds_type_allowed(channel_type: &str) -> bool {
@@ -560,13 +568,17 @@ fn admin_adds_strands_starter(
 }
 
 /// Reports a channel write that [`LISTED_NAME_INDEX`] refused as
-/// [`DbError::ChannelNameTaken`] for `name`, the name the channel would have
-/// had.
+/// [`DbError::ChannelNameTaken`], and one that [`GROUP_NAME_INDEX`] refused
+/// as [`DbError::GroupNameTaken`], for `name`, the name the channel would
+/// have had.
 fn listed_name_taken(error: sqlx::Error, name: Option<&str>) -> DbError {
-    match (&error, name) {
-        (sqlx::Error::Database(db), Some(name)) if db.constraint() == Some(LISTED_NAME_INDEX) => {
-            DbError::ChannelNameTaken(name.to_owned())
-        }
+    let constraint = match &error {
+        sqlx::Error::Database(db) => db.constraint(),
+        _ => None,
+    };
+    match (constraint, name) {
+        (Some(LISTED_NAME_INDEX), Some(name)) => DbError::ChannelNameTaken(name.to_owned()),
+        (Some(GROUP_NAME_INDEX), Some(name)) => DbError::GroupNameTaken(name.to_owned()),
         _ => error.into(),
     }
 }

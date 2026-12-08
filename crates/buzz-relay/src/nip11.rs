@@ -1040,6 +1040,8 @@ mod tests {
         assert!(extensions.contains(&"buzz-search-from".to_string()));
         assert!(extensions.contains(&"buzz-unlisted-channels".to_string()));
         assert!(extensions.contains(&"buzz-admin-adds".to_string()));
+        // Groups are enforced but not created yet (NOSTR.md, Groups).
+        assert!(!extensions.contains(&"buzz-groups".to_string()));
         assert!(extensions.contains(&"buzz-solo-member-role".to_string()));
         assert!(extensions.contains(&"buzz-dm-agents".to_string()));
     }

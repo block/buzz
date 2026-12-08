@@ -15,9 +15,10 @@
 //! **system** channel when it has `#t:["system"]` (the channel type tag) or
 //! any `#P` (the creator tag). The filter then matches as usual, so
 //! `{kinds:[39000], #P:[creator], #t:[label]}` finds one creator's labeled
-//! channel, system or not. Existing clients send neither on these kinds. The
-//! opt-in never adds a channel of another named-only type: each new type needs
-//! its own opt-in.
+//! channel, system or not. Existing clients send neither on these kinds. In
+//! the same way, `#t:["group"]` opts in to every readable **group** (and `#P`
+//! does not). An opt-in never adds a channel of another named-only type: each
+//! new type needs its own opt-in.
 //!
 //! The addition is per filter. Another filter in the same request keeps the
 //! implicit set, so naming one channel cannot widen a sibling filter.
@@ -29,6 +30,7 @@ use std::collections::HashSet;
 use nostr::{Alphabet, Filter, SingleLetterTag};
 use uuid::Uuid;
 
+use buzz_core::channel::ChannelType;
 use buzz_core::CommunityId;
 
 use crate::state::AppState;
@@ -36,14 +38,15 @@ use crate::subscription::SubscriptionScope;
 
 /// The named-only channels a request may add to a filter's scope: the
 /// readable channels of non-legacy types, and which of them are system
-/// channels the opt-in may add. A filter reads one only by naming it; a
-/// filter that opts in also reads every such system one (see the module
-/// docs). An unlisted system channel the reader is not a member of is never
-/// one of them, so only a filter that names it reads it.
+/// channels or groups an opt-in may add. A filter reads one only by naming
+/// it; a filter that opts in also reads every such channel of its type (see
+/// the module docs). An unlisted channel the reader is not a member of is
+/// never one of them, so only a filter that names it reads it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct NamedOnlyChannels {
     ids: Vec<Uuid>,
     system: Vec<Uuid>,
+    groups: Vec<Uuid>,
 }
 
 impl NamedOnlyChannels {
@@ -87,8 +90,13 @@ impl NamedOnlyChannels {
 
     fn push(&mut self, id: Uuid, channel_type: &str, opt_in: bool) {
         self.ids.push(id);
-        if opt_in && channel_type == buzz_core::channel::ChannelType::System.as_str() {
-            self.system.push(id);
+        if !opt_in {
+            return;
+        }
+        match channel_type.parse() {
+            Ok(ChannelType::System) => self.system.push(id),
+            Ok(ChannelType::Group) => self.groups.push(id),
+            _ => {}
         }
     }
 
@@ -104,6 +112,7 @@ impl NamedOnlyChannels {
     fn retain(&mut self, allowed: &[Uuid]) {
         self.ids.retain(|id| allowed.contains(id));
         self.system.retain(|id| allowed.contains(id));
+        self.groups.retain(|id| allowed.contains(id));
     }
 }
 
@@ -187,31 +196,46 @@ pub(crate) fn channels_named_by_filters(
     (h_only, LiveNames::HOnly)
 }
 
-/// Whether `filter` opts in to every readable system channel: its kinds are
-/// all group-state kinds, and it has `#t:["system"]` or any `#P`. It opts in
-/// to system channels only, never to another named-only type.
-fn filter_opts_in(filter: &Filter) -> bool {
-    if !filter_is_group_state_only(filter) {
-        return false;
+/// Which named-only types a filter opts in to (see [`filter_opts_in`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct OptIn {
+    system: bool,
+    groups: bool,
+}
+
+impl OptIn {
+    fn any(self) -> bool {
+        self.system || self.groups
     }
-    let system_type = filter
-        .generic_tags
-        .get(&SingleLetterTag::lowercase(Alphabet::T))
-        .is_some_and(|values| {
-            values
-                .iter()
-                .any(|value| value == buzz_core::channel::ChannelType::System.as_str())
-        });
+}
+
+/// Which readable named-only channels `filter` opts in to. Only a filter
+/// whose kinds are all group-state kinds opts in: to system channels when it
+/// has `#t:["system"]` or any `#P`, and to groups when it has
+/// `#t:["group"]`. It never opts in to another named-only type.
+fn filter_opts_in(filter: &Filter) -> OptIn {
+    if !filter_is_group_state_only(filter) {
+        return OptIn::default();
+    }
+    let has_type = |channel_type: ChannelType| {
+        filter
+            .generic_tags
+            .get(&SingleLetterTag::lowercase(Alphabet::T))
+            .is_some_and(|values| values.iter().any(|value| value == channel_type.as_str()))
+    };
     let creator = filter
         .generic_tags
         .get(&SingleLetterTag::uppercase(Alphabet::P))
         .is_some_and(|values| !values.is_empty());
-    system_type || creator
+    OptIn {
+        system: has_type(ChannelType::System) || creator,
+        groups: has_type(ChannelType::Group),
+    }
 }
 
 /// Whether `filter` could need a named-only channel added to its scope.
 fn filter_needs_named_only_channels(filter: &Filter, implicit: &[Uuid]) -> bool {
-    if filter_opts_in(filter) {
+    if filter_opts_in(filter).any() {
         return true;
     }
     let implicit: HashSet<Uuid> = implicit.iter().copied().collect();
@@ -242,8 +266,12 @@ pub(crate) fn filter_channel_scope<'a>(
     }
     let readable: HashSet<Uuid> = named_only.ids.iter().copied().collect();
     let mut candidates: Vec<Uuid> = named_channels(filter).collect();
-    if filter_opts_in(filter) {
+    let opt_in = filter_opts_in(filter);
+    if opt_in.system {
         candidates.extend(&named_only.system);
+    }
+    if opt_in.groups {
+        candidates.extend(&named_only.groups);
     }
     let mut seen: HashSet<Uuid> = implicit.iter().copied().collect();
     let extra: Vec<Uuid> = candidates
@@ -634,6 +662,57 @@ mod tests {
                 filter_channel_scope(&filter(opt_in.clone()), &implicit, &readable).as_ref(),
                 &[open, system],
                 "{opt_in}"
+            );
+        }
+    }
+
+    /// `#t:["group"]` on group-state kinds adds every readable group and no
+    /// system channel; the system opt-in (`#t:["system"]`, `#P`) adds no
+    /// group; and `#t` with both adds both.
+    /// Mutation: drop `groups` from `filter_channel_scope`, or let `#P` or
+    /// `#t:["system"]` add groups → RED.
+    #[test]
+    fn group_type_on_group_state_kinds_opts_in_to_groups_only() {
+        let open = Uuid::new_v4();
+        let system = Uuid::new_v4();
+        let group = Uuid::new_v4();
+        let implicit = vec![open];
+        let mut readable = of_type("system", &[system]);
+        readable.insert(group, "group");
+        let me = Keys::generate().public_key().to_hex();
+
+        for (f, expected) in [
+            (
+                serde_json::json!({"kinds": [39000], "#t": ["group"]}),
+                vec![open, group],
+            ),
+            (
+                serde_json::json!({"kinds": [39002], "#p": [me], "#t": ["group"]}),
+                vec![open, group],
+            ),
+            (
+                serde_json::json!({"kinds": [39000], "#t": ["system"]}),
+                vec![open, system],
+            ),
+            (
+                serde_json::json!({"kinds": [39000], "#P": [me]}),
+                vec![open, system],
+            ),
+            (
+                serde_json::json!({"kinds": [39000], "#t": ["group", "system"]}),
+                vec![open, system, group],
+            ),
+            // Other kinds never opt in.
+            (
+                serde_json::json!({"kinds": [39000, 9], "#t": ["group"]}),
+                vec![open],
+            ),
+            (serde_json::json!({"#t": ["group"]}), vec![open]),
+        ] {
+            assert_eq!(
+                filter_channel_scope(&filter(f.clone()), &implicit, &readable).as_ref(),
+                expected.as_slice(),
+                "{f}"
             );
         }
     }
