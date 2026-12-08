@@ -3,9 +3,6 @@ use crate::{CommunityTx, DbError, Result};
 use buzz_core::governance::{Evidence, EvidenceBody, RepoCoordinate};
 use sqlx::Row;
 
-/// Maximum current evidence statements evaluated for one candidate head; exceeding it is an error.
-pub const MAX_EVIDENCE_ROWS: i64 = 10_000;
-
 /// The producer's class as a verified NIP-FI assertion stated it when the
 /// statement was admitted, recorded as `detail.issuer`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,48 +49,75 @@ pub struct EvidenceRow {
     pub issuer: Option<Issuer>,
 }
 
-/// Read the newest statement per producer and signed subject. Keep withdrawals,
-/// failures and issuer class together so later eligibility checks see the same
-/// decision as a replay of the full history.
+/// Policy-relevant evidence for one proposed change, read under the land fence.
+#[derive(serde::Serialize)]
+pub struct DecisionSubject<'a> {
+    /// Destination ref.
+    pub git_ref: &'a str,
+    /// Incoming commit.
+    pub head: &'a str,
+    /// Observed old tip.
+    pub base: &'a str,
+    /// Whether the destination requires reviews.
+    pub reviews: bool,
+    /// Required check names and their currently trusted signers.
+    pub checks: std::collections::BTreeMap<&'a str, &'a std::collections::BTreeSet<String>>,
+}
+
+/// Fold the immutable log into the inputs a land can use. For each reviewer
+/// preserve the exact base and the first qualifying alternative base for relaxed
+/// rules. Gate evaluation still checks standing, independence and freshness.
 pub async fn read_in_transaction(
     tx: &mut CommunityTx,
     repo: &RepoCoordinate,
-    heads: &[String],
+    channel: uuid::Uuid,
+    subjects: &[DecisionSubject<'_>],
+    attested: bool,
 ) -> Result<Vec<EvidenceRow>> {
     let community = tx.community();
+    let heads: Vec<_> = subjects.iter().map(|s| s.head).collect();
     let rows = sqlx::query(
         "
-        WITH candidates AS (
-            SELECT seq, actor_pubkey, detail->'evidence' AS evidence, detail->>'issuer' AS issuer
+        WITH wanted AS (
+            SELECT * FROM jsonb_to_recordset($4) AS s(git_ref text, head text, base text, reviews bool, checks jsonb)
+        ), candidates AS NOT MATERIALIZED (
+            SELECT seq, actor_pubkey, detail->'evidence' AS e, detail->>'issuer' AS issuer
             FROM audit_log WHERE community_id=$1 AND action='git_evidence'
             AND detail->'evidence'->>'repo'=$2 AND detail->'evidence'->>'head'=ANY($3)
-        ), latest AS (
-            SELECT DISTINCT ON (actor_pubkey, evidence->>'git_ref', evidence->>'head',
-                                evidence->>'base', evidence->'body'->>'type', evidence->'body'->>'name')
-                seq, actor_pubkey, evidence, issuer
-            FROM candidates
-            ORDER BY actor_pubkey, evidence->>'git_ref', evidence->>'head', evidence->>'base',
-                     evidence->'body'->>'type', evidence->'body'->>'name', seq DESC
-        ), ranked AS (
-            SELECT *, row_number() OVER (PARTITION BY evidence->>'head' ORDER BY seq) AS head_row
-            FROM latest
+        ), latest_approvals AS (
+            SELECT DISTINCT ON (actor_pubkey,w.git_ref,w.head,w.base,e->>'base')
+                seq,actor_pubkey,e,issuer,w.git_ref,w.head,w.base AS target
+            FROM candidates JOIN wanted w ON w.reviews AND w.git_ref=e->>'git_ref' AND w.head=e->>'head'
+            JOIN channel_members m ON m.community_id=$1 AND m.channel_id=$5 AND m.pubkey=actor_pubkey
+                AND m.removed_at IS NULL AND m.role IN ('member','bot','admin','owner')
+            WHERE e->'body'->>'type'='approval'
+            ORDER BY actor_pubkey,w.git_ref,w.head,w.base,e->>'base',seq DESC
+        ), approvals AS (
+            SELECT DISTINCT ON (actor_pubkey,git_ref,head,target,(target=e->>'base'))
+                seq,actor_pubkey,e,issuer
+            FROM latest_approvals WHERE e->'body'->'approved'='true'::jsonb
+                AND (NOT $6 OR issuer='person')
+            ORDER BY actor_pubkey,git_ref,head,target,(target=e->>'base'),(e->>'base') COLLATE \"C\"
+        ), checks AS (
+            SELECT DISTINCT ON (w.head,e->'body'->>'name') seq,actor_pubkey,e,issuer
+            FROM candidates JOIN wanted w ON w.head=e->>'head'
+            WHERE e->'body'->>'type'='check'
+                AND (w.checks->(e->'body'->>'name')) ? encode(actor_pubkey,'hex')
+            ORDER BY w.head,e->'body'->>'name',seq DESC
         )
-        SELECT seq, encode(actor_pubkey,'hex') AS actor, evidence, issuer, head_row
-        FROM ranked WHERE head_row <= $4 ORDER BY seq",
+        SELECT seq,encode(actor_pubkey,'hex') AS actor,e AS evidence,issuer
+        FROM (SELECT * FROM approvals UNION ALL SELECT * FROM checks) chosen ORDER BY seq",
     )
     .bind(community.as_uuid())
     .bind(repo.to_string())
     .bind(heads)
-    .bind(MAX_EVIDENCE_ROWS + 1)
+    .bind(serde_json::to_value(subjects)?)
+    .bind(channel)
+    .bind(attested)
     .fetch_all(tx.conn())
     .await?;
     rows.into_iter()
         .map(|row| {
-            if row.try_get::<i64, _>("head_row")? > MAX_EVIDENCE_ROWS {
-                return Err(DbError::InvalidData(
-                    "unavailable: current evidence exceeds limit for candidate head".into(),
-                ));
-            }
             let evidence: Evidence = serde_json::from_value(row.try_get("evidence")?)?;
             evidence.validate().map_err(DbError::InvalidData)?;
             if evidence.community != *community.as_uuid() || evidence.repo != repo.to_string() {

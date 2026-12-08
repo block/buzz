@@ -88,15 +88,18 @@ fn evidence_reads_follow_matching_review_and_check_rules() {
             ),
         ],
     );
-    assert!(evidence_heads(&p, &[ff()]).is_empty());
+    assert!(evidence_subject(&p, &ff()).is_none());
     p.labels.value.insert("env".into(), "prod".into());
-    assert_eq!(evidence_heads(&p, &[ff()]), [NEW]);
+    assert!(evidence_subject(&p, &ff()).unwrap().reviews);
     let other = RefUpdate {
         ref_name: "refs/heads/other".into(),
         ..ff()
     };
     p.floor.value.0.clear();
-    assert_eq!(evidence_heads(&p, &[other]), [NEW]);
+    assert!(evidence_subject(&p, &other)
+        .unwrap()
+        .checks
+        .contains_key("ci"));
 }
 
 fn row(seq: i64, actor: &str, git_ref: &str, head: &str, body: EvidenceBody) -> EvidenceRow {

@@ -211,37 +211,50 @@ pub(super) async fn push(
     })
 }
 
-fn evidence_heads(policy: &Policy, updates: &[RefUpdate]) -> Vec<String> {
-    let evidence_rules = policy
+fn evidence_subject<'a>(
+    policy: &'a Policy,
+    update: &'a RefUpdate,
+) -> Option<buzz_db::git_evidence::DecisionSubject<'a>> {
+    if update.new_oid == ZERO_OID {
+        return None;
+    }
+    let rules = policy
         .floor
         .value
         .0
         .iter()
-        .filter(|rule| {
-            rule.labels
+        .filter(|r| {
+            r.labels
                 .iter()
                 .all(|(k, v)| policy.labels.value.get(k) == Some(v))
         })
         .chain(&policy.rules.value)
-        .filter(|rule| {
-            rule.require
+        .filter(|r| {
+            r.refs
                 .iter()
-                .any(|req| matches!(req, Requirement::Review { .. } | Requirement::Check { .. }))
+                .filter_map(|p| RefPattern::parse(p).ok())
+                .any(|p| p.matches(&update.ref_name))
         });
-    let evidence_refs: Vec<_> = evidence_rules
-        .flat_map(|rule| rule.refs.iter())
-        .filter_map(|pattern| RefPattern::parse(pattern).ok())
-        .collect();
-    updates
-        .iter()
-        .filter(|u| {
-            u.new_oid != ZERO_OID
-                && evidence_refs
-                    .iter()
-                    .any(|pattern| pattern.matches(&u.ref_name))
-        })
-        .map(|u| u.new_oid.clone())
-        .collect()
+    let mut reviews = false;
+    let mut checks = BTreeMap::new();
+    for requirement in rules.flat_map(|r| &r.require) {
+        match requirement {
+            Requirement::Review { .. } => reviews = true,
+            Requirement::Check { name } => {
+                if let Some(keys) = policy.trusted.value.get(name) {
+                    checks.insert(name.as_str(), keys);
+                }
+            }
+            _ => {}
+        }
+    }
+    (reviews || !checks.is_empty()).then_some(buzz_db::git_evidence::DecisionSubject {
+        head: &update.new_oid,
+        base: &update.old_oid,
+        git_ref: &update.ref_name,
+        reviews,
+        checks,
+    })
 }
 
 /// Decide `updates` by `actor` under the governance read in `tx`.
@@ -261,11 +274,15 @@ pub(super) async fn decide(
     attested: bool,
 ) -> Result<Decision, DbError> {
     let policy = read_policy(tx, repo).await?;
-    let heads = evidence_heads(&policy, updates);
-    let rows = if heads.is_empty() {
+    let subjects: Vec<_> = updates
+        .iter()
+        .filter_map(|u| evidence_subject(&policy, u))
+        .collect();
+    let rows = if subjects.is_empty() {
         Vec::new()
     } else {
-        buzz_db::git_evidence::read_in_transaction(tx, repo, &heads).await?
+        buzz_db::git_evidence::read_in_transaction(tx, repo, authority.channel, &subjects, attested)
+            .await?
     };
     // Approvers' standing is read now, under the land's locks, not when
     // they approved.

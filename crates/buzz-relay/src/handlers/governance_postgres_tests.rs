@@ -71,6 +71,27 @@ async fn fixture_on(
     (state, tenant, keys, subject)
 }
 
+async fn read_fixture_evidence(
+    tx: &mut buzz_db::CommunityTx,
+    repo: &RepoCoordinate,
+    heads: &[String],
+) -> Result<Vec<buzz_db::git_evidence::EvidenceRow>, buzz_db::DbError> {
+    let channel = buzz_db::governance::repo_channel(tx, repo).await?;
+    let trusted = std::collections::BTreeSet::from([repo.owner.clone()]);
+    let base = "b".repeat(40);
+    let subjects: Vec<_> = heads
+        .iter()
+        .map(|head| buzz_db::git_evidence::DecisionSubject {
+            head,
+            git_ref: "refs/heads/main",
+            base: &base,
+            reviews: true,
+            checks: std::collections::BTreeMap::from([("ci", &trusted)]),
+        })
+        .collect();
+    buzz_db::git_evidence::read_in_transaction(tx, repo, channel, &subjects, false).await
+}
+
 #[tokio::test]
 #[ignore = "requires PostgreSQL"]
 async fn evidence_preserves_history_and_replays_without_another_row() {
@@ -118,13 +139,9 @@ async fn evidence_preserves_history_and_replays_without_another_row() {
         .await
         .unwrap()
         .unwrap();
-    let rows = buzz_db::git_evidence::read_in_transaction(
-        &mut tx,
-        &repo,
-        &["a".repeat(40), "c".repeat(40)],
-    )
-    .await
-    .unwrap();
+    let rows = read_fixture_evidence(&mut tx, &repo, &["a".repeat(40), "c".repeat(40)])
+        .await
+        .unwrap();
     let history: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM audit_log WHERE community_id=$1 AND action='git_evidence'",
     )
@@ -133,13 +150,15 @@ async fn evidence_preserves_history_and_replays_without_another_row() {
     .await
     .unwrap();
     assert_eq!(history, 3);
-    assert_eq!(rows.len(), 2);
-    assert!(rows.windows(2).all(|pair| pair[0].seq < pair[1].seq));
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].evidence.git_ref, "refs/heads/other");
     assert_eq!(
         rows[0].evidence.body,
-        EvidenceBody::Approval { approved: false }
+        EvidenceBody::Check {
+            name: "ci".into(),
+            passed: false
+        }
     );
-    assert_eq!(rows[1].evidence.git_ref, "refs/heads/other");
     assert!(rows.iter().all(|r| r.actor == keys.public_key().to_hex()));
     tx.rollback().await.unwrap();
 }
@@ -167,14 +186,12 @@ async fn evidence_withdrawal_waits_for_in_flight_land() {
             .is_err(),
         "withdrawal passed the held land fence"
     );
-    assert!(buzz_db::git_evidence::read_in_transaction(
-        &mut land,
-        &repo,
-        &["a".repeat(40), "c".repeat(40)]
-    )
-    .await
-    .unwrap()
-    .is_empty());
+    assert!(
+        read_fixture_evidence(&mut land, &repo, &["a".repeat(40), "c".repeat(40)])
+            .await
+            .unwrap()
+            .is_empty()
+    );
     land.commit().await.unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(5), writer)
         .await
@@ -194,15 +211,11 @@ async fn evidence_withdrawal_waits_for_in_flight_land() {
             > before.version
     );
     assert_eq!(
-        buzz_db::git_evidence::read_in_transaction(
-            &mut after,
-            &repo,
-            &["a".repeat(40), "c".repeat(40)]
-        )
-        .await
-        .unwrap()
-        .len(),
-        1
+        read_fixture_evidence(&mut after, &repo, &["a".repeat(40), "c".repeat(40)])
+            .await
+            .unwrap()
+            .len(),
+        0
     );
     after.rollback().await.unwrap();
 }
@@ -226,46 +239,133 @@ async fn repeated_evidence_counts_once_toward_limit() {
         .await
         .unwrap()
         .unwrap();
-    let rows = buzz_db::git_evidence::read_in_transaction(
-        &mut tx,
-        &repo,
-        &["a".repeat(40), "c".repeat(40)],
-    )
-    .await
-    .unwrap();
+    let rows = read_fixture_evidence(&mut tx, &repo, &["a".repeat(40), "c".repeat(40)])
+        .await
+        .unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].seq, 110001);
     // Historical evidence for other commits never exhausts a new candidate's budget.
-    assert!(
-        buzz_db::git_evidence::read_in_transaction(&mut tx, &repo, &["d".repeat(40)])
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    assert!(read_fixture_evidence(&mut tx, &repo, &["d".repeat(40)])
+        .await
+        .unwrap()
+        .is_empty());
     tx.rollback().await.unwrap();
 }
 
 #[tokio::test]
 #[ignore = "requires PostgreSQL"]
 async fn evidence_limit_is_independent_for_each_candidate_head() {
-    let (state, tenant, _, subject) = fixture().await;
+    let (state, tenant, keys, subject) = fixture().await;
     let heads = ["a".repeat(40), "c".repeat(40)];
     sqlx::query("INSERT INTO audit_log (community_id,seq,hash,action,actor_pubkey,detail)
-        SELECT $1,100000+n,decode(md5(n::text),'hex'),'git_evidence',decode(md5(n::text),'hex'),
+        SELECT $1,100000+n,decode(md5(n::text),'hex'),'git_evidence',$5,
                jsonb_set($2::jsonb,'{evidence,head}',to_jsonb(CASE WHEN n % 2 = 0 THEN $3::text ELSE $4::text END))
         FROM generate_series(1,10001) n")
         .bind(tenant.community().as_uuid()).bind(serde_json::json!({"evidence":subject}))
-        .bind(&heads[0]).bind(&heads[1]).execute(state.db.pool()).await.unwrap();
+        .bind(&heads[0]).bind(&heads[1]).bind(keys.public_key().to_bytes().to_vec()).execute(state.db.pool()).await.unwrap();
     let mut tx = state
         .db
         .begin_event_write_transaction(buzz_db::WriteScope::Community(tenant.community()))
         .await
         .unwrap();
-    let rows =
-        buzz_db::git_evidence::read_in_transaction(&mut tx, &subject.repo.parse().unwrap(), &heads)
-            .await
-            .unwrap();
-    assert_eq!(rows.len(), 10001);
+    let rows = read_fixture_evidence(&mut tx, &subject.repo.parse().unwrap(), &heads)
+        .await
+        .unwrap();
+    assert_eq!(
+        rows.iter()
+            .map(|r| &r.evidence.head)
+            .collect::<std::collections::BTreeSet<_>>(),
+        heads.iter().collect()
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn historical_bases_do_not_displace_the_current_target_approval() {
+    let (state, tenant, keys, subject) = fixture().await;
+    // Archived fixture data predates the admission limit. Every row remains in the audit.
+    sqlx::query("INSERT INTO audit_log (community_id,seq,hash,action,actor_pubkey,detail)
+        SELECT $1,100000+n,decode(md5(n::text),'hex'),'git_evidence',$2,
+            jsonb_set($3::jsonb,'{evidence,base}',to_jsonb(CASE WHEN n=1 THEN $4::text ELSE lpad(to_hex(n),40,'0') END))
+        FROM generate_series(1,10001) n")
+        .bind(tenant.community().as_uuid()).bind(keys.public_key().to_bytes().to_vec())
+        .bind(serde_json::json!({"evidence":subject})).bind(&subject.base)
+        .execute(state.db.pool()).await.unwrap();
+    let mut tx = state
+        .db
+        .begin_event_write_transaction(buzz_db::WriteScope::Community(tenant.community()))
+        .await
+        .unwrap();
+    let repo = subject.repo.parse().unwrap();
+    let rows = read_fixture_evidence(&mut tx, &repo, std::slice::from_ref(&subject.head))
+        .await
+        .unwrap();
+    assert!(rows.len() <= 2);
+    assert!(rows.iter().any(|row| row.evidence.base == subject.base));
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn decision_evidence_ignores_untrusted_checks_and_superseded_issuer_facts() {
+    let (state, tenant, keys, subject) = fixture().await;
+    let outsider = Keys::generate();
+    let alternate = "0".repeat(40);
+    let mut evidence = subject.clone();
+    let mut statements = Vec::new();
+    for (seq, signer, base, issuer) in [
+        (1, &keys, &subject.base, "person"),
+        (2, &keys, &subject.base, "agent"),
+        (3, &keys, &alternate, "person"),
+        (4, &outsider, &subject.base, "person"),
+    ] {
+        evidence.base.clone_from(base);
+        statements.push((seq, signer, evidence.clone(), issuer));
+    }
+    for (seq, signer, passed) in [(5, &keys, false), (6, &outsider, true)] {
+        evidence.body = EvidenceBody::Check {
+            name: "ci".into(),
+            passed,
+        };
+        evidence.git_ref = "refs/heads/other".into();
+        statements.push((seq, signer, evidence.clone(), "client"));
+    }
+    for (seq, signer, evidence, issuer) in statements {
+        sqlx::query(
+            "INSERT INTO audit_log (community_id,seq,hash,action,actor_pubkey,detail)
+                    VALUES ($1,100000+$2,decode(md5($2::int::text),'hex'),'git_evidence',$3,$4)",
+        )
+        .bind(tenant.community().as_uuid())
+        .bind(seq)
+        .bind(signer.public_key().to_bytes().to_vec())
+        .bind(serde_json::json!({"evidence":evidence,"issuer":issuer}))
+        .execute(state.db.pool())
+        .await
+        .unwrap();
+    }
+    let mut tx = state
+        .db
+        .begin_event_write_transaction(buzz_db::WriteScope::Community(tenant.community()))
+        .await
+        .unwrap();
+    let repo = subject.repo.parse().unwrap();
+    let channel = buzz_db::governance::repo_channel(&mut tx, &repo)
+        .await
+        .unwrap();
+    let trusted = std::collections::BTreeSet::from([keys.public_key().to_hex()]);
+    let wanted = buzz_db::git_evidence::DecisionSubject {
+        git_ref: &subject.git_ref,
+        head: &subject.head,
+        base: &subject.base,
+        reviews: true,
+        checks: std::collections::BTreeMap::from([("ci", &trusted)]),
+    };
+    let rows = buzz_db::git_evidence::read_in_transaction(&mut tx, &repo, channel, &[wanted], true)
+        .await
+        .unwrap();
+    assert_eq!(
+        rows.iter().map(|r| r.seq).collect::<Vec<_>>(),
+        [100003, 100005]
+    );
 }
 
 #[tokio::test]
