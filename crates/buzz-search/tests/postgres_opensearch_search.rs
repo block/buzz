@@ -3166,6 +3166,8 @@ enum AliasFault {
     TransientItemFailure(String),
     /// Return a per-item 400 mapper_parsing_exception for every item in the bulk request.
     RejectItems(String),
+    /// Return a whole-request HTTP error status (e.g. 400 or 503) for the bulk call.
+    WholeRequestStatus(u16),
 }
 
 type BulkGate = std::sync::Arc<
@@ -3222,13 +3224,28 @@ async fn start_alias_proxy(
                     .unwrap_or(AliasFault::Pass);
                 match fault {
                     AliasFault::Pass => {}
+                    AliasFault::WholeRequestStatus(code) => {
+                        let status = axum::http::StatusCode::from_u16(code)
+                            .unwrap_or(axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+                        return axum::response::Response::builder()
+                            .status(status)
+                            .header("content-type", "application/json")
+                            .body(axum::body::Body::from(
+                                serde_json::json!({
+                                    "error": { "type": "injected_fault", "reason": "fault" },
+                                    "status": code,
+                                })
+                                .to_string(),
+                            ))
+                            .expect("response");
+                    }
                     AliasFault::TransientItemFailure(_) | AliasFault::RejectItems(_) => {
                         let (index_name, status, err_type) = match fault {
                             AliasFault::TransientItemFailure(idx) => {
                                 (idx, 503, "service_unavailable")
                             }
                             AliasFault::RejectItems(idx) => (idx, 400, "mapper_parsing_exception"),
-                            AliasFault::Pass => unreachable!(),
+                            AliasFault::Pass | AliasFault::WholeRequestStatus(_) => unreachable!(),
                         };
                         // Parse NDJSON action lines to synthesize matching per-item errors.
                         let mut items = Vec::new();
@@ -4102,6 +4119,110 @@ async fn building_transient_failures_do_not_starve_active_indexing() {
             .await
             .is_empty());
     }
+
+    idx1.delete().await.expect("delete gen 1");
+    idx2.delete().await.expect("delete gen 2");
+    proxy_task.abort();
+}
+
+/// When every target in a batch returns a whole-request error:
+/// - active 400 + building 503 defers building and skips the community (`Ok`),
+///   rather than failing the whole drain;
+/// - active 503 + building 400 still returns `Err` so the worker backs off.
+#[tokio::test]
+#[ignore = "requires Postgres and OpenSearch"]
+async fn mixed_whole_request_400_and_503_isolates_building_from_active() {
+    let db = sync_db().await;
+    let upstream = opensearch_url();
+    let faults = std::sync::Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
+    let (proxy_url, proxy_task) =
+        start_alias_proxy(upstream, std::sync::Arc::clone(&faults), None).await;
+    let prefix = format!("test-{}-", Uuid::new_v4().simple());
+    let base = SearchIndex::new(&OpenSearchConfig {
+        url: proxy_url,
+        basic_auth: None,
+        aws_sigv4: None,
+        index_prefix: prefix,
+    })
+    .expect("OpenSearch client");
+    let community = search_suite::mk_community(db.pool(), "mixedwhole.example").await;
+    let keys = Keys::generate();
+
+    let g1 = base.generation_names(1);
+    let g2 = base.generation_names(2);
+    sqlx::query(
+        "INSERT INTO search_index_generations \
+             (generation, index_name, write_alias, mapping_version, state, index_created_at) \
+         VALUES \
+             (1, $1, $2, $5, 'active', now()), \
+             (2, $3, $4, $5, 'building', now())",
+    )
+    .bind(&g1.index_name)
+    .bind(&g1.write_alias)
+    .bind(&g2.index_name)
+    .bind(&g2.write_alias)
+    .bind(buzz_search::opensearch::MAPPING_VERSION as i32)
+    .execute(db.pool())
+    .await
+    .expect("seed generations");
+
+    let gen1 = db
+        .search_index_store()
+        .get(1)
+        .await
+        .expect("get 1")
+        .expect("gen 1");
+    let gen2 = db
+        .search_index_store()
+        .get(2)
+        .await
+        .expect("get 2")
+        .expect("gen 2");
+    let idx1 = base.at(&gen1);
+    let idx2 = base.at(&gen2);
+    idx1.ensure().await.expect("create gen 1");
+    idx2.ensure().await.expect("create gen 2");
+
+    let msg = message(&keys, "mixedwholerequestword");
+    db.insert_event(Scope::Home(community), &msg)
+        .await
+        .expect("insert msg");
+
+    let indexer = Indexer::new(db.clone(), base.clone());
+
+    // Active 400 + building 503: building is deferred and active's rejection
+    // only skips this community, so drain succeeds without a pass-wide error.
+    {
+        let mut f = faults.lock().await;
+        f.insert(g1.write_alias.clone(), AliasFault::WholeRequestStatus(400));
+        f.insert(g2.write_alias.clone(), AliasFault::WholeRequestStatus(503));
+    }
+    let report = indexer
+        .drain()
+        .await
+        .expect("active 400 + building 503 must skip community, not fail drain");
+    assert_eq!(report.failed, 1);
+    assert_eq!(
+        outbox_rows_for_event(db.pool(), community, msg.id.as_bytes()).await,
+        vec![(None, false)]
+    );
+
+    // Active 503 + building 400: active's non-rejected error must still fail
+    // the drain so the worker backs off.
+    {
+        let mut f = faults.lock().await;
+        f.clear();
+        f.insert(g1.write_alias.clone(), AliasFault::WholeRequestStatus(503));
+        f.insert(g2.write_alias.clone(), AliasFault::WholeRequestStatus(400));
+    }
+    assert!(
+        indexer.drain().await.is_err(),
+        "active 503 + building 400 must fail the drain"
+    );
+    assert_eq!(
+        outbox_rows_for_event(db.pool(), community, msg.id.as_bytes()).await,
+        vec![(None, false)]
+    );
 
     idx1.delete().await.expect("delete gen 1");
     idx2.delete().await.expect("delete gen 2");

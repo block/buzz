@@ -187,7 +187,11 @@ impl BuildingBackoff {
 
     fn retain_generations(&self, writable: &[IndexGeneration]) {
         let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        map.retain(|generation, _| writable.iter().any(|g| g.generation == *generation));
+        map.retain(|generation, _| {
+            writable
+                .iter()
+                .any(|g| g.generation == *generation && g.state == IndexState::Building)
+        });
     }
 
     fn clear(&self) {
@@ -774,7 +778,7 @@ impl Indexer {
                 }
                 return Ok(BatchOutcome::Continue);
             }
-            let mut non_rejected_error: Option<SearchError> = None;
+            let mut active_non_rejected_error: Option<SearchError> = None;
             if any_rejected {
                 let mut gen_outcomes = Vec::with_capacity(results.len());
                 for item in results {
@@ -792,13 +796,34 @@ impl Indexer {
                                 );
                                 metrics::counter!("buzz_search_index_rejected_total")
                                     .increment(total_items as u64);
+                                if !item.is_active {
+                                    building_backoff.record_failure(item.generation);
+                                }
+                            }
+                            other if !item.is_active => {
+                                // Isolate building failures from active: back
+                                // off building independently so active's
+                                // whole-request rejection only skips this
+                                // community instead of backing off the whole
+                                // drain.
+                                report.failed += total_items as u64;
+                                let wait = building_backoff.record_failure(item.generation);
+                                warn!(
+                                    %community,
+                                    generation = item.generation,
+                                    index = %item.index_name,
+                                    items = total_items,
+                                    backoff_ms = wait.as_millis() as u64,
+                                    error = %other.kind(),
+                                    "building search index write failed; deferring it so active indexing continues"
+                                );
                             }
                             other => {
-                                // Preserve a non-rejected failure (e.g.
-                                // transport/throttled) so the worker backs off
-                                // rather than treating mixed errors as a pure
+                                // Preserve an active non-rejected failure (e.g.
+                                // transport/503) so the worker backs off rather
+                                // than treating mixed errors as a pure
                                 // rejection.
-                                non_rejected_error.get_or_insert(other);
+                                active_non_rejected_error.get_or_insert(other);
                             }
                         }
                     }
@@ -810,7 +835,7 @@ impl Indexer {
                         park: Vec::new(),
                     });
                 }
-                if let Some(error) = non_rejected_error {
+                if let Some(error) = active_non_rejected_error {
                     return Err(error.into());
                 }
                 if batch.is_parked() {
@@ -1279,11 +1304,13 @@ impl Indexer {
         let index = match self.checked(generation.clone()) {
             Ok(target) => target.index,
             Err(error) if is_building => {
+                let wait = building_backoff.record_failure(generation.generation);
                 warn!(
                     index = %generation.index_name,
                     generation = generation.generation,
+                    backoff_ms = wait.as_millis() as u64,
                     error = %error,
-                    "building search index is not ready; skipping it this pass so active indexing continues"
+                    "building search index is not ready; deferring it so active indexing continues"
                 );
                 return Ok(Ok(None));
             }
@@ -1295,11 +1322,13 @@ impl Indexer {
         let alias_state = match index.write_alias_state().await {
             Ok(state) => state,
             Err(error) if is_building => {
+                let wait = building_backoff.record_failure(generation.generation);
                 warn!(
                     index = %generation.index_name,
                     generation = generation.generation,
+                    backoff_ms = wait.as_millis() as u64,
                     error = %error,
-                    "failed to check building search index; skipping it this pass so active indexing continues"
+                    "failed to check building search index; deferring it so active indexing continues"
                 );
                 return Ok(Ok(None));
             }
@@ -1309,11 +1338,13 @@ impl Indexer {
         let alias = match alias_state {
             Ok(alias) => alias,
             Err(targets) if is_building => {
+                let wait = building_backoff.record_failure(generation.generation);
                 warn!(
                     index = %generation.index_name,
                     generation = generation.generation,
+                    backoff_ms = wait.as_millis() as u64,
                     targets = ?targets,
-                    "building search index write alias points elsewhere; skipping it this pass so active indexing continues"
+                    "building search index write alias points elsewhere; deferring it so active indexing continues"
                 );
                 return Ok(Ok(None));
             }
@@ -1347,11 +1378,13 @@ impl Indexer {
                     }
                     Ok(false) => {}
                     Err(error) if is_building => {
+                        let wait = building_backoff.record_failure(generation.generation);
                         warn!(
                             index = %generation.index_name,
                             generation = generation.generation,
+                            backoff_ms = wait.as_millis() as u64,
                             error = %error,
-                            "failed to create building search index; skipping it this pass so active indexing continues"
+                            "failed to create building search index; deferring it so active indexing continues"
                         );
                         return Ok(Ok(None));
                     }
@@ -1359,10 +1392,12 @@ impl Indexer {
                 }
             }
             WriteAlias::Missing if is_building => {
+                let wait = building_backoff.record_failure(generation.generation);
                 warn!(
                     index = %generation.index_name,
                     generation = generation.generation,
-                    "building search index is gone; skipping it this pass so active indexing continues"
+                    backoff_ms = wait.as_millis() as u64,
+                    "building search index is gone; deferring it so active indexing continues"
                 );
                 return Ok(Ok(None));
             }
@@ -1374,10 +1409,12 @@ impl Indexer {
                 ))));
             }
             WriteAlias::Detached if is_building => {
+                let wait = building_backoff.record_failure(generation.generation);
                 warn!(
                     index = %generation.index_name,
                     generation = generation.generation,
-                    "building search index exists without its write alias; skipping it this pass so active indexing continues"
+                    backoff_ms = wait.as_millis() as u64,
+                    "building search index exists without its write alias; deferring it so active indexing continues"
                 );
                 return Ok(Ok(None));
             }
