@@ -26,6 +26,36 @@ const SWEEP_PAGE: i64 = 200;
 /// publishing.
 const IN_FLIGHT_GRACE: chrono::Duration = chrono::Duration::minutes(1);
 
+/// The default startup sweep window, in hours.
+const DEFAULT_LOOKBACK_HOURS: i64 = 72;
+
+/// The startup sweep window, in hours, from
+/// `BUZZ_DISCOVERY_REPAIR_LOOKBACK_HOURS`. Unset means the default; an
+/// invalid value logs a warning and uses the default. Zero or less disables
+/// the sweep.
+pub fn lookback_hours_from_env(value: Result<String, std::env::VarError>) -> i64 {
+    let parsed = match value {
+        Ok(value) => value.parse::<i64>().ok(),
+        Err(std::env::VarError::NotPresent) => return DEFAULT_LOOKBACK_HOURS,
+        Err(std::env::VarError::NotUnicode(_)) => None,
+    };
+    if parsed.is_none() {
+        warn!(
+            setting = "BUZZ_DISCOVERY_REPAIR_LOOKBACK_HOURS",
+            fallback_hours = DEFAULT_LOOKBACK_HOURS,
+            "invalid discovery repair lookback; using default"
+        );
+    }
+    parsed.unwrap_or(DEFAULT_LOOKBACK_HOURS)
+}
+
+/// The sweep window for `hours`. There is no upper bound: an operator who
+/// changed the relay key sets a window that covers the oldest channel. A
+/// value too large for a duration means every channel.
+pub fn lookback(hours: i64) -> chrono::Duration {
+    chrono::Duration::try_hours(hours).unwrap_or(chrono::Duration::MAX)
+}
+
 /// Publish `channel_id`'s discovery events again if any of them is missing.
 /// Returns whether it published. Healthy channels cost one indexed read and
 /// no writes. `path` names the caller in the republish metric.

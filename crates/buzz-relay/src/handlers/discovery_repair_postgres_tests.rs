@@ -8,7 +8,9 @@ use buzz_core::TenantContext;
 use nostr::{EventBuilder, Keys, Kind, Tag};
 use uuid::Uuid;
 
-use super::discovery_repair::reconcile_missing_channel_discovery_paged;
+use super::discovery_repair::{
+    lookback, lookback_hours_from_env, reconcile_missing_channel_discovery_paged,
+};
 use super::group_state_postgres_tests::{community, create_channel, http_auth, state};
 use crate::handlers::ingest::ingest_event;
 use crate::state::AppState;
@@ -243,7 +245,10 @@ async fn the_sweep_republishes_recent_channels_missing_any_discovery_kind() {
 /// missing and republishes every kind under the relay key once its window
 /// covers the channel, which the chart's upgrade note relies on.
 /// Mutation: make the sweep's probe ignore the signer → RED (the channel
-/// counts as present and is never republished).
+/// counts as present and is never republished). Cap the lookback the relay
+/// reads from its setting → RED (the wide sweep misses the channel). Drop
+/// the sweep's epoch clamp → RED (a window older than Postgres's earliest
+/// timestamp fails the sweep).
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn a_wide_sweep_republishes_discovery_another_key_signed() {
@@ -300,9 +305,10 @@ async fn a_wide_sweep_republishes_discovery_another_key_signed() {
         "the default window does not reach the channel"
     );
 
-    // The relay maps an oversized BUZZ_DISCOVERY_REPAIR_LOOKBACK_HOURS to
-    // the largest duration; the sweep must clamp it, not overflow.
-    let summary = reconcile_missing_channel_discovery_paged(&state, chrono::Duration::MAX, 10)
+    // The operator entry point: the README's wide value, read the way the
+    // relay reads BUZZ_DISCOVERY_REPAIR_LOOKBACK_HOURS.
+    let wide = lookback(lookback_hours_from_env(Ok("1000000".to_owned())));
+    let summary = reconcile_missing_channel_discovery_paged(&state, wide, 10)
         .await
         .expect("wide sweep");
     assert!(summary.repaired >= 1, "{summary:?}");
@@ -316,4 +322,12 @@ async fn a_wide_sweep_republishes_discovery_another_key_signed() {
         state.db.get_members(scope()).await.expect("members").len(),
         members.len()
     );
+
+    // Windows that start before Postgres's earliest timestamp, or overflow a
+    // duration, clamp to the epoch instead of failing the sweep.
+    for hours in [999_999_999, i64::MAX] {
+        reconcile_missing_channel_discovery_paged(&state, lookback(hours), 10)
+            .await
+            .unwrap_or_else(|error| panic!("{hours}-hour sweep: {error}"));
+    }
 }

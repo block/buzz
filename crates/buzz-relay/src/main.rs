@@ -1018,8 +1018,9 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     // BUZZ_DISCOVERY_REPAIR_LOOKBACK_HOURS (default 72; 0 turns it off). It
     // runs in the background so startup does not wait on it; replicas that
     // race on one channel are fenced by its replacement locks.
-    let discovery_lookback_hours =
-        discovery_repair_lookback_hours(std::env::var("BUZZ_DISCOVERY_REPAIR_LOOKBACK_HOURS"));
+    let discovery_lookback_hours = buzz_relay::handlers::discovery_repair::lookback_hours_from_env(
+        std::env::var("BUZZ_DISCOVERY_REPAIR_LOOKBACK_HOURS"),
+    );
     info!(
         lookback_hours = discovery_lookback_hours,
         enabled = discovery_lookback_hours > 0,
@@ -1031,7 +1032,7 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
             let result =
                 buzz_relay::handlers::discovery_repair::reconcile_missing_channel_discovery(
                     &repair_state,
-                    discovery_repair_lookback(discovery_lookback_hours),
+                    buzz_relay::handlers::discovery_repair::lookback(discovery_lookback_hours),
                 )
                 .await;
             log_discovery_repair_result(discovery_lookback_hours, result);
@@ -1753,29 +1754,6 @@ async fn run_jwks_refresh_supervisor<F, Fut>(
     }
 }
 
-fn discovery_repair_lookback_hours(value: Result<String, std::env::VarError>) -> i64 {
-    let parsed = match value {
-        Ok(value) => value.parse::<i64>().ok(),
-        Err(std::env::VarError::NotPresent) => return 72,
-        Err(std::env::VarError::NotUnicode(_)) => None,
-    };
-    if parsed.is_none() {
-        warn!(
-            setting = "BUZZ_DISCOVERY_REPAIR_LOOKBACK_HOURS",
-            fallback_hours = 72,
-            "invalid discovery repair lookback; using default"
-        );
-    }
-    parsed.unwrap_or(72)
-}
-
-/// The sweep window for `hours`. There is no upper bound: an operator who
-/// changed the relay key sets a window that covers the oldest channel. A
-/// value too large for a duration means every channel.
-fn discovery_repair_lookback(hours: i64) -> chrono::Duration {
-    chrono::Duration::try_hours(hours).unwrap_or(chrono::Duration::MAX)
-}
-
 fn log_discovery_repair_result(
     lookback_hours: i64,
     result: anyhow::Result<buzz_relay::handlers::side_effects::ReconcileSummary>,
@@ -1838,11 +1816,11 @@ mod env_filter_tests {
     #[test]
     fn discovery_repair_lookback_has_no_upper_bound() {
         assert_eq!(
-            super::discovery_repair_lookback(24 * 400),
+            buzz_relay::handlers::discovery_repair::lookback(24 * 400),
             chrono::Duration::days(400)
         );
         assert_eq!(
-            super::discovery_repair_lookback(i64::MAX),
+            buzz_relay::handlers::discovery_repair::lookback(i64::MAX),
             chrono::Duration::MAX
         );
     }
@@ -1863,7 +1841,10 @@ mod env_filter_tests {
         ] {
             let logs = logged(log_filter(None), || {
                 let value = raw.map(str::to_owned).ok_or(std::env::VarError::NotPresent);
-                assert_eq!(super::discovery_repair_lookback_hours(value), expected);
+                assert_eq!(
+                    buzz_relay::handlers::discovery_repair::lookback_hours_from_env(value),
+                    expected
+                );
             });
             assert_eq!(
                 logs.contains("invalid discovery repair lookback"),
