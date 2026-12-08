@@ -393,7 +393,7 @@ async fn routing_rebuilds_variable_community_progress_and_obeys_saved_branch_res
         let mut lease = claim(&store, request.id, "worker").await;
         let mut stages = Vec::new();
         let mut previous = None;
-        for _ in 0..14 {
+        for _ in 0..15 {
             let row = match store.get_next_stage(&lease, previous).await.unwrap() {
                 NextStage::Finished => break,
                 NextStage::Stage(row) => row,
@@ -405,7 +405,14 @@ async fn routing_rebuilds_variable_community_progress_and_obeys_saved_branch_res
                 .save_stage_success(
                     &lease,
                     row.id,
-                    if row.stage == "wait_for_draining" {
+                    if row.stage == "gate_user" {
+                        serde_json::json!({"identity_receipt":{"request_id":request.id,"pubkey":request.target,
+                            "identity_revoked":true,"identity_blocked":true,"revoked_at":"2026-11-18T23:00:00Z"}})
+                    } else if row.stage == "delete_account" {
+                        serde_json::json!({
+                            "deletion_receipt":{"request_id":request.id,"pubkey":request.target,"account_deleted":true}
+                        })
+                    } else if row.stage == "wait_for_draining" {
                         serde_json::json!({"drained":true})
                     } else if row.stage == "purge_content" {
                         serde_json::json!({"content": {"record": "delete_complete"}})
@@ -421,7 +428,7 @@ async fn routing_rebuilds_variable_community_progress_and_obeys_saved_branch_res
             previous = None;
         }
         assert_eq!(store.get(request.id).await.unwrap().status, "completed");
-        assert_eq!(stages.len(), 4 + count as usize * 3);
+        assert_eq!(stages.len(), 5 + count as usize * 3);
         assert_eq!(
             stages.iter().filter(|(s, _)| s == "purge_profile").count(),
             count as usize
@@ -518,7 +525,7 @@ async fn corrupt_inventory_history_and_results_fail_without_inventing_progress()
 
 #[tokio::test]
 #[ignore = "requires Postgres"]
-async fn real_user_requires_gate_then_global_media_before_community_cleanup() {
+async fn legacy_skipped_gate_resumes_community_cleanup_without_deleting_identity() {
     let (store, _) = fixture().await;
     let target = nostr::Keys::generate().public_key().to_hex();
     let community = Uuid::new_v4();
@@ -551,6 +558,8 @@ async fn real_user_requires_gate_then_global_media_before_community_cleanup() {
     assert_eq!(gate.target_community_id, None);
     let options = super::super::worker::RunOptions {
         db: Db::from_pool(store.pool.clone()),
+        identity: None,
+        cleanup_verified: false,
         media: None,
         row_ids: None,
         relay_pubkey: Some(nostr::Keys::generate().public_key().to_hex()),
@@ -563,17 +572,16 @@ async fn real_user_requires_gate_then_global_media_before_community_cleanup() {
         options: &options,
         report: None,
     };
-    super::super::handlers::dispatch(&store, &lease, &gate, &options)
+    // Replay a successful placeholder gate journaled by the previous release.
+    store.start_stage(&lease, gate.id).await.unwrap();
+    store
+        .save_stage_success(
+            &lease,
+            gate.id,
+            serde_json::json!({"execution_mode":"delete","implemented":false}),
+        )
         .await
         .unwrap();
-    let saved = store.inspect(request.id).await.unwrap();
-    assert_eq!(saved.stage_history[0].status, "completed");
-    assert_eq!(
-        saved.stage_history[0].metadata_json["result"],
-        serde_json::json!({
-            "execution_mode": "delete", "implemented": false
-        })
-    );
     let NextStage::Stage(drain) = store.get_next_stage(&lease, Some(gate.id)).await.unwrap() else {
         panic!("expected drain");
     };

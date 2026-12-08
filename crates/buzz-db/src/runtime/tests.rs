@@ -805,6 +805,100 @@ async fn match_nothing_reads_take_no_connection() {
     );
 }
 
+/// Routed reads naming NIP-SL schedule kinds (`30360` or `30361`) must pin
+/// directly to the writer pool without touching the reader pool across all
+/// three routed entry points (`query_events_routed`,
+/// `query_events_routed_bounded`, and `count_events_routed`), while a normal
+/// kind (`9`) still routes through the reader first.
+#[tokio::test]
+async fn schedule_kind_routed_reads_skip_reader_pool() {
+    use buzz_core::kind::{KIND_SCHEDULE_INSTRUCTION, KIND_SCHEDULE_STATUS};
+    use metrics_util::debugging::DebuggingRecorder;
+
+    let dead_pool = || {
+        sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_millis(200))
+            .connect_lazy("postgres://unused@127.0.0.1:1/unused") // sadscan:disable np.postgres.1
+            .expect("lazy pool")
+    };
+    let mut db = Db::from_pools(dead_pool(), dead_pool());
+    db.set_replica_read_max_age_for_tests(Some(std::time::Duration::from_secs(3600)));
+    db.fence().force_open_for_tests(chrono::Utc::now());
+    let community = CommunityId::from_uuid(Uuid::new_v4());
+
+    let query_for = |kinds: Vec<i32>| {
+        let mut q = EventQuery::for_community(community);
+        q.kinds = Some(kinds);
+        q.limit = Some(1);
+        q
+    };
+
+    for (label, kinds) in [
+        ("instruction", vec![KIND_SCHEDULE_INSTRUCTION as i32]),
+        ("status", vec![KIND_SCHEDULE_STATUS as i32]),
+        ("mixed", vec![9, KIND_SCHEDULE_INSTRUCTION as i32]),
+    ] {
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        let q = query_for(kinds);
+
+        db.query_events_routed(q.scope(), "test", &q)
+            .await
+            .expect_err("dead writer pool must fail");
+        db.query_events_routed_bounded(q.scope(), "test", &q)
+            .await
+            .expect_err("dead writer pool must fail");
+        db.count_events_routed(q.scope(), "test", &q)
+            .await
+            .expect_err("dead writer pool must fail");
+
+        let roles: std::collections::BTreeSet<_> = snapshotter
+            .snapshot()
+            .into_vec()
+            .into_iter()
+            .filter(|(key, _, _, _)| key.key().name() == "buzz_db_pool_acquire_attempts_total")
+            .filter_map(|(key, _, _, _)| {
+                key.key()
+                    .labels()
+                    .find(|label| label.key() == "pool_role")
+                    .map(|label| label.value().to_owned())
+            })
+            .collect();
+        assert_eq!(
+            roles,
+            ["writer"].map(str::to_owned).into(),
+            "{label} routed reads must pin directly to writer without trying reader"
+        );
+    }
+
+    // Control: a non-schedule kind still attempts the reader first.
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let control = query_for(vec![9]);
+    db.query_events_routed(control.scope(), "test", &control)
+        .await
+        .expect_err("dead pools must fail");
+    let control_roles: std::collections::BTreeSet<_> = snapshotter
+        .snapshot()
+        .into_vec()
+        .into_iter()
+        .filter(|(key, _, _, _)| key.key().name() == "buzz_db_pool_acquire_attempts_total")
+        .filter_map(|(key, _, _, _)| {
+            key.key()
+                .labels()
+                .find(|label| label.key() == "pool_role")
+                .map(|label| label.value().to_owned())
+        })
+        .collect();
+    assert_eq!(
+        control_roles,
+        ["reader", "writer"].map(str::to_owned).into(),
+        "control kind:9 read must try reader before falling back to writer"
+    );
+}
+
 #[test]
 fn read_budget_zero_disables_and_large_values_clamp_to_staleness() {
     assert_eq!(read_budget_from_ms(0), None, "0 = bounded routing off");

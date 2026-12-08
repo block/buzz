@@ -1975,6 +1975,7 @@ mod postgres_tests {
         query.kinds = Some(vec![30_350]);
         query.authors = Some(vec![keys.public_key().to_bytes().to_vec()]);
         query.d_tag = Some("install".to_string());
+        query.reader = Some(keys.public_key().to_bytes().to_vec());
         query.limit = Some(1);
         let events = crate::event::query_events(&pool, &query)
             .await

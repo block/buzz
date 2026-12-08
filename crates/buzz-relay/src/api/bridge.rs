@@ -116,6 +116,9 @@ pub(crate) struct ProvenCaller {
     pub(crate) token_owner: Option<nostr::PublicKey>,
     /// The class the verified assertion states (Enforce only).
     pub(crate) issuer: Option<buzz_auth::ActorClass>,
+    /// Verified NIP-FI assertion + admission timestamps moved from admission so
+    /// `DeferredNipFi` is built lazily only for `kind:30360`.
+    deferred_nip_fi_inputs: Option<crate::nip_fi_http::DeferredNipFiInputs>,
     slot: AccessSlot,
 }
 
@@ -132,15 +135,27 @@ impl ProvenCaller {
         let issuer = admission
             .assertion()
             .map(buzz_auth::VerifiedAssertion::actor_class);
-        let (event_id_bytes, signed_at) = admission.into_extra();
+        let ((event_id_bytes, signed_at), deferred_nip_fi_inputs) = admission.into_deferred_parts();
         Self {
             pubkey,
             event_id_bytes,
             signed_at,
             token_owner,
             issuer,
+            deferred_nip_fi_inputs,
             slot: slot.clone(),
         }
+    }
+
+    /// Build `DeferredNipFi` lazily for `kind:30360` instructions only.
+    pub(crate) fn deferred_nip_fi(&self) -> Option<crate::handlers::ingest::DeferredNipFi> {
+        self.deferred_nip_fi_inputs.as_ref().map(|inputs| {
+            crate::handlers::ingest::DeferredNipFi::from_assertion(
+                &inputs.assertion,
+                inputs.admitted_at_mono,
+                inputs.admitted_at_storage,
+            )
+        })
     }
 
     /// Record the filters the request reads.
@@ -1544,18 +1559,55 @@ async fn submit_event_authed(
         issuer: caller.issuer,
     };
 
-    // Typing indicators are ephemeral: broadcast to the channel, never stored.
+    // Typing indicators and observer frames are ephemeral: fanned out, never
+    // stored.
+    let event_id = event.id.to_hex();
+    let published = move |published: Result<(), IngestError>| {
+        published.map(|()| crate::handlers::ingest::IngestResult {
+            event_id,
+            accepted: true,
+            message: String::new(),
+        })
+    };
     let result = if is_typing {
-        let event_id = event.id.to_hex();
-        crate::handlers::event::publish_http_typing(state, tenant, event, pubkey)
-            .await
-            .map(|()| crate::handlers::ingest::IngestResult {
-                event_id,
-                accepted: true,
-                message: String::new(),
-            })
+        published(crate::handlers::event::publish_http_typing(state, tenant, event, pubkey).await)
+    } else if kind_u32 == buzz_core::kind::KIND_AGENT_OBSERVER_FRAME {
+        published(
+            crate::handlers::event::publish_http_agent_observer(state, tenant, event, pubkey).await,
+        )
     } else {
-        crate::handlers::ingest::ingest_event(state, tenant, event, auth).await
+        // Only `kind:30360` consumes `DeferredActionAdmission`; avoid parsing
+        // and running a redundant Schnorr verification on `x-auth-tag` for
+        // ordinary live events (`kind:9`, reactions, profiles, agent posts).
+        let deferred = (u32::from(event.kind.as_u16())
+            == buzz_core::kind::KIND_SCHEDULE_INSTRUCTION)
+            .then(|| {
+                // Populate the deferred NIP-OA credential only when NIP-OA actually
+                // verified the admitted owner and no NIP-FI token owner superseded it.
+                let (admitted_owner, nip_oa_auth_tag) = if let Some(owner) = token_owner {
+                    (Some(owner.to_bytes()), None)
+                } else if let Some(tag) = auth_tag {
+                    match super::relay_members::extract_nip_oa_owner(
+                        &pubkey_bytes,
+                        Some(tag),
+                        signed_auth_created_at,
+                    ) {
+                        Some(owner) => (Some(owner.to_bytes()), Some(tag.to_owned())),
+                        None => (None, None),
+                    }
+                } else {
+                    (None, None)
+                };
+                crate::handlers::ingest::DeferredActionAdmission {
+                    nip_fi: caller.deferred_nip_fi(),
+                    nip_oa_auth_tag,
+                    admitted_owner,
+                }
+            });
+        crate::handlers::ingest::ingest_event_with_deferred_admission(
+            state, tenant, event, auth, deferred,
+        )
+        .await
     };
 
     // A ban caught after admission is still an admission refusal: a verified
@@ -1583,6 +1635,14 @@ async fn submit_event_authed(
             }
             return SubmitOutcome::Err {
                 response: crate::nip_fi_core::http_denial(class),
+            };
+        }
+        Err(IngestError::NipFiDenied(_)) => {
+            crate::handlers::ingest::reject_with_transport("http", "auth");
+            return SubmitOutcome::Err {
+                response: crate::nip_fi_core::http_denial(
+                    buzz_auth::DenialClass::AuthorizationDenied,
+                ),
             };
         }
         other => other.map_err(IngestError::into_legacy),
@@ -1633,10 +1693,10 @@ async fn submit_event_authed(
                 response: e.into_response(),
             }
         }
-        // `into_legacy` never returns `Ban`; it would fail closed here.
-        Err(IngestError::Ban { .. }) => {
+        // `into_legacy` never returns `Ban` or `NipFiDenied`; fail closed here.
+        Err(IngestError::Ban { .. } | IngestError::NipFiDenied(_)) => {
             crate::handlers::ingest::reject_with_transport("http", "error");
-            let e = internal_error("ban refusal reached the legacy mapping");
+            let e = internal_error("ban/nip-fi refusal reached the legacy mapping");
             SubmitOutcome::Err {
                 response: e.into_response(),
             }
@@ -2275,11 +2335,8 @@ async fn query_member_events(
         if let Some(channel) = extract_buzz_channel(raw) {
             query.custom_tag = Some(("buzz-channel".into(), channel.into()));
         }
-        // Shared-gated visibility pushdown: must mirror WS REQ so that a page of
-        // newer private events does not starve older shared ones off the page.
-        if crate::handlers::req::filter_can_match_shared_gated_kinds(filter) {
-            query.shared_gated_reader = Some(pubkey_bytes.clone());
-        }
+        // SQL visibility pushdown (author-only and shared-gated kinds) before ORDER/LIMIT.
+        query.reader = Some(pubkey_bytes.clone());
 
         match extract_before_id(raw) {
             BeforeId::Malformed => {
@@ -2625,8 +2682,6 @@ async fn count_member_events(
             &accessible_channels,
             &named_only,
         );
-        let needs_author_only_filtering =
-            crate::handlers::req::filter_can_match_author_only_kinds(filter);
         // Same result-gated guard as the WS COUNT handler: force the per-event
         // fallback for filters that can match 44200 or 30622 unless #p=[self]
         // is safely pushed down (existence leak otherwise).
@@ -2676,19 +2731,9 @@ async fn count_member_events(
             if let Some(channel) = extract_buzz_channel(raw) {
                 query.custom_tag = Some(("buzz-channel".into(), channel.into()));
             }
-            // Shared-gated visibility pushdown: same as REQ and /query paths, so
-            // the fallback's query_events call doesn't over-fetch private rows.
-            if needs_shared_gate_filtering {
-                query.shared_gated_reader = Some(pubkey_bytes.clone());
-            }
-            let author_is_self = filter.authors.as_ref().is_some_and(|authors| {
-                !authors.is_empty()
-                    && authors
-                        .iter()
-                        .all(|a| a.to_hex().eq_ignore_ascii_case(&authed_pubkey_hex))
-            });
+            // SQL visibility pushdown (author-only and shared-gated kinds) before ORDER/LIMIT.
+            query.reader = Some(pubkey_bytes.clone());
             if crate::handlers::req::filter_fully_pushable(filter)
-                && (!needs_author_only_filtering || author_is_self)
                 && !needs_result_gated_filtering
                 && !needs_shared_gate_filtering
             {
@@ -2753,20 +2798,10 @@ async fn count_member_events(
             if let Some(channel) = extract_buzz_channel(raw) {
                 query.custom_tag = Some(("buzz-channel".into(), channel.into()));
             }
-            // Shared-gated visibility pushdown: pre-filter before ORDER/LIMIT on
-            // the fallback query_events path.
-            if needs_shared_gate_filtering {
-                query.shared_gated_reader = Some(pubkey_bytes.clone());
-            }
+            // SQL visibility pushdown (author-only and shared-gated kinds) before ORDER/LIMIT.
+            query.reader = Some(pubkey_bytes.clone());
 
-            let author_is_self = filter.authors.as_ref().is_some_and(|authors| {
-                !authors.is_empty()
-                    && authors
-                        .iter()
-                        .all(|a| a.to_hex().eq_ignore_ascii_case(&authed_pubkey_hex))
-            });
             if crate::handlers::req::filter_fully_pushable(filter)
-                && (!needs_author_only_filtering || author_is_self)
                 && !needs_result_gated_filtering
                 && !needs_shared_gate_filtering
             {
@@ -3660,6 +3695,7 @@ pub(crate) mod postgres_tests {
                 signed_at: None,
                 token_owner: None,
                 issuer: None,
+                deferred_nip_fi_inputs: None,
                 slot: AccessSlot::default(),
             };
             caller.read_artifact(&raw);
@@ -11799,6 +11835,7 @@ pub(crate) mod postgres_tests {
                         signed_at: Some(nostr::Timestamp::now().as_secs()),
                         token_owner: None,
                         issuer: None,
+                        deferred_nip_fi_inputs: None,
                         slot: AccessSlot::default(),
                     },
                     None,
@@ -11895,7 +11932,8 @@ pub(crate) mod postgres_tests {
                      (LIKE public.join_policy_acceptances INCLUDING ALL); \
                  CREATE TABLE {schema}.communities (LIKE public.communities INCLUDING ALL); \
                  CREATE TABLE {schema}.events (LIKE public.events INCLUDING ALL); \
-                 CREATE TABLE {schema}.event_mentions (LIKE public.event_mentions INCLUDING ALL);"
+                 CREATE TABLE {schema}.event_mentions (LIKE public.event_mentions INCLUDING ALL); \
+                 CREATE TABLE {schema}.scheduled_sends (LIKE public.scheduled_sends INCLUDING ALL);"
             )))
             .execute(state.db.pool())
             .await
@@ -11982,6 +12020,7 @@ pub(crate) mod postgres_tests {
                     signed_at: Some(nostr::Timestamp::now().as_secs()),
                     token_owner: None,
                     issuer: None,
+                    deferred_nip_fi_inputs: None,
                     slot: AccessSlot::default(),
                 },
                 None,
@@ -12136,6 +12175,7 @@ pub(crate) mod postgres_tests {
                         token_owner: None,
                         issuer: None,
                         slot: AccessSlot::default(),
+                        deferred_nip_fi_inputs: None,
                     };
                     query_member_events(&state, &tenant, &body, &caller)
                         .await

@@ -41,6 +41,46 @@ pub const MIN_NIP_FI_TIMESTAMP_SECS: i64 = -8_334_601_228_800;
 /// the `nip_fi_disconnects` timestamp `CHECK` constraints.
 pub const MAX_NIP_FI_TIMESTAMP_SECS: i64 = 8_210_266_876_799;
 
+/// Canonical NIP-FI deferred-action fence predicate (`NIP-FI.md` §Deferred
+/// actions), shared by acceptance, release-time rechecks, background
+/// disconnect sweeps, and sweep-gated disconnect pruning.
+macro_rules! nip_fi_fence_sql {
+    ($d:literal, $iat_s:literal, $iat_n:literal, $adm_s:literal, $adm_n:literal) => {
+        concat!(
+            "(",
+            $d,
+            "revoke_through IS NULL OR (",
+            $iat_s,
+            ", ",
+            $iat_n,
+            ") <= (",
+            $d,
+            "revoke_through, 0)) AND ((",
+            $adm_s,
+            ", ",
+            $adm_n,
+            ") <= (",
+            $d,
+            "recorded_at_secs, ",
+            $d,
+            "recorded_at_nanos) OR (",
+            $adm_s,
+            ", ",
+            $adm_n,
+            ") < (",
+            $d,
+            "until_secs, ",
+            $d,
+            "until_nanos))"
+        )
+    };
+}
+pub(crate) use nip_fi_fence_sql;
+
+/// Default maximum retained (`is_active = false`) disconnect records per
+/// `(mode, issuer)`.
+pub const DEFAULT_MAX_RETAINED_DISCONNECT_RECORDS_PER_ISSUER: i64 = 50_000;
+
 /// Minimum connection lifetime floor applied when sizing `retain_until_secs`,
 /// matching `ceil(max(recorded_at, until)) + max(L, 60s) + drift`.
 pub const MIN_DISCONNECT_LIFETIME_SECS: i64 = 60;
@@ -91,6 +131,9 @@ pub struct NipFiCommandClaim<'a> {
     pub until_nanos: i32,
     /// Per-issuer cap on active (`is_active = true`) rows.
     pub active_capacity: i64,
+    /// Per-issuer cap on unexpired retained historical (`is_active = false` and
+    /// `retain_until_secs > now`) rows.
+    pub retained_capacity: i64,
     /// Configured `max_connection_lifetime_secs` used to size `retain_until_secs`.
     pub max_connection_lifetime_secs: i64,
 }
@@ -201,6 +244,44 @@ pub async fn lock_nip_fi_target_exclusive(
     Ok(())
 }
 
+/// Acquire shared per-`(mode, issuer, target)` advisory locks in deterministic
+/// sorted `(mode, target)` order.
+///
+/// Used by deferred-action release transactions so concurrent releases never
+/// block each other while any concurrent disconnect waits for an in-flight
+/// release past its fence check before committing and answering `200`.
+pub async fn lock_nip_fi_targets_shared(
+    conn: &mut PgConnection,
+    modes: &[NipFiDisconnectMode],
+    issuer: &str,
+    author: &[u8; 32],
+    owner: Option<[u8; 32]>,
+) -> Result<()> {
+    let mut keys: Vec<(NipFiDisconnectMode, &[u8; 32])> = Vec::with_capacity(modes.len() * 2);
+    for &mode in modes {
+        keys.push((mode, author));
+        if let Some(ref owner) = owner {
+            if owner != author {
+                keys.push((mode, owner));
+            }
+        }
+    }
+    keys.sort_unstable();
+    keys.dedup();
+    for (mode, target) in keys {
+        sqlx::query(
+            "SELECT pg_advisory_xact_lock_shared(\
+                 hashtextextended('buzz_nip_fi_target:' || $1 || ':' || $2 || ':' || encode($3, 'hex'), 0))",
+        )
+        .bind(mode.as_str())
+        .bind(issuer)
+        .bind(target.as_slice())
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(())
+}
+
 fn validate_command_claim(claim: &NipFiCommandClaim<'_>) -> Result<Duration> {
     let issuer_chars = claim.issuer.chars().count();
     if issuer_chars == 0 || issuer_chars > MAX_NIP_FI_ISSUER_LEN {
@@ -224,9 +305,9 @@ fn validate_command_claim(claim: &NipFiCommandClaim<'_>) -> Result<Duration> {
             )));
         }
     }
-    if claim.active_capacity <= 0 {
+    if claim.active_capacity <= 0 || claim.retained_capacity <= 0 {
         return Err(DbError::InvalidData(
-            "active_capacity must be positive".to_string(),
+            "disconnect capacities must be positive".to_string(),
         ));
     }
     if claim.ttl_secs == 0 {
@@ -441,6 +522,75 @@ impl Db {
                 .execute(&mut *tx)
                 .await?;
             }
+        } else {
+            // 3b. Past-until command: never touches the active row or active cap.
+            // Insert an immutable historical row (is_active = false) for deferred-
+            // action fencing unless an existing row for (mode, issuer, target)
+            // already fences every admission this command fences and stays retained
+            // at least as long.
+            let already_dominated: bool = sqlx::query_scalar(
+                "SELECT EXISTS( \
+                     SELECT 1 FROM nip_fi_disconnects \
+                     WHERE mode = $1 AND issuer = $2 AND target_pubkey = $3 \
+                       AND (revoke_through IS NULL \
+                            OR ($4::bigint IS NOT NULL AND revoke_through >= $4)) \
+                       AND (($5, $6) <= (recorded_at_secs, recorded_at_nanos) \
+                            OR ($5, $6) < (until_secs, until_nanos)) \
+                       AND retain_until_secs >= $7 \
+                 )",
+            )
+            .bind(mode_str)
+            .bind(claim.issuer)
+            .bind(claim.target_pubkey.as_slice())
+            .bind(claim.revoke_through)
+            .bind(now_secs)
+            .bind(now_nanos)
+            .bind(retain_until_secs)
+            .fetch_one(&mut *tx)
+            .await?;
+
+            if !already_dominated {
+                // Count only unexpired historical rows (`retain_until_secs > now`)
+                // so expired history waiting for the background pruner can never
+                // cause a 503 deny-set-full on past-until commands.
+                let retained_count: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM nip_fi_disconnects \
+                     WHERE mode = $1 AND issuer = $2 AND NOT is_active \
+                       AND retain_until_secs > $3",
+                )
+                .bind(mode_str)
+                .bind(claim.issuer)
+                .bind(now_secs)
+                .fetch_one(&mut *tx)
+                .await?;
+
+                if retained_count >= claim.retained_capacity {
+                    return Ok(NipFiClaimOutcome::Full);
+                }
+
+                sqlx::query(
+                    "INSERT INTO nip_fi_disconnects ( \
+                         mode, issuer, target_pubkey, is_active, revoke_through, \
+                         recorded_at_secs, recorded_at_nanos, \
+                         until_secs, until_nanos, retain_until_secs \
+                     ) VALUES ($1, $2, $3, false, $4, $5, $6, $7, $8, $9)",
+                )
+                .bind(mode_str)
+                .bind(claim.issuer)
+                .bind(claim.target_pubkey.as_slice())
+                .bind(claim.revoke_through)
+                .bind(now_secs)
+                .bind(now_nanos)
+                .bind(
+                    claim
+                        .until_secs
+                        .clamp(MIN_NIP_FI_TIMESTAMP_SECS, MAX_NIP_FI_TIMESTAMP_SECS),
+                )
+                .bind(claim.until_nanos)
+                .bind(retain_until_secs)
+                .execute(&mut *tx)
+                .await?;
+            }
         }
 
         // 4. Record the replay claim and prune a small batch of expired replay
@@ -544,7 +694,12 @@ impl Db {
     }
 
     /// Delete up to `limit` expired rows from `nip_fi_disconnects` whose
-    /// `retain_until_secs` has elapsed and that are no longer active.
+    /// `retain_until_secs` has elapsed, that are no longer active, and that no
+    /// longer fence any pending row in `scheduled_sends`.
+    ///
+    /// Sweep-gated retention keeps disconnect rows around `max(L, 60s) + drift`
+    /// in steady state while holding them for up to the full 120-day schedule
+    /// horizon if a disconnect sweep is delayed or a community is write-fenced.
     #[datastore_span(name = "prune_expired_nip_fi_disconnects", system = "postgresql")]
     pub async fn prune_expired_nip_fi_disconnects(&self, limit: i64) -> Result<u64> {
         if limit <= 0 {
@@ -553,17 +708,50 @@ impl Db {
         let mut conn =
             crate::observability::acquire_writer(&self.pool, WriterOperation::Maintenance).await?;
         let (_, now_secs, now_nanos) = storage_clock_now_on(&mut conn).await?;
-        let deleted = sqlx::query(
+        // scope-lint: fleet: operator-global nip_fi_disconnects pruner checks pending scheduled_sends across all non-tombstone communities
+        let deleted = sqlx::query(concat!(
             "DELETE FROM nip_fi_disconnects \
              WHERE id IN ( \
-                 SELECT id FROM nip_fi_disconnects \
-                 WHERE retain_until_secs <= $1 \
-                   AND (NOT is_active OR (until_secs, until_nanos) <= ($1, $2)) \
-                 ORDER BY retain_until_secs, id \
+                 SELECT d.id FROM nip_fi_disconnects d \
+                 WHERE d.retain_until_secs <= $1 \
+                   AND (NOT d.is_active OR (d.until_secs, d.until_nanos) <= ($1, $2)) \
+                   AND NOT EXISTS ( \
+                       SELECT 1 FROM scheduled_sends s \
+                       JOIN communities c ON c.id = s.community_id \
+                       WHERE s.state = 'pending' \
+                         AND c.deletion_state <> 'tombstone' \
+                         AND s.issuer = d.issuer \
+                         AND s.author = d.target_pubkey \
+                         AND ",
+            nip_fi_fence_sql!(
+                "d.",
+                "s.iat_secs",
+                "s.iat_nanos",
+                "s.admitted_at_secs",
+                "s.admitted_at_nanos"
+            ),
+            "      ) \
+                   AND NOT EXISTS ( \
+                       SELECT 1 FROM scheduled_sends s \
+                       JOIN communities c ON c.id = s.community_id \
+                       WHERE s.state = 'pending' \
+                         AND c.deletion_state <> 'tombstone' \
+                         AND s.issuer = d.issuer \
+                         AND s.owner = d.target_pubkey \
+                         AND ",
+            nip_fi_fence_sql!(
+                "d.",
+                "s.iat_secs",
+                "s.iat_nanos",
+                "s.admitted_at_secs",
+                "s.admitted_at_nanos"
+            ),
+            "      ) \
+                 ORDER BY d.retain_until_secs, d.id \
                  LIMIT $3 \
-                 FOR UPDATE SKIP LOCKED \
-             )",
-        )
+                 FOR UPDATE OF d SKIP LOCKED \
+             )"
+        ))
         .bind(now_secs)
         .bind(now_nanos)
         .bind(limit)
@@ -631,6 +819,7 @@ mod tests {
             until_secs: 1_800_000_000,
             until_nanos: 0,
             active_capacity: 10,
+            retained_capacity: 10,
             max_connection_lifetime_secs: 3_600,
         };
         assert!(validate_command_claim(&base).is_ok());
@@ -682,6 +871,7 @@ mod postgres_tests {
             until_secs,
             until_nanos,
             active_capacity: 10,
+            retained_capacity: 10,
             max_connection_lifetime_secs: 3_600,
         }
     }
@@ -772,9 +962,9 @@ mod postgres_tests {
         assert_eq!(denies[0].until_nanos, 123_000_000);
         assert_eq!(denies[0].revoke_through, Some(now_secs));
 
-        // 3. Past-until command records ONLY the replay claim: does not widen
-        // the active cutoff row, does not insert a historical row, and never
-        // hits active capacity.
+        // 3. Past-until whole-key command does NOT widen active cutoff row and
+        // does NOT consume active capacity, instead inserting an immutable
+        // historical row for deferred-action fencing.
         let mut past = claim(issuer, "jti-past", target, now_secs - 5, 0, None);
         past.active_capacity = 1; // already at active cap (1)
         assert_eq!(
@@ -808,13 +998,14 @@ mod postgres_tests {
         .await
         .unwrap();
         assert_eq!(
-            historical_count, 0,
-            "past-until command records only the replay claim"
+            historical_count, 1,
+            "past-until command inserts one immutable historical row for deferred actions"
         );
 
         // 3b. Negative `until_secs` (disconnect now, no future block) also
-        // takes the past-until replay-only path without returning InvalidData.
-        let mut neg_past = claim(issuer, "jti-past-neg", target, -100, 0, None);
+        // takes the past-until path without returning InvalidData.
+        let neg_issuer = "https://neg-until.example";
+        let mut neg_past = claim(neg_issuer, "jti-past-neg", target, -100, 0, None);
         neg_past.active_capacity = 1;
         assert_eq!(
             db.claim_nip_fi_disconnect(NipFiDisconnectMode::Enforce, &neg_past)
@@ -952,8 +1143,42 @@ mod postgres_tests {
         .await
         .unwrap();
         assert_eq!(
-            preserved_whole_keys, 1,
-            "the demoted expired whole-key row stays intact"
+            preserved_whole_keys, 2,
+            "both the earlier past-until row and the demoted expired whole-key row stay intact"
+        );
+
+        // 6b. Retained-row cap counts ONLY unexpired historical rows
+        // (`retain_until_secs > now`): 2 unexpired historical rows block at cap 2,
+        // expiring one past `retain_until_secs` immediately frees capacity without
+        // waiting for the background pruner.
+        let mut past_cap = claim(issuer, "jti-past-cap", [0x55; 32], now_secs - 5, 0, None);
+        past_cap.retained_capacity = 2;
+        assert_eq!(
+            db.claim_nip_fi_disconnect(NipFiDisconnectMode::Enforce, &past_cap)
+                .await
+                .unwrap(),
+            NipFiClaimOutcome::Full
+        );
+        // Age one historical row past `retain_until_secs`; same jti now fits cap 2.
+        sqlx::query(
+            "UPDATE nip_fi_disconnects \
+             SET retain_until_secs = $1 \
+             WHERE id = ( \
+                 SELECT id FROM nip_fi_disconnects \
+                 WHERE mode = 'enforce' AND issuer = $2 AND NOT is_active \
+                 ORDER BY id LIMIT 1 \
+             )",
+        )
+        .bind(now_secs - 1)
+        .bind(issuer)
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            db.claim_nip_fi_disconnect(NipFiDisconnectMode::Enforce, &past_cap)
+                .await
+                .unwrap(),
+            NipFiClaimOutcome::Claimed
         );
 
         // 7. Expiry is judged by `clock_timestamp()` AFTER acquiring advisory
@@ -985,9 +1210,18 @@ mod postgres_tests {
             wait_task.await.unwrap().unwrap(),
             NipFiClaimOutcome::Claimed
         );
-        let third_rows: i64 = sqlx::query_scalar(
+        let third_active: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM nip_fi_disconnects \
-             WHERE mode = 'enforce' AND issuer = $1 AND target_pubkey = $2",
+             WHERE mode = 'enforce' AND issuer = $1 AND target_pubkey = $2 AND is_active",
+        )
+        .bind(issuer)
+        .bind(third.as_slice())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let third_historical: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM nip_fi_disconnects \
+             WHERE mode = 'enforce' AND issuer = $1 AND target_pubkey = $2 AND NOT is_active",
         )
         .bind(issuer)
         .bind(third.as_slice())
@@ -995,8 +1229,12 @@ mod postgres_tests {
         .await
         .unwrap();
         assert_eq!(
-            third_rows, 0,
+            third_active, 0,
             "expiry must be judged by post-lock clock_timestamp(), not caller submission time"
+        );
+        assert_eq!(
+            third_historical, 1,
+            "expired post-lock command records only an inactive historical row"
         );
 
         // 8. Concurrent claims for one issuer serialize on `lock_nip_fi_issuer`
@@ -1041,6 +1279,55 @@ mod postgres_tests {
         .await
         .unwrap();
         assert_eq!(concurrent_active, 2);
+
+        // 8b. Concurrent past-until claims for one issuer serialize on
+        // `lock_nip_fi_issuer` and never overshoot `retained_capacity`.
+        let concurrent_ret_issuer = "https://concurrent-ret-cap.example";
+        let mut ret_tasks = Vec::new();
+        for idx in 0u8..8 {
+            let db_c = db.clone();
+            ret_tasks.push(tokio::spawn(async move {
+                let jti = format!("jti-conc-ret-{idx}");
+                let mut c = claim(
+                    concurrent_ret_issuer,
+                    &jti,
+                    [0x80 + idx; 32],
+                    now_secs - 10,
+                    0,
+                    None,
+                );
+                c.retained_capacity = 2;
+                db_c.claim_nip_fi_disconnect(NipFiDisconnectMode::Enforce, &c)
+                    .await
+                    .unwrap()
+            }));
+        }
+        let mut ret_claimed = 0usize;
+        let mut ret_full = 0usize;
+        for task in ret_tasks {
+            match task.await.unwrap() {
+                NipFiClaimOutcome::Claimed => ret_claimed += 1,
+                NipFiClaimOutcome::Full => ret_full += 1,
+                other => panic!("unexpected concurrent retained outcome: {other:?}"),
+            }
+        }
+        assert_eq!(
+            ret_claimed, 2,
+            "concurrent retained claims must honor cap=2"
+        );
+        assert_eq!(
+            ret_full, 6,
+            "remaining concurrent retained claims must return Full"
+        );
+        let concurrent_retained: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM nip_fi_disconnects \
+             WHERE mode = 'enforce' AND issuer = $1 AND NOT is_active",
+        )
+        .bind(concurrent_ret_issuer)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(concurrent_retained, 2);
 
         // 9. Every schema CHECK constraint rejects out-of-range writes under its
         // own constraint name (distinct targets so unique indexes cannot mask it).
@@ -1151,12 +1438,18 @@ mod postgres_tests {
         let pruned_replays = db.prune_expired_nip_fi_command_replays(100).await.unwrap();
         assert!(pruned_replays >= 1);
 
+        let expected_inactive: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM nip_fi_disconnects WHERE NOT is_active")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!(expected_inactive >= 4);
         sqlx::query("UPDATE nip_fi_disconnects SET retain_until_secs = $1 WHERE NOT is_active")
             .bind(now_secs - 1)
             .execute(&pool)
             .await
             .unwrap();
         let pruned_disconnects = db.prune_expired_nip_fi_disconnects(100).await.unwrap();
-        assert_eq!(pruned_disconnects, 1);
+        assert_eq!(pruned_disconnects, expected_inactive as u64);
     }
 }

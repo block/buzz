@@ -31,6 +31,24 @@ impl UserDeletionStore {
         reason: Option<&str>,
         read_only: bool,
     ) -> Result<EntityRequest> {
+        self.submit_with_account_option(subject, requested_by, reason, read_only, false)
+            .await
+    }
+
+    /// Include the external account choice in the inventory approved for this request.
+    pub async fn submit_with_account_option(
+        &self,
+        subject: &str,
+        requested_by: &str,
+        reason: Option<&str>,
+        read_only: bool,
+        skip_account: bool,
+    ) -> Result<EntityRequest> {
+        if read_only && skip_account {
+            return Err(DbError::DeletionSafety(
+                "skip-account requires a deletion request".into(),
+            ));
+        }
         let subject = normalize_user_deletion_pubkey(subject)?;
         let target = if read_only {
             format!("read-only:{subject}")
@@ -59,14 +77,23 @@ impl UserDeletionStore {
         .bind(&target)
         .fetch_one(&mut *tx)
         .await?;
-        if request.requested_by != requested_by || request.reason.as_deref() != reason {
+        if request.requested_by != requested_by
+            || request.reason.as_deref() != reason
+            || (request.status != "submitted"
+                && super::UserDeletionInventory::read(&request)?.skip_account != skip_account)
+        {
             return Err(DbError::DeletionSafety(format!(
                 "target already has request {}; inspect it before resubmission",
                 request.id
             )));
         }
         if request.status == "submitted" {
-            let inventory = super::discovery::generate_inventory_on(&mut tx, &subject).await?;
+            let mut inventory = super::discovery::generate_inventory_on(&mut tx, &subject).await?;
+            if skip_account {
+                // Older workers must reject an inventory that excludes external account operations.
+                inventory["workflow_version"] = 3.into();
+                inventory["skip_account"] = true.into();
+            }
             let digest = inventory_digest(&inventory)?;
             // scope-lint: manual: updates entity_deletion_requests by id, which is not a tenant table; {} is columns
             request = sqlx::query_as(sqlx::AssertSqlSafe(format!(

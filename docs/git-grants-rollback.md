@@ -2,7 +2,7 @@
 
 Stored grants (kind:9062, the `git_grants` table) replaced the NIP-OA `git=`
 tag grant. This is how to return to the tag grant on a database that has
-already applied migrations 0118 and 0119.
+already applied migrations 0120 and 0121.
 
 ## Rolling out
 
@@ -11,7 +11,7 @@ A deletion executor from a release before stored grants doesn't purge
 community's grants behind. So follow the rollout order in
 [database.md](database.md#checklist-adding-a-tenant-owned-community_id-table):
 
-1. Apply migrations 0118 and 0119.
+1. Apply migrations 0120 and 0121.
 2. Upgrade every deletion executor that can run, including a drain job
    pinned to its own image, or suspend them and wait until no run is in
    flight.
@@ -28,9 +28,9 @@ executor after it still purges the table.
 A plain `git revert` of the grant commits removes three things that a
 database which ran them still needs:
 
-- `migrations/0118_git_grants.sql` and
-  `migrations/0119_git_grants_revoke_event.sql`. With auto-migration on, a
-  relay without them refuses to start: `migration 118 was previously applied
+- `migrations/0120_git_grants.sql` and
+  `migrations/0121_git_grants_revoke_event.sql`. With auto-migration on, a
+  relay without them refuses to start: `migration 120 was previously applied
   but is missing in the resolved migrations`. The grant commits added these
   files as 0114 and 0115, and merges of `main` moved them after `main`'s
   later migrations. Reverting the commits that added them deletes the moved
@@ -89,7 +89,7 @@ stored grants no longer count.
 
 ## Check it
 
-On a copy of a database that has applied 0118 and 0119 and holds grants:
+On a copy of a database that has applied 0120 and 0121 and holds grants:
 
 1. `buzz-admin migrate` completes.
 2. `buzz-admin audit-verify` reports `"verified": true`.

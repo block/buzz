@@ -228,20 +228,33 @@ impl CommunityTx {
         }
     }
 
+    /// Run any staged channel TTL refreshes now, clearing the staged set so
+    /// [`CommunityTx::commit`] will not run them a second time.
+    ///
+    /// Callers that insert a channel event and then lock another table also
+    /// locked by channel deletion (such as `scheduled_sends`) call this before
+    /// acquiring that second lock, preserving the deletion lock order
+    /// (channel TTL/row lock before `scheduled_sends`) and avoiding deadlocks.
+    pub async fn flush_channel_ttl_refreshes(&mut self) -> Result<()> {
+        let channels = std::mem::take(&mut self.ttl_refresh_channels);
+        if !channels.is_empty() {
+            crate::store::event_follow_up::refresh_channel_ttls(
+                &mut self.tx,
+                self.scope.community(),
+                &channels,
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
     /// Commit the transaction. This is the only commit path for admitted
     /// writes.
     ///
     /// Refreshes the TTL of every channel that received an event first, as
     /// the last statement before COMMIT.
     pub async fn commit(mut self) -> Result<()> {
-        if !self.ttl_refresh_channels.is_empty() {
-            crate::store::event_follow_up::refresh_channel_ttls(
-                &mut self.tx,
-                self.scope.community(),
-                &self.ttl_refresh_channels,
-            )
-            .await?;
-        }
+        self.flush_channel_ttl_refreshes().await?;
         self.tx.commit().await?;
         if let Some(producer) = self.push_enqueue {
             for event in self.push_events {

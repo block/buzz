@@ -6,9 +6,11 @@
 
 mod community_policy;
 mod invites;
+mod members;
 mod membership_policy;
 pub use community_policy::{community_nip_fi_policy_status, set_community_nip_fi_policy};
 pub use invites::mint_community_invite;
+pub use members::{list_community_members, write_community_member};
 pub use membership_policy::{community_membership_policy, set_community_membership_policy};
 
 use crate::access::{AccessSlot, AuthMethod, AuthResult};
@@ -1275,6 +1277,7 @@ mod postgres_tests {
     mod creation_policy_postgres_tests;
     mod initial_policy_postgres_tests;
     mod invite_postgres_tests;
+    mod member_postgres_tests;
     mod membership_policy_postgres_tests;
     mod operator_grant_postgres_tests;
     use std::{

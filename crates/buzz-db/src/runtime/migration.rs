@@ -51,8 +51,9 @@ pub(crate) async fn run_migrations_through(pool: &PgPool, target: i64) -> Result
 /// the historical fence objects. These fixtures never migrate further.
 #[cfg(test)]
 pub(crate) async fn add_catalog_schema_after_fence_retirement(pool: &PgPool) -> Result<()> {
-    // Tenant tables (0106, 0107, 0118) and upload lease attribution (0111).
-    for version in [106, 107, 111, 118] {
+    // Tenant tables (0106, 0107, 0117, 0120), operator-global NIP-FI disconnect
+    // tables indexed by 0117 (0114), and upload lease attribution (0111).
+    for version in [106, 107, 111, 114, 117, 120] {
         let migration = MIGRATOR
             .iter()
             .find(|migration| migration.version == version)
@@ -635,6 +636,23 @@ mod postgres_tests {
             haystack.matches(needle).count()
         }
 
+        // A crate with a dedicated database can run its own migrator if its
+        // migrations contain no relay community tables.
+        fn checked_migrator_path(crate_dir: &std::path::Path) -> std::path::PathBuf {
+            let migrations = crate_dir.join("migrations");
+            for entry in std::fs::read_dir(&migrations).expect("read gateway migrations") {
+                let path = entry.expect("read gateway migration entry").path();
+                let sql = std::fs::read_to_string(&path).expect("read gateway migration");
+                assert!(
+                    !sql.to_ascii_lowercase().contains("community_id"),
+                    "{} defines community-scoped data; its migrator would bypass the \
+                     schema/destruction lock and must move under buzz-db migrations",
+                    path.display()
+                );
+            }
+            crate_dir.join("src/postgres.rs")
+        }
+
         // Build the needles so this test's own source never matches them.
         let migrate_macro = ["sqlx", "::migrate!"].concat();
         let migrator_run = ["MIGRATOR", ".run("].concat();
@@ -643,24 +661,9 @@ mod postgres_tests {
         let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let this_file = manifest_dir.join("src/runtime/migration.rs");
         let crates_dir = manifest_dir.parent().expect("workspace crates dir");
-        // The push gateway migrates its own dedicated authority database; it
-        // never holds relay tenant tables, so it is exempt from the relay
-        // schema/destruction lock. The community_id check below keeps that
-        // exemption honest.
-        let push_gateway_exception = crates_dir.join("buzz-push-gateway/src/postgres.rs");
-        let push_gateway_migrations = crates_dir.join("buzz-push-gateway/migrations");
-        for entry in
-            std::fs::read_dir(&push_gateway_migrations).expect("read push gateway migrations")
-        {
-            let path = entry.expect("read push gateway migration entry").path();
-            let sql = std::fs::read_to_string(&path).expect("read push gateway migration");
-            assert!(
-                !sql.to_ascii_lowercase().contains("community_id"),
-                "{} defines community-scoped data; its migrator would bypass the \
-                 schema/destruction lock and must move under buzz-db migrations",
-                path.display()
-            );
-        }
+        let push_gateway_migrator = checked_migrator_path(&crates_dir.join("buzz-push-gateway"));
+        let webhook_gateway_migrator =
+            checked_migrator_path(&crates_dir.join("buzz-webhook-gateway"));
         let mut files = Vec::new();
         rust_sources(crates_dir, &mut files);
         for path in &files {
@@ -677,7 +680,7 @@ mod postgres_tests {
                     "migration.rs must embed the migrator once, run it once in production, \
                      and have one test-only and one production bounded run"
                 );
-            } else if *path == push_gateway_exception {
+            } else if *path == push_gateway_migrator || *path == webhook_gateway_migrator {
                 continue;
             } else {
                 assert_eq!(
@@ -1590,6 +1593,7 @@ mod postgres_tests {
             "search_index_generations",
             "nip_fi_command_replays",
             "nip_fi_disconnects",
+            "scheduled_sends",
         ] {
             assert_eq!(
                 columns(&desired, table).await,
@@ -2663,7 +2667,9 @@ mod postgres_tests {
             .expect_err("deletion refuses a catalog missing later tenant tables")
             .to_string();
         assert!(
-            drift.contains("(missing=git_grants,search_backfill,search_outbox, unknown=)"),
+            drift.contains(
+                "(missing=git_grants,scheduled_sends,search_backfill,search_outbox, unknown=)"
+            ),
             "deletion must accept the pre-retirement fences: {drift}"
         );
         run_migrations(&pool).await.expect("apply all migrations");
@@ -2722,7 +2728,9 @@ mod postgres_tests {
             .expect_err("deletion refuses a catalog missing later tenant tables")
             .to_string();
         assert!(
-            drift.contains("(missing=git_grants,search_backfill,search_outbox, unknown=)"),
+            drift.contains(
+                "(missing=git_grants,scheduled_sends,search_backfill,search_outbox, unknown=)"
+            ),
             "deletion must accept the catalog before the drop: {drift}"
         );
         run_migrations(&pool).await.expect("apply all migrations");
@@ -2788,15 +2796,15 @@ mod postgres_tests {
 
     #[tokio::test]
     #[ignore = "requires Postgres"]
-    async fn migration_0116_verifies_a_prebuilt_governance_head_index() {
+    async fn migration_0118_verifies_a_prebuilt_governance_head_index() {
         let pool = connect_test_pool().await;
         reset_public_schema(&pool).await;
-        run_migrations_through(&pool, 115).await.unwrap();
+        run_migrations_through(&pool, 117).await.unwrap();
         sqlx::query("CREATE INDEX idx_audit_governance_head ON audit_log (created_at)")
             .execute(&pool)
             .await
             .unwrap();
-        let error = run_migrations_through(&pool, 116).await.unwrap_err();
+        let error = run_migrations_through(&pool, 118).await.unwrap_err();
         assert!(
             error
                 .to_string()
@@ -2813,9 +2821,9 @@ mod postgres_tests {
         .execute(&pool)
         .await
         .unwrap();
-        run_migrations_through(&pool, 116)
+        run_migrations_through(&pool, 118)
             .await
-            .expect("0116 applies over a verified prebuild");
+            .expect("0118 applies over a verified prebuild");
     }
 
     /// Verify migration 0044 applies cleanly against a DB that has rows in

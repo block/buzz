@@ -137,7 +137,7 @@ Success response (`200`, `Cache-Control: no-store`):
 
 Adapters MUST issue dedicated [NIP-FI](NIP-FI.md) assertions whose protected `typ` is exactly `nip-fi+jwt` and that carry the NIP-FI required claims; as NIP-FI requires, `sub` is never an email address. The assertion's `aud` MUST be `https://` followed by the authority of the canonical `relay_url`, unchanged: `wss://community.example.com` maps to `https://community.example.com`, `wss://c.example.com:8443` to `https://c.example.com:8443`, and `wss://[2001:db8::1]:8443` to `https://[2001:db8::1]:8443`. This is the canonical host URI of the community the relay resolves from the connection's `Host`. The assertion's `nostr_pubkey` MUST be the key that signs the NIP-42 relay login; the relay rejects any other key. Clients MUST reject a response whose `nostr_pubkey` differs from the key sent in the request.
 
-An adapter MUST NOT issue an assertion for an agent key through a user's own authentication. It MUST issue agent-key assertions only under an owner-authorized grant: a durable record, created through the owner's own authentication, that binds the agent key to the owner. A grant MAY be held by the agent as a credential or kept by the adapter for agents it operates. The adapter MUST issue only while the owner authorization recorded in the grant remains valid. Revoking the owner MUST invalidate every grant the owner authorized before the revocation, and a later authentication by the owner MUST NOT revalidate them. Agent-key assertions follow NIP-FI "Agent keys". [Agent keys](#agent-keys) defines the grant routes.
+An adapter MUST NOT issue an assertion for an agent key through a user's own authentication. It MUST issue agent-key assertions only under an owner-authorized grant: a durable record, created through the owner's own authentication, that binds the agent key to the owner. A grant MAY be held by the agent as a credential or kept by the adapter for agents it operates. The adapter MUST issue only while the owner authorization recorded in the grant remains valid. Revoking the owner MUST invalidate every grant the owner authorized before the revocation, and a later authentication by the owner MUST NOT revalidate them. To revoke live sessions and pending deferred actions (such as [NIP-SL](NIP-SL.md) scheduled sends) of both the owner and their agents, the adapter sends a [NIP-FI](NIP-FI.md#deferred-actions) disconnect command for the owner's key (`nostr_owner_pubkey`). Agent-key assertions follow NIP-FI "Agent keys". [Agent keys](#agent-keys) defines the grant routes.
 
 A client that rejects a `200` response, including one it cannot parse, MUST treat it as a refusal: keep the session, show it as refused, and not retry automatically.
 
@@ -369,6 +369,35 @@ Nostr-Federated-Identity: Bearer <compact-JWS-assertion>
 
 WebSocket connections send only `Nostr-Federated-Identity` on the upgrade request and then prove the key with NIP-42 AUTH. Blossom media routes carry a kind `24242` event in `Authorization`. See NIP-FI for both.
 
+## Optional operator account deletion
+
+For an approved account deletion, a relay operator can configure the adapter base URL
+(`{adapter_base}`). Both routes accept authenticated POST requests from the authorized operator workload.
+Adapters MUST restrict these routes to that workload and validate the target in
+the configured identity domain. Clients and ordinary user sessions have no authority
+to invoke them. The operator configures authenticated transport separately.
+
+Both requests contain a `request_id` (the deletion UUID) and `pubkey` (the
+human's lowercase hex public key). On success, return HTTP 200 and echo both
+fields. The request ID correlates the operation with an approved deletion.
+It does not by itself guarantee deduplication.
+
+| Route | When called | Additional success fields |
+| --- | --- | --- |
+| `POST {adapter_base}/v1/identity/block-access` | Before local cleanup. Block new access and revoke existing sessions and agent authorizations for the target. | `identity_blocked: true`, `identity_revoked: true`, and an RFC 3339 `revoked_at` |
+| `POST {adapter_base}/v1/identity/delete-account` | After local cleanup is verified. Remove the target's upstream login and adapter account. | `account_deleted: true` once both are gone |
+
+Before returning a block receipt, the adapter MUST stop issuing NIP-FI assertions
+for the user and for every agent grant the user authorized. It MUST disconnect
+the user's key and each affected agent key using the
+[NIP-FI issuer-to-relay Admin disconnect API](NIP-FI.md#admin-disconnect-api).
+
+When a lookup succeeds and finds no adapter account for the key, either route MAY return HTTP 404 with exactly `{"error":"account_not_found","request_id":"…","pubkey":"…"}`. The ID and key MUST match the request. This response describes the adapter account only. Identity conflicts and dependency failures MUST return a different error.
+
+A timeout, partial deletion, or response that fails to confirm the requested
+operation requires inspection before another attempt. A deployment without
+an identity provider can skip both operations and complete local cleanup.
+
 ## Security Considerations
 
 - Clients MUST send `session_token` only to the adapter's origin (the scheme, host, and port of `{adapter_base}`), and MUST NOT send it to a relay or any other origin. A leaked session token lets its holder request assertions for a key they control until the adapter binds the user to a key.
@@ -378,6 +407,7 @@ WebSocket connections send only `Nostr-Federated-Identity` on the upgrade reques
 - A bound session resists a leaked session token, not a leaked key. A key stored in software can be copied by malware that runs as the user; a non-extractable hardware key resists that. This NIP does not define key attestation, so the adapter cannot tell the two apart.
 - `ES256` is not post-quantum cryptography. Moving to a larger elliptic curve alone does not provide post-quantum security. The ML-DSA-87 profile upgrades the device proof only; it does not upgrade NIP-98, NIP-42, NIP-FI issuer signatures, TLS, or the upstream identity provider. Operators SHOULD inventory those dependencies and plan their migration separately. See the [NSA's December 2026 transition advisory](https://www.nsa.gov/Press-Room/Press-Releases-Statements/Press-Release-View/Article/4662430/nsa-advises-immediate-transition-to-post-quantum-cryptography-to-protect-nation/).
 - The 5-second `iat` future limit for proofs is tighter than the 120-second NIP-98 window. A client whose clock runs ahead by more than that gets `invalid_dpop_proof` on every bound request.
+- A block receipt confirms the adapter revoked access. Communities that admit users without federated identity can still accept the user’s or an agent’s key during cleanup or afterward.
 
 ## Privacy
 
