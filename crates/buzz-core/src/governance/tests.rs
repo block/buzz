@@ -150,3 +150,110 @@ fn commands_cannot_author_unsupported_requirements() {
     let plain = rules(serde_json::json!({"type":"review","count":1,"group":null}));
     assert!(Command::parse(&with(&plain)).is_ok());
 }
+
+// docs/nips/NIP-GG.md is the wire contract clients build against. Every kind
+// and every tagged variant must appear there, and the matches are exhaustive,
+// so a new variant does not compile until it is listed here and in the NIP.
+#[test]
+fn nip_gg_names_every_kind_and_wire_variant() {
+    use crate::kind::{KIND_GIT_EVIDENCE, KIND_GIT_GRANT, KIND_GOVERNANCE_STATE};
+    let nip = include_str!("../../../../docs/nips/NIP-GG.md");
+    for kind in [
+        KIND_GOVERNANCE_COMMAND,
+        KIND_GIT_EVIDENCE,
+        KIND_GIT_GRANT,
+        KIND_GOVERNANCE_STATE,
+    ] {
+        assert!(nip.contains(&format!("`kind:{kind}`")), "kind {kind}");
+    }
+    let requirements = [
+        Requirement::AdminPush,
+        Requirement::NoForce,
+        Requirement::NoDelete,
+        Requirement::Review {
+            count: 1,
+            group: None,
+        },
+        Requirement::FreshTarget { required: true },
+        Requirement::Check { name: "c".into() },
+        Requirement::Codeowners,
+    ];
+    for r in &requirements {
+        match r {
+            Requirement::AdminPush
+            | Requirement::NoForce
+            | Requirement::NoDelete
+            | Requirement::Review { .. }
+            | Requirement::FreshTarget { .. }
+            | Requirement::Check { .. }
+            | Requirement::Codeowners => {}
+        }
+    }
+    let bodies = [
+        Body::Floor {
+            rules: vec![],
+            labels: Default::default(),
+            max_grant_seconds: 1,
+        },
+        Body::Trusted {
+            checks: Default::default(),
+        },
+        Body::Labels {
+            values: Default::default(),
+        },
+        Body::Rules { rules: vec![] },
+        Body::Bind {
+            channel: Uuid::nil(),
+        },
+    ];
+    for b in &bodies {
+        match b {
+            Body::Floor { .. }
+            | Body::Trusted { .. }
+            | Body::Labels { .. }
+            | Body::Rules { .. }
+            | Body::Bind { .. } => {}
+        }
+    }
+    let evidence = [
+        EvidenceBody::Approval { approved: true },
+        EvidenceBody::Check {
+            name: "c".into(),
+            passed: true,
+        },
+    ];
+    for e in &evidence {
+        match e {
+            EvidenceBody::Approval { .. } | EvidenceBody::Check { .. } => {}
+        }
+    }
+    let tag = |v: serde_json::Value| format!("\"type\":\"{}\"", v["type"].as_str().unwrap());
+    let tags = requirements
+        .iter()
+        .map(|r| tag(serde_json::to_value(r).unwrap()))
+        .chain(bodies.iter().map(|b| tag(serde_json::to_value(b).unwrap())))
+        .chain(
+            evidence
+                .iter()
+                .map(|e| tag(serde_json::to_value(e).unwrap())),
+        );
+    for t in tags {
+        assert!(nip.contains(&t), "NIP-GG does not name {t}");
+    }
+    for level in [GrantAction::Read, GrantAction::Push, GrantAction::Manage] {
+        let name = serde_json::to_value(&level).unwrap();
+        assert!(
+            nip.contains(&format!("`{}`", name.as_str().unwrap())),
+            "{name}"
+        );
+    }
+    for d in [
+        "`floor`",
+        "`trusted`",
+        "`labels:<repo>`",
+        "`rules:<repo>`",
+        "`bind:<repo>`",
+    ] {
+        assert!(nip.contains(d), "{d}");
+    }
+}
