@@ -76,7 +76,7 @@ pub trait ProviderAdapter: Send + Sync {
 pub fn adapter(provider: Provider) -> &'static dyn ProviderAdapter {
     match provider {
         Provider::Github => &github::GitHub,
-        Provider::Internal => &internal::Internal,
+        Provider::Internal => &internal::InternalProvider,
         Provider::Pagerduty => &pagerduty::PagerDuty,
     }
 }
