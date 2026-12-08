@@ -1271,6 +1271,19 @@ async fn publish_channel_ephemeral(
     // The membership gate reads this row anyway, so fetching it here costs
     // no extra query on the per-pulse typing path.
     let channel = super::ingest::load_channel_for_write(tenant, state, ch_id).await?;
+    publish_channel_ephemeral_read(state, tenant, event, ch_id, pubkey_bytes, channel).await
+}
+
+/// [`publish_channel_ephemeral`] after its channel read: `channel` is the
+/// row read before the membership gate, `None` if it was missing then.
+pub(super) async fn publish_channel_ephemeral_read(
+    state: &Arc<AppState>,
+    tenant: &TenantContext,
+    event: Event,
+    ch_id: uuid::Uuid,
+    pubkey_bytes: &[u8],
+    channel: Option<buzz_db::channel::ChannelRecord>,
+) -> Result<(), IngestError> {
     // Membership refusals are client-input rejections, and the shared
     // gate's message text is surfaced verbatim.
     super::ingest::check_channel_membership(
@@ -1282,11 +1295,15 @@ async fn publish_channel_ephemeral(
         super::ingest::ChannelWrite::Post,
     )
     .await?;
+    // The gate refuses a channel that is still missing, so a miss that
+    // passed it is a channel created since, which may be a group whose
+    // creator the gate just passed. Refuse it rather than publish without
+    // the group check; typing is resent on the next pulse.
+    let Some(channel) = channel else {
+        return Err(IngestError::Rejected("invalid: channel not found".into()));
+    };
     // A group is open, so anything published to it reaches anyone who names it.
-    if channel
-        .as_ref()
-        .is_some_and(|ch| super::groups::is_group(&ch.channel_type))
-    {
+    if super::groups::is_group(&channel.channel_type) {
         return Err(IngestError::Rejected(format!(
             "invalid: {}",
             super::groups::GROUP_TAKES_NO_POSTS

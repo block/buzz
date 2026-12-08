@@ -1546,6 +1546,25 @@ fn single_edit_target(event: &Event) -> Result<Vec<u8>, String> {
     buzz_core::media::first_edit_target(event).ok_or_else(|| EDIT_TARGET_DENIED.to_string())
 }
 
+/// Whether events of `kind` skip ingest's generic membership gate.
+/// kind:9021 (join) needs no prior membership, and for kind:9007 (create)
+/// the channel does not exist yet; its creator becomes the owner. For
+/// kind:40003, 9002, 9005 and 9008 the per-kind validators are the
+/// authority: each enforces its own authorization and fails closed, so the
+/// owning human can act on a private agent channel without being a member
+/// (see `validate_edit_ownership` and `validate_admin_event`).
+fn skips_membership_gate(kind: u32) -> bool {
+    matches!(
+        kind,
+        KIND_NIP29_JOIN_REQUEST
+            | KIND_NIP29_CREATE_GROUP
+            | KIND_STREAM_MESSAGE_EDIT
+            | KIND_NIP29_EDIT_METADATA
+            | KIND_NIP29_DELETE_EVENT
+            | KIND_NIP29_DELETE_GROUP
+    )
+}
+
 /// Validate kind:40003 edit ownership — event.pubkey must match target's effective author,
 /// or the actor must be the owning human of the agent that authored the target message.
 async fn validate_edit_ownership(
@@ -3239,20 +3258,7 @@ async fn ingest_event_in_mode(
         _ => None,
     };
     if let Some(ch_id) = channel_id {
-        // kind:9021 (join) doesn't require prior membership.
-        // kind:9007 (create) — channel doesn't exist yet; creator becomes owner in step 16.
-        // kind:40003/9002/9005/9008 — per-kind validators are the authority; they
-        // individually enforce authorization and fail closed. Bypassing the generic
-        // member/open gate here lets the owning human act on private agent channels
-        // without being a member (OQ1 decision; see validate_edit_ownership /
-        // validate_admin_event for per-kind enforcement).
-        let skip_membership = kind_u32 == KIND_NIP29_JOIN_REQUEST
-            || kind_u32 == KIND_NIP29_CREATE_GROUP
-            || kind_u32 == KIND_STREAM_MESSAGE_EDIT
-            || kind_u32 == KIND_NIP29_EDIT_METADATA
-            || kind_u32 == KIND_NIP29_DELETE_EVENT
-            || kind_u32 == KIND_NIP29_DELETE_GROUP;
-        if !skip_membership {
+        if !skips_membership_gate(kind_u32) {
             // Spec AuthCheck (line 794): emit the verdict at the actual
             // call site. claimed_community comes from the event's h tag
             // (recorded separately to bite M2 / M8 — claim or A-host
@@ -3464,6 +3470,16 @@ async fn ingest_event_in_mode(
         // so the archived and group gates below see it.
         if channel_row.is_none() && kind_u32 != KIND_NIP29_CREATE_GROUP {
             channel_row = load_channel_for_write(tenant, state, ch_id).await?;
+            // A kind that skipped the membership gate had no read of its
+            // channel there. One still missing now would reach its
+            // validator unchecked by the gates below, and a group created
+            // in between would take it.
+            if channel_row.is_none() && skips_membership_gate(kind_u32) {
+                return Err(match target_denial {
+                    Some(reason) => target_denied(reason),
+                    None => IngestError::Rejected("invalid: channel not found".into()),
+                });
+            }
         }
 
         // Metadata edits and Solo member role changes decide the
@@ -3490,7 +3506,7 @@ async fn ingest_event_in_mode(
         // it would be readable by anyone who names it.
         if let Some(channel) = &channel_row {
             if super::groups::is_group(&channel.channel_type)
-                && !super::groups::takes_kind(kind_u32)
+                && (!super::groups::takes_kind(kind_u32) || !event.content.is_empty())
             {
                 return Err(match target_denial {
                     Some(reason) => target_denied(reason),
@@ -3734,13 +3750,16 @@ async fn ingest_event_in_mode(
             }
         }
         // With `admin_adds` on, only a non-member's join is refused: an
-        // active member's join changes nothing and succeeds.
+        // active member's join changes nothing and succeeds. A group refuses
+        // every join: a member's would change nothing but still be stored in
+        // the open group, where anyone who names it reads it.
         if let (Some(ch_id), Some(ch)) = (channel_id, channel_row.as_ref()) {
             if ch.admin_adds
-                && !state
-                    .is_member_cached(tenant.community(), ch_id, &event.pubkey.to_bytes())
-                    .await
-                    .map_err(|e| IngestError::Internal(format!("error: {}", e.kind())))?
+                && (super::groups::is_group(&ch.channel_type)
+                    || !state
+                        .is_member_cached(tenant.community(), ch_id, &event.pubkey.to_bytes())
+                        .await
+                        .map_err(|e| IngestError::Internal(format!("error: {}", e.kind())))?)
             {
                 return Err(IngestError::Rejected(
                     "restricted: only owners and admins can add people to this channel".into(),

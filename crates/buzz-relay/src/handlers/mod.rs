@@ -35,6 +35,8 @@ mod edit_metadata_postgres_tests;
 /// EVENT handler — WS dispatcher → ingest pipeline → fan-out.
 pub mod event;
 #[cfg(test)]
+mod group_gates_postgres_tests;
+#[cfg(test)]
 pub(crate) mod group_state_postgres_tests;
 /// Rules for groups (`channel_type = group`).
 pub(crate) mod groups;

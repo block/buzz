@@ -65,7 +65,9 @@ pub(crate) const GROUP_TAKES_NO_POSTS: &str = "a group is a list of people and t
 /// Whether a group takes events of `kind`: only the kinds that create,
 /// edit, delete or change the members of a group, plus deletions (kind:5
 /// and kind:9005), so an admin can still remove anything that got in. A
-/// kind:9021 is taken so that its refusal names `admin_adds`.
+/// kind:9021 is taken so that its refusal names `admin_adds`. A group takes
+/// none of them with content (see [`create_admin_adds`] for a create): each
+/// would be another post.
 pub(crate) fn takes_kind(kind: u32) -> bool {
     matches!(
         kind,
@@ -85,8 +87,9 @@ pub(crate) fn takes_kind(kind: u32) -> bool {
 /// `admin_adds` is the value its tags ask for, `false` when absent. A group
 /// is open, listed and permanent and has `admin_adds` on, whatever the event
 /// leaves out (a group's default visibility is open); a tag that asks
-/// otherwise ([`tag_error`]) is refused rather than ignored. Other types
-/// keep what they ask for.
+/// otherwise ([`tag_error`]) is refused rather than ignored, and so is one
+/// with content, which a group takes on none of its kinds ([`takes_kind`]).
+/// Other types keep what they ask for.
 pub(crate) fn create_admin_adds(
     channel_type: ChannelType,
     event: &Event,
@@ -94,6 +97,9 @@ pub(crate) fn create_admin_adds(
 ) -> Result<bool, &'static str> {
     if channel_type != ChannelType::Group {
         return Ok(admin_adds);
+    }
+    if !event.content.is_empty() {
+        return Err(GROUP_TAKES_NO_POSTS);
     }
     match tag_error(event) {
         Some(error) => Err(error),
@@ -157,6 +163,24 @@ mod tests {
             .tags(tags)
             .sign_with_keys(&Keys::generate())
             .expect("sign")
+    }
+
+    /// A group create carries no content: it would be the group's first
+    /// post. A stream's create keeps its content.
+    /// Mutation: drop the content refusal from `create_admin_adds` → RED.
+    #[test]
+    fn a_group_create_carries_no_content() {
+        let create = EventBuilder::new(Kind::Custom(9007), "hello")
+            .sign_with_keys(&Keys::generate())
+            .expect("sign");
+        assert_eq!(
+            create_admin_adds(ChannelType::Group, &create, false),
+            Err(GROUP_TAKES_NO_POSTS)
+        );
+        assert_eq!(
+            create_admin_adds(ChannelType::Stream, &create, false),
+            Ok(false)
+        );
     }
 
     /// Mutation: return `Ok(admin_adds)` for groups, or drop the

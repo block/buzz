@@ -108,11 +108,25 @@ async fn persist_command_event(
     db: &buzz_db::Db,
     tenant: &TenantContext,
     event: &Event,
-    channel_id_override: Option<Uuid>,
+    channel: CommandChannel,
 ) -> Result<PersistResult, IngestError> {
-    persist_command_event_traced(db, tenant, event, channel_id_override)
+    persist_command_event_traced(db, tenant, event, channel)
         .await
         .map_err(|error| error.response)
+}
+
+/// Where a command event is stored.
+#[derive(Clone, Copy, Debug)]
+enum CommandChannel {
+    /// The channel in the event's `h` tag, or the community home without
+    /// one. Only for commands that check that channel before persisting.
+    FromHTag,
+    /// This channel, whatever the event's `h` tag says.
+    Channel(Uuid),
+    /// The community home, whatever the event's `h` tag says. For commands
+    /// that act on no channel: an `h` tag must not file them under one,
+    /// where `#h` readers of that channel would see them.
+    Home,
 }
 
 /// A command write's failure: the error the client gets, and the database
@@ -166,11 +180,15 @@ async fn persist_command_event_traced(
     db: &buzz_db::Db,
     tenant: &TenantContext,
     event: &Event,
-    channel_id_override: Option<Uuid>,
+    channel: CommandChannel,
 ) -> Result<PersistResult, PersistError> {
     use buzz_db::replaceable::{ParameterizedReplacePrecondition, ParameterizedReplaceStatus};
 
-    let channel_id = channel_id_override.or_else(|| extract_channel_id(event));
+    let channel_id = match channel {
+        CommandChannel::FromHTag => extract_channel_id(event),
+        CommandChannel::Channel(channel_id) => Some(channel_id),
+        CommandChannel::Home => None,
+    };
     let mut tx = db
         .begin_event_write_transaction(buzz_db::WriteScope::channel_or_home(
             tenant.community(),
@@ -603,7 +621,7 @@ async fn handle_dm_open(
     }
 
     // Persist the command event (idempotency) — returns open transaction
-    let tx = match persist_command_event(&state.db, tenant, event, None).await? {
+    let tx = match persist_command_event(&state.db, tenant, event, CommandChannel::Home).await? {
         PersistResult::Duplicate => {
             return Ok(IngestResult {
                 event_id: event.id.to_hex(),
@@ -813,7 +831,8 @@ async fn handle_dm_add_member(
     }
 
     // Persist the command event — returns open transaction
-    let tx = match persist_command_event(&state.db, tenant, event, None).await? {
+    let tx = match persist_command_event(&state.db, tenant, event, CommandChannel::FromHTag).await?
+    {
         PersistResult::Duplicate => {
             return Ok(IngestResult {
                 event_id: event.id.to_hex(),
@@ -976,7 +995,8 @@ async fn handle_dm_hide(
     }
 
     // Persist the command event — returns open transaction
-    let tx = match persist_command_event(&state.db, tenant, event, None).await? {
+    let tx = match persist_command_event(&state.db, tenant, event, CommandChannel::FromHTag).await?
+    {
         PersistResult::Duplicate => {
             return Ok(IngestResult {
                 event_id: event.id.to_hex(),
@@ -1132,7 +1152,8 @@ async fn handle_workflow_def(
     let hash = compute_definition_hash(&definition_json_final);
 
     // Persist the command event — returns open transaction
-    let tx = match persist_command_event(&state.db, tenant, event, None).await? {
+    let tx = match persist_command_event(&state.db, tenant, event, CommandChannel::FromHTag).await?
+    {
         PersistResult::Duplicate => {
             return Ok(IngestResult {
                 event_id: event.id.to_hex(),
@@ -1281,7 +1302,16 @@ async fn handle_workflow_trigger(
     // Persist the command event under the workflow channel even though the
     // trigger event itself only carries the workflow UUID. Storing channel
     // triggers as global events leaks workflow IDs to unrelated relay members.
-    let tx = match persist_command_event(&state.db, tenant, event, workflow.channel_id).await? {
+    let tx = match persist_command_event(
+        &state.db,
+        tenant,
+        event,
+        workflow
+            .channel_id
+            .map_or(CommandChannel::FromHTag, CommandChannel::Channel),
+    )
+    .await?
+    {
         PersistResult::Duplicate => {
             return Ok(IngestResult {
                 event_id: event.id.to_hex(),
@@ -1464,7 +1494,7 @@ async fn handle_approval_grant(
     check_approver_spec(&approval.approver_spec, &self_hex)?;
 
     // Persist the command event — returns open transaction
-    let tx = match persist_command_event(&state.db, tenant, event, None).await? {
+    let tx = match persist_command_event(&state.db, tenant, event, CommandChannel::Home).await? {
         PersistResult::Duplicate => {
             return Ok(IngestResult {
                 event_id: event.id.to_hex(),
@@ -1575,7 +1605,7 @@ async fn handle_approval_deny(
     check_approver_spec(&approval.approver_spec, &self_hex)?;
 
     // Persist the command event — returns open transaction
-    let tx = match persist_command_event(&state.db, tenant, event, None).await? {
+    let tx = match persist_command_event(&state.db, tenant, event, CommandChannel::Home).await? {
         PersistResult::Duplicate => {
             return Ok(IngestResult {
                 event_id: event.id.to_hex(),
@@ -1907,9 +1937,10 @@ mod postgres_tests {
         let created_at = Timestamp::now().as_secs();
         let holder = workflow_event(&keys, workflow_id, created_at, None, "holder");
         // Holds the workflow's replacement lock until it is dropped.
-        let PersistResult::Inserted(held) = persist_command_event(&db, &tenant, &holder, None)
-            .await
-            .expect("persist the lock holder")
+        let PersistResult::Inserted(held) =
+            persist_command_event(&db, &tenant, &holder, CommandChannel::FromHTag)
+                .await
+                .expect("persist the lock holder")
         else {
             panic!("the first workflow write must insert");
         };
@@ -1935,7 +1966,7 @@ mod postgres_tests {
             .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("command-span-test")));
         let result = {
             let _guard = tracing::subscriber::set_default(subscriber);
-            persist_command_event(&timed_out_db, &tenant, &blocked, None).await
+            persist_command_event(&timed_out_db, &tenant, &blocked, CommandChannel::FromHTag).await
         };
         drop(held);
         let error = match result {
@@ -1987,16 +2018,21 @@ mod postgres_tests {
 
         let tagged = workflow_event(&keys, Uuid::new_v4(), now, None, "tagged");
         let tagged_channel = extract_channel_id(&tagged).expect("h tag");
-        let result = persist_command_event(&db, &tenant, &tagged, None)
+        let result = persist_command_event(&db, &tenant, &tagged, CommandChannel::FromHTag)
             .await
             .expect("persist tagged");
         assert_eq!(scope_of(result), Scope::Channel(community, tagged_channel));
 
         let override_channel = Uuid::new_v4();
         let overridden = workflow_event(&keys, Uuid::new_v4(), now, None, "override");
-        let result = persist_command_event(&db, &tenant, &overridden, Some(override_channel))
-            .await
-            .expect("persist override");
+        let result = persist_command_event(
+            &db,
+            &tenant,
+            &overridden,
+            CommandChannel::Channel(override_channel),
+        )
+        .await
+        .expect("persist override");
         assert_eq!(
             scope_of(result),
             Scope::Channel(community, override_channel)
@@ -2005,7 +2041,7 @@ mod postgres_tests {
         let channel_less = EventBuilder::new(Kind::Custom(41010), "")
             .sign_with_keys(&keys)
             .expect("sign");
-        let result = persist_command_event(&db, &tenant, &channel_less, None)
+        let result = persist_command_event(&db, &tenant, &channel_less, CommandChannel::FromHTag)
             .await
             .expect("persist channel-less");
         assert_eq!(scope_of(result), Scope::Home(community));
@@ -2028,7 +2064,13 @@ mod postgres_tests {
             Some(&missing_revision),
             "missing-revision",
         );
-        let error = match persist_command_event(&db, &tenant, &missing_revision_update, None).await
+        let error = match persist_command_event(
+            &db,
+            &tenant,
+            &missing_revision_update,
+            CommandChannel::FromHTag,
+        )
+        .await
         {
             Err(error) => error,
             Ok(_) => panic!("missing revision must not create a workflow"),
@@ -2039,15 +2081,16 @@ mod postgres_tests {
                 if message == "conflict: workflow revision does not exist"
         ));
 
-        let PersistResult::Inserted(tx) = persist_command_event(&db, &tenant, &create, None)
-            .await
-            .expect("persist create")
+        let PersistResult::Inserted(tx) =
+            persist_command_event(&db, &tenant, &create, CommandChannel::FromHTag)
+                .await
+                .expect("persist create")
         else {
             panic!("first create must insert");
         };
         tx.commit().await.expect("commit create");
         assert!(matches!(
-            persist_command_event(&db, &tenant, &create, None)
+            persist_command_event(&db, &tenant, &create, CommandChannel::FromHTag)
                 .await
                 .expect("replay create"),
             PersistResult::Duplicate
@@ -2081,15 +2124,16 @@ mod postgres_tests {
             .find(|candidate| candidate.id.as_bytes() > update.id.as_bytes())
             .expect("find same-second CAS-matching update dominated by current head");
 
-        let PersistResult::Inserted(tx) = persist_command_event(&db, &tenant, &update, None)
-            .await
-            .expect("persist update")
+        let PersistResult::Inserted(tx) =
+            persist_command_event(&db, &tenant, &update, CommandChannel::FromHTag)
+                .await
+                .expect("persist update")
         else {
             panic!("matching update must insert");
         };
         tx.commit().await.expect("commit update");
         assert!(matches!(
-            persist_command_event(&db, &tenant, &update, None)
+            persist_command_event(&db, &tenant, &update, CommandChannel::FromHTag)
                 .await
                 .expect("replay update"),
             PersistResult::Duplicate
@@ -2102,7 +2146,14 @@ mod postgres_tests {
             Some(&create_revision),
             "stale-revision",
         );
-        let error = match persist_command_event(&db, &tenant, &stale_revision_update, None).await {
+        let error = match persist_command_event(
+            &db,
+            &tenant,
+            &stale_revision_update,
+            CommandChannel::FromHTag,
+        )
+        .await
+        {
             Err(error) => error,
             Ok(_) => panic!("stale revision must not replace the current workflow"),
         };
@@ -2112,10 +2163,13 @@ mod postgres_tests {
                 if message == "conflict: workflow changed since it was loaded"
         ));
 
-        let error = match persist_command_event(&db, &tenant, &dominated_update, None).await {
-            Err(error) => error,
-            Ok(_) => panic!("distinct dominated CAS update must not report duplicate success"),
-        };
+        let error =
+            match persist_command_event(&db, &tenant, &dominated_update, CommandChannel::FromHTag)
+                .await
+            {
+                Err(error) => error,
+                Ok(_) => panic!("distinct dominated CAS update must not report duplicate success"),
+            };
         assert!(matches!(
             error,
             IngestError::Rejected(ref message)
@@ -2153,7 +2207,7 @@ mod postgres_tests {
         tx.commit().await.expect("commit legacy seed");
 
         assert!(matches!(
-            persist_command_event(&db, &tenant, &legacy, None)
+            persist_command_event(&db, &tenant, &legacy, CommandChannel::FromHTag)
                 .await
                 .expect("exact legacy replay must remain idempotent"),
             PersistResult::Duplicate
@@ -2166,10 +2220,11 @@ mod postgres_tests {
             Some("not-hex"),
             "distinct-malformed",
         );
-        let error = match persist_command_event(&db, &tenant, &distinct, None).await {
-            Err(error) => error,
-            Ok(_) => panic!("distinct malformed revision must remain rejected"),
-        };
+        let error =
+            match persist_command_event(&db, &tenant, &distinct, CommandChannel::FromHTag).await {
+                Err(error) => error,
+                Ok(_) => panic!("distinct malformed revision must remain rejected"),
+            };
         assert!(matches!(
             error,
             IngestError::Rejected(ref message)
@@ -2230,10 +2285,11 @@ mod span_tests {
             .sign_with_keys(&Keys::generate())
             .expect("command event");
 
-        let error = match persist_command_event(&db, &tenant, &event, None).await {
-            Err(error) => error,
-            Ok(_) => panic!("an unreachable writer must fail the write"),
-        };
+        let error =
+            match persist_command_event(&db, &tenant, &event, CommandChannel::FromHTag).await {
+                Err(error) => error,
+                Ok(_) => panic!("an unreachable writer must fail the write"),
+            };
         // The response the client receives is unchanged.
         assert!(
             matches!(error, IngestError::Internal(ref message)

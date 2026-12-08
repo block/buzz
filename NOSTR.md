@@ -346,7 +346,11 @@ relay always keeps three rules for it:
 Anyone can create a group (once creation is on; see the end of this section)
 and becomes its owner. A group is a list, not a chat. It is open, so anything stored in it could be read by anyone who names
 it, and the relay takes only the kinds that manage it: kind:5, 9000, 9001,
-9002, 9005, 9007, 9008, 9021 and 9022. Anything else naming a group, such as
+9002, 9005, 9007, 9008 and 9022, and only with empty content, since each
+event with content would be another post. It refuses every kind:9021 join,
+a member's included, with `restricted: only owners and admins can add people
+to this channel`: a member's join would change nothing but still be stored.
+Anything else naming a group, such as
 a message, forum post, canvas or huddle event, is refused with `invalid: a
 group is a list of people and takes no posts`. The same holds for the other
 ways in: a workflow (kind:30620) saved in a group or posting into one,
@@ -355,6 +359,11 @@ A sender who is not a member, a guest, or anyone writing to an archived
 group gets that earlier refusal instead. A reaction takes its channel from
 its target, so one on a group event gets the reaction's own refusal,
 `invalid: reaction target event not found`.
+
+Who added or removed whom is public, like the members themselves: the
+kind:9000, 9001, 9022 and 9007 events that changed a group stay readable by
+`#h`. The relay stores no kind:40099 join, removal or leave notices in a
+group, an operator's kick included.
 
 Group names are unique among groups, ignoring case:
 `invalid: a group named "<name>" already exists`. Names are compared after
@@ -390,8 +399,10 @@ kind:9007 with `["channel_type", "group"]` is refused with `invalid: this
 relay does not create groups yet`, and the relay does not advertise
 `buzz-groups`. That way a relay rolled back to this release still keeps the
 rules for any group a later release created. The release that turns creation
-on adds `buzz-groups` to NIP-11 `supported_extensions`, so a client checks for
-it before offering to create a group. An older relay refuses
+on adds `buzz-groups` to NIP-11 `supported_extensions`. A client offers
+groups only on a relay that advertises it: creating them, and also listing
+and managing existing ones. So on a relay rolled back to this release,
+clients hide the groups it still stores and enforces. An older relay refuses
 `channel_type=group`.
 
 ### Group Discovery
@@ -428,7 +439,7 @@ leaves the labels as they are. Only an owner or admin may change labels.
 The relay refuses a label set with more than 8 distinct labels, a label
 that is not 1-64 characters from `a-z`, `0-9`, `.`, `:` and `-`, or a
 label equal to a channel type name (`stream`, `forum`, `dm`, `workflow`,
-`system`).
+`system`, `group`).
 
 **System channels.** A channel with `channel_type` `system` exists only for
 access control, for example to hold config that only an agent and its owner
@@ -485,9 +496,10 @@ The relay emits relay-signed notifications when members are added or removed:
 | **44101** | Member removed | `p` = target pubkey, `h` = channel UUID | Community-global |
 
 Each notice also has `t` = the channel type (`stream`, `forum`, `dm`,
-`workflow`, `system`). A filter with `#t` gets only the types it names. A
-filter without `#t` gets only `stream`, `forum`, `dm` and `workflow`, and so
-does an untagged notice stored before the tag existed (NIP-CL).
+`workflow`, `system`, `group`). A filter with `#t` gets only the types it
+names. A filter without `#t` gets only `stream`, `forum`, `dm` and
+`workflow`, and so does an untagged notice stored before the tag existed
+(NIP-CL).
 
 Stored community-globally (`channel_id = None` inside the connected community) so agents and clients can subscribe without knowing channel
 UUIDs in advance. Client-submitted kind:44100/44101 events are rejected — only the relay keypair

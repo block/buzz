@@ -1161,24 +1161,26 @@ pub async fn emit_system_message(
 }
 
 /// Emit a kind:40099 notice that someone joined, left or was removed, unless
-/// the channel is a group (`group`). A group is open, so the notices would let
-/// anyone who names it read its whole add and removal history, and its current
-/// members are already public in its kind:39002.
-async fn emit_member_notice(
+/// the channel is a group (`group`). A group's roster is its kind:39002, and
+/// the kind:9000, 9001 and 9022 events that changed it stay readable by
+/// `#h`, so a group's add and removal history is visible either way; a group
+/// keeps no notices so its timeline holds only its posts.
+pub(crate) async fn emit_member_notice(
     tenant: &TenantContext,
     state: &Arc<AppState>,
     channel_id: Uuid,
     group: bool,
     content: serde_json::Value,
+    created_at: chrono::DateTime<chrono::Utc>,
 ) -> anyhow::Result<()> {
     if group {
         return Ok(());
     }
-    emit_system_message(tenant, state, channel_id, content, chrono::Utc::now()).await
+    emit_system_message(tenant, state, channel_id, content, created_at).await
 }
 
 /// Whether channel `channel_id` is a group, for a caller without its row.
-async fn channel_is_group(
+pub(crate) async fn channel_is_group(
     tenant: &TenantContext,
     state: &Arc<AppState>,
     channel_id: Uuid,
@@ -2319,6 +2321,7 @@ pub(crate) async fn persist_put_user(
                         "actor": actor_hex,
                         "target": target_hex,
                     }),
+                    chrono::Utc::now(),
                 )
                 .await
                 {
@@ -2428,6 +2431,7 @@ pub(crate) async fn persist_remove_user(
                     "actor": actor_hex,
                     "target": target_hex,
                 }),
+                chrono::Utc::now(),
             )
             .await
         }
@@ -3015,6 +3019,7 @@ async fn handle_create_group(
                 "actor": actor_hex,
                 "target": hex::encode(&member),
             }),
+            chrono::Utc::now(),
         )
         .await
         {
@@ -3522,6 +3527,7 @@ async fn handle_leave_request(
             "type": "member_left",
             "actor": actor_hex,
         }),
+        chrono::Utc::now(),
     )
     .await?;
 
