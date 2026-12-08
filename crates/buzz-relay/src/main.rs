@@ -370,6 +370,9 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         anyhow::anyhow!("DB connection failed: {e}")
     })?;
     step.finish();
+    // Activity rows serve only `/buzz/v1`: while it is off, messages leave
+    // them alone and the writer takes no serving-pool connections.
+    buzz_db::activity::set_writer_enabled(config.buzz_v1_enabled);
     if db.has_read_pool() {
         info!("Postgres connected (writer + lazy read replica pool)");
         // Reader-down at boot must not crash or block the relay; this warn-only
@@ -728,6 +731,7 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         relay_keypair,
         media_storage,
     );
+    app_state.feature_flags = Arc::clone(&feature_flags);
     // NIP-FI S4: construct deny map + command verifier from startup config,
     // before Arc::new so we can mutate app_state directly. The installer does
     // no JWKS I/O; the warm + refresh block below is the single key lifecycle
@@ -1377,6 +1381,36 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         });
     }
 
+    // NIP-SL: release due schedules and publish cancellation statuses only when
+    // this process meets Send Later's process-level prerequisites (configured
+    // NIP-11 self key). When NIP-FI evaluates, also keep a per-process
+    // storage-clock calibration anchor refreshed every 60 s so session
+    // admission times stay frozen (<= 70 ms bias) as sessions age.
+    if state.config.nip_fi.mode.evaluates() {
+        state.refresh_storage_clock_anchor().await;
+        let cal_state = Arc::clone(&state);
+        tokio::spawn(async move {
+            let cancel = cal_state.scheduled_release_cancel.clone();
+            loop {
+                tokio::select! {
+                    () = cancel.cancelled() => break,
+                    () = tokio::time::sleep(std::time::Duration::from_secs(60)) => {
+                        cal_state.refresh_storage_clock_anchor().await;
+                    }
+                }
+            }
+        });
+    }
+    let scheduled_release_worker =
+        if buzz_relay::handlers::scheduled_release::relay_can_run_send_later(&state) {
+            Some(tokio::spawn(buzz_relay::handlers::scheduled_release::run(
+                Arc::clone(&state),
+            )))
+        } else {
+            info!("NIP-SL scheduled release loop not started (missing relay_private_key or NIP-FI deferred actions disabled)");
+            None
+        };
+
     // NIP-AR Sync: a possible loss on the Redis link resyncs every sync.
     tokio::spawn(buzz_relay::handlers::artifact_sync::watch_link(Arc::clone(
         &state,
@@ -1609,6 +1643,7 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     )
     .await?;
     state.push_cancel.cancel();
+    state.scheduled_release_cancel.cancel();
     state.db.cancel_push_enqueue();
     state.db.join_push_enqueue().await;
     if let Some((matcher, delivery)) = push_workers {
@@ -1617,6 +1652,22 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
                 tracing::warn!(%error, "push worker failed during shutdown");
             }
         }
+    }
+    if let Some(handle) = scheduled_release_worker {
+        match tokio::time::timeout(std::time::Duration::from_secs(10), handle).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "scheduled release worker failed during shutdown");
+            }
+            Err(_) => {
+                tracing::warn!("scheduled release worker timed out during shutdown");
+            }
+        }
+    }
+    // Nothing is being stored any more. Write the activity rows still held
+    // in memory, so a restart does not leave them to be rebuilt on read.
+    if !buzz_db::activity::flush_pending(ACTIVITY_FLUSH_TIMEOUT).await {
+        tracing::warn!("activity rows still unwritten at shutdown");
     }
     state.community_revalidator_cancel.cancel();
     concurrency_limits_cancel.cancel();
@@ -2231,6 +2282,12 @@ async fn run_periodic_until_cancelled<Tick, TickFuture>(
 /// terminal-flush and peer-wait budgets then apply only to sockets whose
 /// teardown reaches those stages.
 const GRACEFUL_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// How long shutdown waits for the activity rows still in memory to be
+/// written, once serving has stopped. A write is retried every 25 ms, eight
+/// times, so this covers every retry with room for a slow database. It runs
+/// after the drain above, inside the grace period's headroom.
+const ACTIVITY_FLUSH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
 async fn serve(
     router: axum::Router,

@@ -569,6 +569,7 @@ async fn insert_event_on(
             channel_id,
         )
         .await?;
+        crate::store::activity::stage(tx, event, created_at, received_at, channel_id, None);
     }
 
     Ok((
@@ -956,7 +957,6 @@ fn push_event_filters(qb: &mut QueryBuilder<sqlx::Postgres>, col_prefix: &str, q
         push_exact_tag_match(qb, col_prefix, "shared", &["true".to_owned()]);
         qb.push(")");
     }
-
     push_author_only_visibility(qb, col_prefix, q);
 }
 
@@ -1903,6 +1903,35 @@ pub(crate) async fn get_event_by_id_with_operation(
     }
 }
 
+/// Partition-pruned event lookup by `(community_id, created_at, id)` on the
+/// writer pool. Avoids scanning every monthly `events` partition when the
+/// caller already knows the row's `created_at` timestamp (e.g., NIP-SL release).
+pub(crate) async fn get_event_by_id_and_created_at_with_operation(
+    pool: &PgPool,
+    community_id: CommunityId,
+    id_bytes: &[u8],
+    created_at_secs: i64,
+    operation: crate::observability::WriterOperation,
+) -> Result<Option<StoredEvent>> {
+    let created_at = chrono::DateTime::from_timestamp(created_at_secs, 0)
+        .ok_or(DbError::InvalidTimestamp(created_at_secs))?;
+    let mut connection = crate::observability::acquire_writer(pool, operation).await?;
+    let row = sqlx::query(
+        "SELECT id, pubkey, created_at, kind, tags, content, sig, received_at, channel_id \
+         FROM events WHERE community_id = $1 AND created_at = $2 AND id = $3 AND deleted_at IS NULL",
+    )
+    .bind(community_id.as_uuid())
+    .bind(created_at)
+    .bind(id_bytes)
+    .fetch_optional(&mut *connection)
+    .await?;
+
+    match row {
+        Some(r) => row_to_stored_event(r),
+        None => Ok(None),
+    }
+}
+
 /// Fetches the latest global (non-channel, `channel_id IS NULL`) replaceable event
 /// for a (kind, pubkey) pair.
 ///
@@ -2154,6 +2183,14 @@ pub(crate) async fn insert_event_with_thread_metadata_tx(
             channel_id,
         )
         .await?;
+        crate::store::activity::stage(
+            tx,
+            event,
+            created_at,
+            received_at,
+            channel_id,
+            thread_meta.as_ref(),
+        );
 
         if let Some(ref meta) = thread_meta {
             // The metadata rows below (the reply's and the parent and root
@@ -2533,6 +2570,18 @@ fn check_query_scope(scope: &Scope, q: &EventQuery) -> Result<()> {
     Ok(())
 }
 
+/// Returns `true` when `q` names NIP-SL schedule instructions (`kind:30360`)
+/// or statuses (`kind:30361`) and therefore must read from the writer rather
+/// than a lagging read replica (NIP-SL complete-read guarantee).
+pub(crate) fn requires_writer_for_schedule_kinds(q: &EventQuery) -> bool {
+    q.kinds.as_ref().is_some_and(|kinds| {
+        kinds.iter().any(|&k| {
+            k == buzz_core::kind::KIND_SCHEDULE_INSTRUCTION as i32
+                || k == buzz_core::kind::KIND_SCHEDULE_STATUS as i32
+        })
+    })
+}
+
 impl Db {
     /// Inserts an event. Returns `(StoredEvent, was_inserted)` — `false` on duplicate.
     ///
@@ -2650,6 +2699,14 @@ impl Db {
         if let Some(answer) = crate::event::answer_without_db(q) {
             return answer;
         }
+        if crate::event::requires_writer_for_schedule_kinds(q) {
+            return crate::event::query_events_with_operation(
+                &self.pool,
+                q,
+                crate::observability::WriterOperation::SubscriptionHistory,
+            )
+            .await;
+        }
         let predicate = crate::RoutePredicate::for_query(q, self.replica_read_max_age.is_some());
         match self
             .route_read(
@@ -2721,6 +2778,14 @@ impl Db {
         check_query_scope(&scope, q)?;
         if let Some(answer) = crate::event::answer_without_db(q) {
             return answer;
+        }
+        if crate::event::requires_writer_for_schedule_kinds(q) {
+            return crate::event::query_events_with_operation(
+                &self.pool,
+                q,
+                crate::observability::WriterOperation::SubscriptionHistory,
+            )
+            .await;
         }
         match self
             .route_read(
@@ -2802,6 +2867,9 @@ impl Db {
         q: &EventQuery,
     ) -> Result<i64> {
         check_query_scope(&scope, q)?;
+        if crate::event::requires_writer_for_schedule_kinds(q) {
+            return crate::event::count_events(&self.pool, q).await;
+        }
         match self
             .route_read(
                 path,
@@ -2954,6 +3022,28 @@ impl Db {
             &self.pool,
             community_id,
             id_bytes,
+            crate::observability::WriterOperation::EventWrite,
+        )
+        .await
+    }
+
+    /// Partition-pruned fetch of a single event by `(community_id, created_at, id)`
+    /// as a prerequisite of an event write or scheduled-send release.
+    #[datastore_span(
+        name = "get_event_by_id_and_created_at_for_event_write",
+        system = "postgresql"
+    )]
+    pub async fn get_event_by_id_and_created_at_for_event_write(
+        &self,
+        community_id: CommunityId,
+        id_bytes: &[u8],
+        created_at_secs: i64,
+    ) -> Result<Option<StoredEvent>> {
+        crate::event::get_event_by_id_and_created_at_with_operation(
+            &self.pool,
+            community_id,
+            id_bytes,
+            created_at_secs,
             crate::observability::WriterOperation::EventWrite,
         )
         .await
@@ -3234,6 +3324,27 @@ impl Db {
 #[cfg(test)]
 mod e_tag_filter_shape_tests {
     use super::*;
+
+    #[test]
+    fn schedule_kinds_pin_routed_reads_to_writer() {
+        let community = CommunityId::from_uuid(Uuid::new_v4());
+        let mut q = EventQuery::for_community(community);
+        assert!(
+            !requires_writer_for_schedule_kinds(&q),
+            "kindless queries stay on normal routing"
+        );
+        q.kinds = Some(vec![buzz_core::kind::KIND_SCHEDULE_INSTRUCTION as i32]);
+        assert!(requires_writer_for_schedule_kinds(&q));
+        q.kinds = Some(vec![buzz_core::kind::KIND_SCHEDULE_STATUS as i32]);
+        assert!(requires_writer_for_schedule_kinds(&q));
+        q.kinds = Some(vec![9, buzz_core::kind::KIND_SCHEDULE_INSTRUCTION as i32]);
+        assert!(requires_writer_for_schedule_kinds(&q));
+        q.kinds = Some(vec![9, 0]);
+        assert!(
+            !requires_writer_for_schedule_kinds(&q),
+            "ordinary message/profile reads remain replica-eligible"
+        );
+    }
 
     /// The aux closure sends one e-tag per reply. The id set must be one
     /// array-bound predicate (never an N-way `OR`), and it must be filtered

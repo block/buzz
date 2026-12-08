@@ -11,8 +11,8 @@ use serde_json::json;
 
 #[derive(Debug, Subcommand)]
 pub enum SearchIndexCommand {
-    /// Print every recorded generation, its state, and for one not yet
-    /// retired how many communities its backfill has left.
+    /// Print every recorded generation, its state, and for a `building` or
+    /// `active` one how many communities its backfill has left.
     List,
     /// Record a new, empty generation at this build's mapping version as the
     /// active one; the current one becomes `retiring`. The indexer lease
@@ -41,18 +41,20 @@ pub async fn run(command: SearchIndexCommand) -> Result<i32> {
             let mut rows = Vec::new();
             let outbox = db.search_outbox_store();
             for generation in db.search_index_store().all().await? {
-                let mut row = describe(&generation);
                 // Read from Postgres for this generation, unlike the gauge,
                 // which follows the active one only once the indexer has
-                // seen it.
-                row["backfill_remaining"] = if generation.state == IndexState::Retired {
-                    serde_json::Value::Null
-                } else {
+                // seen it. Retiring and retired generations are never
+                // backfilled again, so report null rather than querying
+                // search_backfill (which would otherwise count communities
+                // already on a newer generation).
+                let outbox = &outbox;
+                let row = describe_for_list(&generation, |gen_id| async move {
                     outbox
-                        .backfill_remaining(generation.generation)
-                        .await?
-                        .into()
-                };
+                        .backfill_remaining(gen_id)
+                        .await
+                        .map_err(anyhow::Error::from)
+                })
+                .await?;
                 rows.push(row);
             }
             println!("{}", serde_json::to_string_pretty(&rows)?);
@@ -126,4 +128,86 @@ fn describe(generation: &IndexGeneration) -> serde_json::Value {
         "mapping_version": generation.mapping_version,
         "created": generation.created_age.is_some(),
     })
+}
+
+async fn describe_for_list<F, Fut>(
+    generation: &IndexGeneration,
+    backfill_remaining: F,
+) -> Result<serde_json::Value>
+where
+    F: FnOnce(i64) -> Fut,
+    Fut: std::future::Future<Output = Result<u64>>,
+{
+    let mut row = describe(generation);
+    row["backfill_remaining"] = match generation.state {
+        IndexState::Building | IndexState::Active => {
+            backfill_remaining(generation.generation).await?.into()
+        }
+        IndexState::Retiring | IndexState::Retired => serde_json::Value::Null,
+    };
+    Ok(row)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    fn sample_generation(generation: i64, state: IndexState) -> IndexGeneration {
+        IndexGeneration {
+            generation,
+            index_name: format!("buzz-messages-v4-g{generation}"),
+            write_alias: format!("buzz-messages-v4-g{generation}-write"),
+            mapping_version: 4,
+            state,
+            created_age: Some(Duration::from_secs(60)),
+        }
+    }
+
+    #[tokio::test]
+    async fn list_row_queries_backfill_remaining_for_building_and_active() {
+        for (gen_id, state, remaining) in [
+            (2, IndexState::Building, 5_u64),
+            (3, IndexState::Active, 1_u64),
+        ] {
+            let generation = sample_generation(gen_id, state);
+            let mut queried = None;
+            let row = describe_for_list(&generation, |id| {
+                queried = Some(id);
+                async move { Ok(remaining) }
+            })
+            .await
+            .expect("describe_for_list");
+
+            assert_eq!(queried, Some(gen_id));
+            assert_eq!(row["backfill_remaining"], json!(remaining));
+        }
+    }
+
+    #[tokio::test]
+    async fn list_row_returns_null_without_querying_for_retiring_and_retired() {
+        for (gen_id, state) in [(1, IndexState::Retiring), (0, IndexState::Retired)] {
+            let generation = sample_generation(gen_id, state);
+            let row = describe_for_list(&generation, |id| async move {
+                panic!("retiring/retired generation {id} must not query backfill_remaining");
+            })
+            .await
+            .expect("describe_for_list");
+
+            assert_eq!(row["backfill_remaining"], serde_json::Value::Null);
+        }
+    }
+
+    #[tokio::test]
+    async fn list_row_propagates_backfill_query_error() {
+        let generation = sample_generation(2, IndexState::Active);
+        let err = describe_for_list(&generation, |_| async {
+            Err(anyhow::anyhow!("db unavailable"))
+        })
+        .await
+        .expect_err("error must propagate");
+
+        assert!(err.to_string().contains("db unavailable"));
+    }
 }

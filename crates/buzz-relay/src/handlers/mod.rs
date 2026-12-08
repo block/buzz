@@ -54,6 +54,8 @@ pub mod moderation_commands;
 pub mod moderation_notices;
 /// Multi-node fan-out: Redis events to local subscribers, with lossless lag handling.
 pub mod multinode_fanout;
+#[cfg(test)]
+mod observer_postgres_tests;
 mod pins;
 #[cfg(test)]
 mod pins_postgres_tests;
@@ -73,6 +75,16 @@ pub mod report;
 pub mod report_resolution;
 /// REQ handler — subscribe, deliver historical events, then EOSE.
 pub mod req;
+#[cfg(test)]
+mod schedule_privacy_postgres_tests;
+/// NIP-SL release of due schedules.
+pub mod scheduled_release;
+#[cfg(test)]
+mod scheduled_release_postgres_tests;
+/// NIP-SL scheduled sends.
+pub(crate) mod scheduled_send;
+#[cfg(test)]
+mod scheduled_send_postgres_tests;
 #[cfg(test)]
 mod search_backend_postgres_tests;
 /// NIP-29 and NIP-25 side-effect handlers.
