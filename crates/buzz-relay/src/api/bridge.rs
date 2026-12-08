@@ -2302,6 +2302,7 @@ async fn query_member_events(
             extract_channel_from_filter(filter),
             &accessible_channels,
         );
+        crate::handlers::system_channels::narrow_system_discovery(&mut query, filter, &named_only);
         if let Some(channel) = extract_buzz_channel(raw) {
             query.custom_tag = Some(("buzz-channel".into(), channel.into()));
         }
@@ -2763,6 +2764,11 @@ async fn count_member_events(
             )
             .await;
             query.channel_ids = Some(accessible_channels.to_vec());
+            crate::handlers::system_channels::narrow_system_discovery(
+                &mut query,
+                filter,
+                &named_only,
+            );
             if let Some(channel) = extract_buzz_channel(raw) {
                 query.custom_tag = Some(("buzz-channel".into(), channel.into()));
             }

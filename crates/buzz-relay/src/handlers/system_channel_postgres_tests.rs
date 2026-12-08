@@ -2154,3 +2154,153 @@ async fn a_strong_refresh_reads_the_member_half_only_after_a_cache_hit() {
         "a cached half is read again"
     );
 }
+
+/// Store `event` straight into the database, past ingest, as old or
+/// hand-written data would be.
+async fn store_directly(f: &Fixture, channel: Uuid, event: &nostr::Event) {
+    f.state
+        .db
+        .replace_addressable_event(Scope::Channel(f.tenant.community(), channel), event)
+        .await
+        .expect("store group state");
+}
+
+/// Group-state reads look rows up by the relay key, and system discovery lists
+/// the reader's system channels by `d_tag`, on every read path. Results do
+/// not change: clients cannot publish group state, and only system channels
+/// carry `["t","system"]`. The rows stored here past ingest show which rows
+/// each read can reach.
+/// Mutation: drop the relay-key arm of `filter_to_query_params` → RED (the
+/// stranger-signed row is read). Drop any `narrow_system_discovery` call (REQ,
+/// `/query`, COUNT, `/count`) → RED on that path (the ordinary channel's row
+/// tagged `system` is read). Leave `#p` out of its SQL tag match → RED (the
+/// open channel's newer roster fills the page and the reader's own is cut).
+/// Remove group state from `is_relay_only_kind` → RED (a client publishes it).
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn group_state_reads_by_relay_key_and_system_ids() {
+    let f = fixture().await;
+    let reader = Keys::generate();
+    let other = Keys::generate();
+    let joiner = Keys::generate();
+    let stranger = Keys::generate();
+    let reader_hex = reader.public_key().to_hex();
+
+    let mine = create_channel(&f.state, &f.tenant, &reader, &[&["channel_type", "system"]]).await;
+    let open = create_channel(&f.state, &f.tenant, &other, &[&["channel_type", "system"]]).await;
+    edit_channel(
+        &f.state,
+        &f.tenant,
+        &other,
+        open,
+        &[&["visibility", "open"]],
+    )
+    .await
+    .expect("open the system channel");
+    // A join republishes the open roster strictly after its last one, so it
+    // is newer than the reader's roster and comes first in a page.
+    publish(&f, &joiner, 9021, "", &[&["h", &open.to_string()]]).await;
+    let ordinary = create_channel(&f.state, &f.tenant, &reader, &[]).await;
+    let mine_meta = group_state_id(&f, mine, 39000).await;
+    let open_meta = group_state_id(&f, open, 39000).await;
+    let mine_roster = group_state_id(&f, mine, 39002).await;
+
+    // Clients cannot publish group state.
+    for kind in 39000..=39003u16 {
+        let event = EventBuilder::new(Kind::Custom(kind), "")
+            .tags([Tag::parse(["d", &mine.to_string()]).unwrap()])
+            .sign_with_keys(&reader)
+            .expect("sign");
+        let refused = ingest_event(&f.state, &f.tenant, event, http_auth(&reader)).await;
+        assert!(
+            matches!(&refused, Err(error) if format!("{error:?}").contains("relay-only")),
+            "a client kind:{kind}: {refused:?}"
+        );
+    }
+
+    // A row another key signed, stored past ingest, is not group state.
+    let forged = EventBuilder::new(Kind::Custom(39000), "")
+        .tags([
+            Tag::parse(["d", &mine.to_string()]).unwrap(),
+            Tag::parse(["t", "system"]).unwrap(),
+        ])
+        .sign_with_keys(&stranger)
+        .expect("sign");
+    store_directly(&f, mine, &forged).await;
+    let by_id = json!({"kinds": [39000], "#d": [mine.to_string()]});
+    assert_eq!(
+        req(&f, &reader, by_id.clone()).await,
+        vec![mine_meta.clone()],
+        "REQ #d"
+    );
+    assert_eq!(count(&f, &reader, by_id.clone()).await, 1, "COUNT #d");
+    assert_eq!(
+        bridge_ids(bridge(&f, &reader, "/query", json!([by_id])).await),
+        vec![mine_meta.clone()],
+        "/query #d"
+    );
+
+    // A relay-signed row tagged `system` on an ordinary channel is outside
+    // the system channels, so discovery does not list it.
+    let tagged = EventBuilder::new(Kind::Custom(39000), "")
+        .tags([
+            Tag::parse(["d", &ordinary.to_string()]).unwrap(),
+            Tag::parse(["t", "system"]).unwrap(),
+        ])
+        .custom_created_at(nostr::Timestamp::now() + 120)
+        .sign_with_keys(&f.state.relay_keypair)
+        .expect("sign");
+    store_directly(&f, ordinary, &tagged).await;
+    let discovery = json!({"kinds": [39000], "#t": ["system"]});
+    let expected = sorted(vec![mine_meta.clone(), open_meta.clone()]);
+    assert_eq!(
+        sorted(req(&f, &reader, discovery.clone()).await),
+        expected,
+        "REQ #t"
+    );
+    assert_eq!(count(&f, &reader, discovery.clone()).await, 2, "COUNT #t");
+    assert_eq!(
+        sorted(bridge_ids(
+            bridge(&f, &reader, "/query", json!([discovery.clone()])).await
+        )),
+        expected,
+        "/query #t"
+    );
+    assert_eq!(
+        bridge_count(bridge(&f, &reader, "/count", json!([discovery])).await),
+        2,
+        "/count #t"
+    );
+
+    // The reader's own roster fills a one-row page, though the open
+    // channel's roster is newer.
+    let rosters = json!({"kinds": [39002], "#p": [reader_hex], "#t": ["system"], "limit": 1});
+    assert_eq!(
+        req(&f, &reader, rosters.clone()).await,
+        vec![mine_roster.clone()],
+        "REQ roster"
+    );
+    assert_eq!(
+        bridge_ids(bridge(&f, &reader, "/query", json!([rosters])).await),
+        vec![mine_roster],
+        "/query roster"
+    );
+
+    // A reader with no system channel finds only the open one's metadata.
+    let outsider = Keys::generate();
+    assert_eq!(
+        req(&f, &outsider, json!({"kinds": [39000], "#t": ["system"]})).await,
+        vec![open_meta],
+        "outsider #t"
+    );
+    assert!(
+        req(
+            &f,
+            &outsider,
+            json!({"kinds": [39002], "#p": [outsider.public_key().to_hex()], "#t": ["system"]})
+        )
+        .await
+        .is_empty(),
+        "outsider rosters"
+    );
+}
