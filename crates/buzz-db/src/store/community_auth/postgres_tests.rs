@@ -1044,7 +1044,7 @@ async fn policy_disable_serializes_behind_enable_drain() {
 
 #[tokio::test]
 #[ignore = "requires Postgres"]
-async fn host_policy_reads_do_not_queue_behind_a_saturated_serving_pool() {
+async fn lease_fill_does_not_queue_behind_serving_or_upgrade_reads() {
     let db = Db::from_pool(
         sqlx::postgres::PgPoolOptions::new()
             .max_connections(1)
@@ -1066,20 +1066,31 @@ async fn host_policy_reads_do_not_queue_behind_a_saturated_serving_pool() {
         .await
         .unwrap();
     let _held = db.pool.acquire().await.unwrap();
-    let budget = std::time::Duration::from_millis(500);
+    // A reconnect burst: many upgrade binding reads waiting at once.
+    let upgrades: Vec<_> = (0..16)
+        .map(|_| {
+            let (db, host) = (db.clone(), host.clone());
+            tokio::spawn(async move {
+                db.community_auth_binding_for_host(Scope::Fleet, &host)
+                    .await
+            })
+        })
+        .collect();
+    tokio::task::yield_now().await;
 
     let lease = tokio::time::timeout(
-        budget,
+        std::time::Duration::from_millis(500),
         db.community_auth_policy_lease_for_host(Scope::Fleet, &host),
     )
     .await
-    .expect("lease read queued behind the serving pool");
+    .expect("lease fill queued behind serving or upgrade reads");
     assert!(lease.unwrap().is_some());
-    let binding = tokio::time::timeout(
-        budget,
-        db.community_auth_binding_for_host(Scope::Fleet, &host),
-    )
-    .await
-    .expect("binding read queued behind the serving pool");
-    assert!(binding.unwrap().is_some());
+    // Upgrades wait on the serving pool, so they cannot hold the lease's slots.
+    for upgrade in upgrades {
+        assert!(
+            !upgrade.is_finished(),
+            "upgrade read took a lease-pool slot"
+        );
+        upgrade.abort();
+    }
 }

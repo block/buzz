@@ -307,7 +307,7 @@ pub struct Db {
     pub(crate) media_authorization_slots: std::sync::Arc<tokio::sync::Semaphore>,
     /// Optional bounded post-commit producer, shared across handle clones.
     pub(crate) push_enqueue: Option<push_enqueue::PushEnqueue>,
-    /// Host-policy reads, off the serving pool (see
+    /// Host-policy lease reads, off the serving pool (see
     /// [`crate::community_auth::connect_host_policy_pool`]).
     pub(crate) host_policy_pool: PgPool,
     /// Maximum connections configured for this pool (from [`DbConfig::max_connections`]).
@@ -990,8 +990,8 @@ impl Db {
     ///   only `push_match_queue`, and is lazy so relay startup never depends
     ///   on push.
     /// - the host-policy pool
-    ///   ([`crate::community_auth::connect_host_policy_pool`]): it serves the
-    ///   policy reads behind every request and upgrade, and only reads.
+    ///   ([`crate::community_auth::connect_host_policy_pool`]): it serves
+    ///   only the lease fill every request depends on, and only reads.
     ///
     /// New pools follow the rule above unless they have a reason as specific
     /// as these.

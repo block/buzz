@@ -168,32 +168,30 @@ const RECEIPT: &str = "SELECT u.operation_id, u.target_community_id, u.expected_
     LEFT JOIN communities c ON c.id = u.target_community_id
     WHERE u.operation_id = $1";
 
-/// Most concurrent host-policy reads per process. The relay single-flights
-/// reads per host, so this bounds distinct hosts refreshing at once.
+/// Most concurrent lease reads per process. The relay single-flights them
+/// per host, so this bounds distinct hosts refreshing at once.
 const HOST_POLICY_POOL_SIZE: u32 = 2;
-/// Every host-policy statement finishes inside the relay's 500 ms read budget.
+/// Every lease statement finishes inside the relay's 500 ms read budget.
 const HOST_POLICY_STATEMENT_TIMEOUT: &str = "400";
 
-/// Connect the pool for host-policy reads
-/// ([`Db::community_auth_policy_lease_for_host`],
-/// [`Db::community_auth_binding_for_host`]).
+/// Connect the pool for host-policy lease reads
+/// ([`Db::community_auth_policy_lease_for_host`]) and nothing else.
 ///
-/// Every HTTP request and WebSocket upgrade can need one of these reads
-/// within the relay's 500 ms budget, and a cached lease lasts only 1 s. On
-/// the serving pool, a reconnect storm after a rollout drain queues them
-/// behind request traffic: every read misses its budget, nothing is cached,
-/// and every request on the pod fails as authorization unavailable. A pool
-/// of their own keeps these reads independent of serving load.
+/// Every HTTP request and WebSocket AUTH needs a lease younger than 1 s,
+/// filled within the relay's 500 ms budget. On the serving pool, a
+/// reconnect storm after a rollout drain queues the fill behind request
+/// traffic: it misses its budget, nothing is cached, and every request on
+/// the pod fails as authorization unavailable. Per-connection reads, such
+/// as the upgrade binding, stay on the serving pool so they cannot crowd
+/// out the single-flighted fill either.
 ///
 /// It reuses the writer's credentials and connection lifetime, so it
 /// follows writer failover. It skips the writer `after_connect` policy:
 /// it only reads, so it installs only its own short timeouts. It is lazy,
-/// so a writer outage cannot make startup depend on it, and keeps one
-/// connection warm so a read rarely pays for a dial.
+/// so a writer outage cannot make startup depend on it.
 pub(crate) fn connect_host_policy_pool(writer: &sqlx::PgPool) -> sqlx::PgPool {
     sqlx::postgres::PgPoolOptions::new()
         .max_connections(HOST_POLICY_POOL_SIZE)
-        .min_connections(1)
         .acquire_timeout(std::time::Duration::from_millis(500))
         .max_lifetime(writer.options().get_max_lifetime())
         .after_connect(|conn, _meta| {
@@ -276,7 +274,7 @@ impl Db {
     ) -> Result<Option<(crate::CommunityRecord, CommunityAuthPolicy)>> {
         scope.fleet_key()?;
         let mut connection = crate::observability::acquire_writer(
-            &self.host_policy_pool,
+            &self.pool,
             crate::observability::WriterOperation::TenantResolution,
         )
         .await?;
