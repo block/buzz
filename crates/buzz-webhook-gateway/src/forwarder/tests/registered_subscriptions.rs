@@ -50,8 +50,10 @@ pub(super) async fn exercise(store: Arc<dyn Store>) {
         .add(integration_id, agent.public_key(), channel_id, "true")
         .await;
     let subscriptions = Arc::new(subscriptions);
+    let secret_id = seed_test_secret(store.as_ref(), integration_id, t0()).await;
     let item = |id: &str| NewDelivery {
         integration_id,
+        secret_id,
         delivery_id: id.into(),
         event_type: "push".into(),
         body: b"{}".to_vec(),

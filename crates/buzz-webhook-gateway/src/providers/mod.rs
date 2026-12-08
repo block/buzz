@@ -4,6 +4,7 @@
 use crate::store::Provider;
 use axum::http::HeaderMap;
 use chrono::{DateTime, Duration, Utc};
+use uuid::Uuid;
 
 /// GitHub webhook verification.
 pub mod github;
@@ -15,11 +16,18 @@ pub const MAX_DELIVERY_ID_BYTES: usize = 256;
 /// Upper bound on the derived event type; matches the deliveries table.
 pub const MAX_EVENT_TYPE_BYTES: usize = 128;
 
+/// An opened provider secret and the ID of its stored version.
+pub struct VerificationSecret {
+    pub id: Uuid,
+    pub plaintext: Vec<u8>,
+}
+
 /// What an adapter establishes about a delivery after verifying it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Verified {
     pub delivery_id: String,
     pub event_type: String,
+    pub secret_id: Uuid,
 }
 
 /// Why a delivery was not accepted. Mapped to 400 or 401 by the intake
@@ -49,13 +57,13 @@ pub trait ProviderAdapter: Send + Sync {
     /// Whether creating an integration for this provider requires a secret.
     fn secret_policy(&self) -> SecretPolicy;
     /// Verify `body` against `headers` with any of the plaintext `secrets`.
-    /// `secrets` are ordered newest first and include retired secrets still
+    /// `secrets` are ordered with the current secret first and include retired secrets still
     /// inside their grace window.
     fn verify(
         &self,
         headers: &HeaderMap,
         body: &[u8],
-        secrets: &[Vec<u8>],
+        secrets: &[VerificationSecret],
         now: DateTime<Utc>,
         tolerance: Duration,
     ) -> Result<Verified, VerifyError>;
@@ -73,18 +81,33 @@ pub(crate) fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a s
     headers.get(name).and_then(|v| v.to_str().ok())
 }
 
-/// True when any secret's HMAC-SHA256 over `message` equals `signature`.
-/// Comparison is constant-time per secret.
-pub(crate) fn any_secret_signs(secrets: &[Vec<u8>], message: &[u8], signature: &[u8]) -> bool {
+/// Return the first secret matching any of the signatures.
+pub(crate) fn matching_secret(
+    secrets: &[VerificationSecret],
+    message: &[u8],
+    signatures: &[Vec<u8>],
+) -> Option<Uuid> {
     use hmac::{Hmac, KeyInit, Mac};
-    secrets.iter().any(|secret| {
-        Hmac::<sha2::Sha256>::new_from_slice(secret)
-            .map(|mut mac| {
-                mac.update(message);
-                mac.verify_slice(signature).is_ok()
-            })
-            .unwrap_or(false)
+    secrets.iter().find_map(|secret| {
+        let mut mac = Hmac::<sha2::Sha256>::new_from_slice(&secret.plaintext).ok()?;
+        mac.update(message);
+        signatures
+            .iter()
+            .any(|signature| mac.clone().verify_slice(signature).is_ok())
+            .then_some(secret.id)
     })
+}
+
+#[cfg(test)]
+fn test_secrets(secrets: &[Vec<u8>]) -> Vec<VerificationSecret> {
+    secrets
+        .iter()
+        .enumerate()
+        .map(|(index, plaintext)| VerificationSecret {
+            id: Uuid::from_u128(index as u128 + 1),
+            plaintext: plaintext.clone(),
+        })
+        .collect()
 }
 
 /// Event types are dotted lowercase identifiers such as `incident.triggered`.

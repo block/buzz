@@ -358,12 +358,12 @@ async fn replace_parameterized_event_in_transaction_impl(
 /// deleted channel's soft-deleted state, say), the deleted row no longer
 /// makes the replay a duplicate, and kinds without a channel have no
 /// created-at floor. Only the relay can submit these events: ingest requires
-/// the signer to be the authenticated pubkey, kinds 13534, 13535 and 30623
-/// are relay-only, and the relay's writers sign a new event on every attempt.
+/// the signer to be the authenticated pubkey, kinds 13534, 13535, 30623 and
+/// 39000–39003 are relay-only, and the relay's writers sign a new event on
+/// every attempt.
 ///
 /// The check is by kind, not signer, and every supersede is scoped to the
-/// event's own pubkey. A client's kind:39000–39002 goes through the NIP-33
-/// path, which keeps the soft delete. Channel deletion
+/// event's own pubkey. Channel deletion
 /// (`soft_delete_discovery_events`) retires the live head and still
 /// soft-deletes it.
 pub(crate) const fn hard_deletes_superseded(kind: i32) -> bool {

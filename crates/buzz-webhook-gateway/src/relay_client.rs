@@ -73,8 +73,9 @@ pub enum SubmitResult {
 }
 
 const RESPONSE_LIMIT_BYTES: usize = 4096;
-/// A lookup returns at most two events of at most 16 KiB of content each.
-const LOOKUP_RESPONSE_LIMIT_BYTES: usize = 256 * 1024;
+/// A lookup returns at most two events, each of which the relay accepted in a
+/// request body of at most 1 MiB.
+const LOOKUP_RESPONSE_LIMIT_BYTES: usize = 2 * 1024 * 1024 + 1024;
 const SUBMIT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// [`RelayClient`] over HTTP with NIP-98 request signing for the local key,
