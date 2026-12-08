@@ -8,7 +8,6 @@
   },
   "keywords": [],
   "author": "",
-  "license": "ISC",
   "type": "commonjs",
   "dependencies": {
     "nostr-tools": "^2.23.3",

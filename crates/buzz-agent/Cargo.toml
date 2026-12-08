@@ -3,7 +3,6 @@ name = "buzz-agent"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
 repository.workspace = true
 description = "Minimal, unbreakable ACP-compliant agent. Non-streaming. Tool-calls-as-output."
 readme = "README.md"

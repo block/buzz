@@ -3,7 +3,6 @@ name = "buzz-conformance"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
 repository.workspace = true
 description = "Runtime trace schema + independent replay checker for MultiTenantRelay.tla"
 

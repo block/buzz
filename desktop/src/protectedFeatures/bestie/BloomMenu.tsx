@@ -1,11 +1,3 @@
-/**
- * Bestie-scoped adaptation of Josh Puckett's MIT-licensed Bloom menu.
- * Source: https://github.com/joshpuckett/bloom/tree/8fa80a0f136b3f687c1641a09ff8c97aa8e514ba/packages/bloom
- *
- * The public package could not be pulled through the workspace's approved npm
- * proxy, so this keeps the small Root/Container/Trigger/Content surface we use
- * and points it at the repo's existing Motion runtime.
- */
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import * as React from "react";
 

@@ -4,7 +4,6 @@ description = "Hardware/CI mesh-llm smoke harnesses (examples only; no library o
 version.workspace      = true
 edition.workspace      = true
 rust-version.workspace = true
-license.workspace      = true
 repository.workspace   = true
 publish = false
 

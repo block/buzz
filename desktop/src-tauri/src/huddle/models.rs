@@ -52,10 +52,6 @@ fn pocket_artifact_url(filename: &str) -> String {
     )
 }
 
-fn pocket_license_url() -> String {
-    format!("https://huggingface.co/{APRIL_MODEL_ID}/resolve/{APRIL_MODEL_REVISION}/onnx/LICENSE")
-}
-
 /// Reference voice WAV: "Mary (f, conversation)" from the Kyutai TTS demo
 /// voice set — VCTK speaker p333, ai-coustics-enhanced. Pinned to
 /// kyutai/tts-voices commit 323332d33f997de8394f24a193e1a76df720e01a.
@@ -67,13 +63,6 @@ fn pocket_license_url() -> String {
 /// only matters for attribution and PR-body docs.
 const POCKET_REFERENCE_WAV_URL: &str =
     "https://huggingface.co/kyutai/tts-voices/resolve/323332d33f997de8394f24a193e1a76df720e01a/vctk/p333_023_enhanced.wav";
-
-const TTS_LICENSE_ARTIFACT: PocketModelArtifact = PocketModelArtifact {
-    filename: "LICENSE",
-    sha256: "fe7b4ce83b8381cc5b216bbb4af73c570688d1b819c73bbaed8ca401f4677cd6",
-    size_bytes: 18_655,
-    quantized: false,
-};
 
 const TTS_REFERENCE_ARTIFACT: PocketModelArtifact = PocketModelArtifact {
     filename: "reference_sample.wav",
@@ -115,7 +104,6 @@ const MAX_TTS_FILE_BYTES: u64 = 100 * 1024 * 1024;
 /// the OpenASR-style benchmarks; ~half the WER of Moonshine Tiny at ~2× the
 /// disk footprint. CTC blank-token decoding eliminates the silence/cut-audio
 /// hallucination class that hurts encoder-decoder models on noisy huddle audio.
-/// License: CC-BY-4.0 (attribution required — see About dialog).
 const STT_DOWNLOAD_URL: &str =
     "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/\
      sherpa-onnx-nemo-parakeet_tdt_ctc_110m-en-36000-int8.tar.bz2";
@@ -127,42 +115,12 @@ const STT_ARCHIVE_SUBDIR: &str = "sherpa-onnx-nemo-parakeet_tdt_ctc_110m-en-3600
 const STT_MODEL_DIR_NAME: &str = "parakeet-tdt-ctc-110m-en";
 
 /// All files that must be present for the model to be considered ready.
-///
-/// Includes the attribution sidecar written by Buzz during install. The
-/// upstream archive does not ship a license file, so readiness should require
-/// the local CC-BY-4.0 attribution to travel with the cached model bytes.
-const STT_EXPECTED_FILES: &[&str] = &["model.int8.onnx", "tokens.txt", STT_LICENSE_FILE_NAME];
-
-/// CC-BY-4.0 §3(a)(1) attribution block written next to the STT model files
-/// after install. Travels with the bytes — if a user copies the model
-/// directory, the attribution comes with it. Mirrored in About/Credits.
-///
-/// Covers all five §3(a)(1) bullets: creator, copyright notice, license
-/// notice, warranty disclaimer reference, and URI to the source material.
-const STT_LICENSE_FILE_NAME: &str = "MODEL_LICENSE.txt";
-const STT_LICENSE_TEXT: &str = "\
-NVIDIA Parakeet TDT-CTC 110M (English)
-© NVIDIA Corporation.
-
-Licensed under the Creative Commons Attribution 4.0 International License
-(CC-BY-4.0). License text: https://creativecommons.org/licenses/by/4.0/
-
-Original model: https://huggingface.co/nvidia/parakeet-tdt_ctc-110m
-Converted to ONNX with int8 quantization by the sherpa-onnx project
-(https://github.com/k2-fsa/sherpa-onnx); Buzz ships this conversion
-unmodified.
-
-Provided \"AS IS\", without warranty of any kind, express or implied. See the
-license text for full warranty disclaimer.
-";
+const STT_EXPECTED_FILES: &[&str] = &["model.int8.onnx", "tokens.txt"];
 
 // ── Pocket TTS model ──────────────────────────────────────────────────────────
 
 /// Final directory name under `~/.buzz/models/`.
 const TTS_MODEL_DIR_NAME: &str = "pocket-tts";
-
-/// Attribution sidecar written next to the Pocket TTS model files.
-const TTS_LICENSE_FILE_NAME: &str = "MODEL_LICENSE.txt";
 
 /// All files that must be present for Pocket TTS to be considered ready.
 const TTS_EXPECTED_FILES: &[&str] = &[
@@ -174,7 +132,6 @@ const TTS_EXPECTED_FILES: &[&str] = &[
     "mimi_encoder.onnx",
     "text_conditioner.onnx",
     "tokenizer.model",
-    "LICENSE",
     "reference_sample.wav",
     "anna.wav",
     "vera.wav",
@@ -187,7 +144,6 @@ const TTS_EXPECTED_FILES: &[&str] = &[
     "jane.wav",
     "michael.wav",
     "eve.wav",
-    TTS_LICENSE_FILE_NAME,
 ];
 
 // ── Status types ──────────────────────────────────────────────────────────────
@@ -575,7 +531,7 @@ fn tts_expected_size(filename: &str) -> Option<u64> {
         .find(|artifact| artifact.filename == filename)
         .map(|artifact| artifact.size_bytes)
         .or_else(|| {
-            [TTS_LICENSE_ARTIFACT, TTS_REFERENCE_ARTIFACT]
+            [TTS_REFERENCE_ARTIFACT]
                 .iter()
                 .find(|artifact| artifact.filename == filename)
                 .map(|artifact| artifact.size_bytes)
@@ -768,17 +724,6 @@ impl ModelManager {
             ));
         }
 
-        // Write the CC-BY-4.0 attribution sidecar before the atomic install,
-        // so it lands in the final model dir as part of the same rename. The
-        // upstream tarball ships no LICENSE/NOTICE, so we provide it ourselves
-        // per §3(a)(1) (license must travel with Shared material).
-        let license_path = extracted_subdir.join(STT_LICENSE_FILE_NAME);
-        if let Err(e) = tokio::fs::write(&license_path, STT_LICENSE_TEXT).await {
-            let _ = tokio::fs::remove_dir_all(&temp_dir).await;
-            let _ = tokio::fs::remove_file(&archive_path).await;
-            return Err(format!("write model license sidecar: {e}"));
-        }
-
         // verify_and_install takes the subdir (actual model files); temp_cleanup removes outer dir.
         if let Err(e) = self
             .stt
@@ -810,7 +755,6 @@ impl ModelManager {
     /// Downloads files into `~/.buzz/models/pocket-tts/`:
     ///   - five ONNX sessions selected by the April INT8 bundle
     ///   - bundle metadata, SentencePiece tokenizer, and learned voice BOS
-    ///   - upstream `LICENSE` plus Buzz's `MODEL_LICENSE.txt` attribution sidecar
     ///   - `reference_sample.wav` plus the embedded official VCTK presets
     ///
     /// Files are written to a temp directory first, then moved atomically.
@@ -828,7 +772,6 @@ impl ModelManager {
             .copied()
             .map(|artifact| (pocket_artifact_url(artifact.filename), artifact))
             .collect();
-        downloads.push((pocket_license_url(), TTS_LICENSE_ARTIFACT));
         downloads.push((POCKET_REFERENCE_WAV_URL.to_string(), TTS_REFERENCE_ARTIFACT));
         let total_files = downloads.len() as u32;
 
@@ -893,12 +836,6 @@ impl ModelManager {
             });
         }
 
-        tokio::fs::write(
-            temp_dir.join(TTS_LICENSE_FILE_NAME),
-            voice_upgrade::TTS_LICENSE_TEXT,
-        )
-        .await
-        .map_err(|e| format!("write TTS model license sidecar: {e}"))?;
         for voice in POCKET_VOICES {
             let Some(bytes) = voice.bytes else {
                 continue;

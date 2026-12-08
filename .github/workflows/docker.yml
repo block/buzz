@@ -195,7 +195,6 @@ jobs:
           labels: |
             org.opencontainers.image.title=Buzz
             org.opencontainers.image.description=WebSocket relay server for the Buzz communications platform
-            org.opencontainers.image.licenses=Apache-2.0
 
       - name: Build and push release image by digest
         id: build-release
@@ -600,7 +599,6 @@ jobs:
           labels: |
             org.opencontainers.image.title=Buzz Push Gateway
             org.opencontainers.image.description=Capability-gated APNs last hop for Buzz
-            org.opencontainers.image.licenses=Apache-2.0
       - name: Build and push by digest
         id: build
         uses: docker/build-push-action@f9f3042f7e2789586610d6e8b85c8f03e5195baf  # v7.2.0

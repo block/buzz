@@ -3,7 +3,6 @@ name = "buzz-dev-mcp"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
 
 [lib]
 name = "buzz_dev_mcp"

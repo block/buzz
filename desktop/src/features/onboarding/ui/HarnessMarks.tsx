@@ -2,12 +2,10 @@ import type * as React from "react";
 
 // Monochrome brand marks rendered inline with `currentColor` so they adapt to
 // dark/light themes without the brightness/invert filter the old PNG pipeline
-// needed. Provenance for each path is recorded in
-// desktop/public/harness-logos/CREDITS.md.
+// needed.
 
 type MarkProps = { className?: string };
 
-/// Goose mark from Block's own goose repo (Apache-2.0).
 function GooseMark({ className }: MarkProps) {
   return (
     <svg
@@ -23,7 +21,6 @@ function GooseMark({ className }: MarkProps) {
   );
 }
 
-/// Cursor mark (simple-icons, CC0).
 function CursorMark({ className }: MarkProps) {
   return (
     <svg

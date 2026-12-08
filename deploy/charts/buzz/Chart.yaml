@@ -25,7 +25,6 @@ annotations:
   artifacthub.io/changes: |
     - kind: added
       description: Optional acceptance probe CronJob (acceptance.enabled) that runs buzz-acceptance from the relay image, with its key from a Secret or a file.
-  artifacthub.io/license: Apache-2.0
 
 # Optional eval-only subcharts. Production deploys disable both and point
 # externalPostgresql / externalRedis (or secrets.existingSecret) at managed

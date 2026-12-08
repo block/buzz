@@ -65,8 +65,6 @@ same community-row lock as owner-deletion admission, then reject archived,
 quiescing, deleted, or deletion-pending rotation without changing membership.
 Initial owner bootstrap for a newly created community remains supported.
 
-Buzz is a Rust monorepo, licensed Apache 2.0 under Block, Inc.
-
 ---
 
 ### System Architecture

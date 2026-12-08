@@ -171,7 +171,6 @@ jobs:
           labels: |
             org.opencontainers.image.title=Buzz staging dev relay
             org.opencontainers.image.description=Pre-merge Buzz relay runtime image for bb-block staging only
-            org.opencontainers.image.licenses=Apache-2.0
             org.opencontainers.image.revision=${{ needs.resolve.outputs.target_sha }}
 
       - name: Build and push runtime image by digest

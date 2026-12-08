@@ -10,8 +10,7 @@
   <a href="VISION_PROJECTS.md">Forge</a> ·
   <a href="VISION_AGENT.md">Agents</a> ·
   <a href="ARCHITECTURE.md">Architecture</a> ·
-  <a href="RELEASING.md">Releasing</a> ·
-  <a href="LICENSE">Apache 2.0</a>
+  <a href="RELEASING.md">Releasing</a>
 </p>
 
 <p align="center">
@@ -285,5 +284,5 @@ just reset          # ⚠️  Wipe data + recreate
 
 <p align="center">
   <sub>Buzz 🐝</sub><br>
-  <sub>Apache 2.0 · Built by <a href="https://block.xyz">Block, Inc.</a></sub>
+  <sub>Built by <a href="https://block.xyz">Block, Inc.</a></sub>
 </p>
