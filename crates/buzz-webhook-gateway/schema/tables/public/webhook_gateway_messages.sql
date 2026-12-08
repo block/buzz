@@ -17,7 +17,7 @@ CREATE TABLE webhook_gateway_messages (
     group_position BIGINT,
     group_key_action TEXT,
     source_agent TEXT,
-    message_data TEXT CHECK (message_data IS NULL OR octet_length(message_data) <= 16384),
+    message_data TEXT,
     PRIMARY KEY (integration_id, delivery_id, subscription_id)
 );
 CREATE INDEX webhook_gateway_messages_due ON webhook_gateway_messages (next_attempt_at) WHERE state = 'queued';

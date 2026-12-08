@@ -3,9 +3,9 @@
 //! An expression's cost is bounded three ways: its syntax tree by compile
 //! ([`MAX_EXPRESSION_BYTES`](super::MAX_EXPRESSION_BYTES) and the depth
 //! limit), its loops by the budget's iteration count and time, which the
-//! interpreter checks on every comprehension iteration, and its result by the
-//! budget's size for rendered text or for structured message data. Without
-//! loops, an expression's work is bounded by its size and the payload's.
+//! interpreter checks on every comprehension iteration, and its rendered text
+//! or message data by the budget's output size. Without loops, an expression's
+//! work is bounded by its size and the payload's.
 //!
 //! The time limit also bounds memory: an expression that copies the payload on
 //! each iteration allocates until the deadline stops it.
@@ -52,10 +52,8 @@ pub struct Budget {
     pub max_iterations: u64,
     /// Longest evaluation.
     pub timeout: Duration,
-    /// Longest rendered text, in UTF-8 bytes: a message, channel ID, or group key.
-    pub max_text_bytes: usize,
-    /// Longest serialized message data, in UTF-8 bytes.
-    pub max_data_bytes: usize,
+    /// Longest rendered text or serialized message data, in UTF-8 bytes.
+    pub max_output_bytes: usize,
 }
 
 /// A delivery as expressions read it, converted once and shared by every
@@ -98,8 +96,8 @@ impl MessageExpr {
     /// The message text this expression renders for `delivery`.
     pub fn render(&self, delivery: &Delivery, budget: &Budget) -> Result<String, EvalError> {
         match evaluate(self.expression(), delivery, budget)? {
-            Value::String(text) if text.len() > budget.max_text_bytes => {
-                Err(EvalError::TooLarge(budget.max_text_bytes))
+            Value::String(text) if text.len() > budget.max_output_bytes => {
+                Err(EvalError::TooLarge(budget.max_output_bytes))
             }
             Value::String(text) => Ok(text.to_string()),
             _ => Err(EvalError::WrongResult("a string")),
@@ -114,8 +112,8 @@ impl MessageDataExpr {
             .json()
             .map_err(|_| EvalError::WrongResult("a value that converts to JSON"))?
             .to_string();
-        if json.len() > budget.max_data_bytes {
-            return Err(EvalError::TooLarge(budget.max_data_bytes));
+        if json.len() > budget.max_output_bytes {
+            return Err(EvalError::TooLarge(budget.max_output_bytes));
         }
         Ok(json)
     }
@@ -205,8 +203,7 @@ mod tests {
     const BUDGET: Budget = Budget {
         max_iterations: 10_000,
         timeout: Duration::from_secs(5),
-        max_text_bytes: 1024,
-        max_data_bytes: 1024,
+        max_output_bytes: 1024,
     };
 
     fn delivery() -> Delivery {
@@ -304,7 +301,7 @@ mod tests {
             Err(EvalError::WrongResult("a string"))
         );
         let tight = Budget {
-            max_text_bytes: 13,
+            max_output_bytes: 13,
             ..BUDGET
         };
         assert!(render("payload.title", &tight).is_ok());
@@ -328,7 +325,7 @@ mod tests {
         );
         assert_eq!(render("payload.title"), Ok(r#""Fix the build""#.to_owned()));
         let tight = Budget {
-            max_data_bytes: 13,
+            max_output_bytes: 13,
             ..BUDGET
         };
         assert_eq!(

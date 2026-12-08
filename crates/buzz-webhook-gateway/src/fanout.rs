@@ -36,13 +36,11 @@ use std::sync::Arc;
 use tokio::task::JoinSet;
 
 /// The limits on each expression. Rendered text is capped at the 256 KiB of
-/// content the relay accepts in one event, and message data at the outbox
-/// column's 16 KiB.
+/// content the relay accepts in one event, and message data at the same size.
 pub const BUDGET: Budget = Budget {
     max_iterations: 10_000,
     timeout: std::time::Duration::from_millis(100),
-    max_text_bytes: 256 * 1024,
-    max_data_bytes: 16 * 1024,
+    max_output_bytes: 256 * 1024,
 };
 
 /// What evaluating one delivery against its subscriptions produced.
@@ -439,7 +437,7 @@ mod tests {
     }
 
     #[test]
-    fn rendered_text_is_capped_at_the_relay_content_limit() {
+    fn rendered_text_and_data_are_capped_at_the_relay_content_limit() {
         const LIMIT: usize = 256 * 1024;
         let input = |bytes: usize| {
             Delivery::new(
@@ -456,6 +454,14 @@ mod tests {
             render("payload.text", &input(LIMIT + 1)),
             Err(EvalError::TooLarge(LIMIT))
         );
+        // Serialized as a JSON string, the data is two quotes longer than the text.
+        let data = |bytes: usize| {
+            compile_message_data_expr("payload.text")
+                .unwrap()
+                .render(&input(bytes), &BUDGET)
+        };
+        assert_eq!(data(LIMIT - 2).map(|json| json.len()), Ok(LIMIT));
+        assert_eq!(data(LIMIT - 1), Err(EvalError::TooLarge(LIMIT)));
     }
 
     #[tokio::test]
@@ -497,16 +503,12 @@ mod tests {
         let nul = subscriptions
             .add(unstorable, agent, Uuid::new_v4(), opened)
             .await;
-        let oversized = integration(&store, None, Some(r#""x".repeat(20000)"#)).await;
-        let too_big = subscriptions
-            .add(oversized, agent, Uuid::new_v4(), opened)
-            .await;
         let unrenderable = integration(&store, None, Some("payload.missing")).await;
         let no_data = subscriptions
             .add(unrenderable, agent, Uuid::new_v4(), opened)
             .await;
         let body = br#"{"action":"opened","number":7,"title":"Fix it","nul":"\u0000"}"#;
-        for integration_id in [plain, templated, unstorable, oversized, unrenderable] {
+        for integration_id in [plain, templated, unstorable, unrenderable] {
             deliver(&store, integration_id, "d-1", body).await;
         }
         deliver(&store, plain, "d-2", b"not json").await;
@@ -518,7 +520,7 @@ mod tests {
             retry_max_age: Duration::hours(24),
             now: one_second_later,
         };
-        assert_eq!(fanout.run_once().await.unwrap(), 6);
+        assert_eq!(fanout.run_once().await.unwrap(), 5);
         assert_eq!(fanout.run_once().await.unwrap(), 0, "settled exactly once");
 
         let delivery = store.delivery(plain, "d-1").unwrap();
@@ -556,11 +558,9 @@ mod tests {
             Some("message contains a NUL character")
         );
 
-        for (integration_id, subscription_id) in [(oversized, too_big), (unrenderable, no_data)] {
-            let failed = message(integration_id, subscription_id).unwrap();
-            assert_eq!(failed.state, DeliveryState::Failed);
-            assert_eq!(failed.data, None);
-        }
+        let failed = message(unrenderable, no_data).unwrap();
+        assert_eq!(failed.state, DeliveryState::Failed);
+        assert_eq!(failed.data, None);
 
         let bad = store.delivery(plain, "d-2").unwrap();
         assert_eq!(bad.state, DeliveryState::Failed);

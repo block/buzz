@@ -21,8 +21,8 @@ use uuid::Uuid;
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 /// A signed message arrives as a JSON string inside JSON, so a byte of its
-/// 256 KiB of content or 16 KiB of data can take seven: `\u0001` escaped again.
-const MAX_RESPONSE: usize = 2 * 1024 * 1024;
+/// 256 KiB of content or 256 KiB of data can take seven: `\u0001` escaped again.
+const MAX_RESPONSE: usize = 4 * 1024 * 1024;
 
 /// A reusable client for a trusted custody service.
 #[derive(Clone)]
