@@ -125,14 +125,21 @@ async fn evidence_preserves_history_and_replays_without_another_row() {
     )
     .await
     .unwrap();
-    assert_eq!(rows.len(), 3);
+    let history: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE community_id=$1 AND action='git_evidence'",
+    )
+    .bind(tenant.community().as_uuid())
+    .fetch_one(state.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(history, 3);
+    assert_eq!(rows.len(), 2);
     assert!(rows.windows(2).all(|pair| pair[0].seq < pair[1].seq));
-    assert_eq!(rows[0].evidence, subject);
     assert_eq!(
-        rows[1].evidence.body,
+        rows[0].evidence.body,
         EvidenceBody::Approval { approved: false }
     );
-    assert_eq!(rows[2].evidence.git_ref, "refs/heads/other");
+    assert_eq!(rows[1].evidence.git_ref, "refs/heads/other");
     assert!(rows.iter().all(|r| r.actor == keys.public_key().to_hex()));
     tx.rollback().await.unwrap();
 }
@@ -202,7 +209,7 @@ async fn evidence_withdrawal_waits_for_in_flight_land() {
 
 #[tokio::test]
 #[ignore = "requires PostgreSQL"]
-async fn evidence_row_cap_errors_instead_of_hiding_newer_failure() {
+async fn repeated_evidence_counts_once_toward_limit() {
     let (state, tenant, keys, subject) = fixture().await;
     // Synthetic history isolates the bounded reader. Real append/signature and
     // replay behavior are exercised above; these rows are not a valid chain.
@@ -219,14 +226,15 @@ async fn evidence_row_cap_errors_instead_of_hiding_newer_failure() {
         .await
         .unwrap()
         .unwrap();
-    let error = buzz_db::git_evidence::read_in_transaction(
+    let rows = buzz_db::git_evidence::read_in_transaction(
         &mut tx,
         &repo,
         &["a".repeat(40), "c".repeat(40)],
     )
     .await
-    .unwrap_err();
-    assert!(error.to_string().contains("exceeds limit"));
+    .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].seq, 110001);
     // Historical evidence for other commits never exhausts a new candidate's budget.
     assert!(
         buzz_db::git_evidence::read_in_transaction(&mut tx, &repo, &["d".repeat(40)])
@@ -235,6 +243,41 @@ async fn evidence_row_cap_errors_instead_of_hiding_newer_failure() {
             .is_empty()
     );
     tx.rollback().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn evidence_subject_limit_allows_existing_subject_updates() {
+    let (state, tenant, keys, mut subject) = fixture().await;
+    sqlx::query(
+        "INSERT INTO audit_log (community_id,seq,hash,action,actor_pubkey,detail)
+        SELECT $1,100000+n,decode(md5(n::text),'hex'),'git_evidence',$2,
+               jsonb_set($3::jsonb,'{evidence,git_ref}',to_jsonb('refs/heads/r'||n))
+        FROM generate_series(1,256) n",
+    )
+    .bind(tenant.community().as_uuid())
+    .bind(keys.public_key().to_bytes().to_vec())
+    .bind(serde_json::json!({"evidence":subject}))
+    .execute(state.db.pool())
+    .await
+    .unwrap();
+    let mut tx = state
+        .db
+        .begin_event_write_transaction(buzz_db::WriteScope::Community(tenant.community()))
+        .await
+        .unwrap();
+    let new = subject.builder().unwrap().sign_with_keys(&keys).unwrap();
+    let error = buzz_db::git_evidence::prepare(&mut tx, &new, true)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("subject limit"));
+    subject.git_ref = "refs/heads/r1".into();
+    subject.body = EvidenceBody::Approval { approved: false };
+    let withdrawal = subject.builder().unwrap().sign_with_keys(&keys).unwrap();
+    let (_, replay) = buzz_db::git_evidence::prepare(&mut tx, &withdrawal, true)
+        .await
+        .unwrap();
+    assert!(!replay);
 }
 
 const FLOOR: &str =

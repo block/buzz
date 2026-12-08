@@ -56,6 +56,33 @@ async fn repo(state: &State, tenant: &TenantContext, by: &Keys, channel: Uuid) -
     repo
 }
 
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn grant_list_limits_visible_rows_after_filtering_wildcards() {
+    let f = F::new().await;
+    let community = f.tenant.community();
+    // Newer invisible wildcard rows must not displace the visible repository grants.
+    sqlx::query("INSERT INTO git_grants
+        (community_id, grant_event_id, owner_pubkey, agent_pubkey, repo_owner, repo_id, level, created_at)
+        SELECT $1, lpad(n::text,64,'0'), $2, $2, CASE WHEN n <= 203 THEN $3::text END,
+               CASE WHEN n <= 203 THEN $4::text END, 'read', to_timestamp(n)
+        FROM generate_series(1,405) n")
+        .bind(community.as_uuid()).bind(f.agent.public_key().to_bytes().to_vec())
+        .bind(&f.repo.owner).bind(&f.repo.name).execute(f.state.db.pool()).await.unwrap();
+    let mut tx = f
+        .state
+        .db
+        .begin_event_write_transaction(buzz_db::WriteScope::Community(community))
+        .await
+        .unwrap();
+    let rows = buzz_db::git_grants::list(&mut tx, &f.repo, f.owner.public_key().as_bytes(), true)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 201);
+    assert_eq!(rows.first().unwrap().id, format!("{:064}", 203));
+    assert_eq!(rows.last().unwrap().id, format!("{:064}", 3));
+}
+
 impl F {
     /// An owner who owns a repository's channel and has recorded an agent.
     async fn new() -> Self {

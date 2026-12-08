@@ -38,24 +38,28 @@ pub(super) async fn query(
         return Err(invalid());
     }
     let repo: RepoCoordinate = request.repo.parse().map_err(|_| invalid())?;
-    let grants = super::governance::read_state(state, tenant, &repo, actor, async |tx, open| {
-        buzz_db::git_grants::list(tx, &repo, actor.as_bytes(), open)
-            .await
-            .map_err(|error| match error {
-                buzz_db::DbError::AccessDenied(_) => {
-                    api_error(StatusCode::FORBIDDEN, "restricted: repository read denied")
-                }
-                error => {
-                    tracing::error!(%error, "Git grant query failed");
-                    api_error(StatusCode::SERVICE_UNAVAILABLE, "Git grants unavailable")
-                }
-            })
-    })
-    .await?;
+    let mut grants =
+        super::governance::read_state(state, tenant, &repo, actor, async |tx, open| {
+            buzz_db::git_grants::list(tx, &repo, actor.as_bytes(), open)
+                .await
+                .map_err(|error| match error {
+                    buzz_db::DbError::AccessDenied(_) => {
+                        api_error(StatusCode::FORBIDDEN, "restricted: repository read denied")
+                    }
+                    error => {
+                        tracing::error!(%error, "Git grant query failed");
+                        api_error(StatusCode::SERVICE_UNAVAILABLE, "Git grants unavailable")
+                    }
+                })
+        })
+        .await?;
+    let truncated = grants.len() > buzz_db::git_grants::LIST_LIMIT;
+    grants.truncate(buzz_db::git_grants::LIST_LIMIT);
     Ok(Json(json!({
         "git_grants": 1,
         "community_id": tenant.community().as_uuid(),
         "repo": repo.to_string(),
         "grants": grants,
+        "truncated": truncated,
     })))
 }

@@ -1,9 +1,9 @@
 //! Append-only evidence read under the caller's admitted land transaction.
 use crate::{CommunityTx, DbError, Result};
-use buzz_core::governance::{Evidence, RepoCoordinate};
+use buzz_core::governance::{Evidence, EvidenceBody, RepoCoordinate};
 use sqlx::Row;
 
-/// Maximum evidence history evaluated in one land; exceeding it is an error.
+/// Maximum current evidence statements evaluated in one land; exceeding it is an error.
 pub const MAX_EVIDENCE_ROWS: i64 = 10_000;
 
 /// The producer's class as a verified NIP-FI assertion stated it when the
@@ -52,9 +52,9 @@ pub struct EvidenceRow {
     pub issuer: Option<Issuer>,
 }
 
-/// Read after holding the repository's land fence. Do not fold withdrawals or
-/// filter by ref, base, producer eligibility or trust here. Only candidate
-/// heads can count; unrelated historical commits do not consume the cap.
+/// Read the newest statement per producer and signed subject. Keep withdrawals,
+/// failures and issuer class together so later eligibility checks see the same
+/// decision as a replay of the full history.
 pub async fn read_in_transaction(
     tx: &mut CommunityTx,
     repo: &RepoCoordinate,
@@ -62,9 +62,21 @@ pub async fn read_in_transaction(
 ) -> Result<Vec<EvidenceRow>> {
     let community = tx.community();
     let rows = sqlx::query(
-        "SELECT seq, encode(actor_pubkey,'hex') AS actor, detail->'evidence' AS evidence, detail->>'issuer' AS issuer \
-         FROM audit_log WHERE community_id=$1 AND action='git_evidence' \
-         AND detail->'evidence'->>'repo'=$2 AND detail->'evidence'->>'head'=ANY($3) ORDER BY seq LIMIT $4",
+        "
+        WITH candidates AS (
+            SELECT seq, actor_pubkey, detail->'evidence' AS evidence, detail->>'issuer' AS issuer
+            FROM audit_log WHERE community_id=$1 AND action='git_evidence'
+            AND detail->'evidence'->>'repo'=$2 AND detail->'evidence'->>'head'=ANY($3)
+        ), latest AS (
+            SELECT DISTINCT ON (actor_pubkey, evidence->>'git_ref', evidence->>'head',
+                                evidence->>'base', evidence->'body'->>'type', evidence->'body'->>'name')
+                seq, actor_pubkey, evidence, issuer
+            FROM candidates
+            ORDER BY actor_pubkey, evidence->>'git_ref', evidence->>'head', evidence->>'base',
+                     evidence->'body'->>'type', evidence->'body'->>'name', seq DESC
+        )
+        SELECT seq, encode(actor_pubkey,'hex') AS actor, evidence, issuer
+        FROM latest ORDER BY seq LIMIT $4",
     )
     .bind(community.as_uuid())
     .bind(repo.to_string())
@@ -74,7 +86,7 @@ pub async fn read_in_transaction(
     .await?;
     if rows.len() > MAX_EVIDENCE_ROWS as usize {
         return Err(DbError::InvalidData(
-            "unavailable: evidence history exceeds limit".into(),
+            "unavailable: current evidence exceeds limit".into(),
         ));
     }
     rows.into_iter()
@@ -129,6 +141,41 @@ pub async fn prepare(
             .map_err(|_| DbError::InvalidData("invalid evidence time".into()))?;
         if now.abs_diff(timestamp) > 120 {
             return Err(DbError::InvalidData("invalid: stale evidence".into()));
+        }
+        // The exclusive repo fence serializes this check with the append. A
+        // producer can always update an existing subject, including withdrawing
+        // an approval or turning a passing check into a failure.
+        let (kind, name) = match &evidence.body {
+            EvidenceBody::Approval { .. } => ("approval", None),
+            EvidenceBody::Check { name, .. } => ("check", Some(name.as_str())),
+        };
+        let allowed: bool = sqlx::query_scalar(
+            "WITH subjects AS (
+                 SELECT DISTINCT detail->'evidence'->>'git_ref' AS git_ref,
+                     detail->'evidence'->>'base' AS base,
+                     detail->'evidence'->'body'->>'type' AS kind,
+                     detail->'evidence'->'body'->>'name' AS name
+                 FROM audit_log WHERE community_id=$1 AND action='git_evidence'
+                 AND detail->'evidence'->>'repo'=$2 AND detail->'evidence'->>'head'=$3
+                 AND actor_pubkey=$4
+             )
+             SELECT count(*) < 256 OR COALESCE(bool_or(git_ref=$5 AND base=$6 AND kind=$7
+                        AND name IS NOT DISTINCT FROM $8), false) FROM subjects",
+        )
+        .bind(community.as_uuid())
+        .bind(&evidence.repo)
+        .bind(&evidence.head)
+        .bind(event.pubkey.as_bytes().as_slice())
+        .bind(&evidence.git_ref)
+        .bind(&evidence.base)
+        .bind(kind)
+        .bind(name)
+        .fetch_one(tx.conn())
+        .await?;
+        if !allowed {
+            return Err(DbError::InvalidData(
+                "evidence subject limit reached for signer and head".into(),
+            ));
         }
     }
     Ok((evidence, replay))

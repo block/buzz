@@ -26,3 +26,7 @@ CREATE INDEX idx_audit_media_hash_actor ON audit_log (object_id, actor_pubkey) W
 CREATE INDEX idx_audit_governance_head ON audit_log (community_id, (detail->>'document'), seq DESC) WHERE action = 'governance_changed';
 CREATE INDEX idx_audit_governance_command ON audit_log (community_id, object_id, seq) WHERE action = 'governance_changed';
 CREATE INDEX idx_audit_git_landed ON audit_log (community_id, object_id) WHERE action = 'git_landed';
+
+CREATE INDEX idx_audit_git_evidence_head ON audit_log (community_id, ((detail->'evidence')->>'repo'), ((detail->'evidence')->>'head'), seq) WHERE action = 'git_evidence';
+CREATE INDEX idx_audit_git_evidence_event ON audit_log (community_id, object_id) WHERE action = 'git_evidence';
+CREATE INDEX idx_audit_git_receipts ON audit_log (community_id, object_id, seq DESC) WHERE action IN ('git_landed','git_refused');

@@ -301,17 +301,17 @@ pub async fn prepare_command(
             }
             match (lifetime_cap(tx).await?, expires_at) {
                 (_, Some(at)) if at as i64 <= now => {
-                    return Err(invalid("invalid: grant already expired"))
+                    return Err(invalid("invalid: grant already expired"));
                 }
                 (Some(cap), Some(at)) if at as i64 - now > cap as i64 => {
                     return Err(invalid(format!(
                         "invalid: grant lifetime exceeds the community's {cap}s"
-                    )))
+                    )));
                 }
                 (Some(cap), None) => {
                     return Err(invalid(format!(
                         "invalid: this community caps grants at {cap}s; set expires_at"
-                    )))
+                    )));
                 }
                 _ => {}
             }
@@ -427,9 +427,13 @@ pub async fn prepare_command(
     }
 }
 
+/// Maximum live grants returned in a repository grant response.
+pub const LIST_LIMIT: usize = 200;
+
 /// The live grants that cover `repo`, for a reader of it: its own, and the
 /// community-wide ones whose issuer can currently read it there, so one
-/// repository's list reveals no grant that does not reach it.
+/// repository's list reveals no grant that does not reach it. The extra row
+/// lets the caller disclose truncation without counting all matching grants.
 pub async fn list(
     tx: &mut CommunityTx,
     repo: &RepoCoordinate,
@@ -445,40 +449,36 @@ pub async fn list(
     let community = tx.community();
     // scope-lint: manual: binds community_id = $1; live!() adds only row tests
     let rows = sqlx::query(concat!(
-        "SELECT grant_event_id, owner_pubkey, encode(agent_pubkey, 'hex') AS agent, \
-                repo_owner IS NULL AS everywhere, level, expires_at, created_at \
-         FROM git_grants WHERE community_id = $1 \
-         AND (repo_owner IS NULL OR (repo_owner = $3 AND repo_id = $4)) AND ",
+        "SELECT grant_event_id, owner_pubkey, encode(agent_pubkey, 'hex') AS agent,
+                repo_owner IS NULL AS everywhere, level, expires_at, created_at
+         FROM git_grants g WHERE community_id = $1 AND ",
         live!(),
-        " ORDER BY created_at DESC, grant_event_id"
+        " AND ((repo_owner = $3 AND repo_id = $4) OR (
+             repo_owner IS NULL
+             AND EXISTS (SELECT 1 FROM channel_members m JOIN channels c
+                 ON c.community_id=m.community_id AND c.id=m.channel_id AND c.deleted_at IS NULL
+                 WHERE m.community_id=$1 AND m.channel_id=$5 AND m.pubkey=g.owner_pubkey
+                   AND m.removed_at IS NULL AND m.role IN ('owner','admin','member','guest','bot'))
+             AND NOT EXISTS (SELECT 1 FROM community_bans b WHERE b.community_id=$1
+                 AND b.pubkey=g.owner_pubkey AND b.banned
+                 AND (b.ban_expires_at IS NULL OR b.ban_expires_at > clock_timestamp()))
+             AND ($6 OR EXISTS (SELECT 1 FROM relay_members r WHERE r.community_id=$1
+                 AND r.pubkey=encode(g.owner_pubkey,'hex')))))
+         ORDER BY created_at DESC, grant_event_id LIMIT $7"
     ))
     .bind(community.as_uuid())
     .bind(cap)
     .bind(&repo.owner)
     .bind(&repo.name)
+    .bind(channel)
+    .bind(open)
+    .bind(LIST_LIMIT as i64 + 1)
     .fetch_all(tx.conn())
     .await?;
     let mut grants = Vec::with_capacity(rows.len());
-    // Whether each wildcard issuer can read the repository, read once per issuer.
-    let mut issuer_reads = std::collections::HashMap::new();
     for row in rows {
         let owner: Vec<u8> = row.try_get("owner_pubkey")?;
         let everywhere: bool = row.try_get("everywhere")?;
-        if everywhere {
-            let reads = match issuer_reads.get(&owner) {
-                Some(&reads) => reads,
-                None => {
-                    let facts = crate::git_land::key_facts_for_read(tx, channel, &owner).await?;
-                    let reads = facts.key.admitted(open)
-                        && covers(facts.key.channel_role.as_deref(), &GrantAction::Read);
-                    issuer_reads.insert(owner.clone(), reads);
-                    reads
-                }
-            };
-            if !reads {
-                continue;
-            }
-        }
         grants.push(GrantSummary {
             id: row.try_get("grant_event_id")?,
             scope: if everywhere {

@@ -74,6 +74,31 @@ fn ff() -> RefUpdate {
     }
 }
 
+#[test]
+fn evidence_reads_follow_matching_review_and_check_rules() {
+    let mut labeled = rule(&[MAIN], vec![review(1)]);
+    labeled.labels.insert("env".into(), "prod".into());
+    let mut p = policy(
+        vec![labeled],
+        vec![
+            rule(&[MAIN], vec![Requirement::NoForce]),
+            rule(
+                &["refs/heads/other"],
+                vec![Requirement::Check { name: "ci".into() }],
+            ),
+        ],
+    );
+    assert!(evidence_heads(&p, &[ff()]).is_empty());
+    p.labels.value.insert("env".into(), "prod".into());
+    assert_eq!(evidence_heads(&p, &[ff()]), [NEW]);
+    let other = RefUpdate {
+        ref_name: "refs/heads/other".into(),
+        ..ff()
+    };
+    p.floor.value.0.clear();
+    assert_eq!(evidence_heads(&p, &[other]), [NEW]);
+}
+
 fn row(seq: i64, actor: &str, git_ref: &str, head: &str, body: EvidenceBody) -> EvidenceRow {
     EvidenceRow {
         seq,

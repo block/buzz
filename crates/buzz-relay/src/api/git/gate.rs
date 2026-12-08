@@ -211,6 +211,39 @@ pub(super) async fn push(
     })
 }
 
+fn evidence_heads(policy: &Policy, updates: &[RefUpdate]) -> Vec<String> {
+    let evidence_rules = policy
+        .floor
+        .value
+        .0
+        .iter()
+        .filter(|rule| {
+            rule.labels
+                .iter()
+                .all(|(k, v)| policy.labels.value.get(k) == Some(v))
+        })
+        .chain(&policy.rules.value)
+        .filter(|rule| {
+            rule.require
+                .iter()
+                .any(|req| matches!(req, Requirement::Review { .. } | Requirement::Check { .. }))
+        });
+    let evidence_refs: Vec<_> = evidence_rules
+        .flat_map(|rule| rule.refs.iter())
+        .filter_map(|pattern| RefPattern::parse(pattern).ok())
+        .collect();
+    updates
+        .iter()
+        .filter(|u| {
+            u.new_oid != ZERO_OID
+                && evidence_refs
+                    .iter()
+                    .any(|pattern| pattern.matches(&u.ref_name))
+        })
+        .map(|u| u.new_oid.clone())
+        .collect()
+}
+
 /// Decide `updates` by `actor` under the governance read in `tx`.
 /// `scan` is the secret scan of what the push brings (`super::scan`);
 /// `open` is whether the community admits non-members; `attested` is whether
@@ -228,12 +261,12 @@ pub(super) async fn decide(
     attested: bool,
 ) -> Result<Decision, DbError> {
     let policy = read_policy(tx, repo).await?;
-    let heads: Vec<String> = updates
-        .iter()
-        .filter(|u| u.new_oid != ZERO_OID)
-        .map(|u| u.new_oid.clone())
-        .collect();
-    let rows = buzz_db::git_evidence::read_in_transaction(tx, repo, &heads).await?;
+    let heads = evidence_heads(&policy, updates);
+    let rows = if heads.is_empty() {
+        Vec::new()
+    } else {
+        buzz_db::git_evidence::read_in_transaction(tx, repo, &heads).await?
+    };
     // Approvers' standing is read now, under the land's locks, not when
     // they approved.
     let mut approvers = HashMap::new();
