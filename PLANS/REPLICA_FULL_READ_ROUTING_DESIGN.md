@@ -69,11 +69,12 @@ path; they carry their own soundness notes at their definitions in
 | `bridge_query` (default `/query` filter) | routed | Display reads over the HTTP bridge; bounded staleness acceptable. |
 | `bridge_query` + `consistency: strong` | **writer** | Client-declared write-influencing read (canvas save precondition, restore precondition, post-write ancestry verification). |
 | `req_historical` (WS REQ historical page) | routed | Display backfill of a subscription; per-row re-filter absorbs a briefly-stale row. |
+| `req_historical` of a live mention REQ (`query_events_complete_history`) | **writer** | The REQ's first live interest was confirmed before this read, so a replica that lags would miss a mention committed just before it and then send EOSE with no live copy to follow. |
 | `bridge_thread_aux` (`AuxReader::Routed`, thread aux page) | routed | Thread reply hydration; display, post-verified against the fence wall. |
 | `bridge_count_fallback` (`query_events_routed_bounded`) | routed (bounded arm) | COUNT fallback that materializes rows; bounded arm only, never covered. |
 | `count_req_fallback` (`query_events_routed_bounded`) | routed (bounded arm) | WS COUNT fallback that materializes rows; bounded arm only. |
 
-The **writer** row is the only write-influencing entry; every other caller is a
+The **writer** rows are the only write-influencing or completeness-bound entries; every other caller is a
 display or count surface that tolerates bounded staleness. Client canvas reads
 that gate a write set `consistency: strong` (the desktop app in
 [block/buzz-app](https://github.com/block/buzz-app), CLI

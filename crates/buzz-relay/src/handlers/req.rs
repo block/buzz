@@ -121,6 +121,32 @@ pub async fn handle_admitted_req(
     };
     let pubkey_bytes = pubkey.to_vec();
 
+    // A live mention subscription (see `crate::addressed`): validate it and
+    // match on the filter without its opt-in marker, which events do not carry.
+    let (filters, addressed) = if crate::addressed::any_marker(&filters) {
+        let refusal = if state.config.live_mentions_enabled {
+            crate::addressed::parse_req(&filters)
+        } else {
+            Err(crate::addressed::NOT_ENABLED.to_string())
+        };
+        match refusal {
+            Ok(filter) => (
+                vec![crate::addressed::clamp_history_limit(
+                    filter,
+                    state.config.send_buffer_size,
+                )],
+                true,
+            ),
+            Err(reason) => {
+                super::close::close_if_owner(&sub_id, owner, Some(&reason), &conn, &state).await;
+                access.deny("invalid_live_mentions");
+                return;
+            }
+        }
+    } else {
+        (filters, false)
+    };
+
     let channel_id = extract_channel_id_from_filters(&filters);
     let requested_channel_ids = match extract_channel_ids_from_filters_limited(&filters) {
         Ok(ids) => ids,
@@ -535,23 +561,49 @@ pub async fn handle_admitted_req(
 
     // Each filter routes live events under its own scope, so a channel one
     // filter names never reaches a sibling filter (see `filter_live_scope`).
+    // The link epoch live interest must be confirmed on (see
+    // `confirm_addressed_live`), read before the claim as NIP-AR sync does. An
+    // addressed holder records it, so a link-loss sweep retires only holders
+    // promised delivery on an older epoch.
+    let link_at_claim = *state.pubsub.link_state().borrow();
     let live_filters = filters
         .iter()
         .map(|filter| {
-            (
-                filter.clone(),
+            let scope = if addressed {
+                // Reads and live delivery both follow the reader's channel
+                // access; only a token's channel limit is fixed here.
+                SubscriptionScope::default().with_addressed(
+                    crate::subscription::AddressedAccess::new(token_channel_ids.as_deref())
+                        .on_link_epoch(link_at_claim.epoch),
+                )
+            } else {
                 super::system_channels::filter_live_scope(
                     filter,
                     &accessible_channels,
                     &named_only,
                     live_names,
-                ),
-            )
+                )
+            };
+            (filter.clone(), scope)
         })
         .collect();
     let Some(owner) = claim_admitted_live(&sub_id, owner, live_filters, &conn, &state).await else {
         return;
     };
+    if addressed && !confirm_addressed_live(link_at_claim, &conn, &state).await {
+        // Live delivery cannot be promised, so no history replay: the client
+        // would otherwise take a replay that has a gap behind it as complete.
+        super::close::close_if_owner(
+            &sub_id,
+            owner,
+            Some(crate::addressed::LIVE_UNAVAILABLE),
+            &conn,
+            &state,
+        )
+        .await;
+        access.error("live_delivery_unavailable");
+        return;
+    }
 
     debug!(conn_id = %conn_id, sub_id = %sub_id, "Subscription registered");
 
@@ -635,9 +687,17 @@ pub async fn handle_admitted_req(
             |(idx, per_filter_channel, params)| {
                 let db = db.clone();
                 async move {
-                    let filter_events = db
-                        .query_events_routed(params.scope(), "req_historical", &params)
-                        .await;
+                    // A live mention REQ confirmed its live interest before
+                    // this read, so the read must see everything committed
+                    // before it: a lagging replica would miss a mention that
+                    // neither this page nor the live stream then delivers.
+                    let filter_events = if addressed {
+                        db.query_events_complete_history(params.scope(), "req_historical", &params)
+                            .await
+                    } else {
+                        db.query_events_routed(params.scope(), "req_historical", &params)
+                            .await
+                    };
                     (idx, per_filter_channel, filter_events)
                 }
             },
@@ -749,7 +809,12 @@ pub async fn handle_admitted_req(
                 }
 
                 let msg = RelayMessage::event(&sub_id, &stored.event);
-                if !super::close::send_if_owner(&sub_id, owner, msg, &conn).await {
+                let queued = if addressed {
+                    super::close::send_if_owner_or_end_connection(&sub_id, owner, msg, &conn).await
+                } else {
+                    super::close::send_if_owner(&sub_id, owner, msg, &conn).await
+                };
+                if !queued {
                     return None;
                 }
                 access.queued_one();
@@ -760,7 +825,13 @@ pub async fn handle_admitted_req(
             }
         }
 
-        if super::close::send_if_owner(&sub_id, owner, RelayMessage::eose(&sub_id), &conn).await {
+        let eose = RelayMessage::eose(&sub_id);
+        let queued = if addressed {
+            super::close::send_if_owner_or_end_connection(&sub_id, owner, eose, &conn).await
+        } else {
+            super::close::send_if_owner(&sub_id, owner, eose, &conn).await
+        };
+        if queued {
             access.served();
         }
 
@@ -1883,6 +1954,26 @@ pub(crate) async fn claim_admitted_live(
     if !super::close::claim_locked(&mut subs, sub_id, owner, conn) {
         return None;
     }
+    let topics = SubscriptionScope::union(filters.iter().map(|(_, scope)| scope));
+    // The per-connection limit is checked here, under the lifecycle lock that
+    // serializes every claim on this connection, so concurrent REQs cannot
+    // each pass a check made before the claim. The ID being replaced does not
+    // count against it.
+    if topics.is_addressed()
+        && state
+            .sub_registry
+            .addressed_subscription_count(conn.conn_id, sub_id)
+            >= crate::addressed::MAX_ADDRESSED_SUBSCRIPTIONS_PER_CONN
+    {
+        super::close::retire_locked(&mut subs, sub_id, conn, state).await;
+        if !conn.send(RelayMessage::closed(
+            sub_id,
+            crate::addressed::TOO_MANY_SUBSCRIPTIONS,
+        )) {
+            conn.cancel.cancel();
+        }
+        return None;
+    }
     // A sync that held the ID stops; the registry entry and topics below are
     // replaced in place.
     state.artifact_syncs.remove(conn.conn_id, sub_id);
@@ -1891,7 +1982,6 @@ pub(crate) async fn claim_admitted_live(
             .conn_manager
             .set_subscription_channel_scope(conn.conn_id, auth.channel_ids);
     }
-    let topics = SubscriptionScope::union(filters.iter().map(|(_, scope)| scope));
     let replaced = state.sub_registry.register_filters_scoped(
         conn.tenant.community(),
         conn.conn_id,
@@ -1910,10 +2000,44 @@ pub(crate) async fn claim_admitted_live(
             .retain_topic(&conn.tenant, EventTopic::Channel(channel_id))
             .await;
     }
+    if topics.is_addressed() {
+        super::close::retain_addressed_topics(state, conn.tenant.community()).await;
+    }
     if let Some(replaced) = replaced {
         super::close::release_scope_topics(state, &conn.tenant, &replaced.scope).await;
     }
     Some(owner)
+}
+
+/// How long Redis may take to confirm the addressed partitions.
+const ADDRESSED_CONFIRM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Wait until Redis confirms every addressed partition, and the global topic
+/// that channel-less mentions arrive on, for this connection's community, on
+/// the link epoch `at_claim` was read on and never a later one. A later change
+/// of the epoch closes the subscription (see `artifact_sync::watch_link`), so
+/// a subscription that passes here is live on an unbroken link from before its
+/// history is read.
+pub(super) async fn confirm_addressed_live(
+    at_claim: buzz_pubsub::LinkState,
+    conn: &ConnectionState,
+    state: &AppState,
+) -> bool {
+    if !at_claim.up {
+        return false;
+    }
+    let topics = buzz_pubsub::AddressedShard::all()
+        .map(EventTopic::Addressed)
+        .chain(std::iter::once(EventTopic::Global));
+    let confirm_all = futures_util::future::join_all(
+        topics.map(|topic| state.pubsub.confirm_topic(&conn.tenant, topic)),
+    );
+    let Ok(confirmed) = tokio::time::timeout(ADDRESSED_CONFIRM_TIMEOUT, confirm_all).await else {
+        return false;
+    };
+    confirmed
+        .into_iter()
+        .all(|epoch| epoch.is_ok_and(|epoch| epoch == at_claim.epoch))
 }
 
 /// Admit and claim `sub_id` for a one-shot REQ in one step, as a handler run
@@ -2434,8 +2558,18 @@ mod tests {
         ConnectionState,
         tokio::sync::mpsc::Receiver<axum::extract::ws::Message>,
     ) {
+        lifecycle_conn_with_buffer(8)
+    }
+
+    /// [`lifecycle_conn`] with an outbound buffer of `buffer` frames.
+    fn lifecycle_conn_with_buffer(
+        buffer: usize,
+    ) -> (
+        ConnectionState,
+        tokio::sync::mpsc::Receiver<axum::extract::ws::Message>,
+    ) {
         use std::sync::atomic::AtomicU8;
-        let (send_tx, send_rx) = tokio::sync::mpsc::channel(8);
+        let (send_tx, send_rx) = tokio::sync::mpsc::channel(buffer);
         let (ctrl_tx, _ctrl_rx) = tokio::sync::mpsc::channel(1);
         let community = buzz_core::tenant::CommunityId::from_uuid(uuid::Uuid::new_v4());
         let cancel = tokio_util::sync::CancellationToken::new();
@@ -2503,6 +2637,243 @@ mod tests {
                 other => panic!("expected text frame, got {other:?}"),
             })
             .collect()
+    }
+
+    fn addressed_filters(recipients: usize) -> Vec<Filter> {
+        let recipients: Vec<String> = (0..recipients)
+            .map(|_| nostr::Keys::generate().public_key().to_hex())
+            .collect();
+        vec![Filter::new().kind(nostr::Kind::Custom(9)).custom_tags(
+            nostr::SingleLetterTag::lowercase(nostr::Alphabet::P),
+            recipients,
+        )]
+    }
+
+    fn addressed_scope() -> Vec<SubscriptionScope> {
+        vec![SubscriptionScope::default()
+            .with_addressed(crate::subscription::AddressedAccess::default())]
+    }
+
+    async fn claim_addressed(
+        sub_id: &str,
+        conn: &ConnectionState,
+        state: &AppState,
+    ) -> Option<u64> {
+        let filters = addressed_filters(1)
+            .into_iter()
+            .zip(addressed_scope())
+            .collect();
+        claim_live_subscription(sub_id, filters, conn, state).await
+    }
+
+    async fn shard_refcounts(state: &AppState, conn: &ConnectionState) -> Vec<usize> {
+        let mut counts = Vec::new();
+        for shard in buzz_pubsub::AddressedShard::all() {
+            counts.push(
+                state
+                    .pubsub
+                    .topic_refcount(&conn.tenant, EventTopic::Addressed(shard))
+                    .await,
+            );
+        }
+        counts
+    }
+
+    /// An addressed claim retains every addressed partition once, a same-ID
+    /// replacement keeps them retained, and CLOSE releases them.
+    ///
+    /// Mutation: drop `retain_addressed_topics` from `claim_admitted_live` →
+    /// the first count is 0. Drop the `is_addressed` branch from
+    /// `release_scope_topics` → the last count stays 1.
+    #[tokio::test]
+    async fn addressed_claim_retains_every_partition_and_releases_them_on_close() {
+        let state = crate::state::tests::test_state().await;
+        let (conn, _rx) = lifecycle_conn();
+        let shards = buzz_pubsub::ADDRESSED_SHARDS as usize;
+        claim_addressed("m", &conn, &state).await.expect("claim");
+        assert_eq!(shard_refcounts(&state, &conn).await, vec![1; shards]);
+        claim_addressed("m", &conn, &state).await.expect("replace");
+        assert_eq!(
+            shard_refcounts(&state, &conn).await,
+            vec![1; shards],
+            "replacement is one holder"
+        );
+        // A second ID holds its own interest.
+        claim_addressed("n", &conn, &state).await.expect("claim n");
+        assert_eq!(shard_refcounts(&state, &conn).await, vec![2; shards]);
+
+        // Replacing the ID with a plain subscription releases its partitions.
+        claim_live_subscription(
+            "n",
+            scoped(&text_filters(), Some(&[uuid::Uuid::new_v4()])),
+            &conn,
+            &state,
+        )
+        .await
+        .expect("replace with a plain subscription");
+        assert_eq!(shard_refcounts(&state, &conn).await, vec![1; shards]);
+
+        let conn = Arc::new(conn);
+        super::super::close::handle_close(
+            "m".into(),
+            Arc::clone(&conn),
+            Arc::new((*state).clone()),
+        )
+        .await;
+        assert_eq!(shard_refcounts(&state, &conn).await, vec![0; shards]);
+    }
+
+    /// A connection holds at most MAX_ADDRESSED_SUBSCRIPTIONS_PER_CONN
+    /// addressed subscriptions: the next new ID is refused with CLOSED under
+    /// the lifecycle lock and retains nothing, while replacing an ID at the
+    /// limit is allowed.
+    ///
+    /// Mutation: drop the cap check from `claim_admitted_live` → the extra ID
+    /// is claimed and no CLOSED is sent.
+    #[tokio::test]
+    async fn addressed_claims_are_capped_per_connection() {
+        let state = crate::state::tests::test_state().await;
+        let (conn, mut rx) = lifecycle_conn();
+        let cap = crate::addressed::MAX_ADDRESSED_SUBSCRIPTIONS_PER_CONN;
+        for n in 0..cap {
+            claim_addressed(&format!("m{n}"), &conn, &state)
+                .await
+                .expect("within the cap");
+        }
+        let before = shard_refcounts(&state, &conn).await;
+        assert!(claim_addressed("extra", &conn, &state).await.is_none());
+        assert!(!registered(&state, &conn, "extra"));
+        assert_eq!(token(&conn, "extra").await, None, "no lifecycle entry");
+        assert_eq!(
+            shard_refcounts(&state, &conn).await,
+            before,
+            "a refused claim retains nothing"
+        );
+        let frames = closed_frames(&mut rx);
+        assert_eq!(frames.len(), 1, "{frames:?}");
+        assert!(
+            frames[0].contains("CLOSED") && frames[0].contains("too many live mention"),
+            "{frames:?}"
+        );
+        claim_addressed("m0", &conn, &state)
+            .await
+            .expect("replacing an ID at the cap");
+        assert_eq!(
+            state
+                .sub_registry
+                .addressed_subscription_count(conn.conn_id, "-"),
+            cap
+        );
+    }
+
+    /// A conn authenticated for `handle_req`, on a state that serves live
+    /// mentions when `enabled`.
+    fn mentions_conn(
+        state: &AppState,
+        enabled: bool,
+    ) -> (
+        Arc<ConnectionState>,
+        Arc<AppState>,
+        tokio::sync::mpsc::Receiver<axum::extract::ws::Message>,
+    ) {
+        let (conn, rx) = lifecycle_conn();
+        *conn.auth_state.lock().expect("auth state") =
+            AuthState::Authenticated(buzz_auth::AuthContext {
+                pubkey: nostr::Keys::generate().public_key(),
+                scopes: Vec::new(),
+                channel_ids: None,
+                auth_method: buzz_auth::AuthMethod::Nip42,
+                agent_owner_pubkey: None,
+            });
+        let mut state = state.clone();
+        Arc::make_mut(&mut state.config).live_mentions_enabled = enabled;
+        (Arc::new(conn), Arc::new(state), rx)
+    }
+
+    fn marked(filter: Filter) -> Filter {
+        filter.custom_tag(
+            nostr::SingleLetterTag::lowercase(nostr::Alphabet::T),
+            crate::addressed::MARKER,
+        )
+    }
+
+    /// Run `filters` as a REQ and return the one CLOSED reason it ends with.
+    async fn refused_reason(
+        state: &Arc<AppState>,
+        conn: &Arc<ConnectionState>,
+        rx: &mut tokio::sync::mpsc::Receiver<axum::extract::ws::Message>,
+        filters: Vec<Filter>,
+    ) -> String {
+        let before = vec![None; filters.len()];
+        handle_req(
+            "m".into(),
+            filters,
+            before,
+            Arc::clone(conn),
+            Arc::clone(state),
+        )
+        .await;
+        let frames = closed_frames(rx);
+        assert_eq!(frames.len(), 1, "{frames:?}");
+        let frame: serde_json::Value = serde_json::from_str(&frames[0]).expect("frame");
+        assert_eq!(frame[0], "CLOSED", "{frame}");
+        assert_eq!(frame[1], "m");
+        assert!(
+            state.sub_registry.get_filters(conn.conn_id, "m").is_none(),
+            "a refused REQ registers nothing"
+        );
+        frame[2].as_str().expect("reason").to_owned()
+    }
+
+    /// A REQ that carries the marker is refused with a clear CLOSED when the
+    /// relay does not serve live mentions, rather than opening a filter that
+    /// can never match.
+    ///
+    /// Mutation: skip the `live_mentions_enabled` check in `handle_admitted_req`
+    /// → the REQ passes validation and the reason is not "unsupported".
+    #[tokio::test]
+    async fn marked_req_is_refused_while_the_relay_does_not_serve_live_mentions() {
+        let state = crate::state::tests::test_state().await;
+        let (conn, state, mut rx) = mentions_conn(&state, false);
+        let reason = refused_reason(
+            &state,
+            &conn,
+            &mut rx,
+            vec![marked(addressed_filters(1).remove(0))],
+        )
+        .await;
+        assert_eq!(reason, crate::addressed::NOT_ENABLED);
+    }
+
+    /// An addressed filter beside any other filter in the REQ is refused; so is
+    /// one over the `#p` budget.
+    ///
+    /// Mutation: let `parse_req` take the first marked filter and ignore the
+    /// rest → the mixed REQ is accepted (no CLOSED), the test fails.
+    #[tokio::test]
+    async fn mixed_and_over_budget_addressed_reqs_are_refused_with_a_clear_closed() {
+        let state = crate::state::tests::test_state().await;
+        let (conn, state, mut rx) = mentions_conn(&state, true);
+        let mentions = marked(addressed_filters(2).remove(0));
+        let reason = refused_reason(
+            &state,
+            &conn,
+            &mut rx,
+            vec![mentions.clone(), Filter::new().kind(nostr::Kind::TextNote)],
+        )
+        .await;
+        assert!(
+            reason.starts_with("invalid:") && reason.contains("only filter"),
+            "{reason}"
+        );
+
+        let over =
+            marked(addressed_filters(crate::subscription::MAX_ADDRESSED_P_VALUES + 1).remove(0));
+        let reason = refused_reason(&state, &conn, &mut rx, vec![over]).await;
+        assert!(
+            reason.starts_with("restricted:") && reason.contains("#p"),
+            "{reason}"
+        );
     }
 
     /// A live REQ that reuses a sync's ID retires the sync, so fan-out
@@ -5270,6 +5641,142 @@ mod tests {
                 .map(|stored| stored.event.id)
                 .collect();
             assert_eq!(ids, vec![bare.id], "two-value #p reads match NIP-01");
+        }
+    }
+
+    /// How many addressed buffer disconnects `recorder` has counted.
+    fn addressed_disconnects(snapshotter: &metrics_util::debugging::Snapshotter) -> u64 {
+        snapshotter
+            .snapshot()
+            .into_vec()
+            .into_iter()
+            .filter(|(key, ..)| key.key().name() == "buzz_addressed_buffer_disconnects_total")
+            .map(|(.., value)| match value {
+                metrics_util::debugging::DebugValue::Counter(n) => n,
+                other => panic!("expected a counter, got {other:?}"),
+            })
+            .sum()
+    }
+
+    async fn claim_owner(conn: &ConnectionState, owner: u64) {
+        conn.subscriptions.lock().await.insert(
+            "m".to_string(),
+            crate::handlers::close::SubOwner {
+                owner,
+                claimed: true,
+            },
+        );
+    }
+
+    const WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+    /// An addressed replay frame that finds no room within the bound ends the
+    /// connection while the request still owns the ID, and is counted. The
+    /// same failure on an ordinary REQ's replay leaves the connection up.
+    ///
+    /// Mutation: drop the `cancel` after the failed reserve in
+    /// `send_replay_frame` → the connection stays up with no EOSE (RED).
+    #[tokio::test(start_paused = true)]
+    async fn an_addressed_replay_frame_that_never_finds_room_ends_the_connection() {
+        let recorder = metrics_util::debugging::DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        let (conn, _rx) = lifecycle_conn_with_buffer(1);
+        claim_owner(&conn, 7).await;
+
+        assert!(
+            super::super::close::send_if_owner_or_end_connection("m", 7, "one".into(), &conn).await,
+            "the first frame fits the one-slot buffer"
+        );
+        assert!(!conn.cancel.is_cancelled());
+        assert_eq!(addressed_disconnects(&snapshotter), 0);
+
+        // Control: an ordinary REQ's replay keeps the existing behavior.
+        assert!(!super::super::close::send_if_owner("m", 7, "two".into(), &conn).await);
+        assert!(
+            !conn.cancel.is_cancelled(),
+            "an ordinary replay never ends it"
+        );
+
+        let started = tokio::time::Instant::now();
+        assert!(
+            !super::super::close::send_if_owner_or_end_connection("m", 7, "three".into(), &conn)
+                .await
+        );
+        assert!(started.elapsed() >= WAIT, "it waited the whole bound");
+        assert!(conn.cancel.is_cancelled(), "the connection ends");
+        assert_eq!(addressed_disconnects(&snapshotter), 1);
+    }
+
+    /// A buffer that other frames keep full but that drains inside the bound
+    /// takes the replay frame: no cancel, nothing counted.
+    ///
+    /// Mutation: try to send without waiting (`conn.send`) in
+    /// `send_replay_frame` → the frame is refused and the connection
+    /// cancelled (RED).
+    #[tokio::test(start_paused = true)]
+    async fn an_addressed_replay_frame_waits_for_room_that_comes_in_time() {
+        let recorder = metrics_util::debugging::DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        let (conn, mut rx) = lifecycle_conn_with_buffer(1);
+        claim_owner(&conn, 7).await;
+        assert!(conn.send("another backfill's frame".to_string()));
+
+        let (sent, ()) = tokio::join!(
+            super::super::close::send_if_owner_or_end_connection("m", 7, "replay".into(), &conn),
+            async {
+                tokio::time::sleep(WAIT / 2).await;
+                assert!(rx.recv().await.is_some(), "the client drains a frame");
+            }
+        );
+
+        assert!(sent, "the frame was queued once room came");
+        assert!(!conn.cancel.is_cancelled());
+        assert_eq!(addressed_disconnects(&snapshotter), 0);
+        assert!(matches!(
+            rx.recv().await,
+            Some(axum::extract::ws::Message::Text(text)) if &*text == "replay"
+        ));
+    }
+
+    /// A request that a same-ID REQ superseded while it waited for room only
+    /// stops, whether room came or the wait ran out: the connection belongs to
+    /// its replacement, and nothing is counted.
+    ///
+    /// Mutation: cancel on a failed reserve before the ownership check in
+    /// `send_replay_frame` → the timed-out case cancels the connection (RED).
+    #[tokio::test(start_paused = true)]
+    async fn a_replay_superseded_while_it_waits_for_room_does_not_end_the_connection() {
+        for room_comes in [true, false] {
+            let recorder = metrics_util::debugging::DebuggingRecorder::new();
+            let snapshotter = recorder.snapshotter();
+            let _guard = metrics::set_default_local_recorder(&recorder);
+            let (conn, mut rx) = lifecycle_conn_with_buffer(1);
+            claim_owner(&conn, 7).await;
+            assert!(conn.send("fills the buffer".to_string()));
+
+            let (sent, ()) = tokio::join!(
+                super::super::close::send_if_owner_or_end_connection("m", 7, "late".into(), &conn),
+                async {
+                    tokio::time::sleep(WAIT / 4).await;
+                    claim_owner(&conn, 8).await;
+                    if room_comes {
+                        tokio::time::sleep(WAIT / 4).await;
+                        assert!(rx.recv().await.is_some());
+                    }
+                }
+            );
+
+            assert!(!sent, "room_comes={room_comes}");
+            assert!(
+                !conn.cancel.is_cancelled(),
+                "room_comes={room_comes}: the replacement keeps the connection"
+            );
+            assert_eq!(addressed_disconnects(&snapshotter), 0);
+            if room_comes {
+                assert!(rx.try_recv().is_err(), "the late frame was not queued");
+            }
         }
     }
 }

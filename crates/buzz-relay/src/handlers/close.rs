@@ -57,6 +57,63 @@ pub(crate) async fn send_if_owner(
     owns(&subs, sub_id, owner) && conn.send(frame)
 }
 
+/// How long an addressed replay frame waits for room in the connection's
+/// outbound buffer before the connection ends. On reconnect other backfills
+/// share that buffer, so a full one is usually a client still draining it,
+/// not a client that is gone.
+pub(crate) const ADDRESSED_REPLAY_ROOM_WAIT: std::time::Duration =
+    std::time::Duration::from_secs(2);
+
+/// [`send_if_owner`] for a live mention subscription's history replay, where a
+/// frame that is never queued is a mention the client never sees: the replay
+/// would have no EOSE and the holder would stay registered, so live would flow
+/// on top of a history with a gap.
+///
+/// The frame first waits up to [`ADDRESSED_REPLAY_ROOM_WAIT`] for room,
+/// outside the lifecycle lock, so a slow client does not stall the connection's
+/// other requests and the lock is only held to check ownership and send.
+/// Room that does not come in time ends the connection, if this request still
+/// owns the ID (counted in `buzz_addressed_buffer_disconnects_total`), and the
+/// client reconnects and replays. A request that was superseded while it
+/// waited only returns `false`: the connection now belongs to its replacement.
+/// Returns whether the frame was queued.
+pub(crate) async fn send_if_owner_or_end_connection(
+    sub_id: &str,
+    owner: u64,
+    frame: String,
+    conn: &ConnectionState,
+) -> bool {
+    send_replay_frame(sub_id, owner, frame, conn, ADDRESSED_REPLAY_ROOM_WAIT).await
+}
+
+async fn send_replay_frame(
+    sub_id: &str,
+    owner: u64,
+    frame: String,
+    conn: &ConnectionState,
+    wait: std::time::Duration,
+) -> bool {
+    let permit = tokio::time::timeout(wait, conn.send_tx.reserve())
+        .await
+        .ok()
+        .and_then(Result::ok);
+    #[cfg(test)]
+    test_seam::pause_at(&test_seam::SEND_PAUSE).await;
+    let subs = conn.subscriptions.lock().await;
+    if !owns(&subs, sub_id, owner) {
+        return false;
+    }
+    let Some(permit) = permit else {
+        metrics::counter!("buzz_addressed_buffer_disconnects_total", "stage" => "history")
+            .increment(1);
+        conn.cancel.cancel();
+        return false;
+    };
+    permit.send(axum::extract::ws::Message::Text(frame.into()));
+    conn.backpressure_count.store(0, Ordering::Relaxed);
+    true
+}
+
 /// Monotonic source of subscription owner tokens. Each REQ takes its sub ID
 /// with a fresh token when it arrives, so a request that a later same-ID REQ
 /// or a `CLOSE` superseded can tell it no longer owns the ID.
@@ -259,13 +316,110 @@ pub(crate) async fn release_scope_topics(
     tenant: &TenantContext,
     scope: &SubscriptionScope,
 ) {
+    release_scope_topic_keys(state, tenant.community(), scope).await;
+}
+
+/// [`release_scope_topics`] for a caller that holds the scope's community id
+/// from a registered subscription and no request context.
+async fn release_scope_topic_keys(
+    state: &AppState,
+    community_id: buzz_core::CommunityId,
+    scope: &SubscriptionScope,
+) {
+    let release = |topic| {
+        state.pubsub.release_topic_key(buzz_pubsub::EventTopicKey {
+            community_id,
+            topic,
+        })
+    };
     if scope.is_global() {
-        state.pubsub.release_topic(tenant, EventTopic::Global).await;
+        release(EventTopic::Global).await;
     }
     for &channel_id in scope.channel_ids() {
+        release(EventTopic::Channel(channel_id)).await;
+    }
+    if scope.is_addressed() {
+        release_addressed_topics(state, community_id).await;
+    }
+}
+
+/// Close the live mention subscriptions on this node that were promised
+/// delivery on a Redis link epoch before `epoch`, with `CLOSED reason`: after
+/// the link moved to `epoch` they may have lost mentions they cannot recover,
+/// and the client can replay what it missed from history when it resubscribes.
+/// One whose delivery was confirmed on `epoch` or later, such as a same-ID REQ
+/// that took over on the recovered link, is left alone. A holder that a
+/// pending same-ID REQ is replacing is only retired, as for a revoked channel.
+/// Each is retired under its connection's lifecycle lock, and only while it is
+/// still the registration the sweep listed: a same-ID REQ that took the ID
+/// since is a different subscription.
+pub(crate) async fn close_addressed_subscriptions_before(
+    state: &AppState,
+    reason: &str,
+    epoch: u64,
+) {
+    let listed = state.sub_registry.addressed_subscriptions_before(epoch);
+    #[cfg(test)]
+    test_seam::pause_at(&test_seam::SWEEP_PAUSE).await;
+    for (conn_id, sub_id, generation) in listed {
+        let Some(subscriptions) = state.conn_manager.subscriptions_for(conn_id) else {
+            continue;
+        };
+        let mut subs = subscriptions.lock().await;
+        let Some(removed) = state
+            .sub_registry
+            .remove_holder(conn_id, &sub_id, generation)
+        else {
+            continue;
+        };
+        release_scope_topic_keys(state, removed.community_id, &removed.scope).await;
+        if subs.get(&sub_id).is_some_and(|held| !held.claimed) {
+            continue;
+        }
+        subs.remove(&sub_id);
+        // Queued while the lifecycle lock is held, so a same-ID REQ that takes
+        // the ID next cannot have anything of its own ahead of this CLOSED.
+        // If it cannot be queued the connection ends instead, and the client
+        // resubscribes.
+        if !state
+            .conn_manager
+            .send_to(conn_id, RelayMessage::closed(&sub_id, reason))
+        {
+            state.conn_manager.cancel_conn(conn_id);
+        }
+    }
+}
+
+/// Retain every addressed partition of `community_id`. A subscription that
+/// reads mentions from any channel needs all of them, because the partition
+/// an event lands on is its channel's.
+pub(crate) async fn retain_addressed_topics(
+    state: &AppState,
+    community_id: buzz_core::CommunityId,
+) {
+    for shard in buzz_pubsub::AddressedShard::all() {
         state
             .pubsub
-            .release_topic(tenant, EventTopic::Channel(channel_id))
+            .retain_topic_key(buzz_pubsub::EventTopicKey {
+                community_id,
+                topic: EventTopic::Addressed(shard),
+            })
+            .await;
+    }
+}
+
+/// Release what [`retain_addressed_topics`] retained.
+pub(crate) async fn release_addressed_topics(
+    state: &AppState,
+    community_id: buzz_core::CommunityId,
+) {
+    for shard in buzz_pubsub::AddressedShard::all() {
+        state
+            .pubsub
+            .release_topic_key(buzz_pubsub::EventTopicKey {
+                community_id,
+                topic: EventTopic::Addressed(shard),
+            })
             .await;
     }
 }
@@ -274,7 +428,8 @@ pub(crate) async fn release_scope_topics(
 /// interfere: `PAUSE` inside `close_if_owner` between teardown and the
 /// terminal frame, `RELEASE_PAUSE` inside `retire_locked` between the
 /// registry removal and the topic release, `CLEANUP_PAUSE` at the start of
-/// `release_connection_subscriptions`.
+/// `release_connection_subscriptions`, `SWEEP_PAUSE` in
+/// `close_addressed_subscriptions_before` after it listed the holders.
 #[cfg(test)]
 pub(crate) mod test_seam {
     use std::sync::Arc;
@@ -291,6 +446,7 @@ pub(crate) mod test_seam {
         pub(crate) static RELEASE_PAUSE: Arc<Pause>;
         pub(crate) static CLEANUP_PAUSE: Arc<Pause>;
         pub(crate) static SEND_PAUSE: Arc<Pause>;
+        pub(crate) static SWEEP_PAUSE: Arc<Pause>;
     }
 
     pub(crate) async fn pause_at(point: &'static tokio::task::LocalKey<Arc<Pause>>) {

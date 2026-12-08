@@ -2871,6 +2871,37 @@ impl Db {
             .await
     }
 
+    /// [`Db::query_events_routed`] pinned to the writer, for a subscription
+    /// history read that must include every event committed before the live
+    /// interest it overlaps was confirmed.
+    ///
+    /// A replica may lag, and a read that misses an event committed before the
+    /// subscription's first interest would be followed by an EOSE that tells
+    /// the client its history is complete, and by no live copy: the event was
+    /// published before anything here listened. Same caller-classification
+    /// table as [`Db::query_events_routed`] (the writer row).
+    ///
+    /// Scope: as [`Db::query_events`].
+    #[datastore_span(name = "query_events_complete_history", system = "postgresql")]
+    pub async fn query_events_complete_history(
+        &self,
+        scope: Scope,
+        path: &'static str,
+        q: &EventQuery,
+    ) -> Result<Vec<StoredEvent>> {
+        check_query_scope(&scope, q)?;
+        if let Some(answer) = crate::event::answer_without_db(q) {
+            return answer;
+        }
+        Self::record_route(path, "writer", "complete_history");
+        crate::event::query_events_with_operation(
+            &self.pool,
+            q,
+            crate::observability::WriterOperation::SubscriptionHistory,
+        )
+        .await
+    }
+
     /// [`Db::query_events_routed`] restricted to the BOUNDED arm — for
     /// reads whose result feeds a COUNT rather than a displayed page.
     ///

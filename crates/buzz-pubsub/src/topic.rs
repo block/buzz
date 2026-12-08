@@ -12,6 +12,50 @@ use crate::error::PubSubError;
 /// Redis key prefix for Buzz-scoped pub/sub topics and keys.
 pub const BUZZ_PREFIX: &str = "buzz";
 
+/// How many addressed partitions one community has.
+///
+/// A node with an addressed (live mention) subscription retains every
+/// partition of the community, so this is the most topics one community adds
+/// to a node. More partitions spread one community's addressed events over
+/// more delivery workers; fewer cost fewer Redis subscriptions. Changing it
+/// is a protocol change: every node must agree on where a channel's events go.
+pub const ADDRESSED_SHARDS: u8 = 16;
+
+/// One partition of a community's addressed events, chosen by channel.
+///
+/// A channel always maps to the same partition, so a channel's events stay
+/// ordered on the one delivery worker that serves it, while a community's
+/// channels spread over [`ADDRESSED_SHARDS`] partitions instead of one hot
+/// topic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct AddressedShard(u8);
+
+impl AddressedShard {
+    /// The partition that carries `channel_id`'s addressed events.
+    pub fn for_channel(channel_id: Uuid) -> Self {
+        let bits = channel_id.as_u128();
+        // Fold both halves so a time-ordered UUID's constant high bits do not
+        // decide the partition.
+        let folded = (bits ^ (bits >> 64)) as u64;
+        Self((folded % u64::from(ADDRESSED_SHARDS)) as u8)
+    }
+
+    /// The partition numbered `index`, or `None` past [`ADDRESSED_SHARDS`].
+    pub fn from_index(index: u8) -> Option<Self> {
+        (index < ADDRESSED_SHARDS).then_some(Self(index))
+    }
+
+    /// Every partition of a community.
+    pub fn all() -> impl Iterator<Item = Self> {
+        (0..ADDRESSED_SHARDS).map(Self)
+    }
+
+    /// This partition's number, below [`ADDRESSED_SHARDS`].
+    pub fn index(self) -> u8 {
+        self.0
+    }
+}
+
 /// A tenant-local event routing scope.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum EventTopic {
@@ -19,6 +63,12 @@ pub enum EventTopic {
     Channel(Uuid),
     /// Community-global events that are not exact-channel routed.
     Global,
+    /// Channel events that carry a `p` tag, for readers that subscribed to
+    /// mentions without naming channels. The partition is chosen by the
+    /// event's channel; the payload is an
+    /// [`AddressedEnvelope`](crate::addressed::AddressedEnvelope), which names
+    /// the channel the relay resolved for the event.
+    Addressed(AddressedShard),
 }
 
 /// A fully qualified event topic, including its server-resolved community.
@@ -46,6 +96,9 @@ impl EventTopicKey {
                 format!("{BUZZ_PREFIX}:{}:channel:{channel_id}", self.community_id)
             }
             EventTopic::Global => format!("{BUZZ_PREFIX}:{}:global", self.community_id),
+            EventTopic::Addressed(shard) => {
+                format!("{BUZZ_PREFIX}:{}:addressed:{}", self.community_id, shard.0)
+            }
         }
     }
 
@@ -89,6 +142,20 @@ impl EventTopicKey {
                         .map_err(|_| PubSubError::InvalidChannelKey(channel.to_string()))?,
                 )
             }
+            "addressed" => {
+                let Some(shard) = parts.next() else {
+                    return Err(PubSubError::InvalidChannelKey(channel.to_string()));
+                };
+                if parts.next().is_some() {
+                    return Err(PubSubError::InvalidChannelKey(channel.to_string()));
+                }
+                let shard = shard
+                    .parse::<u8>()
+                    .ok()
+                    .and_then(AddressedShard::from_index)
+                    .ok_or_else(|| PubSubError::InvalidChannelKey(channel.to_string()))?;
+                EventTopic::Addressed(shard)
+            }
             _ => return Err(PubSubError::InvalidChannelKey(channel.to_string())),
         };
 
@@ -107,6 +174,16 @@ pub fn channel_key(ctx: &TenantContext, channel_id: Uuid) -> String {
 /// Redis channel for community-global events under `ctx`.
 pub fn global_key(ctx: &TenantContext) -> String {
     EventTopicKey::from_context(ctx, EventTopic::Global).redis_channel()
+}
+
+/// Redis channel for the addressed partition that carries `channel_id`'s
+/// events under `ctx`.
+pub fn addressed_key(ctx: &TenantContext, channel_id: Uuid) -> String {
+    EventTopicKey::from_context(
+        ctx,
+        EventTopic::Addressed(AddressedShard::for_channel(channel_id)),
+    )
+    .redis_channel()
 }
 
 #[cfg(test)]
@@ -174,6 +251,69 @@ mod tests {
                 topic: EventTopic::Global,
             }
         );
+    }
+
+    #[test]
+    fn addressed_topic_round_trips_every_shard() {
+        let community_id = CommunityId::from_uuid(Uuid::from_u128(0xaaaa));
+        for shard in AddressedShard::all() {
+            let key = EventTopicKey {
+                community_id,
+                topic: EventTopic::Addressed(shard),
+            };
+            assert_eq!(
+                key.redis_channel(),
+                format!("buzz:{community_id}:addressed:{}", shard.index())
+            );
+            assert_eq!(
+                EventTopicKey::parse_redis_channel(&key.redis_channel()).unwrap(),
+                key
+            );
+        }
+        assert_eq!(AddressedShard::all().count(), usize::from(ADDRESSED_SHARDS));
+    }
+
+    #[test]
+    fn addressed_shard_is_stable_in_range_and_spreads_channels() {
+        let channel = Uuid::from_u128(0x1234_5678_9abc_def0_1111_2222_3333_4444);
+        assert_eq!(
+            AddressedShard::for_channel(channel),
+            AddressedShard::for_channel(channel)
+        );
+        let mut seen = std::collections::HashSet::new();
+        for n in 0..4096u128 {
+            let shard =
+                AddressedShard::for_channel(Uuid::from_u128(n.wrapping_mul(0x9e37_79b9_7f4a_7c15)));
+            assert!(shard.index() < ADDRESSED_SHARDS);
+            seen.insert(shard);
+        }
+        assert_eq!(
+            seen.len(),
+            usize::from(ADDRESSED_SHARDS),
+            "channels reach every partition, so no one topic is hot"
+        );
+        // A time-ordered UUID's constant high bits must not pick the shard.
+        let ordered: std::collections::HashSet<_> = (0..256u128)
+            .map(|n| AddressedShard::for_channel(Uuid::from_u128((0x0190_0000_0000u128 << 80) | n)))
+            .collect();
+        assert!(ordered.len() > 1);
+    }
+
+    #[test]
+    fn rejects_malformed_addressed_topics() {
+        let community = "00000000-0000-0000-0000-00000000aaaa";
+        for raw in [
+            format!("buzz:{community}:addressed"),
+            format!("buzz:{community}:addressed:16"),
+            format!("buzz:{community}:addressed:-1"),
+            format!("buzz:{community}:addressed:x"),
+            format!("buzz:{community}:addressed:1:extra"),
+        ] {
+            assert!(
+                EventTopicKey::parse_redis_channel(&raw).is_err(),
+                "expected {raw:?} to be rejected"
+            );
+        }
     }
 
     #[test]

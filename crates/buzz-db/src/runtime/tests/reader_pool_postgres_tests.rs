@@ -261,6 +261,53 @@ async fn routed_read_proof_times_out_to_writer_on_unresponsive_reader() {
     locker.close().await.ok();
 }
 
+/// A subscription history read that must include every event committed before
+/// its live interest was confirmed stays on the writer even when the same
+/// query, routed, is answered by the replica.
+///
+/// Mutation: `query_events_complete_history` delegates to
+/// `query_events_routed` → the read is recorded as a replica decision.
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires Postgres"]
+async fn complete_history_reads_the_writer_where_a_routed_read_reads_the_replica() {
+    let (db, _scratch) = same_db_reader("complete_h", 5).await;
+    db.read_pool_boot_ping_for_tests().await;
+    let query = EventQuery::for_community(CommunityId::from_uuid(Uuid::new_v4()));
+
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    {
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        db.query_events_routed(query.scope(), "routed_probe", &query)
+            .await
+            .expect("routed read");
+    }
+    let routed = route_reasons(&snapshotter);
+    assert!(
+        routed
+            .iter()
+            .any(|((decision, _), n)| decision == "replica" && *n > 0),
+        "control: the routed read is answered by the replica; got {routed:?}"
+    );
+
+    {
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        db.query_events_complete_history(query.scope(), "complete_probe", &query)
+            .await
+            .expect("complete-history read");
+    }
+    let mut complete = route_reasons(&snapshotter);
+    complete.retain(|_, n| *n > 0);
+    assert_eq!(
+        complete,
+        std::collections::HashMap::from([(
+            ("writer".to_owned(), "complete_history".to_owned()),
+            1
+        )]),
+        "the complete-history read is a writer read and only that"
+    );
+}
+
 /// With no pre-acquire ping, a warm reader connection killed server-side is
 /// handed out as-is; the routed read must still fail closed to the writer as
 /// `reader_validation_error` with no error reaching the caller.

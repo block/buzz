@@ -1705,6 +1705,12 @@ pub struct AppState {
     /// cross-community non-interference violation. Entries expire after 60
     /// seconds via moka's TTL eviction — bounded regardless of subscriber health.
     pub local_event_ids: Arc<moka::sync::Cache<(CommunityId, [u8; 32]), ()>>,
+    /// The echo record for the addressed topics, kept apart from
+    /// [`Self::local_event_ids`]: one event is published to its channel's
+    /// topic and to an addressed topic, and each of the two echoes must be
+    /// suppressed on its own. A shared record would let the first echo consume
+    /// the mark and hand the second to local subscribers again.
+    pub(crate) local_addressed_event_ids: Arc<moka::sync::Cache<(CommunityId, [u8; 32]), ()>>,
     /// All active memberships per community and user, shared by channel checks.
     pub(crate) membership_cache: Arc<crate::membership_cache::MembershipCache>,
     /// Member channels cache: (community_id, pubkey_bytes) → the channels the
@@ -2071,6 +2077,12 @@ impl AppState {
                     .time_to_live(std::time::Duration::from_secs(60))
                     .build(),
             ),
+            local_addressed_event_ids: Arc::new(
+                moka::sync::Cache::builder()
+                    .max_capacity(10_000)
+                    .time_to_live(std::time::Duration::from_secs(60))
+                    .build(),
+            ),
             membership_cache: Arc::new(crate::membership_cache::MembershipCache::new(
                 shared_read_wait,
             )),
@@ -2259,6 +2271,16 @@ impl AppState {
     /// be suppressed.
     pub fn mark_local_event(&self, community: CommunityId, event_id: &nostr::EventId) {
         self.local_event_ids
+            .insert((community, event_id.to_bytes()), ());
+    }
+
+    /// [`Self::mark_local_event`] for the addressed-topic copy of an event.
+    pub(crate) fn mark_local_addressed_event(
+        &self,
+        community: CommunityId,
+        event_id: &nostr::EventId,
+    ) {
+        self.local_addressed_event_ids
             .insert((community, event_id.to_bytes()), ());
     }
 
@@ -3184,6 +3206,38 @@ impl AppState {
             open: Some(open),
             member_read,
         })
+    }
+
+    /// Whether `channel_id` is in the reader's implicit channel set: what
+    /// `get_channel_access_cached(..).implicit.contains(&channel_id)` answers,
+    /// from the same two cached halves but without building the set. The
+    /// member half is checked first, and the listed-open half is read only for
+    /// a channel it does not hold. A fan-out gate asks this once per reader per
+    /// event, so it must not clone and merge every channel the reader has.
+    pub async fn can_read_channel_cached(
+        &self,
+        community_id: CommunityId,
+        pubkey: &[u8],
+        channel_id: Uuid,
+    ) -> Result<bool, buzz_db::DbError> {
+        let user = user_scope(community_id, pubkey)?;
+        let (member, _) = self
+            .member_channels(
+                (community_id, pubkey.to_vec()),
+                self.db.get_member_channels_read_at(user),
+            )
+            .await?;
+        if member.implicit.contains(&channel_id) {
+            return Ok(true);
+        }
+        let open = self
+            .open_channels(
+                community_id,
+                self.db
+                    .get_listed_open_channels_read_at(Scope::Home(community_id)),
+            )
+            .await?;
+        Ok(open.ids.contains(&channel_id))
     }
 
     /// Re-reads `access`'s member half from the database, skipping the cached
@@ -5627,6 +5681,67 @@ pub(crate) mod tests {
             .await
             .expect("both halves are cached");
         assert_eq!(ids, vec![both, open]);
+    }
+
+    /// The fan-out gate's membership question answers exactly what the merged
+    /// implicit set would, from the two cached halves, and reads the open half
+    /// only for a channel the member half lacks. The database is unreachable,
+    /// so a read of an absent half fails.
+    /// Mutation: build `implicit` from both halves again (or read the open
+    /// half first) → RED on the member-only case.
+    #[tokio::test]
+    async fn can_read_channel_cached_checks_the_halves_without_merging() {
+        let state =
+            test_state_with_unreachable_database_url("postgres://buzz@127.0.0.1:1/buzz").await;
+        let community = CommunityId::from_uuid(Uuid::from_u128(0xAAAA));
+        let [member, open, neither] = [1, 2, 3].map(Uuid::from_u128);
+        let reader = vec![7u8; 32];
+
+        // Member half only: a member channel is readable without the open half.
+        state.seed_member_channels(
+            (community, reader.clone()),
+            buzz_db::channel_members::ChannelSet {
+                implicit: vec![member],
+                named_only: Vec::new(),
+            },
+        );
+        assert!(state
+            .can_read_channel_cached(community, &reader, member)
+            .await
+            .expect("the member half answers"),);
+        // A channel the member half lacks needs the open half, which is absent
+        // and cannot be read: the question fails rather than answering false.
+        assert!(
+            state
+                .can_read_channel_cached(community, &reader, open)
+                .await
+                .is_err(),
+            "an unreadable open half is an error, not a denial"
+        );
+
+        // Both halves cached: the union, nothing else.
+        state.open_channels_cache.insert(
+            community,
+            Arc::new(OpenChannels {
+                ids: vec![open],
+                named_only: vec![(neither, "system".to_string())],
+                read_at: Instant::now(),
+            }),
+        );
+        for (channel, expected) in [(member, true), (open, true), (neither, false)] {
+            let direct = state
+                .can_read_channel_cached(community, &reader, channel)
+                .await
+                .expect("both halves are cached");
+            let merged = state
+                .get_channel_access_cached(community, &reader)
+                .await
+                .expect("both halves are cached")
+                .implicit
+                .contains(&channel);
+            assert_eq!(direct, expected, "{channel}");
+            assert_eq!(direct, merged, "same answer as the merged set: {channel}");
+        }
     }
 
     /// Misses that arrive while a read of the community's open set is in
