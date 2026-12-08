@@ -2,4 +2,4 @@ apiVersion: v2
 name: buzz-webhook-gateway
 description: Receive provider webhooks and deliver them to Buzz channels
 type: application
-version: 0.1.0
+version: 0.2.0

@@ -76,14 +76,16 @@ pub fn router(state: AppState) -> Router {
     if state.user_management.is_some() {
         app = app.merge(crate::management::user::routes());
     }
-    app.route("/_liveness", get(live))
-        .route("/_readiness", get(ready))
-        .with_state(state)
+    app.with_state(state)
 }
 
-/// Serve gateway routes, health probes and Prometheus scrapes on the public listener.
-pub fn router_with_metrics(state: AppState, handle: PrometheusHandle) -> Router {
-    router(state).route("/metrics", get(scrape_metrics).with_state(handle))
+/// Build the private router for health probes and Prometheus scrapes.
+pub fn private_router(state: AppState, handle: PrometheusHandle) -> Router {
+    Router::new()
+        .route("/_liveness", get(live))
+        .route("/_readiness", get(ready))
+        .with_state(state)
+        .route("/metrics", get(scrape_metrics).with_state(handle))
 }
 
 async fn scrape_metrics(State(handle): State<PrometheusHandle>) -> impl IntoResponse {
@@ -113,16 +115,19 @@ mod tests {
         let response = router.oneshot(request).await.unwrap();
         (
             response.status(),
-            to_bytes(response.into_body(), 256).await.unwrap().to_vec(),
+            to_bytes(response.into_body(), 65536)
+                .await
+                .unwrap()
+                .to_vec(),
         )
     }
 
     #[tokio::test]
-    async fn public_probes_only_require_postgres_for_readiness() {
+    async fn private_probes_and_metrics_are_not_on_public_router() {
         let pool = PgPoolOptions::new().connect_lazy_with(PgConnectOptions::new());
         pool.close().await;
         let store = Arc::new(crate::postgres::PostgresStore::new(pool));
-        let public = router(AppState {
+        let state = AppState {
             store,
             secrets: Arc::new(
                 SecretKeyring::new(vec![
@@ -139,22 +144,71 @@ mod tests {
             now: Utc::now,
             draining: CancellationToken::new(),
             public_scheme: RelayScheme::Https,
-        });
+        };
+        let public = router(state.clone());
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let private = private_router(state, recorder.handle());
+        for path in ["/_liveness", "/_readiness", "/metrics"] {
+            assert_eq!(
+                get_response(public.clone(), path).await.0,
+                StatusCode::NOT_FOUND
+            );
+        }
+        assert_eq!(
+            get_response(private.clone(), "/metrics").await.0,
+            StatusCode::OK
+        );
         assert_eq!(
             get_response(public.clone(), "/").await.0,
             StatusCode::NOT_FOUND
         );
-        let (status, body) = get_response(public.clone(), "/_liveness").await;
+        let (status, body) = get_response(private.clone(), "/_liveness").await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(
             serde_json::from_slice::<Value>(&body).unwrap(),
             json!({"status":"alive"})
         );
-        let (status, body) = get_response(public, "/_readiness").await;
+        let (status, body) = get_response(private, "/_readiness").await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(
             serde_json::from_slice::<Value>(&body).unwrap(),
             json!({"error":"not_ready"})
+        );
+    }
+    #[tokio::test]
+    async fn private_router_reports_draining_and_rejects_intake() {
+        let draining = CancellationToken::new();
+        draining.cancel();
+        let state = AppState {
+            store: Arc::new(crate::store::MemoryStore::default()),
+            secrets: Arc::new(
+                SecretKeyring::new(vec![
+                    crate::secrets::SecretKey::new("test", &[9; 32]).unwrap()
+                ])
+                .unwrap(),
+            ),
+            user_management: None,
+            intake: IntakeLimits {
+                max_body_bytes: 1024,
+                timestamp_tolerance_seconds: 30,
+            },
+            rate_limiter: Arc::new(RateLimiter::new(100)),
+            now: Utc::now,
+            draining,
+            public_scheme: RelayScheme::Https,
+        };
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let private = private_router(state, recorder.handle());
+        assert_eq!(
+            get_response(private.clone(), "/_readiness").await.0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        let request = Request::post("/v1/webhooks/00000000-0000-0000-0000-000000000001")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            private.oneshot(request).await.unwrap().status(),
+            StatusCode::NOT_FOUND
         );
     }
 }
