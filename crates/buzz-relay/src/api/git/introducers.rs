@@ -15,7 +15,7 @@ const MAX_BROUGHT: usize = 10_000;
 
 #[derive(Debug, thiserror::Error)]
 pub(super) enum Error {
-    #[error("new-ref push exceeds MAX_BROUGHT ({MAX_BROUGHT} commit entries per push)")]
+    #[error("push that creates a ref exceeds MAX_BROUGHT ({MAX_BROUGHT} commit entries per push)")]
     NewRefLimit,
     #[error(transparent)]
     Io(#[from] io::Error),

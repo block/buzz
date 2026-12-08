@@ -5553,7 +5553,7 @@ mod external_infra {
             .expect_err("over-budget new ref must be refused before land");
         assert_eq!(
             err.to_string(),
-            "new-ref push exceeds MAX_BROUGHT (4 commit entries per push)"
+            "push that creates a ref exceeds MAX_BROUGHT (4 commit entries per push)"
         );
         git(push.path(), &["update-ref", "refs/heads/feat", &tip]).await;
         assert_eq!(
