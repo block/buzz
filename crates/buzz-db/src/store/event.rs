@@ -1054,13 +1054,9 @@ fn build_thread_reply_sql(q: &EventQuery, root: Vec<u8>) -> QueryBuilder<sqlx::P
     );
     qb.push_bind(q.community_id.as_uuid());
     qb.push(" AND tm.root_event_id = ").push_bind(root);
-    // Repeat the time window on `tm` so the index scan is a range.
-    if let Some(s) = q.since {
-        qb.push(" AND tm.event_created_at >= ").push_bind(s);
-    }
-    if let Some(u) = q.until {
-        qb.push(" AND tm.event_created_at <= ").push_bind(u);
-    }
+    // Bind the time window and keyset cursor on `tm` so the index scan is a
+    // range; the lateral join copies them to `e`.
+    push_time_bounds(&mut qb, "tm.event_created_at", "tm.event_id", q);
     qb.push(" AND e.deleted_at IS NULL");
     push_event_filters(&mut qb, "e.", q);
     push_channel_scope(&mut qb, "e.", q);
@@ -3396,6 +3392,17 @@ mod e_tag_filter_shape_tests {
         assert!(!sql.contains("MATERIALIZED"));
         assert!(sql.contains("tags @> ANY("), "the #e match still applies");
         assert!(sql.contains("ORDER BY tm.event_created_at DESC, tm.event_id ASC LIMIT "));
+        let mut cursor = routed();
+        cursor.until = Some(Utc::now());
+        cursor.before_id = Some(vec![7; 32]);
+        let sql = build_thread_reply_sql(&cursor, thread_reply_root(&cursor).unwrap())
+            .sql()
+            .as_str()
+            .to_owned();
+        assert!(
+            sql.contains(" OR (tm.event_created_at = $") && sql.contains(" AND tm.event_id > $"),
+            "the keyset cursor binds on tm: {sql}"
+        );
 
         type Change = fn(&mut EventQuery);
         let generic: [(&str, Change); 10] = [
@@ -3560,9 +3567,10 @@ mod e_tag_filter_shape_tests {
     }
 
     /// `#p` reads bind time bounds on the mention side only (runaway REQ):
-    /// the join carries the event's `created_at`, and `since`, `until` and
-    /// the keyset cursor bound `m.event_created_at`/`m.event_id`, for both
-    /// the page SELECT and the COUNT. No bind bounds `e.created_at`.
+    /// the join carries the event's `created_at`, and `since` and `until`
+    /// bound `m.event_created_at` for both the page SELECT and the COUNT.
+    /// The SELECT also binds the keyset cursor on `m.event_id`; COUNT ignores
+    /// `before_id`, as on main. No bind bounds `e.created_at`.
     #[test]
     fn p_tag_query_bounds_mention_side_by_time() {
         let mut q = EventQuery::for_community(CommunityId::from_uuid(uuid::Uuid::nil()));
@@ -3601,6 +3609,11 @@ mod e_tag_filter_shape_tests {
             select.contains(" OR (m.event_created_at = $")
                 && select.contains(" AND m.event_id > $"),
             "{select}"
+        );
+        let count = count_events_sql(&q).sql().as_str().to_owned();
+        assert!(
+            !count.contains("m.event_id > $"),
+            "COUNT has no cursor: {count}"
         );
 
         q.since = None;
@@ -5105,11 +5118,12 @@ mod postgres_tests {
             vec![d.id]
         );
 
-        // Keyset pages of two cover the same order.
+        // Keyset pages of two cover the same order. The bound turns a lost
+        // cursor (the last row returned again) into a failure, not a hang.
         let mut paged = Vec::new();
         let mut page = q.clone();
         page.limit = Some(2);
-        loop {
+        for _ in 0..expected.len() {
             let rows = query_events(&pool, &page).await.unwrap();
             let Some(last) = rows.last() else { break };
             page.until =
@@ -5118,6 +5132,43 @@ mod postgres_tests {
             paged.extend(ids(rows));
         }
         assert_eq!(paged, expected);
+
+        // Two replies in the same second, paged one at a time: the cursor's
+        // `id >` tiebreak moves the second page to the larger id.
+        let mut same_second = Vec::new();
+        for _ in 0..2 {
+            let ev = reply(9, None, now + 20);
+            db.insert_event_with_thread_metadata(
+                Scope::Channel(community, channel),
+                &ev,
+                Some(ThreadMetadataParams {
+                    event_id: ev.id.as_bytes(),
+                    event_created_at: ts(&ev),
+                    channel_id: channel,
+                    parent_event_id: Some(root_id),
+                    parent_event_created_at: Some(ts(&root)),
+                    root_event_id: Some(root_id),
+                    root_event_created_at: Some(ts(&root)),
+                    depth: 1,
+                    broadcast: false,
+                }),
+            )
+            .await
+            .unwrap();
+            same_second.push(ev);
+        }
+        same_second.sort_by(|a, b| a.id.as_bytes().cmp(b.id.as_bytes()));
+        let mut page = q.clone();
+        page.limit = Some(1);
+        let first_page = ids(query_events(&pool, &page).await.unwrap());
+        assert_eq!(first_page, vec![same_second[0].id]);
+        page.until = Some(ts(&same_second[0]));
+        page.before_id = Some(same_second[0].id.as_bytes().to_vec());
+        assert!(thread_reply_root(&page).is_some());
+        assert_eq!(
+            ids(query_events(&pool, &page).await.unwrap()),
+            vec![same_second[1].id]
+        );
 
         sqlx::Connection::clear_cached_statements(&mut *conn)
             .await
