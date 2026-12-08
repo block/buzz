@@ -583,9 +583,12 @@ pub(crate) async fn nip11_document(
         &state.relay_keypair,
         tenant_host.as_deref(),
     ) {
-        info.supported_extensions
-            .get_or_insert_default()
-            .push("buzz-push-v1".to_string());
+        // Shipped clients reject unknown push descriptor members, so the
+        // channel-type lease scope is advertised as an extension instead.
+        info.supported_extensions.get_or_insert_default().extend([
+            "buzz-push-v1".to_string(),
+            crate::handlers::push_lease::CHANNEL_TYPES_EXTENSION.to_string(),
+        ]);
         info.push = Some(push);
     }
     Ok(info)

@@ -2067,6 +2067,31 @@ pub async fn listed_channels_among(
         .await?)
 }
 
+/// The channels in `channel_ids` that are DMs. A push lease filter scoped to
+/// `channel_types: ["dm"]` matches only these.
+pub async fn dm_channels_among(
+    pool: &PgPool,
+    community_id: CommunityId,
+    channel_ids: &[Uuid],
+) -> Result<Vec<Uuid>> {
+    if channel_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut connection = crate::observability::acquire_writer(
+        pool,
+        crate::observability::WriterOperation::Authorization,
+    )
+    .await?;
+    Ok(sqlx::query_scalar(
+        "SELECT id FROM channels \
+         WHERE community_id = $1 AND id = ANY($2) AND channel_type = 'dm'",
+    )
+    .bind(community_id.as_uuid())
+    .bind(channel_ids)
+    .fetch_all(&mut *connection)
+    .await?)
+}
+
 /// A large channel whose canonical active-member count may need its legacy
 /// discovery snapshot repaired.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3089,6 +3114,15 @@ impl Db {
     pub async fn listed_channels_among(&self, scope: Scope) -> Result<Vec<Uuid>> {
         let (community_id, channel_ids) = scope.channels_key()?;
         listed_channels_among(&self.pool, community_id, channel_ids).await
+    }
+
+    /// The channels in `channel_ids` that are DMs.
+    ///
+    /// Scope: [`Scope::Channels`].
+    #[datastore_span(name = "dm_channels_among", system = "postgresql")]
+    pub async fn dm_channels_among(&self, scope: Scope) -> Result<Vec<Uuid>> {
+        let (community_id, channel_ids) = scope.channels_key()?;
+        dm_channels_among(&self.pool, community_id, channel_ids).await
     }
 
     /// Returns large active-channel rosters whose relay-authored snapshots differ.

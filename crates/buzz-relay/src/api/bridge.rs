@@ -1300,6 +1300,31 @@ async fn handle_channel_window_filter(
     Ok(())
 }
 
+/// The catch-all filters that carry the NIP-PL `channel_types` scope, which
+/// must be exactly `["dm"]`. Other query modes do not take it.
+fn dm_scoped_filters(
+    raw_filters: &[Value],
+    handled: &std::collections::HashSet<usize>,
+) -> Result<std::collections::HashSet<usize>, &'static str> {
+    let member = crate::handlers::push_lease::CHANNEL_TYPES_MEMBER;
+    let mut scoped = std::collections::HashSet::new();
+    for (idx, raw) in raw_filters.iter().enumerate() {
+        let Some(value) = raw.get(member) else {
+            continue;
+        };
+        if handled.contains(&idx) {
+            return Err("channel_types is not supported in this query mode");
+        }
+        if *value != serde_json::json!(crate::handlers::push_lease::CHANNEL_TYPES)
+            || raw.get("#h").is_some()
+        {
+            return Err("channel_types must be [\"dm\"] without #h");
+        }
+        scoped.insert(idx);
+    }
+    Ok(scoped)
+}
+
 fn event_in_accessible_channel(se: &buzz_core::StoredEvent, accessible: &[uuid::Uuid]) -> bool {
     match se.channel_id {
         Some(ch_id) => accessible.contains(&ch_id),
@@ -2287,15 +2312,36 @@ async fn query_member_events(
     // work is issued (validation errors are deterministic client mistakes, so
     // surfacing them ahead of transient DB errors is strictly more predictable).
     let mut catchall_queries: Vec<(usize, buzz_db::EventQuery, ReadRoute)> = Vec::new();
+    let dm_scoped = dm_scoped_filters(&raw_filters, &handled)
+        .map_err(|message| api_error(StatusCode::BAD_REQUEST, message))?;
+    // The DMs the caller can read: DMs are private, so these are the ones
+    // they are a member of. A NIP-PL `channel_types: ["dm"]` lease filter
+    // re-read after a wake reads exactly these.
+    let member_dms = if dm_scoped.is_empty() {
+        Vec::new()
+    } else {
+        state
+            .db
+            .dm_channels_among(Scope::Channels(
+                tenant.community(),
+                accessible_channels.clone(),
+            ))
+            .await
+            .map_err(|e| db_read_error("dm channel lookup error", &e))?
+    };
     for (idx, (raw, filter)) in raw_filters.iter().zip(filters.iter()).enumerate() {
         if handled.contains(&idx) {
             continue;
         }
-        let accessible_channels = crate::handlers::system_channels::filter_channel_scope(
-            filter,
-            &accessible_channels,
-            &named_only,
-        );
+        let accessible_channels = if dm_scoped.contains(&idx) {
+            std::borrow::Cow::Borrowed(member_dms.as_slice())
+        } else {
+            crate::handlers::system_channels::filter_channel_scope(
+                filter,
+                &accessible_channels,
+                &named_only,
+            )
+        };
 
         if let Some(ch_id) = extract_channel_from_filter(filter) {
             if !accessible_channels.contains(&ch_id) {
@@ -2327,6 +2373,9 @@ async fn query_member_events(
             extract_channel_from_filter(filter),
             &accessible_channels,
         );
+        if dm_scoped.contains(&idx) {
+            query.channel_ids_include_global = false;
+        }
         if let Some(channel) = extract_buzz_channel(raw) {
             query.custom_tag = Some(("buzz-channel".into(), channel.into()));
         }
@@ -2410,15 +2459,22 @@ async fn query_member_events(
     // Phase 3 — post-processing, strictly in filter order.
     while let Some((idx, filter_events)) = catchall_results.next().await {
         let filter = &filters[idx];
-        let accessible_channels = crate::handlers::system_channels::filter_channel_scope(
-            filter,
-            &accessible_channels,
-            &named_only,
-        );
+        let dm_scope = dm_scoped.contains(&idx);
+        let accessible_channels = if dm_scope {
+            std::borrow::Cow::Borrowed(member_dms.as_slice())
+        } else {
+            crate::handlers::system_channels::filter_channel_scope(
+                filter,
+                &accessible_channels,
+                &named_only,
+            )
+        };
         match filter_events {
             Ok(stored_events) => {
                 for se in stored_events.iter() {
-                    if !event_in_accessible_channel(se, &accessible_channels) {
+                    if !event_in_accessible_channel(se, &accessible_channels)
+                        || (dm_scope && se.channel_id.is_none())
+                    {
                         continue;
                     }
                     if !buzz_core::filter::filters_match(std::slice::from_ref(filter), se) {
@@ -12229,6 +12285,123 @@ pub(crate) mod postgres_tests {
             let _ = sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
                 .execute(&admin)
                 .await;
+        }
+    }
+
+    /// A `channel_types: ["dm"]` filter on `POST /query` (a push lease
+    /// filter re-read after a wake) returns messages from the caller's DMs
+    /// only: not other people's DMs, readable streams, or channel-less events.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn dm_scoped_query_reads_only_the_callers_dms() {
+        use buzz_db::channel::{ChannelType, ChannelVisibility};
+        let state = bridge_handler_test_state()
+            .await
+            .expect("local Postgres and Redis");
+        let tenant = fresh_tenant("dm-scope.test");
+        let community = tenant.community();
+        sqlx::query("INSERT INTO communities (id, host) VALUES ($1, $2)")
+            .bind(community.as_uuid())
+            .bind(format!("dm-scope-{}.example", community.as_uuid().simple()))
+            .execute(state.db.pool())
+            .await
+            .expect("insert community");
+        let [me, friend, other, another] = std::array::from_fn(|_| Keys::generate());
+        let bytes = |keys: &Keys| keys.public_key().to_bytes().to_vec();
+        let dm = |a: &Keys, b: &Keys| {
+            let (state, a, b) = (state.clone(), bytes(a), bytes(b));
+            async move {
+                state
+                    .db
+                    .create_dm(
+                        Scope::Home(community),
+                        &[&a, &b],
+                        &a,
+                        true,
+                        &|_: &str, _: &[u8]| Ok(()),
+                    )
+                    .await
+                    .expect("create dm")
+                    .0
+                    .id
+            }
+        };
+        let mine = dm(&me, &friend).await;
+        let theirs = dm(&other, &another).await;
+        let stream = uuid::Uuid::new_v4();
+        buzz_db::channel::create_channel_with_id(
+            state.db.pool(),
+            community,
+            stream,
+            "dm-scope-stream",
+            ChannelType::Stream,
+            ChannelVisibility::Open,
+            None,
+            &bytes(&me),
+            None,
+            &[],
+        )
+        .await
+        .expect("create stream");
+        let message = |keys: &Keys, channel: Option<uuid::Uuid>| {
+            let mut event = EventBuilder::new(Kind::Custom(9), "hi");
+            if let Some(channel) = channel {
+                event = event.tag(Tag::parse(["h", &channel.to_string()]).unwrap());
+            }
+            event.sign_with_keys(keys).expect("sign message")
+        };
+        let in_mine = message(&friend, Some(mine));
+        for (event, channel) in [
+            (in_mine.clone(), Some(mine)),
+            (message(&other, Some(theirs)), Some(theirs)),
+            (message(&friend, Some(stream)), Some(stream)),
+            (message(&friend, None), None),
+        ] {
+            let scope = channel.map_or(Scope::Home(community), |c| Scope::Channel(community, c));
+            state
+                .db
+                .insert_event(scope, &event)
+                .await
+                .expect("insert message");
+        }
+        let caller = ProvenCaller {
+            pubkey: me.public_key(),
+            event_id_bytes: fresh_nip98_event_id_bytes(),
+            signed_at: None,
+            token_owner: None,
+            slot: AccessSlot::default(),
+            deferred_nip_fi_inputs: None,
+        };
+        let query = |filter: Value| {
+            let body = serde_json::to_vec(&[filter]).expect("body");
+            let (state, tenant, caller) = (state.clone(), tenant.clone(), &caller);
+            async move {
+                query_member_events(&state, &tenant, &body, caller)
+                    .await
+                    .map(|Json(events)| events)
+                    .map_err(|(status, _)| status)
+            }
+        };
+
+        let events = query(serde_json::json!({"kinds": [9], "channel_types": ["dm"]}))
+            .await
+            .expect("dm-scoped query");
+        let ids: Vec<_> = events
+            .as_array()
+            .expect("event array")
+            .iter()
+            .filter_map(|event| event["id"].as_str())
+            .collect();
+        assert_eq!(ids, [in_mine.id.to_hex()], "{events}");
+        for filter in [
+            serde_json::json!({"kinds": [9], "channel_types": ["stream"]}),
+            serde_json::json!({"kinds": [9], "channel_types": ["dm"], "#h": [mine.to_string()]}),
+        ] {
+            assert_eq!(
+                query(filter.clone()).await.unwrap_err(),
+                StatusCode::BAD_REQUEST,
+                "{filter}"
+            );
         }
     }
 

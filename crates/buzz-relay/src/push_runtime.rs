@@ -17,7 +17,7 @@ use tracing::{debug, error, warn};
 
 use crate::{
     handlers::{
-        push_lease::Subscription,
+        push_lease::{Subscription, CHANNEL_TYPES_MEMBER},
         system_channels::{filter_channel_scope, NamedOnlyChannels},
     },
     nip98::nip98_header,
@@ -130,12 +130,14 @@ async fn matcher_loop(state: &AppState) {
 /// Per-batch state shared by every job: the community's active leases, the
 /// exact (channel, lease author) membership pairs the jobs can consult, the
 /// batch's named-only channels (system channels and any type added later), and
-/// its listed channels, where a mention reaches a non-member.
+/// its listed channels, where a mention reaches a non-member, and its DM
+/// channels, which a `channel_types: ["dm"]` filter selects.
 struct MatchContext {
     leases: Vec<buzz_db::push::MatchLease>,
     memberships: std::collections::HashSet<(uuid::Uuid, Vec<u8>)>,
     named_only: NamedOnlyChannels,
     listed: std::collections::HashSet<uuid::Uuid>,
+    dms: std::collections::HashSet<uuid::Uuid>,
 }
 
 async fn load_match_context(
@@ -177,11 +179,18 @@ async fn load_match_context(
         .await?
         .into_iter()
         .collect();
+    let dms = state
+        .db
+        .dm_channels_among(Scope::Channels(batch.community, channels.to_vec()))
+        .await?
+        .into_iter()
+        .collect();
     Ok(MatchContext {
         leases,
         memberships,
         named_only,
         listed,
+        dms,
     })
 }
 
@@ -337,8 +346,21 @@ fn match_job(
         let subscriptions: Vec<Subscription> = serde_json::from_value(lease.subscriptions.clone())?;
         let mut class: Option<&str> = None;
         for sub in &subscriptions {
-            let filter: Filter =
-                serde_json::from_value(serde_json::Value::Object(sub.filter.clone()))?;
+            let mut filter = sub.filter.clone();
+            if filter.remove(CHANNEL_TYPES_MEMBER).is_some() {
+                // The only advertised channel type is "dm": the event is in
+                // a DM the lease author is a member of.
+                let in_member_dm = job.event.channel_id.is_some_and(|channel| {
+                    context.dms.contains(&channel)
+                        && context
+                            .memberships
+                            .contains(&(channel, lease.author.clone()))
+                });
+                if !in_member_dm {
+                    continue;
+                }
+            }
+            let filter: Filter = serde_json::from_value(serde_json::Value::Object(filter))?;
             if !push_filter_authorized_for_event(&filter, &job.event.event, &author_hex)
                 || !push_filter_reads_channel(&filter, job.event.channel_id, &context.named_only)
                 || !filters_match(std::slice::from_ref(&filter), &job.event)
@@ -959,6 +981,66 @@ mod tests {
     }
 
     #[test]
+    fn dm_scope_pushes_member_dms_including_ones_the_lease_never_named() {
+        let member = nostr::Keys::generate();
+        let outsider = nostr::Keys::generate();
+        let sender = nostr::Keys::generate();
+        let dm = uuid::Uuid::new_v4();
+        let stream = uuid::Uuid::new_v4();
+        let author = |keys: &nostr::Keys| keys.public_key().to_bytes().to_vec();
+        let context = |keys: &nostr::Keys, sub: Value| MatchContext {
+            leases: vec![buzz_db::push::MatchLease {
+                author: author(keys),
+                installation_id: "phone".into(),
+                generation: 1,
+                subscriptions: serde_json::json!([sub]),
+                expires_at: Utc::now().timestamp() + 3600,
+            }],
+            memberships: [dm, stream]
+                .into_iter()
+                .map(|channel| (channel, author(&member)))
+                .collect(),
+            named_only: NamedOnlyChannels::default(),
+            listed: Default::default(),
+            dms: [dm].into_iter().collect(),
+        };
+        let job = |channel: Option<uuid::Uuid>| {
+            let mut event = EventBuilder::new(Kind::Custom(9), "hi");
+            if let Some(channel) = channel {
+                event = event.tag(Tag::parse(["h", &channel.to_string()]).unwrap());
+            }
+            buzz_db::push::BatchedMatch {
+                event: buzz_core::StoredEvent::new(event.sign_with_keys(&sender).unwrap(), channel),
+                attempt: 1,
+            }
+        };
+        let wakes = |keys: &nostr::Keys, sub: Value, channel| {
+            match_job(&job(channel), &context(keys, sub)).unwrap().len()
+        };
+        let scope = serde_json::json!({
+            "filter": {"kinds": [9], "channel_types": ["dm"]},
+            "class": "default"
+        });
+
+        assert_eq!(wakes(&member, scope.clone(), Some(dm)), 1, "member DM");
+        assert_eq!(
+            wakes(&outsider, scope.clone(), Some(dm)),
+            0,
+            "non-member DM"
+        );
+        assert_eq!(wakes(&member, scope.clone(), Some(stream)), 0, "not a DM");
+        assert_eq!(wakes(&member, scope, None), 0, "no channel");
+
+        // A muted DM stays silent through the subscription's ignore filter.
+        let muted = serde_json::json!({
+            "filter": {"kinds": [9], "channel_types": ["dm"]},
+            "class": "default",
+            "ignore": [{"kinds": [9], "#h": [dm.to_string()]}]
+        });
+        assert_eq!(wakes(&member, muted, Some(dm)), 0, "muted DM");
+    }
+
+    #[test]
     fn named_only_channel_pushes_only_to_a_filter_that_names_it() {
         let member = nostr::Keys::generate();
         let outsider = nostr::Keys::generate();
@@ -984,6 +1066,7 @@ mod tests {
                 (future, "later-type".to_owned()),
             ]),
             listed: Default::default(),
+            dms: Default::default(),
         };
         let job = |channel: Option<uuid::Uuid>| {
             let mut event = EventBuilder::new(Kind::Custom(9), "hi");
@@ -1077,6 +1160,7 @@ mod tests {
                 .collect(),
             named_only: NamedOnlyChannels::default(),
             listed: Default::default(),
+            dms: Default::default(),
         };
         let relay = nostr::Keys::generate();
         let owner_hex = owner.public_key().to_hex();
@@ -1126,6 +1210,7 @@ mod tests {
                 memberships: [(channel, author(&agent))].into_iter().collect(),
                 named_only: NamedOnlyChannels::default(),
                 listed: Default::default(),
+                dms: Default::default(),
             };
             let event = EventBuilder::new(Kind::Custom(9), "workflow output")
                 .tag(Tag::parse(["p", &owner_hex, "", "owner"]).unwrap())
@@ -1174,6 +1259,7 @@ mod tests {
             memberships: Default::default(),
             named_only: NamedOnlyChannels::from_typed([(system, "system".to_owned())]),
             listed: [open].into_iter().collect(),
+            dms: Default::default(),
         };
         let wakes = |filter: Value, channel: uuid::Uuid, tags: &[&[&str]]| {
             let event = EventBuilder::new(Kind::Custom(9), "hi")
