@@ -1,6 +1,6 @@
 # buzz-webhook-gateway
 
-Receives webhooks from providers (GitHub, PagerDuty),
+Receives webhooks from GitHub, PagerDuty, and internal services,
 verifies them, and delivers a message to the channel selected by the payload
 or to each channel whose subscription matches.
 
@@ -83,7 +83,8 @@ Send only the operation ID, revision, and desired CEL expressions to
 GitHub registrations require a secret on creation. For PagerDuty, create the
 registration first and give PagerDuty the returned webhook URL. Once PagerDuty
 provides the secret, sign a separate `PUT /v1/integrations/{id}/secret` with
-the next revision. Use the same route for immediate rotation.
+the next revision. Internal services can supply a secret at registration or add
+it later through the same route. Use this route for immediate rotation.
 
 ```json
 {
@@ -451,6 +452,17 @@ PagerDuty integrations use `"provider":"pagerduty"`. Sign the body with
 `X-PagerDuty-Signature: v1=<hex HMAC-SHA256>`. The delivery ID is
 `event.id`, and the event type is `event.event_type`, for example
 `incident.triggered`.
+
+Internal services use `"provider":"internal"`. Send `X-Internal-Signature: v1=<hex HMAC-SHA256>`,
+computed over the exact request body with the integration's secret. During rotation,
+the header can carry up to eight comma-separated `v1=<hex>` signatures. This
+example identifies delivery `build-42` with event type `build.completed`.
+
+```json
+{"event":{"id":"build-42","event_type":"build.completed","data":{"result":"passed"}}}
+```
+
+Reuse `event.id` when retrying a delivery so the gateway can deduplicate it.
 
 ## Limits
 

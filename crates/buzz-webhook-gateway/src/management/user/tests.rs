@@ -742,13 +742,20 @@ impl Harness {
 
 #[tokio::test]
 async fn secret_can_be_added_after_creation_with_the_next_revision() {
+    for provider in ["pagerduty", "internal"] {
+        check_deferred_secret(provider).await;
+    }
+}
+
+async fn check_deferred_secret(provider: &str) {
     let h = Harness::new().await;
     let (status, created) = h
-        .save("POST", "/v1/integrations", &h.configure("pagerduty", 1))
+        .save("POST", "/v1/integrations", &h.configure(provider, 1))
         .await;
-    let id = Uuid::parse_str(created["id"].as_str().unwrap()).unwrap();
     assert_eq!(status, StatusCode::OK, "{created}");
+    assert_eq!(created["provider"], provider);
     assert_eq!(created["has_secret"], false);
+    let id = Uuid::parse_str(created["id"].as_str().unwrap()).unwrap();
     assert_eq!(
         created["delivery_url"],
         format!(
