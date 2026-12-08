@@ -104,7 +104,7 @@ ring = "0.17"
 # The mesh-llm smoke harnesses moved to `crates/buzz-mesh-smoke`. A
 # dev-dependency feeds every target of its package, so keeping the mesh-llm
 # SDK here forced the entire mesh-llm/skippy/rmcp tree to compile before any
-# relay unit test could build — the Desktop E2E Relay 30m timeout.
+# relay unit test could build — the Relay Test Artifacts 30m timeout.
 # `use_pem` enables EncodingKey::from_ec_pem for minting ES256 test assertions
 # in settings_tests.rs (key-pairing build_router tests).
 jsonwebtoken = { version = "10.4.0", default-features = false, features = ["aws_lc_rs", "use_pem"] }

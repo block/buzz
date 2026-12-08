@@ -18,6 +18,10 @@ const gates = [
   "web",
   "security",
 ];
+test("ci-contracts: runs on every event with no condition or dependency", () => {
+  const body = workflow.match(/^  ci-contracts:\n([\s\S]*?)(?=^  [\w-]+:)/m)[1];
+  assert.doesNotMatch(body, /^ {4}(if|needs):/m);
+});
 for (const gate of gates) {
   const body = workflow.match(
     new RegExp(`^  ${gate}:\\n([\\s\\S]*?)(?=^  [\\w-]+:|$(?![\\s\\S]))`, "m"),
