@@ -13,6 +13,8 @@ on:
         value: ${{ jobs.results.outputs.rust_lint_result }}
       unit_tests_result:
         value: ${{ jobs.results.outputs.unit_tests_result }}
+      windows_rust_result:
+        value: ${{ jobs.results.outputs.windows_rust_result }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -108,15 +110,41 @@ jobs:
             -p git-credential-nostr \
             -p git-sign-nostr
 
+  windows-rust:
+    name: Windows Rust (x86_64-pc-windows-msvc)
+    runs-on: windows-latest
+    # Covers the crates buzz-app ships in its Windows build. buzz-cli has
+    # Unix-only code branches that no Linux job type-checks.
+    timeout-minutes: 60
+    if: inputs.lane == 'required' && (github.event_name == 'push' || inputs.rust)
+    permissions:
+      contents: read
+    env:
+      TARGET: x86_64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+      # MSVC needs windows.h (aws-lc-sys et al.), so this runs on a real Windows
+      # runner — hermit, used by the Linux jobs, does not provide MSVC. The
+      # toolchain (1.98.1, minimal profile plus clippy and rustfmt) comes from the
+      # repo-root rust-toolchain.toml, which the runner's preinstalled rustup
+      # honors on demand; the host triple already is x86_64-pc-windows-msvc.
+      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32
+        with:
+          key: windows-msvc
+          save-if: ${{ github.event_name != 'pull_request' }}
+      - name: Clippy (Windows-shipped crates)
+        run: cargo clippy -p buzz-cli -p buzz-audio-client --all-targets --target $env:TARGET -- -D warnings
+
   results:
     name: Results
     if: ${{ always() }}
-    needs: [rust-lint, unit-tests, server-cross-compile]
+    needs: [rust-lint, unit-tests, server-cross-compile, windows-rust]
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     permissions: {}
     outputs:
       rust_lint_result: ${{ needs.rust-lint.result }}
       unit_tests_result: ${{ needs.unit-tests.result }}
+      windows_rust_result: ${{ needs.windows-rust.result }}
     steps:
       - run: echo "Captured Rust job results"
