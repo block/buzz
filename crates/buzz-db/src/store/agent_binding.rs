@@ -166,6 +166,10 @@ pub struct BindingChange {
 
 /// Bind `request.agent_pubkey` to `request.group_channel_id`.
 ///
+/// The group and creator are checked first without locks, so a request from
+/// outside the group never waits for the community's admission lock or holds
+/// it, then checked again under the locks.
+///
 /// Lock order: admission, then the group's membership lock (shared), then the
 /// group row `FOR SHARE`, then the agent key lock, then the binding row. The
 /// admission lock orders it against every personal-owner writer, the
@@ -183,6 +187,9 @@ pub async fn bind_agent_to_group(
         crate::observability::WriterOperation::Authorization,
     )
     .await?;
+    if let Some(refusal) = check_group_and_creator(&mut tx, &request, "").await? {
+        return Ok(BindOutcome::Refused(refusal));
+    }
     crate::relay_invite::lock_admission(tx.conn(), community).await?;
     crate::channel_members::acquire_channel_membership_lock_shared(
         tx.conn(),
@@ -190,7 +197,7 @@ pub async fn bind_agent_to_group(
         request.group_channel_id,
     )
     .await?;
-    if let Some(refusal) = check_group_and_creator(&mut tx, &request).await? {
+    if let Some(refusal) = check_group_and_creator(&mut tx, &request, "FOR SHARE").await? {
         return Ok(BindOutcome::Refused(refusal));
     }
     lock_agent_keys(tx.conn(), community, &[request.agent_pubkey]).await?;
@@ -210,15 +217,20 @@ pub async fn bind_agent_to_group(
     })
 }
 
+/// Why the group or creator rules out `request`, if they do. `group_lock`
+/// is the row lock clause on the group read: empty before the bind's locks,
+/// `FOR SHARE` under them.
 async fn check_group_and_creator(
     tx: &mut CommunityTx,
     request: &BindRequest<'_>,
+    group_lock: &str,
 ) -> Result<Option<BindRefusal>> {
     let community = tx.community();
-    let live_group: Option<bool> = sqlx::query_scalar(
+    // scope-lint: manual: WHERE community_id = $1; group_lock is empty or FOR SHARE
+    let live_group: Option<bool> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT channel_type = 'group' AND archived_at IS NULL FROM channels \
-         WHERE community_id = $1 AND id = $2 AND deleted_at IS NULL FOR SHARE",
-    )
+         WHERE community_id = $1 AND id = $2 AND deleted_at IS NULL {group_lock}"
+    )))
     .bind(community.as_uuid())
     .bind(request.group_channel_id)
     .fetch_optional(tx.conn())
