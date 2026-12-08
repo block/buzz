@@ -17,6 +17,18 @@ use sha2::Digest as _;
 /// excluded from the pre-release testing MVP.
 pub(crate) const PUSH_KINDS: &[u64] = &[9, 40_002, 45_001, 45_003];
 
+/// Channel types a lease filter may select with `channel_types`: every
+/// channel of that type the lease author is a member of, including ones
+/// created after the lease was signed.
+pub(crate) const CHANNEL_TYPES: &[&str] = &["dm"];
+
+/// Lease filter member naming [`CHANNEL_TYPES`]. It is a Buzz scope, not a
+/// NIP-01 filter member, so the matcher strips it before NIP-01 matching.
+pub(crate) const CHANNEL_TYPES_MEMBER: &str = "channel_types";
+
+/// NIP-11 `supported_extensions` entry advertising [`CHANNEL_TYPES_MEMBER`].
+pub(crate) const CHANNEL_TYPES_EXTENSION: &str = "buzz-push-dm-scope";
+
 /// NIP-PL addressable push-lease event kind.
 pub const KIND_PUSH_LEASE: u32 = 30_350;
 /// Largest integer represented exactly by interoperable JSON number implementations.
@@ -233,6 +245,12 @@ fn validate_subscription(sub: &Subscription, limits: &LeaseLimits<'_>) -> Result
     }
     for filter in &sub.ignore {
         // Ignore filters can only subtract from an already-positive match.
+        // They name channels by #h; a channel-type scope there has no use.
+        if filter.contains_key(CHANNEL_TYPES_MEMBER) {
+            return Err(format!(
+                "filter member not permitted: {CHANNEL_TYPES_MEMBER}"
+            ));
+        }
         validate_filter(filter, limits, false)?;
     }
     if sub.suppress.as_ref().is_some_and(|s| s.p_tags_max == 0) {
@@ -246,7 +264,7 @@ fn validate_filter(
     limits: &LeaseLimits<'_>,
     require_narrowing: bool,
 ) -> Result<(), String> {
-    const ALLOWED: &[&str] = &["kinds", "authors", "#p", "#h", "#e"];
+    const ALLOWED: &[&str] = &["kinds", "authors", "#p", "#h", "#e", CHANNEL_TYPES_MEMBER];
     if let Some(key) = filter.keys().find(|key| !ALLOWED.contains(&key.as_str())) {
         return Err(format!("filter member not permitted: {key}"));
     }
@@ -266,7 +284,23 @@ fn validate_filter(
     let p = optional_string_array(filter, "#p", limits.max_tag_values)?;
     let h = optional_string_array(filter, "#h", limits.max_h)?;
     let e = optional_string_array(filter, "#e", limits.max_tag_values)?;
-    if require_narrowing && authors.is_none() && p.is_none() && h.is_none() {
+    let channel_types = optional_string_array(filter, CHANNEL_TYPES_MEMBER, CHANNEL_TYPES.len())?;
+    if channel_types
+        .iter()
+        .flatten()
+        .any(|value| !CHANNEL_TYPES.contains(value))
+    {
+        return Err("invalid channel_types".into());
+    }
+    if h.is_some() && channel_types.is_some() {
+        return Err("channel_types and #h are exclusive".into());
+    }
+    if require_narrowing
+        && authors.is_none()
+        && p.is_none()
+        && h.is_none()
+        && channel_types.is_none()
+    {
         return Err("lease filter not narrowed".into());
     }
     for value in authors.into_iter().flatten() {
@@ -680,6 +714,49 @@ mod tests {
             validate_plaintext(&body, &limits()).unwrap_err(),
             "lease filter not narrowed"
         );
+    }
+
+    #[test]
+    fn channel_types_narrows_a_filter_to_known_types_outside_ignore() {
+        let check = |filter: &str, ignore: &str| {
+            let body = parse_plaintext(&format!(r##"{{"v":1,"origin":"o","generation":1,"active":true,"transport":"apns","endpoint":"token","subscriptions":[{{"filter":{filter},"class":"default","ignore":[{ignore}]}}]}}"##), 4096).unwrap();
+            validate_plaintext(&body, &limits())
+        };
+        let mute = r##"{"kinds":[9],"#h":["123e4567-e89b-42d3-a456-426614174000"]}"##;
+        assert!(check(r##"{"kinds":[9],"channel_types":["dm"]}"##, mute).is_ok());
+        for (filter, ignore, error) in [
+            (
+                r##"{"kinds":[9],"channel_types":["stream"]}"##,
+                mute,
+                "invalid channel_types",
+            ),
+            (
+                r##"{"kinds":[9],"channel_types":[]}"##,
+                mute,
+                "invalid channel_types count",
+            ),
+            (
+                r##"{"kinds":[9],"channel_types":["dm","dm"]}"##,
+                mute,
+                "invalid channel_types count",
+            ),
+            (
+                r##"{"kinds":[9],"channel_types":["dm"],"#h":["123e4567-e89b-42d3-a456-426614174000"]}"##,
+                mute,
+                "channel_types and #h are exclusive",
+            ),
+            (
+                r##"{"kinds":[9],"channel_types":["dm"]}"##,
+                r##"{"kinds":[9],"channel_types":["dm"]}"##,
+                "filter member not permitted: channel_types",
+            ),
+        ] {
+            assert_eq!(
+                check(filter, ignore).unwrap_err(),
+                error,
+                "{filter} / {ignore}"
+            );
+        }
     }
 
     #[test]
