@@ -7001,8 +7001,7 @@ pub(crate) mod postgres_tests {
             ];
             for (headers, status) in cases {
                 assert_eq!(
-                    oneshot_request(state.clone(), "POST", route, &host, headers, QUERY_BODY)
-                        .await,
+                    oneshot_request(state.clone(), "POST", route, &host, headers, QUERY_BODY).await,
                     status,
                     "{route}"
                 );
