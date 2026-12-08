@@ -376,11 +376,11 @@ mod tests {
     async fn internal_deliveries_require_the_internal_signature_and_deduplicate_by_event_id() {
         let fx = fixture(Provider::Internal, 100).await;
         let body = br#"{"event_id":"build-42"}"#;
-        let post = |header: &'static str, secret: &[u8], body: &'static [u8]| {
+        let post = |header: &'static str, secret: &[u8], body: &[u8]| {
             let req = Request::post(format!("/v1/webhooks/{}", fx.id))
                 .header("host", HOST_NAME)
                 .header(header, format!("v1={}", hmac_hex(secret, body)))
-                .body(Body::from(body))
+                .body(Body::from(body.to_vec()))
                 .unwrap();
             fx.public.clone().oneshot(req)
         };
@@ -402,6 +402,18 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        for (event_id, expected) in [
+            (serde_json::json!(""), StatusCode::BAD_REQUEST),
+            (serde_json::json!(42), StatusCode::BAD_REQUEST),
+            (serde_json::json!("a".repeat(256)), StatusCode::ACCEPTED),
+            (serde_json::json!("a".repeat(257)), StatusCode::BAD_REQUEST),
+        ] {
+            let payload = serde_json::json!({ "event_id": event_id }).to_string();
+            let response = post("x-internal-signature", b"whsec", payload.as_bytes())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected, "{payload}");
+        }
         let stored = fx.store.delivery(fx.id, "build-42").unwrap();
         assert_eq!(stored.delivery.event_type, "webhook");
 
