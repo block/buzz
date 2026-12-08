@@ -2,8 +2,8 @@
 //! more `v1=<hex>` signatures in `X-PagerDuty-Signature`; during a
 //! provider-side rotation both the old and new signature are present.
 use super::{
-    any_secret_signs, header_str, valid_delivery_id, valid_event_type, ProviderAdapter,
-    SecretPolicy, Verified, VerifyError,
+    header_str, matching_secret, valid_delivery_id, valid_event_type, ProviderAdapter,
+    SecretPolicy, VerificationSecret, Verified, VerifyError,
 };
 use crate::store::Provider;
 use axum::http::HeaderMap;
@@ -51,18 +51,14 @@ impl ProviderAdapter for PagerDuty {
         &self,
         headers: &HeaderMap,
         body: &[u8],
-        secrets: &[Vec<u8>],
+        secrets: &[VerificationSecret],
         _now: DateTime<Utc>,
         _tolerance: Duration,
     ) -> Result<Verified, VerifyError> {
         let header = header_str(headers, SIGNATURE_HEADER).ok_or(VerifyError::MissingSignature)?;
         let signatures = signatures(header)?;
-        if !signatures
-            .iter()
-            .any(|signature| any_secret_signs(secrets, body, signature))
-        {
-            return Err(VerifyError::BadSignature);
-        }
+        let secret_id =
+            matching_secret(secrets, body, &signatures).ok_or(VerifyError::BadSignature)?;
         let payload: serde_json::Value =
             serde_json::from_slice(body).map_err(|_| VerifyError::UnsupportedEvent)?;
         let event = payload.get("event").ok_or(VerifyError::UnsupportedEvent)?;
@@ -79,6 +75,7 @@ impl ProviderAdapter for PagerDuty {
         Ok(Verified {
             delivery_id: delivery_id.to_owned(),
             event_type: event_type.to_owned(),
+            secret_id,
         })
     }
 }
@@ -102,7 +99,13 @@ mod tests {
     }
 
     fn verify(h: &HeaderMap, body: &[u8], secrets: &[Vec<u8>]) -> Result<Verified, VerifyError> {
-        PagerDuty.verify(h, body, secrets, Utc::now(), Duration::seconds(300))
+        PagerDuty.verify(
+            h,
+            body,
+            &super::super::test_secrets(secrets),
+            Utc::now(),
+            Duration::seconds(300),
+        )
     }
 
     const BODY: &[u8] = br#"{"event":{"id":"01BRB6ZP4M6T8ZG4X6BP63ZB9P","event_type":"incident.triggered","resource_type":"incident","occurred_at":"2024-05-01T12:00:00.169Z","data":{"id":"PGR0VU2"}}}"#;
@@ -113,13 +116,22 @@ mod tests {
         let previous = b"previous".to_vec();
         let other = b"someone-else".to_vec();
         let rotated = format!("{},{}", sign(&other, BODY), sign(&previous, BODY));
-        let verified = verify(&headers(&rotated), BODY, &[current.clone(), previous]).unwrap();
+        let verified = verify(
+            &headers(&rotated),
+            BODY,
+            &[current.clone(), previous.clone()],
+        )
+        .unwrap();
+        assert_eq!(verified.secret_id, uuid::Uuid::from_u128(2));
         assert_eq!(verified.delivery_id, "01BRB6ZP4M6T8ZG4X6BP63ZB9P");
         assert_eq!(verified.event_type, "incident.triggered");
         assert_eq!(
-            verify(&headers(&rotated), BODY, &[current]).unwrap_err(),
+            verify(&headers(&rotated), BODY, std::slice::from_ref(&current)).unwrap_err(),
             VerifyError::BadSignature
         );
+        let both = format!("{},{}", sign(&previous, BODY), sign(&current, BODY));
+        let verified = verify(&headers(&both), BODY, &[current, previous]).unwrap();
+        assert_eq!(verified.secret_id, uuid::Uuid::from_u128(1));
     }
 
     #[test]

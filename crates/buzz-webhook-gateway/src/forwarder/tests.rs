@@ -1,8 +1,8 @@
 use super::*;
 use crate::signer::GatewayKeySigner;
 use crate::store::{
-    DeliveryState, FanoutOutcome, FollowUp, GroupKeyAction, IntegrationConfig, MemoryStore,
-    MessageKey, Mutation, NewDelivery, NewMessage, Operation, OutboxStore, Provider,
+    seed_test_secret, DeliveryState, FanoutOutcome, FollowUp, GroupKeyAction, IntegrationConfig,
+    MemoryStore, MessageKey, Mutation, NewDelivery, NewMessage, Operation, OutboxStore, Provider,
 };
 use async_trait::async_trait;
 use chrono::TimeZone;
@@ -243,9 +243,11 @@ async fn seed_message(
         )
         .await
         .unwrap();
+    let secret_id = seed_test_secret(store.as_ref(), integration_id, t0()).await;
     store
         .insert_delivery(NewDelivery {
             integration_id,
+            secret_id,
             delivery_id: "d-1".to_owned(),
             event_type: "push".to_owned(),
             body: b"{}".to_vec(),

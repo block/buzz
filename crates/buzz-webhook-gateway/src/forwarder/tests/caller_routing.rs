@@ -78,8 +78,10 @@ async fn exercise(store: Arc<dyn Store>) {
         retry_max_age: Duration::hours(1),
         now: one_second_later,
     };
+    let secret_id = seed_test_secret(store.as_ref(), integration_id, t0()).await;
     let delivery = |id: &str, payload: Value| NewDelivery {
         integration_id,
+        secret_id,
         delivery_id: id.into(),
         event_type: "push".into(),
         body: serde_json::to_vec(&payload).unwrap(),
@@ -160,6 +162,7 @@ async fn exercise(store: Arc<dyn Store>) {
     assert!(relay.asked.lock().unwrap().is_empty());
     let mut unbound_delivery = delivery("unbound", payload(first));
     unbound_delivery.integration_id = unbound_id;
+    unbound_delivery.secret_id = seed_test_secret(store.as_ref(), unbound_id, t0()).await;
     store.insert_delivery(unbound_delivery).await.unwrap();
     assert_eq!(fanout.run_once().await.unwrap(), 1);
     assert_eq!(sender.run_once().await.unwrap(), 0);
