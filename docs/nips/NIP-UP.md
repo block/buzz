@@ -107,7 +107,7 @@ A reader accepts a record only when its `type` and `h` match the channel it was 
 
 Each family is read with its own sync (see "Reading"), so a family that grows too large cannot stop the others from loading. The sidebar and meta families have a fixed, small set of keys.
 
-A family holds at most 1,024 records. Tombstones are live heads and count toward it; the user's client MAY replace a tombstone with a NIP-AR `delete` once the family is moved. A writer counts the family's records before a `create` and refuses one that would pass that limit, and shows the error. The count is not atomic: writers that create different keys at once can pass it. The relay's sync `max_events` is at least twice the limit, so passing it needs more than 1,024 concurrent creates in one family, by members the user added. If a family's sync still fails because the set is too large, that family is unavailable and the others are not.
+A family holds at most 1,024 records. Tombstones are live heads and count toward it; the user's client MAY replace an accepted tombstone (one tagged with the committed mover) with a NIP-AR `delete` once the family is moved. A writer counts the family's records before a `create` and refuses one that would pass that limit, and shows the error. The count is not atomic: writers that create different keys at once can pass it. The relay's sync `max_events` is at least twice the limit, so passing it needs more than 1,024 concurrent creates in one family, by members the user added. If a family's sync still fails because the set is too large, that family is unavailable and the others are not.
 
 ### Meta records
 
