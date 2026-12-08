@@ -12,7 +12,6 @@ messages stored before it was set. Searches run on Postgres unless the
 | `BUZZ_OPENSEARCH_AWS_SIGV4_SERVICE` | Optional AWS SigV4 request signing, for Amazon OpenSearch Service: `es` for a managed domain, `aoss` for a Serverless collection. Unset turns signing off. Not combined with basic auth. |
 | `BUZZ_OPENSEARCH_AWS_REGION` | Region to sign for. Defaults to `AWS_REGION`, then `AWS_DEFAULT_REGION`. Signing needs one of them. |
 | `BUZZ_SEARCH_INDEXER_WORKERS` | Indexer workers on the relay that holds the lease: 1 to 32, default 1. Each holds one connection from `BUZZ_DB_POOL_SIZE`, in an open transaction, for the length of a bulk request, so the relay refuses to start with more workers than half the pool. |
-| `BUZZ_OPENSEARCH_PREVIEW` | Required with the URL while OpenSearch indexing is in preview (see known gaps below for late writes and Postgres failover). |
 
 ## AWS request signing
 
@@ -39,14 +38,14 @@ load that takes too long but does not stop a helper that hangs.
    which stops community deletion.
 2. Deploy the release with migrations `0106` to `0110`. Nothing is queued
    until the setting is on.
-3. Set `BUZZ_OPENSEARCH_URL` and `BUZZ_OPENSEARCH_PREVIEW=true` on every
-   relay in one deploy. A relay queues only its own writes, so one without
-   the settings leaves the index without the messages it stores and with the
-   ones it deletes. A relay with them refuses to start before the migrations
-   have run. The backfill starts with the first relay to hold the lease.
+3. Set `BUZZ_OPENSEARCH_URL` on every relay in one deploy. A relay queues
+   only its own writes, so one without the setting leaves the index without
+   the messages it stores and with the ones it deletes. A relay with it
+   refuses to start before the migrations have run. The backfill starts with
+   the first relay to hold the lease.
 
-If a relay without the settings ran after the backfill started, wait until
-every relay has them, then replace the index while searches run on
+If a relay without the setting ran after the backfill started, wait until
+every relay has it, then replace the index while searches run on
 Postgres ([Replacing the index](#replacing-the-index)). The relay creates the
 new generation, waits 30 seconds before its first write, and backfills every
 community into it. Running `DELETE FROM search_backfill` without replacing
@@ -386,15 +385,14 @@ in the index.
 
 Start the relay with local OpenSearch in one command (auto-starts the
 `buzz-opensearch` container, waits for health, and sets
-`BUZZ_OPENSEARCH_URL=http://localhost:9200` and `BUZZ_OPENSEARCH_PREVIEW=true`):
+`BUZZ_OPENSEARCH_URL=http://localhost:9200`):
 
 ```sh
 just search=1 relay
 ```
 
-Or uncomment `BUZZ_OPENSEARCH_URL=http://localhost:9200` and
-`BUZZ_OPENSEARCH_PREVIEW=true` in `.env` — `just relay` will
-then start `buzz-opensearch` automatically.
+Or uncomment `BUZZ_OPENSEARCH_URL=http://localhost:9200` in `.env` —
+`just relay` will then start `buzz-opensearch` automatically.
 
 Inspect the index or run the full Postgres + OpenSearch search test suite:
 
