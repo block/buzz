@@ -175,8 +175,8 @@ impl Store for RedisStore {
     }
 }
 
-#[cfg(all(test, feature = "integration-tests"))]
-mod redis_tests;
+#[cfg(test)]
+mod external_infra_redis_tests;
 
 #[cfg(test)]
 pub(crate) mod testing {

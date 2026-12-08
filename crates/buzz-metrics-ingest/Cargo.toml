@@ -5,9 +5,6 @@ edition = "2021"
 license = "Apache-2.0"
 description = "Authenticated, schema-validated client telemetry intake for OTLP collectors"
 
-[features]
-integration-tests = []
-
 [dependencies]
 axum = { workspace = true }
 base64 = { workspace = true }

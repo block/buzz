@@ -53,9 +53,13 @@ record enrichment or application logs. Client measurements remain untrusted.
 ```sh
 cargo test --locked -p buzz-metrics-ingest
 REDIS_URL=redis://127.0.0.1:6379 \
-  cargo test --locked -p buzz-metrics-ingest --features integration-tests
+  cargo test --locked -p buzz-metrics-ingest -- --include-ignored
 cargo clippy --locked -p buzz-metrics-ingest --all-targets --all-features -- -D warnings
 ```
+
+The default test run discovers but skips the real-Redis tests. `--include-ignored`
+runs them too; the image workflow uses that whole-package command with Redis,
+without a name filter that could silently stop matching after a rename.
 
 [`Dockerfile.metrics-ingest`](../../Dockerfile.metrics-ingest) builds a non-root
 image. The native AMD64/ARM64 workflow publishes

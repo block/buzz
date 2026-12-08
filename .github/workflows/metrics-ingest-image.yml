@@ -59,7 +59,7 @@ jobs:
       - name: Unit, HTTP workflow, and real Redis admission tests
         env:
           REDIS_URL: redis://127.0.0.1:6379
-        run: cargo test --locked -p buzz-metrics-ingest --features integration-tests
+        run: cargo test --locked -p buzz-metrics-ingest -- --include-ignored
       - name: Clippy
         run: cargo clippy --locked -p buzz-metrics-ingest --all-targets --all-features -- -D warnings
       - name: Format

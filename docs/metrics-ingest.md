@@ -207,13 +207,15 @@ No signing key belongs in plugin JavaScript or configuration files.
 ```sh
 cargo test --locked -p buzz-metrics-ingest
 REDIS_URL=redis://127.0.0.1:6379 \
-  cargo test --locked -p buzz-metrics-ingest --features integration-tests
+  cargo test --locked -p buzz-metrics-ingest -- --include-ignored
 cargo clippy --locked -p buzz-metrics-ingest --all-targets --all-features -- -D warnings
 cargo fmt --all -- --check
 ```
 
-The image workflow explicitly runs the real-Redis feature lane, not just ignored
-unit fixtures. Before enabling production export, exercise a signed upload
+The real-Redis tests are discoverable in the default test graph but ignored by
+the ordinary unit run. The image workflow explicitly runs the entire package
+with `--include-ignored` against its Redis service; no test-name filter can
+silently skip those witnesses after a rename. Before enabling production export, exercise a signed upload
 through the actual TLS proxy and collector, verify URL/body/replay failures,
 check the chosen local/shared admission guarantee, and validate both image
 architectures. Do not infer this operator acceptance or an image publication

@@ -2,8 +2,9 @@
 use super::*;
 
 #[tokio::test]
+#[ignore = "requires Redis"]
 async fn shared_request_quota_is_all_or_nothing_for_ip_and_global_budgets() {
-    let url = std::env::var("REDIS_URL").expect("integration-tests requires REDIS_URL");
+    let url = std::env::var("REDIS_URL").expect("real Redis tests require REDIS_URL");
     let store = RedisStore::new(&url).unwrap();
     let scope = format!("metrics-ingest:test:{}", uuid::Uuid::new_v4());
     let global = format!("{scope}:global");
@@ -40,8 +41,9 @@ async fn shared_request_quota_is_all_or_nothing_for_ip_and_global_budgets() {
 }
 
 #[tokio::test]
+#[ignore = "requires Redis"]
 async fn shared_redis_claim_and_quota_are_atomic_and_expire_with_the_security_floor() {
-    let url = std::env::var("REDIS_URL").expect("integration-tests requires REDIS_URL");
+    let url = std::env::var("REDIS_URL").expect("real Redis tests require REDIS_URL");
     let a = RedisStore::new(&url).unwrap();
     let b = RedisStore::new(&url).unwrap();
     let scope = format!("metrics-ingest:test:{}", uuid::Uuid::new_v4());
