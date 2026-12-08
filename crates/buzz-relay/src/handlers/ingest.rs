@@ -2461,11 +2461,7 @@ async fn author_type_label(
             v
         }
     };
-    if is_agent {
-        "agent"
-    } else {
-        "human"
-    }
+    crate::metrics::actor_type(Some(is_agent))
 }
 
 /// Kinds a timed-out principal may still write: reports (so abuse can be

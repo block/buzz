@@ -620,11 +620,29 @@ pub(crate) fn initialize_auth_metric_series() {
 /// The `type` label of each WebSocket read counted by [`record_ws_read`].
 const WS_READ_TYPES: [&str; 3] = ["req", "count", "sync"];
 
+/// Every `actor_type` label value: see [`actor_type`].
+const ACTOR_TYPES: [&str; 3] = ["agent", "human", "unknown"];
+
+/// The `actor_type` metric label for a caller. `agent`: admitted with an
+/// agent owner (a verified NIP-OA tag or NIP-FI agent token, or on a socket
+/// the stored owner). `human`: admitted without one. `unknown`: not
+/// admitted. Metric-labeling only, never used for authorization.
+pub(crate) const fn actor_type(admitted_agent: Option<bool>) -> &'static str {
+    match admitted_agent {
+        Some(true) => "agent",
+        Some(false) => "human",
+        None => "unknown",
+    }
+}
+
+/// HTTP routes whose request metrics carry `actor_type`: the Nostr bridge.
+const ACTOR_TYPED_ROUTES: [&str; 3] = ["/events", "/query", "/count"];
+
 /// Register the WebSocket read counter.
 fn describe_ws_read_metrics() {
     metrics::describe_counter!(
         "buzz_ws_reads_total",
-        "WebSocket REQ (including NIP-AR sync) and COUNT frames received, by type, whatever the log level"
+        "WebSocket REQ (including NIP-AR sync) and COUNT frames received, by type and actor_type, whatever the log level"
     );
     metrics::describe_histogram!(
         "buzz_ws_read_seconds",
@@ -636,13 +654,17 @@ fn describe_ws_read_metrics() {
 /// Export every WebSocket read series at zero.
 fn initialize_ws_read_metric_series() {
     for kind in WS_READ_TYPES {
-        metrics::counter!("buzz_ws_reads_total", "type" => kind).increment(0);
+        for actor in ACTOR_TYPES {
+            metrics::counter!("buzz_ws_reads_total", "type" => kind, "actor_type" => actor)
+                .increment(0);
+        }
     }
 }
 
 /// Count one parsed WebSocket REQ, sync or COUNT frame, before admission.
-pub(crate) fn record_ws_read(kind: &'static str) {
-    metrics::counter!("buzz_ws_reads_total", "type" => kind).increment(1);
+/// `actor` is the socket's [`actor_type`].
+pub(crate) fn record_ws_read(kind: &'static str, actor: &'static str) {
+    metrics::counter!("buzz_ws_reads_total", "type" => kind, "actor_type" => actor).increment(1);
 }
 
 /// Record how one WebSocket read ended and how long it took. `outcome` is
@@ -789,6 +811,7 @@ impl EventMetricType {
 /// - `caller`: upstream service from Istio `x-envoy-downstream-service-cluster` header
 /// - `action`: matched route pattern (e.g. `/api/channels/{channel_id}`)
 /// - `event_type`: bounded event class on `/events` only; `unknown` before parsing
+/// - `actor_type`: [`actor_type`] on `/events`, `/query` and `/count` only
 pub async fn track_metrics(mut req: Request, next: Next) -> Response {
     // Use the route pattern (e.g. "/api/channels/{channel_id}"), NOT the raw URI.
     // Falling back to raw URI on 404s would create unbounded cardinality from scanners.
@@ -831,6 +854,11 @@ pub async fn track_metrics(mut req: Request, next: Next) -> Response {
     if let Some(event_type) = &event_type {
         req.extensions_mut().insert(event_type.clone());
     }
+    // The bridge notes its admission on the access slot the outer access-log
+    // layer installed. A request with no slot was never admitted.
+    let actor = ACTOR_TYPED_ROUTES
+        .contains(&action.as_str())
+        .then(|| req.extensions().get::<crate::access::AccessSlot>().cloned());
     let start = Instant::now();
     let response = next.run(req).await;
     let status = response.status().as_u16().to_string();
@@ -839,6 +867,10 @@ pub async fn track_metrics(mut req: Request, next: Next) -> Response {
     let mut labels = vec![("code", status), ("caller", caller), ("action", action)];
     if let Some(event_type) = event_type {
         labels.push(("event_type", event_type.label()));
+    }
+    if let Some(slot) = actor {
+        let actor = slot.map_or(actor_type(None), |slot| slot.actor_type());
+        labels.push(("actor_type", actor.to_owned()));
     }
     metrics::counter!("http_requests_total", &labels).increment(1);
     metrics::histogram!("http_request_latency_ms", &labels).record(latency_ms);

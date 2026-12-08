@@ -1420,11 +1420,15 @@ async fn handle_text_message(text: String, conn: Arc<ConnectionState>, state: Ar
         }
     };
 
-    match &msg {
-        ClientMessage::Req { .. } => crate::metrics::record_ws_read("req"),
-        ClientMessage::Count { .. } => crate::metrics::record_ws_read("count"),
-        ClientMessage::ArtifactSync { .. } => crate::metrics::record_ws_read("sync"),
-        _ => {}
+    let read = match &msg {
+        ClientMessage::Req { .. } => Some("req"),
+        ClientMessage::Count { .. } => Some("count"),
+        ClientMessage::ArtifactSync { .. } => Some("sync"),
+        _ => None,
+    };
+    if let Some(read) = read {
+        let actor = crate::metrics::actor_type(state.conn_manager.admitted_agent(conn.conn_id));
+        crate::metrics::record_ws_read(read, actor);
     }
 
     if let Err(reason) = enforce_ws_admission(&msg, &conn, &state).await {
@@ -3180,7 +3184,70 @@ pub(crate) mod tests {
         let scrape = handle.render();
         for kind in ["req", "count", "sync"] {
             assert!(
-                scrape.contains(&format!("buzz_ws_reads_total{{type=\"{kind}\"}} 1\n")),
+                scrape.contains(&format!(
+                    "buzz_ws_reads_total{{type=\"{kind}\",actor_type=\"unknown\"}} 1\n"
+                )),
+                "{scrape}"
+            );
+        }
+    }
+
+    /// A read's `actor_type` is the socket's admission: `agent` with an
+    /// admitted owner, `human` without one, `unknown` before AUTH succeeds.
+    /// Mutations: drop the `admitted` check or the owner check in
+    /// `admitted_agent`, or pass a fixed label → RED.
+    #[tokio::test(flavor = "current_thread")]
+    async fn ws_reads_are_counted_by_actor_type() {
+        let (recorder, handle) = crate::metrics::readiness_test_recorder();
+        let _recorder_guard = metrics::set_default_local_recorder(&recorder);
+        let state = crate::state::tests::test_state().await;
+        let permits = state.handler_semaphore.available_permits();
+        let _held = Arc::clone(&state.handler_semaphore)
+            .acquire_many_owned(permits as u32)
+            .await
+            .expect("hold every handler permit");
+        let register = |conn: &ConnectionState| {
+            state.conn_manager.register(
+                conn.conn_id,
+                conn.send_tx.clone(),
+                conn.ctrl_tx.clone(),
+                conn.terminal_ctrl_tx.clone(),
+                None,
+                conn.cancel.clone(),
+                conn.tenant.community(),
+                Arc::clone(&conn.backpressure_count),
+                Arc::clone(&conn.subscriptions),
+                conn.grace_limit,
+                conn.community_control.clone(),
+            );
+        };
+
+        // Registered but never admitted, as during AUTH.
+        let (pending, _pending_rx) = test_conn_with_auth(pending_state());
+        register(&pending);
+        let (human, _human_rx) = test_conn_with_auth(authenticated_state());
+        register(&human);
+        state.conn_manager.mark_admitted(human.conn_id);
+        let (agent, _agent_rx) = test_conn_with_auth(authenticated_state());
+        register(&agent);
+        state
+            .conn_manager
+            .set_admitted_owner(agent.conn_id, Keys::generate().public_key().to_bytes());
+        state.conn_manager.mark_admitted(agent.conn_id);
+
+        let req = serde_json::json!(["REQ", "r", {"kinds": [1]}]).to_string();
+        for (conn, frames) in [(&pending, 1), (&human, 2), (&agent, 3)] {
+            for _ in 0..frames {
+                handle_text_message(req.clone(), Arc::clone(conn), Arc::clone(&state)).await;
+            }
+        }
+
+        let scrape = handle.render();
+        for (actor, count) in [("unknown", 1), ("human", 2), ("agent", 3)] {
+            assert!(
+                scrape.contains(&format!(
+                    "buzz_ws_reads_total{{type=\"req\",actor_type=\"{actor}\"}} {count}\n"
+                )),
                 "{scrape}"
             );
         }

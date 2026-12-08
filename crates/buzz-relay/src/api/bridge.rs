@@ -244,15 +244,18 @@ impl ProvenCaller {
         Ok(admitted)
     }
 
-    /// [`Self::admit`] for the relay membership and ban check.
-    pub(crate) fn admit_member<T>(
+    /// [`Self::admit`] for the relay membership and ban check. An admitted
+    /// caller that proved an agent owner is noted as an agent.
+    pub(crate) fn admit_member(
         &mut self,
-        membership: Result<T, super::relay_members::MembershipRefusal>,
-    ) -> Result<T, super::relay_members::MembershipRefusal> {
-        self.admit(
+        membership: Result<Option<nostr::PublicKey>, super::relay_members::MembershipRefusal>,
+    ) -> Result<Option<nostr::PublicKey>, super::relay_members::MembershipRefusal> {
+        let owner = self.admit(
             membership,
             super::relay_members::MembershipRefusal::auth_result,
-        )
+        )?;
+        self.slot.admitted_agent(owner.is_some());
+        Ok(owner)
     }
 }
 
@@ -6963,6 +6966,62 @@ pub(crate) mod postgres_tests {
                 assert_eq!(line["limit"], 1, "{line}");
                 assert_eq!(line["filters"], 1, "{line}");
                 assert!(!raw.contains(marker), "custom tag value logged: {raw}");
+            }
+        }
+    }
+
+    /// Bridge reads carry the caller's `actor_type` on the HTTP request
+    /// metrics: `agent` for a signed request with a valid NIP-OA tag, `human`
+    /// for one without, `unknown` for a request refused before admission.
+    /// Mutations: drop `admitted_agent` from `ProvenCaller::admit_member`,
+    /// return the delegation-only owner from the membership gate, or drop the
+    /// label in `track_metrics` → RED.
+    #[tokio::test(flavor = "current_thread")]
+    #[ignore = "requires Postgres"]
+    async fn bridge_reads_are_counted_by_actor_type() {
+        let state = nip_fi_off_test_state().await.expect("local Postgres");
+        let host = with_community(&state).await;
+        let (owner, agent, human) = (Keys::generate(), Keys::generate(), Keys::generate());
+        let tag = buzz_sdk::nip_oa::compute_auth_tag(&owner, &agent.public_key(), "")
+            .expect("sign NIP-OA credential");
+        let (recorder, handle) = crate::metrics::readiness_test_recorder();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+
+        for route in ["/query", "/count"] {
+            let url = format!("https://{host}{route}");
+            let mut tagged = make_nip98_headers(&agent, &url, "POST", QUERY_BODY);
+            tagged.insert("x-auth-tag", tag.parse().expect("header value"));
+            let cases = [
+                (tagged, StatusCode::OK),
+                (
+                    make_nip98_headers(&human, &url, "POST", QUERY_BODY),
+                    StatusCode::OK,
+                ),
+                (HeaderMap::new(), StatusCode::UNAUTHORIZED),
+            ];
+            for (headers, status) in cases {
+                assert_eq!(
+                    oneshot_request(state.clone(), "POST", route, &host, headers, QUERY_BODY)
+                        .await,
+                    status,
+                    "{route}"
+                );
+            }
+        }
+
+        let exported = handle.render();
+        for route in ["/query", "/count"] {
+            for (actor, status) in [("agent", 200), ("human", 200), ("unknown", 401)] {
+                for metric in ["http_requests_total{", "http_request_latency_ms_count{"] {
+                    assert!(
+                        exported.lines().any(|line| line.starts_with(metric)
+                            && line.contains(&format!("action=\"{route}\""))
+                            && line.contains(&format!("code=\"{status}\""))
+                            && line.contains(&format!("actor_type=\"{actor}\""))
+                            && line.ends_with(" 1")),
+                        "{route} {actor}: {exported}"
+                    );
+                }
             }
         }
     }
