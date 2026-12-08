@@ -279,11 +279,13 @@ secret scan, and commit attribution (`introducers`). A fact the `Input` has
 no field for cannot change the verdict. A fact it carries wrongly is not
 caught by the proof. `KeyFacts::who` holds one `Owner`, so the input
 describes at most one level of ownership. The TLA+ model's `TypeOK` makes
-the same assumption (every owner is a person), so the adapter has to give it
-the controlling person.
-<!-- INTEGRATION (lane I): once the adapter resolves the controller, say so:
-the adapter supplies the controlling person, bounded to 16 edges, and refuses
-a longer or cyclic chain before decide. Match Wren's wording. -->
+the same assumption (every owner is a person). The adapter meets it: before
+`decide`, the relay resolves the pusher's controlling person through at most
+16 ownership edges and refuses a cycle or a longer chain, so Verus takes the
+resolved principal as input. Review attribution and new receipts use that
+controller; the agent's grant and channel role still come from its immediate
+owner. Historical attribution follows both the actor and the stored `for`
+through current ownership, and stops on a cycle.
 
 **The refinement is bounded.** TLC checks that the row protocol refines
 `GitGovernance.tla` and `GitRefDB.tla` (`MCGitGovernanceLand.tla`) for one
@@ -340,10 +342,11 @@ documented as unsupported:
   ([Check scope](#check-scope)). Target-sensitive checks are unsupported.
 - Imported history and history from before the upgrade have no receipts, so
   their committers are not excluded from review
-  ([Receipts](#receipts)). A push that creates a ref and whose commit walk
-  passes `MAX_BROUGHT` is refused before the land; git reports each ref as
-  rejected with a reason naming the limit. A push that only
-  updates existing refs and passes it attributes every earlier introducer of
-  the repository.
+  ([Receipts](#receipts)). A push that creates any ref and brings more than
+  `MAX_BROUGHT` (10,000) commit entries is refused before the land: git
+  reports each changed ref as rejected with a reason naming the limit, or,
+  for a client that asked for no status report, the relay answers 403 with
+  the reasons. A push that only updates existing refs and passes it
+  attributes every earlier introducer of the repository.
 - Code-owner and reviewer-group requirements have no input yet. The adapter
   maps them to `Unknown`, which denies.
