@@ -13,10 +13,18 @@ const MAX_BROUGHT: usize = 4;
 #[cfg(not(test))]
 const MAX_BROUGHT: usize = 10_000;
 
+#[derive(Debug, thiserror::Error)]
+pub(super) enum Error {
+    #[error("new-ref push exceeds MAX_BROUGHT ({MAX_BROUGHT} commit entries per push)")]
+    NewRefLimit,
+    #[error(transparent)]
+    Io(#[from] io::Error),
+}
+
 pub(super) async fn read(
     repo: &Path,
     updates: &[RefUpdate],
-) -> io::Result<Option<Vec<Vec<String>>>> {
+) -> Result<Option<Vec<Vec<String>>>, Error> {
     tokio::time::timeout(Duration::from_secs(300), async {
         let mut remaining = MAX_BROUGHT;
         let mut result = Vec::with_capacity(updates.len());
@@ -38,11 +46,14 @@ pub(super) async fn read(
             super::transport::harden_git_env(&mut git);
             let out = git.output().await?;
             if !out.status.success() {
-                return Err(io::Error::other("git rev-list failed"));
+                return Err(io::Error::other("git rev-list failed").into());
             }
             let listed = String::from_utf8(out.stdout).map_err(io::Error::other)?;
             let commits: Vec<_> = listed.lines().map(str::to_owned).collect();
             let Some(left) = remaining.checked_sub(commits.len()) else {
+                if updates.iter().any(|u| u.old_oid == ZERO_OID) {
+                    return Err(Error::NewRefLimit);
+                }
                 return Ok(None);
             };
             remaining = left;

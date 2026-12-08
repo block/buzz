@@ -5542,7 +5542,20 @@ mod external_infra {
         for _ in 0..5 {
             tip = commit(push.path().into(), tip, "large promotion").await;
         }
-        git(push.path(), &["update-ref", "refs/heads/large", &tip]).await;
+        let create = buzz_core::git_perms::RefUpdate {
+            ref_name: "refs/heads/large".into(),
+            kind: buzz_core::git_perms::UpdateKind::Create,
+            old_oid: "0".repeat(40),
+            new_oid: tip.clone(),
+        };
+        let err = super::super::super::introducers::read(push.path(), &[create])
+            .await
+            .expect_err("over-budget new ref must be refused before land");
+        assert_eq!(
+            err.to_string(),
+            "new-ref push exceeds MAX_BROUGHT (4 commit entries per push)"
+        );
+        git(push.path(), &["update-ref", "refs/heads/feat", &tip]).await;
         assert_eq!(
             f.land_push_as(&reviewer, &push, &parent).await,
             Verdict::Landed

@@ -2455,6 +2455,9 @@ async fn finalize_push_inner(
     // transaction that commits the change, under the authority in force now.
     let brought = match super::introducers::read(ctx.repo_handle.path(), &updates).await {
         Ok(brought) => brought,
+        Err(e @ super::introducers::Error::NewRefLimit) => {
+            return (StatusCode::UNPROCESSABLE_ENTITY, e.to_string()).into_response();
+        }
         Err(e) => {
             warn!(error = %e, "could not attribute push");
             return (
