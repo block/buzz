@@ -599,3 +599,34 @@ fn counted_is_what_the_gate_credited() {
         "a superseded pass is not relied on"
     );
 }
+
+#[test]
+fn unrelated_floor_rule_preserves_relaxed_review() {
+    let mut c = Case::new(policy(
+        vec![rule(&[MAIN], vec![Requirement::NoForce])],
+        vec![rule(
+            &[MAIN],
+            vec![review(1), Requirement::FreshTarget { required: false }],
+        )],
+    ));
+    let mut a = approve(1, ALICE);
+    a.evidence.base = "cccccccccccccccccccccccccccccccccccccccc".into();
+    c.rows = vec![a];
+    assert!(c.lands());
+}
+
+#[test]
+fn receipt_credits_each_required_reviewer_once() {
+    let mut c = Case::new(policy(vec![], vec![]));
+    c.rows = vec![approve(1, ALICE)];
+    assert!(c.decide().counted[MAIN].evidence.is_empty());
+
+    c.policy.rules.value.push(rule(
+        &[MAIN],
+        vec![review(1), Requirement::FreshTarget { required: false }],
+    ));
+    let mut second = approve(2, ALICE);
+    second.evidence.base = "cccccccccccccccccccccccccccccccccccccccc".into();
+    c.rows.push(second);
+    assert_eq!(c.decide().counted[MAIN].evidence.len(), 1);
+}

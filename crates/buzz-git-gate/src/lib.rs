@@ -158,10 +158,14 @@ pub open spec fn floor_governs(i: Input, c: Cmd, x: Rule) -> bool {
     x.git_ref == c.git_ref && match x.scope { Scope::All => true, Scope::Label(l) => has_label(i, l) }
 }
 
-pub open spec fn fresh_target(i: Input, c: Cmd) -> bool {
-    (exists|j: int| 0 <= j < i.floor.len() && floor_governs(i, c, i.floor[j]) && i.floor[j].req == Req::FreshTarget)
+pub open spec fn has_requirement(i: Input, c: Cmd, req: Req) -> bool {
+    (exists|j: int| 0 <= j < i.floor.len() && floor_governs(i, c, i.floor[j]) && i.floor[j].req == req)
     || (exists|j: int| 0 <= j < i.repo_rules.len() && i.repo_rules[j].git_ref == c.git_ref
-           && i.repo_rules[j].req == Req::FreshTarget)
+           && i.repo_rules[j].req == req)
+}
+
+pub open spec fn fresh_target(i: Input, c: Cmd) -> bool {
+    has_requirement(i, c, Req::FreshTarget)
 }
 
 pub open spec fn work_of(i: Input, c: Cmd, h: u64) -> bool {
@@ -327,35 +331,41 @@ fn floor_on(i: &Input, c: &Cmd, x: Rule) -> (out: bool)
     x.git_ref == c.git_ref && match x.scope { Scope::All => true, Scope::Label(l) => contains(&i.labels, l) }
 }
 
-fn is_fresh(x: Rule) -> (out: bool)
-    ensures out == (x.req == Req::FreshTarget),
-{
-    matches!(x.req, Req::FreshTarget)
-}
-
-fn wants_fresh(i: &Input, c: &Cmd) -> (out: bool)
-    ensures out == fresh_target(*i, *c),
+fn has_rule(i: &Input, c: &Cmd, req: Req) -> (out: bool)
+    ensures out == has_requirement(*i, *c, req),
 {
     let mut j: usize = 0;
     while j < i.floor.len()
         invariant j <= i.floor.len(),
-            forall|k: int| 0 <= k < j ==> !(floor_governs(*i, *c, i.floor[k]) && i.floor[k].req == Req::FreshTarget),
+            forall|k: int| 0 <= k < j ==> !(floor_governs(*i, *c, i.floor[k]) && i.floor[k].req == req),
         decreases i.floor.len() - j,
     {
-        if floor_on(i, c, i.floor[j]) && is_fresh(i.floor[j]) { return true; }
+        if floor_on(i, c, i.floor[j]) && i.floor[j].req == req { return true; }
         j += 1;
     }
     let mut j: usize = 0;
     while j < i.repo_rules.len()
         invariant j <= i.repo_rules.len(),
-            forall|k: int| 0 <= k < i.floor.len() ==> !(floor_governs(*i, *c, i.floor[k]) && i.floor[k].req == Req::FreshTarget),
-            forall|k: int| 0 <= k < j ==> !(i.repo_rules[k].git_ref == c.git_ref && i.repo_rules[k].req == Req::FreshTarget),
+            forall|k: int| 0 <= k < i.floor.len() ==> !(floor_governs(*i, *c, i.floor[k]) && i.floor[k].req == req),
+            forall|k: int| 0 <= k < j ==> !(i.repo_rules[k].git_ref == c.git_ref && i.repo_rules[k].req == req),
         decreases i.repo_rules.len() - j,
     {
-        if i.repo_rules[j].git_ref == c.git_ref && is_fresh(i.repo_rules[j]) { return true; }
+        if i.repo_rules[j].git_ref == c.git_ref && i.repo_rules[j].req == req { return true; }
         j += 1;
     }
     false
+}
+
+fn wants_fresh(i: &Input, c: &Cmd) -> (out: bool)
+    ensures out == fresh_target(*i, *c),
+{
+    has_rule(i, c, Req::FreshTarget)
+}
+
+pub fn requires_review(i: &Input, c: &Cmd) -> (out: bool)
+    ensures out == has_requirement(*i, *c, Req::Review),
+{
+    has_rule(i, c, Req::Review)
 }
 
 /// Whether approval a fills a human slot for this change.

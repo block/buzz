@@ -583,10 +583,18 @@ fn expand(
         .filter_map(|p| RefPattern::parse(p).ok())
         .collect();
     // Approvals are strict about the target tip unless this rule says not.
-    let relaxed = rule
+    let freshness = rule
         .require
         .iter()
-        .any(|r| matches!(r, Requirement::FreshTarget { required: false }));
+        .find_map(|r| match r {
+            Requirement::FreshTarget { required } => Some(*required),
+            _ => None,
+        })
+        .unwrap_or_else(|| {
+            rule.require
+                .iter()
+                .any(|r| matches!(r, Requirement::Review { .. }))
+        });
     let mut out = Vec::new();
     for u in updates {
         // A pattern that no longer parses governs every ref: deny, not skip.
@@ -603,7 +611,7 @@ fn expand(
                 out.push(mk(gate::Req::Unknown, 0, 0));
                 continue;
             }
-            if !relaxed {
+            if freshness {
                 out.push(mk(gate::Req::FreshTarget, 0, 0));
             }
             for req in &rule.require {
@@ -641,10 +649,16 @@ fn counted(
 ) -> BTreeMap<String, Counted> {
     let mut out = BTreeMap::new();
     for (u, c) in updates.iter().zip(&input.cmds) {
+        let needs_review = gate::requires_review(input, c);
+        let mut reviewers = BTreeSet::new();
         let evidence = approval_seqs
             .iter()
             .enumerate()
-            .filter(|&(j, _)| gate::credits_approval(input, c, j))
+            .filter(|&(j, _)| {
+                needs_review
+                    && gate::credits_approval(input, c, j)
+                    && reviewers.insert(input.approvals[j].by.key)
+            })
             .map(|(_, seq)| seq.to_string())
             .collect();
         let checks = (0..input.posts.len())
