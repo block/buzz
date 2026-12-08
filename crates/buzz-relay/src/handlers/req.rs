@@ -1112,12 +1112,14 @@ async fn handle_search_req(
 
             if !hit_keys.is_empty() {
                 let events = match state
-                    .db
-                    .get_search_events_for_reader(
+                    .search
+                    .hydrate_hits(
+                        &state.db,
                         buzz_db::Scope::Community(tenant.community()),
                         "req_search_hydrate",
                         &hit_keys,
                         git_reader.clone(),
+                        &search_result,
                     )
                     .await
                 {

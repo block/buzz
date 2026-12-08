@@ -3023,6 +3023,232 @@ mod external_infra {
         );
     }
 
+    #[tokio::test]
+    #[ignore = "requires isolated Postgres, Redis and MinIO"]
+    async fn ungoverned_fetches_do_not_wait_for_repository_row_lock() {
+        use crate::api::git::reads::{decide, Decision, Door};
+        use std::time::{Duration, Instant};
+
+        let f = Fixture::new().await;
+        let community = f.tenant.community();
+        let repo = crate::api::git::land::coordinate(&f.owner.public_key().to_hex(), &f.repo);
+        assert_eq!(
+            f.state
+                .db
+                .git_repo_channel(community, &repo, Some(f.channel))
+                .await
+                .unwrap(),
+            Some(f.channel)
+        );
+        let picked = f.snapshot().await.digest;
+        let reader = f.member.public_key().to_bytes();
+        let read = || {
+            decide(
+                &f.state.db,
+                community,
+                &repo,
+                &reader,
+                true,
+                Door::Fetch,
+                Some(&picked),
+            )
+        };
+        assert_eq!(read().await.unwrap(), Decision::Shown);
+
+        // Compare eight clients against the same community. During the
+        // concurrent land, a moved read picks the new committed digest.
+        let sample = async || {
+            let start = Instant::now();
+            let read_current = async || {
+                let mut digest = picked.clone();
+                for _ in 0..3 {
+                    match decide(
+                        &f.state.db,
+                        community,
+                        &repo,
+                        &reader,
+                        true,
+                        Door::Fetch,
+                        Some(&digest),
+                    )
+                    .await
+                    .unwrap()
+                    {
+                        Decision::Shown => return,
+                        Decision::Refused => panic!("reader lost access during the sample"),
+                        Decision::Moved => {
+                            digest = f
+                                .state
+                                .db
+                                .git_repo_manifest(community, &repo)
+                                .await
+                                .unwrap()
+                                .unwrap();
+                        }
+                    }
+                }
+                panic!("manifest changed more than once during the sample");
+            };
+            for _ in 0..8 {
+                futures::future::join_all((0..8).map(|_| read_current())).await;
+            }
+            start.elapsed()
+        };
+        let ungoverned = sample().await;
+        eprintln!(
+            "{} 64 fetch decisions, one community, ungoverned: {ungoverned:?}",
+            chrono::Utc::now()
+        );
+
+        let mut writer = f.pool.begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM git_repo_names WHERE community_id=$1 AND repo_id=$2 FOR UPDATE")
+            .bind(community.as_uuid())
+            .bind(&repo.name)
+            .fetch_one(&mut *writer)
+            .await
+            .unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(2), read()).await;
+        writer.rollback().await.unwrap();
+        assert!(f.reads(&f.member).await.is_empty());
+        f.floor().await;
+        let governed = sample().await;
+        eprintln!(
+            "{} 64 fetch decisions, one community, governed: {governed:?}",
+            chrono::Utc::now()
+        );
+        assert_eq!(f.reads(&f.member).await.len(), 64);
+
+        let (land_ready, release_land) = crate::nip_fi_test_hooks::git_swap_hook::arm(community);
+        let load = async {
+            tokio::time::timeout(Duration::from_secs(30), land_ready)
+                .await
+                .expect("land reached the swap")
+                .unwrap();
+            let readers = sample();
+            tokio::pin!(readers);
+            // Start the first wave while the land is inside its transaction.
+            assert!(futures::poll!(readers.as_mut()).is_pending());
+            release_land.notify_one();
+            readers.await
+        };
+        let (overlap, ()) = tokio::join!(load, land_branch(&f, "read-load"));
+        eprintln!(
+            "{} 64 fetch decisions, one community, governed with a concurrent land: {overlap:?}",
+            chrono::Utc::now()
+        );
+        assert_eq!(f.reads(&f.member).await.len(), 128);
+        assert_eq!(
+            result.expect("read waited for the repository row").unwrap(),
+            Decision::Shown
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated Postgres, Redis and MinIO"]
+    async fn search_hydration_checks_canonical_git_kind() {
+        let f = Fixture::new().await;
+        let community = f.tenant.community();
+        let scope = Scope::Community(community);
+        let repo = crate::api::git::land::coordinate(&f.owner.public_key().to_hex(), &f.repo);
+        assert_eq!(
+            f.state
+                .db
+                .git_repo_channel(community, &repo, Some(f.channel))
+                .await
+                .unwrap(),
+            Some(f.channel)
+        );
+        sqlx::query("UPDATE channels SET visibility='private' WHERE community_id=$1 AND id=$2")
+            .bind(community.as_uuid())
+            .bind(f.channel)
+            .execute(&f.pool)
+            .await
+            .unwrap();
+        let announcement = f
+            .state
+            .db
+            .query_events(
+                scope.clone(),
+                &buzz_db::EventQuery {
+                    d_tag: Some(f.repo.clone()),
+                    kinds: Some(vec![30617]),
+                    ..buzz_db::EventQuery::for_community(community)
+                },
+            )
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        let id = announcement.event.id.to_bytes();
+        let timestamp = announcement.event.created_at.as_secs() as i64;
+        let hits = [(id, timestamp)];
+        let hint = buzz_search::SearchResult {
+            hits: vec![buzz_search::SearchHit {
+                event_id: id,
+                kind: 9,
+                pubkey: announcement.event.pubkey.to_bytes(),
+                channel_id: announcement.channel_id,
+                created_at: timestamp,
+                rank: 1.0,
+            }],
+            page: 1,
+        };
+        assert!(!hint.includes_git_metadata());
+        let reader = buzz_db::git_visibility::Reader {
+            pubkey: f.member.public_key().to_bytes(),
+            channel_ids: None,
+            relay: f.state.relay_keypair.public_key().to_bytes(),
+        };
+        let hydrate = || {
+            f.state.search.hydrate_hits(
+                &f.state.db,
+                scope.clone(),
+                "test_canonical_search_hydrate",
+                &hits,
+                Some(reader.clone()),
+                &hint,
+            )
+        };
+        let repo_is_hidden = |events: &[buzz_core::StoredEvent]| {
+            events.iter().all(|event| event.event.id.to_bytes() != id)
+        };
+        assert!(!repo_is_hidden(&hydrate().await.unwrap()), "member control");
+
+        f.state
+            .db
+            .remove_member(
+                Scope::Channel(community, f.channel),
+                f.member.public_key().as_bytes(),
+                f.owner.public_key().as_bytes(),
+            )
+            .await
+            .unwrap();
+        // A hint-only routing decision leaves the canonical candidate for
+        // authorization. Check that this control fails the same predicate.
+        let candidates = f
+            .state
+            .db
+            .get_events_by_ids_at_routed(scope.clone(), "test_canonical_search_hydrate", &hits)
+            .await
+            .unwrap();
+        assert!(!repo_is_hidden(&candidates), "ordinary candidate control");
+        assert!(repo_is_hidden(&hydrate().await.unwrap()));
+        assert!(repo_is_hidden(
+            &f.state
+                .search
+                .hydrate_hits(
+                    &f.state.db,
+                    scope,
+                    "test_canonical_search_hydrate",
+                    &hits,
+                    None,
+                    &hint,
+                )
+                .await
+                .unwrap()
+        ));
+    }
+
     /// A read found ungoverned serves only what it picked before that
     /// decision. Each door is parked after it, while a floor goes up and a
     /// governed push lands a new commit on a new branch; resumed, it shows

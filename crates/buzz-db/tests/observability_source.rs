@@ -2300,13 +2300,13 @@ fn every_search_hydrator_preserves_the_exact_hit_timestamp() {
             include_str!("../../buzz-relay/src/handlers/req.rs"),
             "handle_search_req",
             "req_search_hydrate",
-            "get_search_events_for_reader",
+            "hydrate_hits",
         ),
         (
             include_str!("../../buzz-relay/src/api/bridge.rs"),
             "handle_bridge_search",
             "bridge_search_hydrate",
-            "get_search_events_for_reader",
+            "hydrate_hits",
         ),
         (
             include_str!("../../buzz-relay/src/api/profiles.rs"),
@@ -2319,9 +2319,12 @@ fn every_search_hydrator_preserves_the_exact_hit_timestamp() {
         assert!(
             ["", "buzz_db::"]
                 .into_iter()
-                .any(|scope| handler.contains(&format!(
-                    ".{method}({scope}Scope::Community(tenant.community()),\"{path}\",&hit_keys,"
-                ))),
+                .any(|scope| {
+                    let db = if method == "hydrate_hits" { "&state.db," } else { "" };
+                    handler.contains(&format!(
+                        ".{method}({db}{scope}Scope::Community(tenant.community()),\"{path}\",&hit_keys,"
+                    ))
+                }),
             "{path}: pass the paired hit keys to scoped hydration"
         );
         let hit_keys = handler
@@ -2337,12 +2340,22 @@ fn every_search_hydrator_preserves_the_exact_hit_timestamp() {
         );
     }
 
-    let hydration = include_str!("../src/store/event_hydration.rs");
-    let reader = compact_function(hydration, "get_search_events_for_reader");
+    let service = compact_function(include_str!("../../buzz-search/src/lib.rs"), "hydrate_hits");
     assert!(
-        reader.contains("returnself.get_events_by_ids_at_routed(scope,path,hits).await;"),
-        "ordinary search hydration must forward the original hit pairs"
+        service.contains("db.get_events_by_ids_at_routed(scope.clone(),path,hits).await")
+            && service.contains("self.store.hydrate_git_visible(scope,hits,reader).await"),
+        "both search hydration paths must forward the original hit pairs"
     );
+    let search_store = compact_function(
+        include_str!("../src/store/search.rs"),
+        "hydrate_git_visible",
+    );
+    assert!(
+        search_store.contains("hydrate_git_visible(self.primary_pool(),role,community,hits,reader"),
+        "Git hydration must use the dedicated search pool"
+    );
+    let hydration = include_str!("../src/store/event_hydration.rs");
+    let reader = compact_function(hydration, "hydrate_git_visible");
     assert!(
         reader.contains("letkeys=validate(hits)?;")
             && reader.contains("lookup_on(&mutconn,community,&keys,Some(reader)).await"),

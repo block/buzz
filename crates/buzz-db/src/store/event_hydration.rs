@@ -141,30 +141,34 @@ impl Db {
         .await?;
         lookup_on(&mut conn, community, &keys, None).await
     }
+}
 
-    /// Hydrate search candidates and recheck any Git metadata on the writer.
-    pub async fn get_search_events_for_reader(
-        &self,
-        scope: Scope,
-        path: &'static str,
-        hits: &[([u8; 32], i64)],
-        reader: Option<crate::git_visibility::Reader>,
-    ) -> Result<Vec<StoredEvent>> {
-        let Some(reader) = reader else {
-            return self.get_events_by_ids_at_routed(scope, path, hits).await;
-        };
-        let community = scope.community_key()?;
-        let keys = validate(hits)?;
-        if keys.is_empty() {
-            return Ok(Vec::new());
-        }
-        let mut conn = crate::observability::acquire_writer(
-            &self.pool,
-            crate::observability::WriterOperation::SubscriptionHistory,
-        )
-        .await?;
-        lookup_on(&mut conn, community, &keys, Some(reader)).await
+pub(crate) async fn hydrate_git_visible(
+    pool: &sqlx::PgPool,
+    role: crate::DbPoolRole,
+    community: CommunityId,
+    hits: &[([u8; 32], i64)],
+    reader: crate::git_visibility::Reader,
+) -> Result<Vec<StoredEvent>> {
+    let keys = validate(hits)?;
+    if keys.is_empty() {
+        return Ok(Vec::new());
     }
+    let start = std::time::Instant::now();
+    let connection = pool.acquire().await;
+    let outcome = match &connection {
+        Ok(_) => "ok",
+        Err(sqlx::Error::PoolTimedOut) => "timeout",
+        Err(_) => "error",
+    };
+    metrics::histogram!(
+        "buzz_search_hydration_pool_acquire_seconds",
+        "pool_role" => role.as_str(),
+        "outcome" => outcome,
+    )
+    .record(start.elapsed().as_secs_f64());
+    let mut conn = connection?;
+    lookup_on(&mut conn, community, &keys, Some(reader)).await
 }
 
 #[cfg(test)]

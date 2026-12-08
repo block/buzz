@@ -9,7 +9,8 @@
 //! ungoverned was ungoverned when the door picked its state. A governed
 //! read whose record cannot be written is not served.
 //!
-//! The decision is one step ([`decide_in`]), in one transaction under the
+//! A pinned, ungoverned read is decided in a read-only primary snapshot.
+//! For a governed read, the decision is one step ([`decide_in`]) under the
 //! locks a land holds (`git_land::hold`) and a share of the repository row
 //! (`git_land::hold_manifest`): what the door picked is still committed,
 //! the reader may still read it, and the read is recorded with the manifest
@@ -57,6 +58,34 @@ pub(crate) async fn decide(
 ) -> Result<Decision, AuditError> {
     #[cfg(test)]
     crate::nip_fi_test_hooks::after_git_read_picked(community).await;
+    if let Some(snapshot) = db
+        .git_ungoverned_read_snapshot(community, repo, reader)
+        .await?
+    {
+        if manifest.is_some()
+            && snapshot.manifest.is_some()
+            && snapshot.manifest.as_deref() != manifest
+        {
+            return Ok(Decision::Moved);
+        }
+        let facts = snapshot.facts;
+        let allowed = facts.git_admitted(open && !snapshot.members_only)
+            && super::authority::credit(
+                facts.key.channel_role.as_deref(),
+                facts
+                    .owner
+                    .as_ref()
+                    .map(|(_, owner)| owner.channel_role.as_deref()),
+                snapshot.grant.map(super::authority::grant_role),
+            )
+            .is_some();
+        if !allowed {
+            return Ok(Decision::Refused);
+        }
+        #[cfg(test)]
+        crate::nip_fi_test_hooks::after_git_read_decided(community).await;
+        return Ok(Decision::Shown);
+    }
     let mut tx = db
         .begin_event_write_transaction(buzz_db::WriteScope::Community(community))
         .await?;

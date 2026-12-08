@@ -147,6 +147,17 @@ pub async fn live(
 ) -> Result<Vec<Grant>> {
     let cap = cap_param(lifetime_cap(tx).await?)?;
     let community = tx.community();
+    live_on(tx.conn(), community, repo, agent, owner, cap).await
+}
+
+pub(crate) async fn live_on(
+    conn: &mut sqlx::PgConnection,
+    community: buzz_core::CommunityId,
+    repo: &RepoCoordinate,
+    agent: &[u8],
+    owner: &[u8],
+    cap: Option<i64>,
+) -> Result<Vec<Grant>> {
     // scope-lint: manual: binds community_id = $1; live!() adds only row tests
     let rows = sqlx::query(concat!(
         "SELECT level, expires_at FROM git_grants \
@@ -160,7 +171,7 @@ pub async fn live(
     .bind(owner)
     .bind(&repo.owner)
     .bind(&repo.name)
-    .fetch_all(tx.conn())
+    .fetch_all(conn)
     .await?;
     rows.into_iter()
         .map(|row| {

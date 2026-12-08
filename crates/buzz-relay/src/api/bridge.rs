@@ -3043,12 +3043,14 @@ async fn handle_bridge_search(
         }
 
         let stored_events = state
-            .db
-            .get_search_events_for_reader(
+            .search
+            .hydrate_hits(
+                &state.db,
                 Scope::Community(tenant.community()),
                 "bridge_search_hydrate",
                 &hit_keys,
                 git_reader,
+                &search_result,
             )
             .await
             .map_err(|e| db_read_error("search fetch error", &e))?;

@@ -159,6 +159,39 @@ impl SearchService {
         self.search_inner(query, reader).await
     }
 
+    /// Hydrate event hits on their serving path, with a fresh Git visibility
+    /// check on the dedicated primary search pool when applicable.
+    pub async fn hydrate_hits(
+        &self,
+        db: &buzz_db::Db,
+        scope: buzz_db::Scope,
+        path: &'static str,
+        hits: &[([u8; 32], i64)],
+        reader: Option<buzz_db::git_visibility::Reader>,
+        search_result: &SearchResult,
+    ) -> buzz_db::Result<Vec<buzz_core::StoredEvent>> {
+        if search_result.includes_git_metadata() {
+            if let Some(reader) = reader {
+                return self.store.hydrate_git_visible(scope, hits, reader).await;
+            }
+        }
+        let mut events = db
+            .get_events_by_ids_at_routed(scope.clone(), path, hits)
+            .await?;
+        // Hit metadata is an optimization hint. Only the canonical event can
+        // establish that this page has no Git results to authorize.
+        let is_git_metadata = |event: &buzz_core::StoredEvent| {
+            buzz_db::git_visibility::KINDS.contains(&i32::from(event.event.kind.as_u16()))
+        };
+        if events.iter().any(is_git_metadata) {
+            if let Some(reader) = reader {
+                return self.store.hydrate_git_visible(scope, hits, reader).await;
+            }
+            events.retain(|event| !is_git_metadata(event));
+        }
+        Ok(events)
+    }
+
     async fn search_inner(
         &self,
         query: &SearchQuery,

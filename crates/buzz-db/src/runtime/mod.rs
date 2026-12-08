@@ -778,6 +778,9 @@ pub struct DbConfig {
     /// Maximum connections in the read-replica pool (env
     /// `BUZZ_DB_READ_POOL_SIZE`). `None` inherits [`Self::max_connections`].
     pub read_max_connections: Option<u32>,
+    /// Maximum connections in the dedicated primary search pool when a
+    /// replica is configured. The relay reads BUZZ_DB_PRIMARY_SEARCH_POOL_SIZE.
+    pub primary_search_max_connections: u32,
     /// Minimum number of idle connections to maintain.
     pub min_connections: u32,
     /// Warm floor of the read-replica pool (env `BUZZ_DB_READ_POOL_MIN`).
@@ -852,6 +855,7 @@ impl Default for DbConfig {
             read_database_url: None,
             max_connections: 20,
             read_max_connections: None,
+            primary_search_max_connections: 2,
             min_connections: 2,
             read_min_connections: None,
             acquire_timeout_secs: 3,

@@ -181,21 +181,24 @@ pub async fn repo_channel(tx: &mut CommunityTx, repo: &RepoCoordinate) -> Result
 /// its own. Reads of a governed repository are recorded.
 pub async fn governed(tx: &mut CommunityTx, repo: &RepoCoordinate) -> Result<bool> {
     let community = tx.community();
-    let documents = [
-        DocumentId::Floor,
-        DocumentId::Rules(repo.clone()),
-        DocumentId::Labels(repo.clone()),
-        DocumentId::Bind(repo.clone()),
-    ]
-    .map(|d| d.to_string());
     Ok(sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM audit_log WHERE community_id=$1 \
          AND action='governance_changed' AND detail->>'document'=ANY($2))",
     )
     .bind(community.as_uuid())
-    .bind(&documents[..])
+    .bind(&governing_documents(repo)[..])
     .fetch_one(tx.conn())
     .await?)
+}
+
+pub(crate) fn governing_documents(repo: &RepoCoordinate) -> [String; 4] {
+    [
+        DocumentId::Floor,
+        DocumentId::Rules(repo.clone()),
+        DocumentId::Labels(repo.clone()),
+        DocumentId::Bind(repo.clone()),
+    ]
+    .map(|d| d.to_string())
 }
 
 /// Unbanned. Archiving is a visibility hint, not a ban (NIP-IA), so it

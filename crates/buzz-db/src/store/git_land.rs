@@ -23,7 +23,7 @@
 //! The repository's `git_repo_names.manifest` is the committed state; the
 //! object-store pointer is a cache written after commit.
 use crate::{CommunityTx, Db, Result};
-use buzz_core::governance::RepoCoordinate;
+use buzz_core::governance::{GrantAction, RepoCoordinate};
 use buzz_core::CommunityId;
 use buzz_datastore_tracing::datastore_span;
 use chrono::{DateTime, Utc};
@@ -298,7 +298,8 @@ pub async fn rebind(tx: &mut CommunityTx, repo: &RepoCoordinate, channel: Uuid) 
 /// is read: an owner's own owner is never locked. The owner link itself
 /// cannot move under the land, which holds admission.
 pub async fn key_facts(tx: &mut CommunityTx, channel: Uuid, key: &[u8]) -> Result<KeyFacts> {
-    load_key_facts(tx, channel, key, true).await
+    let community = tx.community();
+    load_key_facts(tx.conn(), community, channel, key, true).await
 }
 
 /// Read-door snapshot of key and owner facts, without roster row locks.
@@ -308,45 +309,46 @@ pub async fn key_facts_for_read(
     channel: Uuid,
     key: &[u8],
 ) -> Result<KeyFacts> {
-    load_key_facts(tx, channel, key, false).await
+    let community = tx.community();
+    load_key_facts(tx.conn(), community, channel, key, false).await
 }
 
 async fn load_key_facts(
-    tx: &mut CommunityTx,
+    conn: &mut sqlx::PgConnection,
+    community: CommunityId,
     channel: Uuid,
     key: &[u8],
     lock_membership: bool,
 ) -> Result<KeyFacts> {
-    let community = tx.community();
     let owner: Option<Vec<u8>> = sqlx::query_scalar(
         "SELECT agent_owner_pubkey FROM users WHERE community_id = $1 AND pubkey = $2",
     )
     .bind(community.as_uuid())
     .bind(key)
-    .fetch_optional(tx.conn())
+    .fetch_optional(&mut *conn)
     .await?
     .flatten();
     let owner = match owner {
         Some(owner) => {
-            let facts = facts(tx, channel, &owner, lock_membership).await?;
+            let facts = facts(conn, community, channel, &owner, lock_membership).await?;
             Some((owner, facts))
         }
         None => None,
     };
     Ok(KeyFacts {
-        key: facts(tx, channel, key, lock_membership).await?,
+        key: facts(conn, community, channel, key, lock_membership).await?,
         owner,
     })
 }
 
 /// One key's facts, optionally locking its community membership for a land.
 async fn facts(
-    tx: &mut CommunityTx,
+    conn: &mut sqlx::PgConnection,
+    community: CommunityId,
     channel: Uuid,
     key: &[u8],
     lock_membership: bool,
 ) -> Result<Facts> {
-    let community = tx.community();
     let row = sqlx::query(
         "SELECT \
            EXISTS (SELECT 1 FROM community_bans WHERE community_id = $1 AND pubkey = $3 \
@@ -360,7 +362,7 @@ async fn facts(
     .bind(community.as_uuid())
     .bind(channel)
     .bind(key)
-    .fetch_one(tx.conn())
+    .fetch_one(&mut *conn)
     .await?;
     let membership_query = if lock_membership {
         "SELECT 1 FROM relay_members WHERE community_id = $1 AND pubkey = encode($2, 'hex') FOR KEY SHARE"
@@ -370,7 +372,7 @@ async fn facts(
     let member: Option<i32> = sqlx::query_scalar(membership_query)
         .bind(community.as_uuid())
         .bind(key)
-        .fetch_optional(tx.conn())
+        .fetch_optional(&mut *conn)
         .await?;
     Ok(Facts {
         banned: row.try_get("banned")?,
@@ -593,7 +595,82 @@ pub async fn introducers(
         .await?)
 }
 
+/// Authority and committed state of a pinned, ungoverned repository from one
+/// current primary snapshot.
+pub struct ReadSnapshot {
+    /// The committed manifest digest, if the repository has landed.
+    pub manifest: Option<String>,
+    /// Whether the community is members-only.
+    pub members_only: bool,
+    /// The reader and its recorded owner's admission and channel roles.
+    pub facts: KeyFacts,
+    /// The highest live grant the owner issued to the reader, if any.
+    pub grant: Option<GrantAction>,
+}
+
 impl Db {
+    /// Check whether the read can be decided without taking land locks.
+    ///
+    /// The snapshot is the read's decision point. A floor, rebind, revocation
+    /// or land committed before it is observed. A later commit cannot change
+    /// what this request already picked. Governed reads still record and
+    /// decide under their locks. Unpinned rows fall back to first-touch pinning.
+    #[datastore_span(name = "git_ungoverned_read_snapshot", system = "postgresql")]
+    pub async fn git_ungoverned_read_snapshot(
+        &self,
+        community: CommunityId,
+        repo: &RepoCoordinate,
+        reader: &[u8],
+    ) -> Result<Option<ReadSnapshot>> {
+        let conn = crate::observability::acquire_writer(
+            &self.pool,
+            crate::observability::WriterOperation::Authorization,
+        )
+        .await?;
+        let mut tx = sqlx::Transaction::begin(
+            conn,
+            Some(sqlx::SqlStr::from_static(
+                "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY",
+            )),
+        )
+        .await?;
+        let row: Option<(Uuid, Option<String>, bool)> = sqlx::query_as(
+            "SELECT repo.channel_id, repo.manifest, c.require_relay_membership \
+             FROM git_repo_names repo JOIN communities c ON c.id = repo.community_id \
+             WHERE repo.community_id = $1 AND repo.repo_id = $2 AND repo.owner_pubkey = $3 \
+               AND repo.channel_id IS NOT NULL AND c.deletion_state = 'active' \
+               AND c.deleted_at IS NULL AND c.archived_at IS NULL \
+               AND NOT EXISTS (SELECT 1 FROM audit_log a WHERE a.community_id = repo.community_id \
+                 AND a.action = 'governance_changed' AND a.detail->>'document' = ANY($4))",
+        )
+        .bind(community.as_uuid())
+        .bind(&repo.name)
+        .bind(&repo.owner)
+        .bind(&crate::governance::governing_documents(repo)[..])
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((channel, manifest, members_only)) = row else {
+            tx.rollback().await?;
+            return Ok(None);
+        };
+        let facts = load_key_facts(&mut tx, community, channel, reader, false).await?;
+        let grant = match &facts.owner {
+            Some((owner, _)) => crate::git_grants::highest(
+                // A floor makes the repository governed, so no lifetime cap
+                // can apply in the ungoverned snapshot.
+                &crate::git_grants::live_on(&mut tx, community, repo, reader, owner, None).await?,
+            ),
+            None => None,
+        };
+        tx.commit().await?;
+        Ok(Some(ReadSnapshot {
+            manifest,
+            members_only,
+            facts,
+            grant,
+        }))
+    }
+
     /// The repository's committed manifest digest, read from the writer.
     #[datastore_span(name = "git_repo_manifest", system = "postgresql")]
     pub async fn git_repo_manifest(

@@ -68,7 +68,12 @@ impl SearchStore {
         let writer = config
             .read_database_url
             .as_ref()
-            .map(|_| connect(pool_options().max_connections(2), &config.database_url))
+            .map(|_| {
+                connect(
+                    pool_options().max_connections(config.primary_search_max_connections.max(1)),
+                    &config.database_url,
+                )
+            })
             .transpose()?;
         Ok(Self { pool, writer })
     }
@@ -114,17 +119,54 @@ impl SearchStore {
         search(&self.pool, query, None).await
     }
 
-    /// Search on a primary connection so repository bindings and membership
-    /// are current. Keep these searches off the application writer pool.
+    /// Check Git visibility on a dedicated primary connection before ranking
+    /// or paging. A kindless first page may come from the replica when none
+    /// of its candidates requires a Git visibility decision.
     pub async fn search_git_visible(
         &self,
         query: &SearchQuery,
         reader: crate::git_visibility::Reader,
     ) -> Result<SearchResult> {
-        search(
-            self.writer.as_ref().unwrap_or(&self.pool),
-            query,
-            Some(reader),
+        if self.writer.is_some()
+            && query.kinds.as_ref().is_none_or(Vec::is_empty)
+            && query.page <= 1
+            && !(query.mode == SearchMode::Prefix && query.sort == SearchSort::Relevance)
+        {
+            // An offset or the prefix rank window can skip a candidate that
+            // still affects the returned page. Only probe without either.
+            match self.search(query).await {
+                Ok(result) if !result.includes_git_metadata() => return Ok(result),
+                Err(error) if error.is_statement_cancelled() => return Err(error),
+                Ok(_) | Err(_) => {}
+            }
+        }
+        search(self.primary_pool(), query, Some(reader)).await
+    }
+
+    fn primary_pool(&self) -> &PgPool {
+        self.writer.as_ref().unwrap_or(&self.pool)
+    }
+
+    /// Hydrate search hits on the same dedicated primary pool as Git-visible
+    /// FTS, rechecking bindings and membership at hydration time.
+    pub async fn hydrate_git_visible(
+        &self,
+        scope: crate::Scope,
+        hits: &[([u8; 32], i64)],
+        reader: crate::git_visibility::Reader,
+    ) -> Result<Vec<buzz_core::StoredEvent>> {
+        let community = scope.community_key()?;
+        let role = if self.writer.is_some() {
+            crate::DbPoolRole::SearchPrimary
+        } else {
+            crate::DbPoolRole::Search
+        };
+        super::event_hydration::hydrate_git_visible(
+            self.primary_pool(),
+            role,
+            community,
+            hits,
+            reader,
         )
         .await
     }
@@ -318,6 +360,16 @@ pub struct SearchResult {
     pub hits: Vec<SearchHit>,
     /// 1-indexed page returned.
     pub page: u32,
+}
+
+impl SearchResult {
+    /// Whether a hit is Git metadata, which must be hydrated with fresh
+    /// authority. A hit's kind is part of its signed event ID.
+    pub fn includes_git_metadata(&self) -> bool {
+        self.hits
+            .iter()
+            .any(|hit| crate::git_visibility::KINDS.contains(&hit.kind))
+    }
 }
 
 /// The parts of a hit's relevance score, for tests, tuning and ranking
@@ -984,6 +1036,17 @@ mod tests {
             std::time::Duration::from_secs(config.acquire_timeout_secs),
             "a dead reader must fail a search within the writer's acquire bound"
         );
+    }
+
+    #[tokio::test]
+    async fn primary_search_pool_capacity_is_configurable() {
+        let config = DbConfig {
+            read_database_url: Some("postgres://u:p@192.0.2.1:5432/none".to_owned()), // sadscan:disable np.postgres.1
+            primary_search_max_connections: 8,
+            ..DbConfig::default()
+        };
+        let store = SearchStore::connect(&config).expect("lazy construction must not dial");
+        assert_eq!(store.primary_pool().options().get_max_connections(), 8);
     }
 
     #[test]
