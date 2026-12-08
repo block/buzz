@@ -22,6 +22,7 @@ pub mod sql;
 #[cfg(test)]
 mod tests;
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
@@ -50,6 +51,22 @@ const GATEWAY_MIGRATIONS: &str = "crates/buzz-push-gateway/migrations";
 /// follows the rules, with no exemption cutoffs.
 const WEBHOOK_GATEWAY_MIGRATIONS: &str = "crates/buzz-webhook-gateway/migrations";
 
+/// The last legacy sequential migration in each directory. Existing
+/// migrations `1..=LAST_SEQUENTIAL` stay frozen with no gaps or duplicates;
+/// every migration added after this cutoff must use a 14-digit UTC timestamp
+/// prefix (`YYYYMMDDHHMMSS_<name>.sql`) so concurrent PRs do not collide on
+/// the next sequential number.
+const RELAY_LAST_SEQUENTIAL_MIGRATION: i64 = 125;
+/// The last legacy sequential push-gateway migration.
+const GATEWAY_LAST_SEQUENTIAL_MIGRATION: i64 = 9;
+/// The last legacy sequential webhook-gateway migration.
+const WEBHOOK_GATEWAY_LAST_SEQUENTIAL_MIGRATION: i64 = 2;
+
+/// Earliest UTC year accepted for timestamp-versioned migrations (the year
+/// the scheme was adopted). Rejects zero-padded sequential numbers disguised
+/// as 14 digits (for example `00000000000125`) and obvious typos.
+const MIN_TIMESTAMP_YEAR: u32 = 2026;
+
 /// The last relay migration that predates Rule 6 (`lock_timeout`).
 const RELAY_LAST_WITHOUT_LOCK_TIMEOUT: i64 = 66;
 /// The last gateway migration that predates Rule 6 (`lock_timeout`).
@@ -66,9 +83,24 @@ const GATEWAY_LAST_SCHEMA_OBJECT_RETIREMENT_MIGRATION: i64 = 8;
 pub fn lint(repo_root: &Path) -> Vec<String> {
     let mut violations = Vec::new();
 
-    let relay = load_migrations(repo_root, RELAY_MIGRATIONS, &mut violations);
-    let gateway = load_migrations(repo_root, GATEWAY_MIGRATIONS, &mut violations);
-    let webhook_gateway = load_migrations(repo_root, WEBHOOK_GATEWAY_MIGRATIONS, &mut violations);
+    let relay = load_migrations(
+        repo_root,
+        RELAY_MIGRATIONS,
+        RELAY_LAST_SEQUENTIAL_MIGRATION,
+        &mut violations,
+    );
+    let gateway = load_migrations(
+        repo_root,
+        GATEWAY_MIGRATIONS,
+        GATEWAY_LAST_SEQUENTIAL_MIGRATION,
+        &mut violations,
+    );
+    let webhook_gateway = load_migrations(
+        repo_root,
+        WEBHOOK_GATEWAY_MIGRATIONS,
+        WEBHOOK_GATEWAY_LAST_SEQUENTIAL_MIGRATION,
+        &mut violations,
+    );
 
     lock_timeout_rule(
         RELAY_MIGRATIONS,
@@ -151,33 +183,173 @@ fn sql_file_names(repo_root: &Path, dir: &str, violations: &mut Vec<String>) -> 
     names
 }
 
-/// Every migration in `dir`, in version order. The versions must run 1..N:
-/// SQLx refuses a duplicate version at startup, and a gap means a lost file.
-fn load_migrations(repo_root: &Path, dir: &str, violations: &mut Vec<String>) -> Vec<Migration> {
+/// Every migration in `dir`, in version order.
+///
+/// Legacy sequential migrations `1..=last_sequential` stay frozen with 4-digit
+/// zero-padded prefixes and no gaps or duplicates. Every migration outside
+/// that historical range must use a unique 14-digit UTC timestamp prefix
+/// (`YYYYMMDDHHMMSS_<name>.sql`) and a lowercase `snake_case` description.
+fn load_migrations(
+    repo_root: &Path,
+    dir: &str,
+    last_sequential: i64,
+    violations: &mut Vec<String>,
+) -> Vec<Migration> {
     let mut migrations = Vec::new();
     for name in sql_file_names(repo_root, dir, violations) {
         let path = format!("{dir}/{name}");
-        let Some(version) = name.split('_').next().and_then(|v| v.parse::<i64>().ok()) else {
-            violations.push(format!("{path}: file name has no version prefix"));
+        let Some((prefix, rest)) = name.split_once('_') else {
+            violations.push(format!(
+                "{path}: migration file name must be <YYYYMMDDHHMMSS>_<name>.sql \
+                 (use `just new-migration <name>`)"
+            ));
             continue;
         };
+        let Some(description) = rest.strip_suffix(".sql") else {
+            continue;
+        };
+        if prefix.is_empty() || !prefix.bytes().all(|b| b.is_ascii_digit()) {
+            violations.push(format!(
+                "{path}: migration file name must start with a 14-digit UTC timestamp \
+                 <YYYYMMDDHHMMSS>_<name>.sql (use `just new-migration <name>`)"
+            ));
+            continue;
+        }
+        let Ok(version) = prefix.parse::<i64>() else {
+            violations.push(format!(
+                "{path}: migration version prefix {prefix:?} is out of range; \
+                 expected <YYYYMMDDHHMMSS>_<name>.sql"
+            ));
+            continue;
+        };
+
+        if (1..=last_sequential).contains(&version) {
+            if prefix.len() != 4 {
+                violations.push(format!(
+                    "{path}: frozen sequential migration {version} must use a 4-digit \
+                     zero-padded prefix ({version:04}_<name>.sql)"
+                ));
+            }
+        } else {
+            validate_new_migration_name(&path, prefix, description, violations);
+        }
+
         match fs::read_to_string(repo_root.join(&path)) {
             Ok(sql) => migrations.push(Migration { path, version, sql }),
             Err(error) => violations.push(format!("{path}: cannot read: {error}")),
         }
     }
-    migrations.sort_by_key(|migration| migration.version);
-    if let Some((expected, migration)) = (1..)
-        .zip(&migrations)
-        .find(|(expected, migration)| migration.version != *expected)
-    {
+
+    migrations.sort_by(|a, b| a.version.cmp(&b.version).then_with(|| a.path.cmp(&b.path)));
+
+    for pair in migrations.windows(2) {
+        if pair[0].version == pair[1].version {
+            violations.push(format!(
+                "{}: duplicate migration version {} (also in {}); SQLx requires unique versions",
+                pair[1].path, pair[1].version, pair[0].path
+            ));
+        }
+    }
+
+    let present: BTreeSet<i64> = migrations.iter().map(|m| m.version).collect();
+    for expected in 1..=last_sequential {
+        if !present.contains(&expected) {
+            violations.push(format!(
+                "{dir}: missing frozen sequential migration {expected:04} \
+                 (historical migrations 1..={last_sequential} must stay intact)"
+            ));
+        }
+    }
+
+    migrations
+}
+
+fn validate_new_migration_name(
+    path: &str,
+    prefix: &str,
+    description: &str,
+    violations: &mut Vec<String>,
+) {
+    if prefix.len() != 14 {
         violations.push(format!(
-            "{}: expected version {expected}: migration versions must run 1..N \
-             with no gap or duplicate",
-            migration.path
+            "{path}: new migrations must use a 14-digit UTC timestamp prefix \
+             <YYYYMMDDHHMMSS>_<name>.sql, not sequential numbering \
+             (use `just new-migration <name>`)"
+        ));
+    } else if !is_valid_utc_timestamp(prefix) {
+        violations.push(format!(
+            "{path}: invalid UTC timestamp prefix {prefix:?}; expected a valid \
+             YYYYMMDDHHMMSS date/time with year >= {MIN_TIMESTAMP_YEAR}"
         ));
     }
-    migrations
+
+    if !is_valid_migration_description(description) {
+        violations.push(format!(
+            "{path}: migration description {description:?} must be lowercase snake_case \
+             ([a-z0-9_], containing a letter, with no leading, trailing or consecutive underscores)"
+        ));
+    }
+}
+
+pub(crate) fn is_valid_utc_timestamp(prefix: &str) -> bool {
+    if prefix.len() != 14 || !prefix.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let Ok(year) = prefix[0..4].parse::<u32>() else {
+        return false;
+    };
+    let Ok(month) = prefix[4..6].parse::<u32>() else {
+        return false;
+    };
+    let Ok(day) = prefix[6..8].parse::<u32>() else {
+        return false;
+    };
+    let Ok(hour) = prefix[8..10].parse::<u32>() else {
+        return false;
+    };
+    let Ok(minute) = prefix[10..12].parse::<u32>() else {
+        return false;
+    };
+    let Ok(second) = prefix[12..14].parse::<u32>() else {
+        return false;
+    };
+
+    year >= MIN_TIMESTAMP_YEAR
+        && (1..=12).contains(&month)
+        && (1..=days_in_month(year, month)).contains(&day)
+        && hour <= 23
+        && minute <= 59
+        && second <= 59
+}
+
+fn days_in_month(year: u32, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(year) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+fn is_leap_year(year: u32) -> bool {
+    (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400)
+}
+
+pub(crate) fn is_valid_migration_description(description: &str) -> bool {
+    !description.is_empty()
+        && !description.starts_with('_')
+        && !description.ends_with('_')
+        && !description.contains("__")
+        && description
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        && description.bytes().any(|b| b.is_ascii_lowercase())
 }
 
 /// The migrations numbered after `version`. A missing `version` means the

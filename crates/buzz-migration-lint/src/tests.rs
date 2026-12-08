@@ -517,14 +517,14 @@ fn lint_reports_planted_violations_and_honors_each_cutoff() {
         (
             "duplicate migration version",
             |f| f.write("migrations/0105_duplicate.sql", LOCK),
-            Some(("migrations/0105_", "expected version 106")),
+            Some(("migrations/0105_", "duplicate migration version 105")),
         ),
         (
-            "gap in gateway migration versions",
+            "new sequential migration in gateway is rejected",
             |f| f.write(&format!("{GATEWAY}/0099_gap.sql"), LOCK),
             Some((
                 "crates/buzz-push-gateway/migrations/0099_gap.sql",
-                "expected version",
+                "14-digit UTC timestamp prefix",
             )),
         ),
         (
@@ -624,5 +624,297 @@ fn layout_reports_a_listed_file_that_cannot_be_read() {
             "expected one violation starting with {expected:?}, got:\n{}",
             violations.join("\n")
         );
+    }
+}
+
+#[test]
+fn utc_timestamp_and_description_validators_cover_edge_cases() {
+    let timestamp_cases = [
+        ("20260101000000", true),
+        ("20261208153000", true),
+        ("20261231235959", true),
+        ("20280229120000", true),     // 2028 is a leap year
+        ("21000229120000", false),    // 2100 is not a leap year
+        ("24000229120000", true),     // 2400 is a leap year
+        ("20260229120000", false),    // 2026 is not a leap year
+        ("20260431120000", false),    // April has 30 days
+        ("20260001000000", false),    // month 00
+        ("20261301000000", false),    // month 13
+        ("20261200000000", false),    // day 00
+        ("20261208240000", false),    // hour 24
+        ("20261208126000", false),    // minute 60
+        ("20261208120060", false),    // second 60
+        ("20251231235959", false),    // predates 2026 cutover
+        ("00000000000125", false),    // zero-padded sequential number
+        ("20261208", false),          // too short
+        ("20261208153000123", false), // too long (milliseconds)
+        ("2026-12-08T153", false),    // non-digits
+    ];
+    for (prefix, expected) in timestamp_cases {
+        assert_eq!(
+            crate::is_valid_utc_timestamp(prefix),
+            expected,
+            "unexpected result for timestamp prefix {prefix:?}"
+        );
+    }
+
+    let description_cases = [
+        ("add_widgets", true),
+        ("v2_sessions", true),
+        ("30078_index", true),
+        ("a", true),
+        ("", false),
+        ("_leading", false),
+        ("trailing_", false),
+        ("double__underscore", false),
+        ("UpperCase", false),
+        ("kebab-case", false),
+        ("has space", false),
+        ("reversible.up", false),
+        ("12345", false),
+    ];
+    for (description, expected) in description_cases {
+        assert_eq!(
+            crate::is_valid_migration_description(description),
+            expected,
+            "unexpected result for description {description:?}"
+        );
+    }
+}
+
+#[test]
+fn lint_enforces_timestamp_naming_scheme_across_all_migration_dirs() {
+    type Plant = fn(&Fixture);
+    type Expected = Option<(&'static str, &'static str)>;
+    const GATEWAY: &str = "crates/buzz-push-gateway/migrations";
+    const WEBHOOK: &str = "crates/buzz-webhook-gateway/migrations";
+
+    let cases: [(&str, Plant, Expected); 23] = [
+        (
+            "valid timestamped relay migration",
+            |f| f.write("migrations/20261208153000_add_widget_index.sql", LOCK),
+            None,
+        ),
+        (
+            "multiple independent timestamped relay migrations",
+            |f| {
+                f.write("migrations/20261208153000_feature_a.sql", LOCK);
+                f.write("migrations/20261208160000_feature_b.sql", LOCK);
+            },
+            None,
+        ),
+        (
+            "valid timestamped push gateway migration",
+            |f| f.write(&format!("{GATEWAY}/20261208153000_gateway_index.sql"), LOCK),
+            None,
+        ),
+        (
+            "valid timestamped webhook gateway migration",
+            |f| f.write(&format!("{WEBHOOK}/20261208153000_webhook_index.sql"), LOCK),
+            None,
+        ),
+        (
+            "new sequential relay migration is rejected",
+            |f| f.write("migrations/0126_sequential.sql", LOCK),
+            Some((
+                "migrations/0126_sequential.sql",
+                "14-digit UTC timestamp prefix",
+            )),
+        ),
+        (
+            "new sequential push gateway migration is rejected",
+            |f| f.write(&format!("{GATEWAY}/0010_sequential.sql"), LOCK),
+            Some((
+                "crates/buzz-push-gateway/migrations/0010_sequential.sql",
+                "14-digit UTC timestamp prefix",
+            )),
+        ),
+        (
+            "new sequential webhook gateway migration is rejected",
+            |f| f.write(&format!("{WEBHOOK}/0003_sequential.sql"), LOCK),
+            Some((
+                "crates/buzz-webhook-gateway/migrations/0003_sequential.sql",
+                "14-digit UTC timestamp prefix",
+            )),
+        ),
+        (
+            "date-only 8-digit timestamp is rejected",
+            |f| f.write("migrations/20261208_short_ts.sql", LOCK),
+            Some((
+                "migrations/20261208_short_ts.sql",
+                "14-digit UTC timestamp prefix",
+            )),
+        ),
+        (
+            "zero-padded sequential disguised as 14 digits is rejected",
+            |f| f.write("migrations/00000000000126_disguised.sql", LOCK),
+            Some((
+                "migrations/00000000000126_disguised.sql",
+                "invalid UTC timestamp prefix",
+            )),
+        ),
+        (
+            "invalid calendar date is rejected",
+            |f| f.write("migrations/20260229120000_bad_leap_day.sql", LOCK),
+            Some((
+                "migrations/20260229120000_bad_leap_day.sql",
+                "invalid UTC timestamp prefix",
+            )),
+        ),
+        (
+            "missing underscore separator is rejected",
+            |f| f.write("migrations/20261208153000.sql", LOCK),
+            Some((
+                "migrations/20261208153000.sql",
+                "must be <YYYYMMDDHHMMSS>_<name>.sql",
+            )),
+        ),
+        (
+            "non-digit prefix is rejected",
+            |f| f.write("migrations/abc_not_a_timestamp.sql", LOCK),
+            Some((
+                "migrations/abc_not_a_timestamp.sql",
+                "must start with a 14-digit UTC timestamp",
+            )),
+        ),
+        (
+            "uppercase description is rejected",
+            |f| f.write("migrations/20261208153000_AddWidgets.sql", LOCK),
+            Some((
+                "migrations/20261208153000_AddWidgets.sql",
+                "must be lowercase snake_case",
+            )),
+        ),
+        (
+            "reversible .up.sql suffix is rejected",
+            |f| f.write("migrations/20261208153000_add_widgets.up.sql", LOCK),
+            Some((
+                "migrations/20261208153000_add_widgets.up.sql",
+                "must be lowercase snake_case",
+            )),
+        ),
+        (
+            "duplicate timestamp versions are rejected",
+            |f| {
+                f.write("migrations/20261208153000_first.sql", LOCK);
+                f.write("migrations/20261208153000_second.sql", LOCK);
+            },
+            Some((
+                "migrations/20261208153000_second.sql",
+                "duplicate migration version 20261208153000",
+            )),
+        ),
+        (
+            "deleting a frozen sequential relay migration is rejected",
+            |f| {
+                std::fs::remove_file(f.file_with_prefix("migrations", "0005_"))
+                    .expect("remove migration");
+            },
+            Some((
+                "migrations: missing frozen sequential migration 0005",
+                "1..=125",
+            )),
+        ),
+        (
+            "deleting a frozen sequential gateway migration is rejected",
+            |f| {
+                std::fs::remove_file(f.file_with_prefix(GATEWAY, "0002_"))
+                    .expect("remove gateway migration");
+            },
+            Some((
+                "crates/buzz-push-gateway/migrations: missing frozen sequential migration 0002",
+                "1..=9",
+            )),
+        ),
+        (
+            "unpadded frozen sequential migration is rejected",
+            |f| {
+                let old = f.file_with_prefix(GATEWAY, "0009_");
+                let new = f.path(&format!("{GATEWAY}/9_delivery_request_in_flight.sql"));
+                std::fs::rename(old, new).expect("rename migration");
+            },
+            Some((
+                "crates/buzz-push-gateway/migrations/9_delivery_request_in_flight.sql",
+                "must use a 4-digit zero-padded prefix",
+            )),
+        ),
+        (
+            "timestamped migration without lock_timeout fails Rule 6",
+            |f| f.write("migrations/20261208153000_no_timeout.sql", "SELECT 1;\n"),
+            Some((
+                "migrations/20261208153000_no_timeout.sql",
+                "docs/database.md Rule 6",
+            )),
+        ),
+        (
+            "timestamped migration with trigger fails Rules 1 and 2",
+            |f| {
+                f.write(
+                    "migrations/20261208153000_bad_trigger.sql",
+                    "SET LOCAL lock_timeout = '5s';\nCREATE TRIGGER t AFTER INSERT ON events FOR EACH ROW EXECUTE FUNCTION f();\n",
+                );
+            },
+            Some((
+                "migrations/20261208153000_bad_trigger.sql:2",
+                "CREATE TRIGGER",
+            )),
+        ),
+        (
+            "timestamped migration with data write fails Rule 3",
+            |f| {
+                f.write(
+                    "migrations/20261208153000_bad_update.sql",
+                    "SET LOCAL lock_timeout = '5s';\nUPDATE communities SET host = host;\n",
+                );
+            },
+            Some(("migrations/20261208153000_bad_update.sql:2", "UPDATE")),
+        ),
+        (
+            "timestamped migration adding unscoped table fails tenant rule",
+            |f| {
+                f.write(
+                    "migrations/20261208153000_unscoped.sql",
+                    "SET LOCAL lock_timeout = '5s';\nCREATE TABLE widgets (id UUID);\n",
+                );
+            },
+            Some((
+                "migrations: widgets",
+                "every table not listed in _operator_global_tables",
+            )),
+        ),
+        (
+            "timestamped gateway migration mentioning community_id fails gateway tenancy rule",
+            |f| {
+                f.write(
+                    &format!("{WEBHOOK}/20261208153000_tenant_leak.sql"),
+                    "SET LOCAL lock_timeout = '5s';\nCREATE TABLE leaked (community_id UUID);\n",
+                );
+            },
+            Some((
+                "crates/buzz-webhook-gateway/migrations/20261208153000_tenant_leak.sql:2",
+                "must not mention community_id",
+            )),
+        ),
+    ];
+
+    for (index, (name, plant, expected)) in cases.into_iter().enumerate() {
+        let fixture = Fixture::new(&format!("ts-case-{index}"));
+        plant(&fixture);
+        let violations = crate::lint(&fixture.root);
+        match expected {
+            None => assert!(
+                violations.is_empty(),
+                "{name}: expected no violations, got:\n{}",
+                violations.join("\n")
+            ),
+            Some((prefix, fragment)) => assert!(
+                violations.len() == 1
+                    && violations[0].starts_with(prefix)
+                    && violations[0].contains(fragment),
+                "{name}: expected one violation starting with {prefix:?} and containing \
+                 {fragment:?}, got:\n{}",
+                violations.join("\n")
+            ),
+        }
     }
 }
