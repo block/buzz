@@ -1142,7 +1142,15 @@ an operating rule, not a check in the code, and `governUnreconciled` shows
 what happens without it. Every chain within the bounds is shorter than
 `CHAIN_HOPS`, so the model doesn't check that a longer chain is refused. The
 read is modeled as `committed_for_read` at af113b968: it adopts or serves
-the row, and never seeds or refuses.
+the row, and never seeds or refuses. The push's load is one action that can refuse, so a
+load-then-abandon allows more refusals than the code and `noStrand` is
+conservative. The announcement seeds once: a re-announce after a lost seed
+is not modeled. Adoption and seeding move the row in the load, not under the
+land's lease, and `noWriteAfterFreeze` counts only object-store writes, so a
+row write after the freeze is unchecked. A legacy relay knows nothing of
+deletion, and its writes after the freeze are assumed away. The model has
+no action that turns governance off, so it does not say whether doing that
+recovers a repository stranded by `governUnreconciled`.
 
 ### Evidence about the implementation
 

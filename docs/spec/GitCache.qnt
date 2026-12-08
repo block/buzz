@@ -124,14 +124,15 @@ module gitcache {
   }
 
   // The announcement's seed: IfNoneMatch *, after the name is reserved.
-  // Ingest refuses the announcement once deletion has frozen the community.
+  // The announcement takes a serving lease for its pointer write
+  // (side_effects.rs, acquire_serving_write), so it can't run after the freeze.
   action seed = all {
     not(seeded),
     not(frozen),
     seeded' = true,
     cache' = if (cacheVer == 0) SEED else cache,
     cacheVer' = if (cacheVer == 0) 1 else cacheVer,
-    frozenWrite' = (frozenWrite or (frozen and cacheVer == 0)),
+    frozenWrite' = frozenWrite,
     row' = row, manifests' = manifests, nextId' = nextId, governed' = governed,
     frozen' = frozen, leases' = leases, push' = push, legacyLeft' = legacyLeft,
     outOfBand' = outOfBand, refused' = refused, forked' = forked,
