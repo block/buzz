@@ -1696,8 +1696,17 @@ mod postgres_tests {
         // `channels` columns only: pgschema re-emits `idx_channels_id_live`
         // without its `INCLUDE (community_id)`, an index drift that predates
         // this check.
+        let desired_channels = columns(&desired, "channels").await;
+        assert!(desired_channels.contains(&(
+            "people_only".into(),
+            "boolean".into(),
+            "NO".into(),
+            Some("false".into()),
+            "NO".into(),
+            None,
+        )));
         assert_eq!(
-            columns(&desired, "channels").await,
+            desired_channels,
             columns(&migrated, "channels").await,
             "column parity mismatch for channels: schema.sql desired state has drifted \
              from the migrations; update schema/tables/public/channels.sql to match"
@@ -1950,6 +1959,66 @@ mod postgres_tests {
         bootstrap("second")
             .await
             .expect("second post-apply reconciliation");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn people_only_expand_preserves_existing_channels_and_legacy_writes() {
+        let (pool, _database) = ScratchDb::migrated_through(
+            &crate::test_support::database_url(),
+            "buzz_people_only",
+            117,
+        )
+        .await;
+        let community_id = uuid::Uuid::new_v4();
+        sqlx::query("INSERT INTO communities (id, host) VALUES ($1, 'people-only.example.org')")
+            .bind(community_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let legacy_insert = |name| {
+            sqlx::query_scalar::<_, uuid::Uuid>(
+                "INSERT INTO channels (community_id, name, created_by, visibility, admin_adds) \
+                 VALUES ($1, $2, $3, 'private', TRUE) RETURNING id",
+            )
+            .bind(community_id)
+            .bind(name)
+            .bind([7u8; 32].as_slice())
+            .fetch_one(&pool)
+        };
+        let existing = legacy_insert("existing").await.unwrap();
+        run_migrations_through(&pool, 118).await.unwrap();
+        let new = legacy_insert("new").await.unwrap();
+        sqlx::query(
+            "UPDATE channels SET description = 'edited' WHERE community_id = $1 AND id = $2",
+        )
+        .bind(community_id)
+        .bind(existing)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        for (id, description) in [(existing, Some("edited")), (new, None)] {
+            let (visibility, admin_adds, people_only, stored_description): (
+                String,
+                bool,
+                bool,
+                Option<String>,
+            ) = sqlx::query_as(
+                "SELECT visibility::text, admin_adds, people_only, description FROM channels \
+                 WHERE community_id = $1 AND id = $2",
+            )
+            .bind(community_id)
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(visibility, "private");
+            assert!(admin_adds);
+            assert!(!people_only);
+            assert_eq!(stored_description.as_deref(), description);
+        }
     }
 
     #[tokio::test]
