@@ -1,6 +1,6 @@
 //! Internal services sign the raw webhook body with a v1 HMAC.
 use super::{
-    v1_signature, valid_delivery_id, ProviderAdapter, SecretPolicy, VerificationSecret, Verified,
+    hmac_signature, valid_delivery_id, ProviderAdapter, SecretPolicy, VerificationSecret, Verified,
     VerifyError,
 };
 use crate::store::Provider;
@@ -29,7 +29,7 @@ impl ProviderAdapter for Internal {
         _now: DateTime<Utc>,
         _tolerance: Duration,
     ) -> Result<Verified, VerifyError> {
-        let secret_id = v1_signature::verify(SIGNATURE_HEADER, headers, body, secrets)?;
+        let secret_id = hmac_signature::verify(SIGNATURE_HEADER, headers, body, secrets)?;
         let payload: serde_json::Value =
             serde_json::from_slice(body).map_err(|_| VerifyError::UnsupportedEvent)?;
         let delivery_id = payload

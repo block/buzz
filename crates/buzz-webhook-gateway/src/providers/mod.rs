@@ -8,11 +8,11 @@ use uuid::Uuid;
 
 /// GitHub webhook verification.
 pub mod github;
+mod hmac_signature;
 /// Internal service webhook verification.
 pub mod internal;
 /// PagerDuty v3 webhook verification.
 pub mod pagerduty;
-mod v1_signature;
 
 /// Upper bound on a provider delivery id; longer values are malformed.
 pub const MAX_DELIVERY_ID_BYTES: usize = 256;
