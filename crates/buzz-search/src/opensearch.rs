@@ -1007,9 +1007,9 @@ impl SearchIndex {
             return empty();
         }
         let relevance = query.sort == SearchSort::Relevance;
-        let age_rescored = relevance && query.since.is_none() && query.until.is_none();
-        // Relevance results end at the rescore window so pages tile one order
-        // when rescore (phrase and/or age) reorders the top hits.
+        // Every relevance search stops at the rescore window so all relevance
+        // queries share the same depth and rescored pages never interleave
+        // with unscored hits past the window.
         let size = if relevance {
             (relevance::RESCORE_WINDOW - offset).min(i64::from(per_page))
         } else {
@@ -1019,6 +1019,7 @@ impl SearchIndex {
             return empty();
         };
         let now = chrono::Utc::now().timestamp();
+        let age_at = (relevance && query.since.is_none() && query.until.is_none()).then_some(now);
         let response = self
             .client
             // This version's index, not the alias: if the alias still points
@@ -1026,7 +1027,7 @@ impl SearchIndex {
             // instead of quietly matching less.
             .search(SearchParts::Index(&[&self.index]))
             .request_timeout(timeout)
-            .body(search_body(query, text, offset, size, now, timeout))
+            .body(search_body(query, text, offset, size, age_at, timeout))
             .send()
             .await
             .map_err(transport_error)?;
@@ -1048,7 +1049,7 @@ impl SearchIndex {
                 let hit = parse_hit(hit)?;
                 // Only undated relevance hits carry the age factor; date-filtered
                 // queries and newest sort omit the age rescore.
-                let parts = if age_rescored {
+                let parts = if let Some(now) = age_at {
                     let age = relevance::age_factor(hit.created_at, now);
                     ScoreParts {
                         query_match: (f64::from(hit.rank) / age) as f32,
@@ -1254,15 +1255,15 @@ fn document_source(community: CommunityId, document: &SearchDocument) -> Value {
 
 /// The request body of a search: filters on the community first, then on
 /// scope, kinds, authors and time; `text` decides what matches and its Q.
-/// Relevance order is Q times the age factor at `now` (skipping the age
-/// factor when `since` or `until` is set); newest order is by time alone.
+/// Relevance order multiplies Q by the age factor when `age_at` is `Some`
+/// (omitted when `since` or `until` is set); newest order is by time alone.
 /// `timeout` bounds the search on the cluster.
 fn search_body(
     query: &SearchQuery,
     text: relevance::TextQuery,
     offset: i64,
     per_page: u32,
-    now: i64,
+    age_at: Option<i64>,
     timeout: Duration,
 ) -> Value {
     let mut filter =
@@ -1315,7 +1316,6 @@ fn search_body(
     });
     match query.sort {
         SearchSort::Relevance => {
-            let age_at = (query.since.is_none() && query.until.is_none()).then_some(now);
             if let Some(rescore) = relevance::rescore(&text, age_at) {
                 // A rescore cannot follow a sort, so ties keep the engine's order;
                 // without a date filter the age factor already puts the newer of

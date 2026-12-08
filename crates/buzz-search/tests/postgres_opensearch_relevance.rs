@@ -605,18 +605,26 @@ async fn debug_mode_returns_query_match_and_age() {
 }
 
 /// A date-filtered relevance query (`since` or `until` set) skips the age
-/// rescore: older stronger matches are not penalized, `search_scored` reports
-/// `age == 1.0`, and equal single-word matches come newest first.
+/// rescore: an older slightly stronger match outranks a newer one that beats
+/// it when undated, `search_scored` reports `age == 1.0`, and equal
+/// single-word matches come newest first.
 #[tokio::test]
 #[ignore = "requires Postgres and OpenSearch"]
 async fn date_range_skips_age_penalty() {
     let (pool, fx, c) = setup().await;
-    let old_strong = post(&pool, c, "postmortem review notes", 2 * 365 * DAY).await;
-    let filler = (0..25)
-        .map(|i| format!("item{i}"))
-        .collect::<Vec<_>>()
-        .join(" ");
-    let recent_weak = post(&pool, c, &format!("postmortem {filler} review"), DAY).await;
+    // Both carry the exact phrase; the old message is only slightly stronger
+    // (shorter length norm, well under 2×), so the ~0.5 age factor at 2 years
+    // flips their order unless the date filter skips the age rescore.
+    let old_strong = post(&pool, c, "postmortem review", 2 * 365 * DAY).await;
+    let recent_weaker = post(&pool, c, "postmortem review notes from today", DAY).await;
+
+    let undated = words(&fx, c, "postmortem review").await;
+    ranks_above(
+        &undated,
+        &recent_weaker,
+        &old_strong,
+        "without a date filter, age flips the close call to the recent message",
+    );
 
     let multi = fx
         .service()
@@ -635,8 +643,8 @@ async fn date_range_skips_age_penalty() {
     ranks_above(
         &multi_ids,
         &old_strong,
-        &recent_weak,
-        "old strong above recent weak in date range",
+        &recent_weaker,
+        "with a date filter, old stronger match wins without age penalty",
     );
     for hit in &multi.hits {
         assert_eq!(hit.parts.age, 1.0, "date-range query skips age rescore");

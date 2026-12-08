@@ -35,8 +35,11 @@
 //! - **Age is a rescore too**: `0.5 + 0.5 × 0.5^(age / 30 days)`, applied to
 //!   the top [`RESCORE_WINDOW`] hits per shard unless the query has a date
 //!   filter (`since` or `until`), in which case the age rescore is skipped so
-//!   older matches inside the requested window are not penalized. Matching can
-//!   still skip documents that cannot reach the top, so cost does not grow
+//!   older matches inside the requested window are not penalized. Single-word
+//!   date-filtered queries omit `rescore` and tie-break equal scores by
+//!   `created_at desc, event_id asc`; multi-word date-filtered queries keep
+//!   the phrase rescore and therefore have no timestamp tiebreaker. Matching
+//!   can still skip documents that cannot reach the top, so cost does not grow
 //!   with every match of a common word. The trade-off: recency cannot lift a
 //!   weak match from outside the window.
 //! - **Serverless.** Built-in analysis only (no ICU plugin), and no scripts
