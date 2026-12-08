@@ -72,6 +72,8 @@ pub(super) struct Authority {
     pub channel: uuid::Uuid,
     /// The actor's facts and, for an agent, its owner's.
     pub facts: git_land::KeyFacts,
+    /// Ultimate controlling person for Git review attribution and the receipt.
+    pub controller: Vec<u8>,
     /// The role supplied by a live owner grant, before the owner cap.
     pub grant: Option<MemberRole>,
     /// When the authority relied on lapses with no write, if it does.
@@ -191,11 +193,7 @@ pub(super) async fn land(
             };
             counted = decision.counted;
             heads = decision.heads;
-            // Whom the actor acts for: its recorded owner, or itself.
-            principal = Some(match &authority.facts.owner {
-                Some((owner, _)) => hex::encode(owner),
-                None => hex::encode(change.actor),
-            });
+            principal = Some(hex::encode(&authority.controller));
             let denials = decision.verdict.err().unwrap_or_default();
             // The trace bounds the land by the earliest deadline present.
             let until = [authority.valid_until, change.issuer_until]
@@ -377,7 +375,7 @@ async fn judge(
                 RepoBinding::NotBound => {
                     return Ok(Judged::Refused(
                         buzz_core::git_perms::GIT_NO_CHANNEL_BINDING_BODY,
-                    ))
+                    ));
                 }
                 RepoBinding::Broken => return Ok(Judged::Refused("invalid channel binding")),
             };
@@ -398,7 +396,7 @@ async fn judge(
         Ok(_) => {
             return Ok(Judged::Refused(
                 "unknown protection rule: this relay does not enforce it, so it denies",
-            ))
+            ));
         }
         Err(_) => return Ok(Judged::Refused("malformed protection rules")),
     };
@@ -414,6 +412,17 @@ async fn judge(
     let open = !crate::members_only::in_tx(state, tx)
         .await
         .map_err(unavailable)?;
+    let controller = if facts.owner.is_some() {
+        match git_land::controlling_person(tx, channel, change.actor, open)
+            .await
+            .map_err(unavailable)?
+        {
+            Ok(key) => key,
+            Err(reason) => return Ok(Judged::Refused(reason)),
+        }
+    } else {
+        change.actor.to_vec()
+    };
     let routes = routes(&facts, open, &grants);
     let last = routes.last().expect("a direct route").clone();
     Ok(Judged::Held(
@@ -421,6 +430,7 @@ async fn judge(
             role: last.role,
             rules,
             channel,
+            controller,
             facts,
             grant: last.grant,
             valid_until: last.valid_until,

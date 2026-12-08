@@ -5686,8 +5686,54 @@ mod external_infra {
         crate::handlers::ingest::ingest_event(&f.state, &f.tenant, approval, auth(&f.member))
             .await
             .unwrap();
+        // The push is independently approved. Its durable receipt must credit the
+        // ultimate controller even when the immediate grant issuer is an agent.
+        // A historical contributor whose graph later became cyclic excludes its
+        // own keys; an independently approved change must still land.
+        let former = Keys::generate();
+        let peer = Keys::generate();
+        f.add(&former).await;
+        f.add(&peer).await;
+        buzz_audit::AuditService::new(buzz_audit::AuditLog::from_pool(f.pool.clone()))
+            .log(buzz_audit::NewAuditEntry {
+                community_id: f.tenant.community(),
+                action: buzz_audit::AuditAction::GitLanded,
+                actor_pubkey: Some(former.public_key().to_bytes().to_vec()),
+                object_id: Some(repo.to_string()),
+                detail: serde_json::json!({"kind":"push","brought":[tip]}),
+            })
+            .await
+            .unwrap();
+        for (child, parent) in [(&former, &peer), (&peer, &former)] {
+            assert!(f
+                .state
+                .db
+                .set_agent_owner(
+                    Scope::Home(f.tenant.community()),
+                    child.public_key().as_bytes(),
+                    parent.public_key().as_bytes()
+                )
+                .await
+                .unwrap());
+        }
+        let agent = Keys::generate();
+        let middle = Keys::generate();
+        f.add(&agent).await;
+        f.add(&middle).await;
+        for (child, parent) in [(&agent, &middle), (&middle, &f.owner)] {
+            assert!(f
+                .state
+                .db
+                .set_agent_owner(
+                    Scope::Home(f.tenant.community()),
+                    child.public_key().as_bytes(),
+                    parent.public_key().as_bytes()
+                )
+                .await
+                .unwrap());
+        }
         assert_eq!(
-            f.land_push_as(&f.owner, &push, &parent).await,
+            f.land_push_as(&agent, &push, &parent).await,
             Verdict::Landed
         );
         let landed = tracer.take();
@@ -5725,7 +5771,7 @@ mod external_infra {
                     AND g.action = 'governance_changed' AND g.detail->>'document' = $3 \
                     ORDER BY g.seq DESC LIMIT 1) \
                  FROM audit_log l WHERE l.community_id = $1 AND l.action = 'git_landed' \
-                 AND l.object_id = $2",
+                 AND l.object_id = $2 ORDER BY l.seq DESC LIMIT 1",
             )
             .bind(f.tenant.community().as_uuid())
             .bind(repo.to_string())

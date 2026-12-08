@@ -1082,3 +1082,124 @@ fn assert_bounded(plan: &serde_json::Value) {
         );
     }
 }
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn historical_git_attribution_resolves_the_controlling_person() {
+    for reverse in [false, true] {
+        let f = fixture().await;
+        let (agent, owner, person) = (pk(), pk(), pk());
+        let mut edges = [(agent, owner), (owner, person)];
+        if reverse {
+            edges.reverse();
+        }
+        for (key, parent) in edges {
+            sqlx::query(
+                "INSERT INTO users (community_id,pubkey,agent_owner_pubkey) VALUES ($1,$2,$3)",
+            )
+            .bind(f.community.as_uuid())
+            .bind(key.as_slice())
+            .bind(parent.as_slice())
+            .execute(&f.pool)
+            .await
+            .unwrap();
+        }
+        sqlx::query(
+            "INSERT INTO audit_log (community_id,seq,hash,action,actor_pubkey,object_id,detail)
+            VALUES ($1,1,$2,'git_landed',$3,$4,$5)",
+        )
+        .bind(f.community.as_uuid())
+        .bind(pk().as_slice())
+        .bind(agent.as_slice())
+        .bind(f.repo.to_string())
+        .bind(serde_json::json!({"kind":"push","for":hex::encode(owner)}))
+        .execute(&f.pool)
+        .await
+        .unwrap();
+        let mut tx = f.tx().await;
+        assert!(introducers(&mut tx, &f.repo, None)
+            .await
+            .unwrap()
+            .contains(&hex::encode(person)));
+        assert_eq!(
+            controlling_person(&mut tx, f.channel, &agent, true)
+                .await
+                .unwrap(),
+            Ok(person.to_vec())
+        );
+        assert_eq!(
+            controlling_person(&mut tx, f.channel, &owner, true)
+                .await
+                .unwrap(),
+            Ok(person.to_vec())
+        );
+        assert_eq!(
+            controlling_person(&mut tx, f.channel, &agent, false)
+                .await
+                .unwrap(),
+            Err("controlling owner is not admitted")
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn git_controller_bounds_depth_and_rejects_cycles() {
+    let f = fixture().await;
+    let keys: Vec<_> = (0..MAX_OWNER_DEPTH + 2).map(|_| pk()).collect();
+    for pair in keys.windows(2) {
+        sqlx::query("INSERT INTO users (community_id,pubkey,agent_owner_pubkey) VALUES ($1,$2,$3)")
+            .bind(f.community.as_uuid())
+            .bind(pair[0].as_slice())
+            .bind(pair[1].as_slice())
+            .execute(&f.pool)
+            .await
+            .unwrap();
+    }
+    let mut tx = f.tx().await;
+    assert!(controlling_person(&mut tx, f.channel, &keys[0], true)
+        .await
+        .unwrap()
+        .is_err());
+    assert_eq!(
+        controlling_person(&mut tx, f.channel, &keys[1], true)
+            .await
+            .unwrap(),
+        Ok(keys.last().unwrap().to_vec())
+    );
+    sqlx::query(
+        r#"INSERT INTO audit_log (community_id,seq,hash,action,actor_pubkey,object_id,detail)
+        VALUES ($1,1,$2,'git_landed',$3,$4,'{"kind":"push"}'::jsonb)"#,
+    )
+    .bind(f.community.as_uuid())
+    .bind(pk().as_slice())
+    .bind(keys[0].as_slice())
+    .bind(f.repo.to_string())
+    .execute(tx.conn())
+    .await
+    .unwrap();
+    let root = hex::encode(keys.last().unwrap());
+    let independent_key = pk();
+    let independent = hex::encode(independent_key);
+    sqlx::query("INSERT INTO users (community_id,pubkey,agent_owner_pubkey) VALUES ($1,$2,$3)")
+        .bind(f.community.as_uuid())
+        .bind(pk().as_slice())
+        .bind(independent_key.as_slice())
+        .execute(tx.conn())
+        .await
+        .unwrap();
+    let excluded = introducers(&mut tx, &f.repo, None).await.unwrap();
+    assert!(excluded.contains(&root));
+    assert!(!excluded.contains(&independent));
+    sqlx::query("INSERT INTO users (community_id,pubkey,agent_owner_pubkey) VALUES ($1,$2,$3)")
+        .bind(f.community.as_uuid())
+        .bind(keys.last().unwrap().as_slice())
+        .bind(keys[0].as_slice())
+        .execute(tx.conn())
+        .await
+        .unwrap();
+    assert!(controlling_person(&mut tx, f.channel, &keys[0], true)
+        .await
+        .unwrap()
+        .is_err());
+}

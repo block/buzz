@@ -151,6 +151,7 @@ fn review(n: u32) -> Requirement {
 struct Case {
     policy: Policy,
     pusher: git_land::KeyFacts,
+    controller: Vec<u8>,
     grant: Option<buzz_core::channel::MemberRole>,
     updates: Vec<RefUpdate>,
     scan: gate::Scan,
@@ -164,6 +165,7 @@ impl Case {
         Self {
             policy,
             pusher: person("member"),
+            controller: hex::decode(OWNER).unwrap(),
             grant: None,
             updates: vec![ff()],
             scan: gate::Scan::Clean,
@@ -177,6 +179,7 @@ impl Case {
     }
     fn decide(&self) -> Decision {
         let pusher = Principal {
+            controller: &self.controller,
             key: PUSHER.into(),
             facts: &self.pusher,
             grant: self.grant,
@@ -641,4 +644,15 @@ fn codeowners_defaults_to_fresh_approvals() {
     );
     assert!(expanded.iter().any(|r| r.req == gate::Req::FreshTarget));
     assert!(expanded.iter().any(|r| r.req == gate::Req::Unknown));
+}
+
+#[test]
+fn git_controller_is_independent_of_the_grant_issuer() {
+    let mut c = Case::new(policy(vec![], vec![rule(&[MAIN], vec![review(1)])]));
+    c.pusher = agent("member", "member");
+    c.controller = hex::decode(ALICE).unwrap();
+    c.rows = vec![approve(1, ALICE)];
+    assert!(!c.lands());
+    c.rows = vec![approve(2, BOB)];
+    assert!(c.lands());
 }

@@ -230,6 +230,8 @@ Init ==
 
 \* The person an act is credited to: an agent with a recorded owner counts
 \* as its owner; any other key, an agent with none included, as itself.
+\* The relay flattens current Git ownership to its controller before Decide.
+\* Cycles and paths beyond 16 edges cannot authorize a current land.
 Principal(k) ==
     IF k \in Agents /\ "agent-is-own-principal" \notin Faults
        /\ (owner[k] # None \/ "unowned-agent-unattributed" \in Faults)

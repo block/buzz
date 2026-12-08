@@ -298,6 +298,7 @@ pub(super) async fn decide(
     }
     let pusher = Principal {
         key: hex::encode(actor),
+        controller: &authority.controller,
         facts: &authority.facts,
         grant: authority.grant,
     };
@@ -329,6 +330,7 @@ pub(super) async fn decide(
 
 /// The pusher as the land read it.
 pub(super) struct Principal<'a> {
+    pub controller: &'a [u8],
     pub key: String,
     pub facts: &'a git_land::KeyFacts,
     pub grant: Option<buzz_core::channel::MemberRole>,
@@ -382,6 +384,7 @@ fn assemble(
         &mut ids,
         &pusher.key,
         pusher.facts,
+        Some(pusher.controller),
         pusher.grant,
         open,
         &trusted_keys,
@@ -459,7 +462,7 @@ fn assemble(
             .get(&row.actor)
             .ok_or_else(|| DbError::InvalidData("approver facts not read".into()))?;
         // An approver acts for itself; it holds no grant.
-        let by = key_facts(&mut ids, &row.actor, read, None, open, &trusted_keys);
+        let by = key_facts(&mut ids, &row.actor, read, None, None, open, &trusted_keys);
         let e = &row.evidence;
         approvals.push(gate::Approval {
             by,
@@ -537,6 +540,7 @@ fn key_facts(
     ids: &mut Interner,
     hex_key: &str,
     read: &git_land::KeyFacts,
+    controller: Option<&[u8]>,
     grant: Option<buzz_core::channel::MemberRole>,
     open: bool,
     trusted: &BTreeSet<u64>,
@@ -549,7 +553,9 @@ fn key_facts(
         role: role(read.key.channel_role.as_deref()),
         who: match &read.owner {
             Some((owner, f)) => gate::Who::Agent(gate::Owner {
-                key: ids.key(&hex::encode(owner)),
+                // Verus takes a flat owner. For the pusher the land resolved the
+                // controller under the admission fence. Owned signers cannot review.
+                key: ids.key(&hex::encode(controller.unwrap_or(owner))),
                 admitted: f.admitted(open),
                 role: role(f.channel_role.as_deref()),
             }),

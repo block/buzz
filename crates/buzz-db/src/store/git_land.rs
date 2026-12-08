@@ -587,11 +587,59 @@ pub async fn next_ref_state_at(
     })
 }
 
+/// Maximum number of ownership edges Git can attribute in one community.
+const MAX_OWNER_DEPTH: i32 = 16;
+
+/// Resolve the current Git actor under the admission fence. The immediate
+/// owner's role caps the grant separately. Return a refusal when the actor
+/// has no bounded controller or when a further owner lacks admission.
+pub async fn controlling_person(
+    tx: &mut CommunityTx,
+    channel: Uuid,
+    actor: &[u8],
+    open: bool,
+) -> Result<std::result::Result<Vec<u8>, &'static str>> {
+    let community = tx.community();
+    let path: Vec<(Vec<u8>, Option<Vec<u8>>, i32)> = sqlx::query_as(
+        "WITH RECURSIVE path(key, depth) AS (
+            SELECT $2::bytea, 0
+            UNION ALL
+            SELECT u.agent_owner_pubkey, p.depth + 1 FROM path p
+            JOIN users u ON u.community_id=$1 AND u.pubkey=p.key
+            WHERE u.agent_owner_pubkey IS NOT NULL AND p.depth < $3
+        )
+        SELECT p.key, u.agent_owner_pubkey, p.depth FROM path p
+        LEFT JOIN users u ON u.community_id=$1 AND u.pubkey=p.key ORDER BY p.depth",
+    )
+    .bind(community.as_uuid())
+    .bind(actor)
+    .bind(MAX_OWNER_DEPTH)
+    .fetch_all(tx.conn())
+    .await?;
+    for (key, next, depth) in path {
+        if depth >= 2 && !facts(tx, channel, &key, true).await?.admitted(open) {
+            return Ok(Err("controlling owner is not admitted"));
+        }
+        if next.is_none() {
+            return Ok(Ok(key));
+        }
+    }
+    Ok(Err(
+        "agent ownership chain is cyclic or longer than 16 edges",
+    ))
+}
+
 /// One repository's push receipts, through `idx_audit_git_landed`.
-const INTRODUCERS_SQL: &str = "SELECT DISTINCT coalesce(encode(u.agent_owner_pubkey,'hex'), a.detail->>'for', encode(a.actor_pubkey,'hex')) \
-     FROM audit_log a LEFT JOIN users u ON u.community_id=a.community_id AND u.pubkey=a.actor_pubkey \
-     WHERE a.community_id=$1 AND a.object_id=$2 AND a.action='git_landed' AND a.detail->>'kind'='push' \
-       AND ($3::text[] IS NULL OR NOT (a.detail ? 'brought') OR (a.detail->'brought') ?| $3::text[])";
+const INTRODUCERS_SQL: &str = "WITH RECURSIVE attribution(key) AS (
+    SELECT seed FROM audit_log a CROSS JOIN LATERAL
+        unnest(ARRAY[a.actor_pubkey,decode(a.detail->>'for','hex')]) AS seed
+    WHERE a.community_id=$1 AND a.object_id=$2 AND a.action='git_landed' AND a.detail->>'kind'='push'
+      AND seed IS NOT NULL
+      AND ($3::text[] IS NULL OR NOT (a.detail ? 'brought') OR (a.detail->'brought') ?| $3::text[])
+    UNION
+    SELECT u.agent_owner_pubkey FROM attribution a JOIN users u
+        ON u.community_id=$1 AND u.pubkey=a.key WHERE u.agent_owner_pubkey IS NOT NULL
+) SELECT encode(key,'hex') FROM attribution";
 
 /// All principals who brought any of these commits on any ref. For legacy
 /// push receipts without commit lists, conservatively exclude that pusher.
@@ -602,9 +650,9 @@ pub async fn introducers(
     repo: &RepoCoordinate,
     commits: Option<&[String]>,
 ) -> Result<Vec<String>> {
-    let community = tx.community();
+    // UNION over keys visits a shared ancestor or a historical cycle just once.
     Ok(sqlx::query_scalar(INTRODUCERS_SQL)
-        .bind(community.as_uuid())
+        .bind(tx.community().as_uuid())
         .bind(repo.to_string())
         .bind(commits)
         .fetch_all(tx.conn())
