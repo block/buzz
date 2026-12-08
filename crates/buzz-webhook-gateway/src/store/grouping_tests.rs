@@ -42,6 +42,7 @@ pub(crate) async fn exercise_grouped_delivery(store: Arc<dyn Store>) {
             },
         };
         store.apply(op, now).await.unwrap();
+        let secret_id = seed_test_secret(store.as_ref(), id, now).await;
         for channel_id in channels {
             subscriptions.add(id, agent, channel_id, "true").await;
         }
@@ -49,6 +50,7 @@ pub(crate) async fn exercise_grouped_delivery(store: Arc<dyn Store>) {
             store
                 .insert_delivery(NewDelivery {
                     integration_id: id,
+                    secret_id,
                     delivery_id: stage.into(),
                     event_type: stage.into(),
                     body: br#"{"incident":"shared-key"}"#.to_vec(),
