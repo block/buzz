@@ -1,0 +1,354 @@
+// Model of the object-store cache around a governed land: the announce-time
+// empty seed, lost cache writes, the doors that load committed state, and
+// the adoption of pushes from relays that predate governed lands. The row
+// models (GitGovernanceLand.tla, MCGitGovernanceLand.tla) have one pointer,
+// the row; this module adds the cache beside it.
+//
+// - The row (`git_repo_names.manifest`) is the commit point. A land swaps
+//   it from the manifest its push loaded, under the community's serving
+//   lease, then writes the cache by CAS on the cache ETag it loaded. That
+//   cache write can be lost (the relay dies, or another writer moved it).
+// - The announcement reserves the name, then seeds the cache with the empty
+//   manifest only if it has none (IfNoneMatch *). A first push can land in
+//   between, so the seed can win the cache after the row names that push.
+// - A door (the push's load, the default-branch GET) reads the row and the
+//   cache. It seeds a row that has none from the cache, adopts a chain of
+//   legacy pushes built on the row when the repository is ungoverned, and
+//   otherwise serves the row when the cache trails it, or refuses with 409.
+// - A legacy relay writes the cache only, building on whatever it holds.
+// - Community deletion waits until no serving lease is held, then freezes
+//   the inventory: nothing may write the object store after that.
+//
+// Each FIX_* constant switches one rule to the code at 96a717442 (lane A).
+// `fixed` is that code; `current` is the code before it.
+//
+//   quint run docs/spec/GitCache.qnt --main fixed --invariant safety \
+//     --max-steps 16 --max-samples 200000 --seed 0x1
+//
+// The same command with any other module reports a counterexample.
+module gitcache {
+  // Doors write nothing; before, a door repaired a trailing cache itself,
+  // with no serving lease.
+  const FIX_NO_DOOR_WRITE: bool
+  // An absent cache, and an ancestor of the row within TRAIL_HOPS, trail;
+  // before, only the row's direct parent (or none, for a parentless row).
+  const FIX_TRAILS: bool
+  // The empty seed trails any row.
+  const FIX_SEED_TRAILS: bool
+  // Adoption follows a legacy chain back to the row within ADOPT_HOPS;
+  // before, only a manifest whose parent is the row.
+  const FIX_ADOPT_CHAIN: bool
+  // Guards the fix must keep: adoption checks the repository is ungoverned,
+  // and that the cache descends from the row.
+  const GUARD_UNGOVERNED: bool
+  const GUARD_DESCENDS: bool
+  // Assumption, not code: governance is turned on only when no legacy push
+  // is waiting to be adopted. Nothing enforces it; see `governUnreconciled`.
+  const ASSUME_RECONCILED_GOVERN: bool
+
+  type M = { parent: int, empty: bool }
+  type Push = { phase: str, base: int, seen: int }
+
+  pure val NONE = -1
+  pure val SEED = 0                   // the empty manifest's id
+  pure val CHAIN_HOPS = 32            // CHAIN_HOPS in land.rs
+  pure val ALL_HOPS = 16              // more than any chain the bounds allow
+  pure val MAX_MANIFESTS = 8
+  pure val PUSHERS = Set(1, 2)
+  pure val LEGACY_PUSHES = 2
+  pure val IDLE: Push = { phase: "idle", base: NONE, seen: 0 }
+
+  pure def parentOf(ms: int -> M, m: int): int = if (m == NONE) NONE else ms.get(m).parent
+
+  // `anc` is among `from`'s first `hops` parents; NONE stands for reaching
+  // the root.
+  pure def within(ms: int -> M, from: int, anc: int, hops: int): bool =
+    1.to(hops).fold({ p: parentOf(ms, from), found: false }, (acc, _i) =>
+      if (acc.found) acc
+      else if (acc.p == anc) { p: acc.p, found: true }
+      else { p: parentOf(ms, acc.p), found: false }).found
+
+  // ---- State -------------------------------------------------------------
+
+  var row: int                // committed manifest, NONE before the first
+  var cache: int              // object-store pointer, NONE before any write
+  var cacheVer: int           // its ETag; 0 while absent
+  var manifests: int -> M
+  var nextId: int
+  var seeded: bool
+  var governed: bool
+  var frozen: bool
+  var leases: int
+  var push: int -> Push
+  var legacyLeft: int
+  // History variables; they constrain nothing.
+  var outOfBand: bool         // a legacy write the rollout rules forbid
+  var refused: bool           // a door answered 409
+  var frozenWrite: bool       // the object store was written after the freeze
+  var forked: bool            // the row moved to a non-descendant
+  var governedAdopt: bool     // a governed repository's row was adopted
+
+  // ---- Door rules ----------------------------------------------------------
+
+  def isSeed(m: int): bool = m != NONE and manifests.get(m).empty
+
+  def trails(r: int, c: int): bool =
+    if (c == NONE) FIX_TRAILS or within(manifests, r, NONE, 1)
+    else if (isSeed(c) and FIX_SEED_TRAILS) true
+    else within(manifests, r, c, if (FIX_TRAILS) CHAIN_HOPS else 1)
+
+  def adoptable(r: int, c: int): bool = and {
+    c != NONE,
+    not(GUARD_DESCENDS) or within(manifests, c, r, if (FIX_ADOPT_CHAIN) CHAIN_HOPS else 1),
+    not(GUARD_UNGOVERNED) or not(governed),
+  }
+
+  def inFlight: bool = PUSHERS.exists(p => push.get(p).phase != "idle")
+
+  // ---- Actions -------------------------------------------------------------
+
+  action init = all {
+    row' = NONE, cache' = NONE, cacheVer' = 0,
+    manifests' = Map(SEED -> { parent: NONE, empty: true }),
+    nextId' = 1, seeded' = false, governed' = false, frozen' = false,
+    leases' = 0, push' = PUSHERS.mapBy(_ => IDLE), legacyLeft' = LEGACY_PUSHES,
+    outOfBand' = false, refused' = false, frozenWrite' = false,
+    forked' = false, governedAdopt' = false,
+  }
+
+  // The announcement's seed: IfNoneMatch *, after the name is reserved.
+  // Ingest refuses the announcement once deletion has frozen the community.
+  action seed = all {
+    not(seeded),
+    not(frozen),
+    seeded' = true,
+    cache' = if (cacheVer == 0) SEED else cache,
+    cacheVer' = if (cacheVer == 0) 1 else cacheVer,
+    frozenWrite' = (frozenWrite or (frozen and cacheVer == 0)),
+    row' = row, manifests' = manifests, nextId' = nextId, governed' = governed,
+    frozen' = frozen, leases' = leases, push' = push, legacyLeft' = legacyLeft,
+    outOfBand' = outOfBand, refused' = refused, forked' = forked,
+    governedAdopt' = governedAdopt,
+  }
+
+  // A door loads the committed state. It runs under no lease; a request
+  // admitted before the freeze can still load after it.
+  action load(p: int): bool = {
+    val r = if (row == NONE) cache else row   // seed an empty row
+    val repair = not(FIX_NO_DOOR_WRITE) and r != NONE and cache != r and trails(r, cache)
+    val outcome =
+      if (r == NONE or cache == r) "same"
+      else if (trails(r, cache)) "trails"
+      else if (adoptable(r, cache)) "adopt"
+      else "refuse"
+    all {
+      push.get(p).phase == "idle",
+      row' = if (outcome == "adopt") cache else r,
+      cache' = if (repair) r else cache,
+      cacheVer' = if (repair) cacheVer + 1 else cacheVer,
+      frozenWrite' = (frozenWrite or (repair and frozen)),
+      forked' = (forked or (outcome == "adopt" and not(within(manifests, cache, r, ALL_HOPS)))),
+      governedAdopt' = (governedAdopt or (outcome == "adopt" and governed)),
+      refused' = (refused or outcome == "refuse"),
+      push' = push.set(p,
+        if (outcome == "refuse") IDLE
+        else {
+          phase: "loaded",
+          base: if (outcome == "adopt") cache else r,
+          seen: if (repair) cacheVer + 1 else cacheVer,
+        }),
+      manifests' = manifests, nextId' = nextId, seeded' = seeded,
+      governed' = governed, frozen' = frozen, leases' = leases,
+      legacyLeft' = legacyLeft, outOfBand' = outOfBand,
+    }
+  }
+
+  // A load not followed by a land: the default-branch GET, or a push
+  // refused before it.
+  action abandon(p: int): bool = all {
+    push.get(p).phase == "loaded",
+    push' = push.set(p, IDLE),
+    row' = row, cache' = cache, cacheVer' = cacheVer, manifests' = manifests,
+    nextId' = nextId, seeded' = seeded, governed' = governed, frozen' = frozen,
+    leases' = leases, legacyLeft' = legacyLeft, outOfBand' = outOfBand,
+    refused' = refused, frozenWrite' = frozenWrite, forked' = forked,
+    governedAdopt' = governedAdopt,
+  }
+
+  // The land: take the serving lease, swap the row from the loaded manifest
+  // to a new one built on it. A lost swap answers 409 superseded.
+  action land(p: int): bool = {
+    val pr = push.get(p)
+    val won = row == pr.base
+    all {
+      pr.phase == "loaded",
+      not(frozen),
+      nextId < MAX_MANIFESTS,
+      row' = if (won) nextId else row,
+      manifests' = if (won) manifests.put(nextId, { parent: pr.base, empty: false }) else manifests,
+      nextId' = if (won) nextId + 1 else nextId,
+      leases' = if (won) leases + 1 else leases,
+      push' = push.set(p, if (won) { ...pr, phase: "landed", base: nextId } else IDLE),
+      cache' = cache, cacheVer' = cacheVer, seeded' = seeded, governed' = governed,
+      frozen' = frozen, legacyLeft' = legacyLeft, outOfBand' = outOfBand,
+      refused' = refused, frozenWrite' = frozenWrite, forked' = forked,
+      governedAdopt' = governedAdopt,
+    }
+  }
+
+  // After commit, under the lease: CAS the cache on the loaded ETag. The
+  // write may be lost, and may lose its race; either leaves the cache
+  // trailing.
+  action cacheWrite(p: int): bool = {
+    val pr = push.get(p)
+    all {
+      pr.phase == "landed",
+      nondet lost = Set(true, false).oneOf()
+      val wins = not(lost) and cacheVer == pr.seen
+      all {
+        cache' = if (wins) pr.base else cache,
+        cacheVer' = if (wins) cacheVer + 1 else cacheVer,
+        frozenWrite' = (frozenWrite or (wins and frozen)),
+      },
+      leases' = leases - 1,
+      push' = push.set(p, IDLE),
+      row' = row, manifests' = manifests, nextId' = nextId, seeded' = seeded,
+      governed' = governed, frozen' = frozen, legacyLeft' = legacyLeft,
+      outOfBand' = outOfBand, refused' = refused, forked' = forked,
+      governedAdopt' = governedAdopt,
+    }
+  }
+
+  // A relay that predates governed lands writes the cache only. The
+  // rollout allows it on an ungoverned repository, built on the row or on
+  // a legacy chain built on it, while no current relay is writing.
+  action legacyPush = {
+    val allowed = and {
+      not(governed),
+      not(inFlight),
+      row == NONE or cache == row or within(manifests, cache, row, ALL_HOPS),
+    }
+    all {
+      legacyLeft > 0,
+      not(frozen),
+      nextId < MAX_MANIFESTS,
+      cache' = nextId,
+      cacheVer' = cacheVer + 1,
+      manifests' = manifests.put(nextId, { parent: cache, empty: false }),
+      nextId' = nextId + 1,
+      legacyLeft' = legacyLeft - 1,
+      outOfBand' = (outOfBand or not(allowed)),
+      row' = row, seeded' = seeded, governed' = governed, frozen' = frozen,
+      leases' = leases, push' = push, refused' = refused,
+      frozenWrite' = frozenWrite, forked' = forked, governedAdopt' = governedAdopt,
+    }
+  }
+
+  action govern = all {
+    not(governed),
+    not(ASSUME_RECONCILED_GOVERN) or row == NONE or cache == row or trails(row, cache),
+    governed' = true,
+    row' = row, cache' = cache, cacheVer' = cacheVer, manifests' = manifests,
+    nextId' = nextId, seeded' = seeded, frozen' = frozen, leases' = leases,
+    push' = push, legacyLeft' = legacyLeft, outOfBand' = outOfBand,
+    refused' = refused, frozenWrite' = frozenWrite, forked' = forked,
+    governedAdopt' = governedAdopt,
+  }
+
+  // Deletion drains the serving leases, then freezes the inventory.
+  action freeze = all {
+    not(frozen),
+    leases == 0,
+    frozen' = true,
+    row' = row, cache' = cache, cacheVer' = cacheVer, manifests' = manifests,
+    nextId' = nextId, seeded' = seeded, governed' = governed, leases' = leases,
+    push' = push, legacyLeft' = legacyLeft, outOfBand' = outOfBand,
+    refused' = refused, frozenWrite' = frozenWrite, forked' = forked,
+    governedAdopt' = governedAdopt,
+  }
+
+  action step = any {
+    nondet p = PUSHERS.oneOf()
+    any { load(p), abandon(p), land(p), cacheWrite(p) },
+    seed,
+    legacyPush,
+    govern,
+    freeze,
+  }
+
+  // ---- Invariants ----------------------------------------------------------
+
+  // A repository is refused only after a write the rollout forbids: the
+  // seed race, lost cache writes and allowed legacy chains strand nothing.
+  val noStrand: bool = not(outOfBand) implies not(refused)
+
+  // Nothing writes the object store after deletion froze its inventory.
+  val noWriteAfterFreeze: bool = not(frozenWrite)
+
+  // The row only moves forward: every move keeps the old row in its history.
+  val rowLinear: bool = not(forked)
+
+  // A governed repository's row moves only by a land.
+  val governedMovesOnlyByLand: bool = not(governedAdopt)
+
+  val safety: bool = and { noStrand, noWriteAfterFreeze, rowLinear, governedMovesOnlyByLand }
+}
+
+module fixed {
+  import gitcache(FIX_NO_DOOR_WRITE = true, FIX_TRAILS = true, FIX_SEED_TRAILS = true,
+    FIX_ADOPT_CHAIN = true, GUARD_UNGOVERNED = true, GUARD_DESCENDS = true, ASSUME_RECONCILED_GOVERN = true).*
+}
+
+// The code before lane A: violates safety.
+module current {
+  import gitcache(FIX_NO_DOOR_WRITE = false, FIX_TRAILS = false, FIX_SEED_TRAILS = false,
+    FIX_ADOPT_CHAIN = false, GUARD_UNGOVERNED = true, GUARD_DESCENDS = true, ASSUME_RECONCILED_GOVERN = true).*
+}
+
+// A door repairs a trailing cache with no lease: violates noWriteAfterFreeze
+// (JM 6, Wes 4846921690).
+module doorWriteOnly {
+  import gitcache(FIX_NO_DOOR_WRITE = false, FIX_TRAILS = true, FIX_SEED_TRAILS = true,
+    FIX_ADOPT_CHAIN = true, GUARD_UNGOVERNED = true, GUARD_DESCENDS = true, ASSUME_RECONCILED_GOVERN = true).*
+}
+
+// Only the row's direct parent trails: two lost cache writes violate
+// noStrand.
+module oneHopTrailOnly {
+  import gitcache(FIX_NO_DOOR_WRITE = true, FIX_TRAILS = false, FIX_SEED_TRAILS = true,
+    FIX_ADOPT_CHAIN = true, GUARD_UNGOVERNED = true, GUARD_DESCENDS = true, ASSUME_RECONCILED_GOVERN = true).*
+}
+
+// The seed that wins after a first push does not trail: violates noStrand
+// (JM 5, Wes 4846921596, Will 4847165964).
+module seedRaceOnly {
+  import gitcache(FIX_NO_DOOR_WRITE = true, FIX_TRAILS = true, FIX_SEED_TRAILS = false,
+    FIX_ADOPT_CHAIN = true, GUARD_UNGOVERNED = true, GUARD_DESCENDS = true, ASSUME_RECONCILED_GOVERN = true).*
+}
+
+// Only a direct legacy child is adopted: two legacy pushes violate noStrand
+// (Will 4847165983).
+module oneHopAdoptOnly {
+  import gitcache(FIX_NO_DOOR_WRITE = true, FIX_TRAILS = true, FIX_SEED_TRAILS = true,
+    FIX_ADOPT_CHAIN = false, GUARD_UNGOVERNED = true, GUARD_DESCENDS = true, ASSUME_RECONCILED_GOVERN = true).*
+}
+
+// Adoption without the governance check: violates governedMovesOnlyByLand.
+module adoptGovernedOnly {
+  import gitcache(FIX_NO_DOOR_WRITE = true, FIX_TRAILS = true, FIX_SEED_TRAILS = true,
+    FIX_ADOPT_CHAIN = true, GUARD_UNGOVERNED = false, GUARD_DESCENDS = true, ASSUME_RECONCILED_GOVERN = true).*
+}
+
+// Adoption without the ancestry check: violates rowLinear.
+module adoptForkOnly {
+  import gitcache(FIX_NO_DOOR_WRITE = true, FIX_TRAILS = true, FIX_SEED_TRAILS = true,
+    FIX_ADOPT_CHAIN = true, GUARD_UNGOVERNED = true, GUARD_DESCENDS = false, ASSUME_RECONCILED_GOVERN = true).*
+}
+
+// Governance turned on while a legacy push waits to be adopted: the row is
+// governed, so the push is never adopted and every write gets 409.
+module governUnreconciled {
+  import gitcache(FIX_NO_DOOR_WRITE = true, FIX_TRAILS = true, FIX_SEED_TRAILS = true,
+    FIX_ADOPT_CHAIN = true, GUARD_UNGOVERNED = true, GUARD_DESCENDS = true,
+    ASSUME_RECONCILED_GOVERN = false).*
+}

@@ -1097,6 +1097,49 @@ caller as the pusher. The TLA+ model, which has the push policy, reports the
 same behavior as a violation of `PublishIsAuthorizedChange` (the seeded error
 `report-unauthorized`).
 
+### The cache beside the row
+
+`docs/spec/GitCache.qnt` models one repository's row and object-store cache.
+A land swaps the row under the serving lease, then writes the cache by CAS on
+the ETag it loaded, and that write can be lost. The announcement seeds the
+cache with the empty manifest (IfNoneMatch \*), and a first push can land
+before the seed does. A door loads committed state and writes nothing to the
+object store. A legacy relay writes only the cache. Deletion waits for the
+serving leases to drain, then freezes the inventory.
+
+| Invariant | Meaning |
+|---|---|
+| `noStrand` | a door refuses only after a legacy write the rollout forbids |
+| `noWriteAfterFreeze` | nothing writes the object store after the freeze |
+| `rowLinear` | every move of the row keeps the old row in its history |
+| `governedMovesOnlyByLand` | a governed repository's row is never adopted |
+
+| Module | Restores | Result |
+|---|---|---|
+| `fixed` | the code at lane A | satisfies `safety` |
+| `doorWriteOnly` | a door repairing the cache with no lease | violates `noWriteAfterFreeze` |
+| `oneHopTrailOnly` | only the row's parent trails | violates `noStrand` |
+| `seedRaceOnly` | the seed that wins after a first push does not trail | violates `noStrand` |
+| `oneHopAdoptOnly` | only a direct legacy child is adopted | violates `noStrand` |
+| `adoptGovernedOnly` | adoption without the governance check | violates `governedMovesOnlyByLand` |
+| `adoptForkOnly` | adoption without the ancestry check | violates `rowLinear` |
+| `governUnreconciled` | governance turned on over a pending legacy push | violates `noStrand` |
+| `current` | the code before lane A | violates `safety` |
+
+```
+quint run docs/spec/GitCache.qnt --main fixed --invariant safety \
+  --max-steps 16 --max-samples 1000000 --seed 0x1
+```
+
+Each fault module violates only the invariant named in the table. The model
+assumes governance is turned on only when the cache trails the row; that is
+an operating rule, not a check in the code, and `governUnreconciled` shows
+what happens without it. Every chain within the bounds is shorter than
+`CHAIN_HOPS`, so the model doesn't check that a longer chain is refused. The
+default-branch GET is modeled as the push's load followed by no land. The
+real GET adopts but does not seed the row, so the model allows more than the
+code does.
+
 ### Evidence about the implementation
 
 The models are about the design. Three things connect them to the code. The
@@ -1211,6 +1254,7 @@ model. They are kept as aliases in `GitOnObjectStore.tla`: `Inv_NoFork` and
 | Linearizable refs (T3) | TLC refinement, finite instances; Lean (`pointer_step_legal`), unbounded, pointer discipline only | A3, E1, H1, G1 |
 | Authorized publication (T4) | TLC, finite instances | G1; policy correctness not covered |
 | Landed write reported as landed; ref-state events ordered as the manifests | Quint, bounded; unstamped parent (C1) by code and test | — |
+| Cache seed, repair and adoption strand nothing and leave the row linear | Quint (`GitCache.qnt`), bounded | Governance turned on over a trailing cache |
 | Model matches the code | Tests and review | — |
 | A1/A2/A3 hold on backend | Empirical | Conformance probe (gate) |
 | Liveness / latency | Empirical | Benchmark (out of scope) |

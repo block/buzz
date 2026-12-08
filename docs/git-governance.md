@@ -294,11 +294,17 @@ results are exhaustive for those instances only. They don't cover every
 combination of rules, the parsers, or the resource limits (document size,
 evidence and grant list limits, `MAX_BROUGHT`).
 
-**The pointer models end at the row.** `GitGovernanceLand.tla` has one
-pointer, the row. It leaves out the object-store cache, the empty seed
-written at announcement, the cache repair and the adoption of a legacy push,
-and `GitPushPath.qnt` starts from a stamped manifest. Those transitions are
-covered by tests, not by a model.
+**The cache is modeled apart from the row.** `GitGovernanceLand.tla` has
+one pointer, the row, and `GitPushPath.qnt` starts from a stamped manifest.
+`GitCache.qnt` adds the object-store cache beside the row: the empty seed
+written at announcement, lost cache writes, the doors that load committed
+state, legacy pushes and their adoption, and deletion's freeze. Its bounds
+are two pushers, two legacy pushes and eight manifests, so every chain it
+builds is shorter than `CHAIN_HOPS`: it shows that chains within the bound
+are followed, not that a longer one is refused. Its one assumption is that
+governance is turned on only when no legacy push is waiting to be adopted.
+Without that assumption, writes to such a repository get 409 until an
+operator reconciles it.
 
 In `GitPushPath.qnt`, a COMMIT that returns an error has an unknown outcome,
 not a failure: it may have committed with its acknowledgement lost. The
