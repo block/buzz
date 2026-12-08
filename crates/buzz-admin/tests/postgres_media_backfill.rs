@@ -411,10 +411,10 @@ async fn calendar_dates_limit_import_across_bounded_runs() {
         .await;
         let mut args = vec!["submit"];
         if let Some(start) = start {
-            args.extend(["--st_date", start]);
+            args.extend(["--st-date", start]);
         }
         if let Some(end) = end {
-            args.extend(["--end_date", end]);
+            args.extend(["--end-date", end]);
         }
         let id = stdout(invoke(&database, &endpoint, &args).await);
         sqlx::query("UPDATE media_backfill_requests SET cutoff=to_timestamp($2) WHERE id=$1")

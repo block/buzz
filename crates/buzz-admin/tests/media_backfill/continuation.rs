@@ -102,7 +102,18 @@ async fn closed_communities_do_not_strand_active_uploaders() {
     bucket.lock().unwrap().entries.sort_by(|a, b| a.0.cmp(&b.0));
     let (endpoint, server) = serve_bucket(bucket).await;
     let id = stdout(invoke(&database, &endpoint, &["submit"]).await);
-    let done = state(&database, &endpoint, &["run", &id]).await;
+    let output = invoke(&database, &endpoint, &["run", &id]).await;
+    let log = String::from_utf8(output.stderr.clone()).unwrap();
+    let skips: Vec<_> = log
+        .lines()
+        .filter(|line| line.starts_with("Skipped "))
+        .collect();
+    assert_eq!(
+        skips,
+        [missing, tombstoned, quiescing, fenced]
+            .map(|id| format!("Skipped unavailable community {id} (entries: 1)"))
+    );
+    let done: Value = serde_json::from_str(&stdout(output)).unwrap();
     assert_eq!(done["completed"], true);
     assert_eq!(done["examined"], 6);
     assert_eq!(done["inserted"], 1);

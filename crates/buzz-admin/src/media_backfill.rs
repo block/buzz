@@ -26,15 +26,15 @@ pub enum Command {
         last_days: Option<i32>,
         /// First UTC calendar date to include (YYYY-MM-DD).
         #[arg(
-            long = "st_date",
-            visible_alias = "st-date",
+            long = "st-date",
+            visible_alias = "st_date",
             conflicts_with = "last_days"
         )]
         st_date: Option<NaiveDate>,
         /// Last UTC calendar date to include (YYYY-MM-DD), up to submission.
         #[arg(
-            long = "end_date",
-            visible_alias = "end-date",
+            long = "end-date",
+            visible_alias = "end_date",
             conflicts_with = "last_days"
         )]
         end_date: Option<NaiveDate>,
@@ -243,7 +243,13 @@ async fn process_page(
             page_end: rest.is_empty(),
             next,
         };
-        *request = import_group(db, media, &page, group, checkpoint, report.as_deref_mut()).await?;
+        let progress =
+            import_group(db, media, &page, group, checkpoint, report.as_deref_mut()).await?;
+        let skipped = progress.skipped_community_entries - request.skipped_community_entries;
+        if let Some(id) = community.filter(|_| skipped > 0) {
+            eprintln!("Skipped unavailable community {id} (entries: {skipped})");
+        }
+        *request = progress;
         if rest.is_empty() {
             return Ok(());
         }

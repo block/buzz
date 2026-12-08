@@ -305,7 +305,7 @@ count and cutoff together. It includes a receipt exactly 30 days before the
 cutoff. Alternatively, specify either or both UTC calendar dates on submission:
 
 ```sh
-id=$(buzz-admin media-backfill submit --st_date 2026-11-01 --end_date 2026-11-03)
+id=$(buzz-admin media-backfill submit --st-date 2026-11-01 --end-date 2026-11-03)
 buzz-admin media-backfill run "$id" --batch-size 2 --max-batches 1
 buzz-admin media-backfill inspect "$id"
 buzz-admin media-backfill run "$id"
@@ -318,10 +318,19 @@ Every resume uses the saved window. S3 keys are grouped by community
 and file hash, so the runner still lists the full prefix and checks each
 receipt's upload timestamp.
 
-For the first run, use a test environment with a known historical upload. Time
-one bounded run, for example `time buzz-admin media-backfill run "$id" --max-batches 1`.
-It processes one page and commits real rows. Inspect the saved position and
-counters, then resume the same request. The default is 250 entries per S3 page.
+Choose an environment that retained historical upload receipts. Confirm the
+database and bucket belong to that environment, then time a small first run:
+
+```sh
+time buzz-admin media-backfill run "$id" --batch-size 10 --max-batches 1
+buzz-admin media-backfill inspect "$id"
+```
+
+This reads at most ten listing entries and commits eligible rows. Check the
+counters and use deletion preview to verify a known historical upload covered
+by the run before expanding it. If every entry was skipped because the
+communities were unavailable, recheck the database and bucket before resuming.
+The default is 250 entries per S3 page.
 Each community group commits its uploader rows and resume position together.
 
 A valid receipt supplies the uploader even if the upload returned an error after
@@ -349,7 +358,9 @@ run and investigate unexpected counts or preview results before continuing.
   deletion lock. Missing, tombstoned, quiescing or fenced communities allow
   the cursor to advance. `skipped_community_entries` counts the affected
   entries, and `last_skipped_community` identifies the latest such community.
-  Submit a fresh request if it later reopens. Entries added behind a saved
+  The runner prints each skipped community ID and entry count to stderr. To
+  retain the list across runs, append stderr with `2>>"$id.log"` on each run.
+  Submit a fresh request if a skipped community reopens. Entries added behind a saved
   cursor or after submission also need a fresh request.
 - `skipped_unknown_keys` counts entries whose names do not look like JSON
   receipts, such as directory markers. An invalid JSON receipt key, a damaged
