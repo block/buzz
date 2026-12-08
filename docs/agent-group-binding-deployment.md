@@ -2,7 +2,7 @@
 
 A group can own an agent key ([NIP-OA, Group Ownership](nips/NIP-OA.md#group-ownership)).
 The relay stores each binding in `agent_group_bindings` (migration
-`0120_agent_group_bindings.sql`), and serves new bindings at
+`0125_agent_group_bindings.sql`), and serves new bindings at
 `POST /agent-bindings` only when `BUZZ_AGENT_BINDINGS=true`. The default is
 off, and while it is off the route answers 404.
 
@@ -18,13 +18,13 @@ The binding is enforced by every writer that reads the table:
 
 - The personal owner writer refuses a bound key (`user.rs`, shared by direct
   links and invite claims).
-- The group roster writer allows a bound key only as a guest
+- The group roster writer refuses a bound key in any role
   (`put_members_on` in `channel_members.rs`).
 - A group archive, restore or delete moves the group's bindings.
 
 A relay release from before this table ignores it. If that release serves
 while a binding exists, it can give the bound key a personal owner, or put it
-in a group as a member, admin or owner. A deletion executor from before the
+in a group. A deletion executor from before the
 table leaves its rows behind (see the tenant-table rules in
 [database.md](database.md)).
 

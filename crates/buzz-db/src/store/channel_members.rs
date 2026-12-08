@@ -1017,6 +1017,12 @@ async fn put_members_on(
             ))));
             continue;
         }
+        if bound.contains(target.pubkey) {
+            decided.push(Err(DbError::AccessDenied(
+                crate::agent_binding::GROUP_PEOPLE_ONLY.to_string(),
+            )));
+            continue;
+        }
         let actor = invited_by.unwrap_or(target.pubkey);
         let current_role = roles.get(target.pubkey).cloned();
         if archived && current_role.is_none() {
@@ -1051,13 +1057,6 @@ async fn put_members_on(
                     continue;
                 }
             };
-
-        if bound.contains(target.pubkey) && effective_role != MemberRole::Guest {
-            decided.push(Err(DbError::AccessDenied(
-                crate::agent_binding::AGENT_GUEST_ONLY.to_string(),
-            )));
-            continue;
-        }
 
         let was_owner = current_role.as_deref() == Some("owner");
         let is_owner = effective_role == MemberRole::Owner;
