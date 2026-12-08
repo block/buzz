@@ -407,7 +407,9 @@ relay always keeps three rules for it:
   agent here is a pubkey whose owner the relay has recorded from a NIP-OA
   owner attestation or a NIP-FI agent token. The check runs when someone is
   added, so a key added before its owner is first recorded counts as a
-  person and stays in the group.
+  person and stays in the group. A group takes no posts, so a kind:9000 that
+  asks for the [`writer`](#writer-role) role is refused too, with
+  `a group has no writer role`.
 
 Anyone can create a group and becomes its owner. A group takes only the
 kinds that manage it: kind:5, 9000, 9001, 9002, 9005, 9007, 9008 and 9022,
