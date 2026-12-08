@@ -3,7 +3,7 @@ use crate::{CommunityTx, DbError, Result};
 use buzz_core::governance::{Evidence, EvidenceBody, RepoCoordinate};
 use sqlx::Row;
 
-/// Maximum current evidence statements evaluated in one land; exceeding it is an error.
+/// Maximum current evidence statements evaluated for one candidate head; exceeding it is an error.
 pub const MAX_EVIDENCE_ROWS: i64 = 10_000;
 
 /// The producer's class as a verified NIP-FI assertion stated it when the
@@ -74,9 +74,12 @@ pub async fn read_in_transaction(
             FROM candidates
             ORDER BY actor_pubkey, evidence->>'git_ref', evidence->>'head', evidence->>'base',
                      evidence->'body'->>'type', evidence->'body'->>'name', seq DESC
+        ), ranked AS (
+            SELECT *, row_number() OVER (PARTITION BY evidence->>'head' ORDER BY seq) AS head_row
+            FROM latest
         )
-        SELECT seq, encode(actor_pubkey,'hex') AS actor, evidence, issuer
-        FROM latest ORDER BY seq LIMIT $4",
+        SELECT seq, encode(actor_pubkey,'hex') AS actor, evidence, issuer, head_row
+        FROM ranked WHERE head_row <= $4 ORDER BY seq",
     )
     .bind(community.as_uuid())
     .bind(repo.to_string())
@@ -84,13 +87,13 @@ pub async fn read_in_transaction(
     .bind(MAX_EVIDENCE_ROWS + 1)
     .fetch_all(tx.conn())
     .await?;
-    if rows.len() > MAX_EVIDENCE_ROWS as usize {
-        return Err(DbError::InvalidData(
-            "unavailable: current evidence exceeds limit".into(),
-        ));
-    }
     rows.into_iter()
         .map(|row| {
+            if row.try_get::<i64, _>("head_row")? > MAX_EVIDENCE_ROWS {
+                return Err(DbError::InvalidData(
+                    "unavailable: current evidence exceeds limit for candidate head".into(),
+                ));
+            }
             let evidence: Evidence = serde_json::from_value(row.try_get("evidence")?)?;
             evidence.validate().map_err(DbError::InvalidData)?;
             if evidence.community != *community.as_uuid() || evidence.repo != repo.to_string() {

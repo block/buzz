@@ -247,6 +247,29 @@ async fn repeated_evidence_counts_once_toward_limit() {
 
 #[tokio::test]
 #[ignore = "requires PostgreSQL"]
+async fn evidence_limit_is_independent_for_each_candidate_head() {
+    let (state, tenant, _, subject) = fixture().await;
+    let heads = ["a".repeat(40), "c".repeat(40)];
+    sqlx::query("INSERT INTO audit_log (community_id,seq,hash,action,actor_pubkey,detail)
+        SELECT $1,100000+n,decode(md5(n::text),'hex'),'git_evidence',decode(md5(n::text),'hex'),
+               jsonb_set($2::jsonb,'{evidence,head}',to_jsonb(CASE WHEN n % 2 = 0 THEN $3::text ELSE $4::text END))
+        FROM generate_series(1,10001) n")
+        .bind(tenant.community().as_uuid()).bind(serde_json::json!({"evidence":subject}))
+        .bind(&heads[0]).bind(&heads[1]).execute(state.db.pool()).await.unwrap();
+    let mut tx = state
+        .db
+        .begin_event_write_transaction(buzz_db::WriteScope::Community(tenant.community()))
+        .await
+        .unwrap();
+    let rows =
+        buzz_db::git_evidence::read_in_transaction(&mut tx, &subject.repo.parse().unwrap(), &heads)
+            .await
+            .unwrap();
+    assert_eq!(rows.len(), 10001);
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
 async fn evidence_subject_limit_allows_existing_subject_updates() {
     let (state, tenant, keys, mut subject) = fixture().await;
     sqlx::query(
