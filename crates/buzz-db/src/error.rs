@@ -75,7 +75,7 @@ pub enum DbError {
     ChannelNameTaken(String),
 
     /// Another group in the community already has this name (the
-    /// `idx_channels_group_name` index, migration 0119).
+    /// `idx_channels_group_name` index, migration 0121).
     #[error("a group named \"{0}\" already exists")]
     GroupNameTaken(String),
 

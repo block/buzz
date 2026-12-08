@@ -475,7 +475,7 @@ async fn a_group_takes_no_posts() {
 /// refused before it gets there), and kind:9002 refuses the rename through
 /// ingest. A group may share a stream's name, whichever came first, since a
 /// group is mentioned with `@` and a channel with `#`.
-/// Mutation: drop migration 0119's index, or the `GROUP_NAME_INDEX` arm of
+/// Mutation: drop migration 0121's index, or the `GROUP_NAME_INDEX` arm of
 /// `listed_name_taken`, or the `GroupNameTaken` arms in ingest → RED.
 #[tokio::test]
 #[ignore = "requires Postgres"]
