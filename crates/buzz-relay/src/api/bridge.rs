@@ -5307,35 +5307,41 @@ pub(crate) mod postgres_tests {
                 true,
                 StatusCode::OK,
                 "kind_3",
+                "human",
             ),
             (
                 serde_json::to_vec(&profile).expect("profile JSON"),
                 true,
                 StatusCode::OK,
                 "profile_update",
+                "human",
             ),
             (
                 serde_json::to_vec(&archive).expect("archive JSON"),
                 true,
                 StatusCode::BAD_REQUEST,
                 "identity_archive",
+                "human",
             ),
             (
+                // Parsing fails before admission.
                 b"not JSON".to_vec(),
                 true,
                 StatusCode::BAD_REQUEST,
                 "invalid",
+                "unknown",
             ),
             (
                 b"not JSON".to_vec(),
                 false,
                 StatusCode::UNAUTHORIZED,
                 "unknown",
+                "unknown",
             ),
         ];
         let (recorder, handle) = crate::metrics::readiness_test_recorder();
         let _guard = metrics::set_default_local_recorder(&recorder);
-        for (body, authenticated, status, event_type) in cases {
+        for (body, authenticated, status, event_type, actor) in cases {
             let mut headers = HeaderMap::new();
             if authenticated {
                 headers.insert(
@@ -5355,8 +5361,9 @@ pub(crate) mod postgres_tests {
                         && line.contains("action=\"/events\"")
                         && line.contains(&format!("code=\"{}\"", status.as_u16()))
                         && line.contains(&format!("event_type=\"{event_type}\""))
+                        && line.contains(&format!("actor_type=\"{actor}\""))
                         && line.ends_with(" 1")),
-                    "{exported}"
+                    "{event_type} {actor}: {exported}"
                 );
             }
         }
@@ -6973,9 +6980,11 @@ pub(crate) mod postgres_tests {
     /// Bridge reads carry the caller's `actor_type` on the HTTP request
     /// metrics: `agent` for a signed request with a valid NIP-OA tag, `human`
     /// for one without, `unknown` for a request refused before admission.
+    /// The proof is per request: the same agent key, already linked to its
+    /// owner, is `human` on a later request without the tag.
     /// Mutations: drop `admitted_agent` from `ProvenCaller::admit_member`,
-    /// return the delegation-only owner from the membership gate, or drop the
-    /// label in `track_metrics` → RED.
+    /// return the delegation-only owner from the membership gate, classify
+    /// by the stored owner, or drop the label in `track_metrics` → RED.
     #[tokio::test(flavor = "current_thread")]
     #[ignore = "requires Postgres"]
     async fn bridge_reads_are_counted_by_actor_type() {
@@ -6987,21 +6996,30 @@ pub(crate) mod postgres_tests {
         let (recorder, handle) = crate::metrics::readiness_test_recorder();
         let _guard = metrics::set_default_local_recorder(&recorder);
 
+        // A different body gives the untagged agent request its own NIP-98
+        // event, so the replay guard does not refuse it.
+        let untagged_body = br#"[{"kinds":[1],"limit":2}]"#.as_slice();
         for route in ["/query", "/count"] {
             let url = format!("https://{host}{route}");
             let mut tagged = make_nip98_headers(&agent, &url, "POST", QUERY_BODY);
             tagged.insert("x-auth-tag", tag.parse().expect("header value"));
             let cases = [
-                (tagged, StatusCode::OK),
+                (tagged, QUERY_BODY, StatusCode::OK),
                 (
-                    make_nip98_headers(&human, &url, "POST", QUERY_BODY),
+                    make_nip98_headers(&agent, &url, "POST", untagged_body),
+                    untagged_body,
                     StatusCode::OK,
                 ),
-                (HeaderMap::new(), StatusCode::UNAUTHORIZED),
+                (
+                    make_nip98_headers(&human, &url, "POST", QUERY_BODY),
+                    QUERY_BODY,
+                    StatusCode::OK,
+                ),
+                (HeaderMap::new(), QUERY_BODY, StatusCode::UNAUTHORIZED),
             ];
-            for (headers, status) in cases {
+            for (headers, body, status) in cases {
                 assert_eq!(
-                    oneshot_request(state.clone(), "POST", route, &host, headers, QUERY_BODY).await,
+                    oneshot_request(state.clone(), "POST", route, &host, headers, body).await,
                     status,
                     "{route}"
                 );
@@ -7010,14 +7028,16 @@ pub(crate) mod postgres_tests {
 
         let exported = handle.render();
         for route in ["/query", "/count"] {
-            for (actor, status) in [("agent", 200), ("human", 200), ("unknown", 401)] {
+            for (actor, status, count) in
+                [("agent", 200, 1), ("human", 200, 2), ("unknown", 401, 1)]
+            {
                 for metric in ["http_requests_total{", "http_request_latency_ms_count{"] {
                     assert!(
                         exported.lines().any(|line| line.starts_with(metric)
                             && line.contains(&format!("action=\"{route}\""))
                             && line.contains(&format!("code=\"{status}\""))
                             && line.contains(&format!("actor_type=\"{actor}\""))
-                            && line.ends_with(" 1")),
+                            && line.ends_with(&format!(" {count}"))),
                         "{route} {actor}: {exported}"
                     );
                 }
@@ -8234,13 +8254,19 @@ pub(crate) mod postgres_tests {
     /// `/buzz/v1/me/sidebar` and git `info/refs`: an owner other than the stored one, a banned
     /// owner, and a failed owner-link write. The body never shows which step
     /// refused or that a stored owner exists.
+    /// The admitted token-only `/query` counts as `agent`; the sidebar route
+    /// carries no `actor_type`.
     /// Mutations: return the relay's own body for token-owner refusals in
-    /// `enforce_membership`, or git's mismatch body for `OwnerLink::Conflict`
-    /// → RED.
+    /// `enforce_membership`, git's mismatch body for `OwnerLink::Conflict`,
+    /// drop the token owner from the membership gate's return, or tag every
+    /// route with `actor_type` → RED.
     #[tokio::test]
     #[ignore = "requires Postgres"]
     async fn token_owner_refusals_are_the_fixed_nip_fi_denial_on_http() {
         use axum::http::{header, StatusCode};
+
+        let (recorder, handle) = crate::metrics::readiness_test_recorder();
+        let _guard = metrics::set_default_local_recorder(&recorder);
 
         let fixture = nip_fi_enforce_test_state().await.expect("local Postgres");
         let mut state = (*fixture).clone();
@@ -8398,6 +8424,29 @@ pub(crate) mod postgres_tests {
                     "{case} {path}: {body:?}"
                 );
             }
+        }
+
+        let exported = handle.render();
+        for metric in ["http_requests_total{", "http_request_latency_ms_count{"] {
+            assert!(
+                exported.lines().any(|line| line.starts_with(metric)
+                    && line.contains("action=\"/query\"")
+                    && line.contains("code=\"200\"")
+                    && line.contains("actor_type=\"agent\"")
+                    && line.ends_with(" 1")),
+                "{exported}"
+            );
+            let sidebar: Vec<_> = exported
+                .lines()
+                .filter(|line| {
+                    line.starts_with(metric) && line.contains("action=\"/buzz/v1/me/sidebar\"")
+                })
+                .collect();
+            assert!(!sidebar.is_empty(), "{exported}");
+            assert!(
+                sidebar.iter().all(|line| !line.contains("actor_type")),
+                "{sidebar:?}"
+            );
         }
     }
 
