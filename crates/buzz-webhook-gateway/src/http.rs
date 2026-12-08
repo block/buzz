@@ -175,4 +175,40 @@ mod tests {
             json!({"error":"not_ready"})
         );
     }
+    #[tokio::test]
+    async fn private_router_reports_draining_and_rejects_intake() {
+        let draining = CancellationToken::new();
+        draining.cancel();
+        let state = AppState {
+            store: Arc::new(crate::store::MemoryStore::default()),
+            secrets: Arc::new(
+                SecretKeyring::new(vec![
+                    crate::secrets::SecretKey::new("test", &[9; 32]).unwrap()
+                ])
+                .unwrap(),
+            ),
+            user_management: None,
+            intake: IntakeLimits {
+                max_body_bytes: 1024,
+                timestamp_tolerance_seconds: 30,
+            },
+            rate_limiter: Arc::new(RateLimiter::new(100)),
+            now: Utc::now,
+            draining,
+            public_scheme: RelayScheme::Https,
+        };
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let private = private_router(state, recorder.handle());
+        assert_eq!(
+            get_response(private.clone(), "/_readiness").await.0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        let request = Request::post("/v1/webhooks/00000000-0000-0000-0000-000000000001")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            private.oneshot(request).await.unwrap().status(),
+            StatusCode::NOT_FOUND
+        );
+    }
 }

@@ -38,6 +38,7 @@ public_address=$(docker port "$gateway" 8080/tcp)
 curl --fail --silent --show-error --retry 15 --retry-all-errors --retry-delay 1 --max-time 3 \
   "http://$address/_readiness" || { docker logs "$gateway"; exit 1; }
 curl --fail --silent --show-error --max-time 3 "http://$address/_liveness"
+curl --fail --silent --show-error --max-time 3 "http://$address/metrics" >/dev/null
 for path in /_liveness /_readiness /metrics; do
   [[ $(curl --silent --show-error --max-time 3 -o /dev/null -w "%{http_code}" "http://$public_address$path") == 404 ]]
 done

@@ -40,6 +40,27 @@ jobs:
           helm template webhook "$chart" --set-string image.tag=ci --set-string migration.runtimeDatabaseRole=example_runtime > /tmp/webhook-gateway-migration.yaml
           grep -q 'helm.sh/hook: pre-install,pre-upgrade' /tmp/webhook-gateway-migration.yaml
           grep -q -- '--migrate-only' /tmp/webhook-gateway-migration.yaml
+      - name: Validate scoped monitoring ingress
+        run: |
+          set -euo pipefail
+          chart=deploy/charts/buzz-webhook-gateway
+          helm template webhook "$chart" --set-string image.tag=ci \
+            --set networkPolicy.monitoring.enabled=true \
+            --set networkPolicy.monitoring.namespaceSelector.name=monitoring \
+            --set networkPolicy.monitoring.podSelector.app=prometheus > /tmp/webhook-monitoring.yaml
+          ruby -ryaml -e '
+            policy = YAML.load_stream(File.read(ARGV[0])).compact.find { |x| x["kind"] == "NetworkPolicy" }
+            rule = policy.fetch("spec").fetch("ingress").find { |r| r.fetch("ports", []).any? { |p| p["port"] == 8081 && p["protocol"] == "TCP" } }
+            abort "missing scoped monitoring ingress" unless rule && rule.fetch("from").any? { |source| source.dig("namespaceSelector", "matchLabels", "name") == "monitoring" && source.dig("podSelector", "matchLabels", "app") == "prometheus" }
+          ' /tmp/webhook-monitoring.yaml
+          for selector in namespaceSelector.name=monitoring podSelector.app=prometheus; do
+            if helm template webhook "$chart" --set-string image.tag=ci \
+              --set networkPolicy.monitoring.enabled=true \
+              --set "networkPolicy.monitoring.$selector" >/dev/null 2>&1; then
+              echo "expected missing monitoring selector to fail" >&2
+              exit 1
+            fi
+          done
   publish:
     if: github.event_name != 'pull_request'
     needs: validate
