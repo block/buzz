@@ -5,6 +5,150 @@ what it records. [VISION_GOVERNANCE.md](../VISION_GOVERNANCE.md) is the
 contract this is moving toward. The commit point itself is in
 [git-on-object-storage.md](git-on-object-storage.md#axioms) (§Governed lands).
 
+## Decision and proof scope
+
+Verus verifies the push-policy evaluator, `buzz_git_gate::decide`, and its
+evidence-credit predicates. Default-branch changes use the same land
+transaction and receipt path. Their authorization uses the credited channel
+admin check in `api/git/settings.rs`, outside that evaluator and its Verus
+proof.
+
+## Governance rollout preflight
+
+Run these read-only `psql` queries on the primary or a current database
+snapshot, once per community. Set `community_id` with
+`\set community_id <community-uuid>`. The repository inventory works before
+and after the additive repository-authority migration. Drain legacy Git
+writers before serving writes from the upgraded relay. See the
+[cutover and rollback constraints](git-on-object-storage.md#axioms) and the
+[deletion executor rollout order](git-grants-rollback.md).
+
+### Repository inventory
+
+- **No usable channel binding.** The announcement has no valid first
+  `buzz-channel` tag and no pin, or its effective channel is missing or
+  deleted. Bind the repo to an active channel using the supported
+  announcement or governance command before assigning push roles.
+- **Missing active role.** Announcing a repo or owning the announcing agent
+  no longer confers push authority. A push using only that authority is
+  refused. Check who pushes today and give those keys the needed role in
+  the pinned channel, or give an agent a stored push grant from an eligible
+  owner. The inventory checks the announcer and any recorded owner for an
+  active role. An active role alone can still be insufficient for a push.
+- **Unsupported protection rule.** An unrecognized `buzz-protect` rule now
+  refuses pushes to the repo, regardless of which ref matches the pattern.
+  Correct the signed announcement or remove the obsolete rule after confirming
+  the intended protection. The query lists unknown tokens and invalid `push:` roles
+  on the latest global announcement the push hook reads. The binding
+  inventory also includes channel-scoped announcements, as governance does.
+- **Name ends in `.git`.** The new relay refuses such announcements and
+  offers no Git URL for a stored name with that suffix. Plan a supported
+  replacement name and verify that its refs and object history are available
+  before draining the old writers.
+
+```sql
+WITH announcement_rows AS (
+    SELECT community_id, pubkey, d_tag AS repo_id, tags, channel_id, created_at, id
+    FROM events
+    WHERE community_id = :'community_id'::uuid AND kind = 30617
+      AND deleted_at IS NULL AND d_tag IS NOT NULL
+), announcements AS (
+    SELECT DISTINCT ON (pubkey, repo_id) community_id, pubkey, repo_id, tags
+    FROM announcement_rows
+    ORDER BY pubkey, repo_id, created_at DESC, id ASC
+), push_announcements AS (
+    SELECT DISTINCT ON (pubkey, repo_id) pubkey, repo_id, tags
+    FROM announcement_rows
+    WHERE channel_id IS NULL
+    ORDER BY pubkey, repo_id, created_at DESC, id ASC
+), bindings AS (
+    SELECT a.community_id, a.pubkey, a.repo_id,
+           COALESCE((to_jsonb(n)->>'channel_id')::uuid,
+                    CASE WHEN pg_input_is_valid(tag.channel, 'uuid')
+                         THEN tag.channel::uuid END) AS channel_id
+    FROM announcements a
+    LEFT JOIN git_repo_names n
+      ON n.community_id = a.community_id AND n.repo_id = a.repo_id
+     AND n.owner_pubkey = encode(a.pubkey, 'hex')
+    LEFT JOIN LATERAL (
+        SELECT regexp_replace(tag->>1, '^urn:uuid:', '') AS channel
+        FROM jsonb_array_elements(a.tags) WITH ORDINALITY AS t(tag, position)
+        WHERE tag->>0 = 'buzz-channel'
+        ORDER BY position
+        LIMIT 1
+    ) tag ON true
+), resolved AS (
+    SELECT b.*, c.id AS live_channel_id
+    FROM bindings b
+    LEFT JOIN channels c ON c.community_id = b.community_id
+      AND c.id = b.channel_id AND c.deleted_at IS NULL
+)
+SELECT 'no usable channel binding' AS finding, repo_id,
+       encode(pubkey, 'hex') AS announcer, channel_id::text AS detail
+FROM resolved
+WHERE live_channel_id IS NULL
+UNION ALL
+SELECT 'missing active role', b.repo_id, encode(b.pubkey, 'hex'),
+       key.kind || ' ' || encode(key.pubkey, 'hex') || ' in ' || b.live_channel_id
+FROM resolved b
+LEFT JOIN users u ON u.community_id = b.community_id AND u.pubkey = b.pubkey
+CROSS JOIN LATERAL (VALUES ('announcer', b.pubkey),
+                          ('recorded owner', u.agent_owner_pubkey)) AS key(kind, pubkey)
+WHERE b.live_channel_id IS NOT NULL AND key.pubkey IS NOT NULL
+  AND NOT EXISTS (
+    SELECT 1 FROM channel_members m
+    WHERE m.community_id = b.community_id AND m.channel_id = b.live_channel_id
+      AND m.pubkey = key.pubkey AND m.removed_at IS NULL
+  )
+UNION ALL
+SELECT 'unsupported protection rule', a.repo_id, encode(a.pubkey, 'hex'), rule.value
+FROM push_announcements a
+CROSS JOIN LATERAL jsonb_array_elements(a.tags) AS t(tag)
+CROSS JOIN LATERAL jsonb_array_elements_text(t.tag) WITH ORDINALITY AS rule(value, position)
+WHERE t.tag->>0 = 'buzz-protect' AND rule.position > 2
+  AND rule.value NOT IN ('no-force-push', 'no-delete', 'require-patch',
+                         'push:member', 'push:admin', 'push:owner')
+UNION ALL
+SELECT 'name ends in .git', repo_id, owner_pubkey, NULL
+FROM git_repo_names
+WHERE community_id = :'community_id'::uuid AND right(repo_id, 4) = '.git'
+ORDER BY repo_id, finding, detail;
+```
+
+### Open changes under NIP-FI enforce
+
+For communities already in enforce mode or about to switch, run this query
+for each open change subject that needs human review. Set `repo` to
+`30617:<announcer-hex>:<name>`, `target_ref` to the full destination ref,
+and `head_oid` to the candidate commit. The query flags the latest
+positive approval per signer and subject whose recorded issuer is missing
+or differs from `person`. It keeps the observed base in the output so an
+operator can compare it with the current target for rules requiring a fresh
+base. It inventories stored evidence only. An empty result can also mean
+there is no recorded approval. Have eligible reviewers submit fresh signed
+approvals under enforce and confirm they meet the current repo rules.
+A replay keeps its previous issuer classification.
+
+```sql
+WITH latest AS (
+    SELECT DISTINCT ON (actor_pubkey, detail->'evidence'->>'base')
+           seq, actor_pubkey, detail->>'issuer' AS issuer,
+           detail->'evidence'->>'base' AS observed_base,
+           detail->'evidence'->'body'->'approved' AS approved
+    FROM audit_log
+    WHERE community_id = :'community_id'::uuid AND action = 'git_evidence'
+      AND detail->'evidence'->>'repo' = :'repo'
+      AND detail->'evidence'->>'git_ref' = :'target_ref'
+      AND detail->'evidence'->>'head' = :'head_oid'
+      AND detail->'evidence'->'body'->>'type' = 'approval'
+    ORDER BY actor_pubkey, detail->'evidence'->>'base', seq DESC
+)
+SELECT seq, encode(actor_pubkey, 'hex') AS reviewer, observed_base, issuer
+FROM latest
+WHERE approved = 'true'::jsonb AND issuer IS DISTINCT FROM 'person'
+ORDER BY seq;
+```
+
 ## Check scope
 
 **A check that passed on a commit counts for that commit on any ref and any

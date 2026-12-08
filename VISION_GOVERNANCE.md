@@ -8,7 +8,7 @@
 
 There is no separate enterprise version of governance capabilities. A three-person open source project and a regulated company use the same primitives. The company just turns more knobs. "Main needs one approval from someone who isn't you" is good hygiene for a hobby project too. If a governance feature only makes sense with corporate sign-in, it belongs behind the identity issuer seam, not in core.
 
-*This is the governance contract we intend to build. See [Status](#status).*
+*This is the governance contract. See [Status](#status) for current relay support.*
 
 ---
 
@@ -144,7 +144,19 @@ operator-enforced private-only publishing policy is a separate feature.
 
 ## Status
 
-This is the proposed contract, not what ships today. Git hosting, channel-bound repos, NIP-34 pull requests, NIP-FI identity, and moderation's signed commands exist. Channels created per branch are a convention today, not a feature, and governance doesn't depend on them. Today a repo is managed by its owner and named maintainers; moving that to channel admins is part of this work. Governed repos take changes as pushed branches with a NIP-34 pull request. Patch events and today's `require-patch` protection don't carry over. Community floors, labels, trusted checks, agent grants, the single landing decision, receipts, retention, and export are still to build. A companion protocol proposal will define the wire, composing NIP-29 roles and NIP-34 repo identity, so another implementation can build the same contract without our permission.
+The relay hosts channel-bound Git repositories and supports NIP-34 pull
+requests, NIP-FI identity, and signed governance commands. Repo management
+requires admin-level authority in the bound channel. Community admins can set
+a floor and designate trusted check producers. Repo admins can set labels and
+add rules. Recorded owners can issue and revoke stored agent grants, capped
+by the owner's current role. Each push that reaches the land goes through a
+single policy decision. A successful land commits the ref state and its
+receipt together. See [Git governance](docs/git-governance.md) for the
+rules the relay evaluates and the records it keeps.
+
+Work channels per branch remain a convention. Code owners, reviewer groups,
+checks scoped to the target or merge result, and governance-specific retention
+and signed export remain future work.
 
 ---
 

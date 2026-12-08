@@ -212,9 +212,10 @@ current state before deciding on another write; blindly running `set` without
 `--expected-manifest` would observe a fresh version and can override someone
 else's later decision. A conflict is exit code 5.
 
-Deploy relay support **before** using an updated CLI against that relay. This
-requires no schema migration and changes no live repository merely by deploying.
-See the [CLI examples](../crates/buzz-cli/README.md#default-branch).
+Deploy relay support **before** using an updated CLI against that relay.
+For the governed-relay upgrade, run the
+[rollout preflight](git-governance.md#governance-rollout-preflight) first. See the
+[CLI examples](../crates/buzz-cli/README.md#default-branch).
 
 ## Axioms
 
@@ -297,7 +298,8 @@ manifest. There is no supported command to reconcile the two manifests.
 Do not edit the pointer or the row by hand to clear it: promoting a manifest
 in the row skips the land's decision and writes no receipt. (Repairing a
 stale kind:30618 event is a different problem; it does not reconcile
-divergent manifests.)
+divergent manifests.) Before cutover, run the
+[rollout preflight](git-governance.md#governance-rollout-preflight).
 
 The startup conformance probe (§Conformance) still admits the configured
 backend's pointer CAS (A3) empirically. It is a deployment gate, not a
