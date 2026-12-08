@@ -7,13 +7,48 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[lib]
+name = "buzz_webhook_gateway"
+path = "src/lib.rs"
+
+[[bin]]
+name = "buzz-webhook-gateway"
+path = "src/main.rs"
+
 [dependencies]
 anyhow.workspace = true
-axum.workspace = true
-serde_json.workspace = true
-sqlx.workspace = true
-tokio.workspace = true
 tokio-util.workspace = true
+aes-gcm = "0.10"
+async-trait = "0.1"
+axum = { workspace = true }
+base64 = "0.22"
+buzz-core = { workspace = true, features = ["http-client"] }
+buzz-ws-client = { workspace = true }
+buzz-sdk = { workspace = true }
+cel = { version = "0.16", default-features = false, features = ["json", "regex"] }
+chrono = { workspace = true }
+futures-util = { workspace = true }
+hex = { workspace = true }
+hmac = { workspace = true }
+metrics = { workspace = true }
+metrics-exporter-prometheus = { workspace = true }
+nostr = { workspace = true }
+reqwest = { workspace = true }
+# reqwest and the WebSocket client compile in both ring and aws-lc-rs, so
+# rustls cannot pick a provider by itself; main() installs ring.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+sqlx = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tower-http = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+uuid = { workspace = true }
 
 [dev-dependencies]
-tower.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+tokio-tungstenite = { workspace = true }
+tower = { workspace = true }

@@ -175,8 +175,9 @@ CREATE EXTENSION IF NOT EXISTS pgcrypto;
 \i tables/public/media_backfill_requests.sql
 \i seeds/media_backfill_requests.sql
 \i tables/public/media_publications.sql
-
 \i tables/public/nip_fi_command_replays.sql
 \i seeds/nip_fi_command_replays.sql
 \i tables/public/nip_fi_disconnects.sql
 \i seeds/nip_fi_disconnects.sql
+
+\i tables/public/scheduled_sends.sql

@@ -2712,6 +2712,8 @@ mod tests {
             max_connection_lifetime_secs: 3600,
             command_configs: Vec::new(),
             communities: crate::nip_fi_core::test_support::any_host("https://relay.example"),
+            max_retained_disconnect_records_per_issuer:
+                buzz_db::DEFAULT_MAX_RETAINED_DISCONNECT_RECORDS_PER_ISSUER,
         };
 
         // Unreachable database: port 1 refuses every connection, so each
@@ -4589,6 +4591,8 @@ mod tests {
             command_configs: vec![],
             communities: crate::nip_fi_core::test_support::any_host(DENY_TEST_AUD),
             max_connection_lifetime_secs: 3600,
+            max_retained_disconnect_records_per_issuer:
+                buzz_db::DEFAULT_MAX_RETAINED_DISCONNECT_RECORDS_PER_ISSUER,
         };
 
         // 100ms acquire timeout: the port-1 stub must fail fast instead of

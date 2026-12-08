@@ -110,8 +110,8 @@ pub use store::{
     membership_snapshot, moderation, nip_fi_binding, nip_fi_disconnect, operator_listener,
     partition, personal_read, pins, product_feedback, push, reaction, read_state,
     relay_admin_actions, relay_invite, relay_members, relay_operators, reminder, replaceable,
-    search, search_backfill, search_index, search_outbox, storage_accounting, thread,
-    thread_window, user, user_deletion, user_deletion_fences, workflow,
+    scheduled_send, search, search_backfill, search_index, search_outbox, storage_accounting,
+    thread, thread_window, user, user_deletion, user_deletion_fences, workflow,
 };
 
 pub use allowlist::AllowlistEntry;
@@ -130,6 +130,7 @@ pub use leader_lock::SessionLeader;
 pub use nip_fi_binding::{NipFiBindingRecord, NipFiUnbind, RowCapExceeded};
 pub use nip_fi_disconnect::{
     NipFiClaimOutcome, NipFiCommandClaim, NipFiDisconnectMode, StoredNipFiDeny,
+    DEFAULT_MAX_RETAINED_DISCONNECT_RECORDS_PER_ISSUER,
 };
 pub use reaction::ReactionEventInsertOutcome;
 pub use reminder::DueReminder;

@@ -882,6 +882,17 @@ pub async fn handle_auth(event: nostr::Event, conn: Arc<ConnectionState>, state:
                     return;
                 }
                 auth_ctx.agent_owner_pubkey = Some(owner);
+                // Populate the deferred NIP-OA credential only when Send Later
+                // can run on this process and NIP-OA actually proved this owner
+                // (never when a NIP-FI token supplied `token_owner` and
+                // superseded any unused/expired `auth` tag on the AUTH event).
+                if token_owner.is_none()
+                    && crate::handlers::scheduled_send::relay_can_run_send_later(&state)
+                {
+                    if let Some(ref tag_json) = auth_tag_json {
+                        conn.nip_fi_gate.set_nip_oa_auth_tag(tag_json.clone());
+                    }
+                }
             }
 
             // Bind, then take the final ban/membership decision (see
