@@ -91,6 +91,16 @@ pub(crate) struct SessionAdmissionGate {
     ///
     /// `None` means off-mode: no deadline, gate never self-expires.
     pub deadline: Option<DateTime<Utc>>,
+    /// Local monotonic instant captured no later than the NIP-FI deny-set
+    /// check for this connection (NIP-FI §Deferred actions). Used as the
+    /// fail-closed fallback when the process storage-clock anchor is cold/stale.
+    pub(crate) admitted_at_mono: Option<std::time::Instant>,
+    /// Frozen storage-clock admission timestamp projected at WS upgrade from
+    /// this process's calibrated [`buzz_db::scheduled_send::StorageClockAnchor`],
+    /// keeping the early-bias margin constant (`<= 70 ms`) as the session ages.
+    pub(crate) admitted_at_storage: Option<(i64, i32)>,
+    /// NIP-OA `auth` tag JSON that proved the agent's owner at NIP-42 AUTH, if any.
+    nip_oa_auth_tag: std::sync::Mutex<Option<String>>,
     phase: Arc<RwLock<SessionPhase>>,
     cancel: CancellationToken,
 }
@@ -98,8 +108,22 @@ pub(crate) struct SessionAdmissionGate {
 impl SessionAdmissionGate {
     /// Create a gate with the given deadline.
     pub(crate) fn new(deadline: DateTime<Utc>, cancel: CancellationToken) -> Arc<Self> {
+        Self::new_with_admitted_times(deadline, None, None, cancel)
+    }
+
+    /// Create a gate with the given deadline, monotonic admission instant, and
+    /// optional frozen calibrated storage-clock timestamp.
+    pub(crate) fn new_with_admitted_times(
+        deadline: DateTime<Utc>,
+        admitted_at_mono: Option<std::time::Instant>,
+        admitted_at_storage: Option<(i64, i32)>,
+        cancel: CancellationToken,
+    ) -> Arc<Self> {
         Arc::new(Self {
             deadline: Some(deadline),
+            admitted_at_mono,
+            admitted_at_storage,
+            nip_oa_auth_tag: std::sync::Mutex::new(None),
             phase: Arc::new(RwLock::new(SessionPhase::Active)),
             cancel,
         })
@@ -110,9 +134,26 @@ impl SessionAdmissionGate {
     pub(crate) fn off_mode(cancel: CancellationToken) -> Arc<Self> {
         Arc::new(Self {
             deadline: None,
+            admitted_at_mono: None,
+            admitted_at_storage: None,
+            nip_oa_auth_tag: std::sync::Mutex::new(None),
             phase: Arc::new(RwLock::new(SessionPhase::Active)),
             cancel,
         })
+    }
+
+    /// Record the NIP-OA `auth` tag JSON that proved the agent's owner at
+    /// NIP-42 AUTH, so deferred actions can evaluate its `created_at` bounds
+    /// against `T` (NIP-SL §Acceptance checks).
+    pub(crate) fn set_nip_oa_auth_tag(&self, tag_json: String) {
+        if let Ok(mut guard) = self.nip_oa_auth_tag.lock() {
+            *guard = Some(tag_json);
+        }
+    }
+
+    /// The recorded NIP-OA `auth` tag JSON from NIP-42 AUTH, if any.
+    pub(crate) fn nip_oa_auth_tag(&self) -> Option<String> {
+        self.nip_oa_auth_tag.lock().ok().and_then(|g| g.clone())
     }
 
     /// Acquire an effect permit.

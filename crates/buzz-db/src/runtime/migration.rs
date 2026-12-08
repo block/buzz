@@ -51,8 +51,9 @@ pub(crate) async fn run_migrations_through(pool: &PgPool, target: i64) -> Result
 /// the historical fence objects. These fixtures never migrate further.
 #[cfg(test)]
 pub(crate) async fn add_catalog_schema_after_fence_retirement(pool: &PgPool) -> Result<()> {
-    // Tenant tables (0106, 0107) and upload lease attribution (0111).
-    for version in [106, 107, 111] {
+    // Tenant tables (0106, 0107, 0117), operator-global NIP-FI disconnect
+    // tables indexed by 0117 (0114), and upload lease attribution (0111).
+    for version in [106, 107, 111, 114, 117] {
         let migration = MIGRATOR
             .iter()
             .find(|migration| migration.version == version)
@@ -1592,6 +1593,7 @@ mod postgres_tests {
             "search_index_generations",
             "nip_fi_command_replays",
             "nip_fi_disconnects",
+            "scheduled_sends",
         ] {
             assert_eq!(
                 columns(&desired, table).await,
@@ -2665,7 +2667,7 @@ mod postgres_tests {
             .expect_err("deletion refuses a catalog missing later tenant tables")
             .to_string();
         assert!(
-            drift.contains("(missing=search_backfill,search_outbox, unknown=)"),
+            drift.contains("(missing=scheduled_sends,search_backfill,search_outbox, unknown=)"),
             "deletion must accept the pre-retirement fences: {drift}"
         );
         run_migrations(&pool).await.expect("apply all migrations");
@@ -2724,7 +2726,7 @@ mod postgres_tests {
             .expect_err("deletion refuses a catalog missing later tenant tables")
             .to_string();
         assert!(
-            drift.contains("(missing=search_backfill,search_outbox, unknown=)"),
+            drift.contains("(missing=scheduled_sends,search_backfill,search_outbox, unknown=)"),
             "deletion must accept the catalog before the drop: {drift}"
         );
         run_migrations(&pool).await.expect("apply all migrations");
