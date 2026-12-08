@@ -28,7 +28,7 @@ The tradeoff is that the relay can read the records. Encrypted to the user's own
 
 ## Relay support
 
-A client stores preferences on a relay only when the relay's [NIP-11](11.md) document shows that it supports NIP-CL system channels and labels, and NIP-AR artifacts with sync and the `head` view. On any other relay, the client keeps the `kind:30078` records and MUST NOT create a preferences channel.
+A client stores preferences on a relay only when the relay's [NIP-11](11.md) document shows that it supports NIP-CL system channels and labels, and NIP-AR artifacts with sync and the `head` view, with a sync `max_events` of at least the record limit (see "Limits"). On any other relay, the client keeps the `kind:30078` records and MUST NOT create a preferences channel.
 
 ## Preferences channel
 
@@ -63,7 +63,7 @@ In both cases the client keeps only channels whose type is `system`, whose kind:
 - absent: the candidate is not a preferences channel, whoever labeled it;
 - anything else: the candidate is unavailable.
 
-The client uses the oldest designated candidate, by NIP-CL's "Choosing one channel" rule. When the user's client finds more than one, it rewrites the `meta.channel` record of each of the others to name the oldest, so that a member that can see only a newer one does not use a different channel from the user's. A member that can read no designated candidate has no preferences channel. The user's client creates a channel only when no candidate has a `meta.channel` record; it repairs an unavailable one rather than create another. No client deletes or archives a candidate.
+The client uses the oldest designated candidate, by NIP-CL's "Choosing one channel" rule. When the user's client finds more than one, it adds the members of each of the others to the oldest, with their roles, and then rewrites the `meta.channel` record of each of the others to name the oldest, so that a member that can see only a newer one does not use a different channel from the user's. A member that can read no designated candidate has no preferences channel. The user's client creates a channel only when no candidate has a `meta.channel` record; it repairs an unavailable one rather than create another. No client deletes or archives a candidate.
 
 An agent acts on the preferences of a user only when that user is the agent's owner, as its [NIP-OA](NIP-OA.md) attestation names, or when the user asked it to in a request the agent can verify. Membership alone tells the agent it may, not that it should.
 
@@ -96,7 +96,7 @@ Each preference is one artifact of type `buzz.user-preference`:
 }
 ```
 
-- **Key.** The `d` tag of the `kind:30078` record this artifact replaces, for example `channel-workspaces` or `read-state:<slot>`. It is 1 to 128 characters from `a-z`, `0-9`, `.`, `:`, `_` and `-`. A preference that has no `kind:30078` record yet takes a new key under the same rule. Keys starting with `meta.` are reserved for this NIP (see "Meta records").
+- **Key.** The `d` tag of the `kind:30078` record this artifact replaces, for example `channel-workspaces` or `read-state:<slot>`. A moved key is that `d` tag verbatim, 1 to 512 UTF-8 bytes, so that the client family that defines it finds it under the same name; channel-template keys, for example, contain `%`, uppercase letters and `!~*'()`. A preference that has no `kind:30078` record yet takes a new key of 1 to 128 characters from `a-z`, `0-9`, `.`, `:`, `_` and `-`. Keys starting with `meta.` are reserved for this NIP (see "Meta records").
 - **`d`.** NIP-AR's standard derivation (NIP-AR, "Deterministic identity and the ensure flow") with `h` = the preferences channel, `type` = `buzz.user-preference` and `key` = the key. Two writers that add the same key use the same `d`.
 - **Title.** The key. Only members and the relay can read it.
 - **Content.** A UTF-8 JSON object with exactly the fields `schema`, `key` and `value`. `schema` is `user-preference/v1`. `value` is the JSON value that the `kind:30078` record's content decrypts to, unchanged. Its format belongs to the client family that defines the key, not to this NIP, so moving a record changes where it lives and who can edit it, not what it says.
@@ -104,7 +104,13 @@ Each preference is one artifact of type `buzz.user-preference`:
 - **Size.** The signed event MUST fit within the relay's advertised event-size limits. Writers check the limit on the signed event, reject an edit that exceeds it, and MUST NOT truncate.
 - **Deletion.** A `delete` revision has empty content and no `title`, as NIP-AR defines. It replaces a NIP-09 deletion of the old record.
 
-A reader accepts a record only when its `d`, `type` and `h` match the channel it was read from and its content's `key` matches `d`. A record that does not parse, has an unknown `schema`, or breaks these rules is **invalid**: the reader skips it, keeps the other records, and treats that key as unavailable rather than absent.
+A reader accepts a record only when its `type` and `h` match the channel it was read from, its `d` is the derivation of its content's `key` (see `d` above), and its `title` equals that key. A record whose `d` is not the derivation of its `key` is kept under its own `d` and names no key, so it cannot hide the record that key does name. A record that does not parse, has an unknown `schema`, or breaks another of these rules is **invalid**: the reader skips it, keeps the other records, and treats the key of its own `d`, if any, as unavailable rather than absent.
+
+**Imported time.** Some formats use the `kind:30078` record's `created_at`, for example the sidebar's per-leaf registers, which stamp imported values with it and order later edits after it. In the channel, the artifact revision's `created_at` takes its place. An import revision carries `["legacy_created_at", "<unix seconds>"]` with the original record's `created_at`, and a reader uses that value as the import revision's time. Later revisions do not carry it.
+
+### Limits
+
+A preferences channel holds at most 2,048 records, meta records included. A writer refuses a `create` that would pass that limit and shows the error, rather than let a sync of the whole set fail (NIP-AR, sync rule 8).
 
 ### Meta records
 
@@ -121,7 +127,7 @@ A reader accepts a meta record only when its head is signed by the user. A meta 
 
 ## Writing
 
-Every edit is a new NIP-AR revision that names the current revision in `prev`. Before an edit, a writer reads the current revision. On conflict, it re-reads, reapplies its change to the new value, and publishes again; it MUST NOT resubmit with only `prev` replaced. Where a key's format already defines a merge for concurrent writers (for example read-state frontiers), the writer uses it. Otherwise the edit fails and the writer shows the conflict.
+Every edit is a new NIP-AR revision that names the current revision in `prev`. Before an edit, a writer reads the current revision. On conflict, a writer of a format that defines a merge for concurrent writers (the sidebar's per-leaf registers, read-state frontiers) re-reads, reapplies its change to the new value with that merge, and publishes again. For every other format the edit fails and the writer shows the conflict. No writer resubmits with only `prev` replaced.
 
 A writer that is not one of the user's clients MUST NOT write a key whose format it does not implement, a key of a family that has not moved, or a meta record. An agent tool that files a conversation writes `channel-workspaces` with that key's rules, once `meta.moved.sidebar` is present; it does not write read state.
 
@@ -144,9 +150,9 @@ Steps 2 and 3 are safe to repeat, so a client that stops partway runs them again
 
 Families move in this order, each when its client is ready:
 
-1. **Sidebar:** `channel-sections`, `channel-workspaces`, `channel-stars`, `channel-mutes`, `channel-sort`, `channel-filter`, `channel-workspace-sort` and `channel-workspace-filter`. These change only when the user acts, and they are what agents most need to edit.
-2. **Channel templates:** the records tagged `buzz-channel-kit-v1`, `buzz-me-kit-v1`, `buzz-channel-kit-v2`, `buzz-team-payload-v1` and `buzz-team-text-v1`.
-3. **Thread follows and read state** ([NIP-RS](NIP-RS.md)): `thread-follows:<slot>` and `read-state:<slot>` with their override and unread records. These are written as the user reads, many times a day on every device, and NIP-AR keeps every revision until retention expires it. They stay `kind:30078` records until a relay can advertise, in its NIP-11 document, that it expires earlier artifact revisions in the channel; that advertisement is not yet defined. Until then no client moves them, and the preferences channel holds none of them.
+1. **`sidebar`:** `channel-sections`, `channel-workspaces`, `channel-stars`, `channel-mutes`, `channel-sort`, `channel-filter`, `channel-workspace-sort`, `channel-workspace-filter` and `main-agent`. These change only when the user acts, and they are what agents most need to edit. Today the user's client builds `channel-workspaces` by also merging older sections and assignments from `channel-sections` and from the `buzz-me-kit-v1:<community>:groups:me` record, until the record sets `legacyImportClosed`. Before step 4, the mover folds that legacy data into `channel-workspaces` and sets `legacyImportClosed`, so that every reader of the channel sees the same layout without reading any `kind:30078` record.
+2. **`templates`:** the channel-template records tagged `buzz-channel-kit-v1`, `buzz-me-kit-v1` and `buzz-channel-kit-v2`. Team payloads and texts (`buzz-team-payload-v1`, `buzz-team-text-v1`) are team content, not preferences: they move with NIP-AP team config, not here.
+3. **`thread-follows` and `read-state`** ([NIP-RS](NIP-RS.md)): `thread-follows:<slot>`, `read-state:<slot>` and `read-state-unread-v2:<slot>`. These are written as the user reads, many times a day on every device, and NIP-AR keeps every revision until retention expires it. NIP-RS's full-state load, floor and orphan deletion also assume a replaceable `kind:30078` record. They move only after NIP-RS is amended for artifacts, and after a relay can advertise in its NIP-11 document that it expires earlier artifact revisions; neither is defined yet. Until then no client moves them, and the preferences channel holds none of them.
 
 ## Older clients
 
