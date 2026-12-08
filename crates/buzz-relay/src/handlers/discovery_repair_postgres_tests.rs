@@ -252,8 +252,8 @@ async fn a_wide_sweep_republishes_discovery_another_key_signed() {
     let owner = Keys::generate();
     let previous = Keys::generate();
     let channel = create_channel(&state, &tenant, &owner, &[]).await;
-    // Older than the default 72-hour window.
-    backdate(&state, &tenant, channel, 60 * 24 * 200).await;
+    // Older than the default 72-hour window and older than a year.
+    backdate(&state, &tenant, channel, 60 * 24 * 400).await;
     drop_discovery(&state, &tenant, channel, &[39000, 39001, 39002]).await;
     let scope = || buzz_db::Scope::Channel(tenant.community(), channel);
     let record = state.db.get_channel(scope()).await.expect("channel");
@@ -300,10 +300,11 @@ async fn a_wide_sweep_republishes_discovery_another_key_signed() {
         "the default window does not reach the channel"
     );
 
-    let summary =
-        reconcile_missing_channel_discovery_paged(&state, chrono::Duration::days(365), 10)
-            .await
-            .expect("wide sweep");
+    // The relay maps an oversized BUZZ_DISCOVERY_REPAIR_LOOKBACK_HOURS to
+    // the largest duration; the sweep must clamp it, not overflow.
+    let summary = reconcile_missing_channel_discovery_paged(&state, chrono::Duration::MAX, 10)
+        .await
+        .expect("wide sweep");
     assert!(summary.repaired >= 1, "{summary:?}");
     let live = live_discovery(&state, &tenant, channel).await;
     assert_eq!(

@@ -1031,7 +1031,7 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
             let result =
                 buzz_relay::handlers::discovery_repair::reconcile_missing_channel_discovery(
                     &repair_state,
-                    chrono::Duration::hours(discovery_lookback_hours),
+                    discovery_repair_lookback(discovery_lookback_hours),
                 )
                 .await;
             log_discovery_repair_result(discovery_lookback_hours, result);
@@ -1766,7 +1766,14 @@ fn discovery_repair_lookback_hours(value: Result<String, std::env::VarError>) ->
             "invalid discovery repair lookback; using default"
         );
     }
-    parsed.unwrap_or(72).min(24 * 366)
+    parsed.unwrap_or(72)
+}
+
+/// The sweep window for `hours`. There is no upper bound: an operator who
+/// changed the relay key sets a window that covers the oldest channel. A
+/// value too large for a duration means every channel.
+fn discovery_repair_lookback(hours: i64) -> chrono::Duration {
+    chrono::Duration::try_hours(hours).unwrap_or(chrono::Duration::MAX)
 }
 
 fn log_discovery_repair_result(
@@ -1829,13 +1836,26 @@ mod env_filter_tests {
     }
 
     #[test]
+    fn discovery_repair_lookback_has_no_upper_bound() {
+        assert_eq!(
+            super::discovery_repair_lookback(24 * 400),
+            chrono::Duration::days(400)
+        );
+        assert_eq!(
+            super::discovery_repair_lookback(i64::MAX),
+            chrono::Duration::MAX
+        );
+    }
+
+    #[test]
     fn discovery_repair_logs_invalid_settings_and_every_result() {
         for (raw, expected, warning) in [
             (None, 72, false),
             (Some("336"), 336, false),
             (Some("0"), 0, false),
             (Some("-1"), -1, false),
-            (Some("999999"), 24 * 366, false),
+            (Some("999999"), 999_999, false),
+            (Some("9223372036854775807"), i64::MAX, false),
             (Some("336h"), 72, true),
             (Some(""), 72, true),
             (Some(" 72"), 72, true),
