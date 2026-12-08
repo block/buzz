@@ -5,6 +5,9 @@ on:
       rust:
         required: true
         type: boolean
+      git_gate:
+        required: true
+        type: boolean
       lane:
         required: true
         type: string
@@ -68,14 +71,17 @@ jobs:
         with:
           tool: cargo-nextest@0.9.136
       # Verus ships as one ~450 MB archive, so allow each attempt longer than
-      # the default deadline.
+      # the default deadline. A PR fetches it only when a path that can change
+      # the proof changed (ci.yml `git-gate`); main proves every commit.
       - name: Fetch Verus
+        if: github.event_name == 'push' || inputs.git_gate
         env:
           CI_HERMIT_ATTEMPT_SECONDS: "300"
         run: scripts/ci-hermit-retry.sh ./bin/verus --version
       # Proves the governed Git decision. Cargo erases the proofs, so the
       # unit tests below do not check what this step checks.
       - name: Verify Git gate
+        if: github.event_name == 'push' || inputs.git_gate
         run: just verify-git-gate
       - name: Unit tests
         run: just test-unit

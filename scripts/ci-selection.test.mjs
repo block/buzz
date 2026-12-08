@@ -181,7 +181,7 @@ async function select(paths, pullRequest = false, apiStatus = 200) {
   const rawOutputs = Object.fromEntries(
     [
       ...readFileSync(output, "utf8").matchAll(
-        /^(rust|web)<<([^\n]+)\n(true|false)\n\2/gm,
+        /^(rust|git-gate|web)<<([^\n]+)\n(true|false)\n\2/gm,
       ),
     ].map(([, key, , value]) => [key, value]),
   );
@@ -214,17 +214,31 @@ const scenarios = [
     ["rust", "web"],
   ],
   ["relay", ["crates/buzz-relay/src/main.rs"], ["rust"]],
+  ["Git gate", ["crates/buzz-git-gate/src/lib.rs"], ["git-gate", "rust"]],
+  ["Git gate script", ["scripts/verify-git-gate.sh"], ["git-gate", "rust"]],
+  ["Verus pin", ["bin/.verus-0.2026.10.04.426d8b0.pkg"], ["git-gate", "rust"]],
+  ["Cargo lock", ["Cargo.lock"], ["git-gate", "rust"]],
+  ["toolchain", ["rust-toolchain.toml"], ["git-gate", "rust"]],
+  ["Rust workflow", [".github/workflows/_ci-rust.yml"], ["git-gate", "rust"]],
   ["SQLx boundary guard", ["scripts/check-sqlx-boundary.py"], ["rust"]],
   ["migration", ["migrations/123.sql"], ["rust"]],
   [
     "shared workflow",
     [".github/workflows/ci.yml"],
-    ["rust", "web"],
+    ["git-gate", "rust", "web"],
   ],
-  ["Justfile", ["Justfile"], ["rust", "web"]],
+  ["Justfile", ["Justfile"], ["git-gate", "rust", "web"]],
   ["CI apt retry", ["scripts/ci-apt-retry.sh"], ["rust", "web"]],
-  ["CI Hermit retry", ["scripts/ci-hermit-retry.sh"], ["rust", "web"]],
-  ["CI setup action", [".github/actions/setup/action.yml"], ["rust", "web"]],
+  [
+    "CI Hermit retry",
+    ["scripts/ci-hermit-retry.sh"],
+    ["git-gate", "rust", "web"],
+  ],
+  [
+    "CI setup action",
+    [".github/actions/setup/action.yml"],
+    ["git-gate", "rust", "web"],
+  ],
   ["integration services", ["docker-compose.yml"], ["rust"]],
   ["CI integration images", ["docker-compose.ci.yml"], ["rust"]],
   ["web", ["web/src/main.tsx"], ["web"]],
@@ -258,7 +272,7 @@ const scenarios = [
 for (const [name, paths, expected] of scenarios) {
   test(`real paths-filter: ${name}`, async () => {
     const outputs = await select(paths);
-    assert.equal(Object.keys(outputs).length, 2);
+    assert.equal(Object.keys(outputs).length, 3);
     assert.deepEqual(
       Object.keys(outputs)
         .filter((key) => outputs[key] === "true")
@@ -309,7 +323,7 @@ for (const [name, paths, expected] of [
 ]) {
   test(`PR file list ignores newer base changes: ${name}`, async () => {
     const outputs = await select(paths, true);
-    assert.equal(Object.keys(outputs).length, 2);
+    assert.equal(Object.keys(outputs).length, 3);
     assert.deepEqual(
       Object.keys(outputs)
         .filter((key) => outputs[key] === "true")
@@ -319,9 +333,52 @@ for (const [name, paths, expected] of [
   });
 }
 
+// The proof runs inside the Unit Tests job, which runs only when rust is
+// selected, so a git-gate path that does not also select rust proves nothing.
+test("real paths-filter: every git-gate path selects rust", async () => {
+  const patterns = [
+    ...filters.match(/^git-gate:\n((?: {2}- .+\n)+)/m)[1].matchAll(/'([^']+)'/g),
+  ].map(([, pattern]) => pattern);
+  assert.ok(patterns.includes("crates/buzz-git-gate/**"));
+  await Promise.all(
+    patterns.map(async (pattern) => {
+      const path = pattern.replace("**", "a/b").replace("*", "x");
+      const outputs = await select([path]);
+      assert.equal(outputs["git-gate"], "true", `${path} does not select git-gate`);
+      assert.equal(outputs.rust, "true", `${path} does not select rust`);
+    }),
+  );
+});
+
+// A PR fetches and runs Verus only when git-gate selected it; main always does.
+test("Verus steps run on push or a git-gate selection only", () => {
+  const rust = readFileSync(
+    new URL("../.github/workflows/_ci-rust.yml", import.meta.url),
+    "utf8",
+  );
+  for (const step of ["Fetch Verus", "Verify Git gate"]) {
+    assert.match(
+      rust,
+      new RegExp(
+        `- name: ${step}\\n {8}if: github\\.event_name == 'push' \\|\\| inputs\\.git_gate\\n`,
+      ),
+      step,
+    );
+  }
+  assert.equal(rust.match(/inputs\.git_gate/g).length, 2);
+  for (const job of ["rust", "rust-cross-compile-domain"]) {
+    const call = workflow.match(new RegExp(`^  ${job}:\\n([\\s\\S]*?)(?=^  [\\w-]+:)`, "m"))[1];
+    assert.match(
+      call,
+      /git_gate: \$\{\{ needs\.changes\.outputs\.git-gate == 'true' \}\}/,
+      job,
+    );
+  }
+});
+
 test("workflow consumes guarded selection outputs", () => {
   const outputs = workflow.match(/ {4}outputs:\n([\s\S]*?) {4}steps:/)[1];
-  for (const key of ["rust", "web"]) {
+  for (const key of ["rust", "git-gate", "web"]) {
     assert.ok(outputs.includes(`steps.selection.outputs.${key}`));
   }
   assert.match(

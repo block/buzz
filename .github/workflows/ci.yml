@@ -24,6 +24,7 @@ jobs:
       pull-requests: read
     outputs:
       rust: ${{ steps.selection.outputs.rust }}
+      git-gate: ${{ steps.selection.outputs.git-gate }}
       web: ${{ steps.selection.outputs.web }}
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
@@ -84,6 +85,24 @@ jobs:
               - 'scripts/ci-apt-retry.sh'
               - 'scripts/ci-hermit-retry.sh'
               - 'Justfile'
+            # What can change the Verus proof of buzz-git-gate. Each path also
+            # selects rust, whose Unit Tests job runs the proof.
+            git-gate:
+              - 'crates/buzz-git-gate/**'
+              - 'scripts/verify-git-gate.sh'
+              - 'bin/verus'
+              - 'bin/cargo-verus'
+              - 'bin/.verus-*.pkg'
+              - 'bin/packages/verus.hcl'
+              - 'bin/hermit.hcl'
+              - 'rust-toolchain.toml'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - 'Justfile'
+              - 'scripts/ci-hermit-retry.sh'
+              - '.github/actions/**'
+              - '.github/workflows/ci.yml'
+              - '.github/workflows/_ci-rust.yml'
             web:
               - '.github/workflows/ci.yml'
               - '.github/workflows/_ci-clients.yml'
@@ -154,6 +173,7 @@ jobs:
     uses: $/.github/workflows/_ci-rust.yml
     with:
       rust: ${{ needs.changes.outputs.rust == 'true' }}
+      git_gate: ${{ needs.changes.outputs.git-gate == 'true' }}
       lane: required
 
   rust-cross-compile-domain:
@@ -163,6 +183,7 @@ jobs:
     uses: $/.github/workflows/_ci-rust.yml
     with:
       rust: ${{ needs.changes.outputs.rust == 'true' }}
+      git_gate: ${{ needs.changes.outputs.git-gate == 'true' }}
       lane: cross-compile
 
   relay-artifacts-domain:
