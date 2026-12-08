@@ -1,8 +1,7 @@
 # Clippy settings for every crate in the root workspace.
 #
 # Clippy reads the nearest clippy.toml and does not merge files, so a crate
-# that adds its own clippy.toml must copy everything below. The desktop
-# workspace has its own, empty clippy.toml and is not covered.
+# that adds its own clippy.toml must copy everything below.
 #
 # Each ban names what to use instead. The bans cover production code, because
 # a test client or a blocking sleep in a test cannot hurt the relay. Every crate

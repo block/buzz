@@ -1,13 +1,397 @@
-# Activity storage for /buzz/v1
+# Private activity and read-state accessory API
 
 `BUZZ_V1_ENABLED=true` opts into `/buzz/v1`; it is disabled by default.
 Conversation history, live events, edits and deletion remain Nostr-authoritative.
-These tables hold the per-person activity list: conversations, threads and
-mentions with their unread state. This version stores and repairs them and
-reads them through `Db::activity`; no HTTP route serves them yet, and
-`GET /buzz/v1/me/sidebar` keeps working as documented in
-[buzz-v1-read-state.md](buzz-v1-read-state.md). Legacy NIP-RS continues
-unchanged and is never read by the relay.
+This API neither replaces Nostr reads nor writes artificial signed events.
+Legacy NIP-RS continues unchanged and is never read by the relay (see
+[Moving over from NIP-RS](#moving-over-from-nip-rs)).
+
+## Discovery and identity
+
+On a known community host, NIP-11 (`GET /` with `Accept:
+application/nostr+json`, or `GET /info`) includes `buzz_v1` only when enabled:
+
+```json
+{"buzz_v1":{"version":2,"base_path":"/buzz/v1","retention_seconds":2592000,
+"max_rows":500,"max_intents":100,"eligible_kinds":[9,40002,45001,45003]}}
+```
+
+Version 2 is the contract below. Version 1 (`/me/sidebar`) was never used by a
+released client and is gone; a client that finds another version shows no read
+state. Use the requesting origin plus this relative prefix. Discovery is a configured
+capability, not a promise that the next request cannot fail. Unknown hosts and
+disabled deployments omit it, and a disabled deployment does not mount
+`/buzz/v1` at all. Absence means read state is unavailable, not that everything
+is read: show no count rather than zero, and keep unsent intents. A client may
+also speak NIP-RS, which the relay still serves, but the two never synchronize;
+buzz-app uses v1 only.
+
+Every API request requires NIP-98, including on development relays. Sign the
+exact externally addressed URL, including the encoded query, and method. POST
+also requires the SHA-256 payload tag for the exact body bytes. Each retry needs
+fresh authorization; replay protection is shared with the bridge. Applicable
+NIP-FI admission is enforced and its asserted key must match the request signer.
+The host chooses the community; the signer chooses `/me`. NIP-OA admission does
+not grant access to the owner's personal state. Relay membership, bans and
+resource access are enforced; moderation timeouts do not prohibit reading.
+
+Responses produced by the v1 handlers are `Cache-Control: private, no-store`.
+Application errors (including NIP-98 failures with NIP-FI Off or Shadow) use
+`{"error":{"code":"invalid_request","request_id":"..."}}`, with 400 invalid,
+401 unauthorized/replay, 403 forbidden, 404 unavailable capability/host/path,
+429 rate limited or 503 temporarily unavailable. Application 429/503 errors
+include `Retry-After`. When NIP-FI restricts (Enforce or DenyProtected),
+admission failures instead preserve
+the shared [NIP-FI HTTP denial contract](nips/NIP-FI.md): status, fixed plaintext
+body, `Content-Type` and (for 401) `WWW-Authenticate: Nostr`. The v1 handler adds
+`private, no-store` without changing those fields, unlike the bridge's direct
+passthrough. Denials from the outer shared router middleware use its common
+response policy, not the v1 handler's cache or JSON policy.
+Unknown request fields are rejected. Never turn a transport failure into read.
+
+## The list
+
+`GET /buzz/v1/me/activity` returns one person's conversations and threads as
+rows of one shape, newest first. It
+is what a sidebar, an inbox and a threads view read. Mentions are a feed of
+their own, `GET /buzz/v1/me/mentions` (below). A row carries only what
+those views draw; filter and re-sort the rows on the client.
+
+| Parameter | Meaning |
+|---|---|
+| `kinds` | Comma-separated: any of `channel`, `dm`, `solo`, `thread`. Default: all four. |
+| `limit` | Rows per page, 1–500, default 100. A view that shows the whole list asks for 500. |
+| `before` | The `next` cursor of the previous page. Valid only with the `kinds` it came from. |
+| `since` | The `marker` of an earlier read: only what changed. Not combinable with `before` or `limit`. |
+
+```json
+{"rows":[{"kind":"thread","id":"<root id>","channel_id":"<uuid>","root_id":"<root id>",
+   "at":1731550000,
+   "preview":{"id":"<64-hex>","pubkey":"<64-hex>","created_at":1731549990,
+     "text":"first 256 characters"},
+   "unread":true,"state":"default"}],
+ "removed":[{"kind":"channel","id":"<uuid>"}],
+ "totals":{"channel":2,"dm":0,"solo":0,"thread":1,"mention":1},
+ "next":"<cursor>|null","marker":"<opaque>|null","reset":false}
+```
+
+### Rows
+
+| `kind` | `id` | Listed when | `preview` |
+|---|---|---|---|
+| `channel`, `dm`, `solo` | channel UUID | you are a current member of the channel. `dm` is a DM channel, `solo` a channel labelled `buzz.solo`, `channel` the rest | newest top-level message |
+| `thread` | root event id | the thread has a reply, its channel is one you are in, and you are part of it: you replied, someone replied to your message, a reply tagged you, within the last 30 days; or you muted it or flagged it unread | newest reply |
+| `mention` | the mentioning event id | a message of an eligible kind in a channel you are in tags you with `p`, arrived within `retention_seconds`, is not deleted and is not yours | the message itself |
+
+`root_id` is present on thread rows and on mentions inside a thread. Names,
+types, membership lists and archived state come from Nostr channel metadata,
+not this API.
+
+- **`preview`** is what to show. For a conversation it follows the channel
+  window's rule: a message with no parent, or a depth-1 reply broadcast to the
+  channel. A message tagged `["audience","agents"]` is never a conversation's
+  preview; a thread's preview is its newest reply, whatever its audience. The
+  latest edit of a conversation's preview is applied to its text; a thread's
+  preview is the reply as stored. `preview.created_at` is the author's time,
+  for display only. A deleted message is never returned: the row falls back to
+  the previous one, or `preview` is null.
+- **`at`** is the sort key: the relay's arrival time, in Unix seconds, of the
+  message in `preview`. A conversation with no such message carries its
+  creation time. A reply inside a thread moves the thread's row, not its
+  conversation's. To also move a conversation up when one of your threads in
+  it gets a reply, take the later of its `at` and its thread rows' `at`;
+  thread rows carry `channel_id`.
+- **`unread`**
+  - conversation: its preview is someone else's and arrived after your read
+    position, or you flagged it unread. A reply that is not broadcast never
+    makes a conversation unread.
+  - thread: its newest reply is someone else's and arrived after your read
+    position, and you were last part of it (posted, were replied to, were
+    tagged) within 30 days. Or you
+    flagged it unread.
+  - mention: it arrived after the read position of the channel timeline or
+    thread it is in, and was not read on its own (`mark_read`). Marking that
+    scope read reads its mentions.
+  - A `muted` conversation or thread is never unread. A mention row inside it
+    is still unread and still counted: a mention gets through a mute.
+- **`state`** is `default` or `muted`.
+
+A row has no mention count. To mark a conversation or thread as holding an
+unread mention, look at the unread mention rows: each carries `channel_id`, and
+`root_id` when it is inside a thread.
+
+Nothing is unread before your account starts. Your first request to this API
+starts it; every read position is floored at that moment, so a scope you never
+marked counts only what arrived afterwards.
+
+### Order and paging
+
+Rows sort by `at` descending (compared at microsecond resolution),
+then conversations before threads, then `id`. `next` is null on
+the last page. A page is cut short of `limit` when it would exceed the response
+size; follow `next`.
+
+Pages are separate snapshots: a row that moves up while you page can be missed
+or seen twice. Page to fill a view; use `since` to stay current.
+
+### Mentions
+
+`GET /buzz/v1/me/mentions` is the mention feed: rows of the list's shape with
+`kind` `mention`, newest first by arrival.
+
+| Parameter | Meaning |
+|---|---|
+| `limit` | Rows per page, 1–500, default 100. |
+| `before` | The `next` cursor of the previous page. Valid only with the `unread` it came from. |
+| `unread` | `true`: only unread mentions. |
+
+```json
+{"rows":[{"kind":"mention","id":"<event id>","channel_id":"<uuid>", ... }],
+ "next":"<cursor>|null"}
+```
+
+The feed is read when a person opens it, and paged as they scroll. It has no
+`marker`, no `totals` and no `since`. A mention is a message, and a
+connected client already receives it as an event; whether it is unread changes
+only when a read position moves or a mention is read or unread on its own,
+which the client that did it knows and other devices learn from their next
+`since` read. To refresh the feed, read
+its first page again.
+
+A page examines at most 2,000 of the person's mentions. With `unread=true`, or
+when many of them cannot be shown (deleted, or in a channel the person left),
+a page can come back short, or empty, with a `next`: follow it. `next` is null
+only at the end of the feed.
+
+### Totals
+
+`totals` is the number of unread rows of each kind over the whole set,
+whatever the filter and page. `totals.mention` is your unread mentions, and
+stops at 99. It comes with a first page of the list (no `before`) and with a
+`since` read that found a change, a newly arrived mention included. It is null otherwise: keep the numbers you have.
+
+### Staying current
+
+A first page and every `since` read return a `marker`. `GET
+/me/activity?since=<marker>` returns the rows that changed since then, the rows
+that left (`removed`), fresh `totals` when anything changed, and a new marker.
+Replace rows by `(kind, id)`. A `since` read may repeat a row that did not
+change (rows changed in the 30 seconds before the marker are sent again).
+
+`since` covers:
+
+- every change you made: marks, a mention read on its own (it returns that
+  scope's row and fresh `totals`), manual unread, state changes, and the read
+  position your own post moved;
+- a new preview: a top-level message in a conversation, a reply in a thread,
+  or an edit of a conversation's preview;
+- joining or leaving a channel. Joining returns the conversation's row however
+  old its last message is, and with it your thread rows in that
+  channel. The join itself is not pushed: read `since` after
+  it succeeds. `removed` names a conversation you left; drop its thread and
+  mention rows with it (they carry `channel_id`).
+- a thread your own change took off the list (a state set back to `default`
+  or a flag cleared on a thread you are not otherwise part of). `removed`
+  names the thread.
+
+It returns no mention rows. A mention that arrived since the marker brings
+fresh `totals`, and nothing else: the feed is read on its own.
+
+It does not report a deletion that changes only a count, or a row whose only
+change is that it aged out. `reset: true` means the marker is older than 30
+days, more than 1,000 rows changed (conversations of every type if `kinds`
+names any, plus threads if it names them, counted together), or the changes
+would not fit in a 1 MiB response: discard the list and read page one.
+
+`kinds` filters `rows` and the threads in `removed`. `removed` names the
+conversations you left whatever `kinds` asks for, so a view of threads alone
+can still drop that channel's threads. `totals` covers every kind.
+
+A `since` read costs what the person's own list costs, not what the community
+did meanwhile: it walks the person's memberships and thread rows, looks each
+shared row up by its key, and then reads only the rows that changed.
+
+Read-state changes are not pushed: the device that makes one gets its rows in
+the `POST` response below, and your other devices see the change on their next
+`since` read, which a client makes on start, on reconnect, and on foreground
+or focus (below). A per-connection opt-in push may come later, with the first
+client that reads it.
+
+### What a client does
+
+- **On start and on reconnect, read `since`.** Not per event, and not on a
+  timer. On reconnect, first wait a random 0–10 seconds: when a relay restarts,
+  every client reconnects in the same moment, and the delay spreads their
+  reads. Live events still arrive during the wait.
+- **When the app comes to the foreground (mobile) or its window gains focus
+  (desktop), read `since`.** This is how a read on one device reaches a device
+  that stayed connected: read on your phone, come back to your desktop, and it
+  catches up in one small read. A window on screen that has not gained focus
+  catches up only at its next focus or reconnect.
+- **While connected, apply new messages to the rows yourself**, from the
+  events you already receive. A message becomes its conversation's preview and
+  makes the row unread when it is top-level or a reply broadcast to the
+  channel, is not yours, is not tagged `["audience","agents"]`, and the
+  conversation is not muted. A reply that is not yours does the same for its
+  thread's row, whatever its audience.
+- **After joining a channel, read `since`** to get its row.
+- **Keep the list and its marker across restarts**, so a start is a `since`
+  read, not a first page.
+- **Read the mention feed when it is opened**, and its first page again when
+  it is reopened after a reconnect. While connected, add a mention to the top
+  from the event that carries it.
+- **When you mark a row read, mark its mention rows read locally**: those in
+  the same channel timeline, or the same thread, that arrived at or before the
+  message you marked through.
+- **Mute through this API.** `state` is where a mute is read and `set_state`
+  where it is written, on every device. A client that still keeps mutes in its
+  own synced preferences moves them here once: one `set_state` per muted
+  conversation (100 per request), then stops writing them there.
+
+All of this is client code. The relay serves the reads; it does not make them.
+For Buzz's own clients that is buzz-app for the desktop and web app, and
+buzz-mobile for the mobile app.
+
+## Writes
+
+`POST /buzz/v1/me/read-state` accepts 1–100 independent intents:
+
+```json
+{"intents":[
+ {"type":"mark_through","target":{"channel_id":"<uuid>"},"message_id":"<64-hex>"},
+ {"type":"mark_through","target":{"channel_id":"<uuid>","root_id":"<64-hex>"},"message_id":"<64-hex>"},
+ {"type":"mark_read","target":{"channel_id":"<uuid>"},"message_id":"<64-hex>"},
+ {"type":"mark_unread","target":{"channel_id":"<uuid>","root_id":"<64-hex>"}},
+ {"type":"mark_unread","target":{"channel_id":"<uuid>"},"message_id":"<64-hex>"},
+ {"type":"carry_unread","target":{"channel_id":"<uuid>"}},
+ {"type":"set_state","target":{"channel_id":"<uuid>"},"state":"muted"}
+]}
+```
+
+A target without `root_id` is the channel's timeline; with it, that thread.
+The two keep independent read positions.
+
+- **`mark_through`** moves the read position forward to that message's arrival
+  and clears a manual unread. It never moves back: an anchor that arrived at or
+  before the current position changes only the flag. A channel anchor is a
+  message of the channel's timeline (top-level, or a broadcast reply); a thread
+  anchor is the thread's root or one of its replies. To mark a row read, send
+  its `preview.id`.
+- **`mark_read`** reads one message of the scope (an anchor as for
+  `mark_through`) without moving the read position: a mention of you stops
+  being unread on every device, and the rest of the scope stays as it was.
+  This is what a client sends when a mention, or a reply that tags you, has
+  been on screen long enough to count as read but the person has not reached
+  the bottom. A message that does not tag you has nothing of its own to read:
+  the intent is still applied, which changes nothing on screen but takes the
+  next value of your change counter and, like any mark, closes the NIP-RS
+  carryover (below). To read a thread's replies up to
+  one the person saw, use `mark_through` on the thread: its replies are read
+  in order.
+- **`mark_unread`** flags the scope unread until the next `mark_through`.
+  With a `message_id` it is "mark unread from here": if the read position
+  had passed that message, it moves back to the instant before the message's
+  arrival; the scope is flagged unread; and mentions in the scope from that
+  message on that were read on their own are unread again. It only moves
+  back, so it never reads a message before the one named: a position that is
+  already earlier, or was never set, stays where it is. It is the one intent
+  that moves a position backward. Messages from before the account started
+  stay read (the floor below); only the flag shows.
+- **`carry_unread`** is the one-time carryover from NIP-RS (below). It flags
+  the scope unread, as `mark_unread` without a message does, but only until
+  the person's first mark or unread is applied. After that it is applied and
+  changes nothing. A `set_state` does not end it.
+- **`set_state`** sets `default` or `muted`.
+
+Posting a message moves your own read position to it, in the thread and, for a
+top-level or broadcast message, in the channel. No intent is needed. It does not
+clear a manual unread, and while one is set, or a "mark unread from here"
+moved it back, it leaves the position alone too; only `mark_through` clears it.
+A retry of only the shared rows does not write it again either.
+
+The response is `{"outcomes":[...],"rows":[...]}`. Each intent commits on its
+own and returns `applied`, `blocked` (missing or forbidden, deliberately the
+same) or `invalid`, in request order. An ambiguous timeout or storage failure
+returns `{"status":"unknown","retryable":true}`; retry the same operands, never
+substitute a newer message. Because `mark_unread` with a message moves a
+position back, a retried `mark_through` that lands after it
+reads that message again: retry before sending later intents for the scope,
+not after. Earlier committed outcomes survive later failures.
+`rows` holds the updated conversation and thread rows of the applied targets,
+in the list's row shape; a target in a channel you have not joined, or a thread
+the list would not show, has no row.
+Mention rows in a marked scope are not returned: flip them locally or reload
+`GET /buzz/v1/me/mentions`. A `since` read returns no mention rows, only the
+updated `totals`. `rows` is omitted when the rows could not be read after the
+writes committed: the request's deadline passed, or the read or its access
+recheck failed. The outcomes stand either way.
+
+A read position is the relay arrival time of its anchor, never the author's
+time, which the sender chooses. The order is the relay's: send the anchors the
+user actually saw. `mark_through` takes the greatest; only
+`mark_unread` with a message moves a position back. Arrival is the accepting
+relay process's clock: it is not commit order, processes can differ by their
+clock skew, and messages with the identical stamp are read together.
+
+## Moving over from NIP-RS
+
+The relay cannot read NIP-RS: its blobs are encrypted to their owner. Every
+read position is floored at the moment the account starts, so on its own the
+switch would make everything that was unread under NIP-RS read.
+
+The client carries that unread state over once, with `carry_unread`:
+
+1. When a client first uses v1 for an account, it takes every channel and
+   thread it shows as unread under NIP-RS, manual unread overrides included,
+   and sends one `carry_unread` for each, 100 to a request. That is only what
+   the person sees as unread: the channels, and the threads the client lists.
+   NIP-RS counts a context with no stored state as unread; never carry one
+   that is unread only for that reason. It retries a request until every
+   outcome is known.
+2. Each flags its scope unread on the relay. The row stays unread until the
+   person reads it with `mark_through`, on any device. A flag also keeps a
+   thread on the list after the 30-day window, which is why only threads the
+   client already lists are carried.
+3. The person's first applied mark or unread (any intent but `carry_unread`
+   and `set_state`) closes the carryover for the account. A `set_state` leaves
+   it open, so moving mutes over first is safe: a carried flag on a muted
+   scope shows only once it is unmuted. From then on `carry_unread`
+   is applied and changes nothing, so a retry that lands late, or a second
+   device that upgrades later, cannot undo what the person did since.
+   Accounts that already exist when migration 0123 applies start with the
+   carryover open, whatever they sent before it. The client sends the
+   carryover once per account.
+4. So from its first v1 start the client holds every intent other than
+   `carry_unread`, automatic ones included: the `mark_through` it sends when a
+   conversation opens or scrolls, and a dwell `mark_read`. It holds them
+   until both:
+   - its NIP-RS state is loaded and decrypted, or confirmed absent (a fetch
+     that failed, or timed out, is not absent: keep holding and retry); and
+   - every `carry_unread` request has returned a known outcome for every
+     intent in it.
+
+   It never puts another intent ahead of a `carry_unread` in the same
+   request: intents apply in request order, and the first mark closes the
+   carryover for the rest.
+
+What does not carry over, by design: the old unread mention counts, where the
+"new messages" line sat, and reads made on a device that has not upgraded
+yet, which reach the relay only once that device upgrades. The counts and the
+line come back with the next new message. A carryover cut short by another
+device's intent leaves the scopes it had not reached read. A "mark unread"
+made on a device that has not upgraded yet, after another device has
+upgraded, does not carry over once the person has marked or flagged unread
+on the upgraded device: the carryover is closed by the time the older device
+upgrades and sends it.
+
+Only the guard is relay code, in this repository. Reading the NIP-RS state and
+sending the `carry_unread` intents is client code: in buzz-app for the desktop
+and web app, and in buzz-mobile for the mobile app. Both hold and decrypt
+their own NIP-RS state today.
+
+Mentions and replies read by dwell, and messages marked unread one by one,
+were kept on one device under NIP-RS. From the switch on they are kept on the
+relay and agree on every device.
 
 ## Stored state
 
@@ -16,8 +400,8 @@ unchanged and is never read by the relay.
 | `channel_heads` | conversation | newest top-level message with its arrival, text and latest edit |
 | `thread_heads` | thread with a reply | newest reply with its arrival and text |
 | `personal_read_frontiers` | person and scope | read position, state, manual unread, when the person was last part of the thread, their change counter at their last write |
-| `personal_read_accounts` | person | when unread tracking started, their change counter |
-| `event_mentions` | person tagged in an event | now also the event's arrival and thread root |
+| `personal_read_accounts` | person | when unread tracking started, their change counter, when the NIP-RS carryover closed |
+| `event_mentions` | person tagged in an event | now also the event's arrival and thread root, and when the person read it on its own (`read_at`) |
 
 The event log is the truth. The two shared tables are caches of it that prove
 their own freshness: each row records the newest stored event it accounts for
@@ -54,6 +438,9 @@ rebuildable from the log in every case (Limits).
   conversation not yet rebuilt is still listed, with no preview and placed by
   its creation time; it is not shown as unread for messages older than the
   account's start, which is all a rebuild could add.
+- **On an intent.** The person's account row is locked and its counter
+  incremented; the scope's row is stamped with it. Counter order is therefore
+  commit order, which is what makes the personal half of `since` exact.
 
 The marker is `{counter, database time}`. A `since` read returns the person's
 rows with a higher counter, plus shared rows and memberships changed
@@ -67,6 +454,12 @@ stay at zero in normal running:
 | `buzz_db_activity_write_failures_total` | shared-row writes given up on: a bound was hit or eight attempts failed. The next read rebuilds the row, except for a thread beyond the per-channel bound of one write interval (256 threads), which is rebuilt only when the row is next rebuilt for another reason. An edit beyond its bound (32) marks the channel's row unverified, so the next read rebuilds it. |
 | `buzz_db_activity_people_writes_dropped_total` | writes of people's own rows given up on. Nothing rebuilds these (first limit below). |
 | `buzz_db_activity_unwritten_at_shutdown_total` | channels still unwritten when the shutdown wait ran out. |
+
+`buzz_db_activity_carry_unread_after_close_total` counts `carry_unread` intents
+applied after the person's carryover closed, which change nothing (Moving over
+from NIP-RS). During the controlled rollout it shows whether clients let
+other intents ahead of the carryover; a late retry or a second device adds a
+few.
 
 `buzz_db_activity_repairs_skipped_total` and
 `buzz_db_activity_repairs_unfinished_total` count reads that could not get a
@@ -124,13 +517,20 @@ These are accepted. Each is rare, and the counters above watch the first two.
   write interval, are marked part of a thread.
 - A thread stops being unread 30 days after you were last part of
   it, without a `since` change.
+- 64 KiB write body; 1 MiB response. DB statement and lock deadlines and an
+  eight-second request deadline bound the work.
 
-Apply migrations 0118 and 0119 (or the equivalent desired schema). 0118 creates
+Apply migrations 0118 to 0124 (or the equivalent desired schema).
+0123 adds two nullable columns, `event_mentions.read_at` and
+`personal_read_accounts.carry_closed_at`, with no default and no index. 0118 creates
 `channel_heads` and `thread_heads` empty, adds nullable or defaulted columns to
 the three existing tables and makes `personal_read_frontiers.through_timestamp`
 nullable. The two shared tables have no index beyond their primary key: every
 read reaches them by key from the person's own rows. 0119 builds the one new index, on
-`event_mentions` by person and arrival, inline and verifies it.
+`event_mentions` by person and arrival, inline and verifies it. 0124 does the
+same for a partial index on the mentions read on their own, which "mark unread
+from here" scans; it holds only rows with `read_at` set, so it starts empty
+and ingest never writes it.
 0119's inline build is bounded; on a large `event_mentions` build the index
 first (Rollout, step 0). The previous release never reads or writes the new columns, and its
 inserts keep working against the migrated schema.
@@ -148,7 +548,9 @@ next reads the feed.
 0. **Large deployments, before the migrations.** `event_mentions` is large.
    Apply 0118, build the index with `CREATE INDEX CONCURRENTLY` (the
    statement is in 0119's header), then apply 0119, which verifies it and
-   skips an index that already exists.
+   skips an index that already exists. Do the same for 0124: apply 0123,
+   build its index concurrently (the statement is in 0124's header), then
+   apply 0124.
 1. `psql -X -v ON_ERROR_STOP=1 -f scripts/maintenance/backfill-activity.sql`.
    For messages of the last 30 days it fills the arrival time and thread root
    of mention rows, and makes people part of the threads they replied in, were
@@ -168,6 +570,28 @@ next reads the feed.
 Skipping either is safe: mentions and threads from before the API was on stay
 off the lists, and first reads rebuild the shared rows themselves, 2.5 seconds at a
 time.
+
+## Compatibility
+
+Clients must ignore unknown response fields and unknown row kinds. Requests
+are strict: unknown parameters and intent types are rejected, so send a new one
+only after the relay advertises a version that has it. The relay sends no new
+WebSocket frames.
+
+Version 2 includes the intents `mark_read`, `mark_unread` with a
+`message_id`, and `carry_unread`.
+
+Not in this version: a window of rows around a given message, search cursors,
+reading NIP-RS on the relay, per-row mention counts, reply counts, the message
+a scope was last read through, following a thread you are not part of, and
+a server-side unread filter for
+conversations and threads (the client holds that whole list and filters it).
+Each was left out because no view draws it yet; add it when one does.
+
+## Open questions
+
+- **Older clients.** How long must a mute set through this API also be written
+  to the place older clients read it from?
 
 ## Privacy and lifecycle
 

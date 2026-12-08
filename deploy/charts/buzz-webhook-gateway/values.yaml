@@ -21,3 +21,8 @@ migration:
 
 networkPolicy:
   enabled: true
+  # Permit private-port scrapes only from the selected monitoring pods.
+  monitoring:
+    enabled: false
+    namespaceSelector: {}
+    podSelector: {}

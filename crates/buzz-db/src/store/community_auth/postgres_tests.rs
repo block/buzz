@@ -318,29 +318,43 @@ async fn blocked_upgrade(
                 !task.is_finished(),
                 "enable escaped before taking its precondition lock"
             );
-            let row: Option<(String, Vec<i32>)> = sqlx::query_as(
-                "SELECT query, pg_blocking_pids(pid) FROM pg_stat_activity
+            let blockers: Option<Vec<i32>> = sqlx::query_scalar(
+                "SELECT pg_blocking_pids(pid) FROM pg_stat_activity
                  WHERE application_name = $1 AND wait_event_type = 'Lock'",
             )
             .bind(&application)
             .fetch_optional(&db.pool)
             .await
             .unwrap();
-            if let Some((query, blockers)) = row {
-                if blockers.contains(&locker_pid) {
-                    let query = query.split_whitespace().collect::<Vec<_>>().join(" ");
-                    assert!(
-                        query.starts_with(statement),
-                        "enable reached a later statement without the precondition lock: {query}"
-                    );
-                    break;
-                }
+            if blockers.is_some_and(|blockers| blockers.contains(&locker_pid)) {
+                break;
             }
             tokio::task::yield_now().await;
         }
     })
     .await
     .expect("observe the enable statement blocked by the held transaction");
+    // Read the statement only once the block is seen, in a new transaction.
+    // pg_stat_activity takes its query text from a snapshot made at a
+    // transaction's first read of it, but reads the wait live, so the read
+    // that saw the wait can still name the statement before it. Requiring the
+    // same wait again proves this read describes the blocked statement.
+    let query: String = sqlx::query_scalar(
+        "SELECT query FROM pg_stat_activity
+         WHERE application_name = $1 AND wait_event_type = 'Lock'
+         AND $2 = ANY(pg_blocking_pids(pid))",
+    )
+    .bind(&application)
+    .bind(locker_pid)
+    .fetch_optional(&db.pool)
+    .await
+    .unwrap()
+    .expect("enable left the lock wait before the held transaction committed");
+    let query = query.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        query.starts_with(statement),
+        "enable reached a later statement without the precondition lock: {query}"
+    );
     task
 }
 

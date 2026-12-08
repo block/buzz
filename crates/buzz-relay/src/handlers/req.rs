@@ -597,8 +597,12 @@ pub async fn handle_admitted_req(
                         })
                         .or(channel_id)
                 };
-                let mut params =
-                    filter_to_query_params(filter, per_filter_channel, conn.tenant.community());
+                let mut params = filter_to_query_params(
+                    filter,
+                    per_filter_channel,
+                    conn.tenant.community(),
+                    &state.relay_keypair.public_key(),
+                );
                 params.before_id = before_ids.get(idx).cloned().flatten();
                 apply_channel_scope_to_query(
                     &mut params,
@@ -610,6 +614,7 @@ pub async fn handle_admitted_req(
                         &named_only,
                     ),
                 );
+                super::system_channels::narrow_system_discovery(&mut params, filter, &named_only);
                 // SQL visibility pushdown (author-only and shared-gated kinds) before ORDER/LIMIT.
                 params.reader = Some(pubkey_bytes.clone());
                 (idx, per_filter_channel, params)
@@ -1233,11 +1238,16 @@ async fn handle_search_req(
 pub async fn build_event_query_from_filter(
     filter: &Filter,
     _pubkey_bytes: &[u8],
-    _state: &AppState,
+    state: &AppState,
     community: buzz_core::CommunityId,
 ) -> EventQuery {
     let channel_id = extract_channel_id_from_filter(filter);
-    filter_to_query_params(filter, channel_id, community)
+    filter_to_query_params(
+        filter,
+        channel_id,
+        community,
+        &state.relay_keypair.public_key(),
+    )
 }
 
 /// Maximum SQL candidate rows a non-pushable COUNT filter may inspect before
@@ -1360,10 +1370,17 @@ const PAGE_LIMIT_MAX: u32 = buzz_db::DEFAULT_MAX_PAGE_LIMIT as u32;
 ///
 /// Each filter is queried independently so that per-filter `limit` and time
 /// windows are respected. Results are deduplicated by event ID in the caller.
+///
+/// `relay` is the relay's signing key. A group-state filter (39000–39003)
+/// without `authors` reads only rows that key signed, which are all of them
+/// ([`buzz_core::kind::is_relay_only_kind`]). The key lets the group-state
+/// index `(community_id, kind, pubkey, d_tag, ...)` seek each `#d` value
+/// instead of reading every group-state row of the kind.
 fn filter_to_query_params(
     filter: &Filter,
     channel_id: Option<uuid::Uuid>,
     community: buzz_core::CommunityId,
+    relay: &nostr::PublicKey,
 ) -> EventQuery {
     let kinds: Option<Vec<i32>> = filter.kinds.as_ref().map(|ks| {
         if ks.is_empty() {
@@ -1408,6 +1425,9 @@ fn filter_to_query_params(
                     .collect::<Vec<_>>(),
             ),
         ),
+        None if super::system_channels::filter_is_group_state_only(filter) => {
+            (Some(relay.to_bytes().to_vec()), None)
+        }
         _ => (None, None),
     };
 
@@ -2315,6 +2335,22 @@ pub(crate) fn author_only_filters_authorized(filters: &[Filter], authed_pubkey_h
 mod tests {
     use super::*;
     use nostr::{Alphabet, Filter, SingleLetterTag};
+
+    /// A fixed relay signing key for query construction tests.
+    fn test_relay() -> nostr::PublicKey {
+        nostr::Keys::parse(&"01".repeat(32))
+            .expect("relay key")
+            .public_key()
+    }
+
+    /// [`filter_to_query_params`] with [`test_relay`].
+    fn query_params(
+        filter: &Filter,
+        channel_id: Option<uuid::Uuid>,
+        community: buzz_core::CommunityId,
+    ) -> EventQuery {
+        filter_to_query_params(filter, channel_id, community, &test_relay())
+    }
 
     /// Each channel pin on a history query maps to the scope that names it.
     #[test]
@@ -3451,9 +3487,9 @@ mod tests {
     #[test]
     fn huge_filter_limit_is_clamped_to_page_max() {
         let community = buzz_core::tenant::CommunityId::from_uuid(uuid::Uuid::new_v4());
-        let q = filter_to_query_params(&Filter::new().limit(usize::MAX), None, community);
+        let q = query_params(&Filter::new().limit(usize::MAX), None, community);
         assert_eq!(q.limit, Some(buzz_db::DEFAULT_MAX_PAGE_LIMIT));
-        let q = filter_to_query_params(&Filter::new().limit(0), None, community);
+        let q = query_params(&Filter::new().limit(0), None, community);
         assert_eq!(q.limit, Some(0));
     }
 
@@ -3465,16 +3501,16 @@ mod tests {
             .kind(nostr::Kind::Custom(45010))
             .custom_tag(d, "a")
             .limit(1);
-        let q = filter_to_query_params(&artifact, None, community);
+        let q = query_params(&artifact, None, community);
         assert_eq!(q.d_tag_values, Some(vec!["a".to_string()]));
         assert_eq!(q.d_tag, None);
 
         // Mixed and kindless filters that can select artifact rows push it too.
         let mixed = artifact.clone().kind(nostr::Kind::Custom(45011));
-        let q = filter_to_query_params(&mixed, None, community);
+        let q = query_params(&mixed, None, community);
         assert_eq!(q.d_tag_values, Some(vec!["a".to_string()]));
         let kindless = Filter::new().custom_tag(d, "a").limit(1);
-        let q = filter_to_query_params(&kindless, None, community);
+        let q = query_params(&kindless, None, community);
         assert_eq!(q.d_tag_values, Some(vec!["a".to_string()]));
 
         // Filters that cannot select artifacts keep the generic post-filter path.
@@ -3482,7 +3518,7 @@ mod tests {
             .kind(nostr::Kind::Custom(9))
             .custom_tag(d, "a")
             .limit(1);
-        let q = filter_to_query_params(&other, None, community);
+        let q = query_params(&other, None, community);
         assert_eq!(q.d_tag_values, None);
     }
 
@@ -3495,7 +3531,7 @@ mod tests {
         // A filter asking for more than the relay advertises is clamped down to
         // exactly the advertised ceiling — the NIP-11 document is the promise,
         // this is the enforcement.
-        let greedy = filter_to_query_params(
+        let greedy = query_params(
             &Filter::new().limit(advertised as usize * 10),
             None,
             community,
@@ -3503,7 +3539,7 @@ mod tests {
         assert_eq!(greedy.limit, Some(advertised));
 
         // A filter with no `limit` gets the same ceiling, not something larger.
-        let unbounded = filter_to_query_params(&Filter::new(), None, community);
+        let unbounded = query_params(&Filter::new(), None, community);
         assert_eq!(unbounded.limit, Some(advertised));
 
         // Neither sets `max_limit`, so `query_events` applies its own default
@@ -3514,7 +3550,7 @@ mod tests {
         assert_eq!(buzz_db::DEFAULT_MAX_PAGE_LIMIT, advertised);
 
         // Under-ceiling requests are honored verbatim.
-        let modest = filter_to_query_params(&Filter::new().limit(10), None, community);
+        let modest = query_params(&Filter::new().limit(10), None, community);
         assert_eq!(modest.limit, Some(10));
     }
 
@@ -3594,8 +3630,7 @@ mod tests {
             .unwrap()
         };
         assert_eq!(
-            filter_to_query_params(&filter(serde_json::json!([39000, 39002])), None, community)
-                .tag_values,
+            query_params(&filter(serde_json::json!([39000, 39002])), None, community).tag_values,
             vec![
                 (
                     "t".to_string(),
@@ -3607,20 +3642,64 @@ mod tests {
         );
         for kinds in [serde_json::json!([39000, 1]), serde_json::json!([30023])] {
             assert!(
-                filter_to_query_params(&filter(kinds.clone()), None, community)
+                query_params(&filter(kinds.clone()), None, community)
                     .tag_values
                     .is_empty(),
                 "kinds {kinds} must keep #t/#P as a post-filter"
             );
         }
         let kindless: Filter = serde_json::from_value(serde_json::json!({"#t": ["x"]})).unwrap();
-        assert!(filter_to_query_params(&kindless, None, community)
+        assert!(query_params(&kindless, None, community)
             .tag_values
             .is_empty());
         assert!(
             !filter_fully_pushable(&filter(serde_json::json!([39000]))),
             "containment can over-match, so COUNT must still post-filter"
         );
+    }
+
+    /// A group-state filter without `authors` reads by the relay's key, so the
+    /// `(community_id, kind, pubkey, d_tag)` index seeks each `#d` value. A
+    /// filter that names authors, or asks for any other kind, keeps its own.
+    /// Mutation: drop the group-state arm of the authors match → RED.
+    #[test]
+    fn group_state_reads_without_authors_use_the_relay_key() {
+        let community = buzz_core::tenant::CommunityId::from_uuid(uuid::Uuid::nil());
+        let relay = test_relay().to_bytes().to_vec();
+        let author = "ab".repeat(32);
+        let parse = |v: serde_json::Value| -> Filter { serde_json::from_value(v).unwrap() };
+
+        for kinds in [
+            serde_json::json!([39000]),
+            serde_json::json!([39001, 39002]),
+            serde_json::json!([39003]),
+        ] {
+            let q = query_params(
+                &parse(serde_json::json!({"kinds": kinds, "#d": ["a", "b"]})),
+                None,
+                community,
+            );
+            assert_eq!(q.pubkey.as_ref(), Some(&relay), "kinds {kinds}");
+            assert_eq!(q.authors, None, "kinds {kinds}");
+        }
+
+        let named = query_params(
+            &parse(serde_json::json!({"kinds": [39000], "authors": [author]})),
+            None,
+            community,
+        );
+        assert_ne!(named.pubkey.as_ref(), Some(&relay), "named author wins");
+        assert!(named.pubkey.is_some());
+
+        for other in [
+            serde_json::json!({"kinds": [39000, 1], "#d": ["a"]}),
+            serde_json::json!({"kinds": [30023], "#d": ["a"]}),
+            serde_json::json!({"#d": ["a"]}),
+        ] {
+            let q = query_params(&parse(other.clone()), None, community);
+            assert_eq!(q.pubkey, None, "{other}");
+            assert_eq!(q.authors, None, "{other}");
+        }
     }
 
     /// `#a` reaches SQL as an exact match for every filter shape, so reads
@@ -3635,29 +3714,23 @@ mod tests {
         let parse = |v: serde_json::Value| -> Filter { serde_json::from_value(v).unwrap() };
 
         let reactions = parse(serde_json::json!({"kinds": [7], "#a": [addr]}));
-        let q = filter_to_query_params(&reactions, None, community);
+        let q = query_params(&reactions, None, community);
         assert_eq!(q.a_tags, Some(vec![addr.clone()]));
         assert!(q.tag_values.is_empty());
         assert!(filter_fully_pushable(&reactions));
 
         let kindless = parse(serde_json::json!({"#a": [addr, other]}));
         assert_eq!(
-            filter_to_query_params(&kindless, None, community).a_tags,
+            query_params(&kindless, None, community).a_tags,
             // Filter tag values are a set, so they arrive sorted.
             Some(vec![other.clone(), addr.clone()])
         );
         assert!(filter_fully_pushable(&kindless));
 
         let empty = parse(serde_json::json!({"kinds": [7], "#a": []}));
-        assert_eq!(
-            filter_to_query_params(&empty, None, community).a_tags,
-            Some(vec![])
-        );
+        assert_eq!(query_params(&empty, None, community).a_tags, Some(vec![]));
         let absent = parse(serde_json::json!({"kinds": [7]}));
-        assert_eq!(
-            filter_to_query_params(&absent, None, community).a_tags,
-            None
-        );
+        assert_eq!(query_params(&absent, None, community).a_tags, None);
 
         let with_k = parse(serde_json::json!({"kinds": [7], "#a": [addr], "#k": ["30175"]}));
         assert!(
@@ -3678,7 +3751,7 @@ mod tests {
                 }
                 let filter: Filter = serde_json::from_value(json).unwrap();
                 assert_eq!(
-                    filter_to_query_params(&filter, None, community).kinds,
+                    query_params(&filter, None, community).kinds,
                     Some(vec![]),
                     "empty {key} (with #a: {with_a}) must match nothing"
                 );
@@ -3688,7 +3761,7 @@ mod tests {
         let empty_d_value: Filter =
             serde_json::from_value(serde_json::json!({"kinds": [30175], "#d": [""]})).unwrap();
         assert_eq!(
-            filter_to_query_params(&empty_d_value, None, community).kinds,
+            query_params(&empty_d_value, None, community).kinds,
             Some(vec![30175]),
             "an empty string is a real #d value, not an empty set"
         );
@@ -3712,7 +3785,7 @@ mod tests {
 
         assert_eq!(extract_channel_id_from_filter(&filter), None);
         assert_eq!(
-            filter_to_query_params(
+            query_params(
                 &filter,
                 extract_channel_id_from_filter(&filter),
                 buzz_core::tenant::CommunityId::from_uuid(uuid::Uuid::nil()),
@@ -3806,7 +3879,7 @@ mod tests {
             "limit": 1
         }))
         .unwrap();
-        let mut query = filter_to_query_params(
+        let mut query = query_params(
             &filter,
             extract_channel_id_from_filter(&filter),
             buzz_core::tenant::CommunityId::from_uuid(uuid::Uuid::nil()),
@@ -3835,7 +3908,7 @@ mod tests {
             "#h": [authorized.to_string(), unauthorized.to_string()],
         }))
         .unwrap();
-        let mut query = filter_to_query_params(
+        let mut query = query_params(
             &filter,
             extract_channel_id_from_filter(&filter),
             buzz_core::tenant::CommunityId::from_uuid(uuid::Uuid::nil()),
@@ -3853,7 +3926,7 @@ mod tests {
         for values in [serde_json::json!([]), serde_json::json!(["not-a-uuid"])] {
             let filter: Filter =
                 serde_json::from_value(serde_json::json!({ "#h": values })).unwrap();
-            let mut query = filter_to_query_params(
+            let mut query = query_params(
                 &filter,
                 None,
                 buzz_core::tenant::CommunityId::from_uuid(uuid::Uuid::nil()),
@@ -4066,7 +4139,7 @@ mod tests {
         let nip33_filter = Filter::new()
             .kind(nostr::Kind::Custom(30023))
             .custom_tags(d_tag, ["my-slug"]);
-        let q = filter_to_query_params(
+        let q = query_params(
             &nip33_filter,
             None,
             buzz_core::tenant::CommunityId::from_uuid(uuid::Uuid::nil()),
@@ -4077,7 +4150,7 @@ mod tests {
         let non_nip33_filter = Filter::new()
             .kind(nostr::Kind::Custom(1))
             .custom_tags(d_tag, ["some-value"]);
-        let q2 = filter_to_query_params(
+        let q2 = query_params(
             &non_nip33_filter,
             None,
             buzz_core::tenant::CommunityId::from_uuid(uuid::Uuid::nil()),
@@ -4088,7 +4161,7 @@ mod tests {
         let mixed_filter = Filter::new()
             .kinds([nostr::Kind::Custom(30023), nostr::Kind::Custom(1)])
             .custom_tags(d_tag, ["slug"]);
-        let q3 = filter_to_query_params(
+        let q3 = query_params(
             &mixed_filter,
             None,
             buzz_core::tenant::CommunityId::from_uuid(uuid::Uuid::nil()),
@@ -4097,7 +4170,7 @@ mod tests {
 
         // No kinds specified → pushdown NOT active
         let no_kinds_filter = Filter::new().custom_tags(d_tag, ["slug"]);
-        let q4 = filter_to_query_params(
+        let q4 = query_params(
             &no_kinds_filter,
             None,
             buzz_core::tenant::CommunityId::from_uuid(uuid::Uuid::nil()),
@@ -4108,7 +4181,7 @@ mod tests {
         let multi_d_filter = Filter::new()
             .kind(nostr::Kind::Custom(30023))
             .custom_tags(d_tag, ["slug-a", "slug-b"]);
-        let q5 = filter_to_query_params(
+        let q5 = query_params(
             &multi_d_filter,
             None,
             buzz_core::tenant::CommunityId::from_uuid(uuid::Uuid::nil()),
@@ -5149,7 +5222,7 @@ mod tests {
                 .custom_tag(SingleLetterTag::lowercase(Alphabet::H), channel.to_string())
                 .custom_tag(SingleLetterTag::lowercase(Alphabet::E), root_hex)
                 .pubkeys([alice.public_key(), bob.public_key()]);
-            let params = filter_to_query_params(&filter, Some(channel), community);
+            let params = query_params(&filter, Some(channel), community);
             let ids: Vec<_> = db
                 .query_events_routed(params.scope(), "req_historical", &params)
                 .await

@@ -216,7 +216,7 @@ async fn deliver_tombstone(state: &Arc<AppState>, row: &OutboxRecord) -> Result<
     .map_err(|e| format!("tombstone: system message failed: {e}"))
 }
 
-/// Deliver a system message for a kick action.
+/// Deliver a system message for a kick action; a group gets none.
 async fn deliver_system_message(state: &Arc<AppState>, row: &OutboxRecord) -> Result<(), String> {
     let payload = &row.payload;
     let community_uuid: Uuid = payload["community_id"]
@@ -236,10 +236,16 @@ async fn deliver_system_message(state: &Arc<AppState>, row: &OutboxRecord) -> Re
     let community_id = buzz_core::CommunityId::from_uuid(community_uuid);
     let tenant = resolve_tenant(state, community_id, "system_message").await?;
 
-    crate::handlers::side_effects::emit_system_message(
+    // A group keeps no member notices (see `emit_member_notice`); a failed
+    // type read fails the row, which is retried.
+    let group = crate::handlers::side_effects::channel_is_group(&tenant, state, channel_id)
+        .await
+        .map_err(|e| format!("system_message: channel type read failed: {e}"))?;
+    crate::handlers::side_effects::emit_member_notice(
         &tenant,
         state,
         channel_id,
+        group,
         serde_json::json!({
             "type": "admin_kick",
             "target": target_hex,
