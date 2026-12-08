@@ -1,13 +1,18 @@
 //! Foreground import of retained, per-event upload records. Postgres owns progress.
-use anyhow::{ensure, Context, Result};
-use buzz_db::media_backfill::{Batch, Claim, Request};
+mod report;
+
+use self::report::Report;
+use anyhow::{anyhow, ensure, Context, Result};
+use buzz_db::media_backfill::{Claim, CommunityGroup, Request};
 use buzz_db::{Db, DbConfig, Scope};
 use buzz_deletion::user::media::{configured_storage, validated_upload};
 use buzz_media::{
     classify_key, KeyClass, MediaStorage, ObjectVersionEntry, ObjectVersionKind, ObjectVersionsPage,
 };
+use chrono::NaiveDate;
 use clap::Subcommand;
 use sha2::{Digest, Sha256};
+use std::path::PathBuf;
 use uuid::Uuid;
 
 const PREFIX: &str = "_uploads/";
@@ -16,9 +21,23 @@ const PREFIX: &str = "_uploads/";
 pub enum Command {
     /// Register a historical import and print its request ID.
     Submit {
-        /// Include uploads from the preceding N days. Omit to include all retained history.
+        /// Include uploads from the N days preceding submission.
         #[arg(long, value_parser = clap::value_parser!(i32).range(1..))]
         last_days: Option<i32>,
+        /// First UTC calendar date to include (YYYY-MM-DD).
+        #[arg(
+            long = "st_date",
+            visible_alias = "st-date",
+            conflicts_with = "last_days"
+        )]
+        st_date: Option<NaiveDate>,
+        /// Last UTC calendar date to include (YYYY-MM-DD), up to submission.
+        #[arg(
+            long = "end_date",
+            visible_alias = "end-date",
+            conflicts_with = "last_days"
+        )]
+        end_date: Option<NaiveDate>,
     },
     /// Start or resume an import in the foreground.
     Run {
@@ -29,6 +48,9 @@ pub enum Command {
         /// Maximum entries per S3 listing page.
         #[arg(long, default_value_t = 250, value_parser = clap::value_parser!(u16).range(1..=250))]
         batch_size: u16,
+        /// Continue past individual failed receipts and append them to this private NDJSON file.
+        #[arg(long, value_name = "FILE")]
+        skip_failed: Option<PathBuf>,
     },
     /// Print the saved progress, last failure and completion state as JSON.
     Inspect { id: Uuid },
@@ -57,9 +79,13 @@ pub async fn run(command: Command) -> Result<i32> {
     )
     .await?;
     match command {
-        Command::Submit { last_days } => println!(
+        Command::Submit {
+            last_days,
+            st_date,
+            end_date,
+        } => println!(
             "{}",
-            db.submit_media_backfill(Scope::Fleet, &source()?, last_days)
+            db.submit_media_backfill(Scope::Fleet, &source()?, last_days, st_date, end_date)
                 .await?
         ),
         Command::Inspect { id } => println!(
@@ -70,8 +96,9 @@ pub async fn run(command: Command) -> Result<i32> {
             id,
             max_batches,
             batch_size,
+            skip_failed,
         } => {
-            let key = i64::from_be_bytes(id.as_u64_pair().0.to_be_bytes());
+            let key = id.as_u64_pair().0 as i64;
             let mut lock = db
                 .try_lock_session_leader(key)
                 .await?
@@ -84,15 +111,31 @@ pub async fn run(command: Command) -> Result<i32> {
                 request.source == source,
                 "configured endpoint or bucket differs from submission"
             );
+            let mut report = skip_failed
+                .as_deref()
+                .map(|path| {
+                    Report::open(path, id)
+                        .with_context(|| format!("open failed-receipt report {}", path.display()))
+                })
+                .transpose()?;
             while remaining > 0 && !request.completed {
                 ensure!(lock.is_live().await, "request lock connection lost");
-                if let Err(error) = process_page(&db, &media, &mut request, batch_size).await {
-                    db.fail_media_backfill(Scope::Fleet, id, request.examined, &error.to_string())
+                if let Err(error) =
+                    process_page(&db, &media, &mut request, batch_size, report.as_mut()).await
+                {
+                    let message = format!("{error:#}");
+                    db.fail_media_backfill(Scope::Fleet, id, request.examined, &message)
                         .await?;
-                    return Err(error);
+                    anyhow::bail!(message);
                 }
                 eprintln!("Committed S3 page {}", request.batches);
                 remaining -= 1;
+            }
+            if request.completed && request.skipped_failed_receipts > 0 {
+                eprintln!(
+                    "Finished with {} failed receipt versions. See the failed-receipt report.",
+                    request.skipped_failed_receipts
+                );
             }
             println!(
                 "{}",
@@ -108,6 +151,7 @@ async fn process_page(
     media: &MediaStorage,
     request: &mut Request,
     limit: u16,
+    mut report: Option<&mut Report>,
 ) -> Result<()> {
     let page = media
         .list_prefix_versions_page(
@@ -117,7 +161,12 @@ async fn process_page(
             usize::from(limit),
         )
         .await
-        .context("list upload records")?;
+        .with_context(|| {
+            format!(
+                "list upload records after key {:?}, version {:?}",
+                request.key_marker, request.version_marker
+            )
+        })?;
     ensure!(
         page.entries.len() <= usize::from(limit),
         "S3 exceeded page size"
@@ -147,6 +196,15 @@ async fn process_page(
                     ),
             "S3 cursor did not advance"
         );
+        if let Some(anchor) = &request.cursor_anchor {
+            ensure!(
+                anchor
+                    .iter()
+                    .map(String::as_str)
+                    .ne([key, version.unwrap_or_default()]),
+                "S3 continuation cycle at key marker {key}, version marker {version:?}"
+            );
+        }
         Some((key, version))
     } else {
         None
@@ -171,44 +229,131 @@ async fn process_page(
                 None,
             ))
         };
-        let mut claims = Vec::new();
-        let mut community = None;
-        for entry in group {
-            let KeyClass::Auxiliary {
-                community: id,
-                sha256,
-                event_id,
-            } = classify_key(&entry.key)
-            else {
-                anyhow::bail!("invalid upload key {}", entry.key);
-            };
-            community = Some(id);
-            if entry.kind == ObjectVersionKind::Object {
-                if let Some(claim) =
-                    read_claim(media, &page, entry, id, sha256, &event_id, request).await?
-                {
-                    claims.push(claim);
-                }
-            }
-        }
-        *request = db
-            .commit_media_backfill(
-                Scope::Fleet,
-                Batch {
-                    request,
-                    community,
-                    claims: &claims,
-                    examined: group_len as i64,
-                    page_end: rest.is_empty(),
-                    next,
-                },
-            )
-            .await?;
+        let first_key = group.first().map_or("", |entry| entry.key.as_str());
+        let community = first_key
+            .split('/')
+            .nth(1)
+            .and_then(|part| part.parse().ok());
+        let checkpoint = CommunityGroup {
+            request,
+            community,
+            examined: group_len as i64,
+            unknown_keys: 0,
+            failed_receipts: 0,
+            page_end: rest.is_empty(),
+            next,
+        };
+        *request = import_group(db, media, &page, group, checkpoint, report.as_deref_mut()).await?;
         if rest.is_empty() {
             return Ok(());
         }
         entries = rest;
     }
+}
+
+async fn import_group(
+    db: &Db,
+    media: &MediaStorage,
+    page: &ObjectVersionsPage,
+    entries: &[ObjectVersionEntry],
+    mut checkpoint: CommunityGroup<'_>,
+    report: Option<&mut Report>,
+) -> Result<Request> {
+    let mut claims = Vec::new();
+    let mut failures = Vec::new();
+    for entry in entries {
+        let result = match classify_key(&entry.key) {
+            KeyClass::Auxiliary {
+                community,
+                sha256,
+                event_id,
+            } => {
+                if entry.kind == ObjectVersionKind::DeleteMarker {
+                    continue;
+                }
+                read_claim(
+                    media,
+                    page,
+                    entry,
+                    community,
+                    sha256,
+                    &event_id,
+                    checkpoint.request,
+                )
+                .await
+            }
+            _ if entry.key.ends_with(".json") => Err(ReceiptError::Invalid(anyhow!(
+                "invalid upload receipt key {} version {}",
+                entry.key,
+                entry.version_id
+            ))),
+            _ => {
+                checkpoint.unknown_keys += 1;
+                continue;
+            }
+        };
+        match result {
+            Ok(Some(claim)) => claims.push(claim),
+            Ok(None) => {}
+            Err(ReceiptError::Invalid(error)) if report.is_some() => {
+                failures.push(serde_json::json!({
+                    "request_id": checkpoint.request.id,
+                    "source": checkpoint.request.source,
+                    "community_id": checkpoint.community,
+                    "key": entry.key,
+                    "version_id": entry.version_id,
+                    "etag": if entry.version_id == "null" { page.null_version_etags.get(&entry.key) } else { None },
+                    "reason": format!("{error:#}").chars().take(2048).collect::<String>(),
+                }));
+            }
+            Err(ReceiptError::Invalid(error) | ReceiptError::Storage(error)) => {
+                return skip_or_fail(db, &checkpoint, error).await;
+            }
+        }
+    }
+    if let Some(report) = report.filter(|_| !failures.is_empty()) {
+        if let Some(community) = checkpoint.community {
+            if let Some(progress) = db
+                .skip_unwritable_media_backfill_group(Scope::Fleet, &checkpoint, community)
+                .await?
+            {
+                return Ok(progress);
+            }
+        }
+        report
+            .append(&failures)
+            .context("save failed receipts before advancing the checkpoint")?;
+        checkpoint.failed_receipts = failures.len() as i64;
+    }
+    match db
+        .commit_media_backfill(Scope::Fleet, &checkpoint, &claims)
+        .await
+        .with_context(|| match entries.first() {
+            Some(entry) => format!("commit community group starting at {}", entry.key),
+            None => "commit empty listing page".into(),
+        }) {
+        Ok(progress) => Ok(progress),
+        Err(error) => skip_or_fail(db, &checkpoint, error).await,
+    }
+}
+
+async fn skip_or_fail(
+    db: &Db,
+    checkpoint: &CommunityGroup<'_>,
+    error: anyhow::Error,
+) -> Result<Request> {
+    let Some(community) = checkpoint.community else {
+        return Err(error);
+    };
+    db.skip_unwritable_media_backfill_group(Scope::Fleet, checkpoint, community)
+        .await
+        .with_context(|| format!("check deletion for {community} after {error:#}"))?
+        .ok_or(error)
+}
+
+enum ReceiptError {
+    Invalid(anyhow::Error),
+    Storage(anyhow::Error),
 }
 
 async fn read_claim(
@@ -219,17 +364,18 @@ async fn read_claim(
     sha256: String,
     event_id: &str,
     request: &Request,
-) -> Result<Option<Claim>> {
-    ensure!(
-        !entry.version_id.is_empty(),
-        "missing version ID for {}",
-        entry.key
-    );
+) -> Result<Option<Claim>, ReceiptError> {
+    if entry.version_id.is_empty() {
+        return Err(ReceiptError::Invalid(anyhow!(
+            "missing version ID for {}",
+            entry.key
+        )));
+    }
     let etag = if entry.version_id == "null" {
         Some(
             page.null_version_etags
                 .get(&entry.key)
-                .with_context(|| format!("missing ETag for {}", entry.key))?
+                .ok_or_else(|| ReceiptError::Invalid(anyhow!("missing ETag for {}", entry.key)))?
                 .as_str(),
         )
     } else {
@@ -238,19 +384,33 @@ async fn read_claim(
     let body = media
         .get_small_version_matching(&entry.key, &entry.version_id, 65_536, etag)
         .await
-        .with_context(|| format!("read upload record {}", entry.key))?;
+        .map_err(|error| {
+            let invalid = matches!(error, buzz_media::MediaError::InvalidObjectVersion(_));
+            let error = anyhow!(error).context(format!(
+                "read upload record {} version {}",
+                entry.key, entry.version_id
+            ));
+            if invalid {
+                ReceiptError::Invalid(error)
+            } else {
+                ReceiptError::Storage(error)
+            }
+        })?;
     let (record, actor) = validated_upload(&body, community, &sha256, event_id)
-        .with_context(|| format!("validate upload record {}", entry.key))?;
-    let cutoff = request.cutoff.timestamp();
-    let start = request
-        .last_days
-        .map(|days| cutoff - i64::from(days) * 86_400);
-    if record.uploaded_at >= cutoff || start.is_some_and(|start| record.uploaded_at < start) {
+        .with_context(|| {
+            format!(
+                "validate upload record {} version {}",
+                entry.key, entry.version_id
+            )
+        })
+        .map_err(ReceiptError::Invalid)?;
+    if !request.includes_upload(record.uploaded_at) {
         return Ok(None);
     }
     Ok(Some(Claim {
-        uploader: nostr::PublicKey::from_hex(&actor)?,
+        uploader: nostr::PublicKey::from_hex(&actor)
+            .context("invalid uploader public key")
+            .map_err(ReceiptError::Invalid)?,
         sha256,
-        ext: record.ext,
     }))
 }
