@@ -35,11 +35,14 @@ use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use tokio::task::JoinSet;
 
-/// Evaluation limits. The output size budget applies only to structured message data.
+/// The limits on each expression. Rendered text is capped at the 256 KiB of
+/// content the relay accepts in one event, and message data at the outbox
+/// column's 16 KiB.
 pub const BUDGET: Budget = Budget {
     max_iterations: 10_000,
     timeout: std::time::Duration::from_millis(100),
-    max_output_bytes: 16 * 1024,
+    max_text_bytes: 256 * 1024,
+    max_data_bytes: 16 * 1024,
 };
 
 /// What evaluating one delivery against its subscriptions produced.
@@ -433,6 +436,26 @@ mod tests {
             compile_failure(CompileError::Empty),
             EvalError::Failed(_)
         ));
+    }
+
+    #[test]
+    fn rendered_text_is_capped_at_the_relay_content_limit() {
+        const LIMIT: usize = 256 * 1024;
+        let input = |bytes: usize| {
+            Delivery::new(
+                "github",
+                "push",
+                &serde_json::json!({"text": "x".repeat(bytes)}),
+            )
+        };
+        assert_eq!(
+            render("payload.text", &input(LIMIT)).map(|text| text.len()),
+            Ok(LIMIT)
+        );
+        assert_eq!(
+            render("payload.text", &input(LIMIT + 1)),
+            Err(EvalError::TooLarge(LIMIT))
+        );
     }
 
     #[tokio::test]
