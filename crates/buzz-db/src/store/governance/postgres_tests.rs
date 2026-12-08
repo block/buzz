@@ -346,6 +346,76 @@ async fn membership_and_delegation_independently_authorize_repo_documents() {
 
 #[tokio::test]
 #[ignore = "requires Postgres"]
+async fn reannouncement_uses_stored_channel_for_unpinned_repo() {
+    let f = Fixture::new().await;
+    // The fixture stores a legacy announcement without setting the pin.
+    assert_eq!(
+        f.db.git_repo_channel(f.community, &f.repo, None)
+            .await
+            .unwrap(),
+        None,
+    );
+    for (offset, channel) in [(1, Some(f.next)), (2, None), (3, Some(f.channel))] {
+        let mut builder = EventBuilder::new(Kind::Custom(30617), "updated")
+            .tag(Tag::parse(["d", &f.repo.name]).expect("d tag"))
+            .custom_created_at(Timestamp::from(Timestamp::now().as_secs() + offset));
+        if let Some(channel) = channel {
+            builder = builder
+                .tag(Tag::parse(["buzz-channel", &channel.to_string()]).expect("channel tag"));
+        }
+        let event = builder.sign_with_keys(&f.owner).expect("announcement");
+        let result = f
+            .db
+            .store_git_repo_announcement(f.community, &event, &f.repo.name, channel, 10, |_| {
+                panic!("an existing repository does not create initial state")
+            })
+            .await;
+        if channel == Some(f.channel) {
+            assert!(result.expect("same-channel update").inserted);
+        } else {
+            assert!(
+                matches!(result, Err(DbError::GitAnnouncementRejected(ref reason))
+                    if reason.contains(&f.channel.to_string())),
+                "legacy binding must be preserved when announcing {channel:?}"
+            );
+        }
+    }
+    assert_eq!(
+        f.db.git_repo_channel(f.community, &f.repo, None)
+            .await
+            .unwrap(),
+        Some(f.channel),
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn bind_refuses_an_archived_destination_and_allows_leaving_one() {
+    let f = Fixture::new().await;
+    f.role(f.channel, &f.agent, Some("admin")).await;
+    f.role(f.next, &f.agent, Some("admin")).await;
+    f.prepare(true).await.expect("open destination");
+
+    let source = crate::Scope::Channel(f.community, f.channel);
+    let destination = crate::Scope::Channel(f.community, f.next);
+    f.db.archive_channel(destination.clone())
+        .await
+        .expect("archive destination");
+    assert!(
+        matches!(f.prepare(true).await, Err(DbError::AccessDenied(ref reason))
+            if reason.contains("closed channel")),
+        "an admin cannot bind into an archived channel"
+    );
+
+    f.db.unarchive_channel(destination)
+        .await
+        .expect("reopen destination");
+    f.db.archive_channel(source).await.expect("archive source");
+    f.prepare(true).await.expect("leaving an archived channel");
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
 async fn rebind_requires_direct_destination_admin_and_allows_delegated_source_admin() {
     let f = Fixture::new().await;
     f.role(f.channel, &f.agent, Some("admin")).await;

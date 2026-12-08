@@ -6,7 +6,9 @@
 //! that community. The level is a ceiling; at use it never exceeds the
 //! owner's current role in the repository.
 
-use super::{hex_key, singleton, GrantAction, RepoCoordinate, MAX_DOCUMENT_BYTES};
+use super::{
+    document::UniqueJson, hex_key, singleton, GrantAction, RepoCoordinate, MAX_DOCUMENT_BYTES,
+};
 use crate::kind::KIND_GIT_GRANT;
 use nostr::{Event, EventBuilder, Kind, PublicKey, Tag};
 use serde::{Deserialize, Serialize};
@@ -130,6 +132,7 @@ impl GrantCommand {
                 ));
             }
         }
+        serde_json::from_str::<UniqueJson>(&event.content).map_err(|e| e.to_string())?;
         let doc: GrantDocument = serde_json::from_str(&event.content).map_err(|e| e.to_string())?;
         if doc.version != 1 {
             return Err("unsupported grant command version".into());
@@ -262,6 +265,26 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[test]
+    fn grant_commands_use_the_governance_duplicate_key_guard() {
+        let owner = Keys::generate();
+        let community = Uuid::new_v4().to_string();
+        let agent = Keys::generate().public_key().to_hex();
+        let tags = [
+            Tag::parse(["community", &community]).unwrap(),
+            Tag::parse(["repo", "*"]).unwrap(),
+        ];
+        let content = format!(
+            r#"{{"version":1,"op":"grant","agent":"{agent}","level":"read","level":"push"}}"#
+        );
+        let event = signed(
+            &owner,
+            EventBuilder::new(Kind::Custom(KIND_GIT_GRANT as u16), content).tags(tags),
+        );
+        let error = GrantCommand::parse(&event).unwrap_err();
+        assert!(error.contains("duplicate JSON object key"), "{error}");
     }
 
     #[test]

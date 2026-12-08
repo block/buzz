@@ -218,16 +218,23 @@ pub async fn pin_channel(
     Ok(pinned)
 }
 
+/// Extract the channel from the first `buzz-channel` announcement tag.
+pub(crate) fn announced_channel(tags: &[Vec<String>]) -> Option<Uuid> {
+    tags.iter()
+        .find(|tag| tag.first().is_some_and(|name| name == "buzz-channel"))
+        .and_then(|tag| tag.get(1))
+        .and_then(|value| value.parse().ok())
+}
+
 /// The repository's bound channel: its pin, or on a row with none yet,
 /// `announced` pinned now. `None` when there is no pin and nothing to pin
 /// (or no row).
 ///
 /// The pin is the binding, the only one: the read gate, the hook, the land
 /// and governance all read it, and an announcement's tag only ever seeds it.
-/// Whoever touches the repository first pins it, so a re-announcement moves
-/// nothing once anyone could rely on it. Before that, only the announcer's
-/// own announcements compete. The update only fills a NULL; it waits only on
-/// a land that is pinning the same row in its own transaction.
+/// Re-announcements supply the stored binding when there is one. The update
+/// only fills a NULL; it waits on a land that is pinning the same row in its
+/// own transaction.
 pub async fn bind_channel(
     tx: &mut CommunityTx,
     repo: &RepoCoordinate,

@@ -285,7 +285,18 @@ impl Db {
                 )));
             }
         }
-        let pin = crate::git_land::bind_channel(&mut tx, &repo, announced).await?;
+        // An upgraded reservation can still have a NULL pin. Its stored
+        // announcement supplies the binding before any replacement can move it.
+        let seed = if reserved {
+            announced
+        } else {
+            crate::git_land::announcement_tags(&mut tx, &repo)
+                .await?
+                .as_deref()
+                .and_then(crate::git_land::announced_channel)
+                .or(announced)
+        };
+        let pin = crate::git_land::bind_channel(&mut tx, &repo, seed).await?;
         if let Some(pin) = pin.filter(|pin| Some(*pin) != announced) {
             return Err(DbError::GitAnnouncementRejected(format!(
                 "repository is bound to channel {pin}; announce that buzz-channel, \

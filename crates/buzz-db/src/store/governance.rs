@@ -167,26 +167,10 @@ pub(crate) async fn body(tx: &mut CommunityTx, id: &DocumentId) -> Result<Option
 /// seeded from the announcement only while it has none. The announcement's
 /// author never supplies authority after that.
 pub async fn repo_channel(tx: &mut CommunityTx, repo: &RepoCoordinate) -> Result<Uuid> {
-    let community = tx.community();
-    let tags: Option<serde_json::Value> = sqlx::query_scalar(
-        "SELECT tags FROM events WHERE community_id=$1 AND kind=30617 AND pubkey=decode($2,'hex') \
-         AND d_tag=$3 AND deleted_at IS NULL ORDER BY created_at DESC,id ASC LIMIT 1",
-    )
-    .bind(community.as_uuid())
-    .bind(&repo.owner)
-    .bind(&repo.name)
-    .fetch_optional(tx.conn())
-    .await?;
-    let tags: Vec<Vec<String>> = tags
-        .map(serde_json::from_value)
-        .transpose()?
+    let tags = crate::git_land::announcement_tags(tx, repo)
+        .await?
         .ok_or_else(denied)?;
-    // The first `buzz-channel` tag, as the relay's binding resolver reads it.
-    let announced = tags
-        .iter()
-        .find(|t| t.first().is_some_and(|s| s == "buzz-channel"))
-        .and_then(|t| t.get(1))
-        .and_then(|v| v.parse().ok());
+    let announced = crate::git_land::announced_channel(&tags);
     crate::git_land::bind_channel(tx, repo, announced)
         .await?
         .ok_or_else(denied)
@@ -537,6 +521,12 @@ impl Db {
         if let (DocumentId::Bind(repo), Body::Bind { channel }) =
             (&command.document, &command.body.body)
         {
+            // Authorization holds the destination row for the transaction.
+            if crate::git_land::channel_closed(tx, *channel).await? {
+                return Err(DbError::AccessDenied(
+                    "restricted: cannot bind repository to a closed channel".into(),
+                ));
+            }
             crate::git_land::rebind(tx, repo, *channel).await?;
         }
         let previous_time = old.as_ref().map(|e| e.created_at.as_secs()).unwrap_or(0);

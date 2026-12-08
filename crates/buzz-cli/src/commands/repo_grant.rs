@@ -3,6 +3,7 @@ use buzz_core::governance::{
     grant_command_builder, revoke_command_builder, GrantAction, GrantScope, RepoCoordinate,
 };
 use nostr::{PublicKey, Timestamp};
+use serde::Deserialize;
 
 fn parse_duration_seconds(value: &str) -> Result<u64, CliError> {
     let bad = || CliError::Usage("--for must be a positive duration such as 30m, 2h, or 7d".into());
@@ -107,11 +108,48 @@ pub(super) async fn revoke(args: RepoRevokeArgs, client: &BuzzClient) -> Result<
     submit(builder, client, "revoke rejected").await
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GrantsResponse {
+    git_grants: u32,
+    repo: String,
+    #[serde(rename = "community_id")]
+    _community_id: uuid::Uuid,
+    #[serde(rename = "grants")]
+    _grants: Vec<GrantRow>,
+}
+
+#[derive(Deserialize)]
+struct GrantRow {
+    #[serde(rename = "id")]
+    _id: nostr::EventId,
+    #[serde(rename = "scope")]
+    _scope: String,
+    #[serde(rename = "owner")]
+    _owner: PublicKey,
+    #[serde(rename = "agent")]
+    _agent: PublicKey,
+    #[serde(rename = "level")]
+    _level: GrantAction,
+    #[serde(rename = "expires_at")]
+    _expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    #[serde(rename = "created_at")]
+    _created_at: chrono::DateTime<chrono::Utc>,
+}
+
 pub(super) async fn list(repo: String, client: &BuzzClient) -> Result<(), CliError> {
-    let repo: RepoCoordinate = repo.parse().map_err(CliError::Usage)?;
+    let repo = repo
+        .parse::<RepoCoordinate>()
+        .map_err(CliError::Usage)?
+        .to_string();
     let raw = client
-        .query(&serde_json::json!({"git_grants": 1, "repo": repo.to_string()}))
+        .query(&serde_json::json!({"git_grants": 1, "repo": repo}))
         .await?;
+    let invalid = || CliError::Protocol("expected a version 1 Git grant list for this repo".into());
+    let response: GrantsResponse = serde_json::from_str(&raw).map_err(|_| invalid())?;
+    if response.git_grants != 1 || response.repo != repo {
+        return Err(invalid());
+    }
     println!("{raw}");
     Ok(())
 }
