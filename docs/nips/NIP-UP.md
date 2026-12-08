@@ -107,7 +107,7 @@ A reader accepts a record only when its `type` and `h` match the channel it was 
 
 Each family is read with its own sync (see "Reading"), so a family that grows too large cannot stop the others from loading. The sidebar and meta families have a fixed, small set of keys.
 
-A family holds at most 1,024 records. A writer counts the family's records before a `create` and refuses one that would pass that limit, and shows the error. The count is not atomic: writers that create different keys at once can pass it. The relay's sync `max_events` is at least twice the limit, so passing it needs more than 1,024 concurrent creates in one family, by members the user added. If a family's sync still fails because the set is too large, that family is unavailable and the others are not.
+A family holds at most 1,024 records. Tombstones are live heads and count toward it; the user's client MAY replace a tombstone with a NIP-AR `delete` once the family is moved. A writer counts the family's records before a `create` and refuses one that would pass that limit, and shows the error. The count is not atomic: writers that create different keys at once can pass it. The relay's sync `max_events` is at least twice the limit, so passing it needs more than 1,024 concurrent creates in one family, by members the user added. If a family's sync still fails because the set is too large, that family is unavailable and the others are not.
 
 ### Meta records
 
@@ -126,7 +126,7 @@ So that this history stays readable, a preferences channel MUST be exempt from a
 
 ## Writing
 
-Every edit is a new NIP-AR revision that names the current revision in `prev`. Before an edit, a writer reads the current revision and the key's value, which in a moved family is that of its newest accepted revision (see "Reading"). On conflict, a writer of a format that defines a merge for concurrent writers (the sidebar's per-leaf registers, read-state frontiers) re-reads, reapplies its change to the new value with that merge, and publishes again. For every other format the edit fails and the writer shows the conflict. No writer resubmits with only `prev` replaced.
+Every edit is a new NIP-AR revision that names the current revision in `prev`. Before an edit, a writer reads the current revision and the key's value, which in a moved family is that of its newest accepted revision (see "Reading"). On conflict, a writer of a format that defines a merge for concurrent writers (the sidebar's per-leaf registers, read-state frontiers) re-reads, reapplies its change to the new value with that merge, and publishes again. For every other format the edit fails and the writer shows the conflict. No writer resubmits with only `prev` replaced. A key whose head is a mover's tombstone still has its `d` in use: a writer that adds the preference again sends an `update` with `prev` set to the tombstone, not a `create`, and a writer that removes a preference uses NIP-AR `delete`.
 
 A writer that is not one of the user's clients MUST NOT write a key whose format it does not implement, a key of a family that has not moved, or a meta record. An agent tool that files a conversation writes `channel-workspaces` with that key's rules, once the sidebar family is moved; it does not write read state.
 
