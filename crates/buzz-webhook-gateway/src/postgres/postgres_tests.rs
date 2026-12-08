@@ -39,6 +39,24 @@ async fn delivery_admission_is_ordered_with_secret_rotation() {
         received_at: now,
     };
 
+    let mut shared = store.pool().begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock_shared(hashtext($1::text))")
+        .bind(integration_id)
+        .execute(&mut *shared)
+        .await
+        .unwrap();
+    assert_eq!(
+        tokio::time::timeout(
+            StdDuration::from_secs(5),
+            store.insert_delivery(delivery("concurrent", first_secret)),
+        )
+        .await
+        .expect("admission should complete while a shared lock is held")
+        .unwrap(),
+        InsertOutcome::Inserted
+    );
+    shared.commit().await.unwrap();
+
     let mut tx = store.pool().begin().await.unwrap();
     lock_integration(&mut tx, integration_id).await.unwrap();
     let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")

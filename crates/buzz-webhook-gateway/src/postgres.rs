@@ -611,8 +611,11 @@ impl Store for PostgresStore {
 
     async fn insert_delivery(&self, delivery: NewDelivery) -> Result<InsertOutcome, StoreError> {
         let mut tx = self.pool.begin().await?;
-        // Read the secret after acquiring the lock shared with rotation and deletion.
-        lock_integration(&mut tx, delivery.integration_id).await?;
+        // Rotation and deletion take the exclusive lock on this same key.
+        sqlx::query("SELECT pg_advisory_xact_lock_shared(hashtext($1::text))")
+            .bind(delivery.integration_id)
+            .execute(&mut *tx)
+            .await?;
         let (exists, valid_secret, inserted): (bool, bool, bool) = sqlx::query_as(
             "WITH integration AS (
                  SELECT id FROM webhook_gateway_integrations WHERE id = $1
