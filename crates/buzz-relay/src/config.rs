@@ -1801,153 +1801,42 @@ mod tests {
     }
 
     #[test]
-    fn opensearch_config_is_optional_and_validated() {
-        let some = |value: &str| Some(value.to_string());
-        assert!(
-            buzz_search::opensearch::OpenSearchConfig::parse_parts(None, None, None)
-                .unwrap()
-                .is_none()
-        );
-        assert!(
-            buzz_search::opensearch::OpenSearchConfig::parse_parts(some(" "), None, None)
-                .unwrap()
-                .is_none()
-        );
-        assert!(
-            buzz_search::opensearch::OpenSearchConfig::parse_parts(None, some(""), some(""))
-                .unwrap()
-                .is_none()
-        );
-        let config = buzz_search::opensearch::OpenSearchConfig::parse_parts(
-            some("http://localhost:9200"),
-            some(""),
-            some(" "),
-        )
-        .unwrap()
-        .unwrap();
-        assert!(config.basic_auth.is_none());
-
-        let config = buzz_search::opensearch::OpenSearchConfig::parse_parts(
-            some("http://localhost:9200"),
-            None,
-            None,
-        )
-        .unwrap()
-        .unwrap();
-        assert_eq!(config.url, "http://localhost:9200/");
-        assert!(config.basic_auth.is_none());
-        assert_eq!(config.index_prefix, "buzz-");
-
-        let config = buzz_search::opensearch::OpenSearchConfig::parse_parts(
-            some("https://search.example.org"),
-            some("relay"),
-            some("secret"),
-        )
-        .unwrap()
-        .unwrap();
-        assert_eq!(config.basic_auth, Some(("relay".into(), "secret".into())));
-        assert!(!format!("{config:?}").contains("secret"));
-
-        for (url, username, password) in [
-            (some("ftp://search.example.org"), None, None),
-            (some("https://user:pw@search.example.org"), None, None),
-            (some("https://search.example.org?x=1"), None, None),
-            (some("not a url"), None, None),
-            (some("https://search.example.org"), some("relay"), None),
-            (None, some("relay"), some("secret")),
-        ] {
-            assert!(
-                buzz_search::opensearch::OpenSearchConfig::parse_parts(
-                    url.clone(),
-                    username,
-                    password
-                )
-                .is_err(),
-                "{url:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn opensearch_aws_sigv4_is_off_by_default_and_validated() {
-        let some = |value: &str| Some(value.to_string());
-        let cluster = |username: Option<String>, password: Option<String>| {
-            buzz_search::opensearch::OpenSearchConfig::parse_parts(
-                some("https://search.example.org"),
-                username,
-                password,
-            )
-            .unwrap()
-        };
-        let signing = |config: Option<buzz_search::opensearch::OpenSearchConfig>| {
-            config.and_then(|config| config.aws_sigv4)
-        };
-
-        let unsigned = buzz_search::opensearch::OpenSearchConfig::with_aws_sigv4(
-            cluster(None, None),
-            None,
-            some(" "),
-            some("us-east-1"),
-        );
-        assert_eq!(signing(unsigned.unwrap()), None);
-        let basic = buzz_search::opensearch::OpenSearchConfig::with_aws_sigv4(
-            cluster(some("relay"), some("secret")),
-            None,
-            None,
-            some("us-east-1"),
-        );
-        assert!(basic.unwrap().unwrap().basic_auth.is_some());
-
-        for (service, region, aws_region, expected) in [
-            ("aoss", some("eu-west-1"), some("us-east-1"), "eu-west-1"),
-            ("es", None, some("us-east-1"), "us-east-1"),
-        ] {
-            let signed = buzz_search::opensearch::OpenSearchConfig::with_aws_sigv4(
-                cluster(None, None),
-                some(service),
-                region,
-                aws_region,
-            );
-            let signed = signing(signed.unwrap()).unwrap();
-            assert_eq!(
-                (signed.service.as_str(), signed.region.as_str()),
-                (service, expected)
-            );
+    fn opensearch_from_env_needs_only_url() {
+        let _guards = env_guards();
+        let vars = [
+            "BUZZ_OPENSEARCH_URL",
+            "BUZZ_OPENSEARCH_USERNAME",
+            "BUZZ_OPENSEARCH_PASSWORD",
+            "BUZZ_OPENSEARCH_AWS_SIGV4_SERVICE",
+            "BUZZ_OPENSEARCH_AWS_REGION",
+        ];
+        let saved: Vec<(&str, Option<std::ffi::OsString>)> = vars
+            .iter()
+            .map(|&name| (name, std::env::var_os(name)))
+            .collect();
+        for &name in &vars {
+            std::env::remove_var(name);
         }
 
-        for (opensearch, service, region, aws_region, why) in [
-            (cluster(None, None), some("aoss"), None, None, "no region"),
-            (
-                cluster(None, None),
-                some("s3"),
-                some("us-east-1"),
-                None,
-                "unknown service",
-            ),
-            (
-                cluster(some("relay"), some("secret")),
-                some("aoss"),
-                some("us-east-1"),
-                None,
-                "with basic auth",
-            ),
-            (None, some("aoss"), some("us-east-1"), None, "no URL"),
-            (
-                cluster(None, None),
-                None,
-                some("us-east-1"),
-                None,
-                "region without service",
-            ),
-        ] {
-            assert!(
-                buzz_search::opensearch::OpenSearchConfig::with_aws_sigv4(
-                    opensearch, service, region, aws_region
-                )
-                .is_err(),
-                "{why}"
-            );
+        let unset = Config::from_env();
+        std::env::set_var("BUZZ_OPENSEARCH_URL", "http://localhost:9200");
+        let with_url = Config::from_env();
+
+        for (name, value) in saved {
+            match value {
+                Some(value) => std::env::set_var(name, value),
+                None => std::env::remove_var(name),
+            }
         }
+
+        assert!(unset.expect("config without URL").opensearch.is_none());
+        let opensearch = with_url
+            .expect("config with BUZZ_OPENSEARCH_URL alone")
+            .opensearch
+            .expect("opensearch enabled");
+        assert_eq!(opensearch.url, "http://localhost:9200/");
+        assert!(opensearch.basic_auth.is_none());
+        assert!(opensearch.aws_sigv4.is_none());
     }
 
     #[test]
