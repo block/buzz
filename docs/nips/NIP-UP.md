@@ -8,7 +8,7 @@ User Preferences
 
 This NIP stores a user's synced preferences (sidebar layout, stars, mutes, sort and filters, channel templates, thread follows, read state) as [NIP-AR](NIP-AR.md) artifacts in a private [NIP-CL](NIP-CL.md) system channel, the **preferences channel**. Channel membership decides who can read and edit them, so a user can let their agents, or another person, manage their preferences by adding them to the channel.
 
-It defines no new kind and no relay behavior. It names an artifact type, a content format, and the rules that writers and readers follow so that they agree. It follows "Agent and team config" and "Agent attention" in [NIP-AP](NIP-AP.md).
+It defines no new kind and no relay behavior. It names artifact types, a content format, and the rules that writers and readers follow so that they agree. It follows "Agent and team config" and "Agent attention" in [NIP-AP](NIP-AP.md).
 
 ## Motivation
 
@@ -28,7 +28,7 @@ The tradeoff is that the relay can read the records. Encrypted to the user's own
 
 ## Relay support
 
-A client stores preferences on a relay only when the relay's [NIP-11](11.md) document shows that it supports NIP-CL system channels and labels, and NIP-AR artifacts with sync and the `head` view, with a sync `max_events` of at least the record limit (see "Limits"). On any other relay, the client keeps the `kind:30078` records and MUST NOT create a preferences channel.
+A client stores preferences on a relay only when the relay's [NIP-11](11.md) document shows that it supports NIP-CL system channels and labels, and NIP-AR artifacts with sync and the `head` and `history` views, with a sync `max_events` of at least twice the family limit (see "Limits"). On any other relay, the client keeps the `kind:30078` records and MUST NOT create a preferences channel.
 
 ## Preferences channel
 
@@ -72,7 +72,7 @@ The channel's role rules are those of NIP-AP "Membership": only the user, as own
 
 ## Records
 
-Each preference is one artifact of type `buzz.user-preference`:
+Each preference is one artifact whose type names its **family**: `buzz.user-preference.<family>`, where the family is `sidebar`, `templates`, `thread-follows`, `read-state` or `meta` (see "Meta records" and "Moving to the channel"). A family that a later client defines takes a new name of 1 to 32 characters from `a-z`, `0-9` and `-`. Each key belongs to exactly one family:
 
 ```jsonc
 {
@@ -82,7 +82,7 @@ Each preference is one artifact of type `buzz.user-preference`:
     ["ar", "1"],
     ["d", "<d>"],
     ["h", "<preferences channel>"],
-    ["type", "buzz.user-preference"],
+    ["type", "buzz.user-preference.sidebar"],
     ["title", "channel-workspaces"],
     ["op", "create"]
     // and ["prev", "<event id>"] on every later revision
@@ -92,10 +92,10 @@ Each preference is one artifact of type `buzz.user-preference`:
 ```
 
 - **Key.** The `d` tag of the `kind:30078` record this artifact replaces, for example `channel-workspaces` or `read-state:<slot>`. A moved key is that `d` tag verbatim, 1 to 512 UTF-8 bytes, so that the client family that defines it finds it under the same name; channel-template keys, for example, contain `%`, uppercase letters and `!~*'()`. A preference that has no `kind:30078` record yet takes a new key of 1 to 128 characters from `a-z`, `0-9`, `.`, `:`, `_` and `-`. Keys starting with `meta.` are reserved for this NIP (see "Meta records").
-- **`d`.** NIP-AR's standard derivation (NIP-AR, "Deterministic identity and the ensure flow") with `h` = the preferences channel, `type` = `buzz.user-preference` and `key` = the key. Two writers that add the same key use the same `d`.
+- **`d`.** NIP-AR's standard derivation (NIP-AR, "Deterministic identity and the ensure flow") with `h` = the preferences channel, `type` = the family's type and `key` = the key. Two writers that add the same key use the same `d`.
 - **Title.** The key. Only members and the relay can read it.
 - **Content.** A UTF-8 JSON object with exactly the fields `schema`, `key` and `value`. `schema` is `user-preference/v1`. `value` is the JSON value that the `kind:30078` record's content decrypts to, unchanged. Its format belongs to the client family that defines the key, not to this NIP, so moving a record changes where it lives and who can edit it, not what it says.
-- **Tags.** The `kind:30078` record's own client tags, such as `["t", "read-state"]`, are copied onto the artifact, so the same tag filters find it. Readers ignore tags they do not know, and editors keep them, as NIP-AR requires. Tags that a signer sets for itself, such as NIP-OA `auth`, belong to that revision's signer and are never copied.
+- **Tags.** The `kind:30078` record's own client tags, such as `["t", "read-state"]`, are copied onto the artifact, so the same tag filters find it. Readers ignore tags they do not know, and editors keep them, as NIP-AR requires. Tags that a signer sets for itself, such as NIP-OA `auth`, belong to that revision's signer and are never copied. The `mover` tag (see "Moving to the channel") is set only by a mover's copy writes; every other writer drops it when it edits a key.
 - **Size.** The signed event MUST fit within the relay's advertised event-size limits. Writers check the limit on the signed event, reject an edit that exceeds it, and MUST NOT truncate.
 - **Deletion.** A `delete` revision has empty content and no `title`, as NIP-AR defines. It replaces a NIP-09 deletion of the old record.
 
@@ -105,7 +105,9 @@ A reader accepts a record only when its `type` and `h` match the channel it was 
 
 ### Limits
 
-A preferences channel holds at most 2,048 records, meta records included. A writer refuses a `create` that would pass that limit and shows the error, rather than let a sync of the whole set fail (NIP-AR, sync rule 8).
+Each family is read with its own sync (see "Reading"), so a family that grows too large cannot stop the others from loading. The sidebar and meta families have a fixed, small set of keys.
+
+A family holds at most 1,024 records. A writer counts the family's records before a `create` and refuses one that would pass that limit, and shows the error. The count is not atomic: writers that create different keys at once can pass it. The relay's sync `max_events` is at least twice the limit, so passing it needs more than 1,024 concurrent creates in one family, by members the user added. If a family's sync still fails because the set is too large, that family is unavailable and the others are not.
 
 ### Meta records
 
@@ -114,9 +116,9 @@ Two kinds of record describe the channel itself rather than a preference:
 | Key | Value | Written |
 | --- | --- | --- |
 | `meta.channel` | `{"channel": "<channel id>", "user": "<user pubkey>"}` | once, when the channel is created (see "Preferences channel") |
-| `meta.moved.<family>` | `{"family": "<family>", "state": "moving", "mover": "<random id>", "until": <unix seconds>}`, then `{"family": "<family>", "state": "moved"}` | by the client that moves the family (see "Moving to the channel") |
+| `meta.moved.<family>` | `{"family": "<family>", "state": "moving", "mover": "<random id>", "until": <unix seconds>}`, then `{"family": "<family>", "state": "moved", "mover": "<the same id>"}` | by the client that moves the family (see "Moving to the channel") |
 
-The families are `sidebar`, `templates`, `thread-follows` and `read-state`.
+Meta records are in the `meta` family, type `buzz.user-preference.meta`. `<family>` names one of the other families. A `mover` is at least 128 random bits, as 32 lowercase hex characters.
 
 A meta record's state is that of its newest revision the user signed, which a reader finds with NIP-AR's history view; revisions other members signed are ignored. A meta record with no revision the user signed is absent. When the current head is not that revision (another member changed or deleted it), the reader still uses that revision, and the user's client repairs the head by publishing that revision's value again, signed by the user. A client never repairs from a value it has not verified this way.
 
@@ -124,13 +126,13 @@ So that this history stays readable, a preferences channel MUST be exempt from a
 
 ## Writing
 
-Every edit is a new NIP-AR revision that names the current revision in `prev`. Before an edit, a writer reads the current revision. On conflict, a writer of a format that defines a merge for concurrent writers (the sidebar's per-leaf registers, read-state frontiers) re-reads, reapplies its change to the new value with that merge, and publishes again. For every other format the edit fails and the writer shows the conflict. No writer resubmits with only `prev` replaced.
+Every edit is a new NIP-AR revision that names the current revision in `prev`. Before an edit, a writer reads the current revision and the key's value, which in a moved family is that of its newest accepted revision (see "Reading"). On conflict, a writer of a format that defines a merge for concurrent writers (the sidebar's per-leaf registers, read-state frontiers) re-reads, reapplies its change to the new value with that merge, and publishes again. For every other format the edit fails and the writer shows the conflict. No writer resubmits with only `prev` replaced.
 
-A writer that is not one of the user's clients MUST NOT write a key whose format it does not implement, a key of a family that has not moved, or a meta record. An agent tool that files a conversation writes `channel-workspaces` with that key's rules, once `meta.moved.sidebar` is present; it does not write read state.
+A writer that is not one of the user's clients MUST NOT write a key whose format it does not implement, a key of a family that has not moved, or a meta record. An agent tool that files a conversation writes `channel-workspaces` with that key's rules, once the sidebar family is moved; it does not write read state.
 
 ## Reading
 
-A reader holds the set with one NIP-AR sync of the preferences channel, filtered by type. In a moved family, a key whose artifact is present uses its value, and a key whose artifact is absent or deleted has no stored preference. A reader MUST NOT fall back to the `kind:30078` record for a key in a moved family, because that record no longer changes. Losing access to the channel, or the relay no longer advertising the support in "Relay support", makes a moved family unavailable; the user's client does not go back to writing `kind:30078` records for it.
+A reader holds each family it uses with its own NIP-AR sync of the preferences channel, filtered by that family's type, and the `meta` family with another. In a moved family, a key's value comes from its newest **accepted** revision: one that carries no `mover` tag, or whose `mover` tag names the mover in the family's `moved` state. A revision with any other `mover` is a late write from a move that did not commit; the reader skips it and reads back through the key's history (NIP-AR history view) to the newest accepted revision. A key whose newest accepted revision is a deletion, or that has none, has no stored preference. A reader MUST NOT fall back to the `kind:30078` record for a key in a moved family, because that record no longer changes. Losing access to the channel, or the relay no longer advertising the support in "Relay support", makes a moved family unavailable; the user's client does not go back to writing `kind:30078` records for it.
 
 A member that is not the user reads the same set. It sees the user's layout as the user does, not its own.
 
@@ -142,11 +144,11 @@ Only one client moves a family at a time. It holds a **lease**, the `moving` sta
 
 1. **Find.** It finds the preferences channel, or creates and designates it if Discovery returns none.
 2. **Claim.** It takes the lease with `until` at most 15 minutes ahead: a `create` of `meta.moved.<family>`, or, when the user-signed state is `moving` and its `until` passed more than 5 minutes ago, an `update` of that revision. NIP-AR lets only one of two competing writes succeed, so only one client holds the lease. A client that finds the family moved stops.
-3. **Copy.** It makes the channel's copies of the family equal to the `kind:30078` records: it creates, updates or restores each key to its record's value, and deletes each copy whose record no longer exists. No one else writes the family's copies before the move, so the mover may overwrite them, including copies left by an earlier attempt.
+3. **Copy.** It makes the channel's copies of the family equal to the `kind:30078` records: it creates, updates or restores each key to its record's value, and deletes each copy whose record no longer exists. Every revision it writes carries `["mover", "<its mover id>"]`. No one else writes the family's copies before the move, so the mover may overwrite them, including copies left by an earlier attempt. It sends one write at a time and waits for the relay's `OK` before the next.
 4. **Recheck.** It reads every `kind:30078` record in the family again and repeats step 3 for those that changed, so that edits made on another device during the copy are kept.
-5. **Commit.** It writes `{"state": "moved"}` as an `update` whose `prev` is its own latest `moving` revision. This is the commit point: from then on every client reads and writes the family only in the channel, and no client copies its `kind:30078` records again.
+5. **Commit.** After the relay has accepted all of its copy writes, it writes `{"family": "<family>", "state": "moved", "mover": "<its mover id>"}` as an `update` whose `prev` is its own latest `moving` revision. This is the commit point: from then on every client reads and writes the family only in the channel, and no client copies its `kind:30078` records again.
 
-Before every write in steps 3 to 5, the mover reads the lease, and stops if it no longer holds it or if `until` has passed by its own clock. It renews `until` with an `update` while it works. Another client takes the lease over only 5 minutes after `until`, so a paused mover does not write after a takeover unless its clock is more than 5 minutes behind. A commit after a takeover fails, because its `prev` is no longer the head. A client that stops partway leaves the lease to expire, and any of the user's clients can then move the family from step 2. While the lease is held, the user's other clients that implement this NIP do not edit the family. Older clients can, and their edits after step 4 are lost.
+The `mover` tag, not the lease, is what keeps an abandoned move out of the result. A mover that paused or lost its connection can still deliver a write after another client took over and committed, but that write names the old mover, and readers skip it (see "Reading"). Its commit fails, because its `prev` is no longer the head. The lease only keeps two movers from doing the same work: before each write in steps 3 to 5 the mover reads the lease and stops if it no longer holds it or if `until` has passed by its own clock, and it renews `until` with an `update` while it works. Another client takes the lease over only 5 minutes after `until`. A client that stops partway leaves the lease to expire, and any of the user's clients can then move the family from step 2. While the lease is held, the user's other clients that implement this NIP do not edit the family. Older clients can, and their edits after step 4 are lost.
 
 Families move in this order, each when its client is ready:
 
@@ -163,6 +165,7 @@ Clients that do not implement this NIP do not see the preferences channel, becau
 - **The relay can read preferences.** They are not encrypted. A user who needs a preference hidden from the relay keeps it as an encrypted `kind:30078` record, and no member can then read it.
 - **Readers trust the roster, not signers.** Any member with a writing role can change any preference, including mutes, which can hide messages from the user. Keep the roster to the user's own agents and the people the user trusts with their layout.
 - **Labels grant nothing.** An owner or admin of another system channel that the user created can label it `user-preferences` with the user's key. Readers ignore it, because it has no `meta.channel` revision signed by the user, so the user's client never moves preferences into it.
+- **A member can hide a key behind a stale mover tag.** A member can write a revision with an old `mover` tag. Readers skip it and use the key's newest accepted revision, so the value does not change, but it costs a history read until a writer edits the key.
 - **A member can disturb meta records but not take them over.** A writer can revise or delete a meta record's head. Readers ignore that revision, because a meta record counts only by its newest user-signed revision, and the user's client restores the head.
 - **A writer can take a key.** A member that knows the channel's ID can derive a key's `d` and use it first in another channel, so that key cannot be created here. Removing the member does not undo it. Clients report the failed create.
 - **Values are untrusted input.** A preference names channels, sections and settings. Writing one grants no access to a channel it names, and a reader still checks the user's membership before it shows a channel.
