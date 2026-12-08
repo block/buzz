@@ -369,8 +369,8 @@ mod tests {
     use super::*;
     use crate::channel_subscriptions::fixtures::TestSubscriptions;
     use crate::store::{
-        DeliveryState, IntegrationConfig, IntegrationExpressions, MemoryStore, MessageKey,
-        Mutation, NewDelivery, Operation, Provider,
+        seed_test_secret, DeliveryState, IntegrationConfig, IntegrationExpressions, MemoryStore,
+        MessageKey, Mutation, NewDelivery, Operation, Provider,
     };
     use chrono::TimeZone;
     use uuid::Uuid;
@@ -412,9 +412,11 @@ mod tests {
     }
 
     async fn deliver(store: &MemoryStore, integration_id: Uuid, id: &str, body: &[u8]) {
+        let secret_id = seed_test_secret(store, integration_id, t0()).await;
         store
             .insert_delivery(NewDelivery {
                 integration_id,
+                secret_id,
                 delivery_id: id.to_owned(),
                 event_type: "pull_request.opened".to_owned(),
                 body: body.to_vec(),

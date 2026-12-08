@@ -1,6 +1,8 @@
 //! Postgres-backed store: migrations, runtime-role grants, readiness, and
 //! retention for the gateway's own tables.
 mod outbox;
+#[cfg(test)]
+mod postgres_tests;
 
 use crate::store::{
     transition, AppliedOperation, ApplyOutcome, ClaimedDelivery, DeliveryMode, DeliveryPage,
@@ -209,7 +211,7 @@ const VERIFYING_SECRETS_SQL: &str =
      FROM webhook_gateway_integration_secrets
      WHERE integration_id = $1
        AND (expires_at IS NULL OR expires_at > $2)
-     ORDER BY created_at DESC, id DESC";
+     ORDER BY expires_at IS NOT NULL, created_at DESC, id DESC";
 
 async fn load_verifying_secrets(
     tx: &mut Transaction<'_, Postgres>,
@@ -543,13 +545,15 @@ impl Store for PostgresStore {
                 Mutation::PutSecret { grace, .. } => *grace,
                 _ => Duration::zero(),
             };
+            // Immediate rotation also expires the secret if the caller's clock is ahead.
             sqlx::query(
                 "UPDATE webhook_gateway_integration_secrets
-                 SET expires_at = $2
+                 SET expires_at = CASE WHEN $3 THEN LEAST($2, clock_timestamp()) ELSE $2 END
                  WHERE integration_id = $1 AND expires_at IS NULL",
             )
             .bind(operation.integration_id)
             .bind(now + grace)
+            .bind(grace.is_zero())
             .execute(&mut *tx)
             .await?;
             sqlx::query(
@@ -606,28 +610,41 @@ impl Store for PostgresStore {
     }
 
     async fn insert_delivery(&self, delivery: NewDelivery) -> Result<InsertOutcome, StoreError> {
-        let (exists, inserted): (bool, bool) = sqlx::query_as(
+        let mut tx = self.pool.begin().await?;
+        // Read the secret after acquiring the lock shared with rotation and deletion.
+        lock_integration(&mut tx, delivery.integration_id).await?;
+        let (exists, valid_secret, inserted): (bool, bool, bool) = sqlx::query_as(
             "WITH integration AS (
-                 SELECT id FROM webhook_gateway_integrations WHERE id = $1 FOR KEY SHARE
+                 SELECT id FROM webhook_gateway_integrations WHERE id = $1
+             ), verifying_secret AS (
+                 SELECT 1 FROM webhook_gateway_integration_secrets
+                 WHERE integration_id = $1 AND id = $6
+                   AND (expires_at IS NULL OR expires_at > clock_timestamp())
              ), inserted AS (
                  INSERT INTO webhook_gateway_deliveries
                      (integration_id, delivery_id, event_type, body,
                       state, next_attempt_at, received_at)
                  SELECT id, $2, $3, $4, 'queued', $5, $5 FROM integration
+                 WHERE EXISTS (SELECT 1 FROM verifying_secret)
                  ON CONFLICT (integration_id, delivery_id) DO NOTHING RETURNING 1
-             ) SELECT EXISTS (SELECT 1 FROM integration), EXISTS (SELECT 1 FROM inserted)",
+             ) SELECT EXISTS (SELECT 1 FROM integration),
+                      EXISTS (SELECT 1 FROM verifying_secret),
+                      EXISTS (SELECT 1 FROM inserted)",
         )
         .bind(delivery.integration_id)
         .bind(&delivery.delivery_id)
         .bind(&delivery.event_type)
         .bind(&delivery.body)
         .bind(delivery.received_at)
-        .fetch_one(&self.pool)
+        .bind(delivery.secret_id)
+        .fetch_one(&mut *tx)
         .await?;
-        Ok(match (exists, inserted) {
-            (_, true) => InsertOutcome::Inserted,
-            (true, false) => InsertOutcome::Duplicate,
-            (false, false) => InsertOutcome::MissingIntegration,
+        tx.commit().await?;
+        Ok(match (exists, valid_secret, inserted) {
+            (false, _, _) => InsertOutcome::MissingIntegration,
+            (true, false, _) => InsertOutcome::InvalidSecret,
+            (true, true, false) => InsertOutcome::Duplicate,
+            (true, true, true) => InsertOutcome::Inserted,
         })
     }
 
