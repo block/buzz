@@ -79,7 +79,7 @@ impl Fixture {
             vec!["type".into(), "buzz.task".into()],
             vec!["op".into(), op.into()],
         ];
-        if op != "delete" {
+        if !matches!(op, "delete" | "purge") {
             tags.push(vec!["title".into(), "Test".into()]);
         }
         if let Some(e) = prev {
@@ -88,7 +88,11 @@ impl Fixture {
         tags.extend(extra);
         EventBuilder::new(
             Kind::Custom(45010),
-            if op == "delete" { "" } else { "secret" },
+            if matches!(op, "delete" | "purge") {
+                ""
+            } else {
+                "secret"
+            },
         )
         .tags(tags.into_iter().map(|t| Tag::parse(t).unwrap()))
         .sign_with_keys(key)
@@ -106,6 +110,30 @@ impl Fixture {
             )
             .await
             .unwrap()
+    }
+    async fn summaries(&self, view: &str, d: Uuid) -> serde_json::Value {
+        let query = serde_json::json!({"artifact": view, "#h": [self.a], "#d": [d]});
+        let rows = self
+            .db
+            .query_artifact_summaries(
+                self.community,
+                self.owner.public_key().as_bytes(),
+                &artifact::parse_query(&query).unwrap(),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        serde_json::to_value(rows).unwrap()
+    }
+    /// Physically remove a payload, as retention may.
+    async fn expire(&self, e: &Event) {
+        sqlx::query("DELETE FROM events WHERE community_id=$1 AND id=$2")
+            .bind(self.community.as_uuid())
+            .bind(e.id.as_bytes().as_slice())
+            .execute(&self.db.pool)
+            .await
+            .unwrap();
     }
     async fn count(&self, key: &Keys, value: serde_json::Value) -> i64 {
         self.query(key, value, true).await.1
@@ -865,4 +893,211 @@ async fn sync_snapshot_pages_are_one_cut_and_head_includes_deletions() {
         .await
         .unwrap()
         .is_none());
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn purge_requires_creator_and_retires_the_artifact_identity() {
+    let f = Fixture::new().await;
+    let d = Uuid::new_v4();
+    let create = f.revision(d, "create", f.a, None, &f.owner, vec![]);
+    let edit = f.revision(d, "update", f.a, Some(&create), &f.peer, vec![]);
+    let trash = f.revision(d, "delete", f.a, Some(&edit), &f.peer, vec![]);
+    for event in [&create, &edit] {
+        assert!(matches!(
+            f.accept(event, None).await,
+            ArtifactOutcome::Accepted(_)
+        ));
+    }
+    let live_purge = f.revision(d, "purge", f.a, Some(&edit), &f.owner, vec![]);
+    assert!(matches!(
+        f.accept(&live_purge, None).await,
+        ArtifactOutcome::Rejected(_)
+    ));
+    assert!(matches!(
+        f.accept(&trash, None).await,
+        ArtifactOutcome::Accepted(_)
+    ));
+    assert!(matches!(
+        f.accept(&live_purge, None).await,
+        ArtifactOutcome::Conflict(_)
+    ));
+    let unauthorized = f.revision(d, "purge", f.a, Some(&trash), &f.peer, vec![]);
+    assert!(matches!(
+        f.accept(&unauthorized, None).await,
+        ArtifactOutcome::Rejected(_)
+    ));
+    let purge = f.revision(d, "purge", f.a, Some(&trash), &f.owner, vec![]);
+    assert!(matches!(
+        f.accept(&purge, None).await,
+        ArtifactOutcome::Accepted(_)
+    ));
+    assert!(matches!(
+        f.accept(&purge, None).await,
+        ArtifactOutcome::Duplicate
+    ));
+    let restore = f.revision(d, "restore", f.a, Some(&purge), &f.owner, vec![]);
+    assert!(matches!(
+        f.accept(&restore, None).await,
+        ArtifactOutcome::Rejected(_)
+    ));
+    // A relay older than migration 0123 checks only `deleted`; its restore
+    // upsert fails rather than reviving the purged head.
+    assert!(sqlx::query("INSERT INTO artifact_heads (community_id,artifact_id,event_id,channel_id,artifact_type,root,deleted,modified_at) VALUES ($1,$2,$3,$4,$5,$6,$7,clock_timestamp()) ON CONFLICT (community_id,artifact_id) DO UPDATE SET event_id=EXCLUDED.event_id,channel_id=EXCLUDED.channel_id,root=EXCLUDED.root,deleted=EXCLUDED.deleted,modified_at=clock_timestamp()")
+        .bind(f.community.as_uuid())
+        .bind(d)
+        .bind(restore.id.as_bytes().as_slice())
+        .bind(f.a)
+        .bind("buzz.task")
+        .bind(None::<Vec<u8>>)
+        .bind(false)
+        .execute(&f.db.pool)
+        .await
+        .is_err());
+    let head = f.summaries("head", d).await;
+    assert_eq!(
+        (
+            &head[0]["revision"],
+            &head[0]["deleted"],
+            &head[0]["purged"]
+        ),
+        (
+            &serde_json::json!(purge.id.to_hex()),
+            &serde_json::json!(true),
+            &serde_json::json!(true)
+        )
+    );
+    let history = f.summaries("history", d).await;
+    assert_eq!(history.as_array().unwrap().len(), 1);
+    assert_eq!(
+        (&history[0]["deleted"], &history[0]["purged"]),
+        (&serde_json::json!(true), &serde_json::json!(true))
+    );
+    let retained: Vec<Vec<u8>> = sqlx::query_scalar(
+        "SELECT e.id FROM events e JOIN artifact_revisions r
+         ON e.community_id=r.community_id AND e.id=r.event_id
+         WHERE r.community_id=$1 AND r.artifact_id=$2",
+    )
+    .bind(f.community.as_uuid())
+    .bind(d)
+    .fetch_all(&f.db.pool)
+    .await
+    .unwrap();
+    assert_eq!(retained, vec![purge.id.as_bytes().to_vec()]);
+    assert!(matches!(
+        f.accept(&edit, None).await,
+        ArtifactOutcome::Duplicate
+    ));
+
+    // The purged state outlives the purge payload.
+    f.expire(&purge).await;
+    assert!(matches!(
+        f.accept(&restore, None).await,
+        ArtifactOutcome::Rejected(_)
+    ));
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn purge_and_restore_survive_expired_payloads() {
+    let f = Fixture::new().await;
+    // Purge authorizes against the recorded creator after its payload expires.
+    let d = Uuid::new_v4();
+    let create = f.revision(d, "create", f.a, None, &f.owner, vec![]);
+    let trash = f.revision(d, "delete", f.a, Some(&create), &f.peer, vec![]);
+    let purge = f.revision(d, "purge", f.a, Some(&trash), &f.owner, vec![]);
+    assert!(matches!(
+        f.accept(&create, None).await,
+        ArtifactOutcome::Accepted(_)
+    ));
+    f.expire(&create).await;
+    assert!(matches!(
+        f.accept(&trash, None).await,
+        ArtifactOutcome::Accepted(_)
+    ));
+    let unauthorized = f.revision(d, "purge", f.a, Some(&trash), &f.peer, vec![]);
+    assert!(matches!(
+        f.accept(&unauthorized, None).await,
+        ArtifactOutcome::Rejected(_)
+    ));
+    assert!(matches!(
+        f.accept(&purge, None).await,
+        ArtifactOutcome::Accepted(_)
+    ));
+
+    // A trashed head stays restorable without its payload.
+    let d = Uuid::new_v4();
+    let create = f.revision(d, "create", f.a, None, &f.owner, vec![]);
+    let trash = f.revision(d, "delete", f.a, Some(&create), &f.owner, vec![]);
+    let restore = f.revision(d, "restore", f.a, Some(&trash), &f.peer, vec![]);
+    for event in [&create, &trash] {
+        assert!(matches!(
+            f.accept(event, None).await,
+            ArtifactOutcome::Accepted(_)
+        ));
+    }
+    f.expire(&trash).await;
+    assert!(matches!(
+        f.accept(&restore, None).await,
+        ArtifactOutcome::Accepted(_)
+    ));
+
+    // A head from before the creator column captures it on its next write while
+    // the creation payload remains, and fails closed once it does not.
+    for capture in [true, false] {
+        let d = Uuid::new_v4();
+        let create = f.revision(d, "create", f.a, None, &f.owner, vec![]);
+        assert!(matches!(
+            f.accept(&create, None).await,
+            ArtifactOutcome::Accepted(_)
+        ));
+        sqlx::query(
+            "UPDATE artifact_heads SET creator=NULL WHERE community_id=$1 AND artifact_id=$2",
+        )
+        .bind(f.community.as_uuid())
+        .bind(d)
+        .execute(&f.db.pool)
+        .await
+        .unwrap();
+        if !capture {
+            f.expire(&create).await;
+        }
+        let trash = f.revision(d, "delete", f.a, Some(&create), &f.peer, vec![]);
+        assert!(matches!(
+            f.accept(&trash, None).await,
+            ArtifactOutcome::Accepted(_)
+        ));
+        f.expire(&create).await;
+        let purge = f.revision(d, "purge", f.a, Some(&trash), &f.owner, vec![]);
+        let outcome = f.accept(&purge, None).await;
+        assert_eq!(
+            matches!(outcome, ArtifactOutcome::Accepted(_)),
+            capture,
+            "{outcome:?}"
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn agent_owner_can_purge_the_agents_artifact() {
+    let f = Fixture::new().await;
+    let agent = Keys::generate();
+    sqlx::query("INSERT INTO users (community_id,pubkey,agent_owner_pubkey) VALUES ($1,$2,$3)")
+        .bind(f.community.as_uuid())
+        .bind(agent.public_key().as_bytes().as_slice())
+        .bind(f.owner.public_key().as_bytes().as_slice())
+        .execute(&f.db.pool)
+        .await
+        .unwrap();
+    let d = Uuid::new_v4();
+    let create = f.revision(d, "create", f.a, None, &agent, vec![]);
+    let trash = f.revision(d, "delete", f.a, Some(&create), &f.owner, vec![]);
+    let purge = f.revision(d, "purge", f.a, Some(&trash), &f.owner, vec![]);
+    for event in [&create, &trash, &purge] {
+        assert!(matches!(
+            f.accept(event, None).await,
+            ArtifactOutcome::Accepted(_)
+        ));
+    }
 }

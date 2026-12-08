@@ -7,8 +7,13 @@ CREATE TABLE artifact_heads (
     artifact_type TEXT NOT NULL,
     root BYTEA,
     deleted BOOLEAN NOT NULL DEFAULT false,
+    -- Creation signer; NULL on heads created before migration 0123.
+    creator BYTEA CHECK (creator IS NULL OR octet_length(creator) = 32),
+    purged BOOLEAN NOT NULL DEFAULT false,
     modified_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
-    PRIMARY KEY (community_id, artifact_id)
+    PRIMARY KEY (community_id, artifact_id),
+    -- A purge is terminal; this also fails a restore by a relay older than 0123.
+    CONSTRAINT artifact_heads_purged_is_deleted CHECK (NOT purged OR deleted)
 );
 CREATE INDEX artifact_heads_event ON artifact_heads (community_id, event_id);
 CREATE INDEX artifact_heads_modified ON artifact_heads (community_id, modified_at, artifact_id);

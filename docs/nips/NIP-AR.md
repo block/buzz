@@ -39,12 +39,12 @@ The `assignee` and `project` tags and the payload are illustrative, not required
 | `d` | Stable artifact UUID. |
 | `h` | Home channel UUID. |
 | `type` | Namespaced content type. |
-| `title` | Absent on `delete`; otherwise required, nonblank display title, at most 512 UTF-8 bytes. |
-| `op` | `create`, `update`, `move`, `delete`, or `restore`. |
+| `title` | Absent on `delete` and `purge`; otherwise required, nonblank display title, at most 512 UTF-8 bytes. |
+| `op` | `create`, `update`, `move`, `delete`, `restore`, or `purge`. |
 | `root` | Optional conversation anchor event ID within `h`. |
 | `prev` | Previous accepted revision ID; required except on creation. |
 
-Each listed tag has exactly two string elements and occurs once, except optional tags may be absent and `title` MUST be absent on `delete`. UUIDs are lowercase, hyphenated, and non-nil; event IDs are 64 lowercase hex characters. Type names are dot-separated lowercase ASCII components, each starting with a letter and otherwise using letters, digits, `_`, or `-`, up to 128 bytes total. `buzz.*` is reserved for published Buzz client contracts.
+Each listed tag has exactly two string elements and occurs once, except optional tags may be absent and `title` MUST be absent on `delete` and `purge`. UUIDs are lowercase, hyphenated, and non-nil; event IDs are 64 lowercase hex characters. Type names are dot-separated lowercase ASCII components, each starting with a letter and otherwise using letters, digits, `_`, or `-`, up to 128 bytes total. `buzz.*` is reserved for published Buzz client contracts.
 
 Relays MUST reject invalid envelopes, unsupported envelope versions, and events with more than 256 tags. Normal event-size and write quotas apply.
 
@@ -71,9 +71,10 @@ Write permission means permission to post a kind-9 message in the channel, inclu
 | Operation | Required permission |
 | --- | --- |
 | Create, update, delete, or restore | Write in the home channel. |
+| Purge | Write in the home channel and signed by the creator or, for an agent creator, its registered owner in the same community. |
 | Move | Write in both source and destination. |
 
-These rules apply to every type and do not depend on who created the artifact. DM participants are peers. The relay determines channel type from the stored channel, not from an artifact tag.
+These rules apply to every type. DM participants are peers. The relay determines channel type from the stored channel, not from an artifact tag.
 
 Relationship tags organize work without changing access. Linking a task to a project does not move it or share it. References to repositories or other services retain those services' access and action permissions. Errors MUST NOT disclose inaccessible artifact details.
 
@@ -85,7 +86,9 @@ The relay MUST atomically advance the current revision and store both arrival in
 
 Earlier revisions remain under their original channels' access rules; a move never lets the destination read revisions from the source. The destination can load current state without reading earlier revisions. Conversation messages stay where they are.
 
-Deletion is a soft delete: a revision with `op=delete`, empty content, and no `title` tag. It preserves the current `type`, `h`, and `root`, and contains only envelope tags and NIP-OA `auth` tags the relay has verified. It removes the artifact from current-state queries and active views. Its revisions stay readable under their channels' access rules until redacted or expired by retention, so a lookup by `d` returns the deletion. After deletion, only `restore` is accepted: it names the deletion in `prev`, keeps its `h`, and carries a complete snapshot that becomes the current state again. A deleted `d` stays reserved and is never reused for another artifact. Completing or archiving work is a content change, not deletion or channel archival.
+Deletion is a soft delete: a revision with `op=delete`, empty content, and no `title` tag. It preserves the current `type`, `h`, and `root`, and contains only envelope tags and NIP-OA `auth` tags the relay has verified. It removes the artifact from current-state queries and active views. Its revisions stay readable under their channels' access rules until redacted or expired by retention, so a lookup by `d` returns the deletion. After deletion, the relay accepts `restore` or `purge`. A `restore` names the deletion in `prev`, keeps its `h`, and carries a complete snapshot that becomes the current state again. A deleted `d` stays reserved and is never reused for another artifact. Completing or archiving work is a content change, not deletion or channel archival.
+
+Permanent deletion uses `op=purge`. It names the current soft-delete revision in `prev`, preserves `type`, `h`, and `root`, and follows the empty-content and tag rules for `delete`. The relay records the creator with the head when it accepts the creation and resolves agent ownership from its community registry. If the relay cannot establish the creator, it rejects the purge. It atomically removes retained revision events and records the purge as the new deleted head. The relay retains the purge head, acceptance IDs, and move-removal records, and keeps the purged state with the head even if the purge payload later expires. Clients remove the artifact from Trash when they observe this head. A purged identity cannot be restored or reused, and the relay rejects every later revision. To retry a purge, a client resends the same signed event, which the relay acknowledges as a duplicate. A newly signed purge conflicts, because the purge has already replaced the head it names. This operation covers the relay's artifact revisions. Media, conversation messages, backups, and copies held by other systems have their own retention rules.
 
 ## Moderation and retention
 
@@ -195,6 +198,7 @@ A derived `d` is a name, not a proof of authorship. Anyone who can write in `h` 
 1. Sends `create`. If accepted or a duplicate of an accepted event, it is done.
 2. On `conflict`, reads the head (see Head lookup).
    - If the head is a deletion, sends `restore` with `prev` set to it.
+   - If the head is a purge, the identity is retired, and the client reports that.
    - If the head is live with the same content and tags, it is done.
    - Otherwise sends `update` with `prev` set to the head, or reports the conflict, as the client's type requires.
 3. Repeats step 2 on a further conflict, up to a client-defined limit.
@@ -249,7 +253,7 @@ Relays advertise this optional signed HTTP read as `"artifacts": {"summary": {"v
 
 The wrapped filter has the ordinary current, head, or history query's predicates, access rules and ordering, with a maximum limit of 100. A head query still requires `#d`. History summaries require one canonical channel UUID in `#h` and one canonical artifact UUID in `#d`. `/count` does not accept summary mode.
 
-The response is `{"summaries":[...]}`. Each row has `artifactId`, `channelId`, `artifactType`, `revision` (event ID), `editor` (event pubkey), `createdAt` (event Unix seconds), `deleted`, `title`, `preview` and `previousRevision`. The last three fields are nullable. A row is a relay-asserted view of a revision. Fetch the original event through an ordinary read scoped to its channel and revision ID.
+The response is `{"summaries":[...]}`. Each row has `artifactId`, `channelId`, `artifactType`, `revision` (event ID), `editor` (event pubkey), `createdAt` (event Unix seconds), `deleted`, `purged`, `title`, `preview` and `previousRevision`. The last three fields are nullable. `deleted` is true for `delete` and `purge` revisions and for heads they removed. `purged` is true only for a purge, which can never be restored. A row is a relay-asserted view of a revision. Fetch the original event through an ordinary read scoped to its channel and revision ID.
 
 Only history queries accept `cursor` and only history rows include it. After a full page, pass the last row's opaque `cursor` string as the outer filter's `cursor` field with the same query. The cursor continues from that position even if the original row is removed. History summaries return `"preview": null` and do not accept a nonzero `offset` or `bodyContains`. The relay checks access again on each page.
 

@@ -26,6 +26,8 @@ pub enum ArtifactOp {
     Move,
     /// Soft delete; only `Restore` may follow.
     Delete,
+    /// Permanently retire a trashed artifact and erase its retained revisions.
+    Purge,
     /// Complete snapshot that revives a deleted artifact.
     Restore,
 }
@@ -37,6 +39,7 @@ impl ArtifactOp {
             "move" => Self::Move,
             "delete" => Self::Delete,
             "restore" => Self::Restore,
+            "purge" => Self::Purge,
             _ => return None,
         })
     }
@@ -139,16 +142,16 @@ pub fn validate(event: &Event) -> Result<ArtifactEnvelope, &'static str> {
         return Err("prev required exactly on non-create revisions");
     }
     let root = fields.get("root").map(|s| event_id(s)).transpose()?;
-    if op == ArtifactOp::Delete {
+    if matches!(op, ArtifactOp::Delete | ArtifactOp::Purge) {
         if fields.contains_key("title") || !event.content.is_empty() {
-            return Err("delete must omit title and have empty content");
+            return Err("delete and purge must omit title and have empty content");
         }
         if event
             .tags
             .iter()
             .any(|t| !names.contains(&t.as_slice()[0].as_str()) && t.as_slice()[0] != "auth")
         {
-            return Err("delete allows only envelope and verified auth tags");
+            return Err("delete and purge allow only envelope and verified auth tags");
         }
     } else {
         let title = field("title")?;
@@ -177,7 +180,7 @@ mod tests {
             vec!["type".into(), "buzz.task".into()],
             vec!["op".into(), op.into()],
         ];
-        if op != "delete" {
+        if !matches!(op, "delete" | "purge") {
             tags.push(vec!["title".into(), "Title".into()]);
         }
         if op != "create" {
@@ -191,7 +194,7 @@ mod tests {
     }
     #[test]
     fn lifecycle_envelopes() {
-        for op in ["create", "update", "move", "delete", "restore"] {
+        for op in ["create", "update", "move", "delete", "restore", "purge"] {
             assert!(validate(&event(vec![], op, "")).is_ok(), "{op}");
         }
         assert!(validate(&event(
@@ -211,6 +214,7 @@ mod tests {
             (vec![vec!["project".into(), "hidden".into()]], "delete", ""),
             (vec![vec!["title".into(), "hidden".into()]], "delete", ""),
             (vec![], "delete", "hidden"),
+            (vec![], "purge", "hidden"),
             (vec![vec!["x".into(), "x".repeat(4097)]], "create", ""),
             (vec![vec!["x".repeat(129), "x".into()]], "create", ""),
         ] {

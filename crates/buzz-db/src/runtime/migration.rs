@@ -1751,6 +1751,7 @@ mod postgres_tests {
             "media_backfill_requests",
             "entity_deletion_approvals",
             "workflow_runs",
+            "artifact_heads",
             "push_gateway_installations",
             "push_gateway_delegations",
         ] {

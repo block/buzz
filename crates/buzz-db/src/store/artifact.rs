@@ -5,7 +5,7 @@
 //! compares the expected head.
 use crate::{Db, DbError, Result, Scope};
 use buzz_core::artifact::{ArtifactEnvelope, ArtifactOp};
-use buzz_core::StoredEvent;
+use buzz_core::{CommunityId, StoredEvent};
 use nostr::{Event, EventBuilder, Keys, Kind, Tag};
 use sqlx::Row;
 use uuid::Uuid;
@@ -51,6 +51,31 @@ fn removal_marker(keys: &Keys, artifact: Uuid, source: Uuid, prev: &[u8]) -> Res
         .tags(tags)
         .sign_with_keys(keys)
         .map_err(|e| invalid(&e.to_string()))
+}
+
+/// Physically remove an artifact's retained revisions and their mentions.
+/// Artifact revisions are never search-indexed, so nothing is queued.
+async fn erase_revisions(
+    tx: &mut crate::CommunityTx,
+    community: CommunityId,
+    artifact: Uuid,
+) -> Result<()> {
+    sqlx::query(
+        "WITH removed AS (
+            DELETE FROM events e USING artifact_revisions r
+            WHERE r.community_id=$1 AND r.artifact_id=$2
+              AND e.community_id=r.community_id AND e.id=r.event_id
+            RETURNING e.id
+        ) DELETE FROM event_mentions m USING removed
+          WHERE m.community_id=$1 AND m.event_id=removed.id",
+    )
+    // Revisions carry no partition key: plan with bound values.
+    .persistent(false)
+    .bind(community.as_uuid())
+    .bind(artifact)
+    .execute(tx.conn())
+    .await?;
+    Ok(())
 }
 
 impl Db {
@@ -138,7 +163,7 @@ impl Db {
             return Ok(ArtifactOutcome::Duplicate);
         }
         let head = sqlx::query(
-            "SELECT event_id,channel_id,artifact_type,root,deleted FROM artifact_heads WHERE community_id=$1 AND artifact_id=$2 FOR UPDATE",
+            "SELECT event_id,channel_id,artifact_type,root,deleted,creator,purged FROM artifact_heads WHERE community_id=$1 AND artifact_id=$2 FOR UPDATE",
         )
         .bind(community.as_uuid())
         .bind(env.id)
@@ -174,9 +199,15 @@ impl Db {
                 if env.artifact_type != head.get::<String, _>("artifact_type") {
                     return Ok(ArtifactOutcome::Rejected("artifact type is immutable"));
                 }
-                if head.get::<bool, _>("deleted") != (op == ArtifactOp::Restore) {
+                // Durable head state, so it holds even if a payload is gone.
+                if head.get::<bool, _>("purged") {
+                    return Ok(ArtifactOutcome::Rejected("purged artifacts cannot change"));
+                }
+                if head.get::<bool, _>("deleted")
+                    != matches!(op, ArtifactOp::Restore | ArtifactOp::Purge)
+                {
                     return Ok(ArtifactOutcome::Rejected(
-                        "deleted artifacts require restore; live artifacts cannot restore",
+                        "deleted artifacts accept only restore or purge; live ones accept neither",
                     ));
                 }
                 if (op == ArtifactOp::Move) != (source != Some(env.home)) {
@@ -184,8 +215,8 @@ impl Db {
                         "only move changes home and move must change home",
                     ));
                 }
-                if op == ArtifactOp::Delete && env.root != old_root {
-                    return Ok(ArtifactOutcome::Rejected("delete preserves root"));
+                if matches!(op, ArtifactOp::Delete | ArtifactOp::Purge) && env.root != old_root {
+                    return Ok(ArtifactOutcome::Rejected("delete and purge preserve root"));
                 }
             }
         }
@@ -200,6 +231,49 @@ impl Db {
                 }
             }
         }
+        // Heads from before migration 0123 lack `creator`. Capture it from the
+        // creation revision while that payload remains.
+        let creator: Option<Vec<u8>> = match head.as_ref() {
+            None => Some(event.pubkey.as_bytes().to_vec()),
+            Some(head) => match head.get::<Option<Vec<u8>>, _>("creator") {
+                Some(creator) => Some(creator),
+                None => {
+                    sqlx::query_scalar(
+                        r#"SELECT e.pubkey FROM artifact_revisions r
+                       JOIN events e ON e.community_id=r.community_id AND e.id=r.event_id
+                       WHERE r.community_id=$1 AND r.artifact_id=$2
+                         AND e.tags @> '[["op","create"]]'::jsonb"#,
+                    )
+                    .persistent(false)
+                    .bind(community.as_uuid())
+                    .bind(env.id)
+                    .fetch_optional(tx.conn())
+                    .await?
+                }
+            },
+        };
+        if env.op == ArtifactOp::Purge {
+            let signer = event.pubkey.as_bytes().as_slice();
+            // Fails closed when the creator can no longer be established.
+            let owner = match &creator {
+                None => false,
+                Some(creator) if creator.as_slice() == signer => true,
+                Some(creator) => sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM users WHERE community_id=$1 AND pubkey=$2 AND agent_owner_pubkey=$3)",
+                )
+                .bind(community.as_uuid())
+                .bind(creator)
+                .bind(signer)
+                .fetch_one(tx.conn())
+                .await?,
+            };
+            if !owner {
+                return Ok(ArtifactOutcome::Rejected(
+                    "only the artifact creator or their agent owner can purge",
+                ));
+            }
+            erase_revisions(&mut tx, community, env.id).await?;
+        }
         sqlx::query(
             "INSERT INTO artifact_revisions (community_id,event_id,artifact_id,source_channel_id,modified_at) VALUES ($1,$2,$3,$4,clock_timestamp())",
         )
@@ -209,8 +283,8 @@ impl Db {
         .bind(if env.op == ArtifactOp::Move { source } else { None })
         .execute(tx.conn())
         .await?;
-        sqlx::query("INSERT INTO artifact_heads (community_id,artifact_id,event_id,channel_id,artifact_type,root,deleted,modified_at) VALUES ($1,$2,$3,$4,$5,$6,$7,clock_timestamp()) ON CONFLICT (community_id,artifact_id) DO UPDATE SET event_id=EXCLUDED.event_id,channel_id=EXCLUDED.channel_id,root=EXCLUDED.root,deleted=EXCLUDED.deleted,modified_at=clock_timestamp()")
-            .bind(community.as_uuid()).bind(env.id).bind(event.id.as_bytes().as_slice()).bind(env.home).bind(&env.artifact_type).bind(&env.root).bind(env.op == ArtifactOp::Delete).execute(tx.conn()).await?;
+        sqlx::query("INSERT INTO artifact_heads (community_id,artifact_id,event_id,channel_id,artifact_type,root,deleted,creator,purged,modified_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,clock_timestamp()) ON CONFLICT (community_id,artifact_id) DO UPDATE SET event_id=EXCLUDED.event_id,channel_id=EXCLUDED.channel_id,root=EXCLUDED.root,deleted=EXCLUDED.deleted,creator=EXCLUDED.creator,purged=EXCLUDED.purged,modified_at=clock_timestamp()")
+            .bind(community.as_uuid()).bind(env.id).bind(event.id.as_bytes().as_slice()).bind(env.home).bind(&env.artifact_type).bind(&env.root).bind(matches!(env.op, ArtifactOp::Delete | ArtifactOp::Purge)).bind(&creator).bind(env.op == ArtifactOp::Purge).execute(tx.conn()).await?;
         let (stored, _) =
             crate::event::insert_event_in_transaction(&mut tx, event, Some(env.home)).await?;
         crate::insert_mentions_in_transaction(&mut tx, event, Some(env.home)).await?;

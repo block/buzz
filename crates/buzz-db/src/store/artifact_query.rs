@@ -24,6 +24,7 @@ pub struct ArtifactSummary {
     editor: String,
     created_at: i64,
     deleted: bool,
+    purged: bool,
     title: Option<String>,
     preview: Option<String>,
     previous_revision: Option<String>,
@@ -242,11 +243,12 @@ impl Db {
             push_artifact_tag_value(&mut qb, "type");
             // Match the ordered envelope tag. JSONB containment ignores array order.
             qb.push(" AS artifact_type, \
-                     EXISTS (SELECT 1 FROM jsonb_array_elements(e.tags) tag WHERE tag = '[\"op\", \"delete\"]'::jsonb) AS deleted, \
+                     EXISTS (SELECT 1 FROM jsonb_array_elements(e.tags) tag WHERE tag IN ('[\"op\", \"delete\"]'::jsonb, '[\"op\", \"purge\"]'::jsonb)) AS deleted, \
+                     EXISTS (SELECT 1 FROM jsonb_array_elements(e.tags) tag WHERE tag = '[\"op\", \"purge\"]'::jsonb) AS purged, \
                      NULL::text AS preview, ");
         } else {
             // A carried-forward preview still names the earlier revision's prev.
-            qb.push("a.artifact_id, a.channel_id, a.artifact_type, a.deleted, \
+            qb.push("a.artifact_id, a.channel_id, a.artifact_type, a.deleted, a.purged, \
                      (SELECT CASE WHEN count(*)=1 THEN max( \
                          CASE WHEN jsonb_array_length(tag)=3 AND octet_length(tag->>1) BETWEEN 1 AND 512 \
                          AND tag->>2=COALESCE(");
@@ -300,6 +302,7 @@ impl Db {
                     editor: hex::encode(row.try_get::<Vec<u8>, _>("pubkey")?),
                     created_at: row.try_get("created_at")?,
                     deleted,
+                    purged: row.try_get("purged")?,
                     title: row.try_get("title")?,
                     preview: row.try_get("preview")?,
                     previous_revision: row.try_get("previous_revision")?,
