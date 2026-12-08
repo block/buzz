@@ -9,11 +9,22 @@ repository.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+async-trait = "0.1"
 axum.workspace = true
+buzz-ws-client.workspace = true
+cel = { version = "0.16", default-features = false, features = ["json", "regex"] }
+nostr.workspace = true
+serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 sqlx.workspace = true
+thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
+tracing.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
+futures-util.workspace = true
+tokio-tungstenite.workspace = true
 tower.workspace = true

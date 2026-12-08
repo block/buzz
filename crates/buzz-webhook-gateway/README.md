@@ -28,3 +28,14 @@ The Webhook gateway image workflow builds and tests Linux amd64 and arm64 images
 On relevant pushes to `main`, it publishes them together as
 `ghcr.io/block/buzz-webhook-gateway:sha-<full-commit>`. The workflow summary
 includes the multi-architecture digest for pinning a deployment.
+
+## Channel subscriptions
+
+Channels opt in to an integration by publishing a `webhook.subscription`
+artifact (kind 45010) whose content holds a CEL filter over the delivered event
+and payload, and optionally a CEL transform. `channel_subscriptions` keeps one
+authenticated relay WebSocket session per community and posting identity,
+syncs the artifacts of the channels that identity belongs to through NIP-AR,
+applies live changes, and publishes a compiled rule snapshot for fan-out.
+Idle sessions close after thirty minutes and every session resyncs every
+fifteen minutes.
