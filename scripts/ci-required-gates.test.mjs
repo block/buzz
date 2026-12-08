@@ -11,6 +11,7 @@ const workflow = readFileSync(
 const gates = [
   "rust-lint",
   "unit-tests",
+  "windows-rust",
   "relay-test-artifacts",
   "backend-integration",
   "postgres-tests",
