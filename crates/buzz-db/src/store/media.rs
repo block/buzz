@@ -57,6 +57,25 @@ pub struct MessageEditState {
     pub edit: Option<nostr::Event>,
 }
 
+/// Record sticky publication boundaries inside an existing admitted transaction.
+/// Used by atomic scheduled-send release so uploader previews are only consumed
+/// when the message actually commits.
+pub async fn record_media_publications_in_transaction(
+    tx: &mut crate::CommunityTx,
+    hashes: &[String],
+) -> Result<()> {
+    if hashes.is_empty() {
+        return Ok(());
+    }
+    // scope-lint: manual: INSERT writes community_id = $1 from the admitted transaction
+    sqlx::query("INSERT INTO media_publications (community_id,sha256) SELECT $1, unnest($2::text[]) ON CONFLICT DO NOTHING")
+        .bind(tx.community().as_uuid())
+        .bind(hashes)
+        .execute(tx.conn())
+        .await?;
+    Ok(())
+}
+
 impl Db {
     /// Read effective edit metadata using the normalized-target
     /// index. Channel membership, source liveness and edit selection share a
@@ -151,9 +170,7 @@ impl Db {
             crate::observability::WriterOperation::EventWrite,
         )
         .await?;
-        // scope-lint: manual: INSERT writes community_id = $1 from the scope
-        sqlx::query("INSERT INTO media_publications (community_id,sha256) SELECT $1, unnest($2::text[]) ON CONFLICT DO NOTHING")
-            .bind(community.as_uuid()).bind(hashes).execute(tx.conn()).await?;
+        record_media_publications_in_transaction(&mut tx, &hashes).await?;
         tx.commit().await?;
         Ok(())
     }

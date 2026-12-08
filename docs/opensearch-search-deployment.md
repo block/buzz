@@ -272,14 +272,14 @@ searches with a `"quoted phrase"`, a `-word` to exclude or `or` between
 words (`unsupported_syntax`), which OpenSearch does not read yet.
 
 The backends differ on edited messages: Postgres matches the text a message
-was stored with, and the index holds its latest edit. OpenSearch
-also matches words one or two typos away, and in a multi-word relevance
-search requires every completed word while treating the last word as
-optional. So shadow overlap drops for searches that touch edited messages,
-misspell a word or leave the last word unmatched, and moving to `2` changes
-their results. Prefix searches overlap less too: Postgres completes a
-trailing word from 3 characters, whereas OpenSearch matches whole words,
-stems and typos without prefix expansion.
+was stored with, and the index holds its latest edit. In a multi-word
+`SearchMode::Prefix` relevance search, OpenSearch requires every completed word
+while treating the last word as optional (`SearchMode::FullText` requires every
+word). So shadow overlap drops for searches that touch edited messages or leave
+the last word unmatched in prefix mode, and moving to `2` changes their
+results. Prefix searches overlap less too: Postgres completes a trailing word
+from 3 characters, whereas OpenSearch matches whole words and stems without
+prefix expansion.
 
 A new message is searchable on OpenSearch only after the index refreshes:
 every 30 seconds on a self-hosted cluster, on its own schedule on

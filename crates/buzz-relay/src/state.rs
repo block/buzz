@@ -1045,6 +1045,16 @@ impl ConnectionManager {
         }
     }
 
+    /// Whether `conn_id` is an agent's socket (it was admitted with an owner);
+    /// `None` until AUTH has succeeded.
+    pub(crate) fn admitted_agent(&self, conn_id: Uuid) -> Option<bool> {
+        let entry = self.connections.get(&conn_id)?;
+        entry
+            .admitted
+            .load(Ordering::Acquire)
+            .then(|| entry.admitted_owner.get().is_some())
+    }
+
     /// Mark `conn_id` admitted, once AUTH has succeeded.
     pub fn mark_admitted(&self, conn_id: Uuid) {
         if let Some(entry) = self.connections.get(&conn_id) {
@@ -1614,6 +1624,18 @@ pub struct AppState {
     pub community_revalidator_cancel: CancellationToken,
     /// Cancels push claims and in-flight delivery on process shutdown.
     pub push_cancel: CancellationToken,
+    /// Cancels the NIP-SL scheduled-send release leader on graceful shutdown so
+    /// in-flight releases finish `commit() + deliver()` and the session lock is
+    /// released immediately instead of being held through drain.
+    pub scheduled_release_cancel: CancellationToken,
+    /// In-process wake signal for the scheduled-send release leader on this pod.
+    pub scheduled_release_wake: Arc<tokio::sync::Notify>,
+    /// Per-process monotonic-to-Postgres `clock_timestamp()` calibration anchor
+    /// refreshed every 60 s when NIP-FI deferred actions are enabled, freezing
+    /// session admission times at WS upgrade / HTTP admission with <= 70 ms
+    /// constant early bias instead of growing with session age.
+    storage_clock_anchor:
+        Arc<std::sync::RwLock<Option<buzz_db::scheduled_send::StorageClockAnchor>>>,
     /// Test/telemetry counter for archive disconnect publication attempts.
     pub community_disconnect_publish_attempts: Arc<AtomicU64>,
     /// Semaphore limiting total concurrent connections.
@@ -1863,6 +1885,10 @@ pub struct AppState {
     pub nip_fi_publish_tasks: tokio_util::task::TaskTracker,
     /// Shadow-mode sessions a shadow disconnect records a would-close for.
     pub(crate) nip_fi_shadow_sessions: Arc<crate::nip_fi_shadow_session::ShadowSessions>,
+
+    /// The process feature flags. Declared defaults until `main.rs` installs
+    /// the provider chosen at startup.
+    pub feature_flags: Arc<crate::feature_flags::FeatureFlags>,
 }
 
 impl AppState {
@@ -1970,6 +1996,7 @@ impl AppState {
             db.clone(),
             config.nip_fi.mode,
             config.nip_fi.max_connection_lifetime_secs,
+            config.nip_fi.max_retained_disconnect_records_per_issuer,
         );
         let gif_http_client = crate::api::gifs::build_gif_http_client();
         let admission_rate_limiter = Arc::new(RedisRateLimiter::new(redis_pool.clone()));
@@ -1992,6 +2019,9 @@ impl AppState {
             community_connections: Arc::new(CommunityConnectionRegistry::new()),
             community_revalidator_cancel: CancellationToken::new(),
             push_cancel: CancellationToken::new(),
+            scheduled_release_cancel: CancellationToken::new(),
+            scheduled_release_wake: Arc::new(tokio::sync::Notify::new()),
+            storage_clock_anchor: Arc::new(std::sync::RwLock::new(None)),
             community_disconnect_publish_attempts: Arc::new(AtomicU64::new(0)),
             conn_semaphore: Arc::new(Semaphore::new(max_connections)),
             handler_semaphore: Arc::new(Semaphore::new(max_concurrent_handlers)),
@@ -2121,6 +2151,10 @@ impl AppState {
             nip_fi_command_replay,
             nip_fi_publish_tasks: tokio_util::task::TaskTracker::new(),
             nip_fi_shadow_sessions: Arc::default(),
+            feature_flags: Arc::new(crate::feature_flags::FeatureFlags::from_evaluator(
+                "static",
+                Arc::new(buzz_feature_flags::StaticEvaluator),
+            )),
         };
         (
             state,
@@ -2137,6 +2171,7 @@ impl AppState {
     pub fn begin_shutdown(&self) {
         self.shutting_down.store(true, Ordering::Release);
         self.push_cancel.cancel();
+        self.scheduled_release_cancel.cancel();
         self.db.cancel_push_enqueue();
     }
 
@@ -2727,6 +2762,67 @@ impl AppState {
             )
             .await?;
         Ok(closed)
+    }
+
+    /// Sample Postgres `clock_timestamp()` and update this process's
+    /// monotonic-to-storage clock calibration anchor. Best-effort: failures
+    /// leave any existing anchor intact and admission falls back to
+    /// in-transaction monotonic back-projection once an anchor expires.
+    ///
+    /// Measures round-trip time (`mono_after - mono_before`) and skips
+    /// replacing a still-fresh anchor when a slow sample (> 50 ms RTT) would
+    /// needlessly widen the early bias.
+    pub async fn refresh_storage_clock_anchor(&self) {
+        const MAX_CALIBRATION_RTT: std::time::Duration = std::time::Duration::from_millis(50);
+        let mono_before = std::time::Instant::now();
+        match self.db.storage_clock_now().await {
+            Ok(storage_time) => {
+                let mono_after = std::time::Instant::now();
+                let rtt = mono_after.saturating_duration_since(mono_before);
+                let mut guard = self
+                    .storage_clock_anchor
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
+                let current_is_fresh = guard.is_some_and(|existing| {
+                    mono_after.saturating_duration_since(existing.mono_after)
+                        < buzz_db::scheduled_send::STORAGE_CLOCK_ANCHOR_MAX_AGE / 2
+                });
+                if rtt > MAX_CALIBRATION_RTT && current_is_fresh {
+                    tracing::debug!(
+                        rtt_ms = rtt.as_millis(),
+                        "skipping slow NIP-FI storage clock calibration sample while anchor is fresh"
+                    );
+                    return;
+                }
+                *guard = Some(buzz_db::scheduled_send::StorageClockAnchor {
+                    storage_time,
+                    mono_after,
+                });
+            }
+            Err(e) => {
+                tracing::warn!("NIP-FI storage clock calibration failed: {e}");
+            }
+        }
+    }
+
+    /// Project a local monotonic admission instant onto Postgres's storage
+    /// clock using this process's calibrated anchor, if fresh (`<= 120 s`).
+    /// Never touches the database (~20 ns RwLock read).
+    pub fn project_storage_admission_time(
+        &self,
+        admitted_at_mono: std::time::Instant,
+    ) -> Option<(i64, i32)> {
+        let anchor = *self
+            .storage_clock_anchor
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        anchor.and_then(|a| a.project_admission_time(admitted_at_mono))
+    }
+
+    /// Wake the scheduled-send release leader on this pod immediately (no-op if
+    /// another pod holds leadership; that leader picks up work on its 5 s poll).
+    pub fn notify_scheduled_send_wake(&self) {
+        self.scheduled_release_wake.notify_one();
     }
 
     /// Consumes cross-pod connection-control commands until the broadcast closes.

@@ -58,8 +58,12 @@ pub struct Report {
 }
 
 /// Lints the crate at `crate_root` (the directory that holds `src/`).
+///
+/// The walk starts at `src/lib.rs` and, when the crate has one, at
+/// `src/main.rs`. Tenant tables come from `buzz-db`'s deletion catalog, a
+/// sibling of `crate_root`.
 pub fn lint(crate_root: &Path) -> Report {
-    let catalog = crate_root.join("src/store/deletion.rs");
+    let catalog = crate_root.join("../buzz-db/src/store/deletion.rs");
     let tenant = match tenant_tables(&catalog) {
         Ok(tenant) => tenant,
         Err(error) => {
@@ -69,7 +73,14 @@ pub fn lint(crate_root: &Path) -> Report {
             }
         }
     };
-    let scan = source::scan(&crate_root.join("src/lib.rs"));
+    let mut scan = source::scan(&crate_root.join("src/lib.rs"));
+    let main = crate_root.join("src/main.rs");
+    if main.exists() {
+        let binary = source::scan(&main);
+        scan.sites.extend(binary.sites);
+        scan.annotations.extend(binary.annotations);
+        scan.errors.extend(binary.errors);
+    }
     check(scan, &tenant)
 }
 

@@ -13,7 +13,7 @@ pub(super) fn event_id(value: &str) -> Option<Vec<u8>> {
     hex::decode(value).ok()
 }
 
-pub(super) async fn deadlines(conn: &mut PgConnection) -> Result<()> {
+pub(crate) async fn deadlines(conn: &mut PgConnection) -> Result<()> {
     sqlx::query("SET LOCAL statement_timeout = '2000ms'")
         .execute(&mut *conn)
         .await?;
@@ -175,7 +175,8 @@ async fn frontier(
          ON CONFLICT (community_id, actor, channel_id, root_id) DO UPDATE
          SET through_timestamp=GREATEST(personal_read_frontiers.through_timestamp, EXCLUDED.through_timestamp),
             through_message_id=CASE
-                WHEN EXCLUDED.through_timestamp > personal_read_frontiers.through_timestamp
+                WHEN EXCLUDED.through_timestamp
+                    > COALESCE(personal_read_frontiers.through_timestamp, '-infinity')
                 THEN EXCLUDED.through_message_id ELSE personal_read_frontiers.through_message_id END",
     ).bind(community.as_uuid()).bind(actor).bind(target.channel_id).bind(root)
         .bind(msg.received_at).bind(&msg.id)

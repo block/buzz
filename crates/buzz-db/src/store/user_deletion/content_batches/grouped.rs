@@ -211,6 +211,7 @@ async fn erase_events(tx: &mut CommunityTx, number: i64) -> Result<()> {
         .into_iter()
         .unzip();
     crate::search_outbox::enqueue_events_in_transaction(tx, &changed, &changed_at).await?;
+    forget_activity_previews(tx.conn(), community, number).await?;
     // Keep counters consistent in every committed prefix, including interruption.
     sqlx::query(include_str!("account.sql"))
         .bind(community)
@@ -253,13 +254,59 @@ async fn erase_events(tx: &mut CommunityTx, number: i64) -> Result<()> {
     Ok(())
 }
 
-pub(super) async fn verify_remaining(
+/// Clear the activity list's cached previews of the batch's erased and
+/// scrubbed messages: a channel row whose head or head edit is one, and a
+/// thread row whose newest reply is one. Runs while the events and their
+/// thread metadata still exist, and finds each row by its primary key. The
+/// rows are left unverified, so the next read rebuilds them from what is
+/// left.
+async fn forget_activity_previews(
     conn: &mut PgConnection,
-    options: &ContentBatchOptions,
-    start: &Value,
+    community: Uuid,
+    number: i64,
 ) -> Result<()> {
-    // scope-lint: manual: authored.sql has e.community_id=$1; every EXISTS has community_id=$1
-    let targets: Vec<Vec<u8>> = start["target_pubkeys"]
+    sqlx::query(
+        "UPDATE channel_heads h SET head_id = NULL, head_created_at = NULL,
+            head_received_at = NULL, head_pubkey = NULL, head_text = NULL,
+            head_edit_at = NULL, head_edit_id = NULL, seen_at = NULL,
+            updated_at = clock_timestamp()
+        FROM (SELECT DISTINCT e.channel_id, e.id FROM content_batch_work w
+            JOIN events e ON e.community_id = $1 AND e.id = decode(w.row_key->>'id','hex')
+                AND e.created_at = (w.row_key->>'created_at')::timestamptz
+            WHERE w.table_name = 'events' AND w.batch = $2
+                AND w.action IN ('would_delete','would_scrub')
+                AND e.channel_id IS NOT NULL) gone
+        WHERE h.community_id = $1 AND h.channel_id = gone.channel_id
+            AND (h.head_id = gone.id OR h.head_edit_id = gone.id)",
+    )
+    .bind(community)
+    .bind(number)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(
+        "UPDATE thread_heads h SET activity_at = NULL, activity_id = NULL,
+            activity_created_at = NULL, activity_pubkey = NULL, activity_text = NULL,
+            seen_at = NULL, updated_at = clock_timestamp()
+        FROM (SELECT DISTINCT tm.root_event_id, tm.event_id FROM content_batch_work w
+            JOIN thread_metadata tm ON tm.community_id = $1
+                AND tm.event_id = decode(w.row_key->>'id','hex')
+                AND tm.event_created_at = (w.row_key->>'created_at')::timestamptz
+            WHERE w.table_name = 'events' AND w.batch = $2
+                AND w.action IN ('would_delete','would_scrub')
+                AND tm.root_event_id IS NOT NULL) gone
+        WHERE h.community_id = $1 AND h.root_id = gone.root_event_id
+            AND h.activity_id = gone.event_id",
+    )
+    .bind(community)
+    .bind(number)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// The plan's target pubkeys, decoded.
+pub(super) fn targets(start: &Value) -> Result<Vec<Vec<u8>>> {
+    start["target_pubkeys"]
         .as_array()
         .ok_or_else(|| invalid("missing internal targets"))?
         .iter()
@@ -267,13 +314,109 @@ pub(super) async fn verify_remaining(
             hex::decode(k.as_str().unwrap_or_default())
                 .map_err(|_| invalid("invalid internal target"))
         })
-        .collect::<Result<_>>()?;
+        .collect()
+}
+
+/// Most rows of each cache one run's last step clears, so its exclusive
+/// section stays the size of a batch. More are left to the next run, and
+/// this one's check refuses with "rerun".
+const STALE_PREVIEWS: i64 = 1_000;
+
+/// Cached rows whose preview still names a target, by primary key.
+pub(super) struct StalePreviews {
+    channels: Vec<Uuid>,
+    roots: Vec<Vec<u8>>,
+}
+
+impl StalePreviews {
+    pub(super) fn is_empty(&self) -> bool {
+        self.channels.is_empty() && self.roots.is_empty()
+    }
+}
+
+/// The cached rows whose preview still names a target, after every batch:
+/// a row a writer upserted from a snapshot taken before a batch committed,
+/// or one naming a message an earlier run erased. A rerun plans only what is
+/// left, so [`forget_activity_previews`] never sees these. The same scan
+/// [`verify_remaining`] does, run without the community write lock.
+pub(super) async fn stale_previews(
+    conn: &mut PgConnection,
+    community: Uuid,
+    targets: &[Vec<u8>],
+) -> Result<StalePreviews> {
+    let channels = sqlx::query_scalar(
+        "SELECT channel_id FROM channel_heads
+        WHERE community_id = $1 AND head_pubkey = ANY($2) LIMIT $3",
+    )
+    .bind(community)
+    .bind(targets)
+    .bind(STALE_PREVIEWS)
+    .fetch_all(&mut *conn)
+    .await?;
+    let roots = sqlx::query_scalar(
+        "SELECT root_id FROM thread_heads
+        WHERE community_id = $1 AND activity_pubkey = ANY($2) LIMIT $3",
+    )
+    .bind(community)
+    .bind(targets)
+    .bind(STALE_PREVIEWS)
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(StalePreviews { channels, roots })
+}
+
+/// Clear the previews [`stale_previews`] found, each row by its primary key
+/// and only while it still names a target, the way
+/// [`forget_activity_previews`] clears a batch's. The rows are left
+/// unverified, so the next read rebuilds them.
+pub(super) async fn forget_stale_previews(
+    conn: &mut PgConnection,
+    community: Uuid,
+    targets: &[Vec<u8>],
+    stale: &StalePreviews,
+) -> Result<()> {
+    sqlx::query(
+        "UPDATE channel_heads SET head_id = NULL, head_created_at = NULL,
+            head_received_at = NULL, head_pubkey = NULL, head_text = NULL,
+            head_edit_at = NULL, head_edit_id = NULL, seen_at = NULL,
+            updated_at = clock_timestamp()
+        WHERE community_id = $1 AND channel_id = ANY($2) AND head_pubkey = ANY($3)",
+    )
+    .bind(community)
+    .bind(&stale.channels)
+    .bind(targets)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(
+        "UPDATE thread_heads SET activity_at = NULL, activity_id = NULL,
+            activity_created_at = NULL, activity_pubkey = NULL, activity_text = NULL,
+            seen_at = NULL, updated_at = clock_timestamp()
+        WHERE community_id = $1 AND root_id = ANY($2) AND activity_pubkey = ANY($3)",
+    )
+    .bind(community)
+    .bind(&stale.roots)
+    .bind(targets)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+pub(super) async fn verify_remaining(
+    conn: &mut PgConnection,
+    options: &ContentBatchOptions,
+    start: &Value,
+) -> Result<()> {
+    // scope-lint: manual: authored.sql has e.community_id=$1; every EXISTS has community_id=$1
+    let targets = targets(start)?;
     let relay = start["trusted_relay_pubkey"].as_str();
     let query = format!("WITH authored AS ({}) SELECT EXISTS(SELECT 1 FROM authored WHERE kind=ANY($4))
         OR EXISTS(SELECT 1 FROM reactions WHERE community_id=$1 AND pubkey=ANY($2))
         OR EXISTS(SELECT 1 FROM push_leases WHERE community_id=$1 AND author=ANY($2))
         OR EXISTS(SELECT 1 FROM push_wake_outbox WHERE community_id=$1 AND author=ANY($2))
-        OR EXISTS(SELECT 1 FROM operator_listener_outbox WHERE community_id=$1 AND (target_pubkey=ANY($2) OR listener_pubkey=ANY($2)))",include_str!("authored.sql"));
+        OR EXISTS(SELECT 1 FROM scheduled_sends WHERE community_id=$1 AND author=ANY($2))
+        OR EXISTS(SELECT 1 FROM operator_listener_outbox WHERE community_id=$1 AND (target_pubkey=ANY($2) OR listener_pubkey=ANY($2)))
+        OR EXISTS(SELECT 1 FROM channel_heads WHERE community_id=$1 AND head_pubkey=ANY($2))
+        OR EXISTS(SELECT 1 FROM thread_heads WHERE community_id=$1 AND activity_pubkey=ANY($2))",include_str!("authored.sql"));
     let remains: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(query))
         .bind(options.community)
         .bind(&targets)

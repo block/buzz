@@ -12,6 +12,7 @@ use sqlx::postgres::PgPoolOptions;
 use sqlx::{PgPool, QueryBuilder, Row};
 use uuid::Uuid;
 
+use buzz_core::kind::{KIND_SCHEDULE_INSTRUCTION, KIND_SCHEDULE_STATUS};
 use buzz_core::CommunityId;
 use buzz_datastore_tracing::datastore_span;
 
@@ -176,8 +177,7 @@ pub enum ChannelScope {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SearchMode {
     /// Standard NIP-50-ish word/lexeme search: `websearch_to_tsquery` on
-    /// Postgres; on OpenSearch, most query words matched exactly, by stem or
-    /// with a typo.
+    /// Postgres; on OpenSearch, every query word matched exactly or by stem.
     FullText,
     /// Prefix-match the trailing normalized query token (`pro` matches `project`).
     ///
@@ -187,8 +187,9 @@ pub enum SearchMode {
     /// the newest 1000 matches. It does not change the access boundary. A
     /// trailing token that yields a lexeme shorter than three characters
     /// returns no hits unless the query is kind:0-only (see `PREFIX_MIN_CHARS`).
-    /// These limits are Postgres's: OpenSearch matches whole words, stems and
-    /// typos without prefix expansion, and ranks every match.
+    /// These limits are Postgres's: OpenSearch matches whole words and stems
+    /// without prefix expansion (keeping only the trailing word optional in
+    /// multi-word relevance searches), and ranks every match.
     Prefix,
 }
 
@@ -291,15 +292,17 @@ pub struct SearchResult {
 }
 
 /// The parts of a hit's relevance score, for tests, tuning and ranking
-/// evaluation; never sent to clients. An OpenSearch hit ranked by relevance
-/// has the rank Q × T: those results end at the age rescore's window, so
-/// every hit is in it. A hit sorted by time, or from Postgres, has T = 1.
+/// evaluation; never sent to clients. An undated OpenSearch hit ranked by
+/// relevance has the rank Q × T: those results end at the rescore window, so
+/// every hit is in it. A hit with a date filter (`since` or `until`), sorted
+/// by time, or from Postgres, has T = 1.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ScoreParts {
     /// Q, how well the message matches the query.
     pub query_match: f32,
-    /// T, the age factor: 1 for a new message, falling towards 0.2. A search
-    /// sorted by time or run on Postgres has no age factor and reports 1.
+    /// T, the age factor: 1 for a new message, falling towards 0.5. A search
+    /// with a date filter (`since` or `until`), sorted by time, or run on
+    /// Postgres has no age factor and reports 1.
     pub age: f32,
 }
 
@@ -547,6 +550,12 @@ pub(crate) async fn search(pool: &PgPool, query: &SearchQuery) -> Result<SearchR
 
     // Search is a current-state surface; old artifact snapshots cannot match.
     qb.push(" AND (events.kind <> 45010 OR EXISTS (SELECT 1 FROM artifact_heads ah WHERE ah.community_id=events.community_id AND ah.event_id=events.id AND NOT ah.deleted))");
+
+    // NIP-SL kinds are private. `search_tsv` cannot learn a kind without
+    // rewriting `events` (docs/database.md rule 6), so the query excludes them.
+    qb.push(format_args!(
+        " AND events.kind NOT IN ({KIND_SCHEDULE_INSTRUCTION}, {KIND_SCHEDULE_STATUS})"
+    ));
 
     // Channel scope — see `ChannelScope` doc for the four-case mapping. The
     // emitted SQL fragments are identical to the legacy 2x2 tuple for the

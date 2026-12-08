@@ -48,6 +48,26 @@ impl Db {
             .fetch_one(&mut *connection)
             .await?;
         if acquired {
+            // Configure tight server-side TCP keepalives on this detached
+            // session (~30 s dead-peer detection) so a silently crashed node
+            // does not leave a leader advisory lock stranded for the OS 2 h
+            // default. Best-effort: ignored on Unix sockets or hosts that
+            // disallow tuning.
+            for stmt in [
+                "SET tcp_keepalives_idle = 15",
+                "SET tcp_keepalives_interval = 5",
+                "SET tcp_keepalives_count = 3",
+            ] {
+                // scope-lint: manual: session-level TCP keepalive SET statements touch no table
+                if let Err(e) = sqlx::query(stmt).execute(&mut *connection).await {
+                    tracing::debug!(
+                        stmt,
+                        error_type = crate::DbError::from(e).kind(),
+                        "leader lock session keepalive not applied"
+                    );
+                    break;
+                }
+            }
             Ok(Some(SessionLeader {
                 connection: connection.detach(),
             }))

@@ -1,5 +1,7 @@
 //! Domain-owned persistence implementations.
 
+/// The activity list: conversations, threads and mentions for one person.
+pub mod activity;
 /// Explicit deployment-global admin report reads.
 pub mod admin_moderation;
 /// Community-scoped authentication allowlist persistence.
@@ -90,6 +92,8 @@ pub mod relay_operators;
 pub mod reminder;
 /// Replaceable-event persistence and coordinate locking.
 pub mod replaceable;
+/// NIP-SL schedule state and its conditional transitions.
+pub mod scheduled_send;
 /// Postgres full-text message and profile search.
 pub mod search;
 /// Queuing events stored before the search index existed.
