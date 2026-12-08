@@ -491,13 +491,13 @@ fn lint_reports_planted_violations_and_honors_each_cutoff() {
         (
             "community_id in a webhook gateway migration",
             |f| {
-                f.write(
-                    &format!("{WEBHOOK}/0001_planted.sql"),
-                    &format!("{LOCK}CREATE TABLE planted (community_id UUID);\n"),
+                Fixture::append(
+                    &f.file_with_prefix(WEBHOOK, "0001_"),
+                    "CREATE TABLE planted (community_id UUID);",
                 )
             },
             Some((
-                "crates/buzz-webhook-gateway/migrations/0001_planted.sql:2",
+                "crates/buzz-webhook-gateway/migrations/0001_",
                 "must not mention community_id",
             )),
         ),
@@ -508,9 +508,9 @@ fn lint_reports_planted_violations_and_honors_each_cutoff() {
         ),
         (
             "webhook gateway migration without a lock_timeout",
-            |f| f.write(&format!("{WEBHOOK}/0001_planted.sql"), "SELECT 1;\n"),
+            |f| Fixture::prepend(&f.file_with_prefix(WEBHOOK, "0001_"), "SELECT 1;\n"),
             Some((
-                "crates/buzz-webhook-gateway/migrations/0001_planted.sql",
+                "crates/buzz-webhook-gateway/migrations/0001_",
                 ": docs/database.md Rule 6",
             )),
         ),
