@@ -260,3 +260,72 @@ These reads produce no `git_read` entry:
 
 Other logging may also see these reads. The audit log is the record this
 document describes.
+
+## What the proofs cover
+
+The Git decision has machine-checked results, each bounded as stated here.
+Passing them says nothing outside these limits.
+
+**Verus proves the evaluator, not its input.** `buzz_git_gate::decide` is
+proved to allow a push exactly when `lands_ok` holds for the `Input` it is
+given (`crates/buzz-git-gate/src/lib.rs`), and `lands_ok` restates
+`LandsUnderCurrentAuthority` from `docs/spec/GitGovernance.tla`. Cargo builds
+the same function bodies that Verus checks. The relay builds the `Input` in
+`api/git/gate.rs` and `buzz-db`'s `git_land`, outside the proof. That covers
+SQL authorization and admission, owner resolution, live grants, evidence
+selection and the newest approval per signer, ref, head and base, NIP-FI
+classification, rule expansion, Git ancestry and fast-forward detection, the
+secret scan, and commit attribution (`introducers`). A fact the `Input` has
+no field for cannot change the verdict. A fact it carries wrongly is not
+caught by the proof. `KeyFacts::who` holds one `Owner`, so the input
+describes at most one level of ownership. The TLA+ model's `TypeOK` makes
+the same assumption (every owner is a person), so the adapter has to give it
+the controlling person.
+
+**The refinement is bounded.** TLC checks that the row protocol refines
+`GitGovernance.tla` and `GitRefDB.tla` (`MCGitGovernanceLand.tla`) for one
+repository with one branch, an admin, an owner and two agents pushing under
+grants that share one expiry, with the owner's ban as the only authority
+write. `MCGitGovernance.tla` checks the policy over its own small casts. The
+results are exhaustive for those instances only. They don't cover every
+combination of rules, the parsers, or the resource limits (document size,
+evidence and grant list limits, `MAX_BROUGHT`).
+
+**The pointer models end at the row.** `GitGovernanceLand.tla` has one
+pointer, the row. It leaves out the object-store cache, the empty seed
+written at announcement, the cache repair and the adoption of a legacy push,
+and `GitPushPath.qnt` starts from a stamped manifest. Those transitions are
+covered by tests, not by a model. In it, a COMMIT whose acknowledgement is lost has an unknown
+outcome, not a failure: the relay answers 503, and the change may have
+landed.
+
+**Metadata resolution is outside the models.** `GitGovernance` starts from a
+resolved repository. Raw NIP-34 reads resolve the repository from the event
+in SQL (`buzz-db`'s `git_visibility`) and write no `git_read`. No model
+covers that resolution, so none of them establishes confidentiality for
+patch chains or for ref-state notices.
+
+**Conformance replay checks traces that ran.** `buzz_conformance::git_land`
+replays the land's trace against an independent checker, only in runs with a
+tracer armed (tests; production uses `NoopLandTracer`). Three limits apply:
+
+- It compares the repository's `authority_version`. Community, membership
+  and admission writes are fenced by other locks, which the trace doesn't
+  record.
+- `Receipt` steps are rebuilt from the decision the land remembered
+  (`land.rs`, `Trace::receipts`), not decoded from the stored audit entry. A
+  receipt stored with the wrong content would still pass.
+- The relay emits no `PointerObserved`. Only fixtures do, so replay never
+  checks that the stored pointer moved only by a won land.
+
+**Limits the decision keeps on purpose.** Each one fails closed or is
+documented as unsupported:
+
+- A trusted check counts for its commit on any ref and base
+  ([Check scope](#check-scope)). Target-sensitive checks are unsupported.
+- Imported history and history from before the upgrade have no receipts, so
+  their committers are not excluded from review
+  ([Receipts](#receipts)). A push whose commit walk passes `MAX_BROUGHT`
+  attributes every earlier introducer of the repository.
+- Code-owner and reviewer-group requirements have no input yet. The adapter
+  maps them to `Unknown`, which denies.
