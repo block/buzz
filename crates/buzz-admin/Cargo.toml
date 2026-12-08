@@ -39,7 +39,13 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 url = { workspace = true }
 uuid = { workspace = true }
+chrono = { workspace = true }
 clap = { version = "4", features = ["derive"] }
+
+fs2 = "0.4"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 buzz-db = { workspace = true, features = ["test-support"] }

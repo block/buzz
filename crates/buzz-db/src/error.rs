@@ -74,6 +74,11 @@ pub enum DbError {
     #[error("an open channel named \"{0}\" already exists")]
     ChannelNameTaken(String),
 
+    /// Another group in the community already has this name (the
+    /// `idx_channels_group_name` index, migration 0122).
+    #[error("a group named \"{0}\" already exists")]
+    GroupNameTaken(String),
+
     /// The requested member is not in the channel.
     #[error("member not found in channel {0}")]
     MemberNotFound(uuid::Uuid),
@@ -428,6 +433,7 @@ impl DatastoreSpanError for DbError {
             E::EphemeralEventRejected(_) => "ephemeral_event_rejected",
             E::ChannelNotFound(_) => "channel_not_found",
             E::ChannelNameTaken(_) => "channel_name_taken",
+            E::GroupNameTaken(_) => "group_name_taken",
             E::MemberNotFound(_) => "member_not_found",
             E::NotFound(_) => "not_found",
             E::AccessDenied(_) => "access_denied",

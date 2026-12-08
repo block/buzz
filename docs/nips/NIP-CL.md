@@ -34,7 +34,7 @@ sidebars, search results and unread counts. System channels (below) fix this.
 On every channel-state event that the relay signs, the relay MUST put these
 tags in this order, before any other `t` or `P` tag:
 
-1. `["t", <channel type>]`, for example `stream`, `forum`, `dm`, `workflow`, `system`.
+1. `["t", <channel type>]`, for example `stream`, `forum`, `dm`, `workflow`, `system`, `group`.
 2. `["t", <label>]` for each channel label, in stored order (see
    [Channel labels](#channel-labels)).
 3. `["P", <creator public key, hex>]`.
@@ -105,7 +105,7 @@ labels as `["t", <label>]` tags. On kind:9002 (edit metadata):
 Only an owner or admin of the channel MAY change its labels.
 
 **Rules.** A label is 1–64 characters from `a-z`, `0-9`, `.`, `:` and `-`. A
-label MUST NOT be `stream`, `forum`, `dm`, `workflow` or `system`. These are
+label MUST NOT be `stream`, `forum`, `dm`, `workflow`, `system` or `group`. These are
 channel type names, so this rule stops a label from making a channel look like
 another type. The relay MUST reject the whole event if it has more than 8
 distinct labels, an invalid label, a reserved name, or `["t", ""]` together
@@ -240,7 +240,7 @@ so they see no change.
 A client that knows every current type sends one filter:
 
 ```json
-{"kinds": [44100, 44101], "#p": ["<me>"], "#t": ["stream", "forum", "dm", "workflow", "system"]}
+{"kinds": [44100, 44101], "#p": ["<me>"], "#t": ["stream", "forum", "dm", "workflow", "system", "group"]}
 ```
 
 When Buzz adds a type, a client adds its value to `#t` when it supports that
@@ -268,7 +268,8 @@ the reader can read when it has:
 
 The filter then matches as usual. A label alone does not ask for system
 channels. These filters add only system channels. A channel of a type added
-later reaches only a filter that names it.
+later reaches only a filter whose `#t` names that type, such as
+`#t:["group"]` (see [Groups](#groups)).
 
 | To find | Filter |
 | --- | --- |
@@ -281,6 +282,27 @@ mean "a system channel with this label". Use `#P` and the label instead.
 
 Private system channels stay hidden from non-members, as for every private
 channel.
+
+## Groups
+
+A group is a named list of people, with the channel type `group`. Like a
+system channel it is named-only: the reads in "Reads that leave system
+channels out" leave it out too, because `group` is not a legacy type. Its
+own opt-in is `#t` with the value `group` on a filter whose kinds are all
+39000–39003. That filter also returns the groups the reader can read. `#P`
+does not ask for groups, and `#t:["group"]` does not ask for system
+channels; `"#t": ["group", "system"]` asks for both.
+
+| To find | Filter |
+| --- | --- |
+| All groups | `{"kinds": [39000], "#t": ["group"]}` |
+| My groups | `{"kinds": [39002], "#p": ["<me>"], "#t": ["group"]}`, then their kind:39000 by `#d` |
+
+A relay that supports groups keeps every group open, listed and permanent,
+with only owners and admins adding people, and refuses agents as members (see Buzz's NOSTR.md,
+"Groups"). Membership notices about a group carry `["t", "group"]` and reach
+only a filter whose `#t` has `group`. The compact membership modes below do
+not include groups in version 1.
 
 ## Advertising support
 
