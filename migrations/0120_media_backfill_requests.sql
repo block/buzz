@@ -12,6 +12,7 @@ CREATE TABLE media_backfill_requests (
     CHECK (last_days IS NULL OR (st_date IS NULL AND end_date IS NULL)),
     key_marker TEXT,
     version_marker TEXT,
+    last_object_key TEXT,
     batches BIGINT NOT NULL DEFAULT 0,
     examined BIGINT NOT NULL DEFAULT 0,
     inserted BIGINT NOT NULL DEFAULT 0,

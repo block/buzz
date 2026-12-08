@@ -23,6 +23,7 @@ struct Bucket {
     entries: Vec<(String, String, Value)>,
     unavailable: Option<String>,
     listings: usize,
+    marker_keys: HashMap<String, String>,
     stale_null_listing: bool,
     cycle_markers: bool,
 }
@@ -52,14 +53,20 @@ async fn s3(
             .get("key-marker")
             .map(|key| {
                 if let Some(version) = query.get("version-id-marker") {
-                    let end = bucket
-                        .entries
+                    let cursor_key = &bucket.marker_keys[key];
+                    let first = bucket.entries.partition_point(|(k, _, _)| k < cursor_key);
+                    // Silo applies the version marker to the first object at or
+                    // after the cursor key, even when the cursor object is gone.
+                    let Some((first_key, _, _)) = bucket.entries.get(first) else {
+                        return first;
+                    };
+                    let mut versions = bucket.entries[first..]
                         .iter()
-                        .position(|(_, v, _)| v == version)
-                        .unwrap()
-                        + 1;
-                    assert_eq!(key, &page_marker(end));
-                    end
+                        .take_while(|(k, _, _)| k == first_key);
+                    first
+                        + versions
+                            .position(|(_, v, _)| v == version)
+                            .map_or(0, |i| i + 1)
                 } else {
                     bucket.entries.partition_point(|(k, _, _)| k <= key)
                 }
@@ -84,9 +91,11 @@ async fn s3(
             xml += &format!("<Version><Key>{key}</Key><VersionId>{version}</VersionId><ETag>&quot;{etag}&quot;</ETag><Size>500</Size></Version>");
         }
         if more {
-            let (_, version, _) = &bucket.entries[end - 1];
+            let (actual_key, version, _) = &bucket.entries[end - 1];
             let key = page_marker(end);
             xml += &format!("<NextKeyMarker>{key}</NextKeyMarker><NextVersionIdMarker>{version}</NextVersionIdMarker>");
+            let actual_key = actual_key.clone();
+            bucket.marker_keys.insert(key, actual_key);
         }
         return (StatusCode::OK, xml + "</ListVersionsResult>").into_response();
     }

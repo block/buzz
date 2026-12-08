@@ -153,7 +153,7 @@ async fn process_page(
     limit: u16,
     mut report: Option<&mut Report>,
 ) -> Result<()> {
-    let page = media
+    let mut page = media
         .list_prefix_versions_page(
             PREFIX,
             request.key_marker.clone(),
@@ -167,6 +167,31 @@ async fn process_page(
                 request.key_marker, request.version_marker
             )
         })?;
+    if request.version_marker.is_some() {
+        let last_key = request
+            .last_object_key
+            .as_deref()
+            .context("version cursor missing its object key")?;
+        if page.entries.first().map(|entry| entry.key.as_str()) != Some(last_key) {
+            // Silo can apply a deleted key's version marker to its successor.
+            // Once past the saved key, list again using only its actual name.
+            page = media
+                .list_prefix_versions_page(
+                    PREFIX,
+                    Some(last_key.to_owned()),
+                    None,
+                    usize::from(limit),
+                )
+                .await
+                .with_context(|| format!("list upload records after object key {last_key}"))?;
+            ensure!(
+                page.entries
+                    .first()
+                    .is_none_or(|entry| entry.key.as_str() > last_key),
+                "key-only listing did not advance past {last_key}"
+            );
+        }
+    }
     ensure!(
         page.entries.len() <= usize::from(limit),
         "S3 exceeded page size"
@@ -241,6 +266,7 @@ async fn process_page(
             unknown_keys: 0,
             failed_receipts: 0,
             page_end: rest.is_empty(),
+            last_object_key: group.last().map(|entry| entry.key.as_str()),
             next,
         };
         let progress =

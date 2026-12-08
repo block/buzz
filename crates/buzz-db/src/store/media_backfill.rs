@@ -28,6 +28,8 @@ pub struct Request {
     pub key_marker: Option<String>,
     /// Committed S3 version marker.
     pub version_marker: Option<String>,
+    /// Actual last listed key, independent of the opaque storage continuation.
+    pub last_object_key: Option<String>,
     /// Successfully committed pages.
     pub batches: i64,
     /// Listed entries covered by committed community groups.
@@ -89,6 +91,8 @@ pub struct CommunityGroup<'a> {
     pub failed_receipts: i64,
     /// This group finishes the listing page.
     pub page_end: bool,
+    /// Last object key examined in this group, absent for an empty page.
+    pub last_object_key: Option<&'a str>,
     /// Both S3 markers for a truncated page, absent at the end.
     pub next: Option<(&'a str, Option<&'a str>)>,
 }
@@ -242,7 +246,7 @@ async fn advance(
         .map(|(key, version)| vec![key, version.unwrap_or_default()]);
     sqlx::query_as(
         "UPDATE media_backfill_requests
-         SET key_marker=$3, version_marker=$4, batches=batches+$8, examined=examined+$5,
+         SET key_marker=$3, version_marker=$4, last_object_key=$13, batches=batches+$8, examined=examined+$5,
              inserted=inserted+$6, completed=$7, last_error=NULL,
              skipped_unknown_keys=skipped_unknown_keys+$9,
              skipped_failed_receipts=skipped_failed_receipts+$12,
@@ -263,6 +267,7 @@ async fn advance(
     .bind(skipped_community)
     .bind(anchor)
     .bind(group.failed_receipts)
+    .bind(group.last_object_key)
     .fetch_optional(conn)
     .await?
     .ok_or_else(|| {

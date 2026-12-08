@@ -2,6 +2,77 @@ use super::*;
 
 #[tokio::test]
 #[ignore = "requires Postgres"]
+async fn deleted_version_cursor_does_not_skip_the_next_receipt() {
+    let (database, pool) = test_database().await;
+    for count in [2, 3] {
+        let community = Uuid::new_v4();
+        create_community(&pool, community).await;
+        let owner = actor();
+        let entries: Vec<_> = (1..=count)
+            .map(|i| {
+                let (key, _, body) = record(community, i, &format!("{i:064x}"), &owner, 1);
+                (key, "null".to_owned(), body)
+            })
+            .collect();
+        let first_key = entries[0].0.clone();
+        let bucket = Arc::new(Mutex::new(Bucket {
+            entries,
+            ..Bucket::default()
+        }));
+        let (endpoint, server) = serve_bucket(bucket.clone()).await;
+        let id = stdout(invoke(&database, &endpoint, &["submit"]).await);
+        let paused = state(
+            &database,
+            &endpoint,
+            &["run", &id, "--batch-size", "1", "--max-batches", "1"],
+        )
+        .await;
+        assert_eq!(paused["last_object_key"], first_key);
+        assert_eq!(paused["key_marker"], page_marker(1));
+        assert_eq!(paused["version_marker"], "null");
+        assert_eq!(paused["examined"], 1);
+        bucket.lock().unwrap().entries.remove(0);
+        let done = state(&database, &endpoint, &["run", &id]).await;
+        assert_eq!(done["completed"], true);
+        assert_eq!(done["examined"], count);
+        assert_eq!(done["inserted"], count);
+        let rows: Vec<String> = sqlx::query_scalar("SELECT sha256 FROM media_uploaders WHERE community_id=$1 AND pubkey=decode($2,'hex') ORDER BY sha256")
+            .bind(community).bind(&owner).fetch_all(&pool).await.unwrap();
+        assert_eq!(
+            rows,
+            (1..=count).map(|i| format!("{i:064x}")).collect::<Vec<_>>()
+        );
+        server.abort();
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn version_cursor_keeps_remaining_versions_of_the_same_receipt() {
+    let (database, pool) = test_database().await;
+    let community = Uuid::new_v4();
+    create_community(&pool, community).await;
+    let sha = "a".repeat(64);
+    let latest = record(community, 1, &sha, &actor(), 1);
+    let mut original = record(community, 1, &sha, &actor(), 1);
+    original.1 = "null".into();
+    let (endpoint, server) = serve_bucket(Arc::new(Mutex::new(Bucket {
+        entries: vec![latest, original],
+        ..Bucket::default()
+    })))
+    .await;
+    let id = stdout(invoke(&database, &endpoint, &["submit"]).await);
+    let args = ["run", &id, "--max-batches", "1", "--batch-size", "1"];
+    assert_eq!(state(&database, &endpoint, &args).await["inserted"], 1);
+    let done = state(&database, &endpoint, &args).await;
+    assert_eq!(done["completed"], true);
+    assert_eq!(done["examined"], 2);
+    assert_eq!(done["inserted"], 2);
+    server.abort();
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
 async fn popular_file_and_later_community_import_only_uploaders() {
     let (database, pool) = test_database().await;
     let mut communities = [Uuid::new_v4(), Uuid::new_v4()];
@@ -244,14 +315,26 @@ async fn skip_failed_reports_each_version_and_resumes_with_later_uploads() {
         .await
         .status
         .success());
-    assert!(!invoke(
+    let unrelated = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+    std::fs::write(unrelated.path(), b"{}\n").unwrap();
+    let invalid_report = invoke(
         &database,
         &endpoint,
-        &["run", &id, "--skip-failed", dir.path().to_str().unwrap()]
+        &[
+            "run",
+            &id,
+            "--skip-failed",
+            unrelated.path().to_str().unwrap(),
+        ],
     )
-    .await
-    .status
-    .success());
+    .await;
+    assert!(!invalid_report.status.success());
+    let stderr = String::from_utf8_lossy(&invalid_report.stderr);
+    assert!(
+        stderr.contains("open failed-receipt report")
+            && stderr.contains("report belongs to another request or has an invalid format"),
+        "{stderr}"
+    );
     assert_eq!(
         state(&database, &endpoint, &["inspect", &id]).await["examined"],
         0

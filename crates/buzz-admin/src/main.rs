@@ -265,7 +265,9 @@ async fn run(cli: Cli) -> Result<i32> {
         } => cmd_list_product_feedback(limit).await,
         Command::Communities { command } => communities::run(command).await,
         Command::Deletions { command } => deletions::run(command).await,
-        Command::MediaBackfill { command } => media_backfill::run(command).await,
+        Command::MediaBackfill { command } => media_backfill::run(command)
+            .await
+            .map_err(|e| anyhow::anyhow!("{e:#}")),
         Command::UserDeletions { command } => user_deletions::run(command).await,
         Command::SearchIndex { command } => search_index::run(command).await,
         Command::NipFi { command } => nip_fi::run(command).await,

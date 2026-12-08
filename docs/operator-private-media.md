@@ -327,9 +327,12 @@ buzz-admin media-backfill inspect "$id"
 ```
 
 This reads at most ten listing entries and commits eligible rows. Check the
-counters and use deletion preview to verify a known historical upload covered
-by the run before expanding it. If every entry was skipped because the
-communities were unavailable, recheck the database and bucket before resuming.
+counters and use deletion preview to verify an eligible historical upload from
+that page before expanding the run. List the first ten versions under
+`_uploads/` in the same bucket to identify a receipt. The `last_object_key`
+field in `inspect` gives the actual last key examined on a nonempty page.
+The storage service can include an opaque token in `key_marker`. If every
+community was unavailable, recheck the database and bucket before resuming.
 The default is 250 entries per S3 page.
 Each community group commits its uploader rows and resume position together.
 
