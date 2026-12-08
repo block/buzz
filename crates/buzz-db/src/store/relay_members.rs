@@ -186,7 +186,7 @@ pub async fn list_relay_members_page(
     let mut connection =
         observability::acquire_writer(pool, observability::WriterOperation::Authorization).await?;
     let rows = sqlx::query(
-        "SELECT pubkey, role, added_by, created_at, updated_at \
+        "SELECT pubkey, role, grants, added_by, created_at, updated_at \
          FROM relay_members WHERE community_id = $1 AND ($2::text IS NULL OR pubkey > $2) \
          ORDER BY pubkey LIMIT $3",
     )
@@ -201,6 +201,7 @@ pub async fn list_relay_members_page(
             Ok(RelayMember {
                 pubkey: r.try_get("pubkey")?,
                 role: r.try_get("role")?,
+                grants: r.try_get("grants")?,
                 added_by: r.try_get("added_by")?,
                 created_at: r.try_get("created_at")?,
                 updated_at: r.try_get("updated_at")?,

@@ -163,6 +163,17 @@ async fn owners_and_admins_appoint_maintainers_within_their_community() {
         .await
         .expect("admin appoints a member");
     assert_eq!(grants(&state, &a, &member).await, vec!["maintainer"]);
+    let roster_page = state
+        .db
+        .list_relay_members_page(buzz_db::Scope::Home(a.community()), None, 10)
+        .await
+        .expect("read roster page");
+    let member_pubkey = member.public_key().to_hex();
+    let paged_member = roster_page
+        .iter()
+        .find(|row| row.pubkey == member_pubkey)
+        .expect("member in roster page");
+    assert_eq!(paged_member.grants, ["maintainer"]);
     assert!(
         grants(&state, &b, &member).await.is_empty(),
         "community B is untouched"
