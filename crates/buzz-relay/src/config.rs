@@ -1098,11 +1098,10 @@ impl Config {
                 )));
             }
         };
-        let opensearch = parse_opensearch_config(
+        let opensearch = buzz_search::opensearch::OpenSearchConfig::parse_parts(
             optional_utf8_env("BUZZ_OPENSEARCH_URL")?,
             optional_utf8_env("BUZZ_OPENSEARCH_USERNAME")?,
             optional_utf8_env("BUZZ_OPENSEARCH_PASSWORD")?,
-            parse_bool("BUZZ_OPENSEARCH_PREVIEW", false)?,
         )
         .map_err(ConfigError::InvalidValue)?;
         let aws_region = match optional_utf8_env("AWS_REGION")? {
@@ -1781,21 +1780,6 @@ fn check_indexer_workers_fit_pool(workers: usize, pool_size: u32) -> Result<(), 
     ))
 }
 
-/// Parse the OpenSearch settings via `buzz_search`, adding the relay's
-/// `BUZZ_OPENSEARCH_PREVIEW` opt-in gate.
-fn parse_opensearch_config(
-    url: Option<String>,
-    username: Option<String>,
-    password: Option<String>,
-    preview: bool,
-) -> Result<Option<buzz_search::opensearch::OpenSearchConfig>, String> {
-    let config = buzz_search::opensearch::OpenSearchConfig::parse_parts(url, username, password)?;
-    if config.is_some() && !preview {
-        return Err("BUZZ_OPENSEARCH_URL needs BUZZ_OPENSEARCH_PREVIEW=true: OpenSearch indexing is still in preview (see known gaps for late writes and Postgres failover)".into());
-    }
-    Ok(config)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1819,37 +1803,45 @@ mod tests {
     #[test]
     fn opensearch_config_is_optional_and_validated() {
         let some = |value: &str| Some(value.to_string());
-        assert!(parse_opensearch_config(None, None, None, false)
-            .unwrap()
-            .is_none());
-        assert!(parse_opensearch_config(some(" "), None, None, false)
-            .unwrap()
-            .is_none());
-        assert!(parse_opensearch_config(None, some(""), some(""), false)
-            .unwrap()
-            .is_none());
-        let config =
-            parse_opensearch_config(some("http://localhost:9200"), some(""), some(" "), true)
+        assert!(
+            buzz_search::opensearch::OpenSearchConfig::parse_parts(None, None, None)
                 .unwrap()
-                .unwrap();
+                .is_none()
+        );
+        assert!(
+            buzz_search::opensearch::OpenSearchConfig::parse_parts(some(" "), None, None)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            buzz_search::opensearch::OpenSearchConfig::parse_parts(None, some(""), some(""))
+                .unwrap()
+                .is_none()
+        );
+        let config = buzz_search::opensearch::OpenSearchConfig::parse_parts(
+            some("http://localhost:9200"),
+            some(""),
+            some(" "),
+        )
+        .unwrap()
+        .unwrap();
         assert!(config.basic_auth.is_none());
 
-        assert!(
-            parse_opensearch_config(some("http://localhost:9200"), None, None, false).is_err(),
-            "a URL without the preview opt-in"
-        );
-        let config = parse_opensearch_config(some("http://localhost:9200"), None, None, true)
-            .unwrap()
-            .unwrap();
+        let config = buzz_search::opensearch::OpenSearchConfig::parse_parts(
+            some("http://localhost:9200"),
+            None,
+            None,
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(config.url, "http://localhost:9200/");
         assert!(config.basic_auth.is_none());
         assert_eq!(config.index_prefix, "buzz-");
 
-        let config = parse_opensearch_config(
+        let config = buzz_search::opensearch::OpenSearchConfig::parse_parts(
             some("https://search.example.org"),
             some("relay"),
             some("secret"),
-            true,
         )
         .unwrap()
         .unwrap();
@@ -1865,7 +1857,12 @@ mod tests {
             (None, some("relay"), some("secret")),
         ] {
             assert!(
-                parse_opensearch_config(url.clone(), username, password, true).is_err(),
+                buzz_search::opensearch::OpenSearchConfig::parse_parts(
+                    url.clone(),
+                    username,
+                    password
+                )
+                .is_err(),
                 "{url:?}"
             );
         }
@@ -1875,8 +1872,12 @@ mod tests {
     fn opensearch_aws_sigv4_is_off_by_default_and_validated() {
         let some = |value: &str| Some(value.to_string());
         let cluster = |username: Option<String>, password: Option<String>| {
-            parse_opensearch_config(some("https://search.example.org"), username, password, true)
-                .unwrap()
+            buzz_search::opensearch::OpenSearchConfig::parse_parts(
+                some("https://search.example.org"),
+                username,
+                password,
+            )
+            .unwrap()
         };
         let signing = |config: Option<buzz_search::opensearch::OpenSearchConfig>| {
             config.and_then(|config| config.aws_sigv4)
