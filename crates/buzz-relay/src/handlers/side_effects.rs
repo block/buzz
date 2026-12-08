@@ -1163,8 +1163,8 @@ pub async fn emit_system_message(
 /// Emit a kind:40099 notice that someone joined, left or was removed, unless
 /// the channel is a group (`group`). A group's roster is its kind:39002, and
 /// the kind:9000, 9001 and 9022 events that changed it stay readable by
-/// `#h`, so a group's add and removal history is visible either way; a group
-/// keeps no notices so its timeline holds only its posts.
+/// `#h`, so a group's add and removal history is visible either way. A group
+/// keeps no member notices; its history holds only the events that manage it.
 pub(crate) async fn emit_member_notice(
     tenant: &TenantContext,
     state: &Arc<AppState>,

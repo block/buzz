@@ -586,10 +586,10 @@ async fn a_group_create_is_refused_while_creation_is_off() {
 
 /// A group takes no workflow: a kind:30620 definition naming a group as its
 /// channel is refused with the takes-no-posts reason, and the workflow is
-/// not stored, while the same definition in a stream is. Ingest's own group
-/// gate refuses a kind:30620 first, so this drives the command executor
-/// directly, the seam that would otherwise save a workflow acting as its
-/// owner in a group.
+/// not stored, while the same definition in a stream is. Ingest sends a
+/// kind:30620 to the command executor before its own group gate, so
+/// `handle_workflow_def` is the only check it meets, and this test drives the
+/// command executor directly.
 /// Mutation: drop the group check from `handle_workflow_def` → RED.
 #[tokio::test]
 #[ignore = "requires Postgres"]

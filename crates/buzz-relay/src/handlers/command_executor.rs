@@ -1306,9 +1306,7 @@ async fn handle_workflow_trigger(
         &state.db,
         tenant,
         event,
-        workflow
-            .channel_id
-            .map_or(CommandChannel::FromHTag, CommandChannel::Channel),
+        CommandChannel::Channel(wf_channel_id),
     )
     .await?
     {
@@ -1324,10 +1322,7 @@ async fn handle_workflow_trigger(
 
     // 4. Execute: create workflow run
     let mut trigger_ctx = TriggerContext {
-        channel_id: workflow
-            .channel_id
-            .map(|id| id.to_string())
-            .unwrap_or_default(),
+        channel_id: wf_channel_id.to_string(),
         author: hex::encode(&self_bytes),
         ..Default::default()
     };

@@ -337,22 +337,18 @@ relay always keeps three rules for it:
   refuses a kind:9007 group create from an agent or naming an agent in a `p`
   tag, and refuses each person a kind:9000 names who is an agent or asks for
   the `bot` role, with `a group's members must be people, not agents`. An
-  agent here is a pubkey with a recorded owner (`users.agent_owner_pubkey`),
-  which the relay records when the agent authenticates with a NIP-OA owner
-  attestation or a NIP-FI agent token. The check runs when someone is added,
-  so a key added before its owner is first recorded counts as a person and
-  stays in the group.
+  agent here is a pubkey whose owner the relay has recorded from a NIP-OA
+  owner attestation or a NIP-FI agent token. The check runs when someone is
+  added, so a key added before its owner is first recorded counts as a
+  person and stays in the group.
 
-Anyone can create a group (once creation is on; see the end of this section)
-and becomes its owner. A group is a list, not a chat. It is open, so anything stored in it could be read by anyone who names
-it, and the relay takes only the kinds that manage it: kind:5, 9000, 9001,
-9002, 9005, 9007, 9008 and 9022, and only with empty content, since each
-event with content would be another post. It refuses every kind:9021 join,
-a member's included, with `restricted: only owners and admins can add people
-to this channel`: a member's join would change nothing but still be stored.
-Anything else naming a group, such as
-a message, forum post, canvas or huddle event, is refused with `invalid: a
-group is a list of people and takes no posts`. The same holds for the other
+Anyone can create a group and becomes its owner. A group takes only the
+kinds that manage it: kind:5, 9000, 9001, 9002, 9005, 9007, 9008 and 9022,
+each with empty content. The relay refuses every kind:9021 join, a member's
+included, with `restricted: only owners and admins can add people to this
+channel`. Anything else naming a group, such as a message, forum post,
+canvas or huddle event, is refused with `invalid: a group is a list of
+people and takes no posts`. The same holds for the other
 ways in: a workflow (kind:30620) saved in a group or posting into one,
 joining a huddle in a group, and ephemeral events such as typing indicators.
 A sender who is not a member, a guest, or anyone writing to an archived
@@ -394,16 +390,11 @@ The label `group` is reserved, so `#t:["group"]` matches only groups on a
 relay with this feature. A channel created before then may carry the label,
 so a client still reads the type from the first `t` tag.
 
-This release enforces every rule above but does not create groups yet: a
-kind:9007 with `["channel_type", "group"]` is refused with `invalid: this
-relay does not create groups yet`, and the relay does not advertise
-`buzz-groups`. That way a relay rolled back to this release still keeps the
-rules for any group a later release created. The release that turns creation
-on adds `buzz-groups` to NIP-11 `supported_extensions`. A client offers
-groups only on a relay that advertises it: creating them, and also listing
-and managing existing ones. So on a relay rolled back to this release,
-clients hide the groups it still stores and enforces. An older relay refuses
-`channel_type=group`.
+A relay that creates groups advertises `buzz-groups` in NIP-11
+`supported_extensions`. A relay that does not refuses a kind:9007 with
+`["channel_type", "group"]` with `invalid: this relay does not create groups
+yet`. A client offers groups, creating, listing and managing them, only on a
+relay that advertises `buzz-groups`.
 
 ### Group Discovery
 
