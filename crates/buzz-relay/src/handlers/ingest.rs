@@ -4171,6 +4171,20 @@ async fn ingest_event_in_mode(
                 ) => IngestError::Rejected(format!("invalid: {taken}")),
                 _ => IngestError::Internal(format!("error: channel update failed: {e}")),
             })?
+    } else if kind_u32 == KIND_AGENT_PROFILE {
+        let (stored, inserted, policy_confirmed) =
+            super::side_effects::persist_agent_profile(tenant, &event, state).await?;
+        if policy_confirmed {
+            message = "info: channel add policy applied".into();
+            if !inserted {
+                return Ok(IngestResult {
+                    event_id: event_id_hex,
+                    accepted: true,
+                    message,
+                });
+            }
+        }
+        (stored, inserted)
     } else if buzz_core::kind::is_replaceable(kind_u32) {
         // NIP-16 replaceable event — atomic replace with stale-write protection.
         // channel_id is None for global kinds (0, 1, 3) due to step 5b above.
