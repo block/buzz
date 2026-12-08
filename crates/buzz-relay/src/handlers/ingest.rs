@@ -1022,6 +1022,17 @@ impl ChannelWrite {
             _ => Self::Post,
         }
     }
+
+    /// The rule for an author editing or deleting its own event of `kind`.
+    /// A chat target needs a [`Self::Chat`] write; any other target needs the
+    /// authority to post it again ([`Self::Post`]), so a writer cannot edit a
+    /// forum post or delete an artifact revision it wrote as a member.
+    pub(crate) fn for_own_target_kind(kind: u32) -> Self {
+        match Self::for_kind(kind) {
+            Self::Chat => Self::Chat,
+            Self::Post | Self::Membership => Self::Post,
+        }
+    }
 }
 
 const NOT_A_CHANNEL_MEMBER: &str = "restricted: not a channel member";
@@ -1708,11 +1719,13 @@ async fn validate_edit_ownership(
     if author == actor {
         // Author editing their own message: re-gate on the channel write gate so that
         // a removed private-channel member cannot mutate old messages after access is revoked.
-        // A guest may not edit what they wrote before they became a guest.
+        // A guest may not edit what they wrote before they became a guest, nor
+        // a writer a non-chat event it wrote before it became a writer.
         if let Some(ch_id) = target_event.channel_id {
             // A refused write is denied exactly like a missing target;
             // database errors keep their own message.
-            check_channel_membership(community_id, state, ch_id, &actor, None, ChannelWrite::Chat)
+            let write = ChannelWrite::for_own_target_kind(target_event.event.kind.as_u16().into());
+            check_channel_membership(community_id, state, ch_id, &actor, None, write)
                 .await
                 .map_err(|error| match error {
                     IngestError::Internal(msg) => msg,
@@ -4730,6 +4743,26 @@ mod writer_write_rule_tests {
             ChannelWrite::Membership
         );
         assert!(role_may_post(writer, ChannelWrite::Membership));
+        // Editing or deleting its own event: chat targets only.
+        for kind in [KIND_STREAM_MESSAGE, KIND_STREAM_MESSAGE_V2, KIND_REACTION] {
+            assert_eq!(ChannelWrite::for_own_target_kind(kind), ChannelWrite::Chat);
+        }
+        for kind in [
+            KIND_FORUM_POST,
+            KIND_FORUM_COMMENT,
+            45010,
+            KIND_NIP29_PUT_USER,
+        ] {
+            assert_eq!(
+                ChannelWrite::for_own_target_kind(kind),
+                ChannelWrite::Post,
+                "{kind}"
+            );
+            assert!(!role_may_post(
+                writer,
+                ChannelWrite::for_own_target_kind(kind)
+            ));
+        }
     }
 
     /// Every other role keeps what it had: a guest never writes, and a member,

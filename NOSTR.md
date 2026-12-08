@@ -138,8 +138,10 @@ an open channel with `join_role = member` and `admin_adds` off. A refused write 
 `writer` is a write-only role for an integration that posts into a private
 channel: a leaked key can add messages, but cannot read the channel. A writer
 is a channel member who can post chat messages (kinds 9 and 40002), reply in
-threads, react (kind:7), edit its own messages (kind:40003) and delete its own
-events (kind:5 or 9005), and who can leave. It cannot read: nothing in a
+threads, react (kind:7), edit its own chat messages (kind:40003) and delete its
+own chat messages and reactions (kind:5 or 9005), and who can leave. What it
+wrote before it became a writer follows the same rule: it cannot edit or delete
+its forum posts or artifacts. It cannot read: nothing in a
 private channel is returned to it by REQ, `/query`, `/count`, search, thread
 windows, git, huddles or the membership snapshot, no channel content is pushed
 to it, and no live channel event is delivered to it. Membership notices about its own

@@ -5466,6 +5466,26 @@ async fn test_nip29_writer_role_wire_private_channel() {
     live.collect_until_eose(&sid, Duration::from_secs(5))
         .await
         .expect("live EOSE");
+    // What it writes as a member, to edit and delete once it is a writer.
+    let ok = live
+        .send_text_message(&demoted, &channel_id, "chat before demotion", 9)
+        .await
+        .expect("member chat");
+    assert!(ok.accepted, "member chat: {}", ok.message);
+    let old_chat_id = ok.event_id;
+    let mut old_forum_ids = Vec::new();
+    for content in ["forum to edit", "forum to delete"] {
+        let forum_post = EventBuilder::new(Kind::Custom(45001), content)
+            .tags([Tag::parse(["h", &channel_id]).unwrap()])
+            .sign_with_keys(&demoted)
+            .unwrap();
+        let ok = live
+            .send_event(forum_post)
+            .await
+            .expect("member forum post");
+        assert!(ok.accepted, "member forum post: {}", ok.message);
+        old_forum_ids.push(ok.event_id);
+    }
     let (accepted, msg) = add_member_with_role_ws(
         &mut owner_client,
         &channel_id,
@@ -5499,6 +5519,50 @@ async fn test_nip29_writer_role_wire_private_channel() {
         .await
         .expect("demoted post");
     assert!(ok.accepted, "a demoted member still posts: {}", ok.message);
+
+    // A demoted author keeps the writer rule for what it wrote before: it may
+    // edit its chat message, but not edit or delete its forum posts.
+    let edit = |target: &str, content: &str| {
+        EventBuilder::new(Kind::Custom(40003), content)
+            .tags([
+                Tag::parse(["e", target]).unwrap(),
+                Tag::parse(["h", &channel_id]).unwrap(),
+            ])
+            .sign_with_keys(&demoted)
+            .unwrap()
+    };
+    let ok = live
+        .send_event(edit(&old_chat_id, "chat edited as a writer"))
+        .await
+        .expect("writer edits old chat");
+    assert!(ok.accepted, "a writer edits its own chat: {}", ok.message);
+    let ok = live
+        .send_event(edit(&old_forum_ids[0], "forum edited as a writer"))
+        .await
+        .expect("writer edits old forum post");
+    assert!(
+        !ok.accepted,
+        "a writer must not edit its forum post: {}",
+        ok.message
+    );
+    for kind in [5u16, 9005] {
+        let delete = EventBuilder::new(Kind::Custom(kind), "")
+            .tags([
+                Tag::parse(["e", &old_forum_ids[1]]).unwrap(),
+                Tag::parse(["h", &channel_id]).unwrap(),
+            ])
+            .sign_with_keys(&demoted)
+            .unwrap();
+        let ok = live
+            .send_event(delete)
+            .await
+            .expect("writer deletes forum post");
+        assert!(
+            !ok.accepted,
+            "a writer must not delete its forum post with kind {kind}: {}",
+            ok.message
+        );
+    }
     live.disconnect().await.ok();
 
     // A writer can always leave, and then holds no role.

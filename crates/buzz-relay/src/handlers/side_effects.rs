@@ -483,10 +483,11 @@ pub(crate) async fn authorized_standard_deletion_target(
     Ok(authorized.then_some(target))
 }
 
-/// Whether `actor` may delete `author`'s event in `channel_id` with kind 9005:
-/// the author while still a member or the channel is open (a removed member
-/// of a private channel loses this), a channel owner/admin, or the owning
-/// human of the author agent, even when that human is not a channel member.
+/// Whether `actor` may delete `author`'s event of `target_kind` in
+/// `channel_id` with kind 9005: the author while still a member or the channel
+/// is open (a removed member of a private channel loses this), a channel
+/// owner/admin, or the owning human of the author agent, even when that human
+/// is not a channel member.
 async fn may_delete_channel_event(
     tenant: &TenantContext,
     state: &Arc<AppState>,
@@ -494,10 +495,12 @@ async fn may_delete_channel_event(
     channel_id: Uuid,
     author: &[u8],
     actor: &[u8],
+    target_kind: u32,
 ) -> anyhow::Result<bool> {
     // An author deleting their own event re-passes the channel write gate, so a
     // removed private-channel member cannot mutate old messages after access is
-    // revoked, and a guest cannot delete either.
+    // revoked, a guest cannot delete either, and a writer may delete only its
+    // chat events.
     if author_delete_can_use_self_delete_path(author, actor, event)
         && super::ingest::check_channel_membership(
             tenant.community(),
@@ -505,7 +508,7 @@ async fn may_delete_channel_event(
             channel_id,
             actor,
             None,
-            super::ingest::ChannelWrite::Chat,
+            super::ingest::ChannelWrite::for_own_target_kind(target_kind),
         )
         .await
         .is_ok()
@@ -538,7 +541,13 @@ pub async fn validate_standard_deletion_event(
     let target_ids = extract_target_event_ids(event);
 
     if !has_e_tag(event) {
-        // a-tag deletion: verify author owns the addressable event
+        // a-tag deletion: verify author owns the addressable event. Unlike the
+        // `e` path below, this does not re-gate the channel by the target's
+        // kind: no channel-scoped addressable kind is author-deletable here
+        // today (workflow defs have their own path; the pins list is
+        // relay-signed). A new channel-scoped addressable kind needs the same
+        // `ChannelWrite::for_own_target_kind` gate, or a writer could delete
+        // one it wrote as a member.
         let a_tag = event
             .tags
             .iter()
@@ -583,6 +592,29 @@ pub async fn validate_standard_deletion_event(
             anyhow::bail!(
                 "artifacts cannot be deleted with kind 5; use op=delete or kind 9005 redaction"
             );
+        }
+        // Ingest gated the channel as a chat write. A non-chat target needs the
+        // authority to post it again, so a writer cannot delete a forum post
+        // it wrote as a member.
+        let write =
+            super::ingest::ChannelWrite::for_own_target_kind(event_kind_u32(&target_event.event));
+        if let (super::ingest::ChannelWrite::Post, Some(channel_id)) =
+            (write, target_event.channel_id)
+        {
+            match super::ingest::check_channel_membership(
+                tenant.community(),
+                state,
+                channel_id,
+                &actor_bytes,
+                None,
+                write,
+            )
+            .await
+            {
+                Ok(()) => {}
+                Err(super::ingest::IngestError::Internal(msg)) => anyhow::bail!(msg),
+                Err(_) => anyhow::bail!(DELETION_TARGET_DENIED),
+            }
         }
         // A deletion of a private deletion would be stored publicly and reveal
         // the private one's id and timing; NIP-09 gives it no effect anyway.
@@ -1083,6 +1115,7 @@ pub async fn validate_admin_event(
                     channel_id,
                     &author,
                     &actor_bytes,
+                    event_kind_u32(&target_event.event),
                 )
                 .await?
             {
