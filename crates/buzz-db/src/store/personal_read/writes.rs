@@ -562,3 +562,177 @@ impl Db {
         Ok(outcome)
     }
 }
+
+#[cfg(test)]
+mod lock_probe_postgres_tests {
+    //! Probe for the #10050 review: an intent's open transaction locks no
+    //! shared conversation row. A port of main's
+    //! personal_read_intent_does_not_lock_shared_conversation_rows.
+    use super::*;
+    use crate::channel::{ChannelType, ChannelVisibility};
+    use nostr::{EventBuilder, Keys, Kind};
+    use sqlx::PgPool;
+
+    async fn held_intent(make: impl Fn(Uuid, &nostr::Event) -> ReadIntent) {
+        let pool = PgPool::connect(&crate::test_support::database_url())
+            .await
+            .expect("connect");
+        let db = Db::from_pool(pool.clone());
+        let community = db
+            .ensure_configured_community(
+                crate::Scope::Fleet,
+                &format!("lockprobe-{}.local", Uuid::new_v4()),
+            )
+            .await
+            .expect("community")
+            .id;
+        let me = Keys::generate();
+        let other = Keys::generate();
+        let channel = db
+            .create_channel(
+                crate::Scope::Home(community),
+                &format!("lockprobe-{}", Uuid::new_v4().simple()),
+                ChannelType::Stream,
+                ChannelVisibility::Private,
+                None,
+                &other.public_key().to_bytes(),
+                None,
+            )
+            .await
+            .expect("channel")
+            .id;
+        for member in [&me, &other] {
+            sqlx::query(
+                "INSERT INTO channel_members (community_id, channel_id, pubkey) \
+                 VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
+            )
+            .bind(community.as_uuid())
+            .bind(channel)
+            .bind(member.public_key().to_bytes().as_slice())
+            .execute(&pool)
+            .await
+            .expect("join");
+        }
+        sqlx::query("UPDATE channels SET ttl_seconds=86400 WHERE community_id=$1 AND id=$2")
+            .bind(community.as_uuid())
+            .bind(channel)
+            .execute(&pool)
+            .await
+            .expect("ttl");
+        let message = EventBuilder::new(Kind::Custom(9), "anchor")
+            .sign_with_keys(&other)
+            .expect("sign");
+        db.insert_event(crate::Scope::Channel(community, channel), &message)
+            .await
+            .expect("store anchor");
+
+        let mut held = crate::begin_community_write_transaction(
+            &pool,
+            community,
+            observability::WriterOperation::EventWrite,
+        )
+        .await
+        .expect("begin");
+        deadlines(held.conn()).await.expect("deadlines");
+        let actor = me.public_key().to_bytes();
+        let (seq, carry_open) = lock_account(&mut held, community, &actor)
+            .await
+            .expect("lock account");
+        let account = Account {
+            community,
+            actor: &actor,
+            seq,
+            carry_open,
+        };
+        let intent = make(channel, &message);
+        let ops = operands(&intent).expect("operands");
+        assert_eq!(
+            apply(&mut held, account, &intent, &ops)
+                .await
+                .expect("apply"),
+            IntentOutcome::Applied
+        );
+        // Ingest in the channel, TTL refresh included, while the intent is open.
+        let incoming = EventBuilder::new(Kind::Custom(9), "concurrent ingest")
+            .sign_with_keys(&Keys::generate())
+            .expect("sign");
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            db.insert_event(crate::Scope::Channel(community, channel), &incoming),
+        )
+        .await
+        .expect("ingest waited on the open intent")
+        .expect("ingest");
+        let mut legacy = pool.begin().await.expect("begin legacy");
+        sqlx::query("SET LOCAL lock_timeout='100ms'")
+            .execute(&mut *legacy)
+            .await
+            .expect("lock timeout");
+        sqlx::query(
+            "UPDATE channels SET ttl_deadline=clock_timestamp()+interval '1 day' \
+             WHERE community_id=$1 AND id=$2",
+        )
+        .bind(community.as_uuid())
+        .bind(channel)
+        .execute(&mut *legacy)
+        .await
+        .expect("channel row free");
+        sqlx::query(
+            "UPDATE events SET deleted_at=clock_timestamp() WHERE community_id=$1 AND id=$2",
+        )
+        .bind(community.as_uuid())
+        .bind(message.id.as_bytes().as_slice())
+        .execute(&mut *legacy)
+        .await
+        .expect("event row free");
+        sqlx::query(
+            "UPDATE channel_members SET removed_at=clock_timestamp() \
+             WHERE community_id=$1 AND channel_id=$2 AND pubkey=$3",
+        )
+        .bind(community.as_uuid())
+        .bind(channel)
+        .bind(me.public_key().to_bytes().as_slice())
+        .execute(&mut *legacy)
+        .await
+        .expect("membership row free");
+        legacy.rollback().await.expect("rollback legacy");
+        held.rollback().await.expect("rollback held");
+    }
+
+    fn target(channel: Uuid) -> ReadTarget {
+        ReadTarget {
+            channel_id: channel,
+            root_id: None,
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn probe_held_mark_through_locks_no_shared_row() {
+        held_intent(|c, m| ReadIntent::MarkThrough {
+            target: target(c),
+            message_id: m.id.to_hex(),
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn probe_held_mark_unread_from_here_locks_no_shared_row() {
+        held_intent(|c, m| ReadIntent::MarkUnread {
+            target: target(c),
+            message_id: Some(m.id.to_hex()),
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn probe_held_mark_read_locks_no_shared_row() {
+        held_intent(|c, m| ReadIntent::MarkRead {
+            target: target(c),
+            message_id: m.id.to_hex(),
+        })
+        .await;
+    }
+}
