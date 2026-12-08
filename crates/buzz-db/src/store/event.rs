@@ -753,7 +753,7 @@ fn build_query_events_sql(
              FROM events e \
              INNER JOIN event_mentions m ON ",
         );
-        push_mention_join(&mut b, q, p_hex, range);
+        push_mention_join(&mut b, q, p_hex);
         b
     } else {
         // scope-lint: manual: binds community_id on events; the per-channel lateral reads only unnest
@@ -785,7 +785,21 @@ fn build_query_events_sql(
     } else {
         push_channel_scope(&mut qb, col_prefix, q);
     }
-    if let Some(bound) = range.predicate(&format!("{col_prefix}created_at")) {
+    // A `#p` read binds its time bounds on the mention row only, and repeats
+    // the recent pass's literal range on `e` (see `push_mention_join`).
+    let (created, id) = if q.p_tag_hex.is_some() {
+        ("m.event_created_at", "m.event_id")
+    } else {
+        ("created_at", "id")
+    };
+    push_time_bounds(&mut qb, created, id, q);
+    if let Some(bound) = range.predicate(created) {
+        qb.push(bound);
+    }
+    if let Some(bound) = range
+        .predicate("e.created_at")
+        .filter(|_| q.p_tag_hex.is_some())
+    {
         qb.push(bound);
     }
 
@@ -813,8 +827,9 @@ fn build_query_events_sql(
 
 // scope-lint: manual: pushes tests on the caller's events row; the artifact_heads subquery joins on community_id
 /// AND every [`EventQuery`] predicate except the community, the `deleted_at`
-/// test, the channel scope (`push_channel_scope`) and the `#p` join, on
-/// columns qualified by `col_prefix` (`""` or `"e."`).
+/// test, the channel scope (`push_channel_scope`), the time bounds
+/// (`push_time_bounds`) and the `#p` join, on columns qualified by
+/// `col_prefix` (`""` or `"e."`).
 fn push_event_filters(qb: &mut QueryBuilder<sqlx::Postgres>, col_prefix: &str, q: &EventQuery) {
     // Generic reads return only current artifact revisions, including delete
     // tombstones; explicit revision IDs also read earlier revisions.
@@ -899,32 +914,6 @@ fn push_event_filters(qb: &mut QueryBuilder<sqlx::Postgres>, col_prefix: &str, q
     }
 
     push_tag_value_filters(qb, col_prefix, &q.tag_values);
-
-    if let Some(s) = q.since {
-        qb.push(format!(" AND {col_prefix}created_at >= "))
-            .push_bind(s);
-    }
-    if let Some(u) = q.until {
-        if let Some(ref bid) = q.before_id {
-            // Composite keyset cursor for stable pagination.
-            // With ORDER BY created_at DESC, id ASC, "next page" means:
-            //   created_at < cursor_ts OR (created_at = cursor_ts AND id > cursor_id)
-            // The redundant upper bound gives PostgreSQL an index range start
-            // instead of filtering every newer row at a deep cursor.
-            qb.push(format!(" AND {col_prefix}created_at <= "))
-                .push_bind(u);
-            qb.push(format!(" AND ({col_prefix}created_at < "));
-            qb.push_bind(u);
-            qb.push(format!(" OR ({col_prefix}created_at = "));
-            qb.push_bind(u);
-            qb.push(format!(" AND {col_prefix}id > "));
-            qb.push_bind(bid.clone());
-            qb.push("))");
-        } else {
-            qb.push(format!(" AND {col_prefix}created_at <= "))
-                .push_bind(u);
-        }
-    }
 
     push_d_tag_filter(qb, col_prefix, q);
 
@@ -1122,24 +1111,55 @@ fn per_channel_scope(q: &EventQuery) -> Option<&[Uuid]> {
     eligible.then_some(ids)
 }
 
+// scope-lint: manual: pushes time tests on the caller's row; the caller binds community_id
+/// AND `q`'s `since` and `until`, and its `(until, before_id)` keyset cursor,
+/// on the `created` and `id` columns.
+fn push_time_bounds(
+    qb: &mut QueryBuilder<sqlx::Postgres>,
+    created: &str,
+    id: &str,
+    q: &EventQuery,
+) {
+    if let Some(s) = q.since {
+        qb.push(format!(" AND {created} >= ")).push_bind(s);
+    }
+    if let Some(u) = q.until {
+        qb.push(format!(" AND {created} <= ")).push_bind(u);
+        if let Some(ref bid) = q.before_id {
+            // Composite keyset cursor for stable pagination.
+            // With ORDER BY created_at DESC, id ASC, "next page" means:
+            //   created_at < cursor_ts OR (created_at = cursor_ts AND id > cursor_id)
+            // The redundant upper bound above gives PostgreSQL an index range
+            // start instead of filtering every newer row at a deep cursor.
+            qb.push(format!(" AND ({created} < "));
+            qb.push_bind(u);
+            qb.push(format!(" OR ({created} = "));
+            qb.push_bind(u);
+            qb.push(format!(" AND {id} > "));
+            qb.push_bind(bid.clone());
+            qb.push("))");
+        }
+    }
+}
+
 // scope-lint: manual: pushes e.community_id = and m.community_id = the bound community
 /// `#p` reads join `event_mentions` by the full event key, including
 /// `created_at`: mention rows copy the event's `created_at` at insert, so the
 /// equality is exact and turns each joined row into one primary-key probe on
 /// the right partition instead of a channel-index range scan.
 ///
-/// `since`/`until` are repeated on the mention side so the outer scan of
+/// The caller binds `since`, `until` and the keyset cursor on the mention row
+/// only (`m.event_created_at`, `m.event_id`), so the outer scan of
 /// `idx_event_mentions_pubkey_created` is a range, not every mention of the
-/// pubkey ever. Without them a busy agent reconnecting with an old `since`
-/// produced (all of its mentions) × (channel rows since `since`) work; on
-/// bb-public one such REQ ran for over 45 minutes. `until` is a superset bound
-/// for the keyset cursor, whose exact `(created_at, id)` test stays on `e`.
-fn push_mention_join(
-    b: &mut QueryBuilder<sqlx::Postgres>,
-    q: &EventQuery,
-    p_hex: &str,
-    range: Range,
-) {
+/// pubkey ever. Without a mention-side bound a busy agent reconnecting with
+/// an old `since` produced (all of its mentions) × (channel rows since
+/// `since`) work; one such REQ ran for over 45 minutes. The join copies the
+/// bounds to `e`. Binding them on `e.created_at` as well let the planner
+/// range-scan the community's events in a short window once per mention row,
+/// even for a poll that matched nothing, instead of probing each row by its
+/// key. The recent pass's literal range (whole months) stays on both sides:
+/// on `e` it prunes `events` partitions at plan time.
+fn push_mention_join(b: &mut QueryBuilder<sqlx::Postgres>, q: &EventQuery, p_hex: &str) {
     b.push(
         "e.community_id = m.community_id AND e.id = m.event_id \
          AND e.created_at = m.event_created_at \
@@ -1150,15 +1170,6 @@ fn push_mention_join(
     b.push_bind(q.community_id.as_uuid());
     b.push(" AND e.deleted_at IS NULL AND m.pubkey_hex = ");
     b.push_bind(p_hex.to_ascii_lowercase());
-    if let Some(s) = q.since {
-        b.push(" AND m.event_created_at >= ").push_bind(s);
-    }
-    if let Some(bound) = range.predicate("m.event_created_at") {
-        b.push(bound);
-    }
-    if let Some(u) = q.until {
-        b.push(" AND m.event_created_at <= ").push_bind(u);
-    }
     // Every mention insert copies the event's kind, so repeating the `kinds`
     // filter on `m` drops no rows and lets the planner range-scan
     // `idx_event_mentions_pubkey_kind_created`.
@@ -1679,7 +1690,7 @@ fn count_events_sql(q: &EventQuery) -> QueryBuilder<sqlx::Postgres> {
             "SELECT COUNT(*) as cnt FROM events e \
              INNER JOIN event_mentions m ON ",
         );
-        push_mention_join(&mut b, q, p_hex, Range::All);
+        push_mention_join(&mut b, q, p_hex);
         b
     } else {
         // scope-lint: manual: counts events WHERE community_id = the bound community
@@ -1768,13 +1779,17 @@ fn count_events_sql(q: &EventQuery) -> QueryBuilder<sqlx::Postgres> {
 
     push_tag_value_filters(&mut qb, col_prefix, &q.tag_values);
 
+    // A `#p` count bounds time on the mention row only (see `push_mention_join`).
+    let created = if q.p_tag_hex.is_some() {
+        "m.event_created_at"
+    } else {
+        "created_at"
+    };
     if let Some(s) = q.since {
-        qb.push(format!(" AND {col_prefix}created_at >= "))
-            .push_bind(s);
+        qb.push(format!(" AND {created} >= ")).push_bind(s);
     }
     if let Some(u) = q.until {
-        qb.push(format!(" AND {col_prefix}created_at <= "))
-            .push_bind(u);
+        qb.push(format!(" AND {created} <= ")).push_bind(u);
     }
 
     push_d_tag_filter(&mut qb, col_prefix, q);
@@ -3437,8 +3452,9 @@ mod e_tag_filter_shape_tests {
 
     /// Each pass bounds `created_at` with literals so Postgres prunes
     /// partitions while planning: the recent pass on both sides, the older
-    /// pass below the floor. A `#p` read bounds the mention side too. An
-    /// unsplit read and the COUNT carry no bound.
+    /// pass below the floor. A `#p` read bounds both sides, so `events`
+    /// partitions are pruned at plan time too. An unsplit read and the COUNT
+    /// carry no bound.
     #[test]
     fn split_passes_bound_created_at_with_a_literal() {
         let at = |m| chrono::TimeZone::with_ymd_and_hms(&Utc, 2026, m, 1, 0, 0, 0).unwrap();
@@ -3486,6 +3502,7 @@ mod e_tag_filter_shape_tests {
                     assert!(mention.contains(&bound), "{mention}");
                 }
             }
+            assert_no_bound_events_time(&mention);
         }
         let count = count_events_sql(&q).sql().as_str().to_owned();
         assert!(!count.contains("::timestamptz"), "{count}");
@@ -3525,9 +3542,27 @@ mod e_tag_filter_shape_tests {
         }
     }
 
-    /// `#p` reads bound the mention side (bb-public runaway REQ): the join
-    /// carries the event's `created_at`, and `since`/`until` also bound
-    /// `m.event_created_at`, for both the page SELECT and the COUNT.
+    /// A `#p` read's SQL compares `e.created_at` to the mention key and to
+    /// the recent pass's literals, never to a bind. A `since`, `until` or
+    /// cursor bind on it as well lets the planner range-scan the community's
+    /// events in a short window once per mention row, instead of probing each
+    /// joined row by its key.
+    fn assert_no_bound_events_time(sql: &str) {
+        assert!(
+            sql.contains("AND e.created_at = m.event_created_at"),
+            "{sql}"
+        );
+        for op in [">=", "<=", "<", ">", "="] {
+            let test = format!("e.created_at {op} $");
+            assert!(!sql.contains(&test), "{test}: {sql}");
+        }
+        assert!(!sql.contains("(e.created_at"), "{sql}");
+    }
+
+    /// `#p` reads bind time bounds on the mention side only (runaway REQ):
+    /// the join carries the event's `created_at`, and `since`, `until` and
+    /// the keyset cursor bound `m.event_created_at`/`m.event_id`, for both
+    /// the page SELECT and the COUNT. No bind bounds `e.created_at`.
     #[test]
     fn p_tag_query_bounds_mention_side_by_time() {
         let mut q = EventQuery::for_community(CommunityId::from_uuid(uuid::Uuid::nil()));
@@ -3535,6 +3570,7 @@ mod e_tag_filter_shape_tests {
         q.channel_id = Some(uuid::Uuid::nil());
         q.since = Some(Utc::now());
         q.until = Some(Utc::now());
+        q.before_id = Some(vec![7; 32]);
         q.kinds = Some(vec![9]);
         let select = build_query_events_sql(&q, Range::All, page_limit(&q))
             .sql()
@@ -3555,9 +3591,20 @@ mod e_tag_filter_shape_tests {
                 "{label}: {sql}"
             );
             assert!(sql.contains("AND m.event_kind IN ($"), "{label}: {sql}");
+            assert_no_bound_events_time(&sql);
         }
+        let select = build_query_events_sql(&q, Range::All, page_limit(&q))
+            .sql()
+            .as_str()
+            .to_owned();
+        assert!(
+            select.contains(" OR (m.event_created_at = $")
+                && select.contains(" AND m.event_id > $"),
+            "{select}"
+        );
 
         q.since = None;
+        q.before_id = None;
         q.until = None;
         q.kinds = None;
         let unbounded = build_query_events_sql(&q, Range::All, page_limit(&q))
@@ -5417,10 +5464,10 @@ mod postgres_tests {
     ///
     /// Every bound sits exactly on a mentioned row's second, so an
     /// off-by-one on the mention side (`>=`→`>` or `<=`→`<` in
-    /// `push_mention_join`) drops a row and fails an assertion. The cursor
+    /// `push_time_bounds`) drops a row and fails an assertion. The cursor
     /// page includes a second mentioned event in the cursor's own second
-    /// whose id sorts after the cursor id: `until` must be an inclusive
-    /// superset bound on `m`, leaving the exact cursor test to `e`.
+    /// whose id sorts after the cursor id, so the `(created_at, id)` cursor
+    /// on `m` must keep the same tiebreak as on `e`.
     #[tokio::test]
     #[ignore = "requires Postgres"]
     async fn p_tag_read_with_mention_bounds_keeps_results() {
