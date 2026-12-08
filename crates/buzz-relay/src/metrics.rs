@@ -179,8 +179,10 @@ const SEARCH_OVERLAP_BUCKETS: [f64; 11] = [0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.
 /// Integer-count buckets for fan-out recipient histograms.
 const FANOUT_BUCKETS: [f64; 9] = [0.0, 1.0, 5.0, 10.0, 25.0, 50.0, 100.0, 500.0, 1000.0];
 
-fn configured_prometheus_builder(gauge_idle_timeout_secs: u64) -> PrometheusBuilder {
-    PrometheusBuilder::new()
+fn configured_prometheus_builder(
+    gauge_idle_timeout_secs: u64,
+) -> Result<PrometheusBuilder, BuildError> {
+    let builder = PrometheusBuilder::new()
         // Remove gauge series that the relay intentionally stops emitting.
         .idle_timeout(
             MetricKindMask::GAUGE,
@@ -190,115 +192,93 @@ fn configured_prometheus_builder(gauge_idle_timeout_secs: u64) -> PrometheusBuil
         .set_buckets_for_metric(
             Matcher::Full("http_request_latency_ms".to_owned()),
             &LATENCY_BUCKETS_MS,
-        )
-        .expect("valid ms bucket boundaries")
+        )?
         .set_buckets_for_metric(
             Matcher::Full("buzz_search_duration_seconds".to_owned()),
             &SEARCH_DURATION_BUCKETS_S,
-        )
-        .expect("valid search duration bucket boundaries")
+        )?
         .set_buckets_for_metric(
             Matcher::Full("buzz_search_shadow_overlap_ratio".to_owned()),
             &SEARCH_OVERLAP_BUCKETS,
-        )
-        .expect("valid search overlap bucket boundaries")
+        )?
         .set_buckets_for_metric(
             Matcher::Full("buzz_git_hydrate_seconds".to_owned()),
             &GIT_DURATION_BUCKETS_S,
-        )
-        .expect("valid git hydration duration bucket boundaries")
+        )?
         .set_buckets_for_metric(
             Matcher::Full("buzz_git_upload_pack_stream_seconds".to_owned()),
             &GIT_DURATION_BUCKETS_S,
-        )
-        .expect("valid git stream duration bucket boundaries")
+        )?
         .set_buckets_for_metric(
             Matcher::Full("buzz_git_pack_cache_populate_seconds".to_owned()),
             &GIT_DURATION_BUCKETS_S,
-        )
-        .expect("valid git cache population duration bucket boundaries")
+        )?
         .set_buckets_for_metric(
             Matcher::Full("buzz_git_pack_cache_population_wait_seconds".to_owned()),
             &GIT_DURATION_BUCKETS_S,
-        )
-        .expect("valid git cache population wait bucket boundaries")
+        )?
         .set_buckets_for_metric(
             Matcher::Full("buzz_git_pack_compaction_seconds".to_owned()),
             &GIT_DURATION_BUCKETS_S,
-        )
-        .expect("valid git compaction duration bucket boundaries")
+        )?
         .set_buckets_for_metric(
             Matcher::Full("buzz_readiness_check_duration_seconds".to_owned()),
             &READINESS_DURATION_BUCKETS_S,
-        )
-        .expect("valid readiness duration bucket boundaries")
+        )?
         .set_buckets_for_metric(
             Matcher::Full("buzz_redis_ping_seconds".to_owned()),
             &READINESS_DURATION_BUCKETS_S,
-        )
-        .expect("valid Redis PING duration bucket boundaries")
+        )?
         .set_buckets_for_metric(
             Matcher::Full("buzz_db_pool_acquire_duration_seconds".to_owned()),
             &DB_POOL_ACQUIRE_DURATION_BUCKETS_S,
-        )
-        .expect("valid DB pool acquisition duration bucket boundaries")
+        )?
         .set_buckets_for_metric(
             Matcher::Full("buzz_db_connection_step_duration_seconds".to_owned()),
             &DB_CONNECTION_STEP_DURATION_BUCKETS_S,
-        )
-        .expect("valid DB connection-step duration bucket boundaries")
+        )?
         .set_buckets_for_metric(
             Matcher::Full("buzz_git_hydrate_bytes".to_owned()),
             &GIT_BYTES_BUCKETS,
-        )
-        .expect("valid git hydration byte bucket boundaries")
+        )?
         .set_buckets_for_metric(
             Matcher::Full("buzz_git_upload_pack_stream_bytes".to_owned()),
             &GIT_BYTES_BUCKETS,
-        )
-        .expect("valid git stream byte bucket boundaries")
+        )?
         .set_buckets_for_metric(
             Matcher::Full("buzz_git_pack_compaction_bytes".to_owned()),
             &GIT_BYTES_BUCKETS,
-        )
-        .expect("valid git compaction byte bucket boundaries")
+        )?
         .set_buckets_for_metric(
             Matcher::Full("buzz_git_hydrate_packs".to_owned()),
             &GIT_PACK_BUCKETS,
-        )
-        .expect("valid git pack-count bucket boundaries")
+        )?
         .set_buckets_for_metric(
             Matcher::Full("buzz_git_pack_compaction_packs_before".to_owned()),
             &GIT_PACK_BUCKETS,
-        )
-        .expect("valid git compaction input pack-count bucket boundaries")
+        )?
         .set_buckets_for_metric(
             Matcher::Full("buzz_git_pack_compaction_packs_after".to_owned()),
             &GIT_PACK_BUCKETS,
-        )
-        .expect("valid git compaction output pack-count bucket boundaries")
+        )?
         .set_buckets_for_metric(
             Matcher::Full(buzz_relay_mesh::telemetry::DIAL_DURATION_SECONDS.to_owned()),
             &MESH_DURATION_BUCKETS_S,
-        )
-        .expect("valid mesh dial bucket boundaries")
+        )?
         .set_buckets_for_metric(
             Matcher::Full(buzz_relay_mesh::telemetry::RECONCILE_PASS_SECONDS.to_owned()),
             &MESH_DURATION_BUCKETS_S,
-        )
-        .expect("valid mesh reconcile pass bucket boundaries")
+        )?
         .set_buckets_for_metric(
             Matcher::Full("buzz_db_operation_duration_seconds".to_owned()),
             &DB_OPERATION_DURATION_BUCKETS_S,
-        )
-        .expect("valid datastore operation duration bucket boundaries")
-        .set_buckets_for_metric(Matcher::Suffix("_seconds".to_owned()), &DURATION_BUCKETS_S)
-        .expect("valid seconds bucket boundaries")
+        )?
+        .set_buckets_for_metric(Matcher::Suffix("_seconds".to_owned()), &DURATION_BUCKETS_S)?
         .set_buckets_for_metric(
             Matcher::Full("buzz_fanout_recipients".to_owned()),
             &FANOUT_BUCKETS,
-        )
-        .expect("valid fanout bucket boundaries")
+        )?;
+    Ok(builder)
 }
 
 /// A bounded class of metrics installation failure.
@@ -345,6 +325,7 @@ impl MetricsInstallError {
 /// coverage is authoritative for exporter availability.
 pub fn try_install(port: u16, gauge_idle_timeout_secs: u64) -> Result<(), MetricsInstallError> {
     let (recorder, exporter) = configured_prometheus_builder(gauge_idle_timeout_secs)
+        .map_err(MetricsInstallError::Build)?
         .with_http_listener(([0, 0, 0, 0], port))
         .build()
         .map_err(MetricsInstallError::Build)?;
@@ -867,7 +848,9 @@ pub(crate) fn readiness_test_recorder_with_idle_timeout(
     metrics_exporter_prometheus::PrometheusRecorder,
     metrics_exporter_prometheus::PrometheusHandle,
 ) {
-    let recorder = configured_prometheus_builder(gauge_idle_timeout_secs).build_recorder();
+    let recorder = configured_prometheus_builder(gauge_idle_timeout_secs)
+        .expect("valid test metrics buckets")
+        .build_recorder();
     let handle = recorder.handle();
     (recorder, handle)
 }
@@ -1841,7 +1824,9 @@ mod tests {
     async fn recorder_conflict_is_typed_in_an_isolated_process() {
         const CHILD_ENV: &str = "BUZZ_TEST_METRICS_RECORDER_CONFLICT";
         if std::env::var_os(CHILD_ENV).is_some() {
-            let recorder = configured_prometheus_builder(300).build_recorder();
+            let recorder = configured_prometheus_builder(300)
+                .expect("valid test metrics buckets")
+                .build_recorder();
             metrics::set_global_recorder(recorder).expect("install first recorder");
             let error = try_install(0, 300).expect_err("second recorder must fail");
             assert_eq!(error.failure(), MetricsInstallFailure::RecorderConflict);
