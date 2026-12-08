@@ -341,7 +341,8 @@ documented as unsupported:
 - Imported history and history from before the upgrade have no receipts, so
   their committers are not excluded from review
   ([Receipts](#receipts)). A push that creates a ref and whose commit walk
-  passes `MAX_BROUGHT` is refused with 422 before the land. A push that only
+  passes `MAX_BROUGHT` is refused before the land; git reports each ref as
+  rejected with a reason naming the limit. A push that only
   updates existing refs and passes it attributes every earlier introducer of
   the repository.
 - Code-owner and reviewer-group requirements have no input yet. The adapter
