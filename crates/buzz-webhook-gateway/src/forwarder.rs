@@ -16,6 +16,8 @@
 //!                                found   → state accepted
 //!                                missing → Restamp: due now, re-signed fresh
 //!        ▼
+//!   event over MAX_FRAME_BYTES ── state failed, never sent
+//!        ▼
 //!   RelayClient::submit ──▶ Accepted  → state accepted
 //!                       ──▶ Rejected  → state failed
 //!                       ──▶ Retry     → next_attempt_at = backoff(attempts),
@@ -37,7 +39,7 @@ use crate::signer::{Identity, MessageSigner, SignerError};
 use crate::store::{ClaimedMessage, ForwardOutcome, Store, StoreError};
 use crate::worker::{budget_spent, poll_forever, CLAIM_LEASE};
 use chrono::{DateTime, Duration, Utc};
-use nostr::Url;
+use nostr::{JsonUtil, Url};
 use std::sync::Arc;
 use tokio::task::JoinSet;
 
@@ -54,6 +56,16 @@ const BACKOFF: [Duration; 6] = [
 /// `created_at` is more than 15 minutes from its clock, duplicates included;
 /// the margin covers clock skew and the time from claim to send.
 pub const RESTAMP_AFTER: Duration = Duration::minutes(10);
+
+/// The largest signed event sent, measured as the WebSocket message that
+/// carries it: the relay's default limit on one message. A relay closes the
+/// connection on a larger one, which would be retried as a transport failure.
+pub const MAX_FRAME_BYTES: usize = 512 * 1024;
+
+/// The size of the WebSocket message `["EVENT",<event>]`.
+fn frame_bytes(event: &nostr::Event) -> usize {
+    r#"["EVENT",]"#.len() + event.as_json().len()
+}
 
 /// Delay before the next attempt after `attempts` tries so far.
 pub fn next_attempt(attempts: i32, now: DateTime<Utc>) -> DateTime<Utc> {
@@ -191,6 +203,10 @@ impl Sender {
                 Err(outcome) => return outcome,
             },
         };
+        if frame_bytes(&event) > MAX_FRAME_BYTES {
+            let error = format!("signed message exceeds {MAX_FRAME_BYTES} bytes");
+            return failed(None, error);
+        }
         let event_id = event.id.to_hex();
         let started = std::time::Instant::now();
         let result = self.client.submit(&events, &event, &author).await;
