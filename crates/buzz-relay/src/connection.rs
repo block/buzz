@@ -1420,15 +1420,17 @@ async fn handle_text_message(text: String, conn: Arc<ConnectionState>, state: Ar
         }
     };
 
+    use crate::metrics::ReadShape;
     let read = match &msg {
-        ClientMessage::Req { .. } => Some("req"),
-        ClientMessage::Count { .. } => Some("count"),
-        ClientMessage::ArtifactSync { .. } => Some("sync"),
+        ClientMessage::Req { filters, .. } => Some(("req", ReadShape::of_filters(filters))),
+        ClientMessage::Count { filters, .. } => Some(("count", ReadShape::of_filters(filters))),
+        ClientMessage::ArtifactSync { .. } => Some(("sync", ReadShape::Channel)),
         _ => None,
     };
-    if let Some(read) = read {
+    if let Some((kind, shape)) = read {
+        crate::metrics::record_ws_read(kind);
         let actor = crate::metrics::actor_type(state.conn_manager.admitted_agent(conn.conn_id));
-        crate::metrics::record_ws_read(read, actor);
+        crate::metrics::record_read("ws", actor, shape);
     }
 
     if let Err(reason) = enforce_ws_admission(&msg, &conn, &state).await {
@@ -3184,20 +3186,19 @@ pub(crate) mod tests {
         let scrape = handle.render();
         for kind in ["req", "count", "sync"] {
             assert!(
-                scrape.contains(&format!(
-                    "buzz_ws_reads_total{{type=\"{kind}\",actor_type=\"unknown\"}} 1\n"
-                )),
+                scrape.contains(&format!("buzz_ws_reads_total{{type=\"{kind}\"}} 1\n")),
                 "{scrape}"
             );
         }
     }
 
-    /// A read's `actor_type` is the socket's admission: `agent` with an
-    /// admitted owner, `human` without one, `unknown` before AUTH succeeds.
+    /// Each WebSocket read counts in `buzz_reads_total` by the socket's
+    /// admission (`agent` with an admitted owner, `human` without one,
+    /// `unknown` before AUTH) and by its filter shape, `#p` first.
     /// Mutations: drop the `admitted` check or the owner check in
-    /// `admitted_agent`, or pass a fixed label → RED.
+    /// `admitted_agent`, or drop the `record_read` call → RED.
     #[tokio::test(flavor = "current_thread")]
-    async fn ws_reads_are_counted_by_actor_type() {
+    async fn ws_reads_are_counted_by_actor_and_shape() {
         let (recorder, handle) = crate::metrics::readiness_test_recorder();
         let _recorder_guard = metrics::set_default_local_recorder(&recorder);
         let state = crate::state::tests::test_state().await;
@@ -3235,20 +3236,40 @@ pub(crate) mod tests {
             .set_admitted_owner(agent.conn_id, Keys::generate().public_key().to_bytes());
         state.conn_manager.mark_admitted(agent.conn_id);
 
-        let req = serde_json::json!(["REQ", "r", {"kinds": [1]}]).to_string();
-        for (conn, frames) in [(&pending, 1), (&human, 2), (&agent, 3)] {
-            for _ in 0..frames {
-                handle_text_message(req.clone(), Arc::clone(conn), Arc::clone(&state)).await;
+        let channel = uuid::Uuid::new_v4().to_string();
+        let mention = serde_json::json!(["REQ", "m", {"kinds": [9], "#h": [channel]}, {"kinds": [9], "#p": ["abababababababababababababababababababababababababababababababab"]}]);
+        let frames = [
+            (&pending, serde_json::json!(["REQ", "r", {"kinds": [1]}]), 1),
+            (
+                &human,
+                serde_json::json!(["REQ", "d", {"kinds": [39000], "#d": [channel]}]),
+                2,
+            ),
+            (&agent, mention, 3),
+            (
+                &agent,
+                serde_json::json!(["COUNT", "c", {"kinds": [7], "#e": ["abababababababababababababababababababababababababababababababab"]}]),
+                1,
+            ),
+        ];
+        for (conn, frame, n) in frames {
+            for _ in 0..n {
+                handle_text_message(frame.to_string(), Arc::clone(conn), Arc::clone(&state)).await;
             }
         }
 
         let scrape = handle.render();
-        for (actor, count) in [("unknown", 1), ("human", 2), ("agent", 3)] {
+        for (actor, shape, count) in [
+            ("unknown", "other", 1),
+            ("human", "dtag", 2),
+            ("agent", "mentions", 3),
+            ("agent", "etag_atag", 1),
+        ] {
             assert!(
                 scrape.contains(&format!(
-                    "buzz_ws_reads_total{{type=\"req\",actor_type=\"{actor}\"}} {count}\n"
+                    "buzz_reads_total{{transport=\"ws\",actor_type=\"{actor}\",shape=\"{shape}\"}} {count}\n"
                 )),
-                "{scrape}"
+                "{actor} {shape}: {scrape}"
             );
         }
     }

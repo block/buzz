@@ -1176,8 +1176,6 @@ struct AccessNote {
     pubkey: Option<PublicKey>,
     pubkey_verified: bool,
     decision: Option<AuthResult>,
-    /// Set on admission: whether the caller proved an agent owner.
-    agent: Option<bool>,
     summary: Option<FilterSummary>,
     detail: Detail,
 }
@@ -1254,16 +1252,6 @@ impl AccessSlot {
         if matches!(note.decision, None | Some(AuthResult::Success)) {
             note.decision = Some(result);
         }
-    }
-
-    /// Record whether the admitted caller proved an agent owner.
-    pub(crate) fn admitted_agent(&self, agent: bool) {
-        self.note().agent = Some(agent);
-    }
-
-    /// The caller's `actor_type` metric label, `unknown` until admission.
-    pub(crate) fn actor_type(&self) -> &'static str {
-        crate::metrics::actor_type(self.note().agent)
     }
 
     /// Pass `checked` through, finishing with `refusal`'s result when it is

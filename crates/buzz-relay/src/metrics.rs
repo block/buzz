@@ -620,12 +620,46 @@ pub(crate) fn initialize_auth_metric_series() {
 /// The `type` label of each WebSocket read counted by [`record_ws_read`].
 const WS_READ_TYPES: [&str; 3] = ["req", "count", "sync"];
 
+/// Register the WebSocket read counter.
+fn describe_ws_read_metrics() {
+    metrics::describe_counter!(
+        "buzz_ws_reads_total",
+        "WebSocket REQ (including NIP-AR sync) and COUNT frames received, by type, whatever the log level"
+    );
+    metrics::describe_counter!(
+        "buzz_reads_total",
+        "HTTP /query and /count reads and WebSocket REQ, COUNT and sync reads, by transport, actor_type (agent, human, unknown) and filter shape"
+    );
+    metrics::describe_histogram!(
+        "buzz_ws_read_seconds",
+        metrics::Unit::Seconds,
+        "WebSocket REQ, sync and COUNT reads from handler start to their end (REQ: EOSE queued; sync: initial set; COUNT: total sent), by type, outcome and reason, whatever the log level"
+    );
+}
+
+/// Export every WebSocket read series and every read-attribution series at zero.
+fn initialize_ws_read_metric_series() {
+    for kind in WS_READ_TYPES {
+        metrics::counter!("buzz_ws_reads_total", "type" => kind).increment(0);
+    }
+    for transport in READ_TRANSPORTS {
+        for actor in ACTOR_TYPES {
+            for shape in ReadShape::ALL {
+                record_reads(transport, actor, shape, 0);
+            }
+        }
+    }
+}
+
+/// The `transport` label of [`record_read`].
+const READ_TRANSPORTS: [&str; 2] = ["http", "ws"];
+
 /// Every `actor_type` label value: see [`actor_type`].
 const ACTOR_TYPES: [&str; 3] = ["agent", "human", "unknown"];
 
 /// The `actor_type` metric label for a caller. `agent`: admitted with an
 /// agent owner (a verified NIP-OA tag or NIP-FI agent token, or on a socket
-/// the stored owner). `human`: admitted without one. `unknown`: not
+/// the stored owner). `human`: admitted without one. `unknown`: not yet
 /// admitted. Metric-labeling only, never used for authorization.
 pub(crate) const fn actor_type(admitted_agent: Option<bool>) -> &'static str {
     match admitted_agent {
@@ -635,36 +669,92 @@ pub(crate) const fn actor_type(admitted_agent: Option<bool>) -> &'static str {
     }
 }
 
-/// HTTP routes whose request metrics carry `actor_type`: the Nostr bridge.
-const ACTOR_TYPED_ROUTES: [&str; 3] = ["/events", "/query", "/count"];
-
-/// Register the WebSocket read counter.
-fn describe_ws_read_metrics() {
-    metrics::describe_counter!(
-        "buzz_ws_reads_total",
-        "WebSocket REQ (including NIP-AR sync) and COUNT frames received, by type and actor_type, whatever the log level"
-    );
-    metrics::describe_histogram!(
-        "buzz_ws_read_seconds",
-        metrics::Unit::Seconds,
-        "WebSocket REQ, sync and COUNT reads from handler start to their end (REQ: EOSE queued; sync: initial set; COUNT: total sent), by type, outcome and reason, whatever the log level"
-    );
+/// The `shape` label of a read: the most specific tag any of its filters
+/// selects on, in this order. `mentions`: `#p`. `dtag`: `#d`. `etag_atag`:
+/// `#e` or `#a`. `channel`: `#h` (and every NIP-AR sync). `other`: none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum ReadShape {
+    Mentions,
+    Dtag,
+    EtagAtag,
+    Channel,
+    Other,
 }
 
-/// Export every WebSocket read series at zero.
-fn initialize_ws_read_metric_series() {
-    for kind in WS_READ_TYPES {
-        for actor in ACTOR_TYPES {
-            metrics::counter!("buzz_ws_reads_total", "type" => kind, "actor_type" => actor)
-                .increment(0);
+impl ReadShape {
+    const ALL: [Self; 5] = [
+        Self::Mentions,
+        Self::Dtag,
+        Self::EtagAtag,
+        Self::Channel,
+        Self::Other,
+    ];
+
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Mentions => "mentions",
+            Self::Dtag => "dtag",
+            Self::EtagAtag => "etag_atag",
+            Self::Channel => "channel",
+            Self::Other => "other",
         }
+    }
+
+    /// The shape of one filter's single-letter tag name.
+    const fn of_tag(tag: char) -> Self {
+        match tag {
+            'p' => Self::Mentions,
+            'd' => Self::Dtag,
+            'e' | 'a' => Self::EtagAtag,
+            'h' => Self::Channel,
+            _ => Self::Other,
+        }
+    }
+
+    /// The shape of a read made of parsed `filters`.
+    pub(crate) fn of_filters(filters: &[nostr::Filter]) -> Self {
+        filters
+            .iter()
+            .flat_map(|filter| filter.generic_tags.keys())
+            .map(|tag| Self::of_tag(tag.as_char()))
+            .min()
+            .unwrap_or(Self::Other)
+    }
+
+    pub(crate) fn of_raw(filters: &[serde_json::Value]) -> Self {
+        filters
+            .iter()
+            .filter_map(serde_json::Value::as_object)
+            .flat_map(|filter| filter.keys())
+            .filter_map(|key| match key.as_bytes() {
+                [b'#', tag] => Some(Self::of_tag(char::from(*tag))),
+                _ => None,
+            })
+            .min()
+            .unwrap_or(Self::Other)
     }
 }
 
+fn record_reads(transport: &'static str, actor: &'static str, shape: ReadShape, n: u64) {
+    metrics::counter!(
+        "buzz_reads_total",
+        "transport" => transport,
+        "actor_type" => actor,
+        "shape" => shape.as_str(),
+    )
+    .increment(n);
+}
+
+/// Count one read (an HTTP `/query` or `/count`, or a WebSocket REQ, COUNT
+/// or sync) by `transport`, the caller's [`actor_type`] and its [`ReadShape`].
+/// Every label is a fixed set, so the counter has 30 series.
+pub(crate) fn record_read(transport: &'static str, actor: &'static str, shape: ReadShape) {
+    record_reads(transport, actor, shape, 1);
+}
+
 /// Count one parsed WebSocket REQ, sync or COUNT frame, before admission.
-/// `actor` is the socket's [`actor_type`].
-pub(crate) fn record_ws_read(kind: &'static str, actor: &'static str) {
-    metrics::counter!("buzz_ws_reads_total", "type" => kind, "actor_type" => actor).increment(1);
+pub(crate) fn record_ws_read(kind: &'static str) {
+    metrics::counter!("buzz_ws_reads_total", "type" => kind).increment(1);
 }
 
 /// Record how one WebSocket read ended and how long it took. `outcome` is
@@ -811,7 +901,6 @@ impl EventMetricType {
 /// - `caller`: upstream service from Istio `x-envoy-downstream-service-cluster` header
 /// - `action`: matched route pattern (e.g. `/api/channels/{channel_id}`)
 /// - `event_type`: bounded event class on `/events` only; `unknown` before parsing
-/// - `actor_type`: [`actor_type`] on `/events`, `/query` and `/count` only
 pub async fn track_metrics(mut req: Request, next: Next) -> Response {
     // Use the route pattern (e.g. "/api/channels/{channel_id}"), NOT the raw URI.
     // Falling back to raw URI on 404s would create unbounded cardinality from scanners.
@@ -854,11 +943,6 @@ pub async fn track_metrics(mut req: Request, next: Next) -> Response {
     if let Some(event_type) = &event_type {
         req.extensions_mut().insert(event_type.clone());
     }
-    // The bridge notes its admission on the access slot the outer access-log
-    // layer installed. A request with no slot was never admitted.
-    let actor = ACTOR_TYPED_ROUTES
-        .contains(&action.as_str())
-        .then(|| req.extensions().get::<crate::access::AccessSlot>().cloned());
     let start = Instant::now();
     let response = next.run(req).await;
     let status = response.status().as_u16().to_string();
@@ -867,10 +951,6 @@ pub async fn track_metrics(mut req: Request, next: Next) -> Response {
     let mut labels = vec![("code", status), ("caller", caller), ("action", action)];
     if let Some(event_type) = event_type {
         labels.push(("event_type", event_type.label()));
-    }
-    if let Some(slot) = actor {
-        let actor = slot.map_or(actor_type(None), |slot| slot.actor_type());
-        labels.push(("actor_type", actor.to_owned()));
     }
     metrics::counter!("http_requests_total", &labels).increment(1);
     metrics::histogram!("http_request_latency_ms", &labels).record(latency_ms);
@@ -1451,39 +1531,85 @@ mod contract_tests {
     }
 
     #[test]
-    fn ws_reads_count_by_type_and_actor_from_zero() {
+    fn ws_reads_count_by_type_from_zero() {
         let (recorder, handle) = super::readiness_test_recorder();
         metrics::with_local_recorder(&recorder, || {
             super::describe_ws_read_metrics();
             super::initialize_ws_read_metric_series();
-            let zeros = handle.render();
-            for kind in super::WS_READ_TYPES {
-                for actor in super::ACTOR_TYPES {
-                    assert!(
-                        zeros.contains(&format!(
-                            "buzz_ws_reads_total{{type=\"{kind}\",actor_type=\"{actor}\"}} 0"
-                        )),
-                        "{zeros}"
-                    );
-                }
-            }
-            super::record_ws_read("req", "agent");
-            super::record_ws_read("req", "agent");
-            super::record_ws_read("count", "human");
+            assert!(handle
+                .render()
+                .contains("buzz_ws_reads_total{type=\"count\"} 0"));
+            super::record_ws_read("req");
+            super::record_ws_read("req");
+            super::record_ws_read("count");
         });
         let scrape = handle.render();
         assert!(
-            scrape.contains("buzz_ws_reads_total{type=\"req\",actor_type=\"agent\"} 2"),
+            scrape.contains("buzz_ws_reads_total{type=\"req\"} 2"),
             "{scrape}"
         );
         assert!(
-            scrape.contains("buzz_ws_reads_total{type=\"count\",actor_type=\"human\"} 1"),
+            scrape.contains("buzz_ws_reads_total{type=\"count\"} 1"),
             "{scrape}"
         );
     }
 
     #[test]
-    fn actor_type_labels_are_the_fixed_set() {
+    fn read_shape_takes_the_most_specific_tag_of_any_filter() {
+        use super::ReadShape;
+        let parsed = |json: serde_json::Value| -> Vec<nostr::Filter> {
+            serde_json::from_value(json).expect("filters")
+        };
+        let cases = [
+            (serde_json::json!([{"kinds": [1]}]), ReadShape::Other),
+            (serde_json::json!([{"#h": ["c"]}]), ReadShape::Channel),
+            (serde_json::json!([{"#a": ["x"]}]), ReadShape::EtagAtag),
+            (
+                serde_json::json!([{"#e": ["x"]}, {"#h": ["c"]}]),
+                ReadShape::EtagAtag,
+            ),
+            (
+                serde_json::json!([{"#d": ["x"], "#e": ["y"]}]),
+                ReadShape::Dtag,
+            ),
+            (
+                serde_json::json!([{"#h": ["c"]}, {"#d": ["x"], "#p": ["abababababababababababababababababababababababababababababababab"]}]),
+                ReadShape::Mentions,
+            ),
+            // Tag names are case-sensitive: `#P` is not a mention read.
+            (serde_json::json!([{"#P": ["x"]}]), ReadShape::Other),
+            (serde_json::json!([]), ReadShape::Other),
+        ];
+        for (filters, shape) in cases {
+            assert_eq!(
+                ReadShape::of_raw(filters.as_array().unwrap()),
+                shape,
+                "{filters}"
+            );
+            assert_eq!(
+                ReadShape::of_filters(&parsed(filters.clone())),
+                shape,
+                "{filters}"
+            );
+        }
+        // Raw artifact reads carry keys `nostr::Filter` would reject.
+        let artifact = serde_json::json!([{"artifact": "current", "#p": ["abababababababababababababababababababababababababababababababab"], "#1": ["x"]}]);
+        assert_eq!(
+            ReadShape::of_raw(artifact.as_array().unwrap()),
+            ReadShape::Mentions
+        );
+    }
+
+    #[test]
+    fn read_counter_exports_every_fixed_series_at_zero() {
+        let (recorder, handle) = super::readiness_test_recorder();
+        metrics::with_local_recorder(&recorder, super::initialize_ws_read_metric_series);
+        let zeros = handle
+            .render()
+            .lines()
+            .filter(|line| line.starts_with("buzz_reads_total{") && line.ends_with(" 0"))
+            .count();
+        assert_eq!(zeros, 2 * 3 * 5);
         assert_eq!(
             [
                 super::actor_type(Some(true)),

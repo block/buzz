@@ -114,6 +114,8 @@ pub(crate) struct ProvenCaller {
     /// `DeferredNipFi` is built lazily only for `kind:30360`.
     deferred_nip_fi_inputs: Option<crate::nip_fi_http::DeferredNipFiInputs>,
     slot: AccessSlot,
+    /// Set on admission: whether the request proved an agent owner.
+    admitted_agent: Option<bool>,
 }
 
 impl ProvenCaller {
@@ -134,6 +136,7 @@ impl ProvenCaller {
             token_owner,
             deferred_nip_fi_inputs,
             slot: slot.clone(),
+            admitted_agent: None,
         }
     }
 
@@ -146,6 +149,16 @@ impl ProvenCaller {
                 inputs.admitted_at_storage,
             )
         })
+    }
+
+    /// Count this read in `buzz_reads_total` by the caller's actor type and
+    /// the shape of its raw `filters`.
+    pub(crate) fn count_read(&self, filters: &[Value]) {
+        crate::metrics::record_read(
+            "http",
+            crate::metrics::actor_type(self.admitted_agent),
+            crate::metrics::ReadShape::of_raw(filters),
+        );
     }
 
     /// Record the filters the request reads.
@@ -254,7 +267,7 @@ impl ProvenCaller {
             membership,
             super::relay_members::MembershipRefusal::auth_result,
         )?;
-        self.slot.admitted_agent(owner.is_some());
+        self.admitted_agent = Some(owner.is_some());
         Ok(owner)
     }
 }
@@ -1843,6 +1856,7 @@ async fn query_member_events(
     // depth_limit, feed_types) that nostr::Filter silently drops.
     let raw_filters: Vec<Value> = serde_json::from_slice(body)
         .map_err(|e| api_error(StatusCode::BAD_REQUEST, &format!("invalid filters: {e}")))?;
+    caller.count_read(&raw_filters);
     if membership_snapshot::requested(&raw_filters) {
         caller.read_artifact(&raw_filters);
         return membership_snapshot::query(
@@ -2586,6 +2600,7 @@ async fn count_member_events(
     let pubkey_bytes = pubkey.to_bytes().to_vec();
     let raw: Vec<Value> = serde_json::from_slice(body)
         .map_err(|e| api_error(StatusCode::BAD_REQUEST, &format!("invalid filters: {e}")))?;
+    caller.count_read(&raw);
     let routed = || caller.read_artifact(&raw);
     if let Some(result) = super::artifact::query(state, tenant, &pubkey, &raw, true, routed).await {
         return result;
@@ -3664,6 +3679,7 @@ pub(crate) mod postgres_tests {
                 token_owner: None,
                 deferred_nip_fi_inputs: None,
                 slot: AccessSlot::default(),
+                admitted_agent: None,
             };
             caller.read_artifact(&raw);
             caller.slot.emit("/query", 500);
@@ -5307,41 +5323,35 @@ pub(crate) mod postgres_tests {
                 true,
                 StatusCode::OK,
                 "kind_3",
-                "human",
             ),
             (
                 serde_json::to_vec(&profile).expect("profile JSON"),
                 true,
                 StatusCode::OK,
                 "profile_update",
-                "human",
             ),
             (
                 serde_json::to_vec(&archive).expect("archive JSON"),
                 true,
                 StatusCode::BAD_REQUEST,
                 "identity_archive",
-                "human",
             ),
             (
-                // Parsing fails before admission.
                 b"not JSON".to_vec(),
                 true,
                 StatusCode::BAD_REQUEST,
                 "invalid",
-                "unknown",
             ),
             (
                 b"not JSON".to_vec(),
                 false,
                 StatusCode::UNAUTHORIZED,
                 "unknown",
-                "unknown",
             ),
         ];
         let (recorder, handle) = crate::metrics::readiness_test_recorder();
         let _guard = metrics::set_default_local_recorder(&recorder);
-        for (body, authenticated, status, event_type, actor) in cases {
+        for (body, authenticated, status, event_type) in cases {
             let mut headers = HeaderMap::new();
             if authenticated {
                 headers.insert(
@@ -5361,9 +5371,8 @@ pub(crate) mod postgres_tests {
                         && line.contains("action=\"/events\"")
                         && line.contains(&format!("code=\"{}\"", status.as_u16()))
                         && line.contains(&format!("event_type=\"{event_type}\""))
-                        && line.contains(&format!("actor_type=\"{actor}\""))
                         && line.ends_with(" 1")),
-                    "{event_type} {actor}: {exported}"
+                    "{exported}"
                 );
             }
         }
@@ -6977,37 +6986,41 @@ pub(crate) mod postgres_tests {
         }
     }
 
-    /// Bridge reads carry the caller's `actor_type` on the HTTP request
-    /// metrics: `agent` for a signed request with a valid NIP-OA tag, `human`
-    /// for one without, `unknown` for a request refused before admission.
-    /// The proof is per request: the same agent key, already linked to its
-    /// owner, is `human` on a later request without the tag.
+    /// `/query` and `/count` count each admitted read in `buzz_reads_total` by
+    /// actor and filter shape. A signed read with a valid NIP-OA tag is
+    /// `agent`. The proof is per request: the same agent key, already linked
+    /// to its owner, is `human` on a later read without the tag. A refused
+    /// read counts nothing.
     /// Mutations: drop `admitted_agent` from `ProvenCaller::admit_member`,
-    /// return the delegation-only owner from the membership gate, classify
-    /// by the stored owner, or drop the label in `track_metrics` → RED.
+    /// return the delegation-only owner from the membership gate, classify by
+    /// the stored owner, or drop either `count_read` call → RED.
     #[tokio::test(flavor = "current_thread")]
     #[ignore = "requires Postgres"]
-    async fn bridge_reads_are_counted_by_actor_type() {
+    async fn bridge_reads_are_counted_by_actor_and_shape() {
         let state = nip_fi_off_test_state().await.expect("local Postgres");
         let host = with_community(&state).await;
         let (owner, agent, human) = (Keys::generate(), Keys::generate(), Keys::generate());
         let tag = buzz_sdk::nip_oa::compute_auth_tag(&owner, &agent.public_key(), "")
             .expect("sign NIP-OA credential");
+        let mentions = serde_json::to_vec(&serde_json::json!([
+            {"kinds": [1], "#p": [agent.public_key().to_hex()], "limit": 1}
+        ]))
+        .expect("mentions filter");
+        // A different body gives the untagged agent read its own NIP-98
+        // event, so the replay guard does not refuse it.
+        let untagged = br#"[{"kinds":[1],"limit":2}]"#.as_slice();
         let (recorder, handle) = crate::metrics::readiness_test_recorder();
         let _guard = metrics::set_default_local_recorder(&recorder);
 
-        // A different body gives the untagged agent request its own NIP-98
-        // event, so the replay guard does not refuse it.
-        let untagged_body = br#"[{"kinds":[1],"limit":2}]"#.as_slice();
         for route in ["/query", "/count"] {
             let url = format!("https://{host}{route}");
-            let mut tagged = make_nip98_headers(&agent, &url, "POST", QUERY_BODY);
+            let mut tagged = make_nip98_headers(&agent, &url, "POST", &mentions);
             tagged.insert("x-auth-tag", tag.parse().expect("header value"));
             let cases = [
-                (tagged, QUERY_BODY, StatusCode::OK),
+                (tagged, mentions.as_slice(), StatusCode::OK),
                 (
-                    make_nip98_headers(&agent, &url, "POST", untagged_body),
-                    untagged_body,
+                    make_nip98_headers(&agent, &url, "POST", untagged),
+                    untagged,
                     StatusCode::OK,
                 ),
                 (
@@ -7026,23 +7039,25 @@ pub(crate) mod postgres_tests {
             }
         }
 
-        let exported = handle.render();
-        for route in ["/query", "/count"] {
-            for (actor, status, count) in
-                [("agent", 200, 1), ("human", 200, 2), ("unknown", 401, 1)]
-            {
-                for metric in ["http_requests_total{", "http_request_latency_ms_count{"] {
-                    assert!(
-                        exported.lines().any(|line| line.starts_with(metric)
-                            && line.contains(&format!("action=\"{route}\""))
-                            && line.contains(&format!("code=\"{status}\""))
-                            && line.contains(&format!("actor_type=\"{actor}\""))
-                            && line.ends_with(&format!(" {count}"))),
-                        "{route} {actor}: {exported}"
-                    );
-                }
-            }
-        }
+        assert_eq!(
+            counted_http_reads(&handle.render()),
+            [
+                r#"buzz_reads_total{transport="http",actor_type="agent",shape="mentions"} 2"#,
+                r#"buzz_reads_total{transport="http",actor_type="human",shape="other"} 4"#,
+            ]
+        );
+    }
+
+    /// The nonzero `buzz_reads_total` lines for HTTP reads, sorted.
+    fn counted_http_reads(exported: &str) -> Vec<&str> {
+        let mut lines: Vec<&str> = exported
+            .lines()
+            .filter(|line| {
+                line.starts_with(r#"buzz_reads_total{transport="http""#) && !line.ends_with(" 0")
+            })
+            .collect();
+        lines.sort_unstable();
+        lines
     }
 
     /// Assert `lines` is one refusal for `route` carrying `status`, the
@@ -8254,12 +8269,11 @@ pub(crate) mod postgres_tests {
     /// `/buzz/v1/me/sidebar` and git `info/refs`: an owner other than the stored one, a banned
     /// owner, and a failed owner-link write. The body never shows which step
     /// refused or that a stored owner exists.
-    /// The admitted token-only `/query` counts as `agent`; the sidebar route
-    /// carries no `actor_type`.
+    /// The admitted token-only `/query` counts as an `agent` read, and the
+    /// refused ones count nothing.
     /// Mutations: return the relay's own body for token-owner refusals in
     /// `enforce_membership`, git's mismatch body for `OwnerLink::Conflict`,
-    /// drop the token owner from the membership gate's return, or tag every
-    /// route with `actor_type` → RED.
+    /// or drop the token owner from the membership gate's return → RED.
     #[tokio::test]
     #[ignore = "requires Postgres"]
     async fn token_owner_refusals_are_the_fixed_nip_fi_denial_on_http() {
@@ -8426,28 +8440,10 @@ pub(crate) mod postgres_tests {
             }
         }
 
-        let exported = handle.render();
-        for metric in ["http_requests_total{", "http_request_latency_ms_count{"] {
-            assert!(
-                exported.lines().any(|line| line.starts_with(metric)
-                    && line.contains("action=\"/query\"")
-                    && line.contains("code=\"200\"")
-                    && line.contains("actor_type=\"agent\"")
-                    && line.ends_with(" 1")),
-                "{exported}"
-            );
-            let sidebar: Vec<_> = exported
-                .lines()
-                .filter(|line| {
-                    line.starts_with(metric) && line.contains("action=\"/buzz/v1/me/sidebar\"")
-                })
-                .collect();
-            assert!(!sidebar.is_empty(), "{exported}");
-            assert!(
-                sidebar.iter().all(|line| !line.contains("actor_type")),
-                "{sidebar:?}"
-            );
-        }
+        assert_eq!(
+            counted_http_reads(&handle.render()),
+            [r#"buzz_reads_total{transport="http",actor_type="agent",shape="other"} 1"#]
+        );
     }
 
     /// Every HTTP route that admits a NIP-FI agent token passes the token's
@@ -11907,6 +11903,7 @@ pub(crate) mod postgres_tests {
                         token_owner: None,
                         deferred_nip_fi_inputs: None,
                         slot: AccessSlot::default(),
+                        admitted_agent: None,
                     },
                     None,
                 )
@@ -12091,6 +12088,7 @@ pub(crate) mod postgres_tests {
                     token_owner: None,
                     deferred_nip_fi_inputs: None,
                     slot: AccessSlot::default(),
+                    admitted_agent: None,
                 },
                 None,
             )
@@ -12243,6 +12241,7 @@ pub(crate) mod postgres_tests {
                         token_owner: None,
                         slot: AccessSlot::default(),
                         deferred_nip_fi_inputs: None,
+                        admitted_agent: None,
                     };
                     query_member_events(&state, &tenant, &body, &caller)
                         .await
