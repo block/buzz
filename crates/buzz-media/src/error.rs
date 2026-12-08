@@ -60,6 +60,9 @@ pub enum MediaError {
     TokenExpired,
     #[error("timestamp out of window")]
     TimestampOutOfWindow,
+    /// This one listed object version could not supply stable, bounded receipt data.
+    #[error("{0}")]
+    InvalidObjectVersion(String),
     #[error("storage error: {0}")]
     StorageError(String),
     #[error("internal error")]
@@ -244,7 +247,10 @@ impl IntoResponse for MediaError {
             | Self::InvalidVideo
             | Self::InvalidImage
             | Self::MetadataForbidden => (StatusCode::UNPROCESSABLE_ENTITY, self.to_string()),
-            Self::Io(_) | Self::StorageError(_) | Self::Internal => {
+            Self::Io(_)
+            | Self::StorageError(_)
+            | Self::InvalidObjectVersion(_)
+            | Self::Internal => {
                 tracing::error!(error = %self, "media storage error");
                 (StatusCode::INTERNAL_SERVER_ERROR, "internal error".into())
             }

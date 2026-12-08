@@ -407,21 +407,7 @@ async fn scan_storage(
             {
                 if entry.kind == ObjectVersionKind::Object {
                     let body = media.read(&entry).await?;
-                    if body.len() > 65_536 {
-                        bail!("upload record exceeds 64 KiB");
-                    }
-                    let record: UploadRecord =
-                        serde_json::from_slice(&body).context("invalid upload record")?;
-                    if record.version != UPLOAD_RECORD_VERSION
-                        || record.sha256 != *sha256
-                        || record.community_id != community.to_string()
-                        || record.event_id != *event_id
-                    {
-                        bail!("upload record does not match its storage path");
-                    }
-                    let owner = buzz_db::user_deletion::normalize_user_deletion_pubkey(
-                        &record.uploader_id,
-                    )?;
+                    let (_, owner) = validated_upload(&body, *community, sha256, event_id)?;
                     let targeted = owner == human || keys_set.contains(&(*community, owner));
                     if candidates_only && targeted {
                         candidates.push(hash.clone());
@@ -470,7 +456,30 @@ async fn scan_storage(
     bail!("media scan exceeds 100000 storage pages")
 }
 
-pub(super) fn configured_storage() -> Result<MediaStorage> {
+/// Parse a bounded upload record and bind its attribution to the listed S3 key.
+pub fn validated_upload(
+    body: &[u8],
+    community: uuid::Uuid,
+    sha256: &str,
+    event_id: &str,
+) -> Result<(UploadRecord, String)> {
+    if body.len() > 65_536 {
+        bail!("upload record exceeds 64 KiB");
+    }
+    let record: UploadRecord = serde_json::from_slice(body).context("invalid upload record")?;
+    if record.version != UPLOAD_RECORD_VERSION
+        || record.sha256 != sha256
+        || record.community_id != community.to_string()
+        || record.event_id != event_id
+    {
+        bail!("upload record does not match its storage path");
+    }
+    let owner = buzz_db::user_deletion::normalize_user_deletion_pubkey(&record.uploader_id)?;
+    Ok((record, owner))
+}
+
+/// Open the configured relay media bucket for operator maintenance.
+pub fn configured_storage() -> Result<MediaStorage> {
     let (s3_access_key, s3_secret_key) = crate::s3_key_pair_from_env();
     Ok(MediaStorage::new(&buzz_media::MediaConfig {
         s3_endpoint: crate::required_env("BUZZ_S3_ENDPOINT")?,
@@ -678,6 +687,7 @@ mod tests {
             let page: Vec<_> = entries.iter().skip(start).take(2).cloned().collect();
             let truncated = start + page.len() < entries.len();
             Ok(ObjectVersionsPage {
+                null_version_etags: Default::default(),
                 next_key_marker: if truncated {
                     page.last().map(|e| e.key.clone())
                 } else {
