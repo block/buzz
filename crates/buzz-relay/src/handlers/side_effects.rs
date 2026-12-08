@@ -2087,8 +2087,8 @@ pub(crate) async fn validate_put_user(
     for target in targets {
         let policy = policies.get(&target.pubkey);
         if group {
-            let owner = policy.and_then(|user| user.agent_owner.as_deref());
-            if let Some(error) = super::groups::put_error(target.role, owner) {
+            let is_agent = policy.is_some_and(super::groups::is_agent);
+            if let Some(error) = super::groups::put_error(target.role, is_agent) {
                 checked.push((target, Some(error.to_owned())));
                 continue;
             }
@@ -2122,16 +2122,6 @@ pub(crate) async fn validate_put_user(
                 None => Ok(role),
             },
         };
-        // A group-owned key is checked on the decided role, so an omitted
-        // role that resolves to guest is allowed.
-        let group_bound = group && policy.is_some_and(|user| user.group_bound);
-        let outcome =
-            outcome.and_then(
-                |role| match super::groups::bound_role_error(group_bound, role) {
-                    Some(error) => Err(error.to_owned()),
-                    None => Ok(role),
-                },
-            );
         let refusal = match outcome {
             Ok(role) => {
                 match members.iter_mut().find(|m| m.pubkey == target.pubkey) {

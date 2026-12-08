@@ -351,8 +351,9 @@ async fn insert_binding(
     row_to_binding(&row)
 }
 
-/// Refusal for a group-bound key put in a group in a role other than guest.
-pub const AGENT_GUEST_ONLY: &str = "an agent may be in a group only as a guest";
+/// Refusal for a group-bound key in a group roster: a group's members are
+/// people.
+pub const GROUP_PEOPLE_ONLY: &str = "a group's members must be people, not agents";
 
 /// Lock each key's binding slot, in key order, in one statement. A bind and a
 /// group roster write for the same key take it after their channel locks, so

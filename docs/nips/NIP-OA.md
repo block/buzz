@@ -146,6 +146,7 @@ Refusals carry an `error` code:
 | 409 | `binding_retired` | The key's binding is retired |
 
 Once a key is bound, the relay refuses to record a personal owner for it with `agent_key_group_bound`.
+A bound key is an agent, so a group roster refuses it in any role, the group that owns it included.
 
 ### Receipt
 

@@ -496,8 +496,9 @@ async fn a_bind_waits_for_a_roster_write_in_another_group() {
     );
 }
 
-/// A bind that holds the key's lock first makes a waiting admin put in
-/// another group find the binding and refuse it; a guest put is allowed.
+/// A bind that holds the key's lock first makes a waiting put in another
+/// group find the binding and refuse it, and a later guest put is refused
+/// too.
 /// Mutation: drop `lock_agent_keys` from `group_bound_targets`, or the bound
 /// check in `put_members_on` → RED.
 #[tokio::test]
@@ -526,7 +527,7 @@ async fn a_roster_write_in_another_group_waits_for_a_bind() {
     binding.commit().await.expect("commit bind");
     let results = put.await.expect("put task").expect("put");
     assert!(
-        matches!(&results[..], [Err(error)] if is_guest_only(error)),
+        matches!(&results[..], [Err(error)] if is_people_only(error)),
         "{results:?}"
     );
     let guest = crate::channel_members::put_members(
@@ -541,11 +542,14 @@ async fn a_roster_write_in_another_group_waits_for_a_bind() {
     )
     .await
     .expect("put guest");
-    assert!(matches!(&guest[..], [Ok(_)]), "{guest:?}");
+    assert!(
+        matches!(&guest[..], [Err(error)] if is_people_only(error)),
+        "{guest:?}"
+    );
 }
 
-fn is_guest_only(error: &DbError) -> bool {
-    matches!(error, DbError::AccessDenied(reason) if reason == crate::agent_binding::AGENT_GUEST_ONLY)
+fn is_people_only(error: &DbError) -> bool {
+    matches!(error, DbError::AccessDenied(reason) if reason == crate::agent_binding::GROUP_PEOPLE_ONLY)
 }
 
 /// Create a group as `creator`, with `members` as its initial members.
@@ -601,13 +605,13 @@ async fn a_new_group_waits_for_a_bind_and_refuses_the_bound_key() {
     binding.commit().await.expect("commit bind");
     let created = create.await.expect("create task");
     assert!(
-        matches!(&created, Err(error) if is_guest_only(error)),
+        matches!(&created, Err(error) if is_people_only(error)),
         "{created:?}"
     );
 
     let created = create_group(&f.pool, f.community, &agent, &[]).await;
     assert!(
-        matches!(&created, Err(error) if is_guest_only(error)),
+        matches!(&created, Err(error) if is_people_only(error)),
         "{created:?}"
     );
     let person = key();

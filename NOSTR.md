@@ -58,7 +58,7 @@ PGPASSWORD=buzz_dev psql -h localhost -U buzz -d buzz -c \
 | **Group deletion (kind:9008)** | ✅ | Owner only. |
 | **Leave group (kind:9022)** | ✅ | Any member. Last-owner guard prevents orphaned groups. |
 | **Group metadata (kind:39000)** | ✅ | Relay-signed; always `d`, `name`, `t`, `P`, `created_at`, `join_role`; `public` or `private`; `restricted` and `closed` per the access flags below; `unlisted` when the channel is unlisted; `admin_adds` when only owners and admins can add people; `about` only if description non-empty; `hidden` for DM channels and private system channels; `auto_join` while the channel is a default channel |
-| **Groups** | ✅ | kind:9007 `["channel_type", "group"]`: a named list of people, always open, only owners and admins add people, and group-owned agents only as guests. Read only by id (`#h`, or `#d` on 39000–39003) or with `#t:["group"]`. See [Groups](#groups). |
+| **Groups** | ✅ | kind:9007 `["channel_type", "group"]`: a named list of people, always open, only owners and admins add people, and never agents. Read only by id (`#h`, or `#d` on 39000–39003) or with `#t:["group"]`. See [Groups](#groups). |
 | **Unlisted channels** | ✅ | kind:9002 `["unlisted", "true"\|"false"]`, owner/admin, or at creation on kind:9007. An unlisted open channel is left out of every read that does not name it, for non-members: channel lists, kind:39000 without `#d`, messages, COUNT, NIP-50 search and artifact queries. Naming it by `#h` (or `#d` on 39000–39003) reads it, and kind:9021 joins it, as for any open channel. See [Unlisted channels](#unlisted-channels). |
 | **Admin-only adds** | ✅ | kind:9002 `["admin_adds", "true"\|"false"]`, owner/admin, or at creation on kind:9007. While it is on, only owners and admins can add people (kind:9000) or change roles, and nobody joins on their own (kind:9021). See [Admin-only adds](#admin-only-adds). |
 | **Group admins (kind:39001)** | ✅ | Relay-signed; `d`, channel type `t` and creator `P` tags + `p` tags with roles (`owner`, `admin`) |
@@ -333,19 +333,16 @@ relay always keeps three rules for it:
   own (kind:9021). A create without the tag gets it, and a create or edit
   with `["admin_adds", "false"]` is refused. Members can still leave
   (kind:9022), and owners and admins remove people with kind:9001.
-- **People, and group-owned agents as guests.** A group's members are
-  people, except that a key bound to a group
-  ([NIP-OA group ownership](docs/nips/NIP-OA.md#group-ownership)) may be a
-  guest. The relay refuses a kind:9007 group create from an agent or naming
-  an agent in a `p` tag, a kind:9000 that asks for the `bot` role, and a
-  kind:9000 that adds a personal agent, with `a group's members must be
-  people, not agents`. It refuses each bound key a kind:9000 names with any
-  role but `guest`, with `an agent may be in a group only as a guest`, and
-  rechecks that in the roster write. A personal agent is a pubkey with a
-  recorded owner (`users.agent_owner_pubkey`), which the relay records when
-  the agent authenticates with a NIP-OA owner attestation or a NIP-FI agent
-  token. The check runs when someone is added, so a key added before its
-  owner is first recorded counts as a person and stays in the group.
+- **People only.** A group's members are people, never agents. The relay
+  refuses a kind:9007 group create from an agent or naming an agent in a `p`
+  tag, and refuses each person a kind:9000 names who is an agent or asks for
+  the `bot` role, with `a group's members must be people, not agents`. An
+  agent here is a pubkey whose owner the relay has recorded from a NIP-OA
+  owner attestation or a NIP-FI agent token, or a pubkey bound to a group
+  ([NIP-OA group ownership](docs/nips/NIP-OA.md#group-ownership)), which the
+  roster write rechecks. The check runs when someone is added, so a key added
+  before its owner is first recorded counts as a person and stays in the
+  group.
 
 Anyone can create a group and becomes its owner. A group takes only the
 kinds that manage it: kind:5, 9000, 9001, 9002, 9005, 9007, 9008 and 9022,

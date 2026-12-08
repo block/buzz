@@ -481,8 +481,7 @@ async fn insert_channel_rows(
 }
 
 /// Refuses a new group whose creator or initial members include a group-bound
-/// key: they would become its owner and members, and a bound key may hold
-/// only the guest role. Reads under the keys' binding locks, so a concurrent
+/// key: a group's members are people. Reads under the keys' binding locks, so a concurrent
 /// bind commits first or waits. Other channel types read nothing.
 async fn refuse_bound_founders(
     tx: &mut crate::CommunityTx,
@@ -503,7 +502,7 @@ async fn refuse_bound_founders(
         return Ok(());
     }
     Err(DbError::AccessDenied(
-        crate::agent_binding::AGENT_GUEST_ONLY.to_string(),
+        crate::agent_binding::GROUP_PEOPLE_ONLY.to_string(),
     ))
 }
 
