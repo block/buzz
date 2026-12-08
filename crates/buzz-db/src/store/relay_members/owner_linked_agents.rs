@@ -44,16 +44,16 @@ impl Db {
                 SELECT c.require_relay_membership OR $3 AS members_only
                 FROM communities c
                 JOIN relay_members actor
-                  ON actor.community_id = c.id AND actor.pubkey = encode($2, 'hex')
+                  ON actor.community_id = $1 AND actor.pubkey = encode($2, 'hex')
                 LEFT JOIN users actor_profile
-                  ON actor_profile.community_id = c.id AND actor_profile.pubkey = $2
+                  ON actor_profile.community_id = $1 AND actor_profile.pubkey = $2
                 WHERE c.id = $1 AND c.archived_at IS NULL
                   AND c.deleted_at IS NULL AND c.deletion_state = 'active'
                   AND actor.role IN ('owner', 'admin')
                   AND actor_profile.deactivated_at IS NULL
                   AND NOT EXISTS (
                     SELECT 1 FROM community_bans ban
-                    WHERE ban.community_id = c.id
+                    WHERE ban.community_id = $1
                       AND ban.pubkey IN ($2, actor_profile.agent_owner_pubkey)
                       AND ban.banned
                       AND (ban.ban_expires_at IS NULL OR ban.ban_expires_at > now())
