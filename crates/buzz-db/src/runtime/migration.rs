@@ -52,9 +52,9 @@ pub(crate) async fn run_migrations_through(pool: &PgPool, target: i64) -> Result
 /// the historical fence objects. These fixtures never migrate further.
 #[cfg(test)]
 pub(crate) async fn add_catalog_schema_after_fence_retirement(pool: &PgPool) -> Result<()> {
-    // Tenant tables (0106, 0107, 0117, 0122), operator-global NIP-FI disconnect
+    // Tenant tables (0106, 0107, 0117, 0123), operator-global NIP-FI disconnect
     // tables indexed by 0117 (0114), and upload lease attribution (0111).
-    for version in [106, 107, 111, 114, 117, 122] {
+    for version in [106, 107, 111, 114, 117, 123] {
         let migration = MIGRATOR
             .iter()
             .find(|migration| migration.version == version)
@@ -1558,6 +1558,7 @@ mod postgres_tests {
             "communities",
             "entity_deletion_stage_history",
             "user_deletion_fences",
+            "media_backfill_requests",
             "channel_heads",
             "thread_heads",
             "personal_read_accounts",
@@ -1741,6 +1742,7 @@ mod postgres_tests {
             "entity_deletion_requests",
             "entity_deletion_stage_history",
             "user_deletion_fences",
+            "media_backfill_requests",
             "entity_deletion_approvals",
             "workflow_runs",
             "push_gateway_installations",
@@ -2773,15 +2775,15 @@ mod postgres_tests {
 
     #[tokio::test]
     #[ignore = "requires Postgres"]
-    async fn migration_0120_verifies_a_prebuilt_governance_head_index() {
+    async fn migration_0121_verifies_a_prebuilt_governance_head_index() {
         let pool = connect_test_pool().await;
         reset_public_schema(&pool).await;
-        run_migrations_through(&pool, 119).await.unwrap();
+        run_migrations_through(&pool, 120).await.unwrap();
         sqlx::query("CREATE INDEX idx_audit_governance_head ON audit_log (created_at)")
             .execute(&pool)
             .await
             .unwrap();
-        let error = run_migrations_through(&pool, 120).await.unwrap_err();
+        let error = run_migrations_through(&pool, 121).await.unwrap_err();
         assert!(
             error
                 .to_string()
@@ -2798,9 +2800,9 @@ mod postgres_tests {
         .execute(&pool)
         .await
         .unwrap();
-        run_migrations_through(&pool, 120)
+        run_migrations_through(&pool, 121)
             .await
-            .expect("0120 applies over a verified prebuild");
+            .expect("0121 applies over a verified prebuild");
     }
 
     /// Verify migration 0044 applies cleanly against a DB that has rows in
