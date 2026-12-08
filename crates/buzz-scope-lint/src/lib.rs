@@ -40,11 +40,7 @@ use sql::Verdict;
 use syn::visit::Visit;
 
 /// The deletion catalog lists every tenant table (see `docs/database.md`).
-const TENANT_LISTS: [&str; 3] = [
-    "EXPECTED_SCOPED_TABLES",
-    "PENDING_SCOPED_TABLES",
-    "RETIRING_SCOPED_TABLES",
-];
+const TENANT_LISTS: [&str; 2] = ["EXPECTED_SCOPED_TABLES", "PENDING_SCOPED_TABLES"];
 
 /// The result of a lint run.
 #[derive(Debug, Default)]
@@ -364,7 +360,7 @@ mod tests {
             &catalog,
             "pub const EXPECTED_SCOPED_TABLES: &[&str] = &[\"events\", \"reactions\"];\n\
              pub const PENDING_SCOPED_TABLES: &[&str] = &[\"thread_heads\"];\n\
-             pub const RETIRING_SCOPED_TABLES: &[&str] = &[];\n\
+             pub const DROPPED_SCOPED_TABLES: &[&str] = &[\"delivery_log\"];\n\
              pub const EXCLUDED_SCOPED_TABLES: &[&str] = &[\"audit\"];\n",
         )
         .expect("write catalog");
