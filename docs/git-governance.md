@@ -297,8 +297,9 @@ evidence and grant list limits, `MAX_BROUGHT`).
 **The cache is modeled apart from the row.** `GitGovernanceLand.tla` has
 one pointer, the row, and `GitPushPath.qnt` starts from a stamped manifest.
 `GitCache.qnt` adds the object-store cache beside the row: the empty seed
-written at announcement, lost cache writes, the doors that load committed
-state, legacy pushes and their adoption, and deletion's freeze. Its bounds
+written at announcement and the rule that only that exact seed trails,
+lost cache writes, the push's load and the read, legacy pushes and their
+adoption, and deletion's freeze. Its bounds
 are two pushers, two legacy pushes and eight manifests, so every chain it
 builds is shorter than `CHAIN_HOPS`: it shows that chains within the bound
 are followed, not that a longer one is refused. Its one assumption is that

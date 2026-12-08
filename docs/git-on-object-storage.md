@@ -1103,8 +1103,10 @@ same behavior as a violation of `PublishIsAuthorizedChange` (the seeded error
 A land swaps the row under the serving lease, then writes the cache by CAS on
 the ETag it loaded, and that write can be lost. The announcement seeds the
 cache with the empty manifest (IfNoneMatch \*), and a first push can land
-before the seed does. A door loads committed state and writes nothing to the
-object store. A legacy relay writes only the cache. Deletion waits for the
+before the seed does. The push's load and the read load committed state and
+write nothing to the object store; the read only checks adoption. A legacy
+relay writes only the cache, and may write an empty manifest that names
+another HEAD. Deletion waits for the
 serving leases to drain, then freezes the inventory.
 
 | Invariant | Meaning |
@@ -1113,6 +1115,7 @@ serving leases to drain, then freezes the inventory.
 | `noWriteAfterFreeze` | nothing writes the object store after the freeze |
 | `rowLinear` | every move of the row keeps the old row in its history |
 | `governedMovesOnlyByLand` | a governed repository's row is never adopted |
+| `noClobber` | a land's cache write replaces only the seed or an ancestor of its manifest |
 
 | Module | Restores | Result |
 |---|---|---|
@@ -1120,9 +1123,10 @@ serving leases to drain, then freezes the inventory.
 | `doorWriteOnly` | a door repairing the cache with no lease | violates `noWriteAfterFreeze` |
 | `oneHopTrailOnly` | only the row's parent trails | violates `noStrand` |
 | `seedRaceOnly` | the seed that wins after a first push does not trail | violates `noStrand` |
+| `looseSeedOnly` | any empty parentless manifest counts as the seed | violates `noClobber` |
 | `oneHopAdoptOnly` | only a direct legacy child is adopted | violates `noStrand` |
 | `adoptGovernedOnly` | adoption without the governance check | violates `governedMovesOnlyByLand` |
-| `adoptForkOnly` | adoption without the ancestry check | violates `rowLinear` |
+| `adoptForkOnly` | adoption without the ancestry check | violates `rowLinear` and `noStrand` |
 | `governUnreconciled` | governance turned on over a pending legacy push | violates `noStrand` |
 | `current` | the code before lane A | violates `safety` |
 
@@ -1131,14 +1135,14 @@ quint run docs/spec/GitCache.qnt --main fixed --invariant safety \
   --max-steps 16 --max-samples 1000000 --seed 0x1
 ```
 
-Each fault module violates only the invariant named in the table. The model
+Each fault module violates the invariant named in the table; `adoptForkOnly`
+also violates `noStrand`, since a fork it adopts strands the next load. The model
 assumes governance is turned on only when the cache trails the row; that is
 an operating rule, not a check in the code, and `governUnreconciled` shows
 what happens without it. Every chain within the bounds is shorter than
 `CHAIN_HOPS`, so the model doesn't check that a longer chain is refused. The
-default-branch GET is modeled as the push's load followed by no land. The
-real GET adopts but does not seed the row, so the model allows more than the
-code does.
+read is modeled as `committed_for_read` at af113b968: it adopts or serves
+the row, and never seeds or refuses.
 
 ### Evidence about the implementation
 
