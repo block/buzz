@@ -1139,6 +1139,16 @@ impl ConnectionManager {
         })
     }
 
+    pub(crate) fn connection_uses_group_agent_admission(&self, conn_id: Uuid) -> bool {
+        self.connections.get(&conn_id).is_some_and(|entry| {
+            entry.nip_fi.read().is_ok_and(|value| {
+                value
+                    .as_ref()
+                    .is_some_and(crate::nip_fi_core::NipFiSession::is_client_subject)
+            })
+        })
+    }
+
     /// Cancel a single connection by ID. A no-op if the connection is not
     /// registered (already deregistered or never known).
     pub(crate) fn cancel_conn(&self, conn_id: Uuid) {
@@ -1885,6 +1895,10 @@ pub struct AppState {
     /// Primary-database policy lookup; tests can substitute the same source seam.
     pub(crate) nip_fi_policy: Arc<dyn crate::nip_fi_policy::PolicySource>,
 
+    /// Read-only empty group binding store for protocol-only unit fixtures.
+    #[cfg(test)]
+    pub(crate) empty_group_bindings_for_test: bool,
+
     /// The shared JWKS source backing `nip_fi_verifier`, exposed so `main.rs`
     /// can warm it at startup and drive the background refresh loop.
     /// `None` iff `nip_fi_verifier` is `None`.
@@ -2039,6 +2053,8 @@ impl AppState {
         let shared_read_wait = db.acquire_timeout() + SHARED_READ_STATEMENT_WAIT;
         let state = Self {
             config: Arc::new(config),
+            #[cfg(test)]
+            empty_group_bindings_for_test: false,
             db,
             redis_pool,
             audit: audit_arc,
@@ -3169,6 +3185,16 @@ impl AppState {
                 self.db.get_member_channels_read_at(user),
             )
             .await?;
+        if crate::group_agent_admission::requires_explicit_membership(self, community_id, pubkey)
+            .await?
+        {
+            return Ok(ChannelAccess {
+                implicit: member.implicit.clone(),
+                member,
+                open: None,
+                member_read,
+            });
+        }
         let open = self
             .open_channels(
                 community_id,

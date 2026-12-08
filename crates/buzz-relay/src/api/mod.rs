@@ -980,4 +980,6 @@ pub(crate) mod artifact_sync;
 #[cfg(test)]
 mod agent_bindings_postgres_tests;
 #[cfg(test)]
+mod group_agent_admission_postgres_tests;
+#[cfg(test)]
 mod media_access_postgres_tests;

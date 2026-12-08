@@ -22,6 +22,11 @@ pub(super) async fn claimant_restricted(
     if super::principal_restricted(tx, community, claimant).await? {
         return Ok(true);
     }
+    let claimant_key = hex::decode(claimant)
+        .map_err(|_| DbError::InvalidData("invalid invitation principal".into()))?;
+    if crate::agent_binding::is_bound(tx, community, &claimant_key).await? {
+        return Err(DbError::AgentKeyGroupBound);
+    }
     let Some(owner) = verified_owner else {
         return Ok(false);
     };
@@ -32,10 +37,7 @@ pub(super) async fn claimant_restricted(
         "SELECT agent_owner_pubkey FROM users WHERE community_id = $1 AND pubkey = $2",
     )
     .bind(community.as_uuid())
-    .bind(
-        hex::decode(claimant)
-            .map_err(|_| DbError::InvalidData("invalid invitation principal".into()))?,
-    )
+    .bind(claimant_key)
     .fetch_optional(&mut *tx)
     .await?;
     let owner_bytes =

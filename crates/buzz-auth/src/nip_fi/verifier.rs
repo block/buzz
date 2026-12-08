@@ -438,7 +438,7 @@ impl<S: IssuerKeySource> FederatedAssertionVerifier<S> {
             .map_err(|_| VerifierError::InvalidSignatureOrClaims)?;
         let claims = parse_unique_claims(token)?;
 
-        enforce_claim_semantics(policy, &claims)?;
+        let client_subject = enforce_claim_semantics(policy, &claims)?;
 
         let subject = claim_string(&claims, SUBJECT_CLAIM, MAX_SUBJECT_BYTES)?;
         let asserted_key = parse_nostr_pubkey_claim(&claims)?;
@@ -461,24 +461,13 @@ impl<S: IssuerKeySource> FederatedAssertionVerifier<S> {
             return Err(VerifierError::StatusWitnessUnavailable);
         }
 
-        // The class follows the token type, the owner claim and the subject
-        // class alone. An unclassified subject was denied above; it would be
-        // a client here, never a person.
-        let actor_class = match policy.token_class() {
-            TokenClass::DedicatedNipFi if owner.is_some() => ActorClass::Agent,
-            TokenClass::DedicatedNipFi => ActorClass::Person,
-            TokenClass::AccessTokenAtJwt { subject_class } => match subject_class.classify(
-                claims
-                    .get(subject_class.marker_claim())
-                    .and_then(Value::as_str),
-            ) {
-                Some(SubjectClass::ResourceOwner) => ActorClass::Person,
-                _ => ActorClass::Client,
-            },
+        let actor_class = match (client_subject, owner) {
+            (true, _) => ActorClass::Client,
+            (false, Some(_)) => ActorClass::Agent,
+            (false, None) => ActorClass::Person,
         };
 
-        // This optional evidence has no effect on admission, capabilities or
-        // class. Agents carry no profile, OAuth client subjects carry no evidence.
+        // Optional evidence does not affect admission, capabilities or class.
         let profile_assertion = if actor_class != ActorClass::Client {
             Some(super::public_profile::ProfileAssertion {
                 issued_at: parse_numeric_date(&claims["iat"])?,
@@ -850,7 +839,7 @@ fn parse_owner_claim(
 fn enforce_claim_semantics(
     policy: &IssuerPolicy,
     claims: &Map<String, Value>,
-) -> Result<(), VerifierError> {
+) -> Result<bool, VerifierError> {
     match policy.token_class() {
         TokenClass::AccessTokenAtJwt { subject_class } => {
             // One non-empty bounded `client_id` is mandatory (exact bytes, no
@@ -868,15 +857,15 @@ fn enforce_claim_semantics(
                 .get(subject_class.marker_claim())
                 .and_then(Value::as_str);
             match subject_class.classify(marker) {
-                Some(SubjectClass::ResourceOwner) => Ok(()),
+                Some(SubjectClass::ResourceOwner) => Ok(false),
                 Some(SubjectClass::ClientSubject) => match subject_class.posture() {
-                    ClientSubjectPosture::AcceptNonColliding => Ok(()),
+                    ClientSubjectPosture::AcceptNonColliding => Ok(true),
                     ClientSubjectPosture::Reject => Err(VerifierError::ClaimContractRejected),
                 },
                 None => Err(VerifierError::ClaimContractRejected),
             }
         }
-        TokenClass::DedicatedNipFi => Ok(()),
+        TokenClass::DedicatedNipFi => Ok(false),
     }
 }
 

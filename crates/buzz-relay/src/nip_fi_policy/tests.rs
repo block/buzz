@@ -67,6 +67,7 @@ async fn fixture(
     )
     .await;
     let mut state = (*base).clone();
+    state.empty_group_bindings_for_test = true;
     Arc::make_mut(&mut state.config).nip_fi.mode = mode;
     Arc::make_mut(&mut state.config)
         .nip_fi

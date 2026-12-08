@@ -146,6 +146,8 @@ pub async fn create_channel(
     )
     .await?;
 
+    refuse_bound_founders(&mut tx, channel_type, created_by, &[]).await?;
+
     sqlx::query(
         r#"
         INSERT INTO channels (id, community_id, name, channel_type, visibility, description, created_by, ttl_seconds, ttl_deadline, labels, unlisted)
@@ -480,30 +482,34 @@ async fn insert_channel_rows(
     Ok(was_created)
 }
 
-/// Refuses a new group whose creator or initial members include a group-bound
-/// key: a group's members are people. Reads under the keys' binding locks, so a concurrent
-/// bind commits first or waits. Other channel types read nothing.
+/// Check explicit invitations before the creator and initial members are
+/// written. A new channel's creator has normal destination add permission.
 async fn refuse_bound_founders(
     tx: &mut crate::CommunityTx,
     channel_type: ChannelType,
     created_by: &[u8],
     members: &[Vec<u8>],
 ) -> Result<()> {
-    if channel_type != ChannelType::Group {
-        return Ok(());
-    }
     let community = tx.community();
     let mut keys: Vec<&[u8]> = members.iter().map(Vec::as_slice).collect();
     keys.push(created_by);
-    if crate::agent_binding::locked_bound_keys(tx.conn(), community, &keys)
-        .await?
-        .is_empty()
-    {
+    let invites =
+        crate::agent_binding::locked_channel_invites(tx.conn(), community, &keys, Some(created_by))
+            .await?;
+    if invites.is_empty() {
         return Ok(());
     }
-    Err(DbError::AccessDenied(
-        crate::agent_binding::GROUP_PEOPLE_ONLY.to_string(),
-    ))
+    if channel_type == ChannelType::Group {
+        return Err(DbError::AccessDenied(
+            crate::agent_binding::GROUP_PEOPLE_ONLY.into(),
+        ));
+    }
+    if invites.contains_key(created_by) || invites.values().any(|allowed| !allowed) {
+        return Err(DbError::AccessDenied(
+            crate::agent_binding::GROUP_AGENT_INVITE.into(),
+        ));
+    }
+    Ok(())
 }
 
 /// The unique index (migration 0083) that keeps two channels the channel

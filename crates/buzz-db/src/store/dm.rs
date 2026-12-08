@@ -128,6 +128,23 @@ async fn agents_among<'e>(
 /// refusal.
 pub type AgentAddPolicy<'a> = &'a (dyn Fn(&str, &[u8]) -> std::result::Result<(), String> + Sync);
 
+async fn check_group_invites(
+    conn: &mut sqlx::PgConnection,
+    community: CommunityId,
+    inviter: &[u8],
+    joining: &[&[u8]],
+) -> Result<()> {
+    let invites =
+        crate::agent_binding::locked_channel_invites(conn, community, joining, Some(inviter))
+            .await?;
+    if invites.contains_key(inviter) || invites.values().any(|allowed| !allowed) {
+        return Err(DbError::AccessDenied(
+            crate::agent_binding::GROUP_AGENT_INVITE.into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Refuse unless every agent in `joining`, other than `actor`, may join by
 /// `policy`. The refusal names the first agent refused, in the order of
 /// `joining`, as `(agent <hex pubkey>)` at its end, so clients can say whose
@@ -359,6 +376,7 @@ async fn find_or_create_dm(
     {
         return Ok((existing, false));
     }
+    check_group_invites(conn, community_id, created_by, participants).await?;
     let hash = opened_identity_hash(participants, &agents, by_people);
     // Messaging one agent alone needs no permission: a new direct DM shares
     // no one's history.
@@ -821,6 +839,7 @@ pub async fn grow_dm(
 
     // Checked only once they are sure to join this DM, not one of its people
     // have elsewhere.
+    check_group_invites(tx.conn(), community_id, actor, &added).await?;
     check_joining_agents(tx.conn(), community_id, actor, &added, policy).await?;
     for pk in &added {
         sqlx::query(

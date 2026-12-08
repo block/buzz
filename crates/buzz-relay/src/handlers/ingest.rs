@@ -1048,7 +1048,18 @@ pub(crate) async fn check_channel_membership(
             Err(e) => return Err(IngestError::Internal(format!("error: database error: {e}"))),
         },
     };
-    if !is_member && channel.visibility != "open" {
+    let can_access = match (is_member, channel.visibility.as_str()) {
+        (true, _) => true,
+        (false, "open") => !crate::group_agent_admission::requires_explicit_membership(
+            state,
+            community_id,
+            pubkey_bytes,
+        )
+        .await
+        .map_err(|error| IngestError::Internal(format!("error: {}", error.kind())))?,
+        (false, _) => false,
+    };
+    if !can_access {
         return Err(IngestError::Rejected(NOT_A_CHANNEL_MEMBER.to_string()));
     }
     if write == ChannelWrite::Post
@@ -3783,6 +3794,18 @@ async fn ingest_event_in_mode(
     }
 
     if kind_u32 == KIND_NIP29_JOIN_REQUEST {
+        if crate::group_agent_admission::requires_explicit_membership(
+            state,
+            tenant.community(),
+            &pubkey_bytes,
+        )
+        .await
+        .map_err(|error| IngestError::Internal(format!("error: {}", error.kind())))?
+        {
+            return Err(IngestError::Rejected(
+                "restricted: group-owned agents must be invited".into(),
+            ));
+        }
         // A join without an h-tag is meaningless — reject early.
         if channel_id.is_none() {
             return Err(IngestError::Rejected(

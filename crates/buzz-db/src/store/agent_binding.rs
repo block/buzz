@@ -413,6 +413,35 @@ pub(crate) async fn locked_bound_keys(
     Ok(bound.into_iter().collect())
 }
 
+pub(crate) const GROUP_AGENT_INVITE: &str =
+    "group-owned agents must be invited by a member of their owning group";
+
+/// A bound target's invitation needs a live binding and a live human role
+/// in its owning group. Hold the same per-key locks as binding creation.
+pub(crate) async fn locked_channel_invites(
+    conn: &mut sqlx::PgConnection,
+    community: CommunityId,
+    keys: &[&[u8]],
+    inviter: Option<&[u8]>,
+) -> Result<std::collections::HashMap<Vec<u8>, bool>> {
+    lock_agent_keys(conn, community, keys).await?;
+    let rows: Vec<(Vec<u8>, bool)> = sqlx::query_as(
+        "SELECT b.agent_pubkey, b.state = 'active' AND EXISTS ( \
+           SELECT 1 FROM channel_members m \
+           WHERE m.community_id = b.community_id AND m.channel_id = b.group_channel_id \
+             AND m.pubkey = $3 AND m.removed_at IS NULL \
+             AND m.role IN ('owner', 'admin', 'member') FOR SHARE \
+         ) FROM agent_group_bindings b \
+         WHERE b.community_id = $1 AND b.agent_pubkey = ANY($2) FOR SHARE",
+    )
+    .bind(community.as_uuid())
+    .bind(keys)
+    .bind(inviter)
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(rows.into_iter().collect())
+}
+
 /// Whether the key has a group binding in any state. Personal-owner writers
 /// call it under the admission lock.
 pub(crate) async fn is_bound(
@@ -573,7 +602,46 @@ fn receipt_tags(
     .collect()
 }
 
+/// The authoritative binding used at relay admission.
+#[derive(Debug, sqlx::FromRow)]
+pub struct AgentBindingAdmission {
+    state: String,
+    /// The exact SPIFFE subject, if the binding pins one.
+    pub workload_subject: Option<String>,
+}
+
+impl AgentBindingAdmission {
+    /// Whether this binding permits admission.
+    pub fn is_active(&self) -> bool {
+        self.state == BindingState::Active.as_str()
+    }
+}
+
 impl crate::Db {
+    /// Read from the writer so suspension and retirement take effect even
+    /// when a valid assertion or a replica still reflects the old state.
+    #[buzz_datastore_tracing::datastore_span(name = "group_agent_admission", system = "postgresql")]
+    pub async fn group_agent_admission(
+        &self,
+        scope: crate::Scope,
+        pubkey: &[u8],
+    ) -> Result<Option<AgentBindingAdmission>> {
+        let community = scope.home_key()?;
+        let mut conn = crate::observability::acquire_writer(
+            &self.pool,
+            crate::observability::WriterOperation::Authorization,
+        )
+        .await?;
+        Ok(sqlx::query_as::<_, AgentBindingAdmission>(
+            "SELECT state, workload_subject FROM agent_group_bindings \
+             WHERE community_id = $1 AND agent_pubkey = $2",
+        )
+        .bind(community.as_uuid())
+        .bind(pubkey)
+        .fetch_optional(&mut *conn)
+        .await?)
+    }
+
     /// Bind an agent key to a group under the admission lock and return the
     /// binding with its relay-signed kind:39011.
     ///

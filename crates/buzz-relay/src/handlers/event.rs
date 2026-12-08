@@ -287,9 +287,16 @@ async fn check_fanout_access(
                 .await
         }
     };
-    match visibility {
-        Ok(v) if v != "private" => return verified(matches),
-        Ok(_) => {}
+    let (mut allowed, needs_membership) = match visibility {
+        Ok(v) if v != "private" && !state.config.group_agent_admission => {
+            return verified(matches);
+        }
+        Ok(v) if v != "private" => matches.into_iter().partition(|(conn_id, _)| {
+            !state
+                .conn_manager
+                .connection_uses_group_agent_admission(*conn_id)
+        }),
+        Ok(_) => (Vec::new(), matches),
         // A deleted channel grants no one access. That is an answer, not a
         // failed check, so its recipients are not unverified.
         Err(buzz_db::DbError::ChannelNotFound(_)) => return verified(Vec::new()),
@@ -302,11 +309,11 @@ async fn check_fanout_access(
                 unverified: matches,
             };
         }
-    }
+    };
 
     // One membership read for every recipient the cache lacks, not one per
     // recipient: each read would wait on the pool in turn.
-    let recipients: Vec<_> = matches
+    let recipients: Vec<_> = needs_membership
         .into_iter()
         .filter_map(|(conn_id, sub_id)| {
             Some((
@@ -323,7 +330,7 @@ async fn check_fanout_access(
             recipients.iter().map(|(.., pubkey)| pubkey.clone()),
         )
         .await;
-    let mut allowed = Vec::with_capacity(recipients.len());
+    allowed.reserve(recipients.len());
     let mut unverified = Vec::new();
     for (conn_id, sub_id, pubkey) in recipients {
         if members.members.contains(&pubkey) {

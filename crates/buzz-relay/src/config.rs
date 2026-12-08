@@ -480,6 +480,9 @@ pub struct Config {
     /// the bindings table (see `docs/agent-group-binding-deployment.md`).
     pub agent_bindings: bool,
 
+    /// Admit group-owned keys with a workload assertion. Default off.
+    pub group_agent_admission: bool,
+
     /// Database resolver bounds (`BUZZ_NIP_FI_RESOLVER_*`,
     /// `BUZZ_NIP_FI_SNAPSHOT_*`). Validated in every mode, so a bad value
     /// fails the deploy that sets it, not the later switch to shadow.
@@ -1761,6 +1764,7 @@ impl Config {
             nip_fi_provision_binding,
             nip_fi_changes: parse_bool("BUZZ_NIP_FI_CHANGES", false)?,
             agent_bindings: parse_bool("BUZZ_AGENT_BINDINGS", false)?,
+            group_agent_admission: parse_bool("BUZZ_GROUP_AGENT_ADMISSION", false)?,
             nip_fi_resolver_bounds,
             nip_fi,
         })

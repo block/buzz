@@ -170,6 +170,7 @@ async fn pod_on(
     resolver.refresh().await.expect("startup load");
 
     let mut state = (*base).clone();
+    state.empty_group_bindings_for_test = true;
     // These witnesses advance the binding clock at the tenant-read seam;
     // keep policy independent so its added writer read cannot consume that hook.
     state.nip_fi_policy = Arc::new(crate::nip_fi_policy::OptionalPolicy);

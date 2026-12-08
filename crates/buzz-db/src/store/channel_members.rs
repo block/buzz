@@ -253,6 +253,14 @@ impl ChannelMembershipLocks<'_> {
         let community_id = self.tx.community();
         crate::store::reference_check::require_channel(self.tx.conn(), community_id, channel_id)
             .await?;
+        if !crate::agent_binding::locked_bound_keys(self.tx.conn(), community_id, &[pubkey])
+            .await?
+            .is_empty()
+        {
+            return Err(DbError::AccessDenied(
+                crate::agent_binding::GROUP_AGENT_INVITE.into(),
+            ));
+        }
         sqlx::query(
             r#"
             INSERT INTO channel_members (community_id, channel_id, pubkey, role, invited_by)
@@ -952,22 +960,6 @@ fn check_distinct_targets(targets: &[MemberPut<'_>]) -> Result<()> {
     }
 }
 
-/// The targets of a group roster write that have a group binding (see
-/// [`crate::agent_binding::locked_bound_keys`]). Other channel types read
-/// nothing.
-async fn group_bound_targets(
-    tx: &mut CommunityTx,
-    channel_type: &str,
-    targets: &[MemberPut<'_>],
-) -> Result<std::collections::HashSet<Vec<u8>>> {
-    if channel_type != "group" {
-        return Ok(std::collections::HashSet::new());
-    }
-    let community = tx.community();
-    let keys: Vec<&[u8]> = targets.iter().map(|target| target.pubkey).collect();
-    crate::agent_binding::locked_bound_keys(tx.conn(), community, &keys).await
-}
-
 /// The decisions and upsert of [`put_members`], on a transaction that holds
 /// `channel_id`'s [`lock_channel_for_member_put`] locks. The caller owns the
 /// commit.
@@ -983,7 +975,10 @@ async fn put_members_on(
     let private = channel.visibility == "private";
     let join_role = buzz_core::channel::ChannelJoinRole::parse_fail_closed(&channel.join_role);
     let admin_adds = channel.admin_adds;
-    let bound = group_bound_targets(tx, &channel.channel_type, targets).await?;
+    let keys: Vec<_> = targets.iter().map(|target| target.pubkey).collect();
+    let group_invites =
+        crate::agent_binding::locked_channel_invites(tx.conn(), community_id, &keys, invited_by)
+            .await?;
 
     // Active roles of everyone the decisions read: the targets and the actor.
     let mut involved: Vec<Vec<u8>> = targets.iter().map(|t| t.pubkey.to_vec()).collect();
@@ -1017,12 +1012,14 @@ async fn put_members_on(
             ))));
             continue;
         }
-        if bound.contains(target.pubkey) {
-            decided.push(Err(DbError::AccessDenied(
-                crate::agent_binding::GROUP_PEOPLE_ONLY.to_string(),
-            )));
+        if let Some(reason) = group_agent_put_refusal(
+            &channel.channel_type,
+            group_invites.get(target.pubkey).copied(),
+        ) {
+            decided.push(Err(DbError::AccessDenied(reason.into())));
             continue;
         }
+
         let actor = invited_by.unwrap_or(target.pubkey);
         let current_role = roles.get(target.pubkey).cloned();
         if archived && current_role.is_none() {
@@ -1142,6 +1139,14 @@ async fn put_members_on(
             Ok(PutMemberResult { member, prior_role })
         })
         .collect())
+}
+
+fn group_agent_put_refusal(channel_type: &str, invite: Option<bool>) -> Option<&'static str> {
+    match (channel_type, invite) {
+        ("group", Some(_)) => Some(crate::agent_binding::GROUP_PEOPLE_ONLY),
+        (_, Some(false)) => Some(crate::agent_binding::GROUP_AGENT_INVITE),
+        _ => None,
+    }
 }
 
 /// The client-visible reason for a [`buzz_core::channel::MemberPutDenial`].

@@ -1,69 +1,26 @@
 # Agent group binding deployment
 
-A group can own an agent key ([NIP-OA, Group Ownership](nips/NIP-OA.md#group-ownership)).
-The relay stores each binding in `agent_group_bindings` (migration
-`20261209180420_agent_group_bindings.sql`), and serves new bindings at
-`POST /agent-bindings` only when `BUZZ_AGENT_BINDINGS=true`. The default is
-off, and while it is off the route answers 404.
+A group can own an agent key through [NIP-OA group ownership](nips/NIP-OA.md#group-ownership). The relay stores the binding in `agent_group_bindings` (migration `20261209180420_agent_group_bindings.sql`). Two process startup settings default to false.
 
-This release does not make relay admission check bindings. Admission is NIP-42
-auth, NIP-FI tokens and relay invite claims, including an ordinary invite with
-no owner, which still admits a bound key. Do not turn bindings on in
-production until a release whose admission paths all enforce the binding
-serves everywhere.
+- `BUZZ_AGENT_BINDINGS` exposes `POST /agent-bindings` for signed binding requests.
+- `BUZZ_GROUP_AGENT_ADMISSION` lets a bound key authenticate with a verified workload assertion. A bound key needs an active binding in the request community. If the binding records a workload subject, the assertion subject must match it exactly.
 
-Keep the flag off for rollout until `POST /agent-bindings` also lets a shared
-agent bind only to a group its operator provisioned. Today it accepts any live
-group in which the caller is an owner, admin or member, and any community
-member can create a group. Restricting group creation alone is not enough,
-because groups that already exist would still be eligible.
+Configure a separate issuer in `BUZZ_NIP_FI_ISSUERS` with `"token_class": "at+jwt"` and a subject classifier such as `"subject_class": {"marker_claim": "sub_type", "client_subject_values": ["workload"]}`. List the issuer only in the intended community's `authorized_issuers`. The assertion's `aud` is that community's canonical URI. The issuer sets `sub` to the SPIFFE ID and `nostr_pubkey` to the enrolled 32-byte Nostr key in lowercase hex. It includes a `client_id` and the configured marker. The key holder proves possession with the normal NIP-42 or NIP-98 flow.
 
-## Why the order matters
+Use NIP-FI enforce mode for the pilot. A group owner, admin, or member with the destination's existing add permission explicitly invites the agent to each channel.
 
-The binding is enforced by every writer that reads the table:
+## Enable a pilot
 
-- The personal owner writer refuses a bound key (`user.rs`, shared by direct
-  links and invite claims).
-- The group roster writer refuses a bound key in any role
-  (`put_members_on` in `channel_members.rs`).
-- A group archive, restore or delete moves the group's bindings.
+Enable `BUZZ_AGENT_BINDINGS` only in test deployments until the bind route permits shared agents to bind only to groups their operator provisioned. Today the route accepts any live group where the caller is an owner, admin, or member. Restricting group creation alone would still leave existing groups eligible.
 
-A relay release from before this table ignores it. If that release serves
-while a binding exists, it can give the bound key a personal owner, or put it
-in a group. A deletion executor from before the
-table leaves its rows behind (see the tenant-table rules in
-[database.md](database.md)).
+1. Apply the binding migration. Upgrade every deletion executor to a build that knows the table, or suspend the executors and let in-flight jobs finish.
+2. Deploy Groups v1 and group creation. Before enabling either pilot flag, verify that every serving relay enforces bindings at admission and that the bind route accepts only groups provisioned for shared agents. Check group creation on the target relay.
+3. Set both flags only on the intended deployment. Add the workload issuer to the target community's allowlist. Keep any other communities on the existing issuer policies.
+4. With a signed request, bind a fresh agent key. Invite it to one channel. Confirm signed HTTP and WebSocket admission and an accepted post there. Confirm an ordinary invite claim and a post in a second, uninvited channel are denied.
 
-## Turn it on
+## Stop a pilot
 
-1. Apply the migration before or with the first release that has the table.
-2. Upgrade every deletion executor that can run, including any drain job
-   pinned to its own image, to a release that lists `agent_group_bindings`.
-   Or suspend the executors and wait until no run is in flight.
-3. Upgrade every serving relay to a release that has the table. Leave
-   `BUZZ_AGENT_BINDINGS` unset during the rollout, so a mixed fleet writes no
-   binding.
-4. In production, also deploy binding-aware admission on every relay, and a
-   bind route that accepts only groups provisioned for shared agents (see
-   above). Until both ship, turn bindings on only in a test deployment.
-5. Set `BUZZ_AGENT_BINDINGS=true` on every relay.
-6. Check it: bind one key, confirm that a personal claim of that key is
-   refused and, in production, that an ordinary invite claim by it is
-   refused, then delete a test community that has a binding and confirm the
-   row is gone.
-
-## Turn it off or roll back
-
-- **Stop new bindings:** unset `BUZZ_AGENT_BINDINGS`. Existing bindings stay
-  in force, because the writers above still read them.
-- **Roll back a release while no binding exists:** safe. Keep the table.
-- **Roll back a release once any binding exists:** the rollback target must
-  enforce the existing bindings: it must have the table, the writers above
-  and, in production, binding-aware admission. An older release ignores the
-  bindings, as above. To check whether any binding exists:
-
-  ```sql
-  SELECT community_id, count(*) FROM agent_group_bindings GROUP BY 1;
-  ```
-
-- **Never drop the table** while a deletion executor that can run lists it.
+1. Archive the pilot groups to suspend their bindings and disconnect their current sockets.
+2. Unset both flags and remove the pilot issuer from the community allowlist. Roll the relay deployment and confirm every serving instance has the updated configuration.
+3. Verify a bound key cannot authenticate with its remaining assertion. Verify a previously connected pilot socket is closed and ordinary human and personal-agent access still works.
+4. Keep the binding table and use only releases that enforce existing bindings when rolling back the relay. The rollout stops new access while preserving binding records and revocation state.

@@ -38,6 +38,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
+use buzz_auth::nip_fi::config::SubjectClassContract;
 use buzz_auth::nip_fi::provision::canonical_authority;
 use buzz_auth::{
     validate_nip_fi_config, CommunityBinding, FreshnessClass, IssuerJwksConfig, IssuerPolicy,
@@ -107,6 +108,8 @@ pub(super) struct IssuerEnvConfig {
     pub audiences: bool,
     /// `"at+jwt"` or `"nip-fi+jwt"`.
     pub token_class: TokenClassEnvConfig,
+    /// Required for the separate workload issuer.
+    pub subject_class: Option<SubjectClassEnvConfig>,
     /// Algorithm names, e.g. `["ES256", "RS256"]`.
     pub algorithms: Vec<String>,
     /// Accepted clock skew in seconds (≤ 300).
@@ -146,6 +149,13 @@ pub(super) struct IssuerEnvConfig {
     pub public_issuer_label: Option<String>,
     /// Seconds between unchanged-name refreshes (default one hour).
     pub verified_at_refresh_seconds: Option<u32>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct SubjectClassEnvConfig {
+    marker_claim: String,
+    client_subject_values: Vec<String>,
 }
 
 /// Token-class discriminant in the issuer config JSON.
@@ -782,18 +792,17 @@ fn build_issuer(entry: &IssuerEnvConfig) -> Result<(IssuerPolicy, IssuerJwksConf
         .map(|s| parse_algorithm(s))
         .collect::<Result<_, _>>()?;
 
-    let token_class = match entry.token_class {
-        TokenClassEnvConfig::DedicatedNipFi => TokenClass::DedicatedNipFi,
-        TokenClassEnvConfig::AccessTokenAtJwt => {
-            // at+jwt requires a SubjectClassContract; for simplicity in the
-            // initial deployment, dedicated nip-fi+jwt is the expected class.
-            // at+jwt support is left for a follow-up — fail closed with a
-            // clear message so operators know the required fields.
-            return Err("\"at+jwt\" token class requires a subject-class contract; \
-                 use \"nip-fi+jwt\" for initial deployments or add \
-                 subject_class fields to the issuer config"
-                .to_string());
+    let token_class = match (&entry.token_class, &entry.subject_class) {
+        (TokenClassEnvConfig::DedicatedNipFi, None) => TokenClass::DedicatedNipFi,
+        (TokenClassEnvConfig::AccessTokenAtJwt, Some(contract)) => {
+            let subject_class = SubjectClassContract::client_subjects_only(
+                contract.marker_claim.clone(),
+                contract.client_subject_values.clone(),
+            )
+            .map_err(|error| error.to_string())?;
+            TokenClass::AccessTokenAtJwt { subject_class }
         }
+        _ => return Err("\"subject_class\" is required only for \"at+jwt\" issuers".into()),
     };
 
     let jwks_contract = match entry.jwks_transport {

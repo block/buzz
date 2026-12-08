@@ -239,16 +239,47 @@ impl SubjectClassContract {
         client_subject_values: Vec<String>,
         posture: ClientSubjectPosture,
     ) -> Result<Self, IssuerPolicyError> {
+        if resource_owner_values.is_empty() {
+            return Err(IssuerPolicyError::NonExclusiveSubjectClass);
+        }
+        Self::build(
+            marker_claim,
+            resource_owner_values,
+            client_subject_values,
+            posture,
+        )
+    }
+
+    /// A separate workload issuer classifies only OAuth client subjects.
+    pub fn client_subjects_only(
+        marker_claim: String,
+        client_subject_values: Vec<String>,
+    ) -> Result<Self, IssuerPolicyError> {
+        Self::build(
+            marker_claim,
+            Vec::new(),
+            client_subject_values,
+            ClientSubjectPosture::AcceptNonColliding,
+        )
+    }
+
+    fn build(
+        marker_claim: String,
+        resource_owner_values: Vec<String>,
+        client_subject_values: Vec<String>,
+        posture: ClientSubjectPosture,
+    ) -> Result<Self, IssuerPolicyError> {
         if marker_claim.is_empty() || marker_claim.len() > MAX_CLAIM_NAME_LEN {
             return Err(IssuerPolicyError::InvalidSubjectClaim);
         }
-        let bounded = |vs: &[String]| {
-            !vs.is_empty()
-                && vs
-                    .iter()
-                    .all(|v| !v.is_empty() && v.len() <= MAX_CLAIM_VALUE_LEN)
-        };
-        if !bounded(&resource_owner_values) || !bounded(&client_subject_values) {
+        if client_subject_values.is_empty() {
+            return Err(IssuerPolicyError::NonExclusiveSubjectClass);
+        }
+        let bounded = resource_owner_values
+            .iter()
+            .chain(&client_subject_values)
+            .all(|v| (1..=MAX_CLAIM_VALUE_LEN).contains(&v.len()));
+        if !bounded {
             return Err(IssuerPolicyError::NonExclusiveSubjectClass);
         }
         // These value sets are consumed as membership sets during

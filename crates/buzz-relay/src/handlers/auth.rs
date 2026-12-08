@@ -319,8 +319,20 @@ pub(crate) async fn final_admission_denial(
     pubkey: nostr::PublicKey,
     auth_tag_json: Option<&str>,
     signed_auth_created_at: Option<u64>,
-    token_owner: Option<nostr::PublicKey>,
+    assertion: Option<&buzz_auth::VerifiedAssertion>,
 ) -> Option<AdmissionDenial> {
+    if let Err(class) =
+        crate::group_agent_admission::authorize(state, community, pubkey, assertion).await
+    {
+        return Some(AdmissionDenial {
+            metric: "group_agent_admission",
+            reason: crate::group_agent_admission::REFUSAL,
+            outcome: AuthOutcome::NotRelayMember,
+            class,
+            owner_reason: None,
+        });
+    }
+    let token_owner = assertion.and_then(buzz_auth::VerifiedAssertion::owner);
     let ban = community_ban_verdict(
         state,
         community,
@@ -951,7 +963,7 @@ pub async fn handle_auth(event: nostr::Event, conn: Arc<ConnectionState>, state:
                 pubkey,
                 auth_tag_json.as_deref(),
                 Some(signed_auth_created_at),
-                token_owner,
+                conn.nip_fi_assertion.as_ref(),
             )
             .await
             {
@@ -1044,6 +1056,10 @@ pub async fn handle_auth(event: nostr::Event, conn: Arc<ConnectionState>, state:
             // the ones they have never been in, under this socket's effect
             // permits. Agents are not.
             let auto_join = !admitted_agent
+                && !conn
+                    .nip_fi_assertion
+                    .as_ref()
+                    .is_some_and(buzz_auth::VerifiedAssertion::is_client_subject)
                 && !crate::members_only::for_tenant(&state, &conn.tenant)
                     .await
                     .unwrap_or(true);

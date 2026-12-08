@@ -1156,7 +1156,7 @@ async fn run_active_audio_connection(
                 pubkey,
                 auth_tag_json.as_deref(),
                 Some(signed_auth_created_at),
-                token_owner,
+                nip_fi_assertion.as_ref(),
             )
             .await
         }
@@ -3332,6 +3332,20 @@ async fn check_membership_for_admission(
         .is_member_cached(tenant.community(), channel_id, pubkey_bytes)
         .await
         .map_err(AdmissionRefusal::Dependency)?;
+
+    if !is_member
+        && crate::group_agent_admission::requires_explicit_membership(
+            state,
+            tenant.community(),
+            pubkey_bytes,
+        )
+        .await
+        .map_err(AdmissionRefusal::Dependency)?
+    {
+        return Err(AdmissionRefusal::Denied(
+            "only members can join huddles in this channel",
+        ));
+    }
 
     // An ephemeral huddle is its own channel with its own roles: a guest of
     // the huddle cannot join it either, even when they may write in the

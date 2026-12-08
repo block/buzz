@@ -531,6 +531,9 @@ where
             .await;
         }
         let proof = proof?;
+        authorize_group_agent(owner_state, headers, proof.pubkey, None)
+            .await
+            .map_err(|class| group_agent_denial(slot, class))?;
         return Ok(NipFiAdmission {
             proven_pubkey: proof.pubkey,
             assertion: None,
@@ -542,61 +545,67 @@ where
     }
 
     let community = resolve_for_admission(communities, headers).await;
-    // Every denial names the verified NIP-98 key, as shadow's does.
-    let signed = std::cell::Cell::new(None);
-    let extract_nip98 = || {
-        let proof = extract_nip98();
-        signed.set(proof.as_ref().ok().filter(|p| p.signed).map(|p| p.pubkey));
-        proof
-    };
-    let record = |deny: WouldDeny| {
-        let label = crate::nip_fi_shadow::label(&community);
-        crate::nip_fi_shadow::record_denial("http", label, deny.by(signed.get()));
-    };
-    let (proof, assertion, now_mono) = evaluate_enforce_steps(
-        headers,
-        community.as_deref(),
-        verifier,
-        deny_map,
-        extract_nip98,
-    )
-    .map_err(
-        |EnforceDenial {
-             deny,
-             pubkey,
-             result,
-         }| {
-            record(deny);
-            if let Some(result) = result {
-                slot.attempt(AuthMethod::NipFi, pubkey, pubkey.is_some());
-                slot.finish(result);
-            }
-            let reason = match deny.stage {
-                Stage::Pairing => Some("nip_fi_http_key_mismatch"),
-                Stage::DenySet if deny.class == DenialClass::AuthorizationDenied => {
-                    Some("nip_fi_http_denied_pubkey")
+    let (proof, assertion, now_mono) = {
+        // Every denial names the verified NIP-98 key, as shadow's does.
+        let signed = std::cell::Cell::new(None);
+        let extract_nip98 = || {
+            let proof = extract_nip98();
+            signed.set(proof.as_ref().ok().filter(|p| p.signed).map(|p| p.pubkey));
+            proof
+        };
+        let record = |deny: WouldDeny| {
+            let label = crate::nip_fi_shadow::label(&community);
+            crate::nip_fi_shadow::record_denial("http", label, deny.by(signed.get()));
+        };
+        evaluate_enforce_steps(
+            headers,
+            community.as_deref(),
+            verifier,
+            deny_map,
+            extract_nip98,
+        )
+        .map_err(
+            |EnforceDenial {
+                 deny,
+                 pubkey,
+                 result,
+             }| {
+                record(deny);
+                if let Some(result) = result {
+                    slot.attempt(AuthMethod::NipFi, pubkey, pubkey.is_some());
+                    slot.finish(result);
                 }
-                _ => None,
-            };
-            if let Some(reason) = reason {
-                metrics::counter!("buzz_auth_failures_total", "reason" => reason).increment(1);
-            }
-            if deny.stage == Stage::Community {
-                crate::nip_fi_core::community_denial(communities, headers, deny.class)
-            } else {
-                http_denial(deny.class)
-            }
-        },
-    )?;
+                let reason = match deny.stage {
+                    Stage::Pairing => Some("nip_fi_http_key_mismatch"),
+                    Stage::DenySet if deny.class == DenialClass::AuthorizationDenied => {
+                        Some("nip_fi_http_denied_pubkey")
+                    }
+                    _ => None,
+                };
+                if let Some(reason) = reason {
+                    metrics::counter!("buzz_auth_failures_total", "reason" => reason).increment(1);
+                }
+                if deny.stage == Stage::Community {
+                    crate::nip_fi_core::community_denial(communities, headers, deny.class)
+                } else {
+                    http_denial(deny.class)
+                }
+            },
+        )?
+    };
+    authorize_group_agent(owner_state, headers, proof.pubkey, Some(&assertion))
+        .await
+        .map_err(|class| group_agent_denial(slot, class))?;
     // The handler may have awaited (tenant lookup) since the guard resolved
     // the community; a snapshot that went stale meanwhile admits nothing.
     if let Ok(community) = &community {
         community.deadline().check().map_err(|class| {
-            record(WouldDeny::new(
-                Stage::Deadline,
-                class,
-                crate::nip_fi_shadow::STALE,
-            ));
+            crate::nip_fi_shadow::record_denial(
+                "http",
+                crate::nip_fi_shadow::label(&Ok(community.clone())),
+                WouldDeny::new(Stage::Deadline, class, crate::nip_fi_shadow::STALE)
+                    .by(Some(proof.pubkey)),
+            );
             slot.attempt(AuthMethod::NipFi, Some(proof.pubkey), true);
             slot.finish(AuthResult::Denied(
                 crate::access::AuthReason::AuthorizationUnavailable,
@@ -620,6 +629,45 @@ where
         extra: proof.extra,
         signed: proof.signed,
     })
+}
+
+async fn authorize_group_agent(
+    state: Option<&crate::state::AppState>,
+    headers: &HeaderMap,
+    pubkey: PublicKey,
+    assertion: Option<&VerifiedAssertion>,
+) -> Result<(), DenialClass> {
+    let Some(state) = state else { return Ok(()) };
+    #[cfg(test)]
+    if state.empty_group_bindings_for_test {
+        return match assertion {
+            Some(assertion) if assertion.actor_class() == buzz_auth::ActorClass::Client => {
+                Err(DenialClass::AuthorizationDenied)
+            }
+            _ => Ok(()),
+        };
+    }
+    let host = headers
+        .get(axum::http::header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    let tenant = match crate::nip_fi_policy::request_tenant(host) {
+        Some(tenant) => tenant.ok_or(DenialClass::AuthorizationUnavailable)?,
+        None => crate::tenant::bind_community(state, host)
+            .await
+            .map_err(|_| DenialClass::AuthorizationUnavailable)?,
+    };
+    crate::group_agent_admission::authorize(state, tenant.community(), pubkey, assertion).await
+}
+
+fn group_agent_denial(slot: &AccessSlot, class: DenialClass) -> Response<Body> {
+    let reason = if class == DenialClass::AuthorizationDenied {
+        crate::access::AuthReason::NotRelayMember
+    } else {
+        crate::access::AuthReason::AuthorizationUnavailable
+    };
+    slot.finish(AuthResult::Denied(reason));
+    http_denial(class)
 }
 
 /// Record the verdict enforce would reach for a request whose NIP-98 step
@@ -2565,11 +2613,12 @@ mod tests {
         assert_eq!(line["outcome"], "undecided", "{line}");
     }
 
-    /// HTTP NIP-FI admission must capture a monotonic instant without touching
-    /// Postgres so a closed writer pool never 503s ordinary HTTP ingress.
+    /// Capture the assertion's monotonic admission time before the storage
+    /// clock projection is available. Model an empty group binding store.
     #[tokio::test]
-    async fn http_admission_records_monotonic_instant_without_touching_database() {
+    async fn http_admission_records_monotonic_instant_without_a_storage_clock() {
         let mut state = (*crate::state::tests::test_state().await).clone();
+        state.empty_group_bindings_for_test = true;
         let closed_pool = sqlx::postgres::PgPoolOptions::new()
             .max_connections(1)
             .connect_lazy("postgres://buzz:buzz@127.0.0.1:1/unused")
@@ -2591,7 +2640,8 @@ mod tests {
             Some(&state),
         )
         .await
-        .expect("HTTP admission must never query Postgres");
+        .expect("HTTP admission with an empty binding store and no storage clock");
         assert!(admitted.admitted_at_mono().is_some());
+        assert!(admitted.admitted_at_storage.is_none());
     }
 }

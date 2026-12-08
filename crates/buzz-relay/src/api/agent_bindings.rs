@@ -114,6 +114,12 @@ async fn answer(
         } => (binding, receipt, created),
     };
     if created {
+        state.disconnect_pubkey_clusterwide(
+            tenant,
+            &binding.agent_pubkey,
+            &receipt.event.id.to_hex(),
+            "restricted: group-owned agent credentials required",
+        );
         crate::handlers::event::dispatch_persistent_event(
             tenant,
             state,

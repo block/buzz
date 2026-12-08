@@ -252,11 +252,16 @@ pub(crate) fn assertion_denied(
 #[derive(Clone)]
 pub(crate) struct NipFiSession {
     issuer: String,
+    client_subject: bool,
     owner: Option<[u8; 32]>,
     issued_at: chrono::DateTime<chrono::Utc>,
 }
 
 impl NipFiSession {
+    pub(crate) fn is_client_subject(&self) -> bool {
+        self.client_subject
+    }
+
     /// The verified owner of an agent assertion; `None` for a user's own.
     pub(crate) fn owner(&self) -> Option<[u8; 32]> {
         self.owner
@@ -275,6 +280,7 @@ impl NipFiSession {
     ) -> Self {
         Self {
             issuer: issuer.into(),
+            client_subject: false,
             owner,
             issued_at,
         }
@@ -283,6 +289,7 @@ impl NipFiSession {
     pub(crate) fn from_assertion(assertion: &VerifiedAssertion) -> Self {
         Self {
             issuer: assertion.identity().issuer().to_owned(),
+            client_subject: assertion.actor_class() == buzz_auth::ActorClass::Client,
             owner: assertion.owner().map(|owner| owner.to_bytes()),
             issued_at: assertion.issued_at(),
         }

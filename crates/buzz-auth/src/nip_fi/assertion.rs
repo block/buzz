@@ -213,6 +213,11 @@ impl VerifiedAssertion {
         self.actor_class
     }
 
+    /// Whether the verified assertion represents an OAuth client.
+    pub const fn is_client_subject(&self) -> bool {
+        matches!(self.actor_class, ActorClass::Client)
+    }
+
     /// The canonical closed claims/capabilities carried by the assertion.
     pub const fn capabilities(&self) -> &CanonicalCapabilities {
         &self.capabilities

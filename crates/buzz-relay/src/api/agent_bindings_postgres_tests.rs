@@ -42,14 +42,14 @@ impl buzz_auth::Nip98ReplayGuard for SeenOnce {
 
 /// A community with one group, on state whose replay set refuses a reused
 /// proof.
-struct Bindings {
-    state: Arc<AppState>,
-    tenant: TenantContext,
-    group: Uuid,
+pub(super) struct Bindings {
+    pub(super) state: Arc<AppState>,
+    pub(super) tenant: TenantContext,
+    pub(super) group: Uuid,
 }
 
 impl Bindings {
-    async fn new(owner: &Keys, members: &[&Keys], enabled: bool) -> Self {
+    pub(super) async fn new(owner: &Keys, members: &[&Keys], enabled: bool) -> Self {
         let mut state = Arc::try_unwrap(state().await).unwrap_or_else(|_| panic!("sole state"));
         state.nip98_replay = Arc::new(SeenOnce::default());
         Arc::make_mut(&mut state.config).agent_bindings = enabled;
@@ -73,7 +73,7 @@ impl Bindings {
 
     /// A kind:24246 bind request for `agent`, signed by `creator` `age_secs`
     /// ago.
-    fn request(&self, creator: &Keys, agent: &Keys, age_secs: u64) -> Event {
+    pub(super) fn request(&self, creator: &Keys, agent: &Keys, age_secs: u64) -> Event {
         let created_at = nostr::Timestamp::now().as_secs() - age_secs;
         EventBuilder::new(Kind::Custom(24246), "")
             .tags([
@@ -113,7 +113,7 @@ impl Bindings {
     }
 
     /// Submit `request` as `agent`, with a fresh NIP-98 proof over the body.
-    async fn submit(&self, agent: &Keys, request: &Event) -> (StatusCode, Value) {
+    pub(super) async fn submit(&self, agent: &Keys, request: &Event) -> (StatusCode, Value) {
         let body = json!({ "request": request }).to_string();
         let auth = nip98(agent, &self.endpoint(), Some(body.as_bytes()));
         self.post(self.tenant.host(), auth, &body).await
@@ -121,10 +121,11 @@ impl Bindings {
 }
 
 /// A NIP-98 header for `url`, with a `payload` tag only when `payload` is set.
-fn nip98(keys: &Keys, url: &str, payload: Option<&[u8]>) -> String {
+pub(super) fn nip98(keys: &Keys, url: &str, payload: Option<&[u8]>) -> String {
     let mut tags = vec![
         Tag::parse(["u", url]).expect("u"),
         Tag::parse(["method", "POST"]).expect("method"),
+        Tag::parse(["test_request", &Uuid::new_v4().to_string()]).expect("unique proof"),
     ];
     if let Some(body) = payload {
         tags.push(Tag::parse(["payload", &hex::encode(Sha256::digest(body))]).expect("payload"));
