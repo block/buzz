@@ -1450,6 +1450,30 @@ fn check_approver_spec(approver_spec: &str, requester_hex: &str) -> Result<(), I
     )))
 }
 
+/// Where an approval grant or deny is stored: its workflow's channel, so
+/// only that channel's readers see the approver's note, whatever channel the
+/// event's `h` names. A workflow with no channel keeps it in the community
+/// home, where the workflow itself lives.
+async fn approval_channel(
+    state: &Arc<AppState>,
+    tenant: &TenantContext,
+    workflow_id: Uuid,
+) -> Result<CommandChannel, IngestError> {
+    let workflow = state
+        .db
+        .get_workflow(Scope::Community(tenant.community()), workflow_id)
+        .await
+        .map_err(|e| match e {
+            buzz_db::DbError::NotFound(_) => {
+                IngestError::Rejected("invalid: approval's workflow not found".into())
+            }
+            e => IngestError::Internal(format!("error: db get_workflow: {e}")),
+        })?;
+    Ok(workflow
+        .channel_id
+        .map_or(CommandChannel::Home, CommandChannel::Channel))
+}
+
 async fn handle_approval_grant(
     tenant: &TenantContext,
     state: &Arc<AppState>,
@@ -1494,7 +1518,8 @@ async fn handle_approval_grant(
     check_approver_spec(&approval.approver_spec, &self_hex)?;
 
     // Persist the command event — returns open transaction
-    let tx = match persist_command_event(&state.db, tenant, event, CommandChannel::Home).await? {
+    let channel = approval_channel(state, tenant, approval.workflow_id).await?;
+    let tx = match persist_command_event(&state.db, tenant, event, channel).await? {
         PersistResult::Duplicate => {
             return Ok(IngestResult {
                 event_id: event.id.to_hex(),
@@ -1605,7 +1630,8 @@ async fn handle_approval_deny(
     check_approver_spec(&approval.approver_spec, &self_hex)?;
 
     // Persist the command event — returns open transaction
-    let tx = match persist_command_event(&state.db, tenant, event, CommandChannel::Home).await? {
+    let channel = approval_channel(state, tenant, approval.workflow_id).await?;
+    let tx = match persist_command_event(&state.db, tenant, event, channel).await? {
         PersistResult::Duplicate => {
             return Ok(IngestResult {
                 event_id: event.id.to_hex(),

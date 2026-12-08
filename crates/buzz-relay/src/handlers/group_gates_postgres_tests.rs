@@ -1,7 +1,8 @@
 //! Postgres-backed tests for the ways into a group that are not posts: a
 //! command kind with a stray `h`, an operator kick's notice, a kind:9021 or
 //! a management kind with content, and a typing indicator or an edit whose
-//! channel read missed while a group was being created.
+//! channel read missed while a group was being created; and where an
+//! approval command is stored instead of its `h` channel.
 
 use std::sync::Arc;
 
@@ -10,7 +11,9 @@ use nostr::{EventBuilder, Keys, Kind, Tag};
 use serde_json::json;
 use uuid::Uuid;
 
-use super::group_state_postgres_tests::{community, http_auth, make_group, req_event_ids, state};
+use super::group_state_postgres_tests::{
+    community, create_channel, http_auth, make_group, req_event_ids, state,
+};
 use crate::handlers::ingest::ingest_event;
 use crate::state::AppState;
 
@@ -40,9 +43,15 @@ async fn publish(
     }
 }
 
-/// A pending approval anyone may act on; returns its token hash, the value a
-/// kind:46030 or 46031 names in its `d` tag.
-async fn pending_approval(state: &AppState, tenant: &TenantContext, owner: &Keys) -> String {
+/// A pending approval anyone may act on, in a workflow of `channel` or of
+/// the community home; returns its token hash, the value a kind:46030 or
+/// 46031 names in its `d` tag.
+async fn pending_approval(
+    state: &AppState,
+    tenant: &TenantContext,
+    owner: &Keys,
+    channel: Option<Uuid>,
+) -> String {
     use sha2::{Digest, Sha256};
 
     let scope = || buzz_db::Scope::Home(tenant.community());
@@ -55,7 +64,9 @@ async fn pending_approval(state: &AppState, tenant: &TenantContext, owner: &Keys
     let workflow = state
         .db
         .create_workflow(
-            scope(),
+            channel.map_or_else(scope, |channel| {
+                buzz_db::Scope::Channel(tenant.community(), channel)
+            }),
             &owner_bytes,
             "approval-test",
             r#"{"trigger":{"on":"manual"},"steps":[]}"#,
@@ -119,7 +130,7 @@ async fn a_command_with_a_stray_h_is_not_stored_in_a_group() {
     )
     .await
     .expect("open a DM");
-    let grant_hash = pending_approval(&state, &tenant, &owner).await;
+    let grant_hash = pending_approval(&state, &tenant, &owner, None).await;
     let grant = publish(
         &state,
         &tenant,
@@ -130,7 +141,7 @@ async fn a_command_with_a_stray_h_is_not_stored_in_a_group() {
     )
     .await
     .expect("grant an approval");
-    let deny_hash = pending_approval(&state, &tenant, &owner).await;
+    let deny_hash = pending_approval(&state, &tenant, &owner, None).await;
     let deny = publish(
         &state,
         &tenant,
@@ -151,6 +162,63 @@ async fn a_command_with_a_stray_h_is_not_stored_in_a_group() {
     .await;
     for (name, id) in [("DM open", open), ("grant", grant), ("deny", deny)] {
         assert!(!read.contains(&id), "the {name} is stored in the group");
+    }
+}
+
+/// An approval grant or deny is stored under its workflow's channel, so a
+/// community member outside that private channel can't read the approver's
+/// note with a kind-only query, whatever `h` the approval carries.
+/// Mutation: persist either with `CommandChannel::Home` → the outsider's
+/// kind-only read returns it → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn an_approval_stays_in_its_workflow_channel() {
+    let state = state().await;
+    let tenant = community(&state, "approval-channel").await;
+    let (owner, outsider) = (Keys::generate(), Keys::generate());
+    let private = create_channel(&state, &tenant, &owner, &[&["visibility", "private"]]).await;
+    let stream = create_channel(&state, &tenant, &outsider, &[]).await;
+    let (h_private, h_stream) = (private.to_string(), stream.to_string());
+
+    let grant_hash = pending_approval(&state, &tenant, &owner, Some(private)).await;
+    let grant = publish(
+        &state,
+        &tenant,
+        &owner,
+        46030,
+        "ship it",
+        &[&["d", &grant_hash], &["h", &h_private]],
+    )
+    .await
+    .expect("grant an approval");
+    let deny_hash = pending_approval(&state, &tenant, &owner, Some(private)).await;
+    let deny = publish(
+        &state,
+        &tenant,
+        &owner,
+        46031,
+        "not yet",
+        &[&["d", &deny_hash], &["h", &h_stream]],
+    )
+    .await
+    .expect("deny an approval");
+
+    let outsider_read =
+        req_event_ids(&state, &tenant, &outsider, json!({"kinds": [46030, 46031]})).await;
+    for (name, id) in [("grant", grant), ("deny", deny)] {
+        assert!(!outsider_read.contains(&id), "an outsider reads the {name}");
+        let stored: Option<Uuid> =
+            sqlx::query_scalar("SELECT channel_id FROM events WHERE community_id = $1 AND id = $2")
+                .bind(tenant.community().as_uuid())
+                .bind(hex::decode(&id).expect("event id hex"))
+                .fetch_one(state.db.pool())
+                .await
+                .expect("read the stored event");
+        assert_eq!(
+            stored,
+            Some(private),
+            "the {name} is not in its workflow's channel"
+        );
     }
 }
 
