@@ -2,8 +2,7 @@
 //!
 //! Compilation bounds the syntax tree by [`MAX_EXPRESSION_BYTES`](super::MAX_EXPRESSION_BYTES)
 //! and depth. The interpreter checks the iteration and time budgets on each
-//! comprehension iteration. Routing values and structured message data also
-//! have an output size limit.
+//! comprehension iteration. Structured message data also has an output size limit.
 //!
 //! The time limit also bounds memory: an expression that copies the payload on
 //! each iteration allocates until the deadline stops it.
@@ -50,7 +49,7 @@ pub struct Budget {
     pub max_iterations: u64,
     /// Longest evaluation.
     pub timeout: Duration,
-    /// Longest routing value or serialized message data, in UTF-8 bytes.
+    /// Longest serialized message data, in UTF-8 bytes.
     pub max_output_bytes: usize,
 }
 

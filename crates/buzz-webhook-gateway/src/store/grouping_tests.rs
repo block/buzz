@@ -18,6 +18,8 @@ pub(crate) async fn exercise_grouped_delivery(store: Arc<dyn Store>) {
         (Uuid::new_v4(), GroupKeyAction::UpdateMessage),
     ];
     let channels = [Uuid::new_v4(), Uuid::new_v4()];
+    let payload =
+        serde_json::to_vec(&serde_json::json!({"incident": "x".repeat(32 * 1024)})).unwrap();
     let now = Utc::now().with_nanosecond(0).unwrap();
     let mut subscriptions = crate::channel_subscriptions::fixtures::TestSubscriptions::default();
     let agent = Keys::generate().public_key();
@@ -51,7 +53,7 @@ pub(crate) async fn exercise_grouped_delivery(store: Arc<dyn Store>) {
                     integration_id: id,
                     delivery_id: stage.into(),
                     event_type: stage.into(),
-                    body: br#"{"incident":"shared-key"}"#.to_vec(),
+                    body: payload.clone(),
                     received_at: now - TimeDelta::seconds(2 - index as i64),
                 })
                 .await
