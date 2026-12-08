@@ -6,7 +6,7 @@
 -- Rule 5). The relay reports a refused write as "invalid: a group named ...
 -- already exists" (`GROUP_NAME_INDEX` in crates/buzz-db/src/store/channel.rs).
 --
--- Additive, and separate from 0120: a new enum value cannot be used in the
+-- Additive, and separate from 0121: a new enum value cannot be used in the
 -- transaction that adds it. No group exists before this release, so the
 -- index has no duplicates to refuse. The migration builds it itself under
 -- the lock and statement budgets below, as 0049 does (docs/database.md
@@ -37,6 +37,6 @@ BEGIN
           AND pg_get_indexdef(i.indexrelid) =
               'CREATE UNIQUE INDEX idx_channels_group_name ON public.channels USING btree (community_id, lower((name)::text)) WHERE ((channel_type = ''group''::channel_type) AND (deleted_at IS NULL))'
     ) THEN
-        RAISE EXCEPTION 'Migration 0121 stopped: idx_channels_group_name is invalid or has a different definition. Drop it and build it again, then migrate again.';
+        RAISE EXCEPTION 'Migration 0122 stopped: idx_channels_group_name is invalid or has a different definition. Drop it and build it again, then migrate again.';
     END IF;
 END $$;

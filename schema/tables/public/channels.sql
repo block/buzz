@@ -74,7 +74,7 @@ CREATE UNIQUE INDEX idx_channels_listed_name ON channels (community_id, lower(na
       AND channel_type IN ('stream', 'forum') AND deleted_at IS NULL;
 -- Two groups in a community never share a name, ignoring case; an archived
 -- group still holds its name. A group may share a listed channel's name.
--- Created by migration 0121; the relay maps a refused write to
+-- Created by migration 0122; the relay maps a refused write to
 -- GroupNameTaken (GROUP_NAME_INDEX in crates/buzz-db/src/store/channel.rs).
 CREATE UNIQUE INDEX idx_channels_group_name ON channels (community_id, lower(name))
     WHERE channel_type = 'group' AND deleted_at IS NULL;

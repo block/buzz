@@ -488,7 +488,7 @@ async fn insert_channel_rows(
 /// that name to finish, then fails if it committed.
 const LISTED_NAME_INDEX: &str = "idx_channels_listed_name";
 
-/// The unique index on a group's name, ignoring case (migration 0121). A
+/// The unique index on a group's name, ignoring case (migration 0122). A
 /// group may share a listed channel's name, since a group is mentioned with
 /// `@` and a channel with `#`.
 const GROUP_NAME_INDEX: &str = "idx_channels_group_name";
