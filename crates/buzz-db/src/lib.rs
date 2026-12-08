@@ -104,7 +104,7 @@ pub(crate) use runtime::{
     sweep_admitted_communities, ReadSessionInner, RouteDecision, RoutePredicate,
 };
 pub use store::{
-    admin_moderation, allowlist, api_token, archived_identities, artifact, artifact_sync,
+    activity, admin_moderation, allowlist, api_token, archived_identities, artifact, artifact_sync,
     audit_log, channel, channel_members, community, community_auth, deletion, dm, entity_deletion,
     event, feed, git_repo, group_discovery, leader_lock, media, media_backfill,
     membership_snapshot, moderation, nip_fi_binding, nip_fi_disconnect, operator_listener,

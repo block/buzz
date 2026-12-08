@@ -111,6 +111,7 @@ pub const EXPECTED_SCOPED_TABLES: &[&str] = &[
     "artifact_heads",
     "artifact_revisions",
     "audit_log",
+    "channel_heads",
     "channel_members",
     "channels",
     "community_bans",
@@ -137,6 +138,7 @@ pub const EXPECTED_SCOPED_TABLES: &[&str] = &[
     "scheduled_workflow_fires",
     "search_backfill",
     "search_outbox",
+    "thread_heads",
     "thread_metadata",
     "users",
     "workflow_approvals",
@@ -175,12 +177,10 @@ pub const RETIRING_SCOPED_TABLES: &[&str] = &["delivery_log", "subscriptions"];
 /// and [`PURGE_SCOPED_TABLES`]. These tables have no foreign keys, so purge
 /// order does not matter.
 pub const PENDING_SCOPED_TABLES: &[&str] = &[
-    "channel_heads",
     "identity_retirement_actions",
     "identity_retirement_holds",
     "identity_retirement_workflows",
     "thread_agent_reply_counts",
-    "thread_heads",
 ];
 
 /// Control-plane tables with community provenance that the tenant purge does
@@ -229,6 +229,8 @@ pub const PURGE_SCOPED_TABLES: &[&str] = &[
     "scheduled_sends",
     "media_uploaders",
     "media_publications",
+    "channel_heads",
+    "thread_heads",
     "moderation_reports",
     "api_tokens",
     "channel_members",
@@ -916,6 +918,11 @@ impl Db {
 }
 
 impl DeletionStore {
+    /// The pool this store's admissions run on.
+    pub(crate) fn pool(&self) -> &PgPool {
+        &self.pool
+    }
+
     /// Construct from the writer pool used by [`crate::Db`].
     pub(crate) fn new(pool: PgPool) -> Self {
         Self { pool }
@@ -5565,6 +5572,7 @@ pub(crate) mod postgres_tests {
         crate::migration::add_catalog_schema_after_fence_retirement(&db.pool)
             .await
             .expect("current catalog prerequisites");
+        crate::test_support::stand_in_later_expected_tables(&db.pool).await;
         let store = db.deletion_store();
         let community = db
             .ensure_configured_community(Scope::Fleet, "optional-fences.example")
@@ -5717,6 +5725,7 @@ DROP FUNCTION community_deletion_lock_key(UUID);
         crate::migration::add_catalog_schema_after_fence_retirement(&db.pool)
             .await
             .expect("current catalog prerequisites");
+        crate::test_support::stand_in_later_expected_tables(&db.pool).await;
         let community = db
             .ensure_configured_community(Scope::Fleet, "optional-guards.example")
             .await
@@ -9672,6 +9681,31 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         db.record_media_publications(Scope::Home(request.community_id), vec![media_hash.clone()])
             .await
             .expect("publication boundary");
+        // A stored channel message leaves an activity row behind.
+        crate::store::activity::set_writer_enabled(true);
+        let head_channel = Uuid::new_v4();
+        let message = |text: &str| {
+            nostr::EventBuilder::new(nostr::Kind::Custom(9), text)
+                .sign_with_keys(&nostr::Keys::generate())
+                .expect("sign message")
+        };
+        db.insert_event(
+            crate::Scope::Channel(request.community_id, head_channel),
+            &message("before"),
+        )
+        .await
+        .expect("store channel message");
+        crate::store::activity::flush().await;
+        sqlx::query(
+            "INSERT INTO thread_heads (community_id, root_id, channel_id, updated_at) \
+             VALUES ($1, $2, $3, clock_timestamp())",
+        )
+        .bind(request.community_id.as_uuid())
+        .bind(vec![4_u8; 32])
+        .bind(head_channel)
+        .execute(&db.pool)
+        .await
+        .expect("insert thread activity row");
         store
             .approve(request.id, "approver", None)
             .await
@@ -9682,6 +9716,15 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             .expect("claim")
             .expect("won claim");
         store.begin_quiescing(&claim.lease).await.expect("quiesce");
+        // Activity rows are written only by admitted writers, refused from
+        // here.
+        assert!(db
+            .insert_event(
+                crate::Scope::Channel(request.community_id, head_channel),
+                &message("after")
+            )
+            .await
+            .is_err());
         assert!(db
             .record_media_upload(Scope::Home(request.community_id), &media_hash, &[8; 32])
             .await
@@ -9725,6 +9768,8 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         let first = store.purge_postgres(&token).await.expect("purge postgres");
         assert_eq!(first["media_uploaders"], 1);
         assert_eq!(first["media_publications"], 1);
+        assert_eq!(first["channel_heads"], 1);
+        assert_eq!(first["thread_heads"], 1);
         let optional = {
             let mut conn = db.pool.acquire().await.expect("acquire connection");
             live_optional_tables_on(&mut conn)

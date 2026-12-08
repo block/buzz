@@ -1045,6 +1045,16 @@ impl ConnectionManager {
         }
     }
 
+    /// Whether `conn_id` is an agent's socket (it was admitted with an owner);
+    /// `None` until AUTH has succeeded.
+    pub(crate) fn admitted_agent(&self, conn_id: Uuid) -> Option<bool> {
+        let entry = self.connections.get(&conn_id)?;
+        entry
+            .admitted
+            .load(Ordering::Acquire)
+            .then(|| entry.admitted_owner.get().is_some())
+    }
+
     /// Mark `conn_id` admitted, once AUTH has succeeded.
     pub fn mark_admitted(&self, conn_id: Uuid) {
         if let Some(entry) = self.connections.get(&conn_id) {
