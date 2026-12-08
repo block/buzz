@@ -592,3 +592,351 @@ async fn a_claim_reports_the_session_idle_limit() {
         batch.complete().await.expect("complete");
     }
 }
+
+async fn seed_generation(pool: &PgPool, generation: i64, state: &str) {
+    sqlx::query(
+        "INSERT INTO search_index_generations \
+             (generation, index_name, write_alias, mapping_version, state, index_created_at) \
+         VALUES ($1, $2, $3, 3, $4, now())",
+    )
+    .bind(generation)
+    .bind(format!("test-messages-v3-g{generation}"))
+    .bind(format!("test-messages-v3-g{generation}-write"))
+    .bind(state)
+    .execute(pool)
+    .await
+    .expect("seed generation");
+}
+
+async fn outbox_rows_for(
+    pool: &PgPool,
+    community: CommunityId,
+    event_id: &[u8; 32],
+) -> Vec<(Option<i64>, bool)> {
+    sqlx::query_as(
+        "SELECT generation, parked_at IS NOT NULL \
+         FROM search_outbox \
+         WHERE community_id = $1 AND event_id = $2 \
+         ORDER BY generation NULLS FIRST, parked_at IS NOT NULL",
+    )
+    .bind(community.as_uuid())
+    .bind(event_id.as_slice())
+    .fetch_all(pool)
+    .await
+    .expect("read outbox rows")
+}
+
+/// Every divergence case in `complete_for_generations` leaves the exact
+/// expected surviving rows: narrow in place when one generation is unfinished,
+/// insert a second row only when two generations end in different unfinished
+/// states, and keep one `NULL` row when both end in the same unfinished state.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn complete_for_generations_splits_on_every_divergence_case() {
+    let db = connect().await;
+    let pool = db.pool();
+    search_outbox::enable(pool).await.expect("enable outbox");
+    seed_generation(pool, 1, "active").await;
+    seed_generation(pool, 2, "building").await;
+    let community = create_community(pool).await;
+    let keys = Keys::generate();
+
+    let both_ok = signed(&keys, 9, "both ok", vec![]);
+    let active_ok_building_retry = signed(&keys, 9, "building retry", vec![]);
+    let active_ok_building_park = signed(&keys, 9, "building park", vec![]);
+    let active_park_building_retry = signed(&keys, 9, "diverged park and retry", vec![]);
+    let both_park = signed(&keys, 9, "both park", vec![]);
+    let both_retry = signed(&keys, 9, "both retry", vec![]);
+
+    for event in [
+        &both_ok,
+        &active_ok_building_retry,
+        &active_ok_building_park,
+        &active_park_building_retry,
+        &both_park,
+        &both_retry,
+    ] {
+        db.insert_event(Scope::Home(community), event)
+            .await
+            .expect("insert");
+    }
+
+    let batch = search_outbox::claim_batch_share_for(pool, 100, &[], 1, &[1, 2])
+        .await
+        .expect("claim")
+        .expect("batch");
+    assert_eq!(batch.documents.len(), 6);
+
+    batch
+        .complete_for_generations(&[
+            search_outbox::GenerationOutcome {
+                generation: 1,
+                retry: vec![*both_retry.id.as_bytes()],
+                park: vec![
+                    *active_park_building_retry.id.as_bytes(),
+                    *both_park.id.as_bytes(),
+                ],
+            },
+            search_outbox::GenerationOutcome {
+                generation: 2,
+                retry: vec![
+                    *active_ok_building_retry.id.as_bytes(),
+                    *active_park_building_retry.id.as_bytes(),
+                    *both_retry.id.as_bytes(),
+                ],
+                park: vec![
+                    *active_ok_building_park.id.as_bytes(),
+                    *both_park.id.as_bytes(),
+                ],
+            },
+        ])
+        .await
+        .expect("complete_for_generations");
+
+    assert_eq!(
+        outbox_rows_for(pool, community, both_ok.id.as_bytes()).await,
+        vec![]
+    );
+    assert_eq!(
+        outbox_rows_for(pool, community, active_ok_building_retry.id.as_bytes()).await,
+        vec![(Some(2), false)]
+    );
+    assert_eq!(
+        outbox_rows_for(pool, community, active_ok_building_park.id.as_bytes()).await,
+        vec![(Some(2), true)]
+    );
+    assert_eq!(
+        outbox_rows_for(pool, community, active_park_building_retry.id.as_bytes()).await,
+        vec![(Some(1), true), (Some(2), false)]
+    );
+    assert_eq!(
+        outbox_rows_for(pool, community, both_park.id.as_bytes()).await,
+        vec![(None, true)]
+    );
+    assert_eq!(
+        outbox_rows_for(pool, community, both_retry.id.as_bytes()).await,
+        vec![(None, false)]
+    );
+}
+
+/// If a new generation becomes writable (`building`) between claim and
+/// completion, a `NULL` row is narrowed to that generation instead of deleted.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn generation_becoming_writable_between_claim_and_completion_narrows_row() {
+    let db = connect().await;
+    let pool = db.pool();
+    search_outbox::enable(pool).await.expect("enable outbox");
+    seed_generation(pool, 1, "active").await;
+    let community = create_community(pool).await;
+    let event = signed(&Keys::generate(), 9, "mid-flight building", vec![]);
+    db.insert_event(Scope::Home(community), &event)
+        .await
+        .expect("insert");
+
+    let batch = search_outbox::claim_batch_share_for(pool, 100, &[], 1, &[1])
+        .await
+        .expect("claim")
+        .expect("batch");
+
+    // Generation 2 becomes writable before completion commits.
+    seed_generation(pool, 2, "building").await;
+
+    batch
+        .complete_for_generations(&[search_outbox::GenerationOutcome {
+            generation: 1,
+            retry: vec![],
+            park: vec![],
+        }])
+        .await
+        .expect("complete");
+
+    assert_eq!(
+        outbox_rows_for(pool, community, event.id.as_bytes()).await,
+        vec![(Some(2), false)]
+    );
+}
+
+/// Rows tagged with a `retiring` or `retired` generation are deleted at claim;
+/// rows tagged with a generation the leader does not know are left alone.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn retired_and_retiring_tagged_rows_dropped_at_claim_unknown_left_alone() {
+    let db = connect().await;
+    let pool = db.pool();
+    search_outbox::enable(pool).await.expect("enable outbox");
+    seed_generation(pool, 1, "retired").await;
+    seed_generation(pool, 2, "retiring").await;
+    seed_generation(pool, 3, "active").await;
+    let community = create_community(pool).await;
+    let keys = Keys::generate();
+
+    let retired_ev = signed(&keys, 9, "retired", vec![]);
+    let retiring_ev = signed(&keys, 9, "retiring", vec![]);
+    let unknown_ev = signed(&keys, 9, "unknown", vec![]);
+    let live_ev = signed(&keys, 9, "live", vec![]);
+
+    for (ev, gen_tag) in [
+        (&retired_ev, Some(1i64)),
+        (&retiring_ev, Some(2i64)),
+        (&unknown_ev, Some(99i64)),
+    ] {
+        sqlx::query(
+            "INSERT INTO search_outbox \
+                 (community_id, event_id, event_created_at, generation) \
+             VALUES ($1, $2, now(), $3)",
+        )
+        .bind(community.as_uuid())
+        .bind(ev.id.as_bytes().as_slice())
+        .bind(gen_tag)
+        .execute(pool)
+        .await
+        .expect("insert tagged row");
+    }
+
+    // With only retired, retiring, and unknown rows, claim drops retired and
+    // retiring rows without returning a batch and leaves the unknown row alone.
+    assert!(
+        search_outbox::claim_batch_share_for(pool, 100, &[], 1, &[3])
+            .await
+            .expect("claim")
+            .is_none()
+    );
+    assert_eq!(
+        outbox_rows_for(pool, community, retired_ev.id.as_bytes()).await,
+        vec![]
+    );
+    assert_eq!(
+        outbox_rows_for(pool, community, retiring_ev.id.as_bytes()).await,
+        vec![]
+    );
+    assert_eq!(
+        outbox_rows_for(pool, community, unknown_ev.id.as_bytes()).await,
+        vec![(Some(99), false)]
+    );
+
+    // Adding a live NULL row alongside the unknown row claims only the live row.
+    db.insert_event(Scope::Home(community), &live_ev)
+        .await
+        .expect("insert live");
+    let batch = search_outbox::claim_batch_share_for(pool, 100, &[], 1, &[3])
+        .await
+        .expect("claim")
+        .expect("live batch");
+    assert_eq!(batch.documents.len(), 1);
+    assert_eq!(batch.documents[0].event_id, *live_ev.id.as_bytes());
+    batch
+        .complete_for_generations(&[search_outbox::GenerationOutcome {
+            generation: 3,
+            retry: vec![],
+            park: vec![],
+        }])
+        .await
+        .expect("complete");
+    assert_eq!(
+        outbox_rows_for(pool, community, live_ev.id.as_bytes()).await,
+        vec![]
+    );
+    assert_eq!(
+        outbox_rows_for(pool, community, unknown_ev.id.as_bytes()).await,
+        vec![(Some(99), false)]
+    );
+}
+
+/// Generation-aware parked cleanup: success in one generation clears only
+/// parked rows for that generation; `NULL` parked rows are cleared only when
+/// every writable generation succeeds.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn parked_cleanup_is_generation_aware() {
+    let db = connect().await;
+    let pool = db.pool();
+    search_outbox::enable(pool).await.expect("enable outbox");
+    seed_generation(pool, 1, "active").await;
+    seed_generation(pool, 2, "building").await;
+    let community = create_community(pool).await;
+    let event = signed(&Keys::generate(), 9, "parked cleanup", vec![]);
+    db.insert_event(Scope::Home(community), &event)
+        .await
+        .expect("insert");
+
+    // Pre-seed parked rows for gen 1, gen 2, and NULL.
+    for gen_tag in [Some(1i64), Some(2i64), None] {
+        sqlx::query(
+            "INSERT INTO search_outbox \
+                 (community_id, event_id, event_created_at, parked_at, generation) \
+             VALUES ($1, $2, now(), now() - interval '10 minutes', $3)",
+        )
+        .bind(community.as_uuid())
+        .bind(event.id.as_bytes().as_slice())
+        .bind(gen_tag)
+        .execute(pool)
+        .await
+        .expect("insert parked row");
+    }
+
+    // Active batch: gen 1 succeeds, gen 2 transiently fails.
+    let batch = search_outbox::claim_batch_share_for(pool, 100, &[], 1, &[1, 2])
+        .await
+        .expect("claim")
+        .expect("batch");
+    batch
+        .complete_for_generations(&[
+            search_outbox::GenerationOutcome {
+                generation: 1,
+                retry: vec![],
+                park: vec![],
+            },
+            search_outbox::GenerationOutcome {
+                generation: 2,
+                retry: vec![*event.id.as_bytes()],
+                park: vec![],
+            },
+        ])
+        .await
+        .expect("complete");
+
+    // Gen 1's parked row is gone; NULL parked row and gen 2's parked row
+    // remain, alongside the narrowed unparked row for gen 2.
+    assert_eq!(
+        outbox_rows_for(pool, community, event.id.as_bytes()).await,
+        vec![(None, true), (Some(2), false), (Some(2), true)]
+    );
+
+    // Next: a fresh NULL row succeeds in both gen 1 and gen 2, clearing both
+    // gen 2's parked row and the NULL parked row.
+    sqlx::query(
+        "INSERT INTO search_outbox (community_id, event_id, event_created_at) \
+         VALUES ($1, $2, now())",
+    )
+    .bind(community.as_uuid())
+    .bind(event.id.as_bytes().as_slice())
+    .execute(pool)
+    .await
+    .expect("insert fresh NULL row");
+
+    let batch = search_outbox::claim_batch_share_for(pool, 100, &[], 1, &[1, 2])
+        .await
+        .expect("claim")
+        .expect("batch");
+    batch
+        .complete_for_generations(&[
+            search_outbox::GenerationOutcome {
+                generation: 1,
+                retry: vec![],
+                park: vec![],
+            },
+            search_outbox::GenerationOutcome {
+                generation: 2,
+                retry: vec![],
+                park: vec![],
+            },
+        ])
+        .await
+        .expect("complete");
+
+    assert_eq!(
+        outbox_rows_for(pool, community, event.id.as_bytes()).await,
+        vec![]
+    );
+}

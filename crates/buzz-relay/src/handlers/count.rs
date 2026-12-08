@@ -315,6 +315,7 @@ pub async fn handle_count(
                 )
                 .into_owned(),
             );
+            super::system_channels::narrow_system_discovery(&mut query, filter, &named_only);
             // SQL visibility pushdown (author-only and shared-gated kinds) before ORDER/LIMIT.
             query.reader = Some(pubkey_bytes.clone());
 

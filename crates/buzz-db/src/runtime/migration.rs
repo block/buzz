@@ -52,9 +52,9 @@ pub(crate) async fn run_migrations_through(pool: &PgPool, target: i64) -> Result
 /// the historical fence objects. These fixtures never migrate further.
 #[cfg(test)]
 pub(crate) async fn add_catalog_schema_after_fence_retirement(pool: &PgPool) -> Result<()> {
-    // Tenant tables (0106, 0107, 0117, 0125), operator-global NIP-FI disconnect
+    // Tenant tables (0106, 0107, 0117, 0128), operator-global NIP-FI disconnect
     // tables indexed by 0117 (0114), and upload lease attribution (0111).
-    for version in [106, 107, 111, 114, 117, 125] {
+    for version in [106, 107, 111, 114, 117, 128] {
         let migration = MIGRATOR
             .iter()
             .find(|migration| migration.version == version)
@@ -1068,6 +1068,15 @@ mod postgres_tests {
         assert!(activity.contains("ALTER COLUMN through_timestamp DROP NOT NULL"));
         assert!(activity.contains("ADD COLUMN engaged_at TIMESTAMPTZ"));
         let account_seq_column = "seq bigint not null default 0, ";
+        // 0123 closes the NIP-RS unread carryover on the first other change.
+        let account_carry_column = "carry_closed_at timestamptz, ";
+        assert!(MIGRATOR
+            .iter()
+            .find(|m| m.version == 123)
+            .expect("read actions migration")
+            .sql
+            .as_str()
+            .contains("ALTER TABLE personal_read_accounts ADD COLUMN carry_closed_at TIMESTAMPTZ"));
         let frontier_columns = "state text not null default 'default', \
             marked_unread boolean not null default false, \
             seq bigint not null default 0, engaged_at timestamptz, ";
@@ -1079,6 +1088,7 @@ mod postgres_tests {
                     schema_definition
                         .replacen(started_at_column, "", 1)
                         .replacen(account_seq_column, "", 1)
+                        .replacen(account_carry_column, "", 1)
                 } else if table == "personal_read_frontiers" {
                     assert!(schema_definition.contains(frontier_columns));
                     schema_definition
@@ -2781,15 +2791,15 @@ mod postgres_tests {
 
     #[tokio::test]
     #[ignore = "requires Postgres"]
-    async fn migration_0123_verifies_a_prebuilt_governance_head_index() {
+    async fn migration_0126_verifies_a_prebuilt_governance_head_index() {
         let pool = connect_test_pool().await;
         reset_public_schema(&pool).await;
-        run_migrations_through(&pool, 122).await.unwrap();
+        run_migrations_through(&pool, 125).await.unwrap();
         sqlx::query("CREATE INDEX idx_audit_governance_head ON audit_log (created_at)")
             .execute(&pool)
             .await
             .unwrap();
-        let error = run_migrations_through(&pool, 123).await.unwrap_err();
+        let error = run_migrations_through(&pool, 126).await.unwrap_err();
         assert!(
             error
                 .to_string()
@@ -2806,9 +2816,9 @@ mod postgres_tests {
         .execute(&pool)
         .await
         .unwrap();
-        run_migrations_through(&pool, 123)
+        run_migrations_through(&pool, 126)
             .await
-            .expect("0123 applies over a verified prebuild");
+            .expect("0126 applies over a verified prebuild");
     }
 
     /// Verify migration 0044 applies cleanly against a DB that has rows in

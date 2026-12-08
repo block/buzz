@@ -11,4 +11,15 @@ spec:
   ingress:
     - ports:
         - { protocol: TCP, port: 8080 }
+    {{- if .Values.networkPolicy.monitoring.enabled }}
+    {{- if or (not .Values.networkPolicy.monitoring.namespaceSelector) (not .Values.networkPolicy.monitoring.podSelector) }}
+    {{- fail "networkPolicy.monitoring.enabled requires non-empty namespaceSelector and podSelector" }}
+    {{- end }}
+    - from:
+        - namespaceSelector:
+            matchLabels: {{- toYaml .Values.networkPolicy.monitoring.namespaceSelector | nindent 14 }}
+          podSelector:
+            matchLabels: {{- toYaml .Values.networkPolicy.monitoring.podSelector | nindent 14 }}
+      ports: [{ port: 8081, protocol: TCP }]
+    {{- end }}
 {{- end }}

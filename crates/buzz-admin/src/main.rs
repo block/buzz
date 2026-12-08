@@ -178,9 +178,8 @@ enum Command {
         #[arg(long)]
         channel: Option<String>,
 
-        /// Relay private key (hex) for signing events. Falls back to
-        /// BUZZ_RELAY_PRIVATE_KEY env var. If neither is set, generates
-        /// an ephemeral key (events will be unverifiable after restart).
+        /// Relay private key (hex) for signing events. Falls back to the
+        /// BUZZ_RELAY_PRIVATE_KEY env var; one of them is required.
         #[arg(long)]
         relay_key: Option<String>,
     },
@@ -889,34 +888,17 @@ async fn reconcile_channels(
     use buzz_core::kind::KIND_NIP29_GROUP_ADMINS;
     use buzz_db::event::EventQuery;
 
+    // Reads of group state that name no author return only rows the active
+    // relay key signed, so every event this command writes must use it.
+    let key_hex = relay_key_arg
+        .or_else(|| std::env::var("BUZZ_RELAY_PRIVATE_KEY").ok())
+        .ok_or_else(|| {
+            anyhow::anyhow!("reconcile-channels requires --relay-key or BUZZ_RELAY_PRIVATE_KEY")
+        })?;
+    let relay_keys =
+        Keys::parse(&key_hex).map_err(|e| anyhow::anyhow!("invalid relay key: {e}"))?;
+
     let db = connect_db().await?;
-
-    // Resolve relay signing key: arg > env > ephemeral. Force-republish must
-    // never use an ephemeral key because it replaces an existing authoritative
-    // snapshot.
-    let configured_relay_key =
-        relay_key_arg.or_else(|| std::env::var("BUZZ_RELAY_PRIVATE_KEY").ok());
-    if channel_arg.is_some() && configured_relay_key.is_none() {
-        return Err(anyhow::anyhow!(
-            "--channel requires --relay-key or BUZZ_RELAY_PRIVATE_KEY"
-        ));
-    }
-    let relay_keys = match configured_relay_key {
-        Some(key_hex) => {
-            Keys::parse(&key_hex).map_err(|e| anyhow::anyhow!("invalid relay key: {e}"))?
-        }
-        None => {
-            let k = Keys::generate();
-            eprintln!(
-                "Warning: no relay key provided — using ephemeral key {}",
-                k.public_key().to_hex()
-            );
-            eprintln!("Events signed with this key won't be verifiable after this run.");
-            eprintln!("Pass --relay-key or set BUZZ_RELAY_PRIVATE_KEY for production use.");
-            k
-        }
-    };
-
     let tenant = resolve_admin_tenant(&db).await?;
     let target_channel = channel_arg
         .as_deref()

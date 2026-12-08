@@ -1099,6 +1099,59 @@ pub fn build_create_channel(
     Ok(EventBuilder::new(Kind::Custom(9007), "").tags(tags))
 }
 
+/// Most people a group create may name beside its creator; the relay
+/// refuses more.
+pub const MAX_GROUP_INITIAL_MEMBERS: usize = 32;
+
+/// Build a create event (kind 9007) for a group: a named list of people
+/// (`channel_type = group`, NOSTR.md "Groups"). A group is always open and
+/// has `admin_adds` on, so the event says both. `creator` is the signer, who
+/// becomes the owner; `members` are people added beside them. As the relay
+/// does, repeats and the creator are dropped from `members` before the
+/// [`MAX_GROUP_INITIAL_MEMBERS`] cap applies. The relay refuses the create
+/// if any of them, or the creator, is an agent. Check the relay's NIP-11
+/// `buzz-groups` extension first: a relay without it refuses the type.
+pub fn build_create_group(
+    channel_id: Uuid,
+    name: &str,
+    about: Option<&str>,
+    creator: &str,
+    members: &[&str],
+) -> Result<EventBuilder, SdkError> {
+    if let Some(error) = buzz_core::channel::channel_name_error(name) {
+        return Err(SdkError::InvalidTag(error.replacen("channel", "group", 1)));
+    }
+    let creator = check_pubkey_hex(creator, "creator")?;
+    let mut people: Vec<String> = Vec::new();
+    for pubkey in members {
+        let pubkey = check_pubkey_hex(pubkey, "member")?;
+        if pubkey != creator && !people.contains(&pubkey) {
+            people.push(pubkey);
+        }
+    }
+    if people.len() > MAX_GROUP_INITIAL_MEMBERS {
+        return Err(SdkError::InvalidInput(format!(
+            "a group may start with at most {MAX_GROUP_INITIAL_MEMBERS} members besides its creator (got {})",
+            people.len()
+        )));
+    }
+    let p_tags = people
+        .iter()
+        .map(|pubkey| tag(&["p", pubkey]))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(build_create_channel(
+        channel_id,
+        name,
+        Some(Visibility::Open),
+        Some(ChannelKind::Group),
+        about,
+        None,
+        false,
+        true,
+    )?
+    .tags(p_tags))
+}
+
 /// Build a NIP-29 join-request event (kind 9021).
 pub fn build_join(channel_id: Uuid) -> Result<EventBuilder, SdkError> {
     let tags = vec![tag(&["h", &channel_id.to_string()])?];
@@ -4420,6 +4473,64 @@ mod tests {
         assert!(has_tag(&ev, "visibility", "open"));
         assert!(has_tag(&ev, "channel_type", "stream"));
         assert!(has_tag(&ev, "about", "General chat"));
+    }
+
+    #[test]
+    fn create_group_is_open_with_admin_adds_and_its_members() {
+        let cid = uuid();
+        let creator = "c".repeat(64);
+        let member = "a".repeat(64);
+        let ev = sign(
+            build_create_group(
+                cid,
+                "# reviewers",
+                Some("Design reviewers"),
+                &creator,
+                &[&member, &member.to_ascii_uppercase(), &creator],
+            )
+            .unwrap(),
+        );
+        assert_eq!(ev.kind.as_u16(), 9007);
+        assert!(has_tag(&ev, "h", &cid.to_string()));
+        assert!(has_tag(&ev, "name", "reviewers"));
+        assert!(has_tag(&ev, "channel_type", "group"));
+        assert!(has_tag(&ev, "visibility", "open"));
+        assert!(has_tag(&ev, "admin_adds", "true"));
+        assert!(has_tag(&ev, "about", "Design reviewers"));
+        let p_tags: Vec<String> = ev
+            .tags
+            .iter()
+            .filter(|t| t.kind().to_string() == "p")
+            .filter_map(|t| t.content().map(str::to_string))
+            .collect();
+        assert_eq!(
+            p_tags,
+            vec![member],
+            "a repeated member is named once, and the creator not at all"
+        );
+        assert!(build_create_group(cid, "##", None, &creator, &[]).is_err());
+        assert!(build_create_group(cid, &"g".repeat(256), None, &creator, &[]).is_err());
+        assert!(build_create_group(cid, "g", None, &creator, &["not-hex"]).is_err());
+        assert!(build_create_group(cid, "g", None, "not-hex", &[]).is_err());
+    }
+
+    /// The cap counts people besides the creator, once each, as the relay's
+    /// `initial_members` does. Mutation: check the cap before removing
+    /// repeats and the creator → RED.
+    #[test]
+    fn create_group_caps_members_after_removing_repeats_and_the_creator() {
+        let cid = uuid();
+        let creator = "c".repeat(64);
+        let people: Vec<String> = (0..MAX_GROUP_INITIAL_MEMBERS)
+            .map(|i| format!("{i:064x}"))
+            .collect();
+        let mut members: Vec<&str> = people.iter().map(String::as_str).collect();
+        members.push(&people[0]);
+        members.push(&creator);
+        assert!(build_create_group(cid, "g", None, &creator, &members).is_ok());
+        let one_more = "f".repeat(64);
+        members.push(&one_more);
+        assert!(build_create_group(cid, "g", None, &creator, &members).is_err());
     }
 
     #[test]

@@ -8,6 +8,7 @@ pub(crate) mod event_output;
 pub mod feed;
 pub mod gifs;
 pub mod governance;
+pub mod groups;
 mod huddle_tracker;
 pub mod huddles;
 pub mod issues;

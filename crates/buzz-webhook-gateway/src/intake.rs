@@ -13,7 +13,7 @@
 //! integration's budget; it bounds how fast verified events reach the queue.
 use crate::http::{error, AppState};
 use crate::metrics::{record_intake, IntakeOutcome};
-use crate::providers::{adapter, VerifyError};
+use crate::providers::{adapter, VerificationSecret, VerifyError};
 use crate::store::{InsertOutcome, NewDelivery};
 use axum::{
     body::Bytes,
@@ -135,9 +135,15 @@ async fn receive(
             "pending_secret",
         );
     }
-    let secrets: Vec<Vec<u8>> = sealed
+    let secrets: Vec<_> = sealed
         .iter()
-        .filter_map(|secret| state.secrets.open(&secret.ciphertext).ok())
+        .filter_map(|secret| {
+            let plaintext = state.secrets.open(&secret.ciphertext).ok()?;
+            Some(VerificationSecret {
+                id: secret.id,
+                plaintext,
+            })
+        })
         .collect();
     if secrets.is_empty() {
         tracing::error!(%integration_id, "no stored secret opens with the configured keyring");
@@ -184,6 +190,7 @@ async fn receive(
         .store
         .insert_delivery(NewDelivery {
             integration_id,
+            secret_id: verified.secret_id,
             delivery_id: delivery_id.clone(),
             event_type: verified.event_type,
             body: body.to_vec(),
@@ -210,6 +217,11 @@ async fn receive(
         Ok(InsertOutcome::MissingIntegration) => {
             reply(IntakeOutcome::NotFound, StatusCode::NOT_FOUND, "not_found")
         }
+        Ok(InsertOutcome::InvalidSecret) => reply(
+            IntakeOutcome::Unauthorized,
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+        ),
         Err(_) => reply(
             IntakeOutcome::Unavailable,
             StatusCode::SERVICE_UNAVAILABLE,

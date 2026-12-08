@@ -3,9 +3,9 @@
 //! An expression's cost is bounded three ways: its syntax tree by compile
 //! ([`MAX_EXPRESSION_BYTES`](super::MAX_EXPRESSION_BYTES) and the depth
 //! limit), its loops by the budget's iteration count and time, which the
-//! interpreter checks on every comprehension iteration, and a message
-//! expression's result by the budget's output size. Without loops, an expression's work is bounded by its
-//! size and the payload's.
+//! interpreter checks on every comprehension iteration, and its rendered text
+//! or message data by the budget's output size. Without loops, an expression's
+//! work is bounded by its size and the payload's.
 //!
 //! The time limit also bounds memory: an expression that copies the payload on
 //! each iteration allocates until the deadline stops it.
@@ -36,8 +36,8 @@ pub enum EvalError {
     /// The expression returned a value of the wrong type.
     #[error("expression must return {0}")]
     WrongResult(&'static str),
-    /// The message is longer than the budget allows.
-    #[error("message exceeds {0} bytes")]
+    /// The rendered text or message data is longer than the budget allows.
+    #[error("expression result exceeds {0} bytes")]
     TooLarge(usize),
     /// The thread that evaluates expressions could not start. Not the expression's
     /// fault.
@@ -52,7 +52,7 @@ pub struct Budget {
     pub max_iterations: u64,
     /// Longest evaluation.
     pub timeout: Duration,
-    /// Longest rendered message, in UTF-8 bytes.
+    /// Longest rendered text or serialized message data, in UTF-8 bytes.
     pub max_output_bytes: usize,
 }
 
@@ -324,6 +324,16 @@ mod tests {
             Ok(r#"{"labels":["sev1"],"number":42}"#.to_owned())
         );
         assert_eq!(render("payload.title"), Ok(r#""Fix the build""#.to_owned()));
+        let tight = Budget {
+            max_output_bytes: 13,
+            ..BUDGET
+        };
+        assert_eq!(
+            compile_message_data_expr("payload.title")
+                .unwrap()
+                .render(&delivery, &tight),
+            Err(EvalError::TooLarge(13))
+        );
         assert!(matches!(
             render("payload.missing"),
             Err(EvalError::Failed(_))

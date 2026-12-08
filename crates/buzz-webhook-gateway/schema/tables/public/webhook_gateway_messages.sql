@@ -3,7 +3,7 @@ CREATE TABLE webhook_gateway_messages (
     delivery_id TEXT NOT NULL CHECK (length(delivery_id) BETWEEN 1 AND 256),
     subscription_id UUID NOT NULL,
     channel_id UUID NOT NULL,
-    content TEXT NOT NULL CHECK (length(content) <= 16384),
+    content TEXT NOT NULL,
     state TEXT NOT NULL CHECK (state IN ('queued', 'accepted', 'failed')),
     event_id TEXT CHECK (event_id IS NULL OR length(event_id) = 64),
     attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
@@ -17,7 +17,7 @@ CREATE TABLE webhook_gateway_messages (
     group_position BIGINT,
     group_key_action TEXT,
     source_agent TEXT,
-    message_data TEXT CHECK (message_data IS NULL OR octet_length(message_data) <= 16384),
+    message_data TEXT,
     PRIMARY KEY (integration_id, delivery_id, subscription_id)
 );
 CREATE INDEX webhook_gateway_messages_due ON webhook_gateway_messages (next_attempt_at) WHERE state = 'queued';
