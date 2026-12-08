@@ -375,12 +375,12 @@ mod tests {
     #[tokio::test]
     async fn internal_deliveries_require_the_internal_signature_and_deduplicate_by_event_id() {
         let fx = fixture(Provider::Internal, 100).await;
-        let body = br#"{"event":{"id":"build-42","event_type":"build.completed"}}"#;
-        let post = |header: &'static str, secret: &[u8]| {
+        let body = br#"{"event_id":"build-42","event":{"event_type":"build.completed"}}"#;
+        let post = |header: &'static str, secret: &[u8], body: &'static [u8]| {
             let req = Request::post(format!("/v1/webhooks/{}", fx.id))
                 .header("host", HOST_NAME)
                 .header(header, format!("v1={}", hmac_hex(secret, body)))
-                .body(Body::from(&body[..]))
+                .body(Body::from(body))
                 .unwrap();
             fx.public.clone().oneshot(req)
         };
@@ -395,8 +395,13 @@ mod tests {
             ("x-internal-signature", b"whsec", StatusCode::ACCEPTED),
             ("x-internal-signature", b"whsec", StatusCode::OK),
         ] {
-            assert_eq!(post(header, secret).await.unwrap().status(), expected);
+            assert_eq!(post(header, secret, body).await.unwrap().status(), expected);
         }
+        let nested_id_only = br#"{"event":{"id":"build-43","event_type":"build.completed"}}"#;
+        let response = post("x-internal-signature", b"whsec", nested_id_only)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         let stored = fx.store.delivery(fx.id, "build-42").unwrap();
         assert_eq!(stored.delivery.event_type, "build.completed");
     }

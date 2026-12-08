@@ -30,6 +30,7 @@ fn signatures(header: &str) -> Result<Vec<Vec<u8>>, VerifyError> {
 
 pub(super) fn verify(
     signature_header: &str,
+    delivery_id_pointer: &str,
     headers: &HeaderMap,
     body: &[u8],
     secrets: &[VerificationSecret],
@@ -39,14 +40,13 @@ pub(super) fn verify(
     let secret_id = matching_secret(secrets, body, &signatures).ok_or(VerifyError::BadSignature)?;
     let payload: serde_json::Value =
         serde_json::from_slice(body).map_err(|_| VerifyError::UnsupportedEvent)?;
-    let event = payload.get("event").ok_or(VerifyError::UnsupportedEvent)?;
-    let delivery_id = event
-        .get("id")
+    let delivery_id = payload
+        .pointer(delivery_id_pointer)
         .and_then(|v| v.as_str())
         .filter(|id| valid_delivery_id(id))
         .ok_or(VerifyError::UnsupportedEvent)?;
-    let event_type = event
-        .get("event_type")
+    let event_type = payload
+        .pointer("/event/event_type")
         .and_then(|v| v.as_str())
         .filter(|t| valid_event_type(t))
         .ok_or(VerifyError::UnsupportedEvent)?;

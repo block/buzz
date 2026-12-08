@@ -459,10 +459,10 @@ the header can carry up to eight comma-separated `v1=<hex>` signatures. This
 example identifies delivery `build-42` with event type `build.completed`.
 
 ```json
-{"event":{"id":"build-42","event_type":"build.completed","data":{"result":"passed"}}}
+{"event_id":"build-42","event":{"event_type":"build.completed","data":{"result":"passed"}}}
 ```
 
-Reuse `event.id` when retrying a delivery so the gateway can deduplicate it.
+Reuse the top-level `event_id` when retrying a delivery so the gateway can deduplicate it.
 
 ## Limits
 

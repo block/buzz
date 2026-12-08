@@ -29,7 +29,7 @@ impl ProviderAdapter for PagerDuty {
         _now: DateTime<Utc>,
         _tolerance: Duration,
     ) -> Result<Verified, VerifyError> {
-        signed_event::verify(SIGNATURE_HEADER, headers, body, secrets)
+        signed_event::verify(SIGNATURE_HEADER, "/event/id", headers, body, secrets)
     }
 }
 
