@@ -1451,26 +1451,46 @@ mod contract_tests {
     }
 
     #[test]
-    fn ws_reads_count_by_type_from_zero() {
+    fn ws_reads_count_by_type_and_actor_from_zero() {
         let (recorder, handle) = super::readiness_test_recorder();
         metrics::with_local_recorder(&recorder, || {
             super::describe_ws_read_metrics();
             super::initialize_ws_read_metric_series();
-            assert!(handle
-                .render()
-                .contains("buzz_ws_reads_total{type=\"count\"} 0"));
-            super::record_ws_read("req");
-            super::record_ws_read("req");
-            super::record_ws_read("count");
+            let zeros = handle.render();
+            for kind in super::WS_READ_TYPES {
+                for actor in super::ACTOR_TYPES {
+                    assert!(
+                        zeros.contains(&format!(
+                            "buzz_ws_reads_total{{type=\"{kind}\",actor_type=\"{actor}\"}} 0"
+                        )),
+                        "{zeros}"
+                    );
+                }
+            }
+            super::record_ws_read("req", "agent");
+            super::record_ws_read("req", "agent");
+            super::record_ws_read("count", "human");
         });
         let scrape = handle.render();
         assert!(
-            scrape.contains("buzz_ws_reads_total{type=\"req\"} 2"),
+            scrape.contains("buzz_ws_reads_total{type=\"req\",actor_type=\"agent\"} 2"),
             "{scrape}"
         );
         assert!(
-            scrape.contains("buzz_ws_reads_total{type=\"count\"} 1"),
+            scrape.contains("buzz_ws_reads_total{type=\"count\",actor_type=\"human\"} 1"),
             "{scrape}"
+        );
+    }
+
+    #[test]
+    fn actor_type_labels_are_the_fixed_set() {
+        assert_eq!(
+            [
+                super::actor_type(Some(true)),
+                super::actor_type(Some(false)),
+                super::actor_type(None),
+            ],
+            super::ACTOR_TYPES
         );
     }
 
