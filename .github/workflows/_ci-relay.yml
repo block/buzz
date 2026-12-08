@@ -9,8 +9,8 @@ on:
         required: true
         type: string
     outputs:
-      desktop_e2e_relay_result:
-        value: ${{ jobs.results.outputs.desktop_e2e_relay_result }}
+      relay_test_artifacts_result:
+        value: ${{ jobs.results.outputs.relay_test_artifacts_result }}
       backend_integration_result:
         value: ${{ jobs.results.outputs.backend_integration_result }}
       relay_e2e_result:
@@ -23,11 +23,11 @@ env:
   BUZZ_TEST_POSTGRES_PASSWORD: buzz_dev
 
 jobs:
-  # The relay binaries and the two nextest archives compile independently, so
-  # they build in parallel; consumers download every desktop-e2e-relay-*
-  # artifact into target/ci as before.
-  desktop-e2e-relay:
-    name: Desktop E2E Relay (${{ matrix.artifact }})
+  # The relay binaries and the backend nextest archive compile independently,
+  # so they build in parallel; consumers download every relay-test-artifacts-*
+  # artifact into target/ci. PostgreSQL Tests builds its own archive.
+  relay-test-artifacts:
+    name: Relay Test Artifacts (${{ matrix.artifact }})
     runs-on: ubuntu-26.04
     timeout-minutes: 45
     if: inputs.lane == 'artifacts' && (github.event_name == 'push' || inputs.rust)
@@ -41,8 +41,6 @@ jobs:
               target/ci/git-credential-nostr
           - artifact: backend-integration-tests
             paths: target/ci/backend-integration-tests.tar.zst
-          - artifact: postgres-tests
-            paths: target/ci/postgres-tests.tar.zst
     permissions:
       contents: read
     env:
@@ -63,13 +61,14 @@ jobs:
           key: relay-artifacts-${{ matrix.artifact }}-${{ runner.os }}-${{ hashFiles('crates/**', 'migrations/**', 'Dockerfile', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', '.cargo/config.toml', '.config/nextest.toml', 'scripts/postgres-test-*.sh', 'scripts/check-postgres-test-discovery.py', '.github/workflows/ci.yml', '.github/workflows/_ci-*.yml') }}
       - uses: rui314/setup-mold@7e4f20ad28a2e8ca6fd0892ccf72e2abb706b9c3 # v1
         if: steps.relay-artifacts-cache.outputs.cache-hit != 'true'
-      # All lanes restore the shared Rust cache; only the postgres-tests lane,
-      # which compiles the widest test graph, writes it so a faster lane
-      # cannot save a narrower target dir under the same key.
+      # Every lane restores the shared Rust cache; only PostgreSQL Tests, which
+      # compiles the widest test graph, writes it, so a narrower lane cannot
+      # save its smaller target dir under the same key.
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32
         if: steps.relay-artifacts-cache.outputs.cache-hit != 'true'
         with:
-          save-if: ${{ github.event_name != 'pull_request' && matrix.artifact == 'postgres-tests' }}
+          shared-key: relay-test-artifacts
+          save-if: false
       # Cache rustc outputs for unchanged workspace crates. Trusted pushes write;
       # the bounded PR 5224 trial writes only to its isolated merge-ref scope.
       - name: Set up sccache
@@ -122,25 +121,6 @@ jobs:
             --test e2e_channel_pins \
             --test e2e_human_edit_agent_content \
             --archive-file target/ci/backend-integration-tests.tar.zst
-      - name: Build PostgreSQL test archive
-        if: steps.relay-artifacts-cache.outputs.cache-hit != 'true' && matrix.artifact == 'postgres-tests'
-        env:
-          RUSTC_WRAPPER: ${{ steps.sccache.outputs.wrapper }}
-        run: |
-          postgres_package_args=()
-          while IFS= read -r package; do
-            postgres_package_args+=(-p "$package")
-          done < <(scripts/postgres-test-packages.sh)
-          if [[ "${#postgres_package_args[@]}" -eq 0 ]]; then
-            echo "no PostgreSQL test packages were discovered" >&2
-            exit 1
-          fi
-          cargo nextest archive \
-            --cargo-profile ci \
-            "${postgres_package_args[@]}" \
-            --lib \
-            --tests \
-            --archive-file target/ci/postgres-tests.tar.zst
       - name: Save relay artifacts cache
         # PR-scoped exact-source entries cannot warm main or other PRs and churn
         # the shared cache pool. sccache provides read-only PR reuse instead.
@@ -152,16 +132,23 @@ jobs:
       - name: Upload relay artifacts
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
-          name: desktop-e2e-relay-${{ matrix.artifact }}
+          name: relay-test-artifacts-${{ matrix.artifact }}
           path: ${{ matrix.paths }}
           if-no-files-found: error
           retention-days: 1
 
+  # Builds its own archive instead of waiting for Relay Test Artifacts, and
+  # splits the tests across two runners. Each partition compiles the same
+  # archive from the shared caches, then runs half of it.
   postgres-tests:
-    name: PostgreSQL Tests
+    name: PostgreSQL Tests (${{ matrix.partition }}/2)
     runs-on: ubuntu-26.04
-    timeout-minutes: 10
+    timeout-minutes: 30
     if: inputs.lane == 'postgres' && (github.event_name == 'push' || inputs.rust)
+    strategy:
+      fail-fast: false
+      matrix:
+        partition: [1, 2]
     permissions:
       contents: read
     services:
@@ -198,6 +185,8 @@ jobs:
       PGSCHEMA_PLAN_USER: buzz
       PGSCHEMA_PLAN_PASSWORD: buzz_dev
       BUZZ_TEST_OPENSEARCH_URL: http://localhost:9200
+      SCCACHE_GHA_ENABLED: "true"
+      SCCACHE_GHA_RW_MODE: ${{ (github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.number == 5224)) && 'READ_WRITE' || 'READ_ONLY' }}
     steps:
       # Started without waiting, so its boot overlaps the setup steps below.
       # Not a service container: those block the job until they are healthy.
@@ -233,14 +222,49 @@ jobs:
         uses: taiki-e/install-action@0fd46367812ee04360509b4169d9f659d6892bb2 # v2.79.15
         with:
           tool: cargo-nextest@0.9.136
-      - name: Download backend test archive
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      - uses: rui314/setup-mold@7e4f20ad28a2e8ca6fd0892ccf72e2abb706b9c3 # v1
+      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32
         with:
-          pattern: desktop-e2e-relay-*
-          merge-multiple: true
-          path: target/ci
-      - name: Restore relay executable permission
-        run: chmod +x ./target/ci/buzz-relay
+          shared-key: relay-test-artifacts
+          save-if: ${{ github.event_name != 'pull_request' && matrix.partition == 1 }}
+      # Cache rustc outputs for unchanged workspace crates. Trusted pushes write;
+      # the bounded PR 5224 trial writes only to its isolated merge-ref scope.
+      - name: Set up sccache
+        uses: Mozilla-Actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11 # zizmor: ignore[cache-poisoning] Bounded trial: only PR 5224 writes to its isolated merge-ref scope; trusted pushes retain production writes.
+        with:
+          version: v0.16.0
+      # The sccache server checks its GHA cache storage at startup and refuses to
+      # start when that fails (egress over the account limit, a failed read),
+      # which used to fail cargo's first `sccache rustc -vV` and the build.
+      # SCCACHE_IGNORE_SERVER_IO_ERROR doesn't cover startup in v0.16.0, so start
+      # it here and build with plain rustc if it won't start.
+      - name: Start sccache
+        id: sccache
+        run: |
+          if sccache --start-server; then
+            echo "wrapper=sccache" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::sccache did not start; building without it"
+            echo "wrapper=" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Build PostgreSQL test archive
+        env:
+          RUSTC_WRAPPER: ${{ steps.sccache.outputs.wrapper }}
+        run: |
+          postgres_package_args=()
+          while IFS= read -r package; do
+            postgres_package_args+=(-p "$package")
+          done < <(scripts/postgres-test-packages.sh)
+          if [[ "${#postgres_package_args[@]}" -eq 0 ]]; then
+            echo "no PostgreSQL test packages were discovered" >&2
+            exit 1
+          fi
+          cargo nextest archive \
+            --cargo-profile ci \
+            "${postgres_package_args[@]}" \
+            --lib \
+            --tests \
+            --archive-file target/ci/postgres-tests.tar.zst
       - name: Wait for OpenSearch
         run: |
           for _ in $(seq 1 60); do
@@ -257,7 +281,8 @@ jobs:
           PGPASSWORD: ${{ env.BUZZ_TEST_POSTGRES_PASSWORD }}
         run: |
           scripts/postgres-test-run.sh \
-            --archive-file target/ci/postgres-tests.tar.zst
+            --archive-file target/ci/postgres-tests.tar.zst \
+            --partition count:${{ matrix.partition }}/2
 
   backend-integration:
     name: Backend Integration (relay e2e)
@@ -311,7 +336,7 @@ jobs:
       - name: Download relay artifacts
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          pattern: desktop-e2e-relay-*
+          pattern: relay-test-artifacts-*
           merge-multiple: true
           path: target/ci
       - name: Apply schema and seed deployment community
@@ -507,12 +532,12 @@ jobs:
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32
         with:
           save-if: ${{ github.event_name != 'pull_request' }}
-      # Reuse the relay + git-credential-nostr built by Desktop E2E Relay
+      # Reuse the relay + git-credential-nostr built by Relay Test Artifacts
       # instead of compiling them a second time.
       - name: Download relay binary
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          pattern: desktop-e2e-relay-*
+          pattern: relay-test-artifacts-*
           merge-multiple: true
           path: target/ci
       - name: Start relay
@@ -563,12 +588,12 @@ jobs:
   results:
     name: Results
     if: ${{ always() }}
-    needs: [desktop-e2e-relay, postgres-tests, backend-integration, relay-e2e]
+    needs: [relay-test-artifacts, postgres-tests, backend-integration, relay-e2e]
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     permissions: {}
     outputs:
-      desktop_e2e_relay_result: ${{ needs.desktop-e2e-relay.result }}
+      relay_test_artifacts_result: ${{ needs.relay-test-artifacts.result }}
       backend_integration_result: ${{ needs.backend-integration.result }}
       relay_e2e_result: ${{ needs.relay-e2e.result }}
       postgres_tests_result: ${{ needs.postgres-tests.result }}

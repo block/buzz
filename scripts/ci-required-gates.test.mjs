@@ -11,7 +11,7 @@ const workflow = readFileSync(
 const gates = [
   "rust-lint",
   "unit-tests",
-  "desktop-e2e-relay",
+  "relay-test-artifacts",
   "backend-integration",
   "postgres-tests",
   "relay-e2e",
@@ -24,12 +24,7 @@ for (const gate of gates) {
   )[1];
   const condition = body.match(/^ {4}if: (.+)$/m)[1];
   const command = body.match(/^ {8}run: (.+)$/m)[1];
-  function shouldRun(
-    selection,
-    selected = false,
-    event = "pull_request",
-    artifacts = "skipped",
-  ) {
+  function shouldRun(selection, selected = false, event = "pull_request") {
     // These workflow conditions use only booleans, string equality and grouping.
     // Evaluate the actual expression after substituting its GitHub context values.
     assert.match(
@@ -44,8 +39,6 @@ for (const gate of gates) {
         (key) => {
           if (key === "github.event_name") return JSON.stringify(event);
           if (key === "needs.changes.result") return JSON.stringify(selection);
-          if (key === "needs.relay-artifacts-domain.result")
-            return JSON.stringify(artifacts);
           assert.match(key, /^needs\.changes\.outputs\./);
           return JSON.stringify(selected ? "true" : "false");
         },
@@ -62,12 +55,7 @@ for (const gate of gates) {
   }
   test(`${gate}: selector failures run and fail the required check`, () => {
     for (const selection of ["failure", "cancelled", "skipped"]) {
-      for (const artifacts of ["skipped", "success"]) {
-        assert.equal(
-          shouldRun(selection, false, "pull_request", artifacts),
-          true,
-        );
-      }
+      assert.equal(shouldRun(selection), true);
       for (const result of ["", "skipped", "success"]) {
         assert.notEqual(check(selection, result), 0);
       }
@@ -75,8 +63,8 @@ for (const gate of gates) {
   });
   test(`${gate}: successful selection preserves path gating and suite results`, () => {
     assert.equal(shouldRun("success"), false);
-    assert.equal(shouldRun("success", true, "pull_request", "success"), true);
-    assert.equal(shouldRun("success", false, "push", "success"), true);
+    assert.equal(shouldRun("success", true), true);
+    assert.equal(shouldRun("success", false, "push"), true);
     assert.equal(check("success", "success"), 0);
     for (const result of ["", "failure", "cancelled", "skipped"]) {
       assert.notEqual(check("success", result), 0);

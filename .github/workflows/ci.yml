@@ -92,8 +92,23 @@ jobs:
         env:
           FILTER_OUTPUTS: ${{ toJSON(steps.filter.outputs) }}
         run: node scripts/ci-runtime-selection.mjs
+
+  # Repository contract tests. Kept out of Detect Changed Paths so the suites
+  # that wait on path selection start as soon as it finishes.
+  ci-contracts:
+    name: CI Contracts
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          fetch-depth: 2
+      - uses: $/.github/actions/setup
+      - name: Fetch Hermit tools
+        run: scripts/ci-hermit-retry.sh sh -c './bin/node --version && ./bin/just --version'
       - name: Validate PostgreSQL test discovery
-        if: github.event_name == 'push' || steps.selection.outputs.rust == 'true'
         run: |
           scripts/test-postgres-test-discovery.sh
           scripts/test-postgres-test-wrapper.sh
@@ -170,7 +185,7 @@ jobs:
 
   postgres-domain:
     name: PostgreSQL Domain
-    needs: [changes, relay-artifacts-domain]
+    needs: [changes]
     if: github.event_name == 'push' || needs.changes.outputs.rust == 'true'
     uses: $/.github/workflows/_ci-relay.yml
     with:
@@ -238,23 +253,23 @@ jobs:
           RESULT: ${{ needs.rust.outputs.unit_tests_result }}
         run: test "$SELECTION_RESULT" = success && test "$RESULT" = success
 
-  desktop-e2e-relay:
-    name: Desktop E2E Relay
+  relay-test-artifacts:
+    name: Relay Test Artifacts
     if: always() && (needs.changes.result != 'success' || ((github.event_name == 'push' || needs.changes.outputs.rust == 'true')))
     needs: [changes, relay-artifacts-domain]
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     permissions: {}
     steps:
-      - name: Check Desktop E2E Relay result
+      - name: Check Relay Test Artifacts result
         env:
           SELECTION_RESULT: ${{ needs.changes.result }}
-          RESULT: ${{ needs.relay-artifacts-domain.outputs.desktop_e2e_relay_result }}
+          RESULT: ${{ needs.relay-artifacts-domain.outputs.relay_test_artifacts_result }}
         run: test "$SELECTION_RESULT" = success && test "$RESULT" = success
 
   backend-integration:
     name: Backend Integration (relay e2e)
-    if: always() && (needs.changes.result != 'success' || (needs.relay-artifacts-domain.result == 'success' && (github.event_name == 'push' || needs.changes.outputs.rust == 'true')))
+    if: always() && (needs.changes.result != 'success' || ((github.event_name == 'push' || needs.changes.outputs.rust == 'true')))
     needs: [changes, relay-artifacts-domain, relay-domain]
     runs-on: ubuntu-26.04
     timeout-minutes: 5
@@ -268,8 +283,8 @@ jobs:
 
   postgres-tests:
     name: PostgreSQL Tests
-    if: always() && (needs.changes.result != 'success' || (needs.relay-artifacts-domain.result == 'success' && (github.event_name == 'push' || needs.changes.outputs.rust == 'true')))
-    needs: [changes, relay-artifacts-domain, postgres-domain]
+    if: always() && (needs.changes.result != 'success' || ((github.event_name == 'push' || needs.changes.outputs.rust == 'true')))
+    needs: [changes, postgres-domain]
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     permissions: {}
@@ -282,7 +297,7 @@ jobs:
 
   relay-e2e:
     name: Relay E2E
-    if: always() && (needs.changes.result != 'success' || (needs.relay-artifacts-domain.result == 'success' && (github.event_name == 'push' || needs.changes.outputs.rust == 'true')))
+    if: always() && (needs.changes.result != 'success' || ((github.event_name == 'push' || needs.changes.outputs.rust == 'true')))
     needs: [changes, relay-artifacts-domain, relay-domain]
     runs-on: ubuntu-26.04
     timeout-minutes: 5
