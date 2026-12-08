@@ -530,6 +530,7 @@ fn a_restricted_relay_admits_an_agent_through_its_owner() {
             &mut ids,
             PUSHER,
             read,
+            None,
             Some(buzz_core::channel::MemberRole::Member),
             false,
             &BTreeSet::new(),

@@ -5694,7 +5694,7 @@ mod external_infra {
         let peer = Keys::generate();
         f.add(&former).await;
         f.add(&peer).await;
-        buzz_audit::AuditService::new(buzz_audit::AuditLog::from_pool(f.pool.clone()))
+        buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(f.pool.clone()))
             .log(buzz_audit::NewAuditEntry {
                 community_id: f.tenant.community(),
                 action: buzz_audit::AuditAction::GitLanded,
