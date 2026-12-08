@@ -329,6 +329,9 @@ On receiving a kind 24200 event, a relay MUST:
 4. NOT invoke the normal event ingestion or persistence path.
 
 Relays SHOULD enforce a rate limit of 100 events/second per agent pubkey.
+Relays MAY count telemetry and control frames separately, so telemetry cannot
+starve control. Relays MAY reject a frame with more tags or bytes than the tags
+this NIP defines and the largest NIP-44 v2 content need.
 Relays are RECOMMENDED to reject events whose `created_at` falls outside a ±5-minute
 freshness window to prevent replay of captured events.
 

@@ -13,8 +13,8 @@ use buzz_core::kind::{
     KIND_TYPING_INDICATOR,
 };
 use buzz_core::observer::{
-    content_looks_like_nip44, OBSERVER_AGENT_TAG, OBSERVER_FRAME_CONTROL, OBSERVER_FRAME_TAG,
-    OBSERVER_FRAME_TELEMETRY,
+    content_looks_like_nip44, NIP44_MAX_CONTENT_LEN, OBSERVER_AGENT_TAG, OBSERVER_FRAME_CONTROL,
+    OBSERVER_FRAME_TAG, OBSERVER_FRAME_TELEMETRY,
 };
 use buzz_core::tenant::TenantContext;
 use buzz_core::verification::verify_event;
@@ -1365,8 +1365,40 @@ struct AgentObserverRoute {
     direction: AgentObserverDirection,
 }
 
-/// Check + bump the per-agent observer telemetry limit (100/sec window).
+/// Upper bound on the tags of an observer frame. NIP-AO frames carry `p`,
+/// `agent` and `frame`, plus an optional `h`; the rest is headroom for tags a
+/// later revision adds.
+const MAX_OBSERVER_FRAME_TAGS: usize = 16;
+
+/// Upper bound on the serialized JSON of an observer frame: the largest NIP-44
+/// v2 content, which a full buzz-acp batch envelope reaches, plus 4 KiB. A
+/// real frame's id, pubkey, sig, timestamp and four tags take about 600 bytes.
+/// Without this cap the content limit is the only bound, and a frame could
+/// carry the rest of the transport's limit (512 KiB WebSocket frames, 1 MiB
+/// HTTP bodies) in extra tags into fan-out.
+const MAX_OBSERVER_FRAME_BYTES: usize = NIP44_MAX_CONTENT_LEN + 4096;
+
+/// Rejects an observer frame with more tags or serialized bytes than a real
+/// frame needs. Runs before signature verification so an oversized frame
+/// costs no Schnorr check.
+fn check_observer_frame_size(event: &Event) -> Result<(), IngestError> {
+    if event.tags.len() > MAX_OBSERVER_FRAME_TAGS {
+        return Err(IngestError::Rejected(format!(
+            "invalid: observer frame has too many tags (max {MAX_OBSERVER_FRAME_TAGS})"
+        )));
+    }
+    if nostr::JsonUtil::as_json(event).len() > MAX_OBSERVER_FRAME_BYTES {
+        return Err(IngestError::Rejected(format!(
+            "invalid: observer frame too large (max {MAX_OBSERVER_FRAME_BYTES} bytes serialized)"
+        )));
+    }
+    Ok(())
+}
+
+/// Check + bump the per-agent observer frame limit (100/sec window).
 ///
+/// Telemetry and control frames count in separate buckets, so bursty telemetry
+/// from the agent cannot starve its owner's control frames.
 /// Observer frames are ephemeral, but the rejection is visible to the sender.
 /// Scope the counter by community so an agent key active in one tenant does not
 /// consume another tenant's logical rate budget.
@@ -1374,12 +1406,14 @@ fn observer_frame_rate_limited(
     state: &AppState,
     community_id: CommunityId,
     agent_key: [u8; 32],
+    direction: AgentObserverDirection,
 ) -> bool {
     let now = std::time::Instant::now();
-    let mut entry = state
-        .observer_rate_limiter
-        .entry((community_id, agent_key))
-        .or_insert((0, now));
+    let limiter = match direction {
+        AgentObserverDirection::Telemetry => &state.observer_rate_limiter,
+        AgentObserverDirection::Control => &state.observer_control_rate_limiter,
+    };
+    let mut entry = limiter.entry((community_id, agent_key)).or_insert((0, now));
     let (count, window_start) = entry.value_mut();
     if now.duration_since(*window_start).as_secs() >= 1 {
         *count = 1;
@@ -1464,8 +1498,9 @@ pub(crate) async fn publish_http_agent_observer(
 /// Frames are never stored: they go to local subscribers and, through Redis,
 /// to other nodes. The frame must be signed, within ±5 minutes of now, and
 /// either agent-to-owner telemetry or owner-to-agent control between an agent
-/// and its owner (`agent_owner_pubkey`). Telemetry is rate limited per agent;
-/// control frames are not. An unknown `frame` value is accepted and dropped.
+/// and its owner (`agent_owner_pubkey`), within the tag-count and size caps.
+/// Each direction is rate limited per agent in its own bucket. An unknown
+/// `frame` value is accepted and dropped.
 /// `session_owner`, the publisher's NIP-OA-verified owner when the transport
 /// knows it, skips the ownership lookup when it matches. Subscription is gated
 /// in the REQ handler by the cleartext `p` tag.
@@ -1475,6 +1510,7 @@ pub(crate) async fn publish_agent_observer_frame(
     event: Event,
     session_owner: Option<&PublicKey>,
 ) -> Result<(), IngestError> {
+    check_observer_frame_size(&event)?;
     let event_clone = event.clone();
     match tokio::task::spawn_blocking(move || verify_event(&event_clone)).await {
         Ok(Ok(())) => {}
@@ -1520,16 +1556,13 @@ pub(crate) async fn publish_agent_observer_frame(
         ));
     }
 
-    // Rate limit telemetry frames only (100/sec per agent).
-    // Control frames (owner → agent) bypass the limiter — they are rare and must not
-    // be starved by bursty telemetry from the agent.
-    if matches!(route.direction, AgentObserverDirection::Telemetry) {
-        let agent_key: [u8; 32] = route.agent.to_bytes();
-        if observer_frame_rate_limited(state, community, agent_key) {
-            return Err(IngestError::Rejected(
-                "rate-limited: observer frame rate exceeded (100/sec per agent)".into(),
-            ));
-        }
+    // 100/sec per agent and direction. Control frames (owner → agent) are one
+    // per owner action, so their own bucket bounds a runaway client without
+    // letting bursty telemetry starve them.
+    if observer_frame_rate_limited(state, community, route.agent.to_bytes(), route.direction) {
+        return Err(IngestError::Rejected(
+            "rate-limited: observer frame rate exceeded (100/sec per agent)".into(),
+        ));
     }
 
     state.mark_local_event(community, &event.id);
@@ -1830,6 +1863,7 @@ mod tests {
 
     #[tokio::test]
     async fn observer_frame_rate_limiter_is_scoped_by_community() {
+        use super::AgentObserverDirection::Telemetry;
         let state = fanout_access::test_state().await;
         let agent_key = Keys::generate().public_key().to_bytes();
         let community_a = buzz_core::tenant::CommunityId::from_uuid(uuid::Uuid::from_u128(0xAAAA));
@@ -1839,17 +1873,133 @@ mod tests {
             assert!(!super::observer_frame_rate_limited(
                 &state,
                 community_a,
-                agent_key
+                agent_key,
+                Telemetry
             ));
         }
         assert!(super::observer_frame_rate_limited(
             &state,
             community_a,
-            agent_key
+            agent_key,
+            Telemetry
         ));
         assert!(
-            !super::observer_frame_rate_limited(&state, community_b, agent_key),
+            !super::observer_frame_rate_limited(&state, community_b, agent_key, Telemetry),
             "A's exhausted budget must not rate-limit the same agent key in B"
+        );
+    }
+
+    /// Control frames are rate limited too, in a bucket of their own: an
+    /// agent's exhausted telemetry budget leaves its owner's control frames
+    /// their full 100/sec, and that budget runs out as well.
+    #[tokio::test]
+    async fn observer_control_frames_have_their_own_rate_bucket() {
+        use super::AgentObserverDirection::{Control, Telemetry};
+        let state = fanout_access::test_state().await;
+        let agent_key = Keys::generate().public_key().to_bytes();
+        let community = buzz_core::tenant::CommunityId::from_uuid(uuid::Uuid::new_v4());
+        let limited =
+            |direction| super::observer_frame_rate_limited(&state, community, agent_key, direction);
+
+        for _ in 0..100 {
+            assert!(!limited(Telemetry));
+        }
+        assert!(limited(Telemetry), "the 101st telemetry frame is limited");
+        for _ in 0..100 {
+            assert!(!limited(Control), "telemetry must not starve control");
+        }
+        assert!(limited(Control), "the 101st control frame is limited");
+    }
+
+    /// An observer frame shaped like a real one: `p`, `agent`, `frame` and
+    /// an `h` tag, plus `extra` tags, around `content`.
+    fn observer_frame_with(content: String, extra: Vec<Tag>) -> nostr::Event {
+        let (agent, owner) = (Keys::generate(), Keys::generate());
+        let mut tags = vec![
+            Tag::parse(["p", &owner.public_key().to_hex()]).expect("p tag"),
+            Tag::parse([OBSERVER_AGENT_TAG, &agent.public_key().to_hex()]).expect("agent tag"),
+            Tag::parse([OBSERVER_FRAME_TAG, OBSERVER_FRAME_TELEMETRY]).expect("frame tag"),
+            Tag::parse(["h", &Uuid::new_v4().to_string()]).expect("h tag"),
+        ];
+        tags.extend(extra);
+        EventBuilder::new(Kind::Custom(KIND_AGENT_OBSERVER_FRAME as u16), content)
+            .tags(tags)
+            .sign_with_keys(&agent)
+            .expect("sign event")
+    }
+
+    #[test]
+    fn observer_frame_cap_admits_the_largest_real_frame() {
+        let largest = observer_frame_with("A".repeat(super::NIP44_MAX_CONTENT_LEN), vec![]);
+        super::check_observer_frame_size(&largest).expect("a full batch envelope fits");
+        let padding = |n| (0..n).map(|i| Tag::parse(["x", &i.to_string()]).expect("x tag"));
+        let at_tag_cap = observer_frame_with(
+            "A".repeat(super::NIP44_MAX_CONTENT_LEN),
+            padding(super::MAX_OBSERVER_FRAME_TAGS - 4).collect(),
+        );
+        super::check_observer_frame_size(&at_tag_cap).expect("16 short tags fit");
+    }
+
+    #[test]
+    fn observer_frame_cap_rejects_extra_tags_and_bytes() {
+        let too_many = observer_frame_with(
+            "A".repeat(200),
+            (0..super::MAX_OBSERVER_FRAME_TAGS - 3)
+                .map(|i| Tag::parse(["x", &i.to_string()]).expect("x tag"))
+                .collect(),
+        );
+        let err = super::check_observer_frame_size(&too_many).expect_err("17 tags");
+        assert!(
+            matches!(&err, super::IngestError::Rejected(m) if m.contains("too many tags")),
+            "{err:?}"
+        );
+
+        // Few tags, but each near-full: the tag count alone would admit it.
+        let wide = observer_frame_with(
+            "A".repeat(200),
+            (0..8)
+                .map(|_| Tag::parse(["x", &"y".repeat(12 * 1024)]).expect("x tag"))
+                .collect(),
+        );
+        let err = super::check_observer_frame_size(&wide).expect_err("~96 KiB of tags");
+        assert!(
+            matches!(&err, super::IngestError::Rejected(m) if m.contains("too large")),
+            "{err:?}"
+        );
+
+        let over = observer_frame_with(
+            "A".repeat(super::NIP44_MAX_CONTENT_LEN),
+            vec![Tag::parse(["x", &"y".repeat(4096)]).expect("x tag")],
+        );
+        assert!(super::check_observer_frame_size(&over).is_err());
+    }
+
+    /// The cap runs on the shared publish path, before the signature check:
+    /// a frame with too many tags and a broken signature is refused for its
+    /// tags, so an oversized frame never costs a Schnorr verification.
+    #[tokio::test]
+    async fn publish_refuses_an_oversized_frame_before_verifying_it() {
+        let state = fanout_access::test_state().await;
+        let frame = observer_frame_with(
+            "A".repeat(200),
+            (0..super::MAX_OBSERVER_FRAME_TAGS)
+                .map(|i| Tag::parse(["x", &i.to_string()]).expect("x tag"))
+                .collect(),
+        );
+        let mut json: serde_json::Value = serde_json::to_value(&frame).expect("frame json");
+        json["sig"] = serde_json::Value::String("00".repeat(64));
+        let forged: nostr::Event = serde_json::from_value(json).expect("forged frame");
+        let tenant = buzz_core::TenantContext::resolved(
+            buzz_core::CommunityId::from_uuid(Uuid::new_v4()),
+            "a.example",
+        );
+
+        let err = super::publish_agent_observer_frame(&state, &tenant, forged, None)
+            .await
+            .expect_err("oversized frame");
+        assert!(
+            matches!(&err, super::IngestError::Rejected(m) if m.contains("too many tags")),
+            "{err:?}"
         );
     }
 

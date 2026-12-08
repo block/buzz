@@ -1737,10 +1737,15 @@ pub struct AppState {
     /// Shared Redis-backed admission limits for ordinary HTTP and WebSocket work.
     pub admission_rate_limiter: Arc<RedisRateLimiter>,
 
-    /// Per-agent sliding-window rate limiter for observer frames (kind 24200).
+    /// Per-agent sliding-window rate limiter for observer telemetry frames
+    /// (kind 24200, agent → owner).
     /// Key: (community_id, agent pubkey bytes). Value: (count, window_start).
     /// 100 events/sec per agent — prevents relay/DB pressure from bursty telemetry.
     pub observer_rate_limiter: Arc<ScopedRateLimiter>,
+    /// Per-agent limiter for observer control frames (owner → agent), kept
+    /// apart from [`Self::observer_rate_limiter`] so bursty telemetry cannot
+    /// starve an owner's commands. Same key, value and 100 events/sec limit.
+    pub observer_control_rate_limiter: Arc<ScopedRateLimiter>,
     /// Per-uploader sliding-window rate limiter for media upload starts.
     /// Key: (community_id, uploader pubkey bytes). Value: (count, window_start).
     pub media_upload_rate_limiter: Arc<ScopedRateLimiter>,
@@ -2080,6 +2085,7 @@ impl AppState {
             gif_http_client,
             admission_rate_limiter,
             observer_rate_limiter: Arc::new(DashMap::new()),
+            observer_control_rate_limiter: Arc::new(DashMap::new()),
             media_upload_rate_limiter: Arc::new(DashMap::new()),
             invite_claim_rate_limiter: Arc::new(
                 moka::sync::Cache::builder()
