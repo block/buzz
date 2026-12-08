@@ -295,8 +295,8 @@ async fn owners_and_admins_turn_admin_adds_on_with_an_edit() {
 /// streams named `general` and `welcome-everyone`, by kind:9021 and retry a
 /// refusal forever. So `admin_adds` is refused on one, at create and by any
 /// edit that would leave one with it on, and allowed once it is not a starter.
-/// It is refused the same way on any channel type but stream and forum, where
-/// an edit may not carry the tag at all, `false` included.
+/// It is refused the same way on any channel type but stream, forum and
+/// group, where an edit may not carry the tag at all, `false` included.
 /// Mutation: drop the starter or type check from `admin_adds_refusal`, drop
 /// the edit's any-tag type check, drop its call from `insert_channel_rows` or
 /// from `apply_channel_metadata_event`, or decide it on the stored state
@@ -393,12 +393,12 @@ async fn admin_adds_is_refused_on_starters_and_non_stream_channels() {
     .await
     .expect("a private channel named general may use admin_adds");
 
-    // Only streams and forums take it: a DM grows by kind:41011, which never
-    // reads admin_adds.
+    // Only streams, forums and groups take it: a DM grows by kind:41011,
+    // which never reads admin_adds.
     let type_refusal = |result: Result<(), String>, what: &str| {
         let refused = result.expect_err(what);
         assert!(
-            refused.contains("only available on stream and forum"),
+            refused.contains("only available on stream, forum and group"),
             "{what}: {refused}"
         );
     };

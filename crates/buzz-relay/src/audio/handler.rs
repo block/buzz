@@ -3299,6 +3299,13 @@ async fn check_membership_for_admission(
             })?;
         &parent_record
     };
+    // A group takes no posts. This is the channel itself, or the parent that
+    // an ephemeral huddle's lifecycle events go to (a group never has a ttl).
+    if crate::handlers::groups::is_group(&write_scope.channel_type) {
+        return Err(AdmissionRefusal::Denied(
+            crate::handlers::groups::GROUP_TAKES_NO_POSTS,
+        ));
+    }
     let scope_member = state
         .is_member_cached(tenant.community(), lifecycle_parent_id, pubkey_bytes)
         .await
@@ -8447,6 +8454,105 @@ mod tests {
                 "W_cutoff: iat > C must stay open after redelivery"
             );
             server.abort();
+        }
+
+        /// A group takes no posts, and a huddle stores its audio events in its
+        /// channel, so nobody is admitted to a huddle in a group or in a
+        /// huddle whose lifecycle parent is a group, while the same joins in
+        /// a stream are admitted.
+        /// Mutation: drop the group check on the channel or on the lifecycle
+        /// parent in `check_membership_for_admission` → RED.
+        #[tokio::test]
+        #[ignore = "requires Postgres — runs in postgres-ci nextest lane"]
+        async fn a_group_admits_nobody_to_a_huddle() {
+            let state = audio_test_state_real_db()
+                .await
+                .expect("postgres-ci provides a database");
+            let pool = state.db.pool().clone();
+            let (tenant, parent_id, member_key) = seed_audio_fixture(&pool).await;
+            let community_uuid = *tenant.community().as_uuid();
+            let joiner = member_key.public_key().to_bytes().to_vec();
+            let creator: Vec<u8> = sqlx::query_scalar(
+                "SELECT created_by FROM channels WHERE community_id = $1 AND id = $2",
+            )
+            .bind(community_uuid)
+            .bind(parent_id)
+            .fetch_one(&pool)
+            .await
+            .expect("parent creator");
+
+            // An ephemeral huddle linked to the parent by its creator.
+            let child_id = Uuid::new_v4();
+            sqlx::query(
+                "INSERT INTO channels \
+                 (id, community_id, name, channel_type, visibility, created_by, ttl_seconds) \
+                 VALUES ($1, $2, 'huddle-group-child', 'stream', 'open', $3, 3600)",
+            )
+            .bind(child_id)
+            .bind(community_uuid)
+            .bind(&creator)
+            .execute(&pool)
+            .await
+            .expect("seed huddle channel");
+            sqlx::query(
+                "INSERT INTO events \
+                 (community_id, id, pubkey, created_at, kind, tags, content, sig, channel_id) \
+                 VALUES ($1, $2, $3, NOW(), 48100, '[]', $4, $5, $6)",
+            )
+            .bind(community_uuid)
+            .bind([Uuid::new_v4().into_bytes(), Uuid::new_v4().into_bytes()].concat())
+            .bind(&creator)
+            .bind(serde_json::json!({ "ephemeral_channel_id": child_id.to_string() }).to_string())
+            .bind(vec![0u8; 64])
+            .bind(parent_id)
+            .execute(&pool)
+            .await
+            .expect("seed huddle_started link");
+
+            let joins = || async {
+                [
+                    check_membership_for_admission(&state, &tenant, parent_id, &joiner, None).await,
+                    check_membership_for_admission(
+                        &state,
+                        &tenant,
+                        child_id,
+                        &joiner,
+                        Some(parent_id),
+                    )
+                    .await,
+                ]
+            };
+            for (join, result) in ["the channel", "its huddle"].iter().zip(joins().await) {
+                assert!(
+                    result.is_ok(),
+                    "joining {join} of a stream: {:?}",
+                    result.err().map(|e| match e {
+                        AdmissionRefusal::Denied(reason) => reason.to_string(),
+                        AdmissionRefusal::Dependency(e) => e.to_string(),
+                    })
+                );
+            }
+
+            sqlx::query(
+                "UPDATE channels SET channel_type = 'group', admin_adds = true \
+                 WHERE community_id = $1 AND id = $2",
+            )
+            .bind(community_uuid)
+            .bind(parent_id)
+            .execute(&pool)
+            .await
+            .expect("make the parent a group");
+            for (join, result) in ["the group", "a huddle in it"].iter().zip(joins().await) {
+                assert!(
+                    matches!(
+                        result,
+                        Err(AdmissionRefusal::Denied(
+                            crate::handlers::groups::GROUP_TAKES_NO_POSTS
+                        ))
+                    ),
+                    "joining {join}"
+                );
+            }
         }
 
         /// Joining a huddle is a write. For an ephemeral huddle the joiner

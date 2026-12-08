@@ -40,7 +40,13 @@ mod governance;
 #[cfg(test)]
 mod governance_postgres_tests;
 #[cfg(test)]
+mod group_gates_postgres_tests;
+#[cfg(test)]
 pub(crate) mod group_state_postgres_tests;
+/// Rules for groups (`channel_type = group`).
+pub(crate) mod groups;
+#[cfg(test)]
+mod groups_postgres_tests;
 /// NIP-IA identity archive request handler (kinds 9035–9036).
 pub mod identity_archive;
 /// imeta tag validation helpers.

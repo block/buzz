@@ -1869,8 +1869,8 @@ pub struct ReadableNamedOnlyChannel {
     pub id: Uuid,
     /// Its channel type, as text.
     pub channel_type: String,
-    /// Whether the system-channel opt-in (`#t:["system"]` or `#P`) may add
-    /// it. False for an unlisted channel the reader is not a member of: only
+    /// Whether an opt-in for its type (`#t:["system"]` or `#P` for a system
+    /// channel, `#t:["group"]` for a group) may add it. False for an unlisted channel the reader is not a member of: only
     /// a filter that names it reads it.
     pub opt_in: bool,
 }

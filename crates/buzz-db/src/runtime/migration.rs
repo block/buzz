@@ -52,9 +52,9 @@ pub(crate) async fn run_migrations_through(pool: &PgPool, target: i64) -> Result
 /// the historical fence objects. These fixtures never migrate further.
 #[cfg(test)]
 pub(crate) async fn add_catalog_schema_after_fence_retirement(pool: &PgPool) -> Result<()> {
-    // Tenant tables (0106, 0107, 0117, 0123), operator-global NIP-FI disconnect
+    // Tenant tables (0106, 0107, 0117, 0125), operator-global NIP-FI disconnect
     // tables indexed by 0117 (0114), and upload lease attribution (0111).
-    for version in [106, 107, 111, 114, 117, 123] {
+    for version in [106, 107, 111, 114, 117, 125] {
         let migration = MIGRATOR
             .iter()
             .find(|migration| migration.version == version)
@@ -1712,21 +1712,27 @@ mod postgres_tests {
                 );
             }
         }
-        // The listed-name index (0083) is compared on its own for that reason.
-        let listed_name = |shapes: Vec<(String, String, String)>| {
-            shapes
-                .into_iter()
-                .filter(|(name, _, _)| name == "idx_channels_listed_name")
-                .collect::<Vec<_>>()
-        };
-        let desired_listed_name = listed_name(index_shapes(&desired, "channels").await);
-        assert_eq!(desired_listed_name.len(), 1, "desired state has the index");
-        assert_eq!(
-            desired_listed_name,
-            listed_name(index_shapes(&migrated, "channels").await),
-            "idx_channels_listed_name parity mismatch: update \
-             schema/tables/public/channels.sql to match migration 0083"
-        );
+        // The name indexes (0083, 0122) are compared on their own for that
+        // reason.
+        for (index, migration) in [
+            ("idx_channels_listed_name", "0083"),
+            ("idx_channels_group_name", "0122"),
+        ] {
+            let named = |shapes: Vec<(String, String, String)>| {
+                shapes
+                    .into_iter()
+                    .filter(|(name, _, _)| name == index)
+                    .collect::<Vec<_>>()
+            };
+            let desired_index = named(index_shapes(&desired, "channels").await);
+            assert_eq!(desired_index.len(), 1, "desired state has {index}");
+            assert_eq!(
+                desired_index,
+                named(index_shapes(&migrated, "channels").await),
+                "{index} parity mismatch: update \
+                 schema/tables/public/channels.sql to match migration {migration}"
+            );
+        }
         assert_eq!(
             events_key_defs(&desired).await,
             events_key_defs(&migrated).await,
@@ -2775,15 +2781,15 @@ mod postgres_tests {
 
     #[tokio::test]
     #[ignore = "requires Postgres"]
-    async fn migration_0121_verifies_a_prebuilt_governance_head_index() {
+    async fn migration_0123_verifies_a_prebuilt_governance_head_index() {
         let pool = connect_test_pool().await;
         reset_public_schema(&pool).await;
-        run_migrations_through(&pool, 120).await.unwrap();
+        run_migrations_through(&pool, 122).await.unwrap();
         sqlx::query("CREATE INDEX idx_audit_governance_head ON audit_log (created_at)")
             .execute(&pool)
             .await
             .unwrap();
-        let error = run_migrations_through(&pool, 121).await.unwrap_err();
+        let error = run_migrations_through(&pool, 123).await.unwrap_err();
         assert!(
             error
                 .to_string()
@@ -2800,9 +2806,9 @@ mod postgres_tests {
         .execute(&pool)
         .await
         .unwrap();
-        run_migrations_through(&pool, 121)
+        run_migrations_through(&pool, 123)
             .await
-            .expect("0121 applies over a verified prebuild");
+            .expect("0123 applies over a verified prebuild");
     }
 
     /// Verify migration 0044 applies cleanly against a DB that has rows in
