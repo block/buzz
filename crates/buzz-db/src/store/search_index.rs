@@ -106,6 +106,21 @@ pub async fn active<'e>(executor: impl PgExecutor<'e>) -> Result<Option<IndexGen
         .transpose()
 }
 
+/// Every generation the indexer writes (`active` and `building`), oldest first.
+pub async fn writable<'e>(executor: impl PgExecutor<'e>) -> Result<Vec<IndexGeneration>> {
+    let sql = format!(
+        // scope-lint: manual: search_index_generations is not a tenant table; one global registry
+        "SELECT {COLUMNS} FROM search_index_generations \
+         WHERE state IN ('active', 'building') ORDER BY generation"
+    );
+    sqlx::query(sqlx::AssertSqlSafe(sql))
+        .fetch_all(executor)
+        .await?
+        .iter()
+        .map(parse)
+        .collect()
+}
+
 /// Every generation whose index may still exist (all but `retired`), oldest
 /// first. Community deletion purges each.
 pub async fn live(pool: &PgPool) -> Result<Vec<IndexGeneration>> {
@@ -325,6 +340,11 @@ impl SearchIndexStore {
     /// See [`active`].
     pub async fn active(&self) -> Result<Option<IndexGeneration>> {
         active(&self.pool).await
+    }
+
+    /// See [`writable`].
+    pub async fn writable(&self) -> Result<Vec<IndexGeneration>> {
+        writable(&self.pool).await
     }
 
     /// [`active`], with the moment its read checked out a connection: the
