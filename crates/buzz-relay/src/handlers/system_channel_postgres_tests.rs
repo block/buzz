@@ -2322,12 +2322,25 @@ async fn group_state_reads_by_relay_key_and_system_ids() {
     )
     .await
     .expect("open the newest system channel");
+    // The DB accepts only a roster that matches membership, so build it as
+    // the relay does and only move its timestamp.
+    let newest_scope = Scope::Channel(f.tenant.community(), newest);
+    let newest_record = f.state.db.get_channel(newest_scope).await.expect("channel");
+    let newest_members = f
+        .state
+        .db
+        .get_members(Scope::Channel(f.tenant.community(), newest))
+        .await
+        .expect("members");
     let newest_roster = EventBuilder::new(Kind::Custom(39002), "")
-        .tags([
-            Tag::parse(["d", &newest.to_string()]).unwrap(),
-            Tag::parse(["t", "system"]).unwrap(),
-            Tag::parse(["p", &third.public_key().to_hex()]).unwrap(),
-        ])
+        .tags(
+            buzz_db::channel::group_members_tags(
+                &newest.to_string(),
+                Some(&newest_record.identity()),
+                &newest_members,
+            )
+            .expect("roster tags"),
+        )
         .custom_created_at(nostr::Timestamp::now() + 180)
         .sign_with_keys(&f.state.relay_keypair)
         .expect("sign");

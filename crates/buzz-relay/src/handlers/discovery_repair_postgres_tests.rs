@@ -254,21 +254,39 @@ async fn a_wide_sweep_republishes_discovery_another_key_signed() {
     let channel = create_channel(&state, &tenant, &owner, &[]).await;
     // Older than the default 72-hour window.
     backdate(&state, &tenant, channel, 60 * 24 * 200).await;
-    let members_before = state
-        .db
-        .get_members(buzz_db::Scope::Channel(tenant.community(), channel))
-        .await
-        .expect("members")
-        .len();
     drop_discovery(&state, &tenant, channel, &[39000, 39001, 39002]).await;
-    for kind in [39000u16, 39001, 39002] {
+    let scope = || buzz_db::Scope::Channel(tenant.community(), channel);
+    let record = state.db.get_channel(scope()).await.expect("channel");
+    let members = state.db.get_members(scope()).await.expect("members");
+    let id = channel.to_string();
+    let snapshots: [(u16, Vec<Tag>); 3] = [
+        (
+            39000,
+            buzz_db::channel::group_metadata_tags(&record, &members)
+                .into_iter()
+                .map(Tag::parse)
+                .collect::<Result<_, _>>()
+                .expect("metadata tags"),
+        ),
+        (
+            39001,
+            buzz_db::channel::group_admins_tags(&id, &record.identity(), &members)
+                .expect("admin tags"),
+        ),
+        (
+            39002,
+            buzz_db::channel::group_members_tags(&id, Some(&record.identity()), &members)
+                .expect("member tags"),
+        ),
+    ];
+    for (kind, tags) in snapshots {
         let event = EventBuilder::new(Kind::Custom(kind), "")
-            .tags([Tag::parse(["d", &channel.to_string()]).expect("d tag")])
+            .tags(tags)
             .sign_with_keys(&previous)
             .expect("sign");
         state
             .db
-            .replace_addressable_event(buzz_db::Scope::Channel(tenant.community(), channel), &event)
+            .replace_addressable_event(scope(), &event)
             .await
             .expect("store previous-key discovery");
     }
@@ -294,12 +312,7 @@ async fn a_wide_sweep_republishes_discovery_another_key_signed() {
     );
     assert_eq!(live[&39002].1, vec![owner.public_key().to_hex()]);
     assert_eq!(
-        state
-            .db
-            .get_members(buzz_db::Scope::Channel(tenant.community(), channel))
-            .await
-            .expect("members")
-            .len(),
-        members_before
+        state.db.get_members(scope()).await.expect("members").len(),
+        members.len()
     );
 }

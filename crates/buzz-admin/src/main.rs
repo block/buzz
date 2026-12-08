@@ -818,6 +818,7 @@ async fn reconcile_channels(
     relay_key_arg: Option<String>,
 ) -> Result<()> {
     use buzz_core::kind::KIND_NIP29_GROUP_ADMINS;
+    use buzz_db::event::EventQuery;
 
     // Reads of group state that name no author return only rows the active
     // relay key signed, so every event this command writes must use it.
@@ -858,16 +859,21 @@ async fn reconcile_channels(
     for channel in &channels {
         let channel_id_str = channel.id.to_string();
 
-        // Skip a channel that already has every discovery kind under the
-        // relay key, the same probe the relay's startup repair uses.
-        if target_channel.is_none()
-            && !db
-                .channel_missing_discovery(
-                    Scope::Channel(tenant.community(), channel.id),
-                    &relay_keys.public_key().to_bytes(),
-                )
-                .await?
-        {
+        // Check if kind:39000 already exists
+        let existing = db
+            .query_events(
+                Scope::Community(tenant.community()),
+                &EventQuery {
+                    kinds: Some(vec![39000]),
+                    d_tag: Some(channel_id_str.clone()),
+                    limit: Some(1),
+                    ..EventQuery::for_community(tenant.community())
+                },
+            )
+            .await
+            .unwrap_or_default();
+
+        if !existing.is_empty() && target_channel.is_none() {
             skipped += 1;
             continue;
         }
