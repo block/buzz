@@ -107,7 +107,7 @@ retiring generation 1 deletes the recreated index.
 1. Deploy the release with migration `0113` to every relay and to
    `buzz-admin deletions`. Mixed old and new relays are safe while generation
    1 is active.
-2. Deploy the release with migration `0123` (adds nullable
+2. Deploy the release with migration `0125` (adds nullable
    `search_outbox.generation` for per-generation targeting and indexer
    fan-out). It is an expand migration: older relays insert `NULL` rows and
    ignore the column safely during rollout, and must finish rolling before
