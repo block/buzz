@@ -340,9 +340,9 @@ documented as unsupported:
   ([Check scope](#check-scope)). Target-sensitive checks are unsupported.
 - Imported history and history from before the upgrade have no receipts, so
   their committers are not excluded from review
-  ([Receipts](#receipts)). A push whose commit walk passes `MAX_BROUGHT`
-  attributes every earlier introducer of the repository.
-  <!-- INTEGRATION: if Eva takes Wren's admission limit (Will 4847165989),
-  this becomes: such a push is refused before the land. -->
+  ([Receipts](#receipts)). A push that creates a ref and whose commit walk
+  passes `MAX_BROUGHT` is refused with 422 before the land. A push that only
+  updates existing refs and passes it attributes every earlier introducer of
+  the repository.
 - Code-owner and reviewer-group requirements have no input yet. The adapter
   maps them to `Unknown`, which denies.
