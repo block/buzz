@@ -630,3 +630,15 @@ fn receipt_credits_each_required_reviewer_once() {
     c.rows.push(second);
     assert_eq!(c.decide().counted[MAIN].evidence.len(), 1);
 }
+
+#[test]
+fn codeowners_defaults_to_fresh_approvals() {
+    let expanded = expand(
+        &mut Interner::default(),
+        &rule(&[MAIN], vec![Requirement::Codeowners]),
+        gate::Scope::All,
+        &[ff()],
+    );
+    assert!(expanded.iter().any(|r| r.req == gate::Req::FreshTarget));
+    assert!(expanded.iter().any(|r| r.req == gate::Req::Unknown));
+}

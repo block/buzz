@@ -331,7 +331,7 @@ fn floor_on(i: &Input, c: &Cmd, x: Rule) -> (out: bool)
     x.git_ref == c.git_ref && match x.scope { Scope::All => true, Scope::Label(l) => contains(&i.labels, l) }
 }
 
-fn has_rule(i: &Input, c: &Cmd, req: Req) -> (out: bool)
+pub fn has_rule(i: &Input, c: &Cmd, req: Req) -> (out: bool)
     ensures out == has_requirement(*i, *c, req),
 {
     let mut j: usize = 0;
@@ -360,12 +360,6 @@ fn wants_fresh(i: &Input, c: &Cmd) -> (out: bool)
     ensures out == fresh_target(*i, *c),
 {
     has_rule(i, c, Req::FreshTarget)
-}
-
-pub fn requires_review(i: &Input, c: &Cmd) -> (out: bool)
-    ensures out == has_requirement(*i, *c, Req::Review),
-{
-    has_rule(i, c, Req::Review)
 }
 
 /// Whether approval a fills a human slot for this change.

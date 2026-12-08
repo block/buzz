@@ -589,11 +589,18 @@ Post(e) ==
 \* the rules in force for each ref, and the approvals and check results
 \* counted for each.  Decision is the receipt without its place in the
 \* record; Stamp gives it one.
+EvidenceFor(p, c) ==
+    LET rules == EffectiveRules(p.repo, c.ref)
+        eligible == {a \in approvals :
+            /\ Bound(a, p, c) /\ HumanSlot(a, p, c)
+            /\ \E x \in rules : x.req = "review" \/ (x.req = "codeowners" /\ a.by \in OwnersFor(c))}
+    IN {CHOOSE a \in eligible : a.by = k : k \in {a.by : a \in eligible}}
+
 Decision(p, ok) ==
     [by |-> p.by, for |-> Principal(p.by), repo |-> p.repo, cmds |-> p.cmds, ok |-> ok,
      rules |-> {<<c.ref, EffectiveRules(p.repo, c.ref)>> : c \in p.cmds},
      evidence |-> IF "receipt-omits-evidence" \in Faults THEN {}
-                  ELSE UNION {{a \in approvals : Bound(a, p, c) /\ HumanSlot(a, p, c)} : c \in p.cmds},
+                  ELSE UNION {EvidenceFor(p, c) : c \in p.cmds},
      checks   |-> IF "receipt-omits-checks" \in Faults THEN {}
                   ELSE UNION {UNION {{q \in TrustedPosts(x.check, p.repo, c.new) :
                                          /\ q.result = "pass"
@@ -889,13 +896,18 @@ IsReceiptOf(x, p, ok) ==
     /\ x.by = p.by /\ x.for = Person(p.by) /\ x.repo = p.repo
     /\ x.cmds = p.cmds /\ x.ok = ok
     /\ x.rules = {<<c.ref, Governing(p.repo, c.ref)>> : c \in p.cmds}
-    /\ x.evidence =
-          UNION {{a \in approvals :
-                    /\ a.repo = p.repo /\ a.ref = c.ref /\ a.head = c.new
-                    /\ Reviewer(a.by, p, c)
-                    /\ (\E y \in Governing(p.repo, c.ref) : y.req = "fresh-target")
-                          => a.base = c.old} :
-                 c \in p.cmds}
+    /\ \A a \in x.evidence : \E c \in p.cmds : a.ref = c.ref
+    /\ \A c \in p.cmds :
+        LET actual == {a \in x.evidence : a.ref = c.ref}
+            eligible == {a \in approvals :
+                /\ a.repo = p.repo /\ a.ref = c.ref /\ a.head = c.new
+                /\ Reviewer(a.by, p, c)
+                /\ (\E y \in Governing(p.repo, c.ref) : y.req = "fresh-target") => a.base = c.old
+                /\ \E y \in Governing(p.repo, c.ref) :
+                    y.req = "review" \/ (y.req = "codeowners" /\ a.by \in CodeOwners[c.old])}
+        IN /\ actual \subseteq eligible
+           /\ {a.by : a \in actual} = {a.by : a \in eligible}
+           /\ Cardinality(actual) = Cardinality({a.by : a \in actual})
     /\ x.checks =
           UNION {{q \in posts :
                     /\ q.repo = p.repo /\ q.head = c.new /\ q.result = "pass"

@@ -593,7 +593,7 @@ fn expand(
         .unwrap_or_else(|| {
             rule.require
                 .iter()
-                .any(|r| matches!(r, Requirement::Review { .. }))
+                .any(|r| matches!(r, Requirement::Review { .. } | Requirement::Codeowners))
         });
     let mut out = Vec::new();
     for u in updates {
@@ -649,13 +649,14 @@ fn counted(
 ) -> BTreeMap<String, Counted> {
     let mut out = BTreeMap::new();
     for (u, c) in updates.iter().zip(&input.cmds) {
-        let needs_review = gate::requires_review(input, c);
+        let needs_review = gate::has_rule(input, c, gate::Req::Review);
+        let needs_owner = gate::has_rule(input, c, gate::Req::CodeOwners);
         let mut reviewers = BTreeSet::new();
         let evidence = approval_seqs
             .iter()
             .enumerate()
             .filter(|&(j, _)| {
-                needs_review
+                (needs_review || (needs_owner && c.owners.contains(&input.approvals[j].by.key)))
                     && gate::credits_approval(input, c, j)
                     && reviewers.insert(input.approvals[j].by.key)
             })
