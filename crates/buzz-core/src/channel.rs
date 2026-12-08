@@ -47,7 +47,8 @@ pub const MAX_CHANNEL_PINS: usize = 250;
 /// Names a label may not take, because the channel type uses the same `t`
 /// tag. A label equal to one of these could make a channel look like
 /// another type. The list includes types that a later relay may add.
-pub const RESERVED_CHANNEL_LABELS: &[&str] = &["stream", "forum", "dm", "workflow", "system"];
+pub const RESERVED_CHANNEL_LABELS: &[&str] =
+    &["stream", "forum", "dm", "workflow", "system", "group"];
 
 /// Why a set of channel labels was refused.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -414,6 +415,13 @@ pub enum ChannelType {
     /// filter names it, or asks for system channels with `#t:["system"]` on
     /// kinds 39000-39003.
     System,
+    /// A named list of people (a Buzz group). Always open, so anyone in the
+    /// community reads its name, description and members; only owners and
+    /// admins add people (`admin_adds` is always on); and only people, never
+    /// agents, are members. Like a system channel it is named-only: the relay
+    /// leaves it out of queries unless a filter names it, or asks for groups
+    /// with `#t:["group"]` on kinds 39000-39003.
+    Group,
 }
 
 /// The channel types that every client knew before NIP-CL added new ones.
@@ -438,6 +446,7 @@ impl ChannelType {
             Self::Dm => "dm",
             Self::Workflow => "workflow",
             Self::System => "system",
+            Self::Group => "group",
         }
     }
 
@@ -447,7 +456,9 @@ impl ChannelType {
     pub fn default_visibility(&self) -> ChannelVisibility {
         match self {
             Self::System => ChannelVisibility::Private,
-            Self::Stream | Self::Forum | Self::Dm | Self::Workflow => ChannelVisibility::Open,
+            Self::Stream | Self::Forum | Self::Dm | Self::Workflow | Self::Group => {
+                ChannelVisibility::Open
+            }
         }
     }
 }
@@ -468,6 +479,7 @@ impl FromStr for ChannelType {
             "dm" => Ok(Self::Dm),
             "workflow" => Ok(Self::Workflow),
             "system" => Ok(Self::System),
+            "group" => Ok(Self::Group),
             other => Err(format!("unknown channel type: {other:?}")),
         }
     }
@@ -610,6 +622,7 @@ mod tests {
             let _: ChannelType = name.parse().expect("legacy type parses");
         }
         assert!(!LEGACY_CHANNEL_TYPES.contains(&ChannelType::System.as_str()));
+        assert!(!LEGACY_CHANNEL_TYPES.contains(&ChannelType::Group.as_str()));
     }
 
     /// Every channel type name is reserved, so a label cannot pose as a type.
@@ -618,12 +631,13 @@ mod tests {
     /// until its name is in `RESERVED_CHANNEL_LABELS`.
     #[test]
     fn every_channel_type_name_is_a_reserved_label() {
-        const ALL: [ChannelType; 5] = [
+        const ALL: [ChannelType; 6] = [
             ChannelType::Stream,
             ChannelType::Forum,
             ChannelType::Dm,
             ChannelType::Workflow,
             ChannelType::System,
+            ChannelType::Group,
         ];
         for channel_type in ALL {
             match channel_type {
@@ -631,7 +645,8 @@ mod tests {
                 | ChannelType::Forum
                 | ChannelType::Dm
                 | ChannelType::Workflow
-                | ChannelType::System => {}
+                | ChannelType::System
+                | ChannelType::Group => {}
             }
             assert!(
                 RESERVED_CHANNEL_LABELS.contains(&channel_type.as_str()),
@@ -714,7 +729,7 @@ mod tests {
             parse_channel_labels([long.as_str()]),
             Err(ChannelLabelError::Invalid(long.clone()))
         );
-        for reserved in ["stream", "forum", "dm", "workflow", "system"] {
+        for reserved in ["stream", "forum", "dm", "workflow", "system", "group"] {
             assert_eq!(
                 parse_channel_labels([reserved]),
                 Err(ChannelLabelError::Reserved(reserved.to_string()))

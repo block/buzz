@@ -87,6 +87,9 @@ media access through the ordinary media endpoint.
    `reason="not_member"`, and `reason="lookup_error"`, plus
    `buzz_media_publication_access_total`. Exercise avatars, icons, emoji,
    uploads, private messages and old attachments during a staging soak.
+   Once all writers record uploaders successfully in shadow or enforce, run the
+   [historical uploader import](#import-historical-uploader-records) before
+   inventorying pending deletions that need those uploads.
 4. Repair unsupported/historical URLs or republish them through an authorized
    uploader before restarting every serving pod in `enforce`.
 
@@ -136,9 +139,10 @@ abort without publishing. Already-published imeta edits remain valid; rollback
 restores the older relay's media-reference rules, so recheck access before
 resuming enforcement.
 
-There is no grant backfill: existing stored references are evaluated directly,
-and signed event tags are never rewritten. Legacy unreferenced/orphan blobs
-have no upload proof and are denied in enforce mode; their owner must reupload.
+Buzz evaluates existing signed references directly. A legacy upload with a
+retained receipt can recover its uploader proof through the historical import.
+An unreferenced file with neither proof nor a recoverable receipt requires
+the owner to upload it again before previewing it in enforce mode.
 Pre-enforcement references remain authoritative, including a preexisting avatar
 that points to the same bytes as a private attachment. Custom historical media
 hosts beyond the tenant's current authority require explicit repair.
@@ -191,8 +195,8 @@ exceeds 50 ms for five minutes, event-write acquire p95 doubles its pre-rollout
 baseline, or media lookup_error/capacity refusal exceeds 0.1% of requests for
 five minutes. Investigate query latency, pool utilization and storage errors
 before retrying. Shadow failures must be repaired before enforce, since a failed
-recording does not establish possession. Uploads made in off mode record no
-proof: uploads not yet posted when enforce starts require reuploading.
+recording does not establish possession. An off-mode upload omits the live
+Postgres uploader row. A later import can recover it if S3 retained a receipt.
 
 Before enforce, every client that uploads avatars with one key and publishes
 profiles with another must transfer the actual poster/animation bytes to an
@@ -278,3 +282,127 @@ readable reference and rejects inaccessible carried attachments. Thus historical
 empty edits change shadow observations immediately, and deny their superseded
 original reference in enforce. Storage and tenant admission still apply in all
 modes. The lookup and new CLI behavior apply independently of read mode.
+
+## Import historical uploader records
+
+For uploads made before uploader tracking was enabled, the operator can import
+retained S3 upload records into `media_uploaders`. Receipts exist for uploads
+where `BUZZ_MEDIA_UPLOAD_RECORDS` was enabled (default off). The command uses
+the same `DATABASE_URL`, `BUZZ_S3_ENDPOINT`, `BUZZ_S3_BUCKET` and S3
+credentials as user deletion. In that configured environment, run
+
+```sh
+buzz-admin media-backfill submit
+buzz-admin media-backfill run <request-id>
+buzz-admin media-backfill inspect <request-id>
+```
+
+Submission fixes the bucket, endpoint, and exclusive cutoff at the start of the
+submission second. Plain `submit` includes all retained receipts before that
+cutoff. To import only the preceding 30 days, use
+`buzz-admin media-backfill submit --last-days 30`. The request saves the day
+count and cutoff together. It includes a receipt exactly 30 days before the
+cutoff. Alternatively, specify either or both UTC calendar dates on submission:
+
+```sh
+id=$(buzz-admin media-backfill submit --st-date 2026-11-01 --end-date 2026-11-03)
+buzz-admin media-backfill run "$id" --batch-size 2 --max-batches 1
+buzz-admin media-backfill inspect "$id"
+buzz-admin media-backfill run "$id"
+```
+
+This includes November 1 through November 3. A missing start includes older history.
+A missing end includes receipts up to the exclusive submission cutoff, which also
+caps a future end date. Explicit dates and `--last-days` are mutually exclusive.
+Every resume uses the saved window. S3 keys are grouped by community
+and file hash, so the runner still lists the full prefix and checks each
+receipt's upload timestamp.
+
+Choose an environment that retained historical upload receipts. Confirm the
+database and bucket belong to that environment, then time a small first run:
+
+```sh
+time buzz-admin media-backfill run "$id" --batch-size 10 --max-batches 1
+buzz-admin media-backfill inspect "$id"
+```
+
+This reads at most ten listing entries and commits eligible rows. Check the
+counters and use deletion preview to verify an eligible historical upload from
+that page before expanding the run. List the first ten versions under
+`_uploads/` in the same bucket to identify a receipt. The `last_object_key`
+field in `inspect` gives the actual last key examined on a nonempty page.
+The storage service can include an opaque token in `key_marker`. If every
+community was unavailable, recheck the database and bucket before resuming.
+The default is 250 entries per S3 page.
+Each community group commits its uploader rows and resume position together.
+
+A valid receipt supplies the uploader even if the upload returned an error after
+writing that receipt. A delete marker contributes zero rows itself. Every retained
+older receipt version behind it still qualifies under the usual date and deletion
+checks. Repeated uploads of the same content by the same uploader in a community
+add one association. A missing profile alone permits import. A user deletion
+fence, destructive request or recorded profile purge can exclude an uploader or
+an identifiable agent of that uploader.
+
+The import writes uploader associations only. If an old post or icon was the last
+reference to a file and it disappears, the original uploader can preview the file
+when no existing publication marker survives. Check a known historical upload in
+a [deletion preview](operator-user-deletion-preview.md) before enforcement and
+before inventorying pending deletions. Imported rows share the same primary key
+as live rows and carry no request ID. There is no per-request undo. Stop a bounded
+run and investigate unexpected counts or preview results before continuing.
+
+**Reading progress and recovering from failures**
+
+- `examined` counts listed entries, including delete markers and out-of-window
+  receipts. `inserted` counts new uploader associations. `batches` counts
+  completed S3 pages. Each invocation of `--max-batches N` has its own limit.
+- If a group cannot be imported, the runner checks the community under the
+  deletion lock. Missing, tombstoned, quiescing or fenced communities allow
+  the cursor to advance. `skipped_community_entries` counts the affected
+  entries, and `last_skipped_community` identifies the latest such community.
+  The runner prints each skipped community ID and entry count to stderr. To
+  retain the list across runs, append stderr with `2>>"$id.log"` on each run.
+  Submit a fresh request if a skipped community reopens. Entries added behind a saved
+  cursor or after submission also need a fresh request.
+- `skipped_unknown_keys` counts entries whose names do not look like JSON
+  receipts, such as directory markers. An invalid JSON receipt key, a damaged
+  receipt body, a changed mutable version or a read error for an active community
+  stops its group by default. Inspect `last_error` for the key and reason. Restore access
+  or repair the source record, then run the same ID. For a damaged immutable
+  version, preserve it for investigation and use the storage operator's recovery
+  procedure to retire that **specific version** and restore a verified receipt.
+  A new version or delete marker alone leaves the damaged version in the scan.
+  Run a fresh request if the corrected key sorts behind the saved position.
+- If the writer rollout was incomplete at submission, fix the affected writers
+  and submit again to recover later retained receipts. Uploads missing both a
+  live row and a retained receipt require another source of proof or a reupload.
+
+#### Collect failed receipts and continue
+
+To finish the rest of a scan when individual receipts fail, supply a file on
+the machine running the CLI. Use the flag on each invocation that should skip
+failed receipts. For example, after a strict run stops, resume the same ID:
+
+```sh
+buzz-admin media-backfill run "$id" --skip-failed "$id.failed.ndjson"
+buzz-admin media-backfill inspect "$id"
+```
+
+The runner appends one JSON object per failed receipt version to the private
+file and syncs the report before committing that group's cursor. Each line
+identifies the request, source fingerprint, community (when recognizable),
+S3 key, version, listed ETag for a mutable version, and failure reason.
+Empty, malformed or oversized receipts and individually missing or changed versions
+qualify. Failures listing the bucket, reading with insufficient permissions,
+reaching the storage service, saving the report, or committing to Postgres
+still stop the run at the last committed group.
+
+`completed` means the scan reached the end. Check `skipped_failed_receipts`
+in the result for how many receipt versions still need investigation. Keep the
+report on persistent storage. A retry after the file was synced but before
+Postgres committed can repeat a line. Group repeat observations by request,
+key, version and ETag. If an interrupted write leaves an incomplete final
+line, keep the file and resume the same request with a new report path.
+After verifying and repairing the source receipts, submit a fresh request
+covering their upload dates. Existing uploader rows tolerate replay.

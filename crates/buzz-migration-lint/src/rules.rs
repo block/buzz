@@ -45,6 +45,7 @@ pub(crate) fn operator_global_tables(sql: &str) -> BTreeSet<String> {
         "community_deletion_requests",
         "entity_deletion_approvals",
         "entity_deletion_requests",
+        "media_backfill_requests",
         "entity_deletion_stage_history",
         "user_deletion_fences",
         "community_deletion_approvals",

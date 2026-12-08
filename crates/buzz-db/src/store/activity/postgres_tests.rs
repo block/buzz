@@ -5,7 +5,7 @@ use crate::{
     channel::{ChannelType, ChannelVisibility},
     event::ThreadMetadataParams,
     migration,
-    personal_read::{IntentOutcome, ReadIntent, ReadTarget, DEFAULT_RETENTION_SECONDS},
+    personal_read::{IntentOutcome, ReadIntent, ReadState, ReadTarget, DEFAULT_RETENTION_SECONDS},
     Db,
 };
 use buzz_core::CommunityId;
@@ -455,6 +455,50 @@ async fn conversation_unread_follows_read_intents() {
     assert!(!row.unread);
     assert_eq!(preview_text(&row), Some("mine"));
 
+    // A manual unread lasts until the next mark_through.
+    let mine = f.conversation().await.preview.expect("preview").id;
+    let flag = ReadIntent::MarkUnread {
+        target: f.target(None),
+    };
+    assert_eq!(f.intent(flag).await, IntentOutcome::Applied);
+    assert!(f.conversation().await.unread);
+    // My own later post leaves the flag and the position: its write runs
+    // after the post committed and cannot tell which came first.
+    let again = f.post(&f.me, "mine again", 35).await;
+    assert!(f.conversation().await.unread);
+    let position: Option<Vec<u8>> = sqlx::query_scalar(
+        "SELECT through_message_id FROM personal_read_frontiers \
+         WHERE community_id = $1 AND actor = $2 AND channel_id = $3 AND root_id = ''::bytea",
+    )
+    .bind(f.community.as_uuid())
+    .bind(f.me.public_key().to_bytes().as_slice())
+    .bind(f.channel)
+    .fetch_one(&f.pool)
+    .await
+    .expect("position");
+    assert_eq!(position.map(hex::encode), Some(mine));
+    assert_eq!(f.mark_through(None, &again).await, IntentOutcome::Applied);
+    assert!(!f.conversation().await.unread);
+
+    // Muted is never unread; back to default it is again.
+    let state = |state| ReadIntent::SetState {
+        target: f.target(None),
+        state,
+    };
+    assert_eq!(
+        f.intent(state(ReadState::Muted)).await,
+        IntentOutcome::Applied
+    );
+    f.post(&f.other, "while muted", 60).await;
+    let row = f.conversation().await;
+    assert_eq!((row.unread, row.state), (false, "muted"));
+    assert_eq!(f.list().await.totals.expect("totals").channel, 0);
+    assert_eq!(
+        f.intent(state(ReadState::Default)).await,
+        IntentOutcome::Applied
+    );
+    assert!(f.conversation().await.unread);
+
     // A conversation with no message is listed, with no preview.
     let quiet = f.channel().await;
     assert!(f
@@ -557,6 +601,52 @@ async fn activity_threads_and_mentions_follow_the_thread_position() {
     assert_eq!(f.mention_ids(true).await, []);
     assert_eq!(f.list().await.totals.expect("totals").mention, 0);
 
+    // Someone else's thread is not mine until I am tagged, or set its state.
+    let theirs = f.post(&f.other, "their topic", 40).await;
+    f.reply(&f.other, &theirs, "talking to myself", 50).await;
+    assert!(f
+        .list()
+        .await
+        .rows
+        .iter()
+        .all(|row| row.id != theirs.id.to_hex()));
+    let mute = ReadIntent::SetState {
+        target: f.target(Some(&theirs)),
+        state: ReadState::Muted,
+    };
+    assert_eq!(f.intent(mute).await, IntentOutcome::Applied);
+    let muted = f.row(&theirs.id.to_hex()).await;
+    assert_eq!((muted.unread, muted.state), (false, "muted"));
+
+    // Unmuting takes it off the list, and a `since` read says so.
+    let marker = f.list().await.marker.expect("marker");
+    let unmute = ReadIntent::SetState {
+        target: f.target(Some(&theirs)),
+        state: ReadState::Default,
+    };
+    assert_eq!(f.intent(unmute).await, IntentOutcome::Applied);
+    let page = f
+        .read(&Query {
+            select: Select::Since(marker),
+            ..all()
+        })
+        .await;
+    assert_eq!(
+        page.removed,
+        [Removed {
+            kind: RowKind::Thread,
+            id: theirs.id.to_hex()
+        }]
+    );
+    assert!(page.rows.iter().all(|row| row.id != theirs.id.to_hex()));
+    // A flagged thread is listed, and rebuilt when its shared row is missing.
+    f.forget().await;
+    let flag = ReadIntent::MarkUnread {
+        target: f.target(Some(&theirs)),
+    };
+    assert_eq!(f.intent(flag).await, IntentOutcome::Applied);
+    assert!(f.row(&theirs.id.to_hex()).await.unread);
+
     // A mention at the top level follows the channel's read position.
     let shout = f.event(&f.other, 9, "hey you", 60, vec![f.tag_me()]);
     f.store(&shout, f.channel, None).await;
@@ -651,6 +741,41 @@ async fn activity_repair_reaches_every_thread_of_a_cold_cache() {
         }
     }
     assert_eq!(threads, THREADS);
+}
+
+/// Marking is bound to the timeline the anchor is in.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_mark_through_takes_only_an_anchor_of_its_timeline() {
+    let f = fixture().await;
+    let marker = f.list().await.marker.expect("marker");
+    let root = f.post(&f.other, "root", 10).await;
+    let reply = f.reply(&f.other, &root, "reply", 20).await;
+    let broadcast = f.event(&f.other, 9, "also to channel", 30, vec![]);
+    f.store(&broadcast, f.channel, Some((&root, true))).await;
+
+    // A broadcast reply is the channel's newest top-level message.
+    let row = f.conversation().await;
+    assert_eq!(preview_text(&row), Some("also to channel"));
+    assert_eq!(f.mark_through(None, &reply).await, IntentOutcome::Blocked);
+    assert_eq!(
+        f.mark_through(None, &broadcast).await,
+        IntentOutcome::Applied
+    );
+    assert!(!f.conversation().await.unread);
+
+    let elsewhere = f.post(&f.other, "another root", 40).await;
+    assert_eq!(
+        f.mark_through(Some(&elsewhere), &reply).await,
+        IntentOutcome::Blocked
+    );
+    let invalid = ReadIntent::MarkThrough {
+        target: f.target(None),
+        message_id: "nope".into(),
+    };
+    assert_eq!(f.intent(invalid).await, IntentOutcome::Invalid);
+    // Only the applied intent moved the person's counter.
+    assert_eq!(f.list().await.marker.expect("marker").seq, marker.seq + 1);
 }
 
 /// Pages walk the whole list once, in order, across kinds.
