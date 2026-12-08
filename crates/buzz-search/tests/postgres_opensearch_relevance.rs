@@ -1,5 +1,5 @@
-//! OpenSearch ranking: typos, rare words, phrases, word parts, accents,
-//! markdown, stems and recency, each checked through
+//! OpenSearch ranking: rare words, phrases, word parts, accents,
+//! markdown, stems, recency and date ranges, each checked through
 //! [`SearchService::search`] against a real cluster.
 //!
 //! Needs Postgres (run through `scripts/postgres-test-run.sh -p buzz-search
@@ -116,37 +116,34 @@ fn ranks_above(hits: &[[u8; 32]], better: &[u8; 32], worse: &[u8; 32], what: &st
     assert!(b < w, "{what}: expected rank {b} above {w}");
 }
 
-/// One- and two-letter typos still find a message, below an exact match, in
-/// either mode; the first letter is never a typo.
+/// Misspellings do not match in either mode: the main query matches exact
+/// words and stems only.
 #[tokio::test]
 #[ignore = "requires Postgres and OpenSearch"]
-async fn typos_find_the_message_below_an_exact_match() {
+async fn typos_do_not_match() {
     let (pool, fx, c) = setup().await;
     let exact = post(&pool, c, "kubernetes upgrade tonight", DAY).await;
     let misspelt = post(&pool, c, "kubernates upgrade tonight", DAY).await;
 
     for mode in [SearchMode::FullText, SearchMode::Prefix] {
-        for typo in ["kubernates", "kubarnates", "kubrenetes"] {
+        for typo in ["kubarnates", "kubrenetes", "cubernetes"] {
             let hits = ranked(&fx, c, typo, mode).await;
             assert!(
-                hits.contains(&exact),
-                "{mode:?}: {typo} finds the exact spelling"
+                hits.is_empty(),
+                "{mode:?}: {typo} should not match without inline typos"
             );
         }
-        let hits = ranked(&fx, c, "kubernetes", mode).await;
-        ranks_above(&hits, &exact, &misspelt, "exact above typo");
+        assert_eq!(
+            ranked(&fx, c, "kubernetes", mode).await,
+            vec![exact],
+            "{mode:?}: exact spelling matches only the exact message"
+        );
+        assert_eq!(
+            ranked(&fx, c, "kubernates", mode).await,
+            vec![misspelt],
+            "{mode:?}: misspelt query matches only the literal misspelling"
+        );
     }
-    // Kept well apart, not just below: a typo is worth under half a word.
-    let scores = query_match(&fx, c, "kubernetes").await;
-    let (exact_q, typo_q) = (
-        q_of(&scores, &exact, "exact"),
-        q_of(&scores, &misspelt, "typo"),
-    );
-    assert!(typo_q < exact_q * 0.5, "typo Q {typo_q}, exact Q {exact_q}");
-    assert!(
-        words(&fx, c, "cubernetes").await.is_empty(),
-        "the first letter must match"
-    );
     fx.teardown(pool).await;
 }
 
@@ -159,8 +156,8 @@ async fn a_rare_word_outranks_repeated_common_words() {
     for n in 0..30 {
         post(&pool, c, &format!("deploy today item {n}"), DAY).await;
     }
-    let rare = post(&pool, c, "deploy zephyrine", DAY).await;
-    let repeated = post(&pool, c, "deploy today deploy today deploy today", DAY).await;
+    let rare = post(&pool, c, "deploy zephyrine zephyrine zephyrine", DAY).await;
+    let repeated = post(&pool, c, "deploy deploy deploy zephyrine", DAY).await;
 
     let hits = words(&fx, c, "deploy zephyrine").await;
     ranks_above(&hits, &rare, &repeated, "rare word above repeats");
@@ -274,9 +271,9 @@ async fn a_short_exact_phrase_outranks_long_messages_repeating_the_words() {
     fx.teardown(pool).await;
 }
 
-/// In a multi-word relevance query every completed word is required and only
-/// the last word is optional (handling mid-word typing pauses without losing
-/// precision). Sorted by time, every word including the last is required.
+/// `FullText` requires every word including the last. `Prefix` relevance keeps
+/// the last word optional (handling mid-word typing pauses) while requiring
+/// every completed word. Sorted by time, every word is required in both modes.
 #[tokio::test]
 #[ignore = "requires Postgres and OpenSearch"]
 async fn completed_words_are_required_and_last_word_is_optional() {
@@ -285,10 +282,28 @@ async fn completed_words_are_required_and_last_word_is_optional() {
     let missing_last = post(&pool, c, "quarterly budget review notes", DAY).await;
     let missing_completed = post(&pool, c, "quarterly review meeting", DAY).await;
 
-    let hits = words(&fx, c, "quarterly budget review meeting").await;
-    ranks_above(&hits, &all, &missing_last, "full match above optional last");
+    let full_text = words(&fx, c, "quarterly budget review meeting").await;
+    assert_eq!(
+        full_text,
+        vec![all],
+        "FullText requires every word including the last"
+    );
+
+    let prefix_hits = ranked(
+        &fx,
+        c,
+        "quarterly budget review meeting",
+        SearchMode::Prefix,
+    )
+    .await;
+    ranks_above(
+        &prefix_hits,
+        &all,
+        &missing_last,
+        "Prefix ranks full match above optional last",
+    );
     assert!(
-        !hits.contains(&missing_completed),
+        !prefix_hits.contains(&missing_completed),
         "a missing completed word is not matched"
     );
     let paused = ranked(&fx, c, "quarterly budget rev", SearchMode::Prefix).await;
@@ -296,21 +311,24 @@ async fn completed_words_are_required_and_last_word_is_optional() {
         paused.contains(&missing_last),
         "mid-word pause on the last word still matches via completed words"
     );
-    let newest = fx
-        .service()
-        .search(&query(
-            c,
-            "quarterly budget review notes",
-            SearchMode::FullText,
-            SearchSort::Newest,
-        ))
-        .await
-        .expect("search");
-    assert_eq!(
-        newest.hits.iter().map(|h| h.event_id).collect::<Vec<_>>(),
-        vec![missing_last],
-        "newest order needs every word including the last"
-    );
+
+    for mode in [SearchMode::FullText, SearchMode::Prefix] {
+        let newest = fx
+            .service()
+            .search(&query(
+                c,
+                "quarterly budget review notes",
+                mode,
+                SearchSort::Newest,
+            ))
+            .await
+            .expect("search");
+        assert_eq!(
+            newest.hits.iter().map(|h| h.event_id).collect::<Vec<_>>(),
+            vec![missing_last],
+            "{mode:?}: newest order needs every word including the last"
+        );
+    }
     fx.teardown(pool).await;
 }
 
@@ -495,7 +513,7 @@ async fn recency_breaks_close_calls_only() {
             post(
                 &pool,
                 c,
-                &format!("incident {filler} rollback {filler} {n}"),
+                &format!("incident {filler} rollback {filler} checklist {n}"),
                 n * 60,
             )
             .await,
@@ -507,8 +525,7 @@ async fn recency_breaks_close_calls_only() {
     fx.teardown(pool).await;
 }
 
-/// Newest sort orders by time alone, whatever the match quality, so it
-/// matches no typos: they would crowd out the word that was typed.
+/// Newest sort orders by time alone, whatever the match quality.
 #[tokio::test]
 #[ignore = "requires Postgres and OpenSearch"]
 async fn newest_sort_ignores_relevance() {
@@ -540,7 +557,7 @@ async fn newest_sort_ignores_relevance() {
 }
 
 /// Debug mode gives each hit's query match Q and age factor T, with
-/// T = 0.2 + 0.8 × 0.5^(age / 30 days) and the hit's rank Q × T.
+/// T = 0.5 + 0.5 × 0.5^(age / 30 days) and the hit's rank Q × T.
 #[tokio::test]
 #[ignore = "requires Postgres and OpenSearch"]
 async fn debug_mode_returns_query_match_and_age() {
@@ -568,7 +585,7 @@ async fn debug_mode_returns_query_match_and_age() {
             .iter()
             .find(|hit| &hit.hit.event_id == id)
             .expect("hit");
-        let expected = 0.2 + 0.8 * 0.5_f64.powf(age as f64 / (30 * DAY) as f64);
+        let expected = 0.5 + 0.5 * 0.5_f64.powf(age as f64 / (30 * DAY) as f64);
         assert!(
             (f64::from(hit.parts.age) - expected).abs() < 0.01,
             "age {age}: T {} not {expected}",
@@ -587,6 +604,78 @@ async fn debug_mode_returns_query_match_and_age() {
     fx.teardown(pool).await;
 }
 
+/// A date-filtered relevance query (`since` or `until` set) skips the age
+/// rescore: an older slightly stronger match outranks a newer one that beats
+/// it when undated, `search_scored` reports `age == 1.0`, and equal
+/// single-word matches come newest first.
+#[tokio::test]
+#[ignore = "requires Postgres and OpenSearch"]
+async fn date_range_skips_age_penalty() {
+    let (pool, fx, c) = setup().await;
+    // Both carry the exact phrase; the old message is only slightly stronger
+    // (shorter length norm, well under 2×), so the ~0.5 age factor at 2 years
+    // flips their order unless the date filter skips the age rescore.
+    let old_strong = post(&pool, c, "postmortem review", 2 * 365 * DAY).await;
+    let recent_weaker = post(&pool, c, "postmortem review notes from today", DAY).await;
+
+    let undated = words(&fx, c, "postmortem review").await;
+    ranks_above(
+        &undated,
+        &recent_weaker,
+        &old_strong,
+        "without a date filter, age flips the close call to the recent message",
+    );
+
+    let multi = fx
+        .service()
+        .search_scored(&SearchQuery {
+            since: Some(now() - 3 * 365 * DAY),
+            ..query(
+                c,
+                "postmortem review",
+                SearchMode::FullText,
+                SearchSort::Relevance,
+            )
+        })
+        .await
+        .expect("multi-word date-range search");
+    let multi_ids: Vec<_> = multi.hits.iter().map(|h| h.hit.event_id).collect();
+    ranks_above(
+        &multi_ids,
+        &old_strong,
+        &recent_weaker,
+        "with a date filter, old stronger match wins without age penalty",
+    );
+    for hit in &multi.hits {
+        assert_eq!(hit.parts.age, 1.0, "date-range query skips age rescore");
+        assert_eq!(hit.parts.query_match, hit.hit.rank);
+        assert!(hit.hit.rank > 0.0);
+    }
+
+    let older_tie = post(&pool, c, "albatross", 40 * DAY).await;
+    let newer_tie = post(&pool, c, "albatross", 2 * DAY).await;
+    let single = fx
+        .service()
+        .search_scored(&SearchQuery {
+            until: Some(now() + DAY),
+            ..query(c, "albatross", SearchMode::FullText, SearchSort::Relevance)
+        })
+        .await
+        .expect("single-word date-range search");
+    let single_ids: Vec<_> = single.hits.iter().map(|h| h.hit.event_id).collect();
+    assert_eq!(
+        single_ids,
+        vec![newer_tie, older_tie],
+        "equal single-word date-range matches come newest first"
+    );
+    for hit in &single.hits {
+        assert_eq!(hit.parts.age, 1.0);
+        assert_eq!(hit.parts.query_match, hit.hit.rank);
+        assert!(hit.hit.rank > 0.0);
+    }
+    fx.teardown(pool).await;
+}
+
 /// Relevance pages tile one order, so paging through a long list of
 /// matches, as the relay's search scan does, returns each message once. The
 /// order holds within the rescore window, where relevance results end: past
@@ -599,32 +688,38 @@ async fn relevance_pages_tile_one_order_up_to_the_rescore_window() {
     for _ in 0..1_100 {
         post(&pool, c, "quarterly report", 365 * DAY).await;
     }
-    let page = |page: u32, per_page: u32| SearchQuery {
-        page,
-        per_page,
-        ..query(c, "quarterly", SearchMode::FullText, SearchSort::Relevance)
-    };
     let hits = |page: SearchQuery| {
         let fx = &fx;
         async move { fx.service().search(&page).await.expect("search").hits }
     };
 
-    let mut seen = std::collections::HashSet::new();
-    for n in 1..=10 {
-        let hits = hits(page(n, 100)).await;
-        assert_eq!(hits.len(), 100, "page {n} is full");
-        for hit in hits {
-            assert!(seen.insert(hit.event_id), "page {n} repeats a hit");
+    for since in [None, Some(now() - 2 * 365 * DAY)] {
+        let page = |page: u32, per_page: u32| SearchQuery {
+            page,
+            per_page,
+            since,
+            ..query(c, "quarterly", SearchMode::FullText, SearchSort::Relevance)
+        };
+        let mut seen = std::collections::HashSet::new();
+        for n in 1..=10 {
+            let hits = hits(page(n, 100)).await;
+            assert_eq!(hits.len(), 100, "since={since:?} page {n} is full");
+            for hit in hits {
+                assert!(
+                    seen.insert(hit.event_id),
+                    "since={since:?} page {n} repeats a hit"
+                );
+            }
         }
+        assert!(
+            hits(page(11, 100)).await.is_empty(),
+            "since={since:?} results end at the window"
+        );
+        assert_eq!(
+            hits(page(4, 300)).await.len(),
+            100,
+            "since={since:?} a page across it is cut"
+        );
     }
-    assert!(
-        hits(page(11, 100)).await.is_empty(),
-        "results end at the window"
-    );
-    assert_eq!(
-        hits(page(4, 300)).await.len(),
-        100,
-        "a page across it is cut"
-    );
     fx.teardown(pool).await;
 }
