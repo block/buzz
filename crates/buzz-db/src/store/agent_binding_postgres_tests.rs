@@ -320,6 +320,23 @@ async fn a_bind_refuses_a_bound_or_retired_key_and_a_non_member() {
     }
 }
 
+/// A request from outside the group is refused without waiting for the
+/// community's admission lock.
+/// Mutation: drop the unlocked `check_group_and_creator` before
+/// `lock_admission` → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_non_member_bind_does_not_wait_for_admission() {
+    let race = Race::new().await;
+    let outcome = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        race.f.bind(&key(), &key()),
+    )
+    .await
+    .expect("a non-member bind waited for admission");
+    assert_eq!(refused(outcome), BindRefusal::NotGroupMember);
+}
+
 /// Mutation: drop the live-group predicate, or any clause of
 /// `agent_key_is_fresh` → RED.
 #[tokio::test]
