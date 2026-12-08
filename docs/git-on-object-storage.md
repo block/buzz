@@ -1025,14 +1025,19 @@ what clients observe:
 | Invariant | Statement |
 |---|---|
 | `noFalseSuccess` | a ref the client printed as `ok` reached the published pointer |
-| `noFalseFailure` | a ref the client was told failed did not reach the pointer |
+| `noFalseFailure` | a ref the client was told failed did not reach the pointer; a response that says the outcome is unknown claims neither |
 | `refStateMatchesPointer` | once pushes settle, the kind:30618 event that readers select matches the pointer |
 | `publicationChangesRefs` | every published manifest differs in its refs from the one it replaced |
 
 The module `fixed` is the implementation: the publish decision of §Push step
 3, a landed conditional write kept when the lease lapses after it, events
 stamped with the manifest's `published_at`, and each event committed with the
-land that installs its manifest, so a failed insert lands nothing. The other modules each restore one
+land that installs its manifest, so a failed insert lands nothing. The land's
+COMMIT can also succeed in the database while its acknowledgement is lost; the
+relay then answers 503 (`land.rs`, `unavailable`) for a change that may have
+landed. The model lets any COMMIT lose its acknowledgement and treats that
+response as an unknown outcome, which `noFalseFailure` does not count as a
+failure. A client that gets it must fetch to learn what landed. The other modules each restore one
 earlier behavior, so that a counterexample is attributed to one defect.
 
 | Module | Restores | Result |
@@ -1043,6 +1048,7 @@ earlier behavior, so that a counterexample is attributed to one defect.
 | `leaseBugOnly` | a landed write reported as a failure when the lease lapses | violates `noFalseFailure` |
 | `timestampBugOnly` | events stamped with the emitting instance's clock | violates `refStateMatchesPointer` |
 | `eventLossOnly` | the event inserted after the land, where a failed insert loses it | violates `refStateMatchesPointer` and `noFalseFailure` |
+| `ackLossAsFailureOnly` | a COMMIT whose acknowledgement was lost read as a failure | violates `noFalseFailure` |
 | `current` | all four original behaviors | violates `safety` |
 
 The results were obtained with Quint 0.33.0 in two ways. Random simulation

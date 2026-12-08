@@ -31,7 +31,8 @@
 //   quint verify docs/spec/GitPushPath.qnt --main fixed --invariant safety \
 //     --max-steps 8
 // The same commands with --main current, partialBugOnly, reportRuleOnly,
-// leaseBugOnly, timestampBugOnly, or eventLossOnly report a counterexample.
+// leaseBugOnly, timestampBugOnly, eventLossOnly, or ackLossAsFailureOnly
+// report a counterexample.
 //
 // The initial manifest carries a stamp. The announce-time seed and manifests
 // written before `published_at` existed carry none; the argument for them
@@ -50,6 +51,11 @@ module buzzgit {
   // The kind:30618 commits with the land. Without it, the event is inserted
   // after the CAS and the insert can fail, losing the event.
   const FIX_ATOMIC_EVENT: bool
+  // A COMMIT whose acknowledgement is lost may have committed, and the relay
+  // cannot tell. With this set, the 503 the client then gets is "unknown": it
+  // claims neither outcome. Unset, the model reads that 503 as a failure,
+  // which is what noFalseFailure omitted before.
+  const FIX_UNKNOWN_ACK: bool
 
   // ---- Domain ----------------------------------------------------------
 
@@ -63,7 +69,7 @@ module buzzgit {
     ws: Refs,            // workspace refs after receive-pack
     report: str -> str,  // what receive-pack did with each command: ok | ng
     status: bool,        // did the client negotiate report-status?
-    told: str -> str,    // what the client printed: ok | ng | fail
+    told: str -> str,    // what the client printed: ok | ng | fail | unknown
     stamp: int,          // created_at of the 30618 this push emits
   }
 
@@ -210,6 +216,9 @@ module buzzgit {
   // PUT lands; `protect` then discards the result and returns 503. With
   // FIX_ATOMIC_EVENT the 30618 is inserted in the same transaction: a failed
   // insert rolls back the CAS and the client is told every ref failed.
+  // The COMMIT itself can succeed in the database while its acknowledgement
+  // is lost (land.rs maps the error to 503): the land happened, and the relay
+  // cannot know it.
   action commit(p: int): bool = all {
     val pr = push.get(p)
     all {
@@ -219,12 +228,14 @@ module buzzgit {
       nondet leaseLostAfterCas = Set(true, false).oneOf()
       nondet skew = Set(0, 1).oneOf() // per-instance clock offset
       nondet insertFails = Set(true, false).oneOf()
+      nondet ackLost = Set(true, false).oneOf()
       nondet id = EVENT_IDS.exclude(events.map(e => e.id)).oneOf()
       val okRefs = pr.report.keys().filter(r => pr.report.get(r) == "ok")
       val parentStamp = manifests.get(ptr).stamp
       val stamp = if (FIX_TIMESTAMPS) max(now + skew, parentStamp + 1) else now + skew
       val rolledBack = FIX_ATOMIC_EVENT and insertFails
       val failed = pr.targets.mapBy(_ => "fail")
+      val unknown = pr.targets.mapBy(_ => if (FIX_UNKNOWN_ACK) "unknown" else "fail")
       all {
         ptr' = if (rolledBack) ptr else nextVersion,
         manifests' = if (rolledBack) manifests
@@ -241,6 +252,8 @@ module buzzgit {
             { ...pr, phase: "done", told: failed }
           else if (leaseLostAfterCas and not(FIX_LEASE))
             { ...pr, phase: "done", told: failed }
+          else if (FIX_ATOMIC_EVENT and ackLost)
+            { ...pr, phase: "done", told: unknown }
           else if (FIX_ATOMIC_EVENT)
             { ...pr, phase: "done", told: visible(pr) }
           else
@@ -303,6 +316,7 @@ module buzzgit {
     t.keys().forall(r => t.get(r) == "ok" implies landed.contains((p, r))))
 
   // A ref the client was told failed did not reach the published pointer.
+  // "unknown" makes no claim either way and is not checked here.
   val noFalseFailure: bool = PUSHERS.forall(p =>
     val t = push.get(p).told
     t.keys().forall(r => t.get(r) == "fail" implies not(landed.contains((p, r)))))
@@ -328,12 +342,12 @@ module buzzgit {
 
 // The code before the fixes.
 module current {
-  import buzzgit(PUBLISH_RULE = "no_ng", FIX_LEASE = false, FIX_TIMESTAMPS = false, FIX_ATOMIC_EVENT = false).*
+  import buzzgit(PUBLISH_RULE = "no_ng", FIX_LEASE = false, FIX_TIMESTAMPS = false, FIX_ATOMIC_EVENT = false, FIX_UNKNOWN_ACK = false).*
 }
 
 // The code as it is.
 module fixed {
-  import buzzgit(PUBLISH_RULE = "refs", FIX_LEASE = true, FIX_TIMESTAMPS = true, FIX_ATOMIC_EVENT = true).*
+  import buzzgit(PUBLISH_RULE = "refs", FIX_LEASE = true, FIX_TIMESTAMPS = true, FIX_ATOMIC_EVENT = true, FIX_UNKNOWN_ACK = true).*
 }
 
 // One defect at a time, to attribute each counterexample.
@@ -341,27 +355,33 @@ module fixed {
 // The original rule: violates noFalseSuccess (a partially accepted push is
 // not published) and publicationChangesRefs.
 module partialBugOnly {
-  import buzzgit(PUBLISH_RULE = "no_ng", FIX_LEASE = true, FIX_TIMESTAMPS = true, FIX_ATOMIC_EVENT = true).*
+  import buzzgit(PUBLISH_RULE = "no_ng", FIX_LEASE = true, FIX_TIMESTAMPS = true, FIX_ATOMIC_EVENT = true, FIX_UNKNOWN_ACK = true).*
 }
 
 // The rule that reads the status report: satisfies noFalseSuccess, violates
 // publicationChangesRefs (a request with no commands, or a declined push from
 // a client without report-status, is published).
 module reportRuleOnly {
-  import buzzgit(PUBLISH_RULE = "report", FIX_LEASE = true, FIX_TIMESTAMPS = true, FIX_ATOMIC_EVENT = true).*
+  import buzzgit(PUBLISH_RULE = "report", FIX_LEASE = true, FIX_TIMESTAMPS = true, FIX_ATOMIC_EVENT = true, FIX_UNKNOWN_ACK = true).*
 }
 
 module leaseBugOnly {
-  import buzzgit(PUBLISH_RULE = "refs", FIX_LEASE = false, FIX_TIMESTAMPS = true, FIX_ATOMIC_EVENT = true).*
+  import buzzgit(PUBLISH_RULE = "refs", FIX_LEASE = false, FIX_TIMESTAMPS = true, FIX_ATOMIC_EVENT = true, FIX_UNKNOWN_ACK = true).*
 }
 
 module timestampBugOnly {
-  import buzzgit(PUBLISH_RULE = "refs", FIX_LEASE = true, FIX_TIMESTAMPS = false, FIX_ATOMIC_EVENT = true).*
+  import buzzgit(PUBLISH_RULE = "refs", FIX_LEASE = true, FIX_TIMESTAMPS = false, FIX_ATOMIC_EVENT = true, FIX_UNKNOWN_ACK = true).*
+}
+
+// A lost COMMIT acknowledgement read as a failure: violates noFalseFailure
+// (the land committed, and the 503 says it did not).
+module ackLossAsFailureOnly {
+  import buzzgit(PUBLISH_RULE = "refs", FIX_LEASE = true, FIX_TIMESTAMPS = true, FIX_ATOMIC_EVENT = true, FIX_UNKNOWN_ACK = false).*
 }
 
 // The 30618 inserted after the CAS, where a failed insert loses it: violates
 // refStateMatchesPointer (readers keep the previous refs) and noFalseFailure
 // (the client is told to retry a push that landed).
 module eventLossOnly {
-  import buzzgit(PUBLISH_RULE = "refs", FIX_LEASE = true, FIX_TIMESTAMPS = true, FIX_ATOMIC_EVENT = false).*
+  import buzzgit(PUBLISH_RULE = "refs", FIX_LEASE = true, FIX_TIMESTAMPS = true, FIX_ATOMIC_EVENT = false, FIX_UNKNOWN_ACK = true).*
 }
