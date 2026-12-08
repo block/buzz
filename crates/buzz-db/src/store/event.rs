@@ -1787,6 +1787,25 @@ fn count_events_sql(q: &EventQuery) -> QueryBuilder<sqlx::Postgres> {
     if let Some(u) = q.until {
         qb.push(format!(" AND {created} <= ")).push_bind(u);
     }
+    // A `since` at or above the recent-pass floor already excludes every row
+    // below it, so the recent pass's literal range drops no row. The literal
+    // lets Postgres prune `events` partitions while it plans; a bound `since`
+    // prunes only at execution, after a cached generic plan has locked every
+    // partition. A `#p` count repeats it on `e`, as the page read does.
+    let pruning =
+        crate::store::recent_pass::split_for(Utc::now(), q.kinds.as_deref(), q.since, q.until)
+            .filter(|split| !split.older)
+            .map(Range::Recent);
+    if let Some(range) = pruning {
+        let columns: &[&str] = if q.p_tag_hex.is_some() {
+            &["m.event_created_at", "e.created_at"]
+        } else {
+            &["created_at"]
+        };
+        for column in columns {
+            qb.push(range.predicate(column).unwrap_or_default());
+        }
+    }
 
     push_d_tag_filter(&mut qb, col_prefix, q);
     push_author_only_visibility(&mut qb, col_prefix, q);
@@ -3460,8 +3479,9 @@ mod e_tag_filter_shape_tests {
     /// Each pass bounds `created_at` with literals so Postgres prunes
     /// partitions while planning: the recent pass on both sides, the older
     /// pass below the floor. A `#p` read bounds both sides, so `events`
-    /// partitions are pruned at plan time too. An unsplit read and the COUNT
-    /// carry no bound.
+    /// partitions are pruned at plan time too, while its `since`, `until`
+    /// and cursor binds stay on the mention row. An unsplit read carries no
+    /// literal bound.
     #[test]
     fn split_passes_bound_created_at_with_a_literal() {
         let at = |m| chrono::TimeZone::with_ymd_and_hms(&Utc, 2026, m, 1, 0, 0, 0).unwrap();
@@ -3497,6 +3517,9 @@ mod e_tag_filter_shape_tests {
         assert!(!whole.contains("::timestamptz"), "{whole}");
 
         q.p_tag_hex = Some("ab".repeat(32));
+        q.since = Some(at(11));
+        q.until = Some(at(11));
+        q.before_id = Some(vec![7; 32]);
         let bounds = [
             (Range::Recent(split), vec![(">=", floor), ("<", ceiling)]),
             (Range::Older(split.floor), vec![("<", floor)]),
@@ -3509,10 +3532,57 @@ mod e_tag_filter_shape_tests {
                     assert!(mention.contains(&bound), "{mention}");
                 }
             }
+            for bind in [
+                "AND m.event_created_at >= $",
+                "AND m.event_created_at <= $",
+                " AND m.event_id > $",
+            ] {
+                assert!(mention.contains(bind), "{bind}: {mention}");
+            }
             assert_no_bound_events_time(&mention);
         }
-        let count = count_events_sql(&q).sql().as_str().to_owned();
-        assert!(!count.contains("::timestamptz"), "{count}");
+    }
+
+    /// A COUNT whose `since` is at or above the recent-pass floor adds the
+    /// recent pass's literal range, so Postgres prunes `events` partitions
+    /// while it plans. A `#p` count adds it on both sides of the join and
+    /// keeps its binds on the mention row. A COUNT with an older `since`, or
+    /// none, reads every partition and carries no literal.
+    #[test]
+    fn recent_since_count_bounds_created_at_with_a_literal() {
+        let now = Utc::now();
+        let lit = |at: chrono::DateTime<Utc>| {
+            format!("'{}'::timestamptz", at.format("%Y-%m-%dT%H:%M:%SZ"))
+        };
+        let floor = lit(crate::store::recent_pass::floor_at(now));
+        let ceiling = lit(crate::store::recent_pass::ceiling_at(now));
+        let mut q = EventQuery::for_community(CommunityId::from_uuid(uuid::Uuid::nil()));
+        q.kinds = Some(vec![9]);
+        for (p_tag, columns) in [
+            (false, vec!["created_at"]),
+            (true, vec!["e.created_at", "m.event_created_at"]),
+        ] {
+            q.p_tag_hex = p_tag.then(|| "ab".repeat(32));
+            q.since = Some(now - chrono::Duration::minutes(5));
+            let count = count_events_sql(&q).sql().as_str().to_owned();
+            for column in &columns {
+                for bound in [
+                    format!(" AND {column} >= {floor}"),
+                    format!(" AND {column} < {ceiling}"),
+                ] {
+                    assert!(count.contains(&bound), "{bound}: {count}");
+                }
+            }
+            if p_tag {
+                assert!(count.contains("AND m.event_created_at >= $"), "{count}");
+                assert_no_bound_events_time(&count);
+            }
+            for since in [None, Some(now - chrono::Duration::days(400))] {
+                q.since = since;
+                let count = count_events_sql(&q).sql().as_str().to_owned();
+                assert!(!count.contains("::timestamptz"), "{since:?}: {count}");
+            }
+        }
     }
 
     /// Which reads are split: page reads are; offset reads, lookups that
@@ -3585,7 +3655,7 @@ mod e_tag_filter_shape_tests {
             .as_str()
             .to_owned();
         let count = count_events_sql(&q).sql().as_str().to_owned();
-        for (label, sql) in [("select", select), ("count", count)] {
+        for (label, sql) in [("select", &select), ("count", &count)] {
             assert!(
                 sql.contains("AND e.created_at = m.event_created_at"),
                 "{label}: {sql}"
@@ -3599,18 +3669,13 @@ mod e_tag_filter_shape_tests {
                 "{label}: {sql}"
             );
             assert!(sql.contains("AND m.event_kind IN ($"), "{label}: {sql}");
-            assert_no_bound_events_time(&sql);
+            assert_no_bound_events_time(sql);
         }
-        let select = build_query_events_sql(&q, Range::All, page_limit(&q))
-            .sql()
-            .as_str()
-            .to_owned();
         assert!(
             select.contains(" OR (m.event_created_at = $")
                 && select.contains(" AND m.event_id > $"),
             "{select}"
         );
-        let count = count_events_sql(&q).sql().as_str().to_owned();
         assert!(
             !count.contains("m.event_id > $"),
             "COUNT has no cursor: {count}"
@@ -4402,8 +4467,9 @@ mod postgres_tests {
     /// every matching row and runs no older pass. As a cached generic plan,
     /// its literal floor and ceiling lock only the partitions between them,
     /// where the `since` bind alone (the read whole) locks every partition.
-    /// Mutation: drop the `since` case from `split_for`, or run the older
-    /// pass after it → RED.
+    /// Its COUNT locks only the same partitions.
+    /// Mutation: drop the `since` case from `split_for`, run the older pass
+    /// after it, or drop the literal range from `count_events_sql` → RED.
     #[tokio::test]
     #[ignore = "requires Postgres"]
     async fn since_bounded_mention_read_locks_only_recent_partitions() {
@@ -4507,6 +4573,33 @@ mod postgres_tests {
             every,
             "the `since` bind alone locks every partition: {bind_only:?}"
         );
+
+        // The COUNT of the same read counts every matching row and, as a
+        // cached generic plan, locks only the same partitions.
+        let mut tx = sqlx::Connection::begin(&mut *conn).await.expect("begin");
+        let count: i64 = count_events_sql(&q)
+            .build()
+            .persistent(true)
+            .fetch_one(&mut *tx)
+            .await
+            .expect("count")
+            .try_get("cnt")
+            .expect("cnt");
+        assert_eq!(count, recent.len() as i64, "the count reads every row");
+        let counted: std::collections::BTreeSet<String> = sqlx::query_scalar(
+            "SELECT c.relname::text FROM pg_locks l \
+             JOIN pg_class c ON c.oid = l.relation \
+             JOIN pg_inherits i ON i.inhrelid = c.oid \
+             WHERE l.pid = pg_backend_pid() \
+               AND i.inhparent = 'events'::regclass",
+        )
+        .fetch_all(&mut *tx)
+        .await
+        .expect("locked partitions")
+        .into_iter()
+        .collect();
+        tx.rollback().await.expect("rollback");
+        assert_eq!(counted, expected, "the count's partitions");
     }
 
     /// A newest-first page read split at the floor returns the rows the
