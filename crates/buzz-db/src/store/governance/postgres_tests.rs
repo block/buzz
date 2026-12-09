@@ -221,7 +221,7 @@ impl Fixture {
             fence_authority_write(&mut tx, &id).await.expect("fence");
             writes.push(
                 self.db
-                    .prepare_governance_command(&mut tx, &event, &self.owner, open)
+                    .prepare_governance_command(&mut tx, &event, &self.owner, open, None)
                     .await
                     .is_ok(),
             );
@@ -260,7 +260,7 @@ impl Fixture {
         fence_authority_write(&mut tx, &id).await.expect("fence");
         let prepared = self
             .db
-            .prepare_governance_command(&mut tx, &event, &self.owner, true)
+            .prepare_governance_command(&mut tx, &event, &self.owner, true, None)
             .await;
         tx.rollback().await.expect("rollback");
         prepared

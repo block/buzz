@@ -51,12 +51,13 @@ async fn link_nip_oa_owner(
 /// (`docs/git-on-object-storage.md`, rollout). The command's own checks run
 /// first, in a transaction that commits nothing, so a command that will be
 /// refused, or is a replay, touches no repository and no object; the
-/// governance transaction checks everything again.
+/// governance transaction checks everything again, freshness as of this
+/// preflight, so a long sweep can't make the command stale.
 async fn adopt_before_governing(
     tenant: &TenantContext,
     state: &AppState,
     event: &Event,
-) -> Result<(), IngestError> {
+) -> Result<Option<buzz_db::governance::Fresh>, IngestError> {
     let mut tx = state
         .db
         .begin_event_write_transaction(buzz_db::WriteScope::Community(tenant.community()))
@@ -65,10 +66,14 @@ async fn adopt_before_governing(
     let open = !crate::members_only::in_tx(state, &mut tx)
         .await
         .map_err(db_error)?;
-    let repos = buzz_db::governance::newly_governed(&mut tx, event, open)
+    let (repos, fresh) = buzz_db::governance::newly_governed(&mut tx, event, open)
         .await
         .map_err(db_error)?;
     tx.rollback().await.map_err(db_error)?;
+    #[cfg(test)]
+    if !repos.is_empty() {
+        crate::nip_fi_test_hooks::before_git_governance_sweep(tenant.community()).await;
+    }
     for repo in &repos {
         crate::api::git::land::adopt_before_governing(state, tenant, repo)
             .await
@@ -78,7 +83,7 @@ async fn adopt_before_governing(
                 ))
             })?;
     }
-    Ok(())
+    Ok(fresh)
 }
 
 pub(super) async fn apply(
@@ -93,7 +98,7 @@ pub(super) async fn apply(
         ));
     }
     link_nip_oa_owner(tenant, state, event).await?;
-    adopt_before_governing(tenant, state, event).await?;
+    let fresh = adopt_before_governing(tenant, state, event).await?;
     let mut tx = state
         .db
         .begin_event_write_transaction(buzz_db::WriteScope::Community(tenant.community()))
@@ -107,7 +112,7 @@ pub(super) async fn apply(
         .map_err(db_error)?;
     let prepared = state
         .db
-        .prepare_governance_command(&mut tx, event, &state.relay_keypair, open)
+        .prepare_governance_command(&mut tx, event, &state.relay_keypair, open, fresh.as_ref())
         .await
         .map_err(db_error)?;
     if !prepared.replay {

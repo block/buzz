@@ -138,7 +138,7 @@ async fn apply_floor(
         .await
         .expect("fence floor write");
     let prepared = db
-        .prepare_governance_command(&mut tx, &command, relay, false)
+        .prepare_governance_command(&mut tx, &command, relay, false, None)
         .await
         .expect("prepare floor command");
     let (seq, prev_hash) = audit::lock_head(&mut tx)

@@ -447,13 +447,23 @@ enum Admission {
     },
 }
 
+/// When the preflight found a command fresh. The governance transaction after
+/// the sweep checks freshness at this time, so a long sweep doesn't make an
+/// arrived command stale; it still checks authority and the head itself.
+pub struct Fresh {
+    event: nostr::EventId,
+    at: u64,
+}
+
 /// Authorize `command`, then classify it: a replay, or a fresh command whose
-/// expected head, freshness and labels check. Changes nothing.
+/// expected head, freshness and labels check. Freshness is judged at `fresh`'s
+/// time when it was found for this event. Changes nothing.
 async fn admit(
     tx: &mut CommunityTx,
     event: &Event,
     command: &Command,
     open: bool,
+    fresh: Option<&Fresh>,
 ) -> Result<Admission> {
     let channel = authorize(tx, command, event.pubkey.as_bytes(), open).await?;
     let community = tx.community();
@@ -469,7 +479,11 @@ async fn admit(
         return Ok(Admission::Replay(state));
     }
     let now = clock(tx).await?;
-    if now.abs_diff(event.created_at.as_secs()) > 120 {
+    let checked_at = match fresh {
+        Some(fresh) if fresh.event == event.id => fresh.at,
+        _ => now,
+    };
+    if checked_at.abs_diff(event.created_at.as_secs()) > 120 {
         return Err(invalid("invalid: stale governance command"));
     }
     let old = head(tx, &command.document).await?;
@@ -496,21 +510,30 @@ async fn admit(
 
 /// The repositories `event` would bring under governance if it applied now,
 /// by the command's own checks: none for a replay or a later version, else
-/// those in its scope that nothing governs yet. Any refusal the command
-/// would get is returned. Changes nothing; the command checks again.
+/// those in its scope that nothing governs yet, and when it was found fresh.
+/// Any refusal the command would get is returned. Changes nothing; the
+/// command checks again.
 pub async fn newly_governed(
     tx: &mut CommunityTx,
     event: &Event,
     open: bool,
-) -> Result<Vec<RepoCoordinate>> {
+) -> Result<(Vec<RepoCoordinate>, Option<Fresh>)> {
     let command = Command::parse(event).map_err(invalid)?;
     // The command's own lock order, shared: community, then repository.
     fence_authority_read(tx, &command.document).await?;
-    let Admission::Fresh { old: None, .. } = admit(tx, event, &command, open).await? else {
-        return Ok(Vec::new());
+    let (old, at) = match admit(tx, event, &command, open, None).await? {
+        Admission::Replay(_) => return Ok((Vec::new(), None)),
+        Admission::Fresh { old, now, .. } => (old, now),
     };
+    let fresh = Some(Fresh {
+        event: event.id,
+        at,
+    });
+    if old.is_some() {
+        return Ok((Vec::new(), fresh));
+    }
     let scope = match &command.document {
-        DocumentId::Trusted => return Ok(Vec::new()),
+        DocumentId::Trusted => return Ok((Vec::new(), fresh)),
         DocumentId::Floor => crate::git_land::reserved_repos(tx).await?,
         document => document.repo().into_iter().cloned().collect(),
     };
@@ -520,11 +543,12 @@ pub async fn newly_governed(
             repos.push(repo);
         }
     }
-    Ok(repos)
+    Ok((repos, fresh))
 }
 
 impl Db {
     /// Prepare a command under an already-admitted and authority-fenced tx.
+    /// `fresh` is the preflight's [`newly_governed`] result for this event.
     /// No state is published until the caller appends the private audit entry with `command`, `previous`
     /// and `state`, then commits; any error must drop/rollback the transaction.
     pub async fn prepare_governance_command(
@@ -533,9 +557,10 @@ impl Db {
         event: &Event,
         keys: &Keys,
         open: bool,
+        fresh: Option<&Fresh>,
     ) -> Result<Prepared> {
         let command = Command::parse(event).map_err(invalid)?;
-        let (channel, old, now) = match admit(tx, event, &command, open).await? {
+        let (channel, old, now) = match admit(tx, event, &command, open, fresh).await? {
             Admission::Replay(state) => {
                 return Ok(Prepared {
                     state,

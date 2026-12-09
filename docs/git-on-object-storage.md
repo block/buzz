@@ -310,9 +310,11 @@ manifest. Turning governance on adopts first. Once a repository's first
 rules, labels or binding, or a community's first floor, has passed the
 command's own checks, a pending legacy chain on each repository it newly
 governs is adopted before the command applies; if that check fails, the
-command is refused and can be retried. A first floor reads the pointer of
-every ungoverned reserved repository, plus the manifests along any chain it
-walks. The sweep and the commit are separate steps, and a
+command is refused and can be retried. Freshness is judged when those
+checks pass, so a long sweep doesn't make the command stale; authority and
+the expected head are checked again when it applies. A first floor reads the
+pointer of every ungoverned reserved repository, plus the manifests along any
+chain it walks. The sweep and the commit are separate steps, and a
 legacy relay can't be fenced between them, so legacy writers must be
 quiescent for the whole enable: a legacy push in that window strands the
 repository as above. There is no supported command to reconcile the two manifests.

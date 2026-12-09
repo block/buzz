@@ -17,7 +17,7 @@ async fn prepare(f: &Fixture, mut tx: CommunityTx, event: &Event) -> Result<Prep
         .await
         .expect("fence authority");
     let result =
-        f.db.prepare_governance_command(&mut tx, event, &f.owner, true)
+        f.db.prepare_governance_command(&mut tx, event, &f.owner, true, None)
             .await;
     tx.rollback().await.expect("roll back command");
     result

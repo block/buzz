@@ -6883,6 +6883,87 @@ mod external_infra {
         r#"{"version":1,"body":{"type":"floor","rules":[],"labels":{},"max_grant_seconds":3600}}"#;
     const EMPTY_RULES: &str = r#"{"version":1,"body":{"type":"rules","rules":[]}}"#;
 
+    #[tokio::test]
+    #[ignore = "requires isolated Postgres, Redis and MinIO"]
+    async fn a_fresh_floor_can_finish_after_its_repository_sweep() {
+        use crate::handlers::ingest::IngestError;
+        use buzz_core::governance::{command_builder, DocumentId, ExpectedHead};
+
+        let f = Fixture::new().await;
+        let community = f.tenant.community();
+        sqlx::query("INSERT INTO relay_members (community_id,pubkey,role) VALUES ($1,$2,'admin') ON CONFLICT (community_id,pubkey) DO UPDATE SET role='admin'")
+            .bind(community.as_uuid())
+            .bind(f.owner.public_key().to_hex())
+            .execute(&f.pool)
+            .await
+            .unwrap();
+        let old_tip = f.snapshot().await.digest;
+        let (_, pending_tip) = legacy_publish(&f, "pending-floor-adoption").await;
+        let database_clock = || {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT floor(extract(epoch FROM clock_timestamp()))::bigint",
+            )
+            .fetch_one(&f.pool)
+        };
+        let floor = |seconds: i64| {
+            command_builder(
+                *community.as_uuid(),
+                &DocumentId::Floor,
+                &ExpectedHead::Absent,
+                EMPTY_FLOOR,
+            )
+            .unwrap()
+            .custom_created_at(nostr::Timestamp::from(u64::try_from(seconds).unwrap()))
+            .sign_with_keys(&f.owner)
+            .unwrap()
+        };
+
+        let stale =
+            ingest_command(&f, &f.owner, floor(database_clock().await.unwrap() - 121)).await;
+        assert!(
+            matches!(stale, Err(IngestError::Rejected(ref message)) if message.contains("stale governance command")),
+            "{stale:?}"
+        );
+        assert_eq!(row(&f).await.as_deref(), Some(old_tip.as_str()));
+
+        let signed_at = database_clock().await.unwrap() - 110;
+        let event = floor(signed_at);
+        let command_id = event.id.to_hex();
+        let (arrived, release) =
+            crate::nip_fi_test_hooks::git_governance_sweep_hook::arm(community);
+        let send = ingest_command(&f, &f.owner, event);
+        let wait_out_window = async {
+            tokio::time::timeout(std::time::Duration::from_secs(8), arrived)
+                .await
+                .expect("fresh floor reached the sweep")
+                .unwrap();
+            sqlx::query(
+                "SELECT pg_sleep(GREATEST(0, $1::bigint - extract(epoch FROM clock_timestamp())))",
+            )
+            .bind(signed_at + 121)
+            .execute(&f.pool)
+            .await
+            .unwrap();
+            release.notify_one();
+        };
+        let (result, ()) = tokio::join!(send, wait_out_window);
+        assert!(
+            result.is_ok(),
+            "a floor admitted before its sweep can finish: {result:?}"
+        );
+        assert_eq!(row(&f).await.as_deref(), Some(pending_tip.as_str()));
+        let recorded: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM audit_log WHERE community_id=$1 \
+             AND action='governance_changed' AND object_id=$2)",
+        )
+        .bind(community.as_uuid())
+        .bind(command_id)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+        assert!(recorded, "the admitted floor committed");
+    }
+
     /// The enable's sweep follows the command's own checks: a command that
     /// will be refused moves no row, and an accepted command's replay reads
     /// no object, so it succeeds with the store down. (Wren on e08a2bd23.)
