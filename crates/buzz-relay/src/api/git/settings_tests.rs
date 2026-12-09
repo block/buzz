@@ -6769,6 +6769,45 @@ mod external_infra {
         assert_eq!(write, Ok(Some(d2)), "the retried enable adopted the chain");
     }
 
+    /// A repository that never landed has no row, only a legacy cache
+    /// chain. The sweep leaves it alone (nothing seeds before the first
+    /// load), the enable succeeds, and the first governed load seeds the row
+    /// from the chain's tip and builds on it. (Sami a3d979cc, Quinn 50b9193e.)
+    #[tokio::test]
+    #[ignore = "requires isolated Postgres, Redis and MinIO"]
+    async fn r9_an_enable_leaves_a_repository_with_no_row_to_its_first_load() {
+        use super::super::super::land::{committed_for_write, coordinate};
+        for document in ["floor", "rules"] {
+            let f = Fixture::new().await;
+            let repo = coordinate(&f.owner.public_key().to_hex(), &f.repo);
+            let (_, d1) = legacy_publish(&f, "legacy-one").await;
+            let (m2, d2) = legacy_publish(&f, "legacy-two").await;
+            assert_eq!(m2.parent.as_deref(), Some(d1.as_str()), "{document}");
+            assert_eq!(row(&f).await, None, "{document}: nothing has landed");
+            if document == "floor" {
+                f.floor().await;
+            } else {
+                f.govern(
+                    &f.owner,
+                    &format!("rules:{repo}"),
+                    &buzz_core::governance::ExpectedHead::Absent,
+                    r#"{"version":1,"body":{"type":"rules","rules":[]}}"#,
+                )
+                .await;
+            }
+            assert_eq!(row(&f).await, None, "{document}: the sweep seeds nothing");
+            let write = committed_for_write(&f.state, &f.tenant, &repo)
+                .await
+                .map(|loaded| loaded.map(|(_, digest, _)| digest))
+                .map_err(|refused| refused.status());
+            assert_eq!(
+                write,
+                Ok(Some(d2)),
+                "{document}: the first governed load builds on the chain"
+            );
+        }
+    }
+
     // ---- PR 9873 r9 lane A: stranded repositories ----------------------
 
     /// Hydrate `loaded` as receive-pack does into a fresh scratch dir named
