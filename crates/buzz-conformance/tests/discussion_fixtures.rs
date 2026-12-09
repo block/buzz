@@ -504,3 +504,29 @@ fn every_seam_is_required() {
         );
     }
 }
+
+/// A read may resolve a pending reply through its stored root without a
+/// restamp (the good trace's `p2`), but only to the root's repository and
+/// only once the root is stored.
+#[test]
+fn a_read_resolves_a_pending_reply_only_through_its_root() {
+    let early = deliver("p1", "reply", "x", repo(), req(false, false), W);
+    let t = with(4, early);
+    assert!(
+        matches!(
+            check_discussion_trace(&t, ALL),
+            Err(TransitionError::StateMismatch { step_index: 4, .. })
+        ),
+        "a read resolved the reply before its root was stored"
+    );
+    let i = at(&deliver("p2", "reply", "x", repo(), req(false, false), D));
+    let elsewhere = Coord::Resolved { repo: id("r2") };
+    let t = with(i, deliver("p2", "reply", "x", elsewhere, vec![], D));
+    assert!(
+        matches!(
+            check_discussion_trace(&t, ALL),
+            Err(TransitionError::StateMismatch { .. })
+        ),
+        "a read resolved the reply away from its root's repository"
+    );
+}
