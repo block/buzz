@@ -1,4 +1,4 @@
-//! Real Redis counters through the production admission entrypoints. Tests use
+//! Real Redis limits through the production admission entrypoints. Tests use
 //! disposable identities and expiring keys, never FLUSHDB or a shared identity.
 
 use super::*;
@@ -8,6 +8,7 @@ use buzz_pubsub::rate_limiter::RedisRateLimiter;
 use metrics_util::debugging::{DebugValue, DebuggingRecorder};
 use nostr::{EventBuilder, Keys, Kind};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::mpsc;
 
 use crate::connection::tests::{authenticated_state, read_frame, test_conn_with_auth};
@@ -59,6 +60,16 @@ async fn counter(state: &AppState, conn: &ConnectionState, bucket: LimitType) ->
     redis::cmd("GET")
         .arg(key)
         .query_async(&mut redis)
+        .await
+        .unwrap()
+}
+
+async fn ws_bucket_exists(state: &AppState, conn: &ConnectionState) -> bool {
+    let key =
+        buzz_auth::rate_limit::rate_limit_key(&conn.tenant, &pubkey(conn), &LimitType::WsEvents);
+    redis::cmd("EXISTS")
+        .arg(format!("{key}:bucket"))
+        .query_async(&mut state.redis_pool.clone())
         .await
         .unwrap()
 }
@@ -118,7 +129,7 @@ fn assert_quota_frame(frame: &serde_json::Value, msg: &ClientMessage, max_retry:
 #[tokio::test]
 #[ignore = "requires explicit isolated BUZZ_TEST_REDIS_URL"]
 async fn ephemeral_events_leave_human_and_agent_message_budgets_untouched() {
-    let state = state_with_limits(2, 3, 100).await;
+    let state = state_with_limits(2, 3, 1).await;
     let recorder = DebuggingRecorder::new();
     let _guard = metrics::set_default_local_recorder(&recorder);
     // Both range boundaries, typing, presence, and observer frames. Adjacent
@@ -133,7 +144,7 @@ async fn ephemeral_events_leave_human_and_agent_message_budgets_untouched() {
                     .is_ok());
             }
             assert_eq!(counter(&state, &conn, LimitType::Messages).await, None);
-            assert_eq!(counter(&state, &conn, LimitType::WsEvents).await, Some(5));
+            assert!(ws_bucket_exists(&state, &conn).await);
             for expected in 1..=limit {
                 assert!(enforce_ws_admission(&event(stored_kind), &conn, &state)
                     .await
@@ -165,13 +176,41 @@ async fn ephemeral_events_leave_human_and_agent_message_budgets_untouched() {
 
 #[tokio::test]
 #[ignore = "requires explicit isolated BUZZ_TEST_REDIS_URL"]
+async fn reconnect_burst_fits_the_default_pubkey_budget() {
+    let ws_rate = RateLimitConfig::default().human_ws_events_per_sec;
+    let state = state_with_limits(10, 20, ws_rate).await;
+    let (conn, _rx) = connection(false);
+    for channel in 0..30 {
+        let req =
+            ClientMessage::parse(&format!(r#"["REQ","live-{channel}",{{"kinds":[9]}}]"#)).unwrap();
+        assert!(enforce_ws_admission(&req, &conn, &state).await.is_ok());
+    }
+
+    let (reconnected, _rx) = test_conn_with_auth(conn.auth_state_snapshot());
+    for channel in 0..54 {
+        for query in ["live", "history", "metadata"] {
+            let req =
+                ClientMessage::parse(&format!(r#"["REQ","{query}-{channel}",{{"kinds":[9]}}]"#))
+                    .unwrap();
+            assert!(enforce_ws_admission(&req, &reconnected, &state)
+                .await
+                .is_ok());
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires explicit isolated BUZZ_TEST_REDIS_URL"]
 async fn ws_flood_budget_is_shared_by_ephemeral_stored_req_and_count() {
-    let state = state_with_limits(10, 20, 1).await; // Five operations per window.
+    let state = state_with_limits(10, 20, 1).await; // 20 initial tokens; one token per second.
     let recorder = DebuggingRecorder::new();
     let _guard = metrics::set_default_local_recorder(&recorder);
     let (conn, mut rx) = connection(false);
     let req = ClientMessage::parse(r#"["REQ","history",{"kinds":[9]}]"#).unwrap();
     let count = ClientMessage::parse(r#"["COUNT","count",{"kinds":[9]}]"#).unwrap();
+    for _ in 0..15 {
+        assert!(enforce_ws_admission(&req, &conn, &state).await.is_ok());
+    }
     for msg in [
         event(20001),
         event(20002),
@@ -182,12 +221,15 @@ async fn ws_flood_budget_is_shared_by_ephemeral_stored_req_and_count() {
         assert!(enforce_ws_admission(&msg, &conn, &state).await.is_ok());
     }
     assert_eq!(counter(&state, &conn, LimitType::Messages).await, Some(1));
-    for msg in [event(24200), event(9), req, count] {
+    for msg in [event(24200), event(9), req.clone(), count] {
         assert!(enforce_ws_admission(&msg, &conn, &state).await.is_err());
-        assert_quota_frame(&read_frame(&mut rx), &msg, 5);
+        assert_quota_frame(&read_frame(&mut rx), &msg, 1);
     }
     assert_eq!(counter(&state, &conn, LimitType::Messages).await, Some(1));
     assert_metric(&recorder, "websocket", "quota", "ws_operations", 4);
+
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(enforce_ws_admission(&req, &conn, &state).await.is_ok());
 }
 
 #[tokio::test]
@@ -218,7 +260,7 @@ async fn http_quota_preserves_wire_error_and_reports_api_bucket() {
         .unwrap();
     assert!(seconds <= 60);
     assert_eq!(counter(&state, &conn, LimitType::Messages).await, None);
-    assert_eq!(counter(&state, &conn, LimitType::WsEvents).await, None);
+    assert!(!ws_bucket_exists(&state, &conn).await);
     assert_metric(&recorder, "http", "quota", "api_calls", 1);
 }
 
