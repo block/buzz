@@ -75,10 +75,12 @@ guard at entry — that's enforced by code review, not by the harness.
 
 The read checker sees what the trace carries, and no more:
 
-- **Receipts match by count.** A served read and a receipt pair up by
-  `(repo, actor, manifest)`, not by request. If one read goes unrecorded
-  while another identical read is recorded twice, the counts balance and
-  replay passes.
+- **The relay names its own row.** A read is matched to its receipt by the
+  `seq` the relay reports. Storage confirms that the row committed and what
+  it says, so a missing, uncommitted, shared or misattributed record fails.
+  The trace does not show that the row committed *before* the bytes were
+  served. The decision commits before it returns (`reads.rs`), and that
+  ordering is the code's, not the trace's.
 - **The checker trusts the `read` step.** The emitter reports `served`
   from the decision the handler acted on. A handler that streams objects
   after emitting `refused` is not caught here. The live laps catch it, by

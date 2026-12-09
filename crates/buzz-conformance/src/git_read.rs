@@ -9,14 +9,15 @@
 //!
 //! The trace keeps the two halves of the rule apart so that neither can
 //! vouch for the other. The relay emits one [`ReadAction::Read`] per HTTP
-//! request, at the door's decision, with the manifest it decided to show. The
-//! durable record is not reported by the relay: the harness reads the
-//! committed `git_read` audit rows from storage and appends one
-//! [`ReadAction::Receipt`] per row, and reads the repository's governance
-//! from storage as [`ReadAction::Governed`]. A relay that serves a governed
-//! read without recording it therefore leaves a served read with no receipt,
-//! and the checker fails the trace; it cannot hide this by emitting less,
-//! because the guard turns a silent request into [`ReadAction::ImplBug`].
+//! request, at the door's decision, with the manifest it decided to show and
+//! the audit sequence number its record was written at. The record itself is
+//! not reported by the relay: the harness reads the committed `git_read`
+//! audit rows from storage and appends one [`ReadAction::Receipt`] per row,
+//! and reads the repository's governance from storage as
+//! [`ReadAction::Governed`]. Each request is matched to its own row by that
+//! sequence number. A governed read served with no record, or with one that
+//! never committed, fails the trace; the relay cannot hide either by emitting
+//! less, because the guard turns a silent request into [`ReadAction::ImplBug`].
 //!
 //! The same independence rule as the rest of this crate applies: nothing
 //! here calls production decision or recording code.
@@ -77,6 +78,11 @@ pub enum ReadAction {
         /// The manifest digest the decision showed; `null` when refused.
         #[serde(deserialize_with = "Option::deserialize")]
         manifest: Option<OpaqueId>,
+        /// The audit sequence number the read's `git_read` row was written
+        /// at, returned by the write itself; `null` when nothing was
+        /// recorded. Required on the wire.
+        #[serde(deserialize_with = "Option::deserialize")]
+        record: Option<u64>,
     },
     /// The repository is governed, read from storage. Reads served after
     /// this step must be recorded; governance only grows.
@@ -87,6 +93,8 @@ pub enum ReadAction {
     /// One committed `git_read` audit row of the fetch door, read from
     /// storage rather than reported by the relay.
     Receipt {
+        /// The row's audit sequence number.
+        seq: u64,
         /// The row's object: the repository.
         repo: OpaqueId,
         /// The row's actor.
@@ -215,19 +223,21 @@ impl Drop for ReadGuard {
 
 /// Check a read-seam trace.
 ///
-/// Every read served while its repository is governed is owed exactly one
-/// receipt, later in the trace, for the same reader and the manifest it was
-/// shown. A receipt nothing is owed is an illegal transition (a refused or
-/// ungoverned read was recorded); one owed under another manifest is a state
-/// mismatch; an owed receipt that never comes is a coverage breach.
-/// `required` names action kinds the scenario must contain.
+/// Every read served while its repository is governed names the audit row
+/// that records it, and that row must be committed, later in the trace, for
+/// the same repository, reader and manifest. A governed read served with no
+/// record is a coverage breach, as is a named row that never appears. A row
+/// no read names, or a record named by a refused or ungoverned read, is an
+/// illegal transition; a row that records another reader or manifest than
+/// the read that named it is a state mismatch. `required` names action kinds
+/// the scenario must contain.
 pub fn check_read_trace(trace: &[ReadStep], required: &[&str]) -> Result<(), TransitionError> {
     if trace.is_empty() {
         return Err(breach("empty read trace"));
     }
     let mut governed: BTreeSet<&OpaqueId> = BTreeSet::new();
-    // (repo, actor) -> manifests shown and not yet receipted, as counts.
-    let mut owed: BTreeMap<(&OpaqueId, &ActorLabel), BTreeMap<&OpaqueId, usize>> = BTreeMap::new();
+    // audit seq -> (repo, reader, manifest) a served read says it recorded.
+    let mut owed: BTreeMap<u64, (&OpaqueId, &ActorLabel, &OpaqueId)> = BTreeMap::new();
     let mut seen: BTreeSet<&'static str> = BTreeSet::new();
 
     for (i, step) in trace.iter().enumerate() {
@@ -247,45 +257,59 @@ pub fn check_read_trace(trace: &[ReadStep], required: &[&str]) -> Result<(), Tra
                 actor,
                 outcome,
                 manifest,
+                record,
                 ..
-            } => match (outcome, manifest) {
-                (ReadOutcome::Served, None) => {
-                    return Err(illegal(i, "served read shows no manifest".into()));
+            } => {
+                let shown = match (outcome, manifest) {
+                    (ReadOutcome::Served, Some(m)) => Some(m),
+                    (ReadOutcome::Refused, None) => None,
+                    (ReadOutcome::Served, None) => {
+                        return Err(illegal(i, "served read shows no manifest".into()))
+                    }
+                    (ReadOutcome::Refused, Some(_)) => {
+                        return Err(illegal(i, "refused read shows a manifest".into()))
+                    }
+                };
+                match (shown, governed.contains(repo), record) {
+                    (Some(m), true, Some(seq)) => {
+                        if owed.insert(*seq, (repo, actor, m)).is_some() {
+                            return Err(illegal(i, format!("two reads name audit row {seq}")));
+                        }
+                    }
+                    (Some(_), true, None) => {
+                        return Err(breach(&format!(
+                            "governed read of {repo:?} at step {i} served unrecorded"
+                        )))
+                    }
+                    (_, _, Some(seq)) => {
+                        return Err(illegal(
+                            i,
+                            format!("a refused or ungoverned read names audit row {seq}"),
+                        ))
+                    }
+                    (_, _, None) => {}
                 }
-                (ReadOutcome::Refused, Some(_)) => {
-                    return Err(illegal(i, "refused read shows a manifest".into()));
-                }
-                (ReadOutcome::Served, Some(m)) if governed.contains(repo) => {
-                    *owed.entry((repo, actor)).or_default().entry(m).or_default() += 1;
-                }
-                _ => {}
-            },
+            }
             ReadAction::Governed { repo } => {
                 governed.insert(repo);
             }
             ReadAction::Receipt {
+                seq,
                 repo,
                 actor,
                 manifest,
             } => {
-                let Some(shown) = owed.get_mut(&(repo, actor)) else {
+                let Some(named) = owed.remove(seq) else {
                     return Err(illegal(
                         i,
-                        format!("receipt for {repo:?} with no served read"),
+                        format!("audit row {seq} records no served read"),
                     ));
                 };
-                let Some(n) = shown.get_mut(manifest) else {
+                if named != (repo, actor, manifest) {
                     return Err(TransitionError::StateMismatch {
                         step_index: i,
-                        detail: format!("receipt for {repo:?} records a manifest it was not shown"),
+                        detail: format!("audit row {seq} records another read than was shown"),
                     });
-                };
-                *n -= 1;
-                if *n == 0 {
-                    shown.remove(manifest);
-                }
-                if shown.is_empty() {
-                    owed.remove(&(repo, actor));
                 }
             }
             ReadAction::ImplBug { seam } => {
@@ -294,8 +318,10 @@ pub fn check_read_trace(trace: &[ReadStep], required: &[&str]) -> Result<(), Tra
         }
     }
 
-    if let Some(((repo, _), _)) = owed.iter().next() {
-        return Err(breach(&format!("governed read of {repo:?} has no receipt")));
+    if let Some((seq, (repo, _, _))) = owed.iter().next() {
+        return Err(breach(&format!(
+            "governed read of {repo:?} names audit row {seq}, which never committed"
+        )));
     }
     if let Some(missing) = required.iter().find(|k| !seen.contains(**k)) {
         return Err(breach(&format!("required action {missing} never appeared")));

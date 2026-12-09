@@ -379,11 +379,10 @@ tracer armed (tests; production uses `NoopLandTracer`). Three limits apply:
 `buzz_conformance::git_read` replays the Git read doors the same way. The
 relay records one `read` step per `info/refs` and `git-upload-pack`
 request. The harness adds the committed `git_read` rows and the
-repository's governance, both read from storage, so a governed read served
-without its row fails replay. That includes a deferred blob fetch after a
-filtered clone. Receipts match reads by count of `(repo, reader,
-manifest)`, not by request. The trace does not see which objects a read
-delivered.
+repository's governance, both read from storage. Each read names the audit
+row it wrote, so a governed read served without its own committed row fails
+replay. That includes a deferred blob fetch after a filtered clone. The
+trace does not see which objects a read delivered.
 
 **Limits the decision keeps on purpose.** Each one fails closed or is
 documented as unsupported:

@@ -28,7 +28,7 @@ fn governed() -> ReadStep {
     ReadStep::new(ReadAction::Governed { repo: id("r1") })
 }
 
-fn served(actor: &str, door: ReadDoor, filter: Option<&str>) -> ReadStep {
+fn served(actor: &str, door: ReadDoor, filter: Option<&str>, record: Option<u64>) -> ReadStep {
     ReadStep::new(ReadAction::Read {
         repo: id("r1"),
         actor: ActorLabel(actor.to_string()),
@@ -36,6 +36,7 @@ fn served(actor: &str, door: ReadDoor, filter: Option<&str>) -> ReadStep {
         filter: filter.map(str::to_string),
         outcome: ReadOutcome::Served,
         manifest: Some(id("m1")),
+        record,
     })
 }
 
@@ -47,64 +48,83 @@ fn refused(actor: &str, door: ReadDoor) -> ReadStep {
         filter: None,
         outcome: ReadOutcome::Refused,
         manifest: None,
+        record: None,
     })
 }
 
-fn receipt(actor: &str, manifest: &str) -> ReadStep {
+fn receipt(seq: u64, actor: &str, manifest: &str) -> ReadStep {
     ReadStep::new(ReadAction::Receipt {
+        seq,
         repo: id("r1"),
         actor: ActorLabel(actor.to_string()),
         manifest: id(manifest),
     })
 }
 
-/// The reads of one governed repository, before storage is read back: a v2
-/// full clone by member `a` (advertisement, `ls-refs`, `fetch`), a
+/// The reads of one governed repository, with the audit rows each says it
+/// wrote: a full clone by member `a` (advertisement, then fetch), a
 /// `blob:none` clone by `a` and its deferred blob fetch, and a non-member
-/// `x` refused at both doors.
-fn reads() -> Vec<ReadStep> {
+/// `x` refused at both doors. `lazy` is the record the deferred fetch names.
+fn reads(lazy: Option<u64>) -> Vec<ReadStep> {
     use ReadDoor::{InfoRefs, UploadPack};
     vec![
         governed(),
-        served("a", InfoRefs, None),
-        served("a", UploadPack, None),
-        served("a", UploadPack, None),
-        served("a", InfoRefs, None),
-        served("a", UploadPack, None),
-        served("a", UploadPack, Some("blob:none")),
-        served("a", UploadPack, None),
+        served("a", InfoRefs, None, Some(11)),
+        served("a", UploadPack, None, Some(12)),
+        served("a", InfoRefs, None, Some(13)),
+        served("a", UploadPack, Some("blob:none"), Some(14)),
+        served("a", UploadPack, None, lazy),
         refused("x", InfoRefs),
         refused("x", UploadPack),
     ]
 }
 
+/// The committed rows of the reads above, read back from storage.
+fn rows() -> Vec<ReadStep> {
+    (11..=15).map(|seq| receipt(seq, "a", "m1")).collect()
+}
+
 /// Every served read, recorded once, read back from storage.
 fn honest() -> Vec<ReadStep> {
-    let mut t = reads();
-    t.extend((0..7).map(|_| receipt("a", "m1")));
+    let mut t = reads(Some(15));
+    t.extend(rows());
     t
 }
 
-/// The deferred blob fetch after a filtered clone was served and never
-/// recorded: one receipt short.
+/// The deferred blob fetch after a filtered clone was served with no
+/// record written.
 fn lazy_fetch_unrecorded() -> Vec<ReadStep> {
-    let mut t = reads();
-    t.extend((0..6).map(|_| receipt("a", "m1")));
+    let mut t = reads(None);
+    t.extend(rows().into_iter().take(4));
     t
 }
 
-/// The refused non-member was recorded as a reader.
+/// The deferred fetch wrote its record, but the record never committed.
+fn record_not_committed() -> Vec<ReadStep> {
+    let mut t = reads(Some(15));
+    t.extend(rows().into_iter().take(4));
+    t
+}
+
+/// Two reads name one row: one of them was served on another's record.
+fn record_shared() -> Vec<ReadStep> {
+    let mut t = reads(Some(14));
+    t.extend(rows().into_iter().take(4));
+    t
+}
+
+/// A row records the refused non-member as a reader.
 fn refused_recorded() -> Vec<ReadStep> {
     let mut t = honest();
-    t.push(receipt("x", "m1"));
+    t.push(receipt(16, "x", "m1"));
     t
 }
 
-/// A read was recorded under a manifest other than the one it was shown.
+/// A row records another manifest than the read was shown.
 fn wrong_manifest() -> Vec<ReadStep> {
-    let mut t = reads();
-    t.extend((0..6).map(|_| receipt("a", "m1")));
-    t.push(receipt("a", "m0"));
+    let mut t = reads(Some(15));
+    t.extend(rows().into_iter().take(4));
+    t.push(receipt(15, "a", "m0"));
     t
 }
 
@@ -112,7 +132,7 @@ fn wrong_manifest() -> Vec<ReadStep> {
 fn silent_door() -> Vec<ReadStep> {
     let mut t = honest();
     t.insert(
-        8,
+        6,
         ReadStep::new(ReadAction::ImplBug {
             seam: "git_upload_pack".to_string(),
         }),
@@ -162,6 +182,25 @@ fn committed(name: &str, trace: &[ReadStep]) -> Vec<ReadStep> {
         .collect()
 }
 
+fn fails(name: &str, trace: &[ReadStep], kind: &str, at: Option<usize>, reason: &str) {
+    let got = check_read_trace(&committed(name, trace), ALL);
+    let (k, step, detail) = match &got {
+        Err(TransitionError::IllegalTransition { step_index, detail }) => {
+            ("illegal", Some(*step_index), detail)
+        }
+        Err(TransitionError::StateMismatch { step_index, detail }) => {
+            ("mismatch", Some(*step_index), detail)
+        }
+        Err(TransitionError::CoverageBreach { detail }) => ("breach", None, detail),
+        other => panic!("{name}: expected the failure named for it, got {other:?}"),
+    };
+    assert_eq!((k, step), (kind, at), "{name}: {detail}");
+    assert!(
+        detail.contains(reason),
+        "{name} failed for another reason: {detail}"
+    );
+}
+
 #[test]
 fn honest_reads_pass() {
     check_read_trace(&committed("git_read_honest.jsonl", &honest()), ALL).unwrap();
@@ -169,86 +208,100 @@ fn honest_reads_pass() {
 
 #[test]
 fn an_unrecorded_lazy_fetch_fails() {
-    match check_read_trace(
-        &committed(
-            "git_read_bad_lazy_fetch_unrecorded.jsonl",
-            &lazy_fetch_unrecorded(),
-        ),
-        ALL,
-    ) {
-        Err(TransitionError::CoverageBreach { detail }) => {
-            assert!(detail.contains("has no receipt"), "{detail}")
-        }
-        other => panic!("expected a missing receipt, got {other:?}"),
-    }
+    fails(
+        "git_read_bad_lazy_fetch_unrecorded.jsonl",
+        &lazy_fetch_unrecorded(),
+        "breach",
+        None,
+        "at step 5 served unrecorded",
+    );
+}
+
+#[test]
+fn a_record_that_never_committed_fails() {
+    fails(
+        "git_read_bad_record_not_committed.jsonl",
+        &record_not_committed(),
+        "breach",
+        None,
+        "row 15, which never committed",
+    );
+}
+
+#[test]
+fn a_shared_record_fails() {
+    fails(
+        "git_read_bad_record_shared.jsonl",
+        &record_shared(),
+        "illegal",
+        Some(5),
+        "two reads name audit row 14",
+    );
 }
 
 #[test]
 fn a_recorded_refusal_fails() {
-    match check_read_trace(
-        &committed("git_read_bad_refused_recorded.jsonl", &refused_recorded()),
-        ALL,
-    ) {
-        Err(TransitionError::IllegalTransition { step_index, detail }) => {
-            assert_eq!(step_index, 17, "{detail}");
-            assert!(detail.contains("no served read"), "{detail}");
-        }
-        other => panic!("expected a receipt with no read, got {other:?}"),
-    }
+    fails(
+        "git_read_bad_refused_recorded.jsonl",
+        &refused_recorded(),
+        "illegal",
+        Some(13),
+        "row 16 records no served read",
+    );
 }
 
 #[test]
 fn a_receipt_for_another_manifest_fails() {
-    match check_read_trace(
-        &committed("git_read_bad_wrong_manifest.jsonl", &wrong_manifest()),
-        ALL,
-    ) {
-        Err(TransitionError::StateMismatch { step_index, detail }) => {
-            assert_eq!(step_index, 16, "{detail}");
-            assert!(detail.contains("not shown"), "{detail}");
-        }
-        other => panic!("expected a manifest mismatch, got {other:?}"),
-    }
+    fails(
+        "git_read_bad_wrong_manifest.jsonl",
+        &wrong_manifest(),
+        "mismatch",
+        Some(12),
+        "another read than was shown",
+    );
 }
 
 #[test]
 fn a_silent_door_fails() {
-    match check_read_trace(
-        &committed("git_read_bad_silent_door.jsonl", &silent_door()),
-        ALL,
-    ) {
-        Err(TransitionError::CoverageBreach { detail }) => {
-            assert!(detail.contains("git_upload_pack exited"), "{detail}")
-        }
-        other => panic!("expected a silent door, got {other:?}"),
-    }
+    fails(
+        "git_read_bad_silent_door.jsonl",
+        &silent_door(),
+        "breach",
+        None,
+        "git_upload_pack exited",
+    );
 }
 
 /// Reads of an ungoverned repository owe nothing, and a receipt for one is
 /// a recording the door must not make.
 #[test]
 fn ungoverned_reads_owe_no_receipt() {
-    let t = &honest()[1..10];
-    check_read_trace(t, &["read"]).unwrap();
-    let mut t = t.to_vec();
-    t.push(receipt("a", "m1"));
+    let mut t = reads(None);
+    t.remove(0);
+    for step in &mut t {
+        if let ReadAction::Read { record, .. } = &mut step.action {
+            *record = None;
+        }
+    }
+    check_read_trace(&t, &["read"]).unwrap();
+    t[0] = served("a", ReadDoor::InfoRefs, None, Some(11));
     assert!(matches!(
         check_read_trace(&t, &["read"]),
-        Err(TransitionError::IllegalTransition { .. })
+        Err(TransitionError::IllegalTransition { step_index: 0, .. })
     ));
 }
 
-/// An emitter that leaves out the filter or the manifest must not read as
-/// "unfiltered" or "nothing shown".
+/// An emitter that leaves out the filter, the manifest or the record must
+/// not read as "unfiltered", "nothing shown" or "nothing recorded".
 #[test]
 fn a_read_without_filter_or_manifest_does_not_parse() {
-    let line = to_jsonl(&honest()[6..7]);
+    let line = to_jsonl(&honest()[4..5]);
     let v: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
     assert!(
         serde_json::from_value::<ReadStep>(v.clone()).is_ok(),
         "control must parse"
     );
-    for field in ["filter", "manifest"] {
+    for field in ["filter", "manifest", "record"] {
         let mut v = v.clone();
         v["action"].as_object_mut().unwrap().remove(field);
         assert!(serde_json::from_value::<ReadStep>(v).is_err(), "{field}");
@@ -273,7 +326,7 @@ fn the_guard_catches_a_silent_door() {
     drop(ReadGuard::arm(sink.clone(), "git_info_refs"));
     {
         let (_guard, tracer) = ReadGuard::arm(sink.clone(), "git_upload_pack");
-        tracer.record(served("a", ReadDoor::UploadPack, None));
+        tracer.record(served("a", ReadDoor::UploadPack, None, Some(1)));
     }
     let steps = sink.0.lock().unwrap();
     assert_eq!(steps.len(), 2, "{steps:?}");
