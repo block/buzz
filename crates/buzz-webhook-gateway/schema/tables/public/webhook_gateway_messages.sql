@@ -17,6 +17,7 @@ CREATE TABLE webhook_gateway_messages (
     group_position BIGINT,
     group_key_action TEXT,
     source_agent TEXT,
+    dm_recipient TEXT,
     message_data TEXT,
     PRIMARY KEY (integration_id, delivery_id, subscription_id)
 );

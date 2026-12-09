@@ -23,6 +23,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::sync::Arc;
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -112,7 +113,7 @@ pub enum Mutation {
         provider: Provider,
         config: IntegrationConfig,
     },
-    /// Replace only the four CEL expressions on an existing integration.
+    /// Replace only the CEL expressions on an existing integration.
     ReplaceExpressions {
         binding: Option<VerifiedOwner>,
         expressions: IntegrationExpressions,
@@ -253,6 +254,8 @@ pub enum ApplyOutcome {
     NotFound,
     /// Caller-selected delivery requires a destination channel expression.
     MissingChannelExpression,
+    /// A routing expression is missing or belongs to another mode.
+    InvalidRoutingExpression(&'static str, &'static str),
     /// This integration or agent is already bound to another registration.
     BindingConflict,
     /// A new registration for a shared-secret provider requires its secret.
@@ -642,6 +645,30 @@ pub fn transition(
     {
         return Err(ApplyOutcome::MissingChannelExpression);
     }
+    let expressions = &next.config.expressions;
+    match next.config.delivery_mode {
+        DeliveryMode::CallerSelectsDm if expressions.recipient_pubkey_expr.is_none() => {
+            return Err(ApplyOutcome::InvalidRoutingExpression(
+                "recipient_pubkey_expr",
+                "required for caller_selects_dm",
+            ))
+        }
+        DeliveryMode::CallerSelectsDm if expressions.channel_expr.is_some() => {
+            return Err(ApplyOutcome::InvalidRoutingExpression(
+                "channel_expr",
+                "unavailable for caller_selects_dm",
+            ))
+        }
+        DeliveryMode::CallerSelectsChannel | DeliveryMode::ChannelSubscriptions
+            if expressions.recipient_pubkey_expr.is_some() =>
+        {
+            return Err(ApplyOutcome::InvalidRoutingExpression(
+                "recipient_pubkey_expr",
+                "requires caller_selects_dm",
+            ))
+        }
+        _ => {}
+    }
     if let Some((ciphertext, grace)) = replacement {
         for secret in secrets.iter_mut().filter(|s| s.expires_at.is_none()) {
             secret.expires_at = Some(now + grace);
@@ -667,6 +694,8 @@ pub fn transition(
 /// this attempt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClaimedDelivery {
+    /// Resolved DM route kept across worker retries.
+    pub dm_snapshot: Option<DmSnapshot>,
     /// Relay hosting the integration and its channel subscriptions.
     pub community_host: String,
     /// Source-agent bound by an owner registration.
@@ -680,6 +709,21 @@ pub struct ClaimedDelivery {
     pub body: Vec<u8>,
     pub received_at: DateTime<Utc>,
     pub attempts: i32,
+}
+
+/// A rendered DM frozen before the first relay command.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DmSnapshot {
+    /// Registered key that must open and post to the DM.
+    pub author: nostr::PublicKey,
+    /// Recipient selected from the verified webhook.
+    pub recipient: nostr::PublicKey,
+    /// Rendered message body.
+    pub content: Arc<str>,
+    /// Optional structured display data.
+    pub data: Option<Arc<str>>,
+    /// Grouping key to scope to the channel returned by the relay.
+    pub group_key: Option<String>,
 }
 
 /// Terminal or deferred result of one attempt to send a message to a relay.

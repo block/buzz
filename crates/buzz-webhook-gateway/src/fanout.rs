@@ -19,11 +19,13 @@
 //!
 //! CEL runs on a blocking thread: each expression is parsed and evaluated on a
 //! scoped thread with a large stack, and that must not stall the runtime.
+mod dm;
 use crate::channel_subscriptions::{ChannelSubscriptions, RuleSet, SubscriptionSource};
 use crate::filter::{
     compile_message_data_expr, compile_message_expr, Budget, CompileError, Delivery, EvalError,
 };
 use crate::metrics::{record_fanout, record_fanout_failure, FanoutResult};
+use crate::relay_client::dm::RelayDmOpener;
 use crate::signer::SignerError;
 use crate::store::{
     storable, ClaimedDelivery, DeliveryMode, FanoutCommit, FanoutOutcome, MessageGroup, NewMessage,
@@ -144,6 +146,7 @@ fn directed(delivery: &ClaimedDelivery, input: &Delivery) -> Result<FanoutOutcom
     let message = message_for(delivery, input)?;
     Ok(FanoutOutcome::Directed {
         author,
+        recipient: None,
         message: NewMessage {
             // One direct outbox row per delivery. The store records its routing origin separately.
             subscription_id: channel,
@@ -226,6 +229,7 @@ fn message_for(delivery: &ClaimedDelivery, input: &Delivery) -> Result<Rendered,
 
 /// Drains queued deliveries into the message outbox.
 pub struct Fanout {
+    pub(crate) dm_opener: Option<Arc<RelayDmOpener>>,
     pub(crate) store: Arc<dyn Store>,
     /// The channels' current subscription rules.
     pub(crate) subscriptions: Arc<dyn SubscriptionSource>,
@@ -247,12 +251,19 @@ impl Fanout {
         retry_max_age: Duration,
     ) -> Self {
         Self {
+            dm_opener: None,
             store,
             subscriptions,
             concurrency,
             retry_max_age,
             now: Utc::now,
         }
+    }
+
+    /// Enable one-to-one DM routing with the community relay transport.
+    pub fn with_dm_opener(mut self, opener: Arc<RelayDmOpener>) -> Self {
+        self.dm_opener = Some(opener);
+        self
     }
 
     /// Claim one batch and fan it out. Returns how many deliveries were claimed.
@@ -267,10 +278,18 @@ impl Fanout {
         for delivery in batch {
             let store = Arc::clone(&self.store);
             let subscriptions = Arc::clone(&self.subscriptions);
+            let dm_opener = self.dm_opener.clone();
             let retry_max_age = self.retry_max_age;
             let now_fn = self.now;
             tasks.spawn(async move {
-                let fanned = fan_out(&*store, delivery, retry_max_age, now_fn, &*subscriptions);
+                let fanned = fan_out(
+                    &*store,
+                    delivery,
+                    retry_max_age,
+                    now_fn,
+                    &*subscriptions,
+                    dm_opener.as_deref(),
+                );
                 if let Err(error) = fanned.await {
                     record_fanout_failure();
                     tracing::warn!(%error, "webhook gateway fan-out could not reach the store");
@@ -297,6 +316,7 @@ async fn fan_out(
     retry_max_age: Duration,
     now: fn() -> DateTime<Utc>,
     subscriptions: &dyn SubscriptionSource,
+    dm_opener: Option<&RelayDmOpener>,
 ) -> Result<(), StoreError> {
     let (integration_id, delivery_id, received_at, attempts) = (
         delivery.integration_id,
@@ -304,7 +324,12 @@ async fn fan_out(
         delivery.received_at,
         delivery.attempts,
     );
-    let outcome = match evaluate_delivery(delivery, subscriptions).await {
+    let evaluation = if delivery.config.delivery_mode == DeliveryMode::CallerSelectsDm {
+        dm::route(store, delivery, dm_opener).await?
+    } else {
+        evaluate_delivery(delivery, subscriptions).await
+    };
+    let outcome = match evaluation {
         Evaluation::Settled(outcome) => outcome,
         Evaluation::Retry(error) if budget_spent(received_at, retry_max_age, now()) => {
             FanoutOutcome::Failed(format!("retry budget exhausted: {error}"))
@@ -341,7 +366,7 @@ async fn evaluate_delivery(
     subscriptions: &dyn SubscriptionSource,
 ) -> Evaluation {
     let snapshot = match delivery.config.delivery_mode {
-        DeliveryMode::CallerSelectsChannel => None,
+        DeliveryMode::CallerSelectsDm | DeliveryMode::CallerSelectsChannel => None,
         DeliveryMode::ChannelSubscriptions => match subscriptions
             .snapshot(
                 &delivery.community_host,
@@ -581,6 +606,7 @@ mod tests {
         deliver(&store, plain, "d-2", b"not json").await;
 
         let fanout = Fanout {
+            dm_opener: None,
             store: store.clone(),
             subscriptions: Arc::new(subscriptions),
             concurrency: 8,

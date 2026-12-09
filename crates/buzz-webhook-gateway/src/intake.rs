@@ -117,6 +117,15 @@ async fn receive(
             "integration_disabled",
         );
     }
+    if integration.config.delivery_mode == crate::store::DeliveryMode::CallerSelectsDm
+        && !state.dm_communities.contains(&integration.community_host)
+    {
+        return reply(
+            IntakeOutcome::Unavailable,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "dm_delivery_paused",
+        );
+    }
     let adapter = adapter(integration.provider);
     let sealed = match state.store.verifying_secrets(integration_id, now).await {
         Ok(sealed) => sealed,
@@ -277,6 +286,7 @@ mod tests {
             .await
             .unwrap();
         let state = AppState {
+            dm_communities: Default::default(),
             store: store.clone(),
             secrets,
             user_management: None,

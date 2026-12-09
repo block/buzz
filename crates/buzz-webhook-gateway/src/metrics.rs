@@ -71,6 +71,17 @@ pub fn record_fanout_failure() {
     metrics::counter!("webhook_gateway_fanout_failures_total").increment(1);
 }
 
+/// Count attempts to resolve a recipient to a DM, including retries after lost acknowledgements.
+pub(crate) fn record_dm_open(result: &Result<uuid::Uuid, crate::signer::SignerError>) {
+    use crate::signer::SignerError;
+    let outcome = match result {
+        Ok(_) => "opened",
+        Err(SignerError::Unconfigured(_)) => "failed",
+        Err(SignerError::Unavailable(_)) => "retry",
+    };
+    metrics::counter!("webhook_gateway_dm_open_total", "outcome" => outcome).increment(1);
+}
+
 /// Record a forwarder poll or settlement that could not reach the store.
 pub fn record_forwarder_failure() {
     metrics::counter!("webhook_gateway_forwarder_failures_total").increment(1);

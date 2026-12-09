@@ -16,6 +16,8 @@ pub enum DeliveryMode {
     /// [`IntegrationExpressions::channel_expr`] resolves the payload to one
     /// destination channel.
     CallerSelectsChannel,
+    /// Deliver to the DM between the source agent and the selected person.
+    CallerSelectsDm,
 }
 
 impl DeliveryMode {
@@ -23,6 +25,7 @@ impl DeliveryMode {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::ChannelSubscriptions => "channel_subscriptions",
+            Self::CallerSelectsDm => "caller_selects_dm",
             Self::CallerSelectsChannel => "caller_selects_channel",
         }
     }
@@ -31,6 +34,7 @@ impl DeliveryMode {
     pub fn parse(value: &str) -> Option<Self> {
         match value {
             "channel_subscriptions" => Some(Self::ChannelSubscriptions),
+            "caller_selects_dm" => Some(Self::CallerSelectsDm),
             "caller_selects_channel" => Some(Self::CallerSelectsChannel),
             _ => None,
         }
@@ -61,12 +65,15 @@ pub struct IntegrationConfig {
     pub expressions: IntegrationExpressions,
 }
 
-/// The four CEL expressions evaluated for webhook deliveries.
+/// The CEL expressions evaluated for webhook deliveries.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IntegrationExpressions {
     /// Resolves the destination channel id. Required for
     /// [`DeliveryMode::CallerSelectsChannel`].
     pub channel_expr: Option<String>,
+    /// Resolves one human recipient to their hex Buzz public key.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recipient_pubkey_expr: Option<String>,
     /// Renders the message text; `None` sends the default message.
     pub message_expr: Option<String>,
     /// Produces the structured payload of the message's `message-data` tag.
@@ -77,17 +84,25 @@ pub struct IntegrationExpressions {
 
 impl IntegrationExpressions {
     /// The expressions in a fixed order, named by their request field.
-    pub(crate) fn fields(&self) -> [(&'static str, Option<&str>); 4] {
+    pub(crate) fn fields(&self) -> [(&'static str, Option<&str>); 5] {
         [
             ("channel_expr", self.channel_expr.as_deref()),
             ("message_expr", self.message_expr.as_deref()),
             ("message_data_expr", self.message_data_expr.as_deref()),
             ("group_key_expr", self.group_key_expr.as_deref()),
+            (
+                "recipient_pubkey_expr",
+                self.recipient_pubkey_expr.as_deref(),
+            ),
         ]
     }
 
     pub(super) fn fingerprint(&self, hasher: &mut Sha256) {
-        for (_, expression) in self.fields() {
+        for (field, expression) in self.fields() {
+            // Pre-DM operations must keep their original replay fingerprint.
+            if field == "recipient_pubkey_expr" && expression.is_none() {
+                continue;
+            }
             match expression {
                 None => hasher.update(b"\0"),
                 Some(source) => {
@@ -134,6 +149,13 @@ mod tests {
         let some = || Some("payload.x".to_owned());
         let variants = [
             IntegrationConfig {
+                expressions: IntegrationExpressions {
+                    recipient_pubkey_expr: some(),
+                    ..Default::default()
+                },
+                ..base.clone()
+            },
+            IntegrationConfig {
                 delivery_mode: DeliveryMode::CallerSelectsChannel,
                 ..base.clone()
             },
@@ -179,6 +201,7 @@ mod tests {
         for mode in [
             DeliveryMode::ChannelSubscriptions,
             DeliveryMode::CallerSelectsChannel,
+            DeliveryMode::CallerSelectsDm,
         ] {
             assert_eq!(DeliveryMode::parse(mode.as_str()), Some(mode));
         }

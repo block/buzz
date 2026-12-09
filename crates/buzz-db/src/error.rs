@@ -65,6 +65,10 @@ pub enum DbError {
     #[error("migration error: {0}")]
     Migrate(#[source] MigrationError),
 
+    /// The guarded DM destination is no longer the requested active pair.
+    #[error("DM recipient unavailable")]
+    DmRecipientMismatch,
+
     /// Attempted to store an AUTH event (kind 22242), which is forbidden.
     #[error("AUTH events (kind 22242) must not be stored")]
     AuthEventRejected,
@@ -447,6 +451,7 @@ impl DatastoreSpanError for DbError {
             | E::ReadOnly(e)
             | E::Database(e) => sqlx_error_type(&e.0),
             E::Migrate(_) => "migrate",
+            E::DmRecipientMismatch => "dm_recipient_mismatch",
             E::AuthEventRejected => "auth_event_rejected",
             E::EphemeralEventRejected(_) => "ephemeral_event_rejected",
             E::ChannelNotFound(_) => "channel_not_found",

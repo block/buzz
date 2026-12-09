@@ -37,7 +37,7 @@ reqwest = { workspace = true }
 # reqwest and the WebSocket client compile in both ring and aws-lc-rs, so
 # rustls cannot pick a provider by itself; main() installs ring.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
-serde = { workspace = true }
+serde = { workspace = true, features = ["rc"] }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 sqlx = { workspace = true }

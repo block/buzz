@@ -2003,3 +2003,62 @@ async fn only_people_add_agents_only_and_only_when_adding() {
         "history",
     );
 }
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn guarded_dm_delivery_requires_a_local_person_and_the_exact_pair_at_write() {
+    let state = state().await;
+    let tenant = community(&state, "dm-recipient").await;
+    let (agent, person, extra) = (Keys::generate(), Keys::generate(), Keys::generate());
+    make_agent(&state, &tenant, &agent, &person, "anyone").await;
+    let target = vec!["dm-recipient".to_owned(), hex(&person)];
+    let command = vec![vec!["p".into(), hex(&person)], target.clone()];
+    rejected(
+        submit(&state, &tenant, &agent, 41010, command.clone())
+            .await
+            .map(|_| ()),
+        "recipient unavailable",
+    );
+    let _membership = state
+        .db
+        .add_relay_member(
+            Scope::Home(tenant.community()),
+            &hex(&person),
+            "member",
+            None,
+            &state.relay_keypair,
+        )
+        .await
+        .unwrap();
+    let opened = submit(&state, &tenant, &agent, 41010, command)
+        .await
+        .unwrap();
+    let (channel, created) = response_channel(&opened);
+    assert!(created);
+    assert!(opened
+        .message
+        .contains(&format!("\"dm_recipient\":\"{}\"", hex(&person))));
+    let tags = vec![vec!["h".into(), channel.to_string()], target];
+    let root = submit(&state, &tenant, &agent, 9, tags.clone())
+        .await
+        .unwrap();
+    make_agent(&state, &tenant, &extra, &person, "anyone").await;
+    let (grown, _) = add(&state, &tenant, &person, channel, &[&extra], true)
+        .await
+        .unwrap();
+    assert_eq!(grown, channel);
+    rejected(
+        submit(&state, &tenant, &agent, 9, tags.clone())
+            .await
+            .map(|_| ()),
+        "recipient unavailable",
+    );
+    let mut edit = tags;
+    edit.push(vec!["e".into(), root.event_id]);
+    rejected(
+        submit(&state, &tenant, &agent, 40003, edit)
+            .await
+            .map(|_| ()),
+        "recipient unavailable",
+    );
+}

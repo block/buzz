@@ -7,6 +7,10 @@
 //! a DM without changing which DM it is (see [`dm_identity_hash`]). A DM can
 //! grow in place ([`grow_dm`]); its identity then moves to the grown set.
 
+mod recipient;
+pub(crate) use recipient::guard_recipient_write;
+pub use recipient::open_recipient_dm;
+
 use std::collections::HashSet;
 
 use chrono::{DateTime, Utc};
@@ -907,21 +911,10 @@ pub async fn fork_dm(
         policy,
     )
     .await?;
-    if !created {
-        let shown = sqlx::query(
-            "UPDATE channel_members SET hidden_at = NULL \
-             WHERE community_id = $1 AND channel_id = $2 AND pubkey = $3 AND removed_at IS NULL",
-        )
-        .bind(community_id.as_uuid())
-        .bind(channel.id)
-        .bind(actor)
-        .execute(tx.conn())
-        .await?;
-        if shown.rows_affected() == 0 {
-            return Err(DbError::AccessDenied(
-                "a DM with these people already exists".to_string(),
-            ));
-        }
+    if !created && !show_dm(&mut tx, channel.id, actor).await? {
+        return Err(DbError::AccessDenied(
+            "a DM with these people already exists".to_string(),
+        ));
     }
     tx.commit().await?;
     Ok((channel, created, members))
@@ -1153,21 +1146,22 @@ pub async fn unhide_dm(
         crate::observability::WriterOperation::EventWrite,
     )
     .await?;
-    sqlx::query(
-        r#"
-        UPDATE channel_members
-        SET hidden_at = NULL
-        WHERE community_id = $1 AND channel_id = $2 AND pubkey = $3 AND removed_at IS NULL
-        "#,
+    show_dm(&mut tx, channel_id, pubkey).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn show_dm(tx: &mut CommunityTx, channel: Uuid, pubkey: &[u8]) -> Result<bool> {
+    let result = sqlx::query(
+        "UPDATE channel_members SET hidden_at = NULL
+         WHERE community_id = $1 AND channel_id = $2 AND pubkey = $3 AND removed_at IS NULL",
     )
-    .bind(community_id.as_uuid())
-    .bind(channel_id)
+    .bind(tx.community().as_uuid())
+    .bind(channel)
     .bind(pubkey)
     .execute(tx.conn())
     .await?;
-
-    tx.commit().await?;
-    Ok(())
+    Ok(result.rows_affected() == 1)
 }
 
 /// In `tx`, before a message by `author` is stored in DM `channel_id`, take

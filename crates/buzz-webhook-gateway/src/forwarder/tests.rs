@@ -16,6 +16,7 @@ fn t0() -> DateTime<Utc> {
 
 fn claimed(attempts: i32, subscription_id: Uuid) -> ClaimedMessage {
     ClaimedMessage {
+        dm_recipient: None,
         signed_event: None,
         required_author: None,
         follow_up: None,
@@ -611,6 +612,7 @@ async fn unavailable_signer_retries_without_contacting_the_relay() {
 }
 
 mod caller_routing;
+mod dm_routing;
 
 mod registered_subscriptions;
 

@@ -15,6 +15,7 @@ use uuid::Uuid;
 /// A delivery row as the memory store holds it; exposed for tests only.
 #[derive(Clone, Debug)]
 pub struct StoredDelivery {
+    dm_snapshot: Option<super::DmSnapshot>,
     pub delivery: NewDelivery,
     pub state: DeliveryState,
     pub attempts: i32,
@@ -41,6 +42,7 @@ impl StoredDelivery {
 /// A message row as the memory store holds it; exposed for tests only.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StoredMessage {
+    dm_recipient: Option<nostr::PublicKey>,
     /// Prepared event retained across a retry.
     pub signed_event: Option<nostr::Event>,
     required_author: Option<nostr::PublicKey>,
@@ -355,6 +357,7 @@ impl Store for MemoryStore {
         s.deliveries.insert(
             key,
             StoredDelivery {
+                dm_snapshot: None,
                 delivery,
                 state: DeliveryState::Queued,
                 attempts: 0,
@@ -440,6 +443,7 @@ impl Store for MemoryStore {
             row.attempts += 1;
             row.next_attempt_at = Some(now + lease);
             claimed.push(ClaimedDelivery {
+                dm_snapshot: row.dm_snapshot.clone(),
                 community_host: integration.community_host,
                 source_agent,
                 integration_id: key.0,
@@ -458,6 +462,26 @@ impl Store for MemoryStore {
 
 #[async_trait]
 impl OutboxStore for MemoryStore {
+    async fn freeze_dm(
+        &self,
+        delivery: &ClaimedDelivery,
+        snapshot: &super::DmSnapshot,
+    ) -> Result<bool, StoreError> {
+        let mut state = self.0.lock().map_err(|_| StoreError::Unavailable(None))?;
+        let Some(row) = state
+            .deliveries
+            .get_mut(&(delivery.integration_id, delivery.delivery_id.clone()))
+            .filter(|r| {
+                r.state == DeliveryState::Queued
+                    && r.attempts == delivery.attempts
+                    && r.dm_snapshot.is_none()
+            })
+        else {
+            return Ok(false);
+        };
+        row.dm_snapshot = Some(snapshot.clone());
+        Ok(true)
+    }
     async fn complete_fanout(
         &self,
         integration_id: Uuid,
@@ -474,7 +498,8 @@ impl OutboxStore for MemoryStore {
         else {
             return Ok(FanoutCommit::Lost);
         };
-        let (messages, required_author) = match outcome {
+        row.dm_snapshot = None;
+        let (messages, required_author, dm_recipient) = match outcome {
             FanoutOutcome::Failed(error) => {
                 row.state = DeliveryState::Failed;
                 row.completed_at = Some(now);
@@ -482,8 +507,12 @@ impl OutboxStore for MemoryStore {
                 row.last_error = Some(storable(&error));
                 return Ok(FanoutCommit::Settled);
             }
-            FanoutOutcome::Fanned { messages } => (messages, None),
-            FanoutOutcome::Directed { message, author } => (vec![message], Some(author)),
+            FanoutOutcome::Fanned { messages } => (messages, None, None),
+            FanoutOutcome::Directed {
+                message,
+                author,
+                recipient,
+            } => (vec![message], Some(author), recipient),
         };
         row.state = DeliveryState::Accepted;
         row.completed_at = Some(now);
@@ -508,6 +537,7 @@ impl OutboxStore for MemoryStore {
                 group.last_position
             });
             let stored = StoredMessage {
+                dm_recipient,
                 signed_event: None,
                 required_author,
                 group,
@@ -587,6 +617,7 @@ impl OutboxStore for MemoryStore {
             row.next_attempt_at = Some(now + lease);
             let signed_at = *row.signed_at.get_or_insert(now);
             claimed.push(ClaimedMessage {
+                dm_recipient: row.dm_recipient,
                 signed_event: row.signed_event.clone(),
                 required_author: row.required_author.or(source_agent),
                 follow_up,

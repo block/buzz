@@ -1,8 +1,8 @@
 # buzz-webhook-gateway
 
 Receives webhooks from GitHub, PagerDuty, and internal services,
-verifies them, and delivers a message to the channel selected by the payload
-or to each channel whose subscription matches.
+verifies them, and delivers a message to the channel selected by the payload or
+by a subscription, or to the DM between the source agent and a person named in the payload.
 
 ```text
 provider ──POST /v1/webhooks/{integration}──▶ intake: Host check, HMAC, dedupe
@@ -22,9 +22,8 @@ one second.
 
 On the owner API, `PUT /v1/integrations/{id}` replaces the complete set of CEL
 expressions. Send a new `operation_id`, a higher `revision`, and the desired
-`channel_expr`, `message_expr`, `message_data_expr`, and `group_key_expr`.
-Omitting an expression or sending `null` clears it. Caller-selected delivery
-requires `channel_expr`. Other settings, including `provider`, `community_host`,
+`channel_expr`, `recipient_pubkey_expr`, `message_expr`, `message_data_expr`, and `group_key_expr`.
+Omitting an expression or sending `null` clears it. Caller-selected channels require `channel_expr`. Caller-selected DMs require `recipient_pubkey_expr`. Other settings, including `provider`, `community_host`,
 `delivery_mode`, and `group_key_action`, are rejected in this request.
 
 ## Configure an individually owned integration
@@ -122,6 +121,37 @@ For custody-backed relays behind an encrypted private transport, set
 that endpoint and keeps the public community URL for the Host header,
 identity assertion and NIP-42 proof. The private transport must encrypt
 and authenticate the connection between workloads.
+
+## Deliver directly to one person
+
+Register the integration with the following routing and rendering fields, along with
+the usual owner proof, source agent, provider and secret.
+
+```json
+{
+  "delivery_mode": "caller_selects_dm",
+  "recipient_pubkey_expr": "payload.user_id",
+  "message_expr": "payload.message"
+}
+```
+
+The producer signs a webhook such as
+`{"event_id":"build-42","user_id":"<recipient's 64-character hex public key>","message":"Build #42 passed."}`.
+Select a recipient field controlled by the producer. The gateway freezes the rendered
+message and recipient, opens or reuses the agent’s DM with that person, then posts to
+the relay-assigned channel ID. Missing or invalid keys, the agent's own key and
+ineligible recipients fail the delivery. The recipient must have an active user
+record and relay membership in this community. An archived identity or owned agent
+is ineligible. A new participant in the conversation prevents a queued post or edit.
+
+Before enabling registrations, deploy gateway migration `20261209235536_dm_delivery`, upgrade every relay
+writer in the community to support `buzz-dm-recipient`, and update any remote
+custodian. Set `BUZZ_WEBHOOK_DM_COMMUNITIES` on the gateway to a JSON array of
+enabled community hosts, for example `["community.example.org"]`. It defaults to
+an empty array. Remove the host and drain old gateway instances before rolling a
+relay writer back. Paused sends use the gateway's existing retry budget.
+The `webhook_gateway_dm_open_total` counter reports `opened`, `retry`, and
+`failed` outcomes.
 
 ## Run it locally
 
@@ -261,7 +291,7 @@ delivery. Each matching channel receives the integration's message. The default
 message is `<provider>: <type>`.
 
 An integration also stores `delivery_mode` (`channel_subscriptions`, the
-default, or `caller_selects_channel`, which requires `channel_expr`),
+default, `caller_selects_channel`, or `caller_selects_dm`),
 `message_data_expr`, `group_key_expr` and `group_key_action`. The group action
 controls what happens when another delivery has the same key in the same channel.
 
@@ -284,7 +314,7 @@ this mode. A missing value, non-string, malformed UUID or nil UUID fails the
 delivery and records the error in its timeline. The relay checks posting
 permission when the gateway submits the message.
 
-Caller-selected routing requires a source-agent registration. In both routing modes,
+Caller-selected routing requires a source-agent registration. In all delivery modes,
 a registered integration publishes with its bound agent’s key. The person who
 owns the agent authorizes registration. Their key grants no signing authority
 for channel posts. A future channel-owned agent can use the same routing and
@@ -304,8 +334,14 @@ The gateway sends JSON POST requests relative to the configured directory:
 | Path | Request | Response |
 | --- | --- | --- |
 | `sign-message` | `agent_pubkey`, `channel_id`, Unix-seconds `created_at`, and `post: {content, operation_id}` | `post: {event_id, event_json}` where `event_json` is the serialized signed event |
+| `sign-dm-open` | `agent_pubkey`, `recipient_pubkey`, `operation_id` (fresh UUID), Unix-seconds `created_at` | `{event_id,event_json}` for kind 41010 with empty content, one `p` and one `dm-recipient` naming the recipient, and `d` equal to the operation ID |
 | `relay-assertion` | `agent_pubkey`, `community_url` (canonical WebSocket origin) | `assertion` containing the agent's NIP-FI bearer token |
 | `sign-relay-auth` | `agent_pubkey`, `community_url`, `challenge` | `event_id` and `event_json` for the signed NIP-42 challenge |
+
+On a DM post, reply or edit, `sign-message` also receives a top-level
+`dm_recipient` public key. Include exactly one signed `["dm-recipient", "<hex>"]`
+tag. The gateway verifies this value and the source agent's signature before
+publication.
 
 The post carries a channel `h` tag and a `nonce` containing the operation UUID
 or its lowercase SHA-256 digest. Grouped replies also send `post.root_event_id`.

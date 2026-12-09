@@ -162,6 +162,7 @@ fn config_from_row(row: &PgRow) -> Result<IntegrationConfig, StoreError> {
             "unknown delivery mode stored for integration",
         ))?,
         expressions: IntegrationExpressions {
+            recipient_pubkey_expr: row.try_get("recipient_pubkey_expr")?,
             channel_expr: row.try_get("channel_expr")?,
             message_expr: row.try_get("message_expr")?,
             message_data_expr: row.try_get("message_data_expr")?,
@@ -248,19 +249,27 @@ impl Store for PostgresStore {
         Ok(result.rows_affected() == 1)
     }
 
-    /// Readiness: every gateway table is reachable with the runtime role.
+    /// Verify the runtime role can read every table, including the DM routing columns.
     async fn ready(&self) -> Result<(), StoreError> {
         for table in GATEWAY_TABLES {
-            sqlx::raw_sql(AssertSqlSafe(format!("SELECT 1 FROM {table} LIMIT 0")))
-                .execute(&self.pool)
-                .await?;
+            let column = match table {
+                "webhook_gateway_integrations" => "recipient_pubkey_expr",
+                "webhook_gateway_deliveries" => "dm_snapshot",
+                "webhook_gateway_messages" => "dm_recipient",
+                _ => "1",
+            };
+            sqlx::raw_sql(AssertSqlSafe(format!(
+                "SELECT {column} FROM {table} LIMIT 0"
+            )))
+            .execute(&self.pool)
+            .await?;
         }
         Ok(())
     }
 
     async fn integration(&self, id: Uuid) -> Result<Option<Integration>, StoreError> {
         sqlx::query(
-            "SELECT id, community_host, provider, delivery_mode, channel_expr, message_expr,
+            "SELECT id, community_host, provider, delivery_mode, recipient_pubkey_expr, channel_expr, message_expr,
                     message_data_expr, group_key_expr, group_key_action, revision, disabled_at, updated_at
              FROM webhook_gateway_integrations WHERE id = $1",
         )
@@ -299,7 +308,7 @@ impl Store for PostgresStore {
         limit: usize,
     ) -> Result<Vec<OwnedIntegration>, StoreError> {
         sqlx::query(
-            "SELECT i.id, i.provider, i.revision, i.delivery_mode, i.channel_expr, i.message_expr,
+            "SELECT i.id, i.provider, i.revision, i.delivery_mode, i.recipient_pubkey_expr, i.channel_expr, i.message_expr,
                     i.message_data_expr, i.group_key_expr, i.group_key_action, b.agent_pubkey
              FROM webhook_gateway_integrations i
              JOIN webhook_gateway_agent_bindings b ON b.integration_id = i.id
@@ -375,7 +384,7 @@ impl Store for PostgresStore {
         now: DateTime<Utc>,
     ) -> Result<Option<(Integration, Vec<IntegrationSecret>)>, StoreError> {
         let rows = sqlx::query(
-            "SELECT i.id, i.community_host, i.provider, i.delivery_mode, i.channel_expr,
+            "SELECT i.id, i.community_host, i.provider, i.delivery_mode, i.recipient_pubkey_expr, i.channel_expr,
                     i.message_expr, i.message_data_expr, i.group_key_expr, i.group_key_action, i.revision,
                     i.disabled_at, i.updated_at,
                     s.id AS secret_id, s.secret_ciphertext,
@@ -480,7 +489,7 @@ impl Store for PostgresStore {
 
         lock_integration(&mut tx, operation.integration_id).await?;
         let integration = sqlx::query(
-            "SELECT id, community_host, provider, delivery_mode, channel_expr, message_expr,
+            "SELECT id, community_host, provider, delivery_mode, recipient_pubkey_expr, channel_expr, message_expr,
                     message_data_expr, group_key_expr, group_key_action, revision, disabled_at, updated_at
              FROM webhook_gateway_integrations WHERE id = $1 FOR UPDATE",
         )
@@ -518,10 +527,11 @@ impl Store for PostgresStore {
         sqlx::query(
             "INSERT INTO webhook_gateway_integrations
                  (id, community_host, provider, revision, disabled_at, updated_at,
-                  delivery_mode, channel_expr, message_expr, message_data_expr, group_key_expr, group_key_action)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+                  delivery_mode, recipient_pubkey_expr, channel_expr, message_expr, message_data_expr, group_key_expr, group_key_action)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
              ON CONFLICT (id) DO UPDATE SET
                  channel_expr = EXCLUDED.channel_expr,
+                 recipient_pubkey_expr = EXCLUDED.recipient_pubkey_expr,
                  message_expr = EXCLUDED.message_expr,
                  message_data_expr = EXCLUDED.message_data_expr,
                  group_key_expr = EXCLUDED.group_key_expr,
@@ -536,6 +546,7 @@ impl Store for PostgresStore {
         .bind(next.disabled_at)
         .bind(next.updated_at)
         .bind(next.config.delivery_mode.as_str())
+        .bind(&next.config.expressions.recipient_pubkey_expr)
         .bind(&next.config.expressions.channel_expr)
         .bind(&next.config.expressions.message_expr)
         .bind(&next.config.expressions.message_data_expr)
@@ -735,10 +746,10 @@ impl Store for PostgresStore {
                  WHERE d.integration_id = due.integration_id
                    AND d.delivery_id = due.delivery_id
                  RETURNING d.integration_id, d.delivery_id, d.event_type, d.body,
-                           d.received_at, d.attempts
+                           d.received_at, d.attempts, d.dm_snapshot
              )
-             SELECT c.integration_id, c.delivery_id, c.event_type, c.body, c.received_at,
-                    c.attempts, i.community_host, i.provider, i.delivery_mode, i.channel_expr, i.message_expr,
+             SELECT c.integration_id, c.delivery_id, c.event_type, c.body, c.dm_snapshot, c.received_at,
+                    c.attempts, i.community_host, i.provider, i.delivery_mode, i.recipient_pubkey_expr, i.channel_expr, i.message_expr,
                     i.message_data_expr, i.group_key_expr, i.group_key_action, b.agent_pubkey
              FROM claimed c
              JOIN webhook_gateway_integrations i ON i.id = c.integration_id
@@ -752,7 +763,9 @@ impl Store for PostgresStore {
         .into_iter()
         .map(|row| {
             let provider: String = row.try_get("provider")?;
+            let snapshot: Option<sqlx::types::Json<_>> = row.try_get("dm_snapshot")?;
             Ok(ClaimedDelivery {
+                dm_snapshot: snapshot.map(|json| json.0),
                 community_host: row.try_get("community_host")?,
                 source_agent: public_key_column(&row, "agent_pubkey")?,
                 config: config_from_row(&row)?,

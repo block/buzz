@@ -118,6 +118,39 @@ impl RemoteSigner {
         serde_json::from_str(&body).map_err(|_| invalid_response())
     }
 
+    pub(crate) async fn sign_dm_open(
+        &self,
+        author: PublicKey,
+        recipient: PublicKey,
+        nonce: &str,
+        created_at: nostr::Timestamp,
+    ) -> Result<Event, SignerError> {
+        let request = json!({
+            "agent_pubkey": author,
+            "recipient_pubkey": recipient,
+            "operation_id": nonce,
+            "created_at": created_at.as_secs(),
+        });
+        let signed: Signed = self.call("sign-dm-open", request).await?;
+        let event = signed.verify(author)?;
+        if event.kind.as_u16() != buzz_core::kind::KIND_DM_OPEN as u16
+            || event.created_at != created_at
+            || !event.content.is_empty()
+            || !one_tag(&event, "p", &recipient.to_hex())
+            || !one_tag(&event, "d", nonce)
+            || buzz_core::dm_recipient::recipient(&event) != Ok(Some(recipient))
+            || event.tags.iter().any(|t| {
+                !matches!(
+                    t.as_slice()[0].as_str(),
+                    "p" | "d" | "auth" | buzz_core::dm_recipient::DM_RECIPIENT
+                )
+            })
+        {
+            return Err(invalid_response());
+        }
+        Ok(event)
+    }
+
     pub(crate) async fn sign_message(
         &self,
         author: PublicKey,
@@ -156,12 +189,15 @@ impl RemoteSigner {
         if let Some((key, tags)) = &reference {
             payload[key] = json!(tags[1]);
         }
-        let request = json!({
+        let mut request = json!({
             "agent_pubkey": author,
             "channel_id": message.channel_id,
             "created_at": message.signed_at.timestamp(),
             (field): payload
         });
+        if let Some(recipient) = message.dm_recipient {
+            request["dm_recipient"] = json!(recipient);
+        }
         let response: Response = self.call("sign-message", request).await?;
         let signed = match (field, response.post, response.edit) {
             ("post", Some(post), None) => post,
@@ -194,6 +230,7 @@ impl RemoteSigner {
             || event.created_at.as_secs() != message.signed_at.timestamp() as u64
             || event.content != message.content
             || !one_tag(&event, "h", &channel)
+            || buzz_core::dm_recipient::recipient(&event) != Ok(message.dm_recipient)
             || !nonce_matches
             || !reference_matches
             || !data_matches
@@ -201,7 +238,11 @@ impl RemoteSigner {
             || event.tags.iter().any(|t| {
                 !matches!(
                     t.as_slice()[0].as_str(),
-                    "h" | "nonce" | "e" | "auth" | MESSAGE_DATA_TAG
+                    "h" | "nonce"
+                        | "e"
+                        | "auth"
+                        | MESSAGE_DATA_TAG
+                        | buzz_core::dm_recipient::DM_RECIPIENT
                 )
             })
         {

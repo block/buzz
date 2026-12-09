@@ -24,6 +24,7 @@ mod postgres_tests {
         verify_schema(&pool).await;
         let store: Arc<dyn Store> = Arc::new(PostgresStore::new(pool));
         exercise(store.clone()).await;
+        super::super::dm_routing::exercise(store.clone()).await;
         super::super::registered_subscriptions::exercise(store).await;
     }
 }
@@ -72,6 +73,7 @@ async fn exercise(store: Arc<dyn Store>) {
     let subscriptions =
         Arc::new(crate::channel_subscriptions::fixtures::TestSubscriptions::default());
     let fanout = Fanout {
+        dm_opener: None,
         store: store.clone(),
         subscriptions: subscriptions.clone(),
         concurrency: 10,

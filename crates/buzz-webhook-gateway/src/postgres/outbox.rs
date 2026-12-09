@@ -11,6 +11,24 @@ use uuid::Uuid;
 
 #[async_trait]
 impl OutboxStore for PostgresStore {
+    async fn freeze_dm(
+        &self,
+        delivery: &crate::store::ClaimedDelivery,
+        snapshot: &crate::store::DmSnapshot,
+    ) -> Result<bool, StoreError> {
+        let result = sqlx::query(
+            "UPDATE webhook_gateway_deliveries SET dm_snapshot = $4
+             WHERE integration_id = $1 AND delivery_id = $2 AND state = 'queued'
+               AND attempts = $3 AND dm_snapshot IS NULL",
+        )
+        .bind(delivery.integration_id)
+        .bind(&delivery.delivery_id)
+        .bind(delivery.attempts)
+        .bind(sqlx::types::Json(snapshot))
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() == 1)
+    }
     async fn complete_fanout(
         &self,
         integration_id: Uuid,
@@ -20,24 +38,32 @@ impl OutboxStore for PostgresStore {
         now: DateTime<Utc>,
     ) -> Result<FanoutCommit, StoreError> {
         let mut tx = self.pool.begin().await?;
-        let (state, error, messages, author) = match outcome {
-            FanoutOutcome::Fanned { messages } => (DeliveryState::Accepted, None, messages, None),
-            FanoutOutcome::Directed { message, author } => (
+        let (state, error, messages, author, recipient) = match outcome {
+            FanoutOutcome::Fanned { messages } => {
+                (DeliveryState::Accepted, None, messages, None, None)
+            }
+            FanoutOutcome::Directed {
+                message,
+                author,
+                recipient,
+            } => (
                 DeliveryState::Accepted,
                 None,
                 vec![message],
                 Some(author.to_hex()),
+                recipient.map(|pk| pk.to_hex()),
             ),
             FanoutOutcome::Failed(error) => (
                 DeliveryState::Failed,
                 Some(storable(&error)),
                 Vec::new(),
                 None,
+                None,
             ),
         };
         let received_at: Option<DateTime<Utc>> = sqlx::query_scalar(
             "UPDATE webhook_gateway_deliveries
-             SET state = $3, completed_at = $4, next_attempt_at = NULL, last_error = $5,
+             SET dm_snapshot = NULL, state = $3, completed_at = $4, next_attempt_at = NULL, last_error = $5,
                  body = CASE WHEN $3 = 'accepted' THEN ''::bytea ELSE body END
              WHERE integration_id = $1 AND delivery_id = $2
                AND state = 'queued' AND attempts = $6
@@ -80,8 +106,8 @@ impl OutboxStore for PostgresStore {
                 "INSERT INTO webhook_gateway_messages
                      (integration_id, delivery_id, subscription_id, channel_id, content, state,
                       next_attempt_at, last_error, received_at, completed_at, group_id, group_position, group_key_action, source_agent,
-                      message_data)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+                      message_data, dm_recipient)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
                  ON CONFLICT (integration_id, delivery_id, subscription_id) DO NOTHING",
             )
             .bind(integration_id)
@@ -99,6 +125,7 @@ impl OutboxStore for PostgresStore {
             .bind(group.map(|group| group.action))
             .bind(&author)
             .bind(message.data.as_deref().filter(|_| queued))
+            .bind(&recipient)
             .execute(&mut *tx)
             .await?;
         }
@@ -139,7 +166,7 @@ impl OutboxStore for PostgresStore {
                    AND m.subscription_id = due.subscription_id
                  RETURNING m.integration_id, m.delivery_id, m.subscription_id, m.channel_id,
                            m.content, m.message_data, m.received_at, m.attempts, m.signed_at,
-                           m.event_id, m.group_key_action, m.source_agent, m.signed_event,
+                           m.event_id, m.group_key_action, m.source_agent, m.signed_event, m.dm_recipient,
                            due.root_event_id
              )
              SELECT c.*, i.community_host, COALESCE(c.source_agent, b.agent_pubkey) AS required_author
@@ -163,6 +190,7 @@ impl OutboxStore for PostgresStore {
                 None => None,
             };
             Ok(ClaimedMessage {
+                dm_recipient: super::public_key_column(&row, "dm_recipient")?,
                 required_author: super::public_key_column(&row, "required_author")?,
                 follow_up,
                 signed_event: row.try_get::<Option<sqlx::types::Json<nostr::Event>>, _>("signed_event")?.map(|j| j.0),
@@ -329,6 +357,7 @@ mod postgres_tests {
             delivery_mode: DeliveryMode::CallerSelectsChannel,
             expressions: IntegrationExpressions {
                 channel_expr: Some("payload.channel_id".to_owned()),
+                recipient_pubkey_expr: None,
                 message_expr: Some("payload.title".to_owned()),
                 message_data_expr: Some("{\"status\": payload.action}".to_owned()),
                 group_key_expr: Some("string(payload.number)".to_owned()),
@@ -397,6 +426,7 @@ mod postgres_tests {
             store.insert_delivery(delivery).await.unwrap();
         }
         let fanout = Fanout {
+            dm_opener: None,
             store: store.clone(),
             subscriptions: subscriptions.clone(),
             concurrency: 64,

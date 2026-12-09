@@ -65,6 +65,7 @@ pub(crate) async fn exercise_grouped_delivery(store: Arc<dyn Store>) {
 
     let subscriptions = Arc::new(subscriptions);
     let fanout = Fanout {
+        dm_opener: None,
         store: store.clone(),
         subscriptions: subscriptions.clone(),
         concurrency: 32,

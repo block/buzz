@@ -61,6 +61,7 @@ pub enum FanoutOutcome {
     Fanned { messages: Vec<NewMessage> },
     /// One destination selected by the integration, independent of subscriptions.
     Directed {
+        recipient: Option<nostr::PublicKey>,
         message: NewMessage,
         author: nostr::PublicKey,
     },
@@ -90,6 +91,8 @@ pub struct MessageKey {
 /// `attempts` already counts this attempt and fences its settlement.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClaimedMessage {
+    /// Enforced one-to-one DM audience when this is a recipient-directed message.
+    pub dm_recipient: Option<nostr::PublicKey>,
     /// A managed registration must publish as its bound agent in either routing mode.
     pub required_author: Option<nostr::PublicKey>,
     /// Set once the message's group has an accepted first message.
@@ -114,6 +117,12 @@ pub struct ClaimedMessage {
 /// Durable delivery settlement and the per-channel message outbox.
 #[async_trait]
 pub trait OutboxStore: Send + Sync {
+    /// Save the resolved recipient and content under the active delivery claim before DM open.
+    async fn freeze_dm(
+        &self,
+        delivery: &super::ClaimedDelivery,
+        snapshot: &super::DmSnapshot,
+    ) -> Result<bool, StoreError>;
     /// Store the messages and settle the delivery atomically if the worker still owns its claim.
     async fn complete_fanout(
         &self,

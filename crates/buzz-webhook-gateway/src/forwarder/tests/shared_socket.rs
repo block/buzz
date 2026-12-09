@@ -13,6 +13,8 @@ async fn custody(keys: &Keys, admissions: usize) -> (RemoteSigner, tokio::task::
     let base = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
     let calls = Arc::new(AtomicUsize::new(0));
     let api = Router::new()
+        .route("/sign-message", post(sign))
+        .route("/sign-dm-open", post(sign_dm_open))
         .route(
             "/sign-relay-auth",
             post(move |state, request| {
@@ -333,6 +335,97 @@ async fn publishes_beyond_the_receipt_limit_wait_for_a_slot() {
             assert_eq!(result.unwrap(), SubmitResult::Accepted);
         }
         peer.await.unwrap();
+    })
+    .await
+    .unwrap();
+    server.abort();
+}
+
+async fn sign_dm_open(State(c): State<Custodian>, Json(request): Json<Value>) -> Json<Value> {
+    let pk = request["recipient_pubkey"].as_str().unwrap();
+    assert_eq!(request["agent_pubkey"], c.keys.public_key().to_hex());
+    let event = EventBuilder::new(Kind::Custom(41010), "")
+        .tags([
+            Tag::parse(["p", pk]).unwrap(),
+            Tag::parse(["dm-recipient", pk]).unwrap(),
+            Tag::identifier(request["operation_id"].as_str().unwrap()),
+        ])
+        .custom_created_at(Timestamp::from_secs(
+            request["created_at"].as_u64().unwrap(),
+        ))
+        .sign_with_keys(&c.keys)
+        .unwrap();
+    Json(response(event))
+}
+
+#[tokio::test]
+async fn custody_opens_then_posts_to_the_returned_dm_on_the_admitted_socket() {
+    use crate::relay_client::dm::RelayDmOpener;
+    let keys = Keys::generate();
+    let author = keys.public_key();
+    let recipient = Keys::generate().public_key();
+    let relay = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let scheme = RelayScheme::HttpOnPort(relay.local_addr().unwrap().port().try_into().unwrap());
+    let (remote, server) = custody(&keys, 1).await;
+    let channel = Uuid::new_v4();
+    let peer = async {
+        let mut ws = admit(&relay).await;
+        for kind in [41010, 9] {
+            let frame = read(&mut ws).await;
+            assert_eq!(frame[0], "EVENT");
+            let event: Event = serde_json::from_value(frame[1].clone()).unwrap();
+            event.verify().unwrap();
+            assert_eq!(event.pubkey, author);
+            assert_eq!(event.kind.as_u16(), kind);
+            assert_eq!(
+                buzz_core::dm_recipient::recipient(&event),
+                Ok(Some(recipient))
+            );
+            let message = if kind == 41010 {
+                format!(
+                    "response:{}",
+                    json!({"channel_id":channel,"created":true,"dm_recipient":recipient})
+                )
+            } else {
+                assert!(event
+                    .tags
+                    .iter()
+                    .any(|t| t.as_slice() == ["h", &channel.to_string()]));
+                String::new()
+            };
+            ws.send(Message::text(
+                json!(["OK", event.id, true, message]).to_string(),
+            ))
+            .await
+            .unwrap();
+        }
+    };
+    let gateway = async {
+        let client = Arc::new(
+            NetworkRelayClient::new()
+                .unwrap()
+                .with_dm_communities(["localhost".to_owned()].into()),
+        );
+        let signer = Arc::new(GatewayKeySigner::configured(None, Some(remote.clone())));
+        let router = RelayDmOpener {
+            client: client.clone(),
+            signer: signer.clone(),
+            scheme,
+        };
+        let opened = router.open("localhost", author, recipient).await.unwrap();
+        let mut message = claimed(1, Uuid::new_v4());
+        message.channel_id = opened;
+        message.dm_recipient = Some(recipient);
+        let event = remote.sign_message(author, &message).await.unwrap();
+        let identity = signer.identity(Some(author)).await.unwrap();
+        let url = crate::forwarder::relay_url(scheme, "localhost", "events").unwrap();
+        assert_eq!(
+            client.submit(&url, &event, &identity).await,
+            SubmitResult::Accepted
+        );
+    };
+    timeout(Duration::from_secs(5), async {
+        tokio::join!(peer, gateway);
     })
     .await
     .unwrap();

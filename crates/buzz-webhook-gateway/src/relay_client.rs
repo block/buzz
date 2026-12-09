@@ -17,6 +17,7 @@
 //!
 //! Every answer the relay can give maps onto one of three outcomes the
 //! forwarder acts on: accept the message, fail it for good, or retry later.
+pub mod dm;
 use crate::{config::RelayScheme, signer::Identity};
 use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -81,6 +82,7 @@ const SUBMIT_TIMEOUT: Duration = Duration::from_secs(10);
 /// [`RelayClient`] over HTTP with NIP-98 request signing for the local key,
 /// and over an admitted WebSocket for an agent in custody.
 pub struct NetworkRelayClient {
+    dm_communities: std::collections::HashSet<String>,
     client: reqwest::Client,
     auth_scheme: Option<RelayScheme>,
 }
@@ -100,12 +102,19 @@ impl NetworkRelayClient {
         Ok(Self {
             client,
             auth_scheme: None,
+            dm_communities: Default::default(),
         })
     }
 
     /// Override the scheme used for signed relay addresses.
     pub fn with_auth_scheme(mut self, scheme: Option<RelayScheme>) -> Self {
         self.auth_scheme = scheme;
+        self
+    }
+
+    /// Enable DM commands and guarded posts only for fully upgraded communities.
+    pub fn with_dm_communities(mut self, hosts: std::collections::HashSet<String>) -> Self {
+        self.dm_communities = hosts;
         self
     }
 
@@ -208,6 +217,16 @@ fn classify_ok(accepted: bool, message: String) -> SubmitResult {
 #[async_trait]
 impl RelayClient for NetworkRelayClient {
     async fn submit(&self, url: &Url, event: &Event, author: &Identity) -> SubmitResult {
+        if event
+            .tags
+            .iter()
+            .any(|t| t.as_slice()[0] == buzz_core::dm_recipient::DM_RECIPIENT)
+            && !url
+                .host_str()
+                .is_some_and(|host| self.dm_communities.contains(host))
+        {
+            return SubmitResult::Retry("DM delivery paused for community".into());
+        }
         match author {
             Identity::Local(signer) => {
                 let body = event.as_json().into_bytes();
