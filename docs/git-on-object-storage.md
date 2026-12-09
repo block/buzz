@@ -1170,23 +1170,24 @@ a refused command or a replay moves no row. A reservation with an existing
 pointer and no committed manifest is initialized from that pointer. An
 announcement still awaiting its first pointer can complete or roll back.
 Once governed, a first load with no committed manifest accepts only the
-announcement seed. Any other pointer returns 409 on reads and writes.
-The sweep and the commit are two steps, and a
-legacy relay can't be fenced between them, so a legacy push while an enable
-is in flight is outside the rollout rules (it strands the repository as
-before): legacy writers must be quiescent for the whole enable. Every chain
-`HOPS` is `CHAIN_HOPS`, 32, in `fixed`, which no chain within the bounds
-reaches; `fixedNearBound` and the bound's fault modules set it to 2. A land
-that would leave the cache more than `HOPS` behind advances it first; the
-model takes that advance and the row swap as one step. The read is modeled as `committed_for_read`:
-it adopts or serves the row, and never seeds or refuses. The push's load is
-one action that can refuse, so a load-then-abandon allows more refusals than
-the code and `noStrand` is conservative. The announcement seeds once: a
-re-announce after a lost seed is not modeled. Adoption and seeding move the
-row in the load, not under the land's lease, and `noWriteAfterFreeze` counts
-only object-store writes, so a row write after the freeze is unchecked. A
-legacy relay knows nothing of deletion, and its writes after the freeze are
-assumed away. The model has no action that turns governance off.
+announcement seed. Any other pointer returns 409 on reads and writes. The
+sweep and the commit are two steps, and a legacy relay can't be fenced
+between them, so a legacy push while an enable is in flight is outside the
+rollout rules (it strands the repository as before): legacy writers must be
+quiescent for the whole enable. `HOPS` is `CHAIN_HOPS`, 32, in `fixed`,
+which no chain within the bounds reaches; `fixedNearBound` and the bound's
+fault modules set it to 2. A land that would leave the cache more than
+`HOPS` behind advances it first; the model takes that advance and the row
+swap as one step. The read is modeled as `committed_for_read`: it adopts or
+serves the row, never seeds, and refuses only a governed repository's first
+pointer that is not the announcement seed. The push's load is one action
+that can refuse, so a load-then-abandon allows more refusals than the code
+and `noStrand` is conservative. The announcement seeds once: a re-announce
+after a lost seed is not modeled. Adoption and seeding move the row in the
+load, not under the land's lease, and `noWriteAfterFreeze` counts only
+object-store writes, so a row write after the freeze is unchecked. A legacy
+relay knows nothing of deletion, and its writes after the freeze are assumed
+away. The model has no action that turns governance off.
 
 ### Evidence about the implementation
 

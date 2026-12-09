@@ -211,19 +211,20 @@ module gitcache {
   // otherwise, and never refuses or seeds the row. It writes nothing.
   action read = {
     val adopt = row != NONE and cache != row and adoptable(row, cache)
+    // With no row the read serves the cache, unless governed (FIX_SEED_GOVERNED):
+    // then it serves only the announcement seed and answers 409 to any other.
+    val refuse = FIX_SEED_GOVERNED and governed and row == NONE and cache != NONE and not(isSeed(cache))
     all {
       row' = if (adopt) cache else row,
-      // With no row the read serves the cache, unless governed (FIX_SEED_GOVERNED):
-      // then only the seed, which is no state.
       lateServed' = (lateServed or
-        (if (row == NONE and FIX_SEED_GOVERNED and governed) false
-         else hasLate(manifests, if (row == NONE or adopt) cache else row))),
+        (not(refuse) and hasLate(manifests, if (row == NONE or adopt) cache else row))),
+      refused' = (refused or refuse),
       forked' = (forked or (adopt and not(within(manifests, cache, row, ALL_HOPS)))),
       governedAdopt' = (governedAdopt or (adopt and governed)),
       cache' = cache, cacheVer' = cacheVer, manifests' = manifests,
       nextId' = nextId, seeded' = seeded, governed' = governed, frozen' = frozen,
       leases' = leases, push' = push, legacyLeft' = legacyLeft,
-      outOfBand' = outOfBand, refused' = refused, frozenWrite' = frozenWrite,
+      outOfBand' = outOfBand, frozenWrite' = frozenWrite,
       clobbered' = clobbered,
       enabling' = enabling, racedPush' = racedPush, governedNoRow' = governedNoRow,
     }
