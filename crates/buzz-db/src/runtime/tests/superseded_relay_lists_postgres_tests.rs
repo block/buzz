@@ -421,7 +421,20 @@ async fn hold_deletion_lock(
 
 /// Starts the script and waits until its batch waits for the deletion lock.
 async fn start_script_behind_lock(pool: &PgPool, db_url: &str, app: &str) -> std::process::Child {
-    let child = script(db_url, &[&hex::encode(RELAY)])
+    start_script_behind_lock_with(pool, db_url, app, &[]).await
+}
+
+/// As `start_script_behind_lock`, with options before the relay pubkey.
+async fn start_script_behind_lock_with(
+    pool: &PgPool,
+    db_url: &str,
+    app: &str,
+    options: &[&str],
+) -> std::process::Child {
+    let relay_hex = hex::encode(RELAY);
+    let mut args = options.to_vec();
+    args.push(&relay_hex);
+    let child = script(db_url, &args)
         .env("PGAPPNAME", app)
         .env("LOCK_TIMEOUT", "30s")
         .stdout(std::process::Stdio::piped())
@@ -698,7 +711,15 @@ async fn max_batches_stops_after_the_limit() {
 
     let run = script(
         &db_url,
-        &["--batch-size", "1", "--max-batches", "2", &relay_hex],
+        &[
+            "--batch-size",
+            "1",
+            "--target-ms",
+            "0",
+            "--max-batches",
+            "2",
+            &relay_hex,
+        ],
     )
     .output()
     .unwrap();
@@ -726,5 +747,142 @@ async fn max_batches_stops_after_the_limit() {
         "{}",
         String::from_utf8_lossy(&again.stderr)
     );
+    assert_eq!(seed.ids(&pool).await, vec![head]);
+}
+
+/// Returns the event counts of the "batch N in community C: deleted E events"
+/// lines, in order.
+fn batch_events(stderr: &str) -> Vec<usize> {
+    stderr
+        .lines()
+        .filter(|line| line.starts_with("batch ") && line.contains(": deleted "))
+        .map(|line| {
+            let rest = &line[line.find(": deleted ").unwrap() + ": deleted ".len()..];
+            rest[..rest.find(' ').unwrap()].parse().unwrap()
+        })
+        .collect()
+}
+
+/// A full batch that takes less than --target-ms grows the next one, by at
+/// most half.
+///
+/// Mutation: keep the batch size fixed → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_fast_full_batch_grows_the_next() {
+    let (pool, scratch) = ScratchDb::migrated(&admin_url().await, "relay_lists_grow").await;
+    let db_url = database_url(scratch.name()).await;
+    let mut seed = Seed::new(&pool).await;
+    let (_, head) = seed_list(&pool, &mut seed, &[0; 20]).await;
+
+    let run = script(
+        &db_url,
+        &[
+            "--batch-size",
+            "2",
+            "--target-ms",
+            "60000",
+            &hex::encode(RELAY),
+        ],
+    )
+    .output()
+    .unwrap();
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(run.status.success(), "{stderr}");
+    // 2, then half as many again each time (3, 4, 6), then the 5 left.
+    assert_eq!(batch_events(&stderr), vec![2, 3, 4, 6, 5], "{stderr}");
+    assert_eq!(seed.ids(&pool).await, vec![head]);
+}
+
+/// A batch that takes longer than --target-ms shrinks the next one. Here the
+/// first batch waits for the deletion lock, and the wait counts.
+///
+/// Mutation: never shrink the batch → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_slow_batch_shrinks_the_next() {
+    let (pool, scratch) = ScratchDb::migrated(&admin_url().await, "relay_lists_shrink").await;
+    let db_url = database_url(scratch.name()).await;
+    let mut seed = Seed::new(&pool).await;
+    let (_, head) = seed_list(&pool, &mut seed, &[0; 20]).await;
+
+    let executor = hold_deletion_lock(&pool, seed.community).await;
+    let child = start_script_behind_lock_with(
+        &pool,
+        &db_url,
+        "relay-lists-shrink",
+        &["--batch-size", "10", "--target-ms", "100"],
+    )
+    .await;
+    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+    executor.commit().await.unwrap();
+
+    let output = finish(child).await;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    // The first batch took over 600 ms against a 100 ms target, so the next
+    // holds a tenth of it: one event.
+    let events = batch_events(&stderr);
+    assert_eq!(&events[..2], &[10, 1], "{stderr}");
+    assert!(stderr.contains("batch size now up to 1 events"), "{stderr}");
+    assert_eq!(seed.ids(&pool).await, vec![head]);
+}
+
+/// One psql session runs every batch: the script starts psql three times
+/// (the plan, the session, the plan again), however many batches it runs.
+///
+/// Mutation: start psql for each batch → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn one_psql_session_runs_every_batch() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (pool, scratch) = ScratchDb::migrated(&admin_url().await, "relay_lists_session").await;
+    let db_url = database_url(scratch.name()).await;
+    let mut seed = Seed::new(&pool).await;
+    let (_, head) = seed_list(&pool, &mut seed, &[0; 6]).await;
+
+    // A psql on PATH that counts its starts, then runs the real one.
+    let mut which = std::process::Command::new("sh");
+    which.args(["-c", "command -v psql"]);
+    let real = String::from_utf8(with_pg_bin(&mut which).output().unwrap().stdout).unwrap();
+    let dir = std::env::temp_dir().join(format!("relay-lists-psql-{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let calls = dir.join("calls");
+    let shim = dir.join("psql");
+    std::fs::write(
+        &shim,
+        format!(
+            "#!/bin/sh\necho start >> '{}'\nexec '{}' \"$@\"\n",
+            calls.display(),
+            real.trim()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut run = script(
+        &db_url,
+        &["--batch-size", "1", "--target-ms", "0", &hex::encode(RELAY)],
+    );
+    let path = run
+        .get_envs()
+        .find(|(key, _)| *key == "PATH")
+        .and_then(|(_, value)| value)
+        .map(|value| value.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    run.env("PATH", format!("{}:{path}", dir.display()));
+    let output = run.output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let starts = std::fs::read_to_string(&calls).unwrap_or_default();
+    std::fs::remove_dir_all(&dir).unwrap();
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(stdout.contains("ran 6 batches"), "{stdout}");
+    assert_eq!(starts.lines().count(), 3, "psql starts: {starts}");
     assert_eq!(seed.ids(&pool).await, vec![head]);
 }
