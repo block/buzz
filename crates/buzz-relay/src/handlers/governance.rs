@@ -27,6 +27,7 @@ async fn link_nip_oa_owner(
         extract_nip_oa_owner, link_agent_owner, OwnerLink, OWNER_MISMATCH,
     };
     let owner = extract_nip_oa_owner(
+        state.config.group_agent_attester.as_ref(),
         event.pubkey.as_bytes(),
         super::auth::extract_auth_tag_json(event).as_deref(),
         Some(event.created_at.as_secs()),

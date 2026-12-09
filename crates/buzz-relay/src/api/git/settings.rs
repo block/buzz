@@ -343,8 +343,14 @@ async fn authenticate(
     let owner = caller
         .check(membership, relay_members::MembershipRefusal::auth_result)
         .map_err(IntoResponse::into_response)?;
-    let owner = owner
-        .or_else(|| relay_members::extract_nip_oa_owner(pubkey.as_bytes(), tag, signed_created_at));
+    let owner = owner.or_else(|| {
+        relay_members::extract_nip_oa_owner(
+            state.config.group_agent_attester.as_ref(),
+            pubkey.as_bytes(),
+            tag,
+            signed_created_at,
+        )
+    });
     #[cfg(test)]
     crate::nip_fi_test_hooks::before_http_ban_recheck(tenant.community()).await;
     let ban =

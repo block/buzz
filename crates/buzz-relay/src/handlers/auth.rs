@@ -95,6 +95,7 @@ pub(crate) async fn community_ban_verdict(
     // whether the agent is a member itself or admitted through that owner.
     let owner = token_owner.or_else(|| {
         crate::api::relay_members::extract_nip_oa_owner(
+            state.config.group_agent_attester.as_ref(),
             pubkey.as_bytes(),
             auth_tag_json,
             signed_auth_created_at,
@@ -321,21 +322,13 @@ pub(crate) async fn final_admission_denial(
     signed_auth_created_at: Option<u64>,
     assertion: Option<&buzz_auth::VerifiedAssertion>,
 ) -> Option<AdmissionDenial> {
-    if let Err(class) = crate::group_agent_admission::authorize(
-        state,
-        std::future::ready(Ok(community)),
+    let credentials = crate::group_agent_admission::Credentials {
         pubkey,
         assertion,
-    )
-    .await
-    {
-        return Some(AdmissionDenial {
-            metric: "group_agent_admission",
-            reason: crate::group_agent_admission::REFUSAL,
-            outcome: AuthOutcome::NotRelayMember,
-            class,
-            owner_reason: None,
-        });
+        oa_tag: auth_tag_json.zip(signed_auth_created_at),
+    };
+    if let Some(denial) = group_agent_denial(state, community, credentials).await {
+        return Some(denial);
     }
     let token_owner = assertion.and_then(buzz_auth::VerifiedAssertion::owner);
     let ban = community_ban_verdict(
@@ -380,6 +373,28 @@ pub(crate) async fn final_admission_denial(
             })
         }
     }
+}
+
+/// The refusal when group-agent admission rejects the socket's credentials.
+async fn group_agent_denial(
+    state: &AppState,
+    community: buzz_core::CommunityId,
+    credentials: crate::group_agent_admission::Credentials<'_>,
+) -> Option<AdmissionDenial> {
+    let class = crate::group_agent_admission::authorize(
+        state,
+        std::future::ready(Ok(community)),
+        credentials,
+    )
+    .await
+    .err()?;
+    Some(AdmissionDenial {
+        metric: "group_agent_admission",
+        reason: crate::group_agent_admission::REFUSAL,
+        outcome: AuthOutcome::NotRelayMember,
+        class,
+        owner_reason: None,
+    })
 }
 
 /// Owner to record on an admitted socket: the proven NIP-OA owner, else the
@@ -840,6 +855,7 @@ pub async fn handle_auth(event: nostr::Event, conn: Arc<ConnectionState>, state:
             // agent only through that record. Refused attempts returned above.
             let nip_oa_owner = nip_oa_owner.or(token_owner).or_else(|| {
                 crate::api::relay_members::extract_nip_oa_owner(
+                    state.config.group_agent_attester.as_ref(),
                     pubkey.as_bytes(),
                     auth_tag_json.as_deref(),
                     Some(signed_auth_created_at),

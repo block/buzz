@@ -998,6 +998,7 @@ async fn run_active_audio_connection(
                 crate::api::relay_members::MembershipDecision::ViaOwner(owner) => Some(owner),
                 _ => token_owner.or_else(|| {
                     crate::api::relay_members::extract_nip_oa_owner(
+                        state.config.group_agent_attester.as_ref(),
                         pubkey.as_bytes(),
                         auth_tag_json.as_deref(),
                         Some(signed_auth_created_at),

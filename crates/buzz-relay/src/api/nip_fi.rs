@@ -3298,13 +3298,13 @@ pub(crate) mod route_integration_tests {
             &state,
             &crate::nip_fi_core::test_support::host_headers(),
             &crate::access::AccessSlot::default(),
-            || Ok(crate::nip_fi_http::Nip98Proof::new(key, 7u8)),
+            || Ok(crate::nip_fi_http::Nip98Proof::new(key, ([7; 32], None))),
         )
         .await
         .expect("Off mode admits on NIP-98 success regardless of deny entries");
         assert_eq!(admitted.proven_pubkey(), &key);
         assert!(admitted.assertion().is_none());
-        assert_eq!(*admitted.extra(), 7);
+        assert_eq!(admitted.extra().0, [7; 32]);
 
         let legacy = || {
             Response::builder()

@@ -248,6 +248,7 @@ impl GitAuth {
         };
         let owner = token_owner.or_else(|| {
             crate::api::relay_members::extract_nip_oa_owner(
+                state.config.group_agent_attester.as_ref(),
                 pubkey.as_bytes(),
                 auth_tag,
                 Some(signed_auth_created_at),

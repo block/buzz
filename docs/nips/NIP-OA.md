@@ -148,6 +148,14 @@ Refusals carry an `error` code:
 Once a key is bound, the relay refuses to record a personal owner for it with `agent_key_group_bound`.
 A bound key is an agent, so a group roster refuses it in any role, the group that owns it included.
 
+### Attestation
+
+A relay MAY name an attester: one key that signs the `auth` tag of every group-owned agent.
+A bound key then presents an `auth` tag from that key whenever it authenticates, and the relay refuses it without one.
+The attester's tag attests only.
+The relay never records the attester as any key's owner, so its bans, removal and consent do not reach the agent.
+The binding decides who owns and uses the key.
+
 ### Receipt
 
 The relay signs a kind `39011` receipt, replaceable by `d`.

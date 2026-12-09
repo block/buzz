@@ -28,12 +28,19 @@ use crate::state::AppState;
 const SUBJECT: &str = "spiffe://staging.example.org/release-helper";
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
+static ATTESTER: std::sync::LazyLock<Keys> = std::sync::LazyLock::new(Keys::generate);
+
+fn oa_tag(signer: &Keys, agent: &Keys) -> String {
+    buzz_sdk::nip_oa::compute_auth_tag(signer, &agent.public_key(), "").unwrap()
+}
+
 fn relay(base: &Arc<AppState>, enabled: bool, token_class: TokenClass) -> Arc<AppState> {
     let mut state = (**base).clone();
     let config = Arc::make_mut(&mut state.config);
     config.agent_binding_protection = true;
     config.agent_bindings = enabled;
     config.group_agent_admission = enabled;
+    config.group_agent_attester = Some(ATTESTER.public_key());
     config.require_relay_membership = false;
     config.nip_fi.mode = NipFiMode::Enforce;
     config.nip_fi.max_connection_lifetime_secs = 3600;
@@ -81,6 +88,7 @@ struct SignedRelay<'a> {
     tenant: &'a TenantContext,
     key: &'a Keys,
     token: &'a str,
+    oa_tag: Option<String>,
 }
 
 impl<'a> SignedRelay<'a> {
@@ -95,7 +103,12 @@ impl<'a> SignedRelay<'a> {
             tenant,
             key,
             token,
+            oa_tag: Some(oa_tag(&ATTESTER, key)),
         }
+    }
+
+    fn with_oa_tag(&self, oa_tag: Option<String>) -> Self {
+        Self { oa_tag, ..*self }
     }
 
     async fn post(&self, path: &str, body: Value) -> (StatusCode, Value) {
@@ -112,6 +125,10 @@ impl<'a> SignedRelay<'a> {
             )
             .header("content-type", "application/json")
             .header("nostr-federated-identity", format!("Bearer {}", self.token));
+        let request = match &self.oa_tag {
+            Some(tag) => request.header("x-auth-tag", tag),
+            None => request,
+        };
         let reply = crate::router::build_router(self.state.clone())
             .oneshot(request.body(Body::from(body)).unwrap())
             .await
@@ -140,6 +157,44 @@ impl<'a> SignedRelay<'a> {
             "{status} {response}"
         );
     }
+
+    async fn socket(&self) -> (Socket, Value) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = crate::router::build_router(self.state.clone())
+            .into_make_service_with_connect_info::<SocketAddr>();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut request = format!("ws://{address}/").into_client_request().unwrap();
+        request
+            .headers_mut()
+            .insert("host", self.tenant.host().parse().unwrap());
+        request.headers_mut().insert(
+            "nostr-federated-identity",
+            format!("Bearer {}", self.token).parse().unwrap(),
+        );
+        let (mut socket, _) = timeout(Duration::from_secs(5), connect_async(request))
+            .await
+            .unwrap()
+            .unwrap();
+        let challenge = frame(&mut socket).await;
+        assert_eq!(challenge[0], "AUTH");
+        let relay =
+            super::bridge::nip42_expected_relay_url(&self.state.config.relay_url, self.tenant);
+        let tags = self
+            .oa_tag
+            .iter()
+            .map(|tag| Tag::parse(serde_json::from_str::<Vec<String>>(tag).unwrap()).unwrap());
+        let proof = EventBuilder::auth(challenge[1].as_str().unwrap(), relay.parse().unwrap())
+            .tags(tags)
+            .sign_with_keys(self.key)
+            .unwrap();
+        socket
+            .send(Message::Text(json!(["AUTH", proof]).to_string().into()))
+            .await
+            .unwrap();
+        let answer = frame(&mut socket).await;
+        (socket, answer)
+    }
 }
 
 async fn bind(bindings: &Bindings, owner: &Keys, agent: &Keys) {
@@ -147,43 +202,6 @@ async fn bind(bindings: &Bindings, owner: &Keys, agent: &Keys) {
         .submit(agent, &bindings.request(owner, agent, 0))
         .await;
     assert_eq!(result.0, StatusCode::CREATED, "{result:?}");
-}
-
-async fn socket(
-    state: &Arc<AppState>,
-    tenant: &TenantContext,
-    key: &Keys,
-    assertion: &str,
-) -> (Socket, Value) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let app = crate::router::build_router(state.clone())
-        .into_make_service_with_connect_info::<SocketAddr>();
-    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let mut request = format!("ws://{address}/").into_client_request().unwrap();
-    request
-        .headers_mut()
-        .insert("host", tenant.host().parse().unwrap());
-    request.headers_mut().insert(
-        "nostr-federated-identity",
-        format!("Bearer {assertion}").parse().unwrap(),
-    );
-    let (mut socket, _) = timeout(Duration::from_secs(5), connect_async(request))
-        .await
-        .unwrap()
-        .unwrap();
-    let challenge = frame(&mut socket).await;
-    assert_eq!(challenge[0], "AUTH");
-    let relay = super::bridge::nip42_expected_relay_url(&state.config.relay_url, tenant);
-    let proof = EventBuilder::auth(challenge[1].as_str().unwrap(), relay.parse().unwrap())
-        .sign_with_keys(key)
-        .unwrap();
-    socket
-        .send(Message::Text(json!(["AUTH", proof]).to_string().into()))
-        .await
-        .unwrap();
-    let answer = frame(&mut socket).await;
-    (socket, answer)
 }
 
 async fn frame(socket: &mut Socket) -> Value {
@@ -282,6 +300,40 @@ async fn workload_admission_uses_the_current_binding_in_the_request_community() 
 
 #[tokio::test]
 #[ignore = "requires Postgres"]
+async fn a_group_agent_needs_the_attester_tag_and_gains_no_owner() {
+    let (owner, agent) = (Keys::generate(), Keys::generate());
+    let bindings = Bindings::new(&owner, &[], true).await;
+    bind(&bindings, &owner, &agent).await;
+    let tenant = &bindings.tenant;
+    let state = relay(&bindings.state, true, workload_class());
+    let token = workload(&agent, SUBJECT);
+    let client = SignedRelay::new(&state, tenant, &agent, &token);
+
+    for tag in [None, Some(oa_tag(&owner, &agent))] {
+        assert_eq!(
+            client.with_oa_tag(tag.clone()).query().await,
+            StatusCode::FORBIDDEN
+        );
+        let (_, denied) = client.with_oa_tag(tag).socket().await;
+        assert_eq!(denied[0], "NOTICE", "{denied}");
+    }
+
+    assert_eq!(client.query().await, StatusCode::OK);
+    let (_, admitted) = client.socket().await;
+    assert_eq!(admitted[2], true, "{admitted}");
+    let policy = state
+        .db
+        .get_agent_channel_policy(
+            buzz_db::Scope::Home(tenant.community()),
+            agent.public_key().as_bytes(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(policy.and_then(|(_, stored_owner)| stored_owner), None);
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
 async fn ordinary_http_and_websocket_admission_skip_the_binding_store_by_default() {
     let options = sqlx::postgres::PgPoolOptions::new().after_connect(|conn, _| {
         Box::pin(async move {
@@ -308,7 +360,9 @@ async fn ordinary_http_and_websocket_admission_skip_the_binding_store_by_default
         SignedRelay::new(&state, tenant, &key, &token).query().await,
         StatusCode::OK
     );
-    let (_, admitted) = socket(&state, tenant, &key, &token).await;
+    let (_, admitted) = SignedRelay::new(&state, tenant, &key, &token)
+        .socket()
+        .await;
     assert_eq!(admitted[2], true, "{admitted}");
 }
 
@@ -369,7 +423,9 @@ async fn rollback_refuses_a_previously_bound_key_on_http_and_websocket() {
             .await,
         StatusCode::FORBIDDEN
     );
-    let (_, denied) = socket(&disabled, tenant, &agent, &token).await;
+    let (_, denied) = SignedRelay::new(&disabled, tenant, &agent, &token)
+        .socket()
+        .await;
     assert_eq!(denied[0], "NOTICE", "{denied}");
 
     Arc::make_mut(&mut Arc::make_mut(&mut disabled).config)
@@ -381,7 +437,9 @@ async fn rollback_refuses_a_previously_bound_key_on_http_and_websocket() {
             .await,
         StatusCode::FORBIDDEN
     );
-    let (_, denied) = socket(&disabled, tenant, &agent, &token).await;
+    let (_, denied) = SignedRelay::new(&disabled, tenant, &agent, &token)
+        .socket()
+        .await;
     assert_eq!(denied[0], "OK", "{denied}");
     assert_eq!(denied[2], false, "{denied}");
     assert_eq!(denied[3], crate::group_agent_admission::REFUSAL, "{denied}");
@@ -396,7 +454,9 @@ async fn suspension_closes_existing_socket_and_refuses_the_same_assertion() {
     let tenant = &bindings.tenant;
     let state = relay(&bindings.state, true, workload_class());
     let token = workload(&agent, SUBJECT);
-    let (mut connected, answer) = socket(&state, tenant, &agent, &token).await;
+    let (mut connected, answer) = SignedRelay::new(&state, tenant, &agent, &token)
+        .socket()
+        .await;
     assert_eq!(answer[2], true, "{answer}");
 
     let human_relay = relay(&state, true, TokenClass::DedicatedNipFi);
@@ -421,7 +481,9 @@ async fn suspension_closes_existing_socket_and_refuses_the_same_assertion() {
             .await,
         StatusCode::FORBIDDEN
     );
-    let (_, denied) = socket(&state, tenant, &agent, &token).await;
+    let (_, denied) = SignedRelay::new(&state, tenant, &agent, &token)
+        .socket()
+        .await;
     assert_eq!(denied[0], "NOTICE", "{denied}");
 }
 
@@ -491,7 +553,7 @@ async fn the_pilot_flag_preserves_human_and_personal_agent_admission() {
                 SignedRelay::new(&state, tenant, key, token).query().await,
                 StatusCode::OK
             );
-            let (_, answer) = socket(&state, tenant, key, token).await;
+            let (_, answer) = SignedRelay::new(&state, tenant, key, token).socket().await;
             assert_eq!(answer[2], true, "{answer}");
         }
     }

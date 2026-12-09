@@ -302,38 +302,30 @@ pub mod relay_members {
             });
         }
 
-        if state.config.allow_nip_oa_auth {
-            if let Some(tag_json) = auth_tag_header {
-                let agent_pubkey = nostr::PublicKey::from_slice(pubkey_bytes)
-                    .map_err(|e| format!("invalid agent pubkey for NIP-OA check: {e}"))?;
-                let Some(auth_created_at) = signed_auth_created_at else {
-                    info!(agent = %pubkey_hex, "NIP-OA auth tag has no verified signed auth timestamp");
-                    return Ok(MembershipDecision::Denied);
-                };
-
-                match buzz_sdk::nip_oa::verify_auth_tag_for_auth_event(
-                    tag_json,
-                    &agent_pubkey,
-                    auth_created_at,
-                ) {
-                    Ok(owner_pubkey) => {
-                        let owner_hex = owner_pubkey.to_hex();
-                        let owner_is_member = read_membership(state, community, &owner_hex, writer)
-                            .await
-                            .map_err(|e| format!("relay membership check (owner) failed: {e}"))?;
-                        if owner_is_member {
-                            debug!(
-                                agent = %pubkey_hex,
-                                owner = %owner_hex,
-                                "NIP-OA membership granted via owner"
-                            );
-                            return Ok(MembershipDecision::ViaOwner(owner_pubkey));
-                        }
-                    }
-                    Err(e) => {
-                        info!(agent = %pubkey_hex, "NIP-OA auth tag invalid: {e}");
-                    }
-                }
+        let nip_oa_owner = state
+            .config
+            .allow_nip_oa_auth
+            .then(|| {
+                extract_nip_oa_owner(
+                    state.config.group_agent_attester.as_ref(),
+                    pubkey_bytes,
+                    auth_tag_header,
+                    signed_auth_created_at,
+                )
+            })
+            .flatten();
+        if let Some(owner_pubkey) = nip_oa_owner {
+            let owner_hex = owner_pubkey.to_hex();
+            let owner_is_member = read_membership(state, community, &owner_hex, writer)
+                .await
+                .map_err(|e| format!("relay membership check (owner) failed: {e}"))?;
+            if owner_is_member {
+                debug!(
+                    agent = %pubkey_hex,
+                    owner = %owner_hex,
+                    "NIP-OA membership granted via owner"
+                );
+                return Ok(MembershipDecision::ViaOwner(owner_pubkey));
             }
         }
 
@@ -461,7 +453,12 @@ pub mod relay_members {
         // the relay mode or how it was admitted: removing or banning the owner
         // reaches the agent only through that record.
         let recorded = token_owner.or(owner).or_else(|| {
-            extract_nip_oa_owner(pubkey_bytes, auth_tag_header, signed_auth_created_at)
+            extract_nip_oa_owner(
+                state.config.group_agent_attester.as_ref(),
+                pubkey_bytes,
+                auth_tag_header,
+                signed_auth_created_at,
+            )
         });
         if let Some(recorded) = recorded {
             let Ok(agent) = nostr::PublicKey::from_slice(pubkey_bytes) else {
@@ -560,8 +557,10 @@ pub mod relay_members {
     /// request, whatever the relay mode. The NIP-OA signature is
     /// cryptographically self-proving, so no feature flag is needed. Temporal
     /// conditions are evaluated against `signed_auth_created_at`. Returns
-    /// `None` if the tag, timestamp, or conditions are absent or invalid.
+    /// `None` if the tag, timestamp, or conditions are absent or invalid, or
+    /// if `attester` signed it: the group-agent attester's tags never own.
     pub fn extract_nip_oa_owner(
+        attester: Option<&nostr::PublicKey>,
         pubkey_bytes: &[u8],
         auth_tag_header: Option<&str>,
         signed_auth_created_at: Option<u64>,
@@ -574,7 +573,7 @@ pub mod relay_members {
             &agent_pubkey,
             auth_created_at,
         ) {
-            Ok(owner) => Some(owner),
+            Ok(owner) => (Some(&owner) != attester).then_some(owner),
             Err(e) => {
                 info!("extract_nip_oa_owner: invalid auth tag: {e}");
                 None
@@ -766,12 +765,20 @@ pub mod relay_members {
                 .expect("compute_auth_tag must succeed");
 
             let result = extract_nip_oa_owner(
+                None,
                 &agent_pubkey.to_bytes(),
                 Some(&tag_json),
                 Some(nostr::Timestamp::now().as_secs()),
             );
 
             assert_eq!(result, Some(owner_keys.public_key()));
+            let attested = extract_nip_oa_owner(
+                Some(&owner_keys.public_key()),
+                &agent_pubkey.to_bytes(),
+                Some(&tag_json),
+                Some(nostr::Timestamp::now().as_secs()),
+            );
+            assert_eq!(attested, None, "the attester's tag never names an owner");
         }
 
         #[test]
@@ -782,14 +789,14 @@ pub mod relay_members {
             let expired = compute_auth_tag(&owner_keys, &agent_pubkey, "created_at<200")
                 .expect("sign expired credential");
             assert_eq!(
-                extract_nip_oa_owner(&agent_pubkey.to_bytes(), Some(&expired), Some(200)),
+                extract_nip_oa_owner(None, &agent_pubkey.to_bytes(), Some(&expired), Some(200)),
                 None
             );
 
             let future = compute_auth_tag(&owner_keys, &agent_pubkey, "created_at>200")
                 .expect("sign future credential");
             assert_eq!(
-                extract_nip_oa_owner(&agent_pubkey.to_bytes(), Some(&future), Some(200)),
+                extract_nip_oa_owner(None, &agent_pubkey.to_bytes(), Some(&future), Some(200)),
                 None
             );
 
@@ -800,11 +807,11 @@ pub mod relay_members {
             )
             .expect("sign in-window credential");
             assert_eq!(
-                extract_nip_oa_owner(&agent_pubkey.to_bytes(), Some(&in_window), Some(200)),
+                extract_nip_oa_owner(None, &agent_pubkey.to_bytes(), Some(&in_window), Some(200)),
                 Some(owner_keys.public_key())
             );
             assert_eq!(
-                extract_nip_oa_owner(&agent_pubkey.to_bytes(), Some(&in_window), None),
+                extract_nip_oa_owner(None, &agent_pubkey.to_bytes(), Some(&in_window), None),
                 None,
                 "a credential without a verified signed auth timestamp must fail closed"
             );
@@ -817,6 +824,7 @@ pub mod relay_members {
             let agent_pubkey = agent_keys.public_key();
 
             let result = extract_nip_oa_owner(
+                None,
                 &agent_pubkey.to_bytes(),
                 None,
                 Some(nostr::Timestamp::now().as_secs()),
@@ -832,6 +840,7 @@ pub mod relay_members {
             let agent_pubkey = agent_keys.public_key();
 
             let result = extract_nip_oa_owner(
+                None,
                 &agent_pubkey.to_bytes(),
                 Some("not valid json"),
                 Some(nostr::Timestamp::now().as_secs()),

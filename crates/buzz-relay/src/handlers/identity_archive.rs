@@ -263,6 +263,13 @@ async fn verify_owner_consent(
     if request_owner != actor_hex {
         return Err("request auth owner must equal request signer".to_string());
     }
+    if state
+        .config
+        .group_agent_attester
+        .is_some_and(|attester| attester.to_hex() == actor_hex)
+    {
+        return Err("the group-agent attester owns no agent".to_string());
+    }
     enforce_request_auth_time_bounds(&request_auth, event.created_at.as_secs())?;
 
     let target_pubkey =

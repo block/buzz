@@ -1634,6 +1634,7 @@ async fn submit_event_authed(
                     (Some(owner.to_bytes()), None)
                 } else if let Some(tag) = auth_tag {
                     match super::relay_members::extract_nip_oa_owner(
+                        state.config.group_agent_attester.as_ref(),
                         &pubkey_bytes,
                         Some(tag),
                         signed_auth_created_at,

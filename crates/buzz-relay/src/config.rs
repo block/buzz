@@ -486,6 +486,11 @@ pub struct Config {
     /// Admit group-owned keys with a workload assertion. Default off.
     pub group_agent_admission: bool,
 
+    /// The key whose NIP-OA tag a group-owned key must present
+    /// (`BUZZ_GROUP_AGENT_ATTESTER`). Its tags attest, never own: the relay
+    /// records no owner from them. Required by `group_agent_admission`.
+    pub group_agent_attester: Option<nostr::PublicKey>,
+
     /// Database resolver bounds (`BUZZ_NIP_FI_RESOLVER_*`,
     /// `BUZZ_NIP_FI_SNAPSHOT_*`). Validated in every mode, so a bad value
     /// fails the deploy that sets it, not the later switch to shadow.
@@ -735,6 +740,29 @@ fn parse_operator_listener_delivery_urls(
         }
     }
     Ok(endpoints)
+}
+
+/// `BUZZ_GROUP_AGENT_ATTESTER`, which group-agent admission requires.
+fn parse_group_agent_attester(admission: bool) -> Result<Option<nostr::PublicKey>, ConfigError> {
+    const NAME: &str = "BUZZ_GROUP_AGENT_ATTESTER";
+    let attester = match std::env::var(NAME) {
+        Err(std::env::VarError::NotPresent) => None,
+        Err(error) => {
+            return Err(ConfigError::InvalidValue(format!(
+                "{NAME} must be valid UTF-8: {error}"
+            )))
+        }
+        Ok(value) if value.trim().is_empty() => None,
+        Ok(value) => Some(nostr::PublicKey::from_hex(value.trim()).map_err(|error| {
+            ConfigError::InvalidValue(format!("{NAME} must be a hex pubkey: {error}"))
+        })?),
+    };
+    if admission && attester.is_none() {
+        return Err(ConfigError::InvalidValue(format!(
+            "BUZZ_GROUP_AGENT_ADMISSION requires {NAME}"
+        )));
+    }
+    Ok(attester)
 }
 
 pub(crate) fn parse_bool(name: &str, default: bool) -> Result<bool, ConfigError> {
@@ -1670,6 +1698,8 @@ impl Config {
 
         let nip_fi = crate::nip_fi_config::NipFiRelayConfig::from_env()?;
         let nip_fi_provision_binding = crate::nip_fi_config::parse_provision_binding()?;
+        let group_agent_admission = parse_bool("BUZZ_GROUP_AGENT_ADMISSION", false)?;
+        let group_agent_attester = parse_group_agent_attester(group_agent_admission)?;
         let nip_fi_resolver_bounds =
             crate::nip_fi_resolver::ResolverBounds::from_env(db_pool_size)?;
         if nip_fi.source == crate::nip_fi_config::CommunitySource::Database
@@ -1768,7 +1798,8 @@ impl Config {
             nip_fi_changes: parse_bool("BUZZ_NIP_FI_CHANGES", false)?,
             agent_binding_protection: parse_bool("BUZZ_AGENT_BINDING_PROTECTION", false)?,
             agent_bindings: parse_bool("BUZZ_AGENT_BINDINGS", false)?,
-            group_agent_admission: parse_bool("BUZZ_GROUP_AGENT_ADMISSION", false)?,
+            group_agent_admission,
+            group_agent_attester,
             nip_fi_resolver_bounds,
             nip_fi,
         })
@@ -1960,6 +1991,26 @@ mod tests {
         assert!(!config.agent_bindings);
         assert!(!config.group_agent_admission);
         assert!(!config.agent_binding_protection);
+    }
+
+    #[test]
+    fn group_agent_admission_requires_an_attester() {
+        let (_fi, _cfg) = env_guards();
+        let attester = nostr::Keys::generate().public_key();
+        std::env::set_var("BUZZ_GROUP_AGENT_ADMISSION", "true");
+        std::env::remove_var("BUZZ_GROUP_AGENT_ATTESTER");
+        let missing = Config::from_env().map(|config| config.group_agent_attester);
+        std::env::set_var("BUZZ_GROUP_AGENT_ATTESTER", attester.to_hex());
+        let configured = Config::from_env().map(|config| config.group_agent_attester);
+        std::env::remove_var("BUZZ_GROUP_AGENT_ADMISSION");
+        std::env::remove_var("BUZZ_GROUP_AGENT_ATTESTER");
+
+        let missing = missing.unwrap_err().to_string();
+        assert!(
+            missing.contains("requires BUZZ_GROUP_AGENT_ATTESTER"),
+            "{missing}"
+        );
+        assert_eq!(configured.unwrap(), Some(attester));
     }
 
     #[tokio::test]

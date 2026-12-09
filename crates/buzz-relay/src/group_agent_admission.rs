@@ -9,14 +9,26 @@ use crate::state::AppState;
 
 pub(crate) const REFUSAL: &str = "restricted: group-owned agent admission refused";
 
+/// What a proven key presented to authenticate.
+#[derive(Clone, Copy)]
+pub(crate) struct Credentials<'a> {
+    pub(crate) pubkey: PublicKey,
+    pub(crate) assertion: Option<&'a VerifiedAssertion>,
+    /// The NIP-OA tag with the signed time of the proof that carried it.
+    pub(crate) oa_tag: Option<(&'a str, u64)>,
+}
+
 /// Enforce the local binding after proof of the Nostr key. Bound keys stay
-/// restricted even when the pilot is off or the relay accepts legacy proofs.
+/// restricted even when the pilot is off or the relay accepts legacy proofs,
+/// and need a NIP-OA tag from the configured attester.
 pub(crate) async fn authorize(
     state: &AppState,
     community: impl Future<Output = Result<CommunityId, DenialClass>>,
-    pubkey: PublicKey,
-    assertion: Option<&VerifiedAssertion>,
+    credentials: Credentials<'_>,
 ) -> Result<(), DenialClass> {
+    let Credentials {
+        pubkey, assertion, ..
+    } = credentials;
     let workload = assertion.filter(|assertion| assertion.is_client_subject());
     if !state.config.agent_binding_protection {
         return workload
@@ -39,7 +51,8 @@ pub(crate) async fn authorize(
     match (binding, workload) {
         (None, None) => Ok(()),
         (Some(binding), Some(assertion)) if state.config.group_agent_admission => {
-            authorize_workload(&binding, assertion, pubkey)
+            authorize_workload(&binding, assertion, pubkey)?;
+            require_attestation(state.config.group_agent_attester.as_ref(), credentials)
         }
         _ => Err(DenialClass::AuthorizationDenied),
     }
@@ -68,6 +81,23 @@ fn authorize_workload(
         return Err(DenialClass::AuthorizationDenied);
     }
     Ok(())
+}
+
+/// The attester signs a group-owned key's NIP-OA tag. The tag attests only:
+/// the binding, not the signer, owns the key.
+fn require_attestation(
+    attester: Option<&PublicKey>,
+    credentials: Credentials<'_>,
+) -> Result<(), DenialClass> {
+    let (tag, signed_at) = credentials.oa_tag.ok_or(DenialClass::AuthorizationDenied)?;
+    let signer =
+        buzz_sdk::nip_oa::verify_auth_tag_for_auth_event(tag, &credentials.pubkey, signed_at)
+            .map_err(|_| DenialClass::AuthorizationDenied)?;
+    if attester == Some(&signer) {
+        Ok(())
+    } else {
+        Err(DenialClass::AuthorizationDenied)
+    }
 }
 
 fn is_workload_spiffe_id(subject: &str) -> bool {

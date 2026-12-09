@@ -62,6 +62,7 @@ use nostr::PublicKey;
 use std::fmt;
 
 use crate::access::{AccessSlot, AuthMethod, AuthResult};
+use crate::group_agent_admission::Credentials;
 use crate::nip_fi_core::ResolvedCommunity;
 use crate::nip_fi_core::{
     asserted_key_matches, assertion_denied, evaluate_attached_assertion, http_denial, Communities,
@@ -287,6 +288,36 @@ pub(crate) struct Nip98Proof<X = ()> {
     signed: bool,
 }
 
+/// The signed `created_at` of the proof a route's extra carries, which a
+/// NIP-OA tag on the same request is judged against.
+pub(crate) trait SignedAuthTime {
+    fn signed_auth_time(&self) -> Option<u64>;
+}
+
+impl SignedAuthTime for () {
+    fn signed_auth_time(&self) -> Option<u64> {
+        None
+    }
+}
+
+impl SignedAuthTime for ([u8; 32], Option<u64>) {
+    fn signed_auth_time(&self) -> Option<u64> {
+        self.1
+    }
+}
+
+impl SignedAuthTime for (nostr::Event, u64) {
+    fn signed_auth_time(&self) -> Option<u64> {
+        Some(self.1)
+    }
+}
+
+impl SignedAuthTime for nostr::Event {
+    fn signed_auth_time(&self) -> Option<u64> {
+        Some(self.created_at.as_secs())
+    }
+}
+
 impl<X> Nip98Proof<X> {
     /// Construct a proof.  `pub(crate)` so that both bridge-internal closures
     /// and the media/git surfaces (which already hold a proven pubkey from a
@@ -499,6 +530,7 @@ pub(crate) async fn admit_nip_fi_http<'a, D, X, F>(
 ) -> Result<NipFiAdmission<X>, Response<Body>>
 where
     D: HttpDenyMap,
+    X: SignedAuthTime,
     F: FnOnce() -> Result<Nip98Proof<X>, Response<Body>>,
 {
     // Step 1 — DenyProtected mode: unconditional 503.  Checked first so no
@@ -531,7 +563,12 @@ where
             .await;
         }
         let proof = proof?;
-        authorize_group_agent(owner_state, headers, proof.pubkey, None)
+        let credentials = Credentials {
+            pubkey: proof.pubkey,
+            assertion: None,
+            oa_tag: None,
+        };
+        authorize_group_agent(owner_state, headers, credentials)
             .await
             .map_err(|class| group_agent_denial(slot, class))?;
         return Ok(NipFiAdmission {
@@ -593,7 +630,13 @@ where
             },
         )?
     };
-    authorize_group_agent(owner_state, headers, proof.pubkey, Some(&assertion))
+    let credentials = Credentials {
+        pubkey: proof.pubkey,
+        assertion: Some(&assertion),
+        oa_tag: crate::api::relay_members::extract_auth_tag_header(headers)
+            .zip(proof.extra.signed_auth_time()),
+    };
+    authorize_group_agent(owner_state, headers, credentials)
         .await
         .map_err(|class| group_agent_denial(slot, class))?;
     // The handler may have awaited (tenant lookup) since the guard resolved
@@ -634,8 +677,7 @@ where
 async fn authorize_group_agent(
     state: Option<&crate::state::AppState>,
     headers: &HeaderMap,
-    pubkey: PublicKey,
-    assertion: Option<&VerifiedAssertion>,
+    credentials: Credentials<'_>,
 ) -> Result<(), DenialClass> {
     let Some(state) = state else { return Ok(()) };
     let community = async {
@@ -651,7 +693,7 @@ async fn authorize_group_agent(
         };
         Ok(tenant.community())
     };
-    crate::group_agent_admission::authorize(state, community, pubkey, assertion).await
+    crate::group_agent_admission::authorize(state, community, credentials).await
 }
 
 fn group_agent_denial(slot: &AccessSlot, class: DenialClass) -> Response<Body> {
@@ -907,6 +949,7 @@ pub(crate) async fn admit_nip_fi_http_on_state<X, F>(
     extract_nip98: F,
 ) -> Result<NipFiAdmission<X>, Response<Body>>
 where
+    X: SignedAuthTime,
     F: FnOnce() -> Result<Nip98Proof<X>, Response<Body>>,
 {
     let mode = crate::nip_fi_policy::admission_mode(state, headers)
@@ -971,6 +1014,7 @@ mod tests {
     ) -> Result<NipFiAdmission<X>, Response<Body>>
     where
         D: HttpDenyMap,
+        X: SignedAuthTime,
         F: FnOnce() -> Result<Nip98Proof<X>, Response<Body>>,
     {
         admit_nip_fi_http(

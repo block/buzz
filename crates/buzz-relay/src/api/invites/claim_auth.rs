@@ -49,6 +49,7 @@ pub(super) async fn authenticate(
     )?;
     slot.finish(crate::access::AuthResult::Success);
     let owner = super::super::relay_members::extract_nip_oa_owner(
+        state.config.group_agent_attester.as_ref(),
         pubkey.as_bytes(),
         super::super::relay_members::extract_auth_tag_header(headers),
         signed_created_at,
