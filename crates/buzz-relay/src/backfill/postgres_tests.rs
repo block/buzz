@@ -47,7 +47,9 @@ impl buzz_db::backfill::Backfill for Counter {
         Box::pin(async move {
             let failing = self
                 .capture_failures
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |left| left.checked_sub(1))
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |left| {
+                    left.checked_sub(1)
+                })
                 .is_ok();
             if failing {
                 return Err(StepError::retryable("source not ready"));

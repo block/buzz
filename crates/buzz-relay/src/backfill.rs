@@ -242,7 +242,11 @@ impl Backfills {
 
 /// Start `definition` if it is still `pending`. Returns `false` when the
 /// start failed; the store keeps the diagnostic on the row.
-async fn start(store: &BackfillStore, limits: &ExecutionLimits, definition: &dyn AnyBackfill) -> bool {
+async fn start(
+    store: &BackfillStore,
+    limits: &ExecutionLimits,
+    definition: &dyn AnyBackfill,
+) -> bool {
     match definition.start(store, limits).await {
         Ok(control) => {
             if matches!(control, Control::Applied(_)) {

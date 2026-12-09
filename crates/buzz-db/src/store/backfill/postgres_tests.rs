@@ -875,8 +875,18 @@ async fn a_crossed_definition_is_refused_without_touching_the_row() {
     ));
     let after = row(&store, &definition).await;
     assert_eq!(
-        (after.state, after.checkpoint, after.attempts, after.generation),
-        (before.state, before.checkpoint, before.attempts, before.generation)
+        (
+            after.state,
+            after.checkpoint,
+            after.attempts,
+            after.generation
+        ),
+        (
+            before.state,
+            before.checkpoint,
+            before.attempts,
+            before.generation
+        )
     );
     assert_eq!(fixed(&pool).await, 0);
 }
@@ -1084,7 +1094,8 @@ async fn a_pause_during_validation_wins() {
         .await
         .expect("batch");
     let (entered, release) = definition.hold_next_validation();
-    let validation = store.validate_and_complete(&definition, &claim, &limits());
+    let limits = limits();
+    let validation = store.validate_and_complete(&definition, &claim, &limits);
     let interrupt = async {
         entered.await.expect("validation is waiting");
         assert!(matches!(
