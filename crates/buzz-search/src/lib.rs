@@ -182,6 +182,17 @@ impl SearchService {
         }
     }
 
+    /// Search the current relay roster for kind:0 matches.
+    pub async fn search_relay_member_profiles(
+        &self,
+        query: &SearchQuery,
+    ) -> Result<SearchResult, SearchError> {
+        backend::primary(backend::Engine::Postgres, query, async {
+            Ok(self.store.search_relay_member_profiles(query).await?)
+        })
+        .await
+    }
+
     /// [`SearchService::search`] with each hit's score parts, for tests and
     /// ranking evaluation. It asks the backend that would serve the search,
     /// Postgres while the relay shadows, and records no metrics.
@@ -211,10 +222,11 @@ impl SearchService {
         verified_by: Option<[u8; 32]>,
         page: u32,
         per_page: u32,
+        members_only: bool,
     ) -> Result<SearchResult, SearchError> {
         Ok(self
             .store
-            .search_profile_names(community, q, verified_by, page, per_page)
+            .search_profile_names(community, q, verified_by, page, per_page, members_only)
             .await?)
     }
 }

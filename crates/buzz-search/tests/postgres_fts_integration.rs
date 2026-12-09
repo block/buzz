@@ -63,7 +63,7 @@ async fn profile_names(
     per_page: u32,
 ) -> Vec<[u8; 32]> {
     SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()))
-        .search_profile_names(community, q, None, page, per_page)
+        .search_profile_names(community, q, None, page, per_page, false)
         .await
         .expect("profile name search")
         .hits
@@ -297,7 +297,7 @@ async fn people(
     per_page: u32,
 ) -> Vec<[u8; 32]> {
     SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()))
-        .search_profile_names(community, q, verified_by, page, per_page)
+        .search_profile_names(community, q, verified_by, page, per_page, false)
         .await
         .expect("profile name search")
         .hits
@@ -544,7 +544,7 @@ async fn profile_names_use_verified_name_index() {
     };
     let before = scans().await;
     let found = SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()))
-        .search_profile_names(c, "name1234", Some(relay), 1, 10)
+        .search_profile_names(c, "name1234", Some(relay), 1, 10, false)
         .await
         .expect("profile name search")
         .hits;
@@ -659,7 +659,7 @@ async fn abandoned_search_cancels_its_statement() {
     };
     abandon_under_lock(&pool, "search", || svc.search(&message_query)).await;
     abandon_under_lock(&pool, "search_profile_names", || {
-        svc.search_profile_names(c, "proj", None, 1, 10)
+        svc.search_profile_names(c, "proj", None, 1, 10, false)
     })
     .await;
     teardown(pool, &schema).await;

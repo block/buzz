@@ -50,6 +50,8 @@ pub struct EventQuery {
     pub kinds: Option<Vec<i32>>,
     /// Restrict results to events from this pubkey.
     pub pubkey: Option<Vec<u8>>,
+    /// Restrict a people directory to authors on the relay's current roster.
+    pub relay_member_authors_only: bool,
     /// Return events created at or after this time.
     pub since: Option<DateTime<Utc>>,
     /// Return events created at or before this time.
@@ -155,6 +157,7 @@ impl EventQuery {
             channel_id: None,
             kinds: None,
             pubkey: None,
+            relay_member_authors_only: false,
             since: None,
             until: None,
             limit: None,
@@ -826,12 +829,13 @@ fn build_query_events_sql(
     qb
 }
 
-// scope-lint: manual: pushes tests on the caller's events row; the artifact_heads subquery joins on community_id
+// scope-lint: manual: artifact_heads and relay_members subqueries join on the caller's events community_id
 /// AND every [`EventQuery`] predicate except the community, the `deleted_at`
 /// test, the channel scope (`push_channel_scope`), the time bounds
 /// (`push_time_bounds`) and the `#p` join, on columns qualified by
 /// `col_prefix` (`""` or `"e."`).
 fn push_event_filters(qb: &mut QueryBuilder<sqlx::Postgres>, col_prefix: &str, q: &EventQuery) {
+    push_relay_member_authors(qb, col_prefix, q);
     // Generic reads return only current artifact revisions, including delete
     // tombstones; explicit revision IDs also read earlier revisions.
     if q.ids.is_none() {
@@ -947,6 +951,20 @@ fn push_event_filters(qb: &mut QueryBuilder<sqlx::Postgres>, col_prefix: &str, q
         qb.push(")");
     }
     push_author_only_visibility(qb, col_prefix, q);
+}
+
+// scope-lint: manual: relay_members joins on the caller's events community_id
+fn push_relay_member_authors(
+    qb: &mut QueryBuilder<sqlx::Postgres>,
+    col_prefix: &str,
+    q: &EventQuery,
+) {
+    if q.relay_member_authors_only {
+        let table = col_prefix.strip_suffix('.').unwrap_or("events");
+        qb.push(format!(
+            " AND EXISTS (SELECT 1 FROM relay_members rm WHERE rm.community_id = {table}.community_id AND rm.pubkey = encode({table}.pubkey, 'hex'))"
+        ));
+    }
 }
 
 /// Kinds whose single-root `#e` history read is answered from
@@ -1705,6 +1723,7 @@ fn count_events_sql(q: &EventQuery) -> QueryBuilder<sqlx::Postgres> {
         qb.push(format!(" AND NOT ({table}.kind = 45010 AND NOT EXISTS (SELECT 1 FROM artifact_heads ah WHERE ah.community_id={table}.community_id AND ah.event_id={table}.id))"));
     }
     push_notice_visibility(&mut qb, col_prefix, q);
+    push_relay_member_authors(&mut qb, col_prefix, q);
 
     if let Some(ch) = q.channel_id {
         qb.push(format!(" AND {col_prefix}channel_id = "))

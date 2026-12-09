@@ -97,7 +97,12 @@ impl SearchStore {
     /// `community_id = $ctx` is the first predicate and is non-negotiable. There
     /// is no code path through this method that omits it.
     pub async fn search(&self, query: &SearchQuery) -> Result<SearchResult> {
-        search(&self.pool, query).await
+        search(&self.pool, query, false).await
+    }
+
+    /// Search for profiles whose authors are still in the community roster.
+    pub async fn search_relay_member_profiles(&self, query: &SearchQuery) -> Result<SearchResult> {
+        search(&self.pool, query, true).await
     }
 
     /// Find people whose current kind:0 `name` or `display_name` matches `q`,
@@ -130,8 +135,18 @@ impl SearchStore {
         verified_by: Option<[u8; 32]>,
         page: u32,
         per_page: u32,
+        members_only: bool,
     ) -> Result<SearchResult> {
-        search_profile_names(&self.pool, community, q, verified_by, page, per_page).await
+        search_profile_names(
+            &self.pool,
+            community,
+            q,
+            verified_by,
+            page,
+            per_page,
+            members_only,
+        )
+        .await
     }
 }
 
@@ -486,7 +501,11 @@ pub fn normalized_search_text(q: &str) -> Option<String> {
 
 /// Implements [`SearchStore::search`].
 #[datastore_span(name = "search", system = "postgresql", pool = "search")]
-pub(crate) async fn search(pool: &PgPool, query: &SearchQuery) -> Result<SearchResult> {
+pub(crate) async fn search(
+    pool: &PgPool,
+    query: &SearchQuery,
+    members_only: bool,
+) -> Result<SearchResult> {
     let profile_only = query.kinds.as_deref() == Some(&[0][..]);
     let Some(search_text) = normalized_search_text(&query.q) else {
         return Ok(SearchResult {
@@ -531,7 +550,7 @@ pub(crate) async fn search(pool: &PgPool, query: &SearchQuery) -> Result<SearchR
         });
     };
 
-    // scope-lint: manual: events WHERE community_id bound; artifact_heads/users join on it
+    // scope-lint: manual: events WHERE community_id bound; artifact_heads/users/relay_members join on it
     let mut qb: QueryBuilder<sqlx::Postgres> = QueryBuilder::new(
         "SELECT id, kind, pubkey, channel_id, \
          EXTRACT(EPOCH FROM created_at)::bigint AS created_at_s, \
@@ -548,6 +567,9 @@ pub(crate) async fn search(pool: &PgPool, query: &SearchQuery) -> Result<SearchR
     qb.push_bind(&tsquery);
     qb.push("::tsquery");
 
+    if members_only {
+        qb.push(" AND EXISTS (SELECT 1 FROM relay_members rm WHERE rm.community_id = events.community_id AND rm.pubkey = encode(events.pubkey, 'hex'))");
+    }
     // Search is a current-state surface; old artifact snapshots cannot match.
     qb.push(" AND (events.kind <> 45010 OR EXISTS (SELECT 1 FROM artifact_heads ah WHERE ah.community_id=events.community_id AND ah.event_id=events.id AND NOT ah.deleted))");
 
@@ -696,6 +718,7 @@ pub(crate) async fn search_profile_names(
     verified_by: Option<[u8; 32]>,
     page: u32,
     per_page: u32,
+    members_only: bool,
 ) -> Result<SearchResult> {
     let page = page.clamp(1, PAGE_MAX);
     let Some(search_text) = normalized_search_text(q) else {
@@ -706,7 +729,7 @@ pub(crate) async fn search_profile_names(
     };
     let per_page = per_page.clamp(1, PROFILE_NAMES_PER_PAGE_MAX);
     let offset = ((page - 1) as i64) * (per_page as i64);
-    // scope-lint: manual: events, nip_fi_profile_heads and subselects each bind community_id
+    // scope-lint: manual: events, nip_fi_profile_heads and relay_members each bind community_id
     let mut qb: QueryBuilder<sqlx::Postgres> = QueryBuilder::new("WITH search_query AS (SELECT ");
     push_tsquery(&mut qb, SearchMode::Prefix, &search_text, 0);
     qb.push(" AS query, ");
@@ -766,9 +789,16 @@ pub(crate) async fn search_profile_names(
     qb.push(
         // Each person ranks by their single best match, not by mixing sources.
         "), people AS (SELECT * FROM (SELECT DISTINCT ON (person) person, tier, \
-         rank, created_at FROM matches \
-         ORDER BY person, tier, rank DESC, created_at DESC) AS best \
-         ORDER BY tier, rank DESC, created_at DESC, person LIMIT ",
+         rank, created_at FROM matches",
+    );
+    if members_only {
+        qb.push(" WHERE EXISTS (SELECT 1 FROM relay_members rm WHERE rm.community_id = ")
+            .push_bind(*community.as_uuid())
+            .push(" AND rm.pubkey = encode(matches.person, 'hex'))");
+    }
+    qb.push(
+        " ORDER BY person, tier, rank DESC, created_at DESC) AS best \
+             ORDER BY tier, rank DESC, created_at DESC, person LIMIT ",
     );
     qb.push_bind(per_page as i64);
     qb.push(" OFFSET ");

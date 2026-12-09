@@ -291,8 +291,31 @@ pub(crate) async fn remove_member(
     if let Err(e) = publish_nip43_member_removed(tenant, state, target_hex).await {
         warn!(error = %e, "failed to publish NIP-43 member removed event");
     }
-    fan_out_nip43_membership_list(tenant, state, write.snapshot).await;
+    fan_out_member_removal(tenant, state, write).await;
     revoked.map(|()| RemoveResult::Removed)
+}
+
+pub(crate) async fn fan_out_member_removal(
+    tenant: &TenantContext,
+    state: &Arc<AppState>,
+    write: buzz_db::relay_members::MembershipRemoval,
+) {
+    for (channel, pubkey) in write.removed_memberships {
+        state.invalidate_membership(tenant, channel, &pubkey);
+    }
+    let relay = state.relay_keypair.public_key().to_hex();
+    for stored in write.channel_snapshots {
+        super::event::dispatch_persistent_event(
+            tenant,
+            state,
+            &stored,
+            buzz_core::kind::event_kind_u32(&stored.event),
+            &relay,
+            None,
+        )
+        .await;
+    }
+    fan_out_nip43_membership_list(tenant, state, write.snapshot).await;
 }
 
 /// Close `target_hex`'s and their agents' live sessions in this community.
@@ -1070,6 +1093,13 @@ mod postgres_tests {
         };
         let (member_socket, _g1) = bound(&member);
         let (bystander_socket, _g2) = bound(&bystander);
+        let channel = super::super::group_state_postgres_tests::make_group(
+            &state,
+            &tenant,
+            &owner,
+            &[&member, &bystander],
+        )
+        .await;
 
         let removal = EventBuilder::new(Kind::Custom(RELAY_ADMIN_REMOVE_MEMBER as u16), "")
             .tags(vec![Tag::public_key(member.public_key())])
@@ -1081,6 +1111,41 @@ mod postgres_tests {
 
         assert!(member_socket.cancellation_token().is_cancelled());
         assert!(!bystander_socket.cancellation_token().is_cancelled());
+        let tags = super::super::group_state_postgres_tests::group_state_tags(
+            &state, &tenant, channel, 39002,
+        )
+        .await;
+        let on_roster = |keys: &Keys| {
+            tags.iter()
+                .any(|tag| tag[0] == "p" && tag[1] == keys.public_key().to_hex())
+        };
+        assert!(!on_roster(&member));
+        assert!(on_roster(&bystander));
+        assert!(!state
+            .db
+            .is_member(
+                Scope::Channel(tenant.community(), channel),
+                &member.public_key().to_bytes(),
+            )
+            .await
+            .unwrap());
+        let add = EventBuilder::new(Kind::Custom(9000), "")
+            .tags([
+                Tag::parse(["h", &channel.to_string()]).unwrap(),
+                Tag::public_key(member.public_key()),
+            ])
+            .sign_with_keys(&owner)
+            .unwrap();
+        let result = crate::handlers::ingest::ingest_event(
+            &state,
+            &tenant,
+            add,
+            super::super::group_state_postgres_tests::http_auth(&owner),
+        )
+        .await;
+        assert!(
+            matches!(result, Err(crate::handlers::ingest::IngestError::Rejected(message)) if message.contains("not a relay member"))
+        );
     }
 
     /// An admin's kind 9031 removal of a member also removes the member's
