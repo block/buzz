@@ -7783,6 +7783,105 @@ mod external_infra {
         );
     }
 
+    /// A cache holding no state (the seed, or no pointer) trails every land,
+    /// so a land's delayed cache write conditioned on it can win long after
+    /// it committed. Once the row is [`CHAIN_HOPS`] deep, a write's load
+    /// advances such a cache to the row, so that write loses and the
+    /// repository stays writable. Mutation: count it as 0 behind -> the late
+    /// write wins a cache past the bound and the next push gets a 409.
+    #[tokio::test]
+    #[ignore = "requires isolated Postgres, Redis and MinIO"]
+    async fn a_late_seed_cache_write_cannot_strand_the_repository() {
+        use super::super::super::manifest::{pointer_key, Manifest};
+        use super::super::super::store::{CasOutcome, Precond};
+        let f = Fixture::new().await;
+        f.snapshot().await;
+        let key = pointer_key(
+            f.tenant.community(),
+            &f.owner.public_key().to_hex(),
+            &f.repo,
+        );
+        let stored = f
+            .state
+            .git_store
+            .put_manifest(&Manifest::seed().canonical_bytes().unwrap())
+            .await
+            .unwrap();
+        let seed = stored.strip_prefix("manifests/").unwrap();
+        let (etag, _) = f.state.git_store.get_pointer(&key).await.unwrap().unwrap();
+        let seeded = f
+            .state
+            .git_store
+            .put_pointer(&key, seed.as_bytes(), Precond::IfMatch(etag))
+            .await
+            .unwrap();
+        let CasOutcome::Won(seed) = seeded else {
+            panic!("the cache is the seed");
+        };
+        assert_eq!(
+            late_cache_write(&f, Precond::IfMatch(seed)).await,
+            (false, Ok(super::super::super::land::Verdict::Landed)),
+            "(the late seed-conditioned cache write won, the next push)"
+        );
+    }
+
+    /// As above, for a repository whose pointer was never written: each
+    /// land's cache write is create-only.
+    #[tokio::test]
+    #[ignore = "requires isolated Postgres, Redis and MinIO"]
+    async fn a_late_create_only_cache_write_cannot_strand_the_repository() {
+        use super::super::super::store::Precond;
+        let mut f = Fixture::new().await;
+        let event = announce_fresh(&mut f, nostr::Timestamp::now());
+        assert!(store_announcement(&f, &event).await.reserved);
+        assert_eq!(pointer_now(&f).await, None, "no pointer");
+        assert_eq!(
+            late_cache_write(&f, Precond::IfNoneMatchStar).await,
+            (false, Ok(super::super::super::land::Verdict::Landed)),
+            "(the late create-only cache write won, the next push)"
+        );
+    }
+
+    /// Land `CHAIN_HOPS + 2` pushes through the write load, each losing its
+    /// cache write, then let the first land's cache write arrive under
+    /// `seen`: whether it won, and the next push.
+    async fn late_cache_write(
+        f: &Fixture,
+        seen: super::super::super::store::Precond,
+    ) -> (bool, Result<super::super::super::land::Verdict, StatusCode>) {
+        use super::super::super::land::{committed_for_write, coordinate, Verdict, CHAIN_HOPS};
+        let repo = coordinate(&f.owner.public_key().to_hex(), &f.repo);
+        let mut first = None;
+        for i in 0..CHAIN_HOPS + 2 {
+            let branch = format!("lost-{i}");
+            let loaded = committed_for_write(&f.state, &f.tenant, &repo)
+                .await
+                .map_err(|r| r.status())
+                .expect("each load");
+            let (push, parent) = hydrate_with_commit(f, loaded, &branch, &branch).await;
+            let (verdict, digest) = f
+                .land_push_with(&f.owner, &push, &parent, None, false)
+                .await;
+            assert_eq!(verdict, Verdict::Landed, "{branch}");
+            first.get_or_insert(digest);
+        }
+        let key = super::super::super::manifest::pointer_key(
+            f.tenant.community(),
+            &f.owner.public_key().to_hex(),
+            &f.repo,
+        );
+        let late = f
+            .state
+            .git_store
+            .put_pointer(&key, first.unwrap().as_bytes(), seen)
+            .await
+            .unwrap();
+        (
+            matches!(late, super::super::super::store::CasOutcome::Won(_)),
+            next_push(f, "after").await,
+        )
+    }
+
     /// An advance that loses its CAS refuses the write with a retryable 503;
     /// the lost CAS writes nothing: the cache stays where the racing writer
     /// left it, within the bound, and the retry lands. Mutation: build on the
