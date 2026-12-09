@@ -168,8 +168,7 @@ when you'd want it to.
 Land steps use their own `schema_version` (**4**,
 `LAND_SCHEMA_VERSION` in `src/git_land.rs`). The signature facts cover
 each ref's gained commits (`new ^old`), including all reachable commits
-when a ref is created. The relay's per-push walk budget is 10,000 entries
-across the updated refs.
+when a ref is created. The signature walk budget is 10,000 entries per ref.
 
 - `commits_verified { push, git_ref, commits }` carries one object
   outcome for each observed commit. Each value is tagged by `type` and
@@ -206,5 +205,6 @@ incomplete coverage an approval cannot count and a ref that requires
 signed commits cannot allow. Replay computes the expected signature
 status from the walk and object facts. It follows recorded owner edges
 from each verified signer, including the signer itself and every owner
-visited, before comparing gate exclusions and judging counted approvals. Replay also checks the receipt against the raw
-verified signer labels and the computed completeness.
+visited, before comparing gate exclusions and judging counted
+approvals. Replay also checks the receipt against the raw verified
+signer labels and the computed completeness.

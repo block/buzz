@@ -352,8 +352,7 @@ fn missing_signature_fields_do_not_parse() {
     }
 }
 
-#[test]
-fn swapping_receipt_signers_between_refs_fails() {
+fn two_ref_signed_push() -> Vec<LandStep> {
     let mut trace = signed_push();
     let [mut fact, mut decision, _, mut receipt]: [LandStep; 4] = signed_push().try_into().unwrap();
     let feature = "refs/heads/feature";
@@ -406,6 +405,12 @@ fn swapping_receipt_signers_between_refs_fails() {
     trace.splice(2..2, [fact, decision]);
     trace.push(receipt);
 
+    trace
+}
+
+#[test]
+fn swapping_receipt_signers_between_refs_fails() {
+    let mut trace = two_ref_signed_push();
     let good = committed_exact("git_land_two_ref_signers.jsonl", &trace);
     check_land_trace(&good, &["commits_verified", "decide", "land", "receipt"]).unwrap();
 
@@ -428,4 +433,51 @@ fn swapping_receipt_signers_between_refs_fails() {
             detail: format!("receipt for {MAIN} records the wrong signature facts"),
         },
     );
+}
+
+#[test]
+fn incomplete_walk_is_scoped_to_its_ref() {
+    let mut trace = two_ref_signed_push();
+    let LandAction::CommitsVerified { commits, .. } = &mut trace[2].action else {
+        unreachable!()
+    };
+    commits.clear();
+    let LandAction::Decide {
+        evidence,
+        signatures:
+            SignatureDecision::Read {
+                introduced,
+                walk_complete,
+                requires_signed,
+                status,
+                signers,
+                ..
+            },
+        ..
+    } = &mut trace[3].action
+    else {
+        unreachable!()
+    };
+    introduced.clear();
+    *walk_complete = false;
+    *requires_signed = false;
+    *status = SignatureStatus::Incomplete;
+    signers.clear();
+    evidence.clear();
+
+    let LandAction::Receipt {
+        evidence,
+        signers,
+        signatures_complete,
+        ..
+    } = &mut trace[6].action
+    else {
+        unreachable!()
+    };
+    evidence.clear();
+    signers.clear();
+    *signatures_complete = false;
+
+    let trace = committed_exact("git_land_incomplete_walk_other_ref.jsonl", &trace);
+    check_land_trace(&trace, &["commits_verified", "decide", "land", "receipt"]).unwrap();
 }

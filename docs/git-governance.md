@@ -379,11 +379,15 @@ documented as unsupported:
 - Imported history and history from before the upgrade have no receipts, so
   their committers are not excluded from review
   ([Receipts](#receipts)). Reviewer checks walk the commits gained by each
-  updated ref. If these walks exceed the shared limit of 10,000 entries,
-  all prior pushers are excluded from review. Incomplete walks or unreadable
-  commit objects also withhold independent approval credit and deny when
-  signed commits are required. A newly created ref brings its whole
-  reachable history into scope, so unsigned legacy history can prevent
-  creation when the rule applies.
+  updated ref. Signature coverage has a 10,000-entry walk budget per ref.
+  An incomplete walk or unreadable object withholds independent approval
+  credit for that ref and denies when signed commits are required. A newly
+  created ref brings its whole reachable history into scope. A large
+  history can exhaust the budget even under an ordinary review rule, and
+  unsigned legacy history can prevent creation under a signed-commits rule.
+- Signed commits require an intact NIP-GS commit signature from any key.
+  Signer admission follows the repository's separate access rules.
+  Signer independence follows relay-recorded ownership and leaves
+  ownership that the relay never recorded outside that check.
 - Code-owner and reviewer-group requirements have no input yet. The adapter
   maps them to `Unknown`, which denies.
