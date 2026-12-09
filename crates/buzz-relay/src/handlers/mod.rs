@@ -35,6 +35,11 @@ mod edit_metadata_postgres_tests;
 /// EVENT handler — WS dispatcher → ingest pipeline → fan-out.
 pub mod event;
 #[cfg(test)]
+mod git_grant_postgres_tests;
+mod governance;
+#[cfg(test)]
+mod governance_postgres_tests;
+#[cfg(test)]
 mod group_gates_postgres_tests;
 #[cfg(test)]
 pub(crate) mod group_state_postgres_tests;
@@ -60,6 +65,8 @@ pub mod moderation_commands;
 pub mod moderation_notices;
 /// Multi-node fan-out: Redis events to local subscribers, with lossless lag handling.
 pub mod multinode_fanout;
+#[cfg(test)]
+mod nip34_visibility_postgres_tests;
 #[cfg(test)]
 mod observer_postgres_tests;
 mod pins;

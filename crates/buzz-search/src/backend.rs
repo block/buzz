@@ -617,6 +617,7 @@ mod tests {
             (Some(vec![0]), false),
             (Some(vec![45010]), false),
             (Some(vec![9, 0]), false),
+            (Some(vec![9, buzz_core::kind::KIND_GIT_ISSUE as i32]), false),
             (Some(vec![]), false),
             (None, false),
         ] {

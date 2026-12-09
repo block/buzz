@@ -263,7 +263,7 @@ async fn hydration_lookup_locks_only_the_requested_partitions() {
         for (hits, expected_locks, expected_rows) in &cases {
             let keys = validate(hits).unwrap();
             let mut tx = sqlx::Connection::begin(&mut *conn).await.unwrap();
-            let found = lookup_on(&mut tx, community, &keys).await.unwrap();
+            let found = lookup_on(&mut tx, community, &keys, None).await.unwrap();
             assert_eq!(found.len(), *expected_rows, "round {round}");
             let locked = locked_event_partitions(&mut tx).await;
             tx.rollback().await.unwrap();
