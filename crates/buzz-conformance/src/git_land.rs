@@ -265,9 +265,10 @@ pub enum LandAction {
         outcome: ReadOutcome,
     },
     /// A committed write set the repository's ceiling on delegated
-    /// authority. A floor or labels write bumps no repository's
-    /// `authority_version`, so versions cannot show a stale ceiling; this
-    /// step does. Recorded by whoever made the write, after it committed.
+    /// authority. A repository's labels write bumps its `authority_version`,
+    /// but a floor write bumps no repository's, so versions alone cannot
+    /// show a stale ceiling; this step does. Recorded by whoever made the
+    /// write, after it committed.
     CapSet {
         /// Opaque repository label.
         repo: OpaqueId,

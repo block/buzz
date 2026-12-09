@@ -212,7 +212,7 @@ pub(super) async fn land(
                     &authority.facts,
                     authority.facts.git_admitted(authority.open),
                     authority.grant,
-                    authority.ceiling.clone().map(super::authority::grant_role),
+                    authority.ceiling.map(super::authority::grant_role),
                 ),
             );
             if !denials.is_empty() {

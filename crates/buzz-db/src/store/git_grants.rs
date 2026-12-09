@@ -185,7 +185,7 @@ pub(crate) async fn live_on(
 
 /// The highest level among `grants`.
 pub fn highest(grants: &[Grant]) -> Option<GrantAction> {
-    grants.iter().map(|g| g.level.clone()).max()
+    grants.iter().map(|g| g.level).max()
 }
 
 /// When authority that needs `level` lapses: the latest expiry among the

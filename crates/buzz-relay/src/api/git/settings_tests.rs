@@ -3066,7 +3066,7 @@ mod external_infra {
         let reader = f.member.public_key().to_bytes();
         let read = || {
             decide(
-                &f.state.db,
+                &f.state,
                 community,
                 &repo,
                 &reader,
@@ -3085,7 +3085,7 @@ mod external_infra {
                 let mut digest = picked.clone();
                 for _ in 0..3 {
                     match decide(
-                        &f.state.db,
+                        &f.state,
                         community,
                         &repo,
                         &reader,

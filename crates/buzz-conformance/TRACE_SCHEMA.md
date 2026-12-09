@@ -230,9 +230,11 @@ member unless `admin_push`; everything else needs admin.
 - **CoverageBreach:** an `impl_bug`, a decision with no receipt, a
   required action kind that never appeared, or an empty trace.
 
-A cap write bumps no repository's `authority_version`
-(`buzz-db/src/store/governance.rs`, authority fences), so `read_version`
-cannot show a stale ceiling; `cap_set` is the witness that can.
+A floor write, which sets the `max_grant` ceilings, bumps no repository's
+`authority_version`; a repository's labels write does
+(`fence_authority_write` in `buzz-db/src/store/governance.rs`). So
+`read_version` cannot show a ceiling made stale by a floor write;
+`cap_set` is the witness that can, for either kind of write.
 
 Fixtures: `tests/fixtures/git_land_*.jsonl`, built in
 `tests/git_land_fixtures.rs` and compared byte for byte
