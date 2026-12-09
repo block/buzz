@@ -284,6 +284,7 @@ impl RelayInfo {
         }
 
         let mut supported_extensions = vec![
+            "buzz-dm-recipient".to_string(),
             "nip-er".to_string(),
             "nip-ar".to_string(),
             // NIP-CL: identity tags, labels and system channels.

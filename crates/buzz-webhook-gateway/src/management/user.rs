@@ -107,6 +107,7 @@ struct CreateIntegration {
     delivery_mode: DeliveryMode,
     message_expr: String,
     channel_expr: Option<String>,
+    recipient_pubkey_expr: Option<String>,
     message_data_expr: Option<String>,
     group_key_expr: Option<String>,
     #[serde(default)]
@@ -387,6 +388,11 @@ async fn create(
         Ok(request) => request,
         Err(err) => return err.into_response(),
     };
+    if request.delivery_mode == DeliveryMode::CallerSelectsDm
+        && !state.dm_communities.contains(user.community)
+    {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "dm_delivery_paused");
+    }
     if request.revision != 1
         || (request.group_key_action.is_some() && request.group_key_expr.is_none())
     {
@@ -400,6 +406,7 @@ async fn create(
         delivery_mode: request.delivery_mode,
         expressions: IntegrationExpressions {
             channel_expr: request.channel_expr,
+            recipient_pubkey_expr: request.recipient_pubkey_expr,
             message_expr: Some(request.message_expr),
             message_data_expr: request.message_data_expr,
             group_key_expr: request.group_key_expr,

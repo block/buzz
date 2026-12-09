@@ -52,6 +52,13 @@ fn builder(message: &ClaimedMessage) -> EventBuilder {
             TagKind::custom(MESSAGE_TAG),
             [message_tag(message)],
         ));
+    let event = match message.dm_recipient {
+        Some(recipient) => event.tag(Tag::custom(
+            TagKind::custom(buzz_core::dm_recipient::DM_RECIPIENT),
+            [recipient.to_hex()],
+        )),
+        None => event,
+    };
     let event = match &message.data {
         Some(data) => event.tag(Tag::custom(
             TagKind::custom(MESSAGE_DATA_TAG),

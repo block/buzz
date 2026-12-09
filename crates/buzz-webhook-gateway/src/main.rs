@@ -98,17 +98,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ChannelSubscriptions::new(c.relay_scheme, Arc::clone(&signer))
             .with_auth_scheme(c.relay_auth_scheme),
     );
+    let client = Arc::new(
+        NetworkRelayClient::new()?
+            .with_auth_scheme(c.relay_auth_scheme)
+            .with_dm_communities(c.dm_communities.clone()),
+    );
     let fanout = Fanout::new(
         Arc::clone(&store) as Arc<dyn Store>,
         subscriptions,
         c.forward_concurrency,
         retry_max_age,
-    );
+    )
+    .with_dm_opener(Arc::new(
+        buzz_webhook_gateway::relay_client::dm::RelayDmOpener {
+            client: client.clone(),
+            signer: signer.clone(),
+            scheme: c.relay_scheme,
+        },
+    ));
     let fanout = tokio::spawn(fanout.run());
     let forwarder = tokio::spawn(
         Forwarder {
             store: Arc::clone(&store) as Arc<dyn Store>,
-            client: Arc::new(NetworkRelayClient::new()?.with_auth_scheme(c.relay_auth_scheme)),
+            client,
             signer: Arc::clone(&signer),
             scheme: c.relay_scheme,
             concurrency: c.forward_concurrency,
@@ -128,6 +140,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ))
     };
     let state = AppState {
+        dm_communities: Arc::new(c.dm_communities),
         store,
         user_management,
         secrets,
