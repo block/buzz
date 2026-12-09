@@ -1143,26 +1143,24 @@ can miss them, and 200,000 finds both. The enable adopts first: after the
 command is authorized it sweeps the repository through `adopted`, refuses
 the command if that check fails, and then commits governance. The model
 takes "after the command is authorized" as a precondition of `sweep` and
-doesn't prove that ordering; in the code at 9ee6294a0, `newly_governed` runs
-the command's own `admit` first and selects only repositories nothing
-governs yet, and
-`r9_a_refused_or_replayed_enable_touches_no_repository` checks that a
-refused command or a replay moves no row. A repository with no row is left
+doesn't prove that ordering; in the code, `newly_governed` runs the
+command's own `admit` first and selects only repositories nothing governs
+yet, and `r9_a_refused_or_replayed_enable_touches_no_repository` checks that
+a refused command or a replay moves no row. A repository with no row is left
 for its first load to seed. The sweep and the commit are two steps, and a
 legacy relay can't be fenced between them, so a legacy push while an enable
 is in flight is outside the rollout rules (it strands the repository as
 before): legacy writers must be quiescent for the whole enable. Every chain
 within the bounds is shorter than `CHAIN_HOPS`, so the model doesn't check
-that a longer chain is refused. The read is modeled as `committed_for_read`
-at af113b968: it adopts or serves the row, and never seeds or refuses. The
-push's load is one action that can refuse, so a load-then-abandon allows
-more refusals than the code and `noStrand` is
-conservative. The announcement seeds once: a re-announce after a lost seed
-is not modeled. Adoption and seeding move the row in the load, not under the
-land's lease, and `noWriteAfterFreeze` counts only object-store writes, so a
-row write after the freeze is unchecked. A legacy relay knows nothing of
-deletion, and its writes after the freeze are assumed away. The model has
-no action that turns governance off.
+that a longer chain is refused. The read is modeled as `committed_for_read`:
+it adopts or serves the row, and never seeds or refuses. The push's load is
+one action that can refuse, so a load-then-abandon allows more refusals than
+the code and `noStrand` is conservative. The announcement seeds once: a
+re-announce after a lost seed is not modeled. Adoption and seeding move the
+row in the load, not under the land's lease, and `noWriteAfterFreeze` counts
+only object-store writes, so a row write after the freeze is unchecked. A
+legacy relay knows nothing of deletion, and its writes after the freeze are
+assumed away. The model has no action that turns governance off.
 
 ### Evidence about the implementation
 
