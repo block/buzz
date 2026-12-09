@@ -476,13 +476,17 @@ async fn a_validation_behind_an_operator_one_is_deferred_while_other_work_runs()
 
     let cancel = CancellationToken::new();
     let worker = tokio::spawn(backfills.run(cancel.child_token()));
-    tokio::time::timeout(Duration::from_secs(30), async {
+    let completed = tokio::time::timeout(Duration::from_secs(30), async {
         while state(&store, "other").await != Some(BackfillState::Completed) {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     })
-    .await
-    .expect("other work completes while held waits");
+    .await;
+    assert!(
+        completed.is_ok(),
+        "other work completes while held waits: {:?}",
+        store.list().await
+    );
     // Each claim advances the generation. A worker that reclaimed the busy
     // row at once would claim it many times a second.
     let id = BackfillId::new("held").expect("valid id");
