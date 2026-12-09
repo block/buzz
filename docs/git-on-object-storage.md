@@ -1144,6 +1144,7 @@ serving leases to drain, then freezes the inventory.
 | `pastBoundOnly` | lost cache writes may leave the cache past `HOPS` | violates `noStrand` |
 | `unseededEnableOnly` | the enable leaves a row with no manifest to its first load | violates `noStrand` |
 | `seedGovernedOnly` | a governed load seeds an empty row from any cache | violates `noLateServe` |
+| `unleasedAdvanceOnly` | the load's advance of a cache at the bound writes with no lease | violates `noWriteAfterFreeze` |
 | `fixedNearBound` | nothing, with `HOPS` = 2 | satisfies `safety` |
 | `current` | the code before lane A | violates `safety` |
 
@@ -1155,9 +1156,11 @@ quint run docs/spec/GitCache.qnt --main fixed --invariant safety \
 Each fault module violates the invariant named in the table; `adoptForkOnly`
 also violates `noStrand`, since a fork it adopts strands the next load.
 `sweepStaleOnly` is reachable but harmless: a sweep that runs after
-governance went on still adopts through `adopted`, whose own
-ungoverned check under `fence_community_shared` refuses it. Removing that
-check too makes the sweep's adoption violate `governedMovesOnlyByLand`.
+governance went on still adopts through `adopted`, whose own ungoverned
+check under `fence_community_shared` refuses it, and pins a row only through
+`git_repo_bootstrap_manifest`, whose own governed check refuses any pointer
+but the seed. Removing the first check too makes the sweep's adoption
+violate `governedMovesOnlyByLand`; removing the second, `noLateServe`.
 `oneHopAdoptOnly` and `sweepSwallowsOnly` need deep traces: 20,000 samples
 can miss them, and 200,000 finds both. The enable adopts first: after the
 command is authorized it sweeps the repository through `adopted`, refuses
@@ -1176,9 +1179,10 @@ between them, so a legacy push while an enable is in flight is outside the
 rollout rules (it strands the repository as before): legacy writers must be
 quiescent for the whole enable. `HOPS` is `CHAIN_HOPS`, 32, in `fixed`,
 which no chain within the bounds reaches; `fixedNearBound` and the bound's
-fault modules set it to 2. A land that would leave the cache more than
-`HOPS` behind advances it first; the model takes that advance and the row
-swap as one step. The read is modeled as `committed_for_read`: it adopts or
+fault modules set it to 2. A write's load that finds the cache exactly
+`HOPS` behind the row advances it under a serving lease of its own, or
+answers 503 and changes nothing; `unleasedAdvanceOnly` shows that write
+needs the lease. The read is modeled as `committed_for_read`: it adopts or
 serves the row, never seeds, and refuses only a governed repository's first
 pointer that is not the announcement seed. The push's load is one action
 that can refuse, so a load-then-abandon allows more refusals than the code
