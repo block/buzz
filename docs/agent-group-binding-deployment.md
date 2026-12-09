@@ -12,6 +12,12 @@ no owner, which still admits a bound key. Do not turn bindings on in
 production until a release whose admission paths all enforce the binding
 serves everywhere.
 
+Keep the flag off for rollout until `POST /agent-bindings` also lets a shared
+agent bind only to a group its operator provisioned. Today it accepts any live
+group in which the caller is an owner, admin or member, and any community
+member can create a group. Restricting group creation alone is not enough,
+because groups that already exist would still be eligible.
+
 ## Why the order matters
 
 The binding is enforced by every writer that reads the table:
