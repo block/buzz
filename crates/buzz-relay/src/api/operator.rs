@@ -4,10 +4,12 @@
 //! request signing and replay protection, but they do not run through event
 //! ingest, relay membership, channel scoping, storage, or fan-out.
 
+mod backfills;
 mod community_policy;
 mod invites;
 mod members;
 mod membership_policy;
+pub use backfills::{control_backfill, read_backfills};
 pub use community_policy::{community_nip_fi_policy_status, set_community_nip_fi_policy};
 pub use invites::mint_community_invite;
 pub use members::{list_community_members, write_community_member};
@@ -206,6 +208,10 @@ pub(crate) struct AuthorizedOperator(nostr::PublicKey);
 impl AuthorizedOperator {
     pub(crate) fn to_hex(&self) -> String {
         self.0.to_hex()
+    }
+
+    pub(crate) fn to_bytes(&self) -> [u8; 32] {
+        self.0.to_bytes()
     }
 }
 
@@ -1274,6 +1280,7 @@ pub async fn no_store_policy_response(
 #[cfg(test)]
 mod postgres_tests {
     use buzz_db::Scope;
+    mod backfill_postgres_tests;
     mod creation_policy_postgres_tests;
     mod initial_policy_postgres_tests;
     mod invite_postgres_tests;

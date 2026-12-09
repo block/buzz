@@ -380,9 +380,9 @@ The API MUST return exactly one of these typed outcomes:
 |---|---|
 | `success` | Validation ran and the postcondition held. |
 | `failure` | Validation ran and rejected the state, with a bounded diagnostic. |
-| `current-state` | Validation did not run or has no result yet; the response includes the lifecycle and reason without implying success or failure. |
+| `current_state` | Validation did not run or has no result yet; the response includes the lifecycle and reason without implying success or failure. |
 
-A `pending` row MUST return `current-state` without running validation. Any
+A `pending` row MUST return `current_state` without running validation. Any
 other row MAY be validated. When the row is `validating` and
 completion preconditions hold, the request MAY drive the same generation-fenced
 completion transition used by the lifecycle. In every other state, validation
@@ -394,8 +394,8 @@ leaving immutable completion and progress unchanged.
 
 Only one validation invocation per stable ID MAY run at a time. Duplicate
 delivery of one logical request MUST return its original bounded outcome or a
-correlated `current-state` result. Concurrent requests MUST join the active
-invocation or return `current-state`. After a lost response, retrying the same
+correlated `current_state` result. Concurrent requests MUST join the active
+invocation or return `current_state`. After a lost response, retrying the same
 request MUST recover the outcome. The client MUST retry or refresh; it MUST NOT
 infer the outcome.
 
@@ -522,6 +522,49 @@ In automatic mode the readiness probe answers `503 {"status":
 Startup only registers definitions; the worker then starts automatic ones that
 are due, so a failing definition leaves a serving relay behind the closed gate.
 Workers run started work in both modes.
+
+### Relay admin API
+
+The relay serves the admin contract on the NIP-98 operator surface, beside the
+other `/operator/*` endpoints. Only keys in the relay's operator list
+(`RELAY_OPERATOR_PUBKEYS`) pass; community roles never do.
+
+- `GET /operator/backfills` lists every row. `?id=<stable ID>` reads one, or
+  answers `404 backfill_not_found`. Each row carries its PostgreSQL state,
+  `retry_eligible`, the latest validation, and two fields from the serving
+  relay's own build and configuration: `in_build` (the build has the
+  definition) and `gates_readiness` (the definition is automatic and
+  automatic mode is on). Pods in a mixed rollout can disagree on these two.
+- `POST /operator/backfills` takes `{"id", "action", "request_id"}`, where
+  `action` is `start`, `pause`, `resume`, `retry`, or `validate` and
+  `request_id` is a client-generated UUID. The answer always carries
+  `outcome` (`applied`, `unchanged`, `conflict`, `missing`, `failed`,
+  `success`, `failure`, or `current_state`), `replayed`, a bounded `detail`,
+  and the current row. `conflict` answers `409 backfill_conflict` and
+  `missing` answers `404 backfill_not_found`; the rest answer `200`.
+  For a row whose definition this build lacks, `start` answers `conflict`
+  and `validate` answers `current_state`, each with the reason in `detail`.
+
+The store records each control in `backfill_audit`, in the transaction that
+applies it: actor, stable ID, request ID, action, prior and resulting state,
+generation, and outcome. A `request_id` that already settled replays its
+recorded outcome with `replayed: true`. The same `request_id` for another
+action or ID answers `409 request_id_reused`. A `current_state` validation does
+not settle its request, so a retry runs validation again.
+
+Validation runs in a read-only transaction under a per-ID advisory lock. A
+busy lock, a `pending` row, an error, or the step timeout answers
+`current_state`. A worker whose validation finds the lock busy retries on a
+later claim. A diagnostic result writes only the row's `validation_*` columns
+and the audit row.
+
+Requests that fail operator authorization are recorded by the access log, not
+in `backfill_audit`: an unauthenticated caller must not be able to write rows.
+
+`buzz-admin backfills` signs these calls: `list`, `show <id>`, and
+`start|pause|resume|retry|validate <id> [--request-id <uuid>]`. It prints the
+request ID before sending; after a lost response, run the same command with
+that `--request-id` to recover the outcome.
 
 ### Writing a definition
 

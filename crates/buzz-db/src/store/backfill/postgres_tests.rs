@@ -17,6 +17,22 @@ use buzz_core::CommunityId;
 use super::*;
 use crate::DbConfig;
 
+/// A fresh operator request.
+fn op() -> OperatorRequest {
+    OperatorRequest {
+        request_id: uuid::Uuid::new_v4(),
+        actor: [7; 32],
+    }
+}
+
+/// The outcome of a request that ran now.
+fn fresh<T: std::fmt::Debug>(audited: Audited<T>) -> T {
+    match audited {
+        Audited::Fresh(outcome) => outcome,
+        other => panic!("expected a fresh outcome, got {other:?}"),
+    }
+}
+
 struct Gate {
     entered: oneshot::Sender<()>,
     release: oneshot::Receiver<()>,
@@ -49,6 +65,8 @@ struct Faults {
     validate_stall: Option<Duration>,
     /// Hold the next validation until released.
     validate_gate: Option<Gate>,
+    /// Try to write the source table inside validation.
+    validate_write: bool,
 }
 
 struct Items {
@@ -215,14 +233,20 @@ impl Backfill for Items {
         bound: Option<&'a i64>,
     ) -> BoxFuture<'a, StepResult<Validation>> {
         Box::pin(async move {
-            let (fail, stall, gate) = {
+            let (fail, stall, gate, write) = {
                 let mut faults = self.faults();
                 (
                     faults.validate_fail.clone(),
                     faults.validate_stall,
                     faults.validate_gate.take(),
+                    faults.validate_write,
                 )
             };
+            if write {
+                sqlx::query("UPDATE backfill_items SET fixed = false")
+                    .execute(tx.conn())
+                    .await?;
+            }
             if let Some(gate) = gate {
                 let _ = gate.entered.send(());
                 let _ = gate.release.await;
@@ -315,7 +339,11 @@ async fn started(store: &BackfillStore, definition: &Items, owner: &str) -> Clai
         .register(Backfill::id(definition), "test")
         .await
         .expect("register");
-    let started = store.start(definition, &limits()).await.expect("start");
+    let started = store
+        .start(definition, &limits(), &op())
+        .await
+        .map(fresh)
+        .expect("start");
     assert!(matches!(started, Control::Applied(_)), "{started:?}");
     store
         .claim(&[Backfill::id(definition).clone()], owner, limits().lease)
@@ -385,7 +413,11 @@ async fn registration_is_idempotent_and_unknown_ids_are_never_claimed() {
     let a = Items::new("test.items", 10);
     let id = Backfill::id(&a).clone();
     let first = store.register(&id, "first").await.expect("register");
-    store.start(&a, &limits()).await.expect("start");
+    store
+        .start(&a, &limits(), &op())
+        .await
+        .map(fresh)
+        .expect("start");
     // A later, out-of-order registration only refreshes the description.
     let again = store.register(&id, "second").await.expect("re-register");
     assert_eq!(store.list().await.expect("list").len(), 1);
@@ -449,7 +481,11 @@ async fn concurrent_claims_have_one_winner_and_takeover_keeps_the_checkpoint() {
     let definition = Items::new("test.items", 10);
     let id = Backfill::id(&definition).clone();
     store.register(&id, "test").await.expect("register");
-    store.start(&definition, &limits()).await.expect("start");
+    store
+        .start(&definition, &limits(), &op())
+        .await
+        .map(fresh)
+        .expect("start");
 
     let ids = [id.clone()];
     let (a, b) = tokio::join!(
@@ -632,8 +668,9 @@ async fn restart_resumes_after_the_committed_checkpoint_without_recapturing_the_
         .expect("re-register after restart");
     assert!(matches!(
         store
-            .start(&restarted, &limits())
+            .start(&restarted, &limits(), &op())
             .await
+            .map(fresh)
             .expect("start again"),
         Control::Unchanged(_)
     ));
@@ -665,14 +702,16 @@ async fn pause_and_takeover_reject_an_in_flight_batch_at_commit() {
     let id = Backfill::id(definition.as_ref()).clone();
     store.register(&id, "test").await.expect("register");
     store
-        .start(definition.as_ref(), &limits())
+        .start(definition.as_ref(), &limits(), &op())
         .await
+        .map(fresh)
         .expect("start");
 
     for interrupt in ["pause", "takeover"] {
         store
-            .resume(&id)
+            .resume(&id, &op())
             .await
+            .map(fresh)
             .expect("resume after the previous pause");
         let claim = store
             .claim(std::slice::from_ref(&id), "w1", limits().lease)
@@ -691,7 +730,7 @@ async fn pause_and_takeover_reject_an_in_flight_batch_at_commit() {
         entered.await.expect("batch mutated and is waiting");
         if interrupt == "pause" {
             assert!(matches!(
-                store.pause(&id).await.expect("pause"),
+                store.pause(&id, &op()).await.map(fresh).expect("pause"),
                 Control::Applied(_)
             ));
         } else {
@@ -751,7 +790,7 @@ async fn only_successful_validation_completes_and_completion_is_final() {
 
     // Retry at the same bound returns to validation, which fails again.
     assert!(
-        matches!(store.retry(&id).await.expect("retry"), Control::Applied(r) if r.state == BackfillState::Validating)
+        matches!(store.retry(&id, &op()).await.map(fresh).expect("retry"), Control::Applied(r) if r.state == BackfillState::Validating)
     );
     let claim = store
         .claim(std::slice::from_ref(&id), "w1", limits().lease)
@@ -771,7 +810,7 @@ async fn only_successful_validation_completes_and_completion_is_final() {
         .execute(&pool)
         .await
         .expect("repair");
-    store.retry(&id).await.expect("retry");
+    store.retry(&id, &op()).await.map(fresh).expect("retry");
     let claim = store
         .claim(std::slice::from_ref(&id), "w1", limits().lease)
         .await
@@ -789,9 +828,9 @@ async fn only_successful_validation_completes_and_completion_is_final() {
     assert!(done.completed_at.is_some());
 
     for control in [
-        store.pause(&id).await,
-        store.resume(&id).await,
-        store.retry(&id).await,
+        store.pause(&id, &op()).await.map(fresh),
+        store.resume(&id, &op()).await.map(fresh),
+        store.retry(&id, &op()).await.map(fresh),
     ] {
         assert!(
             matches!(control.expect("control"), Control::Conflict(r) if r.state == BackfillState::Completed)
@@ -820,7 +859,7 @@ async fn a_paused_validation_cannot_complete() {
         .run_batch(&definition, &claim, &limits())
         .await
         .expect("batch");
-    store.pause(&id).await.expect("pause");
+    store.pause(&id, &op()).await.map(fresh).expect("pause");
     assert_eq!(
         store
             .validate_and_complete(&definition, &claim, &limits())
@@ -831,10 +870,10 @@ async fn a_paused_validation_cannot_complete() {
     assert_eq!(row(&store, &definition).await.state, BackfillState::Paused);
     // Resume lands in validation: no admitted work remains.
     assert!(
-        matches!(store.resume(&id).await.expect("resume"), Control::Applied(r) if r.state == BackfillState::Validating)
+        matches!(store.resume(&id, &op()).await.map(fresh).expect("resume"), Control::Applied(r) if r.state == BackfillState::Validating)
     );
     assert!(matches!(
-        store.resume(&id).await.expect("resume"),
+        store.resume(&id, &op()).await.map(fresh).expect("resume"),
         Control::Unchanged(_)
     ));
 }
@@ -881,7 +920,7 @@ async fn persistent_errors_fail_after_bounded_attempts_and_retry_keeps_progress(
     assert_eq!(failed.state, BackfillState::Failed);
 
     definition.faults().fail = None;
-    let retried = match store.retry(&id).await.expect("retry") {
+    let retried = match store.retry(&id, &op()).await.map(fresh).expect("retry") {
         Control::Applied(record) => record,
         other => panic!("unexpected {other:?}"),
     };
@@ -948,21 +987,29 @@ async fn controls_converge_and_report_conflicts() {
     let id = Backfill::id(&definition).clone();
     store.register(&id, "test").await.expect("register");
     assert!(
-        matches!(store.pause(&id).await.expect("pause"), Control::Conflict(r) if r.state == BackfillState::Pending)
+        matches!(store.pause(&id, &op()).await.map(fresh).expect("pause"), Control::Conflict(r) if r.state == BackfillState::Pending)
     );
     // `retry` of a failed start lands in `pending`, so a repeat converges.
     assert!(matches!(
-        store.retry(&id).await.expect("retry"),
+        store.retry(&id, &op()).await.map(fresh).expect("retry"),
         Control::Unchanged(r) if r.state == BackfillState::Pending
     ));
-    store.start(&definition, &limits()).await.expect("start");
+    store
+        .start(&definition, &limits(), &op())
+        .await
+        .map(fresh)
+        .expect("start");
     let generation = row(&store, &definition).await.generation;
     assert!(matches!(
-        store.pause(&id).await.expect("pause"),
+        store.pause(&id, &op()).await.map(fresh).expect("pause"),
         Control::Applied(_)
     ));
     assert!(matches!(
-        store.pause(&id).await.expect("pause again"),
+        store
+            .pause(&id, &op())
+            .await
+            .map(fresh)
+            .expect("pause again"),
         Control::Unchanged(_)
     ));
     assert_eq!(
@@ -972,7 +1019,11 @@ async fn controls_converge_and_report_conflicts() {
     );
     let missing = BackfillId::new("test.missing").expect("valid id");
     assert_eq!(
-        store.pause(&missing).await.expect("pause"),
+        store
+            .pause(&missing, &op())
+            .await
+            .map(fresh)
+            .expect("pause"),
         Control::Missing
     );
     assert_eq!(
@@ -1088,7 +1139,10 @@ async fn a_failed_start_stays_pending_with_its_diagnostic() {
     let id = Backfill::id(&definition).clone();
     store.register(&id, "test").await.expect("register");
     definition.faults().capture_fail = Some(StepError::retryable("capture\0failed"));
-    assert!(store.start(&definition, &limits()).await.is_err());
+    assert!(matches!(
+        store.start(&definition, &limits(), &op()).await.map(fresh),
+        Ok(Control::StartFailed { .. })
+    ));
     let pending = row(&store, &definition).await;
     assert_eq!(pending.state, BackfillState::Pending);
     assert_eq!(pending.upper_bound, None);
@@ -1101,7 +1155,11 @@ async fn a_failed_start_stays_pending_with_its_diagnostic() {
     assert!(pending.retry_at.is_some());
 
     definition.faults().capture_fail = None;
-    let started = store.start(&definition, &limits()).await.expect("start");
+    let started = store
+        .start(&definition, &limits(), &op())
+        .await
+        .map(fresh)
+        .expect("start");
     assert!(
         matches!(&started, Control::Applied(r) if r.state == BackfillState::Running
             && r.last_error.is_none() && r.attempts == 0 && r.retry_at.is_none()),
@@ -1132,9 +1190,9 @@ async fn exhausted_work_stays_in_validation_across_pause_and_retry() {
     assert_eq!(exhausted.state, BackfillState::Validating);
     assert_eq!(exhausted.checkpoint, exhausted.upper_bound);
 
-    store.pause(&id).await.expect("pause");
+    store.pause(&id, &op()).await.map(fresh).expect("pause");
     assert!(
-        matches!(store.resume(&id).await.expect("resume"), Control::Applied(r) if r.state == BackfillState::Validating)
+        matches!(store.resume(&id, &op()).await.map(fresh).expect("resume"), Control::Applied(r) if r.state == BackfillState::Validating)
     );
 
     definition.faults().validate_fail = Some(StepError::blocked("injected"));
@@ -1151,7 +1209,7 @@ async fn exhausted_work_stays_in_validation_across_pause_and_retry() {
         ValidationOutcome::Failed(Disposition::Blocked)
     );
     assert!(
-        matches!(store.retry(&id).await.expect("retry"), Control::Applied(r) if r.state == BackfillState::Validating)
+        matches!(store.retry(&id, &op()).await.map(fresh).expect("retry"), Control::Applied(r) if r.state == BackfillState::Validating)
     );
 }
 
@@ -1177,7 +1235,11 @@ async fn validation_on_a_one_connection_pool_outlives_the_lease() {
     let definition = Items::new("test.items", 10);
     let id = Backfill::id(&definition).clone();
     store.register(&id, "test").await.expect("register");
-    store.start(&definition, &limits).await.expect("start");
+    store
+        .start(&definition, &limits, &op())
+        .await
+        .map(fresh)
+        .expect("start");
     let claim = store
         .claim(std::slice::from_ref(&id), "w1", limits.lease)
         .await
@@ -1215,7 +1277,7 @@ async fn a_pause_during_validation_wins() {
     let interrupt = async {
         entered.await.expect("validation is waiting");
         assert!(matches!(
-            store.pause(&id).await.expect("pause"),
+            store.pause(&id, &op()).await.map(fresh).expect("pause"),
             Control::Applied(_)
         ));
         release.send(()).expect("release validation");
@@ -1290,8 +1352,9 @@ async fn a_claim_that_expires_while_its_write_waits_on_a_lock_is_rejected() {
     let id = Backfill::id(definition.as_ref()).clone();
     store.register(&id, "test").await.expect("register");
     store
-        .start(definition.as_ref(), &limits())
+        .start(definition.as_ref(), &limits(), &op())
         .await
+        .map(fresh)
         .expect("start");
     for write in ["batch", "renew", "failure"] {
         let claim = store
@@ -1357,7 +1420,11 @@ async fn a_failure_after_a_batch_timeout_still_lands_inside_the_lease() {
     let definition = Items::new("test.items", 10);
     let id = Backfill::id(&definition).clone();
     store.register(&id, "test").await.expect("register");
-    store.start(&definition, &limits).await.expect("start");
+    store
+        .start(&definition, &limits, &op())
+        .await
+        .map(fresh)
+        .expect("start");
     let claim = store
         .claim(std::slice::from_ref(&id), "w1", limits.lease)
         .await
@@ -1444,7 +1511,10 @@ async fn a_capture_past_its_deadline_is_recorded_on_a_fresh_connection() {
 
     // A Rust await past the client deadline, with no SQL in flight.
     definition.faults().capture_stall = Some(Duration::from_secs(3));
-    assert!(store.start(&definition, &limits).await.is_err());
+    assert!(matches!(
+        store.start(&definition, &limits, &op()).await.map(fresh),
+        Ok(Control::StartFailed { .. })
+    ));
     let first = row(&store, &definition).await;
     assert_eq!((first.state, first.attempts), (BackfillState::Pending, 1));
     assert_eq!(
@@ -1456,7 +1526,10 @@ async fn a_capture_past_its_deadline_is_recorded_on_a_fresh_connection() {
     // attempt is recorded in the same transaction.
     definition.faults().capture_stall = None;
     definition.faults().capture_sql_stall = Some(Duration::from_secs(3));
-    assert!(store.start(&definition, &limits).await.is_err());
+    assert!(matches!(
+        store.start(&definition, &limits, &op()).await.map(fresh),
+        Ok(Control::StartFailed { .. })
+    ));
     let second = row(&store, &definition).await;
     assert_eq!((second.state, second.attempts), (BackfillState::Pending, 2));
     assert_eq!(second.upper_bound, None);
@@ -1481,7 +1554,8 @@ async fn a_timed_out_start_leaves_a_newer_generation_alone() {
     let before = row(&store, &definition).await;
     let (entered, _release) = definition.hold_next_capture();
 
-    let start = store.start(&definition, &limits);
+    let request = op();
+    let start = store.start(&definition, &limits, &request);
     let operator = async {
         entered.await.expect("the capture holds the row");
         // Queue behind the capture's row lock, so this transaction takes the
@@ -1517,12 +1591,12 @@ async fn a_timed_out_start_leaves_a_newer_generation_alone() {
     };
     let (started, ()) = tokio::join!(start, operator);
     // The fallback ran to its fenced write: a failed lock or UPDATE would
-    // return a different error.
+    // return an error instead.
     assert!(
         matches!(
             &started,
-            Err(DbError::InvalidData(message))
-                if message == "backfill start failed: bound capture exceeded its time bound"
+            Ok(Audited::Fresh(Control::StartFailed { diagnostic, .. }))
+                if diagnostic == "bound capture exceeded its time bound"
         ),
         "{started:?}"
     );
@@ -1570,7 +1644,10 @@ async fn replicas_racing_on_a_due_start_make_one_attempt() {
         raced
     };
     let (first, raced) = tokio::join!(first, second);
-    assert!(first.is_err(), "the first capture fails");
+    assert!(
+        matches!(&first, Ok(Control::StartFailed { .. })),
+        "the first capture fails: {first:?}"
+    );
     assert!(
         matches!(&raced, Control::Unchanged(r) if r.state == BackfillState::Pending),
         "{raced:?}"
@@ -1604,7 +1681,10 @@ async fn failed_starts_stop_and_retry_returns_them_to_pending() {
     store.register(&id, "test").await.expect("register");
 
     definition.faults().capture_fail = Some(StepError::blocked("prerequisite missing"));
-    assert!(store.start(&definition, &limits()).await.is_err());
+    assert!(matches!(
+        store.start(&definition, &limits(), &op()).await.map(fresh),
+        Ok(Control::StartFailed { .. })
+    ));
     assert_eq!(row(&store, &definition).await.state, BackfillState::Blocked);
     assert!(store
         .due_starts(std::slice::from_ref(&id))
@@ -1612,24 +1692,476 @@ async fn failed_starts_stop_and_retry_returns_them_to_pending() {
         .expect("due")
         .is_empty());
     assert!(
-        matches!(store.retry(&id).await.expect("retry"), Control::Applied(r) if r.state == BackfillState::Pending),
+        matches!(store.retry(&id, &op()).await.map(fresh).expect("retry"), Control::Applied(r) if r.state == BackfillState::Pending),
         "a row that never started has no bound to resume from"
     );
 
     definition.faults().capture_fail = Some(StepError::retryable("not yet"));
     for _ in 0..limits().retry.max_attempts {
-        assert!(store.start(&definition, &limits()).await.is_err());
+        assert!(matches!(
+            store.start(&definition, &limits(), &op()).await.map(fresh),
+            Ok(Control::StartFailed { .. })
+        ));
     }
     let exhausted = row(&store, &definition).await;
     assert_eq!(exhausted.state, BackfillState::Failed);
     assert!(
-        matches!(store.retry(&id).await.expect("retry"), Control::Applied(r) if r.state == BackfillState::Pending && r.attempts == 0)
+        matches!(store.retry(&id, &op()).await.map(fresh).expect("retry"), Control::Applied(r) if r.state == BackfillState::Pending && r.attempts == 0)
     );
 
     definition.faults().capture_fail = None;
-    let started = store.start(&definition, &limits()).await.expect("start");
+    let started = store
+        .start(&definition, &limits(), &op())
+        .await
+        .map(fresh)
+        .expect("start");
     assert!(
         matches!(&started, Control::Applied(r) if r.state == BackfillState::Running && r.upper_bound == Some(serde_json::json!(5))),
         "the bound is captured at the first successful start: {started:?}"
+    );
+}
+
+/// One audit row: (action, outcome, prior, resulting, generation, actor, detail).
+type AuditRow = (
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<i64>,
+    Vec<u8>,
+    Option<String>,
+);
+
+/// Every audit row of `request`, oldest first.
+async fn audit(pool: &PgPool, request: &OperatorRequest) -> Vec<AuditRow> {
+    sqlx::query_as(
+        "SELECT action, outcome, prior_state, resulting_state, generation, actor_pubkey, detail \
+         FROM backfill_audit WHERE request_id = $1 ORDER BY seq",
+    )
+    .bind(request.request_id)
+    .fetch_all(pool)
+    .await
+    .expect("read audit")
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn each_control_commits_with_one_audit_row_and_a_repeat_replays_it() {
+    let (store, pool) = setup(5).await;
+    let definition = Items::new("test.items", 10);
+    let id = Backfill::id(&definition).clone();
+    store.register(&id, "test").await.expect("register");
+
+    let start = op();
+    let first = store
+        .start(&definition, &limits(), &start)
+        .await
+        .expect("start");
+    let Audited::Fresh(Control::Applied(started)) = first else {
+        panic!("expected a fresh start, got {first:?}");
+    };
+    assert_eq!(
+        audit(&pool, &start).await,
+        vec![(
+            "start".to_owned(),
+            "applied".to_owned(),
+            Some("pending".to_owned()),
+            Some("running".to_owned()),
+            Some(started.generation),
+            vec![7; 32],
+            None,
+        )]
+    );
+
+    // A lost response: the same request returns its outcome and changes
+    // nothing, not even the bound.
+    insert(&pool, 6, 9).await;
+    let again = store
+        .start(&definition, &limits(), &start)
+        .await
+        .expect("start again");
+    assert!(
+        matches!(&again, Audited::Replayed(Control::Applied(r)) if r.generation == started.generation && r.upper_bound == started.upper_bound),
+        "{again:?}"
+    );
+    assert_eq!(audit(&pool, &start).await.len(), 1);
+
+    // Reusing a settled request for another action or backfill is refused
+    // and changes nothing.
+    assert_eq!(
+        store.pause(&id, &start).await.expect("pause"),
+        Audited::RequestReused
+    );
+    let other = BackfillId::new("test.other").expect("valid id");
+    store.register(&other, "test").await.expect("register");
+    assert_eq!(
+        store.retry(&other, &start).await.expect("retry"),
+        Audited::RequestReused
+    );
+    assert_eq!(row(&store, &definition).await.state, BackfillState::Running);
+    assert_eq!(audit(&pool, &start).await.len(), 1);
+
+    // Converged and conflicting requests are audited too.
+    let pause = op();
+    store.pause(&id, &pause).await.map(fresh).expect("pause");
+    let repeat = op();
+    assert!(matches!(
+        store.pause(&id, &repeat).await.map(fresh).expect("pause"),
+        Control::Unchanged(_)
+    ));
+    let conflict = op();
+    assert!(matches!(
+        store.retry(&id, &conflict).await.map(fresh).expect("retry"),
+        Control::Conflict(_)
+    ));
+    let missing = op();
+    let absent = BackfillId::new("test.missing").expect("valid id");
+    assert_eq!(
+        store
+            .resume(&absent, &missing)
+            .await
+            .map(fresh)
+            .expect("resume"),
+        Control::Missing
+    );
+    for (request, outcome, prior, resulting) in [
+        (&pause, "applied", Some("running"), Some("paused")),
+        (&repeat, "unchanged", Some("paused"), Some("paused")),
+        (&conflict, "conflict", Some("paused"), Some("paused")),
+        (&missing, "missing", None, None),
+    ] {
+        let rows = audit(&pool, request).await;
+        assert_eq!(rows.len(), 1, "{outcome}");
+        assert_eq!(rows[0].1, outcome);
+        assert_eq!(rows[0].2.as_deref(), prior, "{outcome}");
+        assert_eq!(rows[0].3.as_deref(), resulting, "{outcome}");
+    }
+    assert_eq!(
+        store.resume(&absent, &missing).await.expect("resume"),
+        Audited::Replayed(Control::Missing)
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn concurrent_duplicates_of_one_request_transition_once() {
+    let (store, pool) = setup(5).await;
+    let definition = Items::new("test.items", 10);
+    let id = Backfill::id(&definition).clone();
+    started(&store, &definition, "w1").await;
+    let generation = row(&store, &definition).await.generation;
+    let request = op();
+    let lock = hold_row_lock(&pool, &id).await;
+    let racers: Vec<_> = (0..4)
+        .map(|_| {
+            let store = store.clone();
+            let id = id.clone();
+            tokio::spawn(async move { store.pause(&id, &request).await })
+        })
+        .collect();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    lock.rollback().await.expect("release");
+    let mut fresh_count = 0;
+    for racer in racers {
+        match racer.await.expect("join").expect("pause") {
+            Audited::Fresh(Control::Applied(_)) => fresh_count += 1,
+            Audited::Replayed(Control::Applied(_)) => {}
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    assert_eq!(fresh_count, 1);
+    assert_eq!(audit(&pool, &request).await.len(), 1);
+    assert_eq!(row(&store, &definition).await.generation, generation + 1);
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn diagnostic_validation_records_only_its_outcome() {
+    let (store, pool) = setup(5).await;
+    let definition = Items::new("test.items", 10);
+    let id = Backfill::id(&definition).clone();
+    let claim = started(&store, &definition, "w1").await;
+    store
+        .run_batch(&definition, &claim, &limits())
+        .await
+        .expect("batch");
+    let before = row(&store, &definition).await;
+    assert_eq!(before.state, BackfillState::Validating);
+
+    let success = op();
+    let checked = store
+        .check(&definition, &limits(), &success)
+        .await
+        .expect("check");
+    assert!(
+        matches!(&checked, Audited::Fresh(Checked::Success(r)) if r.validation_outcome == Some(ValidationResult::Success)),
+        "the answer carries the recorded outcome: {checked:?}"
+    );
+    let after = row(&store, &definition).await;
+    assert_eq!(after.validation_outcome, Some(ValidationResult::Success));
+    assert!(after.validated_at.is_some());
+    // Nothing else moved, and no claim was taken or released.
+    assert_eq!(
+        (
+            after.state,
+            after.generation,
+            &after.upper_bound,
+            &after.checkpoint
+        ),
+        (
+            before.state,
+            before.generation,
+            &before.upper_bound,
+            &before.checkpoint
+        )
+    );
+    assert_eq!(
+        (&after.claim_owner, after.claim_until),
+        (&before.claim_owner, before.claim_until)
+    );
+
+    sqlx::query("UPDATE backfill_items SET fixed = false WHERE id = 2")
+        .execute(&pool)
+        .await
+        .expect("break a row");
+    let failure = op();
+    let checked = store
+        .check(&definition, &limits(), &failure)
+        .await
+        .expect("check");
+    assert!(
+        matches!(&checked, Audited::Fresh(Checked::Failure { diagnostic, .. }) if diagnostic == "1 rows unfixed"),
+        "{checked:?}"
+    );
+    let failed = row(&store, &definition).await;
+    assert_eq!(failed.state, BackfillState::Validating);
+    assert_eq!(failed.validation_outcome, Some(ValidationResult::Failure));
+    assert_eq!(failed.validation_detail.as_deref(), Some("1 rows unfixed"));
+    let rows = audit(&pool, &failure).await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        (rows[0].0.as_str(), rows[0].1.as_str(), rows[0].6.as_deref()),
+        ("validate", "failure", Some("1 rows unfixed"))
+    );
+
+    // Repairing the row does not change a settled request's answer.
+    sqlx::query("UPDATE backfill_items SET fixed = true")
+        .execute(&pool)
+        .await
+        .expect("repair");
+    assert!(matches!(
+        store
+            .check(&definition, &limits(), &failure)
+            .await
+            .expect("replay"),
+        Audited::Replayed(Checked::Failure { .. })
+    ));
+    assert_eq!(audit(&pool, &failure).await.len(), 1);
+    assert_eq!(
+        store.pause(&id, &failure).await.expect("pause"),
+        Audited::RequestReused
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn validation_without_a_result_reports_current_state_and_can_rerun() {
+    let (store, pool) = setup(5).await;
+    let definition = Items::new("test.items", 10);
+    let id = Backfill::id(&definition).clone();
+    store.register(&id, "test").await.expect("register");
+
+    // A `pending` row has no bound: validation does not run.
+    let request = op();
+    for _ in 0..2 {
+        let checked = store
+            .check(&definition, &limits(), &request)
+            .await
+            .expect("check");
+        assert!(
+            matches!(&checked, Audited::Fresh(Checked::CurrentState { current, .. }) if current.state == BackfillState::Pending),
+            "{checked:?}"
+        );
+    }
+    assert_eq!(
+        audit(&pool, &request).await.len(),
+        2,
+        "current_state never settles"
+    );
+    assert_eq!(row(&store, &definition).await.validation_outcome, None);
+
+    // A step error and a write attempt both report current state and
+    // change nothing.
+    let claim = started_after_register(&store, &definition).await;
+    store
+        .run_batch(&definition, &claim, &limits())
+        .await
+        .expect("batch");
+    definition.faults().validate_fail = Some(StepError::retryable("source unavailable"));
+    assert!(matches!(
+        store
+            .check(&definition, &limits(), &op())
+            .await
+            .expect("check"),
+        Audited::Fresh(Checked::CurrentState { .. })
+    ));
+    definition.faults().validate_fail = None;
+    definition.faults().validate_write = true;
+    assert!(matches!(
+        store
+            .check(&definition, &limits(), &op())
+            .await
+            .expect("check"),
+        Audited::Fresh(Checked::CurrentState { .. })
+    ));
+    assert_eq!(fixed(&pool).await, 5, "validation cannot write target data");
+    assert_eq!(row(&store, &definition).await.validation_outcome, None);
+
+    // The same request then succeeds once validation can run.
+    definition.faults().validate_write = false;
+    assert!(matches!(
+        store
+            .check(&definition, &limits(), &request)
+            .await
+            .expect("check"),
+        Audited::Fresh(Checked::Success(_))
+    ));
+    assert_eq!(audit(&pool, &request).await.len(), 3);
+
+    // A build without the definition reports current state too.
+    let unavailable = op();
+    assert!(matches!(
+        store
+            .check_unavailable(&id, &unavailable, "not in this build")
+            .await
+            .expect("check"),
+        Audited::Fresh(Checked::CurrentState { reason, .. }) if reason == "not in this build"
+    ));
+    let refused = op();
+    assert!(matches!(
+        store
+            .refuse_start(&id, &refused, "not in this build")
+            .await
+            .expect("refuse"),
+        Audited::Fresh(Control::Conflict(_))
+    ));
+    assert_eq!(
+        audit(&pool, &refused).await[0].6.as_deref(),
+        Some("not in this build")
+    );
+}
+
+/// Start an already registered `definition` and claim it.
+async fn started_after_register(store: &BackfillStore, definition: &Items) -> Claim {
+    store
+        .start(definition, &limits(), &op())
+        .await
+        .map(fresh)
+        .expect("start");
+    store
+        .claim(&[Backfill::id(definition).clone()], "w1", limits().lease)
+        .await
+        .expect("claim")
+        .expect("claimable")
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn validations_of_one_backfill_are_serialized() {
+    let (store, _pool) = setup(5).await;
+    let definition = Arc::new(Items::new("test.items", 10));
+    let claim = started(&store, &definition, "w1").await;
+    store
+        .run_batch(&*definition, &claim, &limits())
+        .await
+        .expect("batch");
+    let (entered, release) = definition.hold_next_validation();
+    let running = {
+        let store = store.clone();
+        let definition = Arc::clone(&definition);
+        tokio::spawn(async move { store.check(&*definition, &limits(), &op()).await })
+    };
+    entered.await.expect("validation entered");
+
+    let checked = store
+        .check(&*definition, &limits(), &op())
+        .await
+        .expect("check");
+    assert!(
+        matches!(&checked, Audited::Fresh(Checked::CurrentState { reason, .. }) if reason.contains("another validation")),
+        "{checked:?}"
+    );
+    // The worker's own validation waits for a later claim.
+    assert_eq!(
+        store
+            .validate_and_complete(&*definition, &claim, &limits())
+            .await
+            .expect("validate"),
+        ValidationOutcome::Stale
+    );
+    assert_eq!(
+        row(&store, &definition).await.state,
+        BackfillState::Validating
+    );
+
+    release.send(()).expect("release");
+    assert!(matches!(
+        running.await.expect("join").expect("check"),
+        Audited::Fresh(Checked::Success(_))
+    ));
+    assert_eq!(
+        store
+            .validate_and_complete(&*definition, &claim, &limits())
+            .await
+            .expect("validate"),
+        ValidationOutcome::Completed
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn revalidating_a_completed_backfill_reports_failure_and_keeps_completion() {
+    let (store, pool) = setup(5).await;
+    let definition = Items::new("test.items", 10);
+    let claim = started(&store, &definition, "w1").await;
+    store
+        .run_batch(&definition, &claim, &limits())
+        .await
+        .expect("batch");
+    assert_eq!(
+        store
+            .validate_and_complete(&definition, &claim, &limits())
+            .await
+            .expect("validate"),
+        ValidationOutcome::Completed
+    );
+    let done = row(&store, &definition).await;
+    sqlx::query("UPDATE backfill_items SET fixed = false WHERE id = 4")
+        .execute(&pool)
+        .await
+        .expect("break a row");
+    assert!(matches!(
+        store
+            .check(&definition, &limits(), &op())
+            .await
+            .expect("check"),
+        Audited::Fresh(Checked::Failure { .. })
+    ));
+    let after = row(&store, &definition).await;
+    assert_eq!(after.state, BackfillState::Completed);
+    assert_eq!(after.validation_outcome, Some(ValidationResult::Failure));
+    assert_eq!(
+        (
+            after.completed_at,
+            after.generation,
+            &after.checkpoint,
+            &after.upper_bound
+        ),
+        (
+            done.completed_at,
+            done.generation,
+            &done.checkpoint,
+            &done.upper_bound
+        )
     );
 }

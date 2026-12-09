@@ -815,6 +815,18 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
             0.0
         },
     );
+    // Data backfill definitions (docs/data-backfills.md), shared by the
+    // worker and the operator API. A duplicate stable ID fails startup.
+    app_state.backfills = Arc::new(
+        buzz_relay::backfill::Catalog::new(
+            buzz_relay::backfill::registrations(),
+            opt_in_flag(std::env::var("BUZZ_AUTOMATIC_BACKFILLS").ok().as_deref()),
+        )
+        .map_err(|e| {
+            error!("Backfill startup failed: {e:#}");
+            anyhow::anyhow!("Backfill startup failed: {e:#}")
+        })?,
+    );
     let state = Arc::new(app_state);
     // Concurrency caps follow their flags from the first request: apply them
     // once before serving, then keep re-reading them.
@@ -1544,11 +1556,9 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     // so a required backfill never has a ready interval.
     let backfill_cancel = CancellationToken::new();
     let backfill_worker = {
-        let automatic = opt_in_flag(std::env::var("BUZZ_AUTOMATIC_BACKFILLS").ok().as_deref());
         let backfills = buzz_relay::backfill::Backfills::prepare(
             &state.db,
-            buzz_relay::backfill::registrations(),
-            automatic,
+            Arc::clone(&state.backfills),
             Arc::clone(&state.backfills_incomplete),
         )
         .await

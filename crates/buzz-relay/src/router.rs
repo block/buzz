@@ -522,6 +522,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
                 .post(api::operator::set_community_nip_fi_policy),
         )
         .route(
+            "/operator/backfills",
+            get(api::operator::read_backfills).post(api::operator::control_backfill),
+        )
+        .route(
             "/operator/communities/membership-policy",
             get(api::operator::community_membership_policy)
                 .post(api::operator::set_community_membership_policy),

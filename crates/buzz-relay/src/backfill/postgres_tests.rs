@@ -8,13 +8,24 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use buzz_db::backfill::{
-    BackfillId, BackfillState, BackfillStore, BackfillTx, Batch, BatchProgress, BoxFuture, Control,
-    StepError, StepResult, Validation,
+    Audited, BackfillId, BackfillState, BackfillStore, BackfillTx, Batch, BatchProgress, BoxFuture,
+    Control, OperatorRequest, StepError, StepResult, Validation,
 };
 use buzz_db::{Db, DbConfig};
 use tokio_util::sync::CancellationToken;
 
-use super::{Backfills, Registration};
+use super::{Backfills, Catalog, Registration};
+
+fn catalog(registrations: Vec<Registration>, automatic: bool) -> Arc<Catalog> {
+    Arc::new(Catalog::new(registrations, automatic).expect("catalog"))
+}
+
+fn op() -> OperatorRequest {
+    OperatorRequest {
+        request_id: uuid::Uuid::new_v4(),
+        actor: [9; 32],
+    }
+}
 
 /// Covers positions `1..=total` without touching any table, so these tests
 /// exercise only the lifecycle, the worker, and the gate.
@@ -138,8 +149,7 @@ async fn manual_mode_registers_without_starting_or_gating() {
     let gate = Arc::new(AtomicBool::new(false));
     Backfills::prepare(
         &db,
-        vec![counter("auto", 25, true)],
-        false,
+        catalog(vec![counter("auto", 25, true)], false),
         Arc::clone(&gate),
     )
     .await
@@ -160,8 +170,10 @@ async fn automatic_mode_starts_required_work_and_gates_until_completed() {
     let gate = Arc::new(AtomicBool::new(false));
     let backfills = Backfills::prepare(
         &db,
-        vec![counter("auto", 25, true), counter("later", 5, false)],
-        true,
+        catalog(
+            vec![counter("auto", 25, true), counter("later", 5, false)],
+            true,
+        ),
         Arc::clone(&gate),
     )
     .await
@@ -201,8 +213,7 @@ async fn restart_rebuilds_the_gate_from_postgres() {
     let first = Arc::new(AtomicBool::new(false));
     let backfills = Backfills::prepare(
         &db,
-        vec![counter("auto", 3, true)],
-        true,
+        catalog(vec![counter("auto", 3, true)], true),
         Arc::clone(&first),
     )
     .await
@@ -213,8 +224,7 @@ async fn restart_rebuilds_the_gate_from_postgres() {
     let second = Arc::new(AtomicBool::new(false));
     Backfills::prepare(
         &db,
-        vec![counter("auto", 3, true)],
-        true,
+        catalog(vec![counter("auto", 3, true)], true),
         Arc::clone(&second),
     )
     .await
@@ -232,24 +242,26 @@ async fn restart_rebuilds_the_gate_from_postgres() {
     let definition = Arc::clone(&registration.definition);
     Backfills::prepare(
         &db,
-        vec![registration],
-        true,
+        catalog(vec![registration], true),
         Arc::new(AtomicBool::new(false)),
     )
     .await
     .expect("prepare");
     definition
-        .start(&store, &buzz_db::backfill::ExecutionLimits::default())
+        .start(
+            &store,
+            &buzz_db::backfill::ExecutionLimits::default(),
+            &op(),
+        )
         .await
         .expect("start");
     assert!(matches!(
-        store.pause(&paused).await.expect("pause"),
-        Control::Applied(_)
+        store.pause(&paused, &op()).await.expect("pause"),
+        Audited::Fresh(Control::Applied(_))
     ));
     Backfills::prepare(
         &db,
-        vec![counter("paused", 3, true)],
-        true,
+        catalog(vec![counter("paused", 3, true)], true),
         Arc::clone(&third),
     )
     .await
@@ -268,15 +280,19 @@ async fn manual_mode_runs_operator_started_work_without_gating() {
     let gate = Arc::new(AtomicBool::new(false));
     let registration = counter("manual", 12, true);
     let definition = Arc::clone(&registration.definition);
-    let backfills = Backfills::prepare(&db, vec![registration], false, Arc::clone(&gate))
+    let backfills = Backfills::prepare(&db, catalog(vec![registration], false), Arc::clone(&gate))
         .await
         .expect("prepare");
 
     let control = definition
-        .start(&store, &buzz_db::backfill::ExecutionLimits::default())
+        .start(
+            &store,
+            &buzz_db::backfill::ExecutionLimits::default(),
+            &op(),
+        )
         .await
         .expect("operator start");
-    assert!(matches!(control, Control::Applied(_)));
+    assert!(matches!(control, Audited::Fresh(Control::Applied(_))));
 
     run_until(backfills, async || {
         state(&store, "manual").await == Some(BackfillState::Completed)
@@ -289,13 +305,10 @@ async fn manual_mode_runs_operator_started_work_without_gating() {
 #[ignore = "requires Postgres"]
 async fn duplicate_ids_fail_startup() {
     let db = db().await;
-    let result = Backfills::prepare(
-        &db,
+    let result = Catalog::new(
         vec![counter("twice", 1, true), counter("twice", 1, false)],
         true,
-        Arc::new(AtomicBool::new(false)),
-    )
-    .await;
+    );
     assert!(result.is_err(), "duplicate stable IDs are a build defect");
     assert_eq!(
         state(&db.backfill_store(), "twice").await,
@@ -312,8 +325,7 @@ async fn cancel_releases_the_claim() {
     // Large enough that the worker is still mid-work when cancelled.
     let backfills = Backfills::prepare(
         &db,
-        vec![counter("long", 10_000_000, true)],
-        true,
+        catalog(vec![counter("long", 10_000_000, true)], true),
         Arc::new(AtomicBool::new(false)),
     )
     .await
@@ -352,8 +364,7 @@ async fn a_failed_automatic_start_keeps_the_relay_up_behind_a_closed_gate() {
     let gate = Arc::new(AtomicBool::new(false));
     let backfills = Backfills::prepare(
         &db,
-        vec![failing_counter("auto", 25, true, 1)],
-        true,
+        catalog(vec![failing_counter("auto", 25, true, 1)], true),
         Arc::clone(&gate),
     )
     .await

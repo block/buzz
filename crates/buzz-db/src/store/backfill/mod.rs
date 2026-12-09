@@ -128,6 +128,12 @@ macro_rules! failure_accounting {
 /// on the same connection.
 const CAPTURE_GRACE: Duration = Duration::from_secs(1);
 
+// Declared after the SQL macros, which it uses.
+mod operator;
+
+use operator::{read_row, replay, settle, settled, try_validation_lock};
+pub use operator::{Audited, Checked, OperatorAction, OperatorRequest};
+
 impl Db {
     /// The durable backfill store.
     pub fn backfill_store(&self) -> BackfillStore {
@@ -300,35 +306,43 @@ impl BackfillStore {
     }
 
     /// `start`: from `pending`, capture the bound and enter `running` (or
-    /// `validating` when the source set is empty) in one transaction. Any
-    /// other state is already started and returns [`Control::Unchanged`].
+    /// `validating` when the source set is empty) in one transaction, audited
+    /// for `request`. Any other state is already started and returns
+    /// [`Control::Unchanged`].
     ///
     /// Capture runs under the row lock, in a savepoint, within
     /// `batch_timeout`. A failed capture is recorded like a failed batch: a
     /// retryable error counts an attempt and sets `retry_at`, and the row
     /// stays `pending` until `max_attempts` fails it; a blocking error blocks
-    /// it. The step error is then returned. `retry` returns a row that never
-    /// started to `pending`, so its bound is still captured at its first
-    /// successful start.
+    /// it. It returns [`Control::StartFailed`]. `retry` returns a row that
+    /// never started to `pending`, so its bound is still captured at its
+    /// first successful start.
     pub async fn start<B: Backfill>(
         &self,
         definition: &B,
         limits: &ExecutionLimits,
-    ) -> Result<Control> {
-        self.start_inner(definition, limits, false).await
+        request: &OperatorRequest,
+    ) -> Result<Audited<Control>> {
+        self.start_inner(definition, limits, Some(request)).await
     }
 
     /// `start` for automatic startup: a `pending` row still waiting out a
     /// failed start's backoff is left alone and returns [`Control::Unchanged`].
     /// A row another replica is starting is skipped, and the backoff is
     /// rechecked under the row lock, so replicas that race on one due row
-    /// make one attempt.
+    /// make one attempt. Automatic starts are not operator controls and are
+    /// not audited.
     pub async fn start_when_due<B: Backfill>(
         &self,
         definition: &B,
         limits: &ExecutionLimits,
     ) -> Result<Control> {
-        self.start_inner(definition, limits, true).await
+        match self.start_inner(definition, limits, None).await? {
+            Audited::Fresh(control) => Ok(control),
+            other => Err(DbError::InvalidData(format!(
+                "an unaudited start returned {other:?}"
+            ))),
+        }
     }
 
     /// The IDs in `ids` that are `pending` and past any start backoff.
@@ -346,34 +360,42 @@ impl BackfillStore {
             .collect()
     }
 
+    /// `start` with an operator `request`, or automatic when `None`. Only an
+    /// automatic start skips a locked row and honors the start backoff.
     async fn start_inner<B: Backfill>(
         &self,
         definition: &B,
         limits: &ExecutionLimits,
-        when_due: bool,
-    ) -> Result<Control> {
+        request: Option<&OperatorRequest>,
+    ) -> Result<Audited<Control>> {
         let id = definition.id();
         let mut tx = BackfillTx {
             tx: self.pool.begin().await?,
         };
         set_batch_timeouts(&mut tx.tx, limits).await?;
-        if when_due {
-            // Another replica holding the lock is already starting it.
-            let locked =
-                sqlx::query("SELECT 1 FROM backfills WHERE id = $1 FOR UPDATE SKIP LOCKED")
-                    .bind(id.as_str())
-                    .fetch_optional(&mut *tx.tx)
-                    .await?
-                    .is_some();
-            if !locked {
-                drop(tx);
-                return Ok(match self.get(id).await? {
-                    Some(current) => Control::Unchanged(current),
-                    None => Control::Missing,
-                });
+        match request {
+            Some(request) => {
+                lock_row(&mut tx.tx, id).await?;
+                if let Some(settled) = settled(&mut tx.tx, request).await? {
+                    return replay(&mut tx.tx, settled, OperatorAction::Start, id).await;
+                }
             }
-        } else {
-            lock_row(&mut tx.tx, id).await?;
+            None => {
+                // Another replica holding the lock is already starting it.
+                let locked =
+                    sqlx::query("SELECT 1 FROM backfills WHERE id = $1 FOR UPDATE SKIP LOCKED")
+                        .bind(id.as_str())
+                        .fetch_optional(&mut *tx.tx)
+                        .await?
+                        .is_some();
+                if !locked {
+                    drop(tx);
+                    return Ok(Audited::Fresh(match self.get(id).await? {
+                        Some(current) => Control::Unchanged(current),
+                        None => Control::Missing,
+                    }));
+                }
+            }
         }
         // scope-lint: manual: operator-global backfills table; macros add only columns and predicates
         let row = sqlx::query(concat!(
@@ -386,12 +408,29 @@ impl BackfillStore {
         .fetch_optional(&mut *tx.tx)
         .await?;
         let Some(row) = row else {
-            return Ok(Control::Missing);
+            return settle(
+                tx.tx,
+                request,
+                OperatorAction::Start,
+                id,
+                None,
+                Control::Missing,
+            )
+            .await;
         };
         let current = record(&row)?;
         let due: bool = row.try_get("due")?;
-        if current.state != BackfillState::Pending || (when_due && !due) {
-            return Ok(Control::Unchanged(current));
+        if current.state != BackfillState::Pending || (request.is_none() && !due) {
+            let prior = Some(current.state);
+            return settle(
+                tx.tx,
+                request,
+                OperatorAction::Start,
+                id,
+                prior,
+                Control::Unchanged(current),
+            )
+            .await;
         }
         sqlx::query("SAVEPOINT backfill_capture")
             .execute(&mut *tx.tx)
@@ -413,9 +452,17 @@ impl BackfillStore {
                 let mut fresh = self.pool.begin().await?;
                 set_batch_timeouts(&mut fresh, limits).await?;
                 lock_row(&mut fresh, id).await?;
-                record_start_failure(&mut fresh, &current, &error, &limits.retry).await?;
-                fresh.commit().await?;
-                return Err(step_error_to_db(error));
+                let failed =
+                    record_start_failure(&mut fresh, &current, &error, &limits.retry).await?;
+                return settle(
+                    fresh,
+                    request,
+                    OperatorAction::Start,
+                    id,
+                    Some(current.state),
+                    failed,
+                )
+                .await;
             }
         };
         let bound = match bound {
@@ -424,9 +471,17 @@ impl BackfillStore {
                 sqlx::query("ROLLBACK TO SAVEPOINT backfill_capture")
                     .execute(&mut *tx.tx)
                     .await?;
-                record_start_failure(&mut tx.tx, &current, &error, &limits.retry).await?;
-                tx.tx.commit().await?;
-                return Err(step_error_to_db(error));
+                let failed =
+                    record_start_failure(&mut tx.tx, &current, &error, &limits.retry).await?;
+                return settle(
+                    tx.tx,
+                    request,
+                    OperatorAction::Start,
+                    id,
+                    Some(current.state),
+                    failed,
+                )
+                .await;
             }
         };
         let state = if bound.is_some() {
@@ -448,13 +503,24 @@ impl BackfillStore {
         .fetch_one(&mut *tx.tx)
         .await?;
         let started = record(&row)?;
-        tx.tx.commit().await?;
-        Ok(Control::Applied(started))
+        settle(
+            tx.tx,
+            request,
+            OperatorAction::Start,
+            id,
+            Some(current.state),
+            Control::Applied(started),
+        )
+        .await
     }
 
     /// `pause`: from `running` or `validating`, enter `paused`, advance the
     /// generation and drop the claim, so in-flight work fails its fence.
-    pub async fn pause(&self, id: &BackfillId) -> Result<Control> {
+    pub async fn pause(
+        &self,
+        id: &BackfillId,
+        request: &OperatorRequest,
+    ) -> Result<Audited<Control>> {
         // scope-lint: manual: operator-global backfills table; macros add only columns and predicates
         let query = sqlx::query(concat!(
             "UPDATE backfills SET state = 'paused', claim_owner = NULL, claim_until = NULL, \
@@ -462,12 +528,23 @@ impl BackfillStore {
              WHERE id = $1 AND state IN ('running', 'validating') RETURNING ",
             columns!()
         ));
-        self.control(id, query, &[BackfillState::Paused]).await
+        self.control(
+            id,
+            request,
+            OperatorAction::Pause,
+            query,
+            &[BackfillState::Paused],
+        )
+        .await
     }
 
     /// `resume`: from `paused`, enter `running`, or `validating` when no
     /// admitted work remains.
-    pub async fn resume(&self, id: &BackfillId) -> Result<Control> {
+    pub async fn resume(
+        &self,
+        id: &BackfillId,
+        request: &OperatorRequest,
+    ) -> Result<Audited<Control>> {
         // scope-lint: manual: operator-global backfills table; macros add only columns and predicates
         let query = sqlx::query(concat!(
             "UPDATE backfills SET state = ",
@@ -478,6 +555,8 @@ impl BackfillStore {
         ));
         self.control(
             id,
+            request,
+            OperatorAction::Resume,
             query,
             &[BackfillState::Running, BackfillState::Validating],
         )
@@ -488,7 +567,11 @@ impl BackfillStore {
     /// `validating`) at the existing bound and checkpoint, with fresh attempt
     /// accounting. A row whose start failed has no bound yet and returns to
     /// `pending`.
-    pub async fn retry(&self, id: &BackfillId) -> Result<Control> {
+    pub async fn retry(
+        &self,
+        id: &BackfillId,
+        request: &OperatorRequest,
+    ) -> Result<Audited<Control>> {
         // scope-lint: manual: operator-global backfills table; macros add only columns and predicates
         let query = sqlx::query(concat!(
             "UPDATE backfills SET state = CASE WHEN started_at IS NULL THEN 'pending' ELSE ",
@@ -500,6 +583,8 @@ impl BackfillStore {
         ));
         self.control(
             id,
+            request,
+            OperatorAction::Retry,
             query,
             &[
                 BackfillState::Pending,
@@ -510,27 +595,37 @@ impl BackfillStore {
         .await
     }
 
-    /// Apply an operator transition: `transition` updates the row bound to
-    /// `$1` when its state allows, advancing the generation. Otherwise a row
-    /// already in one of `converged` is unchanged and any other conflicts.
+    /// Apply an operator transition under the row lock and audit it in the
+    /// same transaction: `transition` updates the row bound to `$1` when its
+    /// state allows, advancing the generation. Otherwise a row already in one
+    /// of `converged` is unchanged and any other conflicts. A settled
+    /// `request` replays its recorded outcome.
     async fn control(
         &self,
         id: &BackfillId,
+        request: &OperatorRequest,
+        action: OperatorAction,
         transition: sqlx::query::Query<'static, sqlx::Postgres, sqlx::postgres::PgArguments>,
         converged: &[BackfillState],
-    ) -> Result<Control> {
-        let row = transition
-            .bind(id.as_str())
-            .fetch_optional(&self.pool)
-            .await?;
-        if let Some(row) = row {
-            return Ok(Control::Applied(record(&row)?));
+    ) -> Result<Audited<Control>> {
+        let mut tx = self.pool.begin().await?;
+        lock_row(&mut tx, id).await?;
+        if let Some(settled) = settled(&mut tx, request).await? {
+            return replay(&mut tx, settled, action, id).await;
         }
-        Ok(match self.get(id).await? {
-            None => Control::Missing,
-            Some(current) if converged.contains(&current.state) => Control::Unchanged(current),
-            Some(current) => Control::Conflict(current),
-        })
+        let Some(prior) = read_row(&mut tx, id).await? else {
+            return settle(tx, Some(request), action, id, None, Control::Missing).await;
+        };
+        let control = match transition
+            .bind(id.as_str())
+            .fetch_optional(&mut *tx)
+            .await?
+        {
+            Some(row) => Control::Applied(record(&row)?),
+            None if converged.contains(&prior.state) => Control::Unchanged(prior.clone()),
+            None => Control::Conflict(prior.clone()),
+        };
+        settle(tx, Some(request), action, id, Some(prior.state), control).await
     }
 
     /// Claim one claimable row among `known`: `running` or `validating`, not
@@ -928,6 +1023,11 @@ impl BackfillStore {
             .execute(&mut *tx.tx)
             .await?;
         set_statement_timeout(&mut tx.tx, limits.validation_timeout).await?;
+        // An operator's diagnostic validation holds the lock: try again on a
+        // later claim rather than wait out its time bound.
+        if !try_validation_lock(&mut tx.tx, &claim.id).await? {
+            return Ok(None);
+        }
         let Some(current) = self.current(&mut tx, claim).await? else {
             return Ok(None);
         };
@@ -983,14 +1083,15 @@ async fn lock_row(conn: &mut PgConnection, id: &BackfillId) -> Result<()> {
 }
 
 /// Record a failed start on `current`, a `pending` row read under the lock
-/// `conn` holds. The write is fenced to the attempt and backoff as read, so
-/// a racing start that already recorded this window counts nothing more.
+/// `conn` holds, and return the row after it. The write is fenced to the
+/// generation, attempt and backoff as read, so a racing start that already
+/// recorded this window counts nothing more.
 async fn record_start_failure(
     conn: &mut PgConnection,
     current: &BackfillRecord,
     error: &StepError,
     policy: &RetryPolicy,
-) -> Result<()> {
+) -> Result<Control> {
     // scope-lint: manual: operator-global backfills table; macros add only columns and predicates
     sqlx::query(concat!(
         "UPDATE backfills SET ",
@@ -1010,7 +1111,13 @@ async fn record_start_failure(
     .bind(current.generation)
     .execute(&mut *conn)
     .await?;
-    Ok(())
+    let current = read_row(conn, &current.id)
+        .await?
+        .ok_or_else(|| DbError::InvalidData(format!("backfill {} vanished", current.id)))?;
+    Ok(Control::StartFailed {
+        current,
+        diagnostic: bounded(error.diagnostic.clone()),
+    })
 }
 
 /// A batch `COMMIT` whose acknowledgement did not arrive in time. The
@@ -1026,11 +1133,4 @@ fn commit_timed_out() -> DbError {
 
 fn bounded_description(description: &str) -> String {
     description.chars().take(MAX_DESCRIPTION_CHARS).collect()
-}
-
-/// `start` runs outside a claim, so a failing bound capture is the caller's
-/// error, not a retry-counted failure: the row stays `pending` with the
-/// diagnostic in `last_error`.
-fn step_error_to_db(error: StepError) -> DbError {
-    DbError::InvalidData(format!("backfill start failed: {}", error.diagnostic))
 }

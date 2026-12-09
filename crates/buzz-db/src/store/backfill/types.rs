@@ -426,6 +426,38 @@ pub enum Control {
     Conflict(BackfillRecord),
     /// No backfill has this ID.
     Missing,
+    /// `start` could not capture the bound. The failure is recorded on the
+    /// row, which `current` shows after the write.
+    StartFailed {
+        /// The row after the failure was recorded.
+        current: BackfillRecord,
+        /// Bounded diagnostic of the failed capture.
+        diagnostic: String,
+    },
+}
+
+impl Control {
+    /// The stable audit name of this outcome.
+    pub(crate) fn outcome(&self) -> &'static str {
+        match self {
+            Self::Applied(_) => "applied",
+            Self::Unchanged(_) => "unchanged",
+            Self::Conflict(_) => "conflict",
+            Self::Missing => "missing",
+            Self::StartFailed { .. } => "failed",
+        }
+    }
+
+    /// The row this outcome reports, if any.
+    pub fn record(&self) -> Option<&BackfillRecord> {
+        match self {
+            Self::Applied(record) | Self::Unchanged(record) | Self::Conflict(record) => {
+                Some(record)
+            }
+            Self::StartFailed { current, .. } => Some(current),
+            Self::Missing => None,
+        }
+    }
 }
 
 /// What one batch attempt did.
@@ -469,7 +501,8 @@ pub enum ValidationOutcome {
     Completed,
     /// The attempt failed; the failure is durably recorded.
     Failed(Disposition),
-    /// The claim is no longer current. Nothing committed.
+    /// The claim is no longer current, or an operator's validation of the
+    /// row is running. Nothing committed.
     Stale,
 }
 

@@ -182,6 +182,8 @@ CREATE EXTENSION IF NOT EXISTS pgcrypto;
 \i seeds/nip_fi_disconnects.sql
 \i tables/public/backfills.sql
 \i seeds/backfills.sql
+\i tables/public/backfill_audit.sql
+\i seeds/backfill_audit.sql
 
 \i tables/public/scheduled_sends.sql
 
