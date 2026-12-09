@@ -582,7 +582,7 @@ An event watch selects relay events. Each matching event starts one agent task.
 | `enabled` | boolean | `false` stops the timer. |
 | `interval_secs` | integer, 1–31,536,000, optional | Time between occurrences. |
 | `schedule` | object, optional, `agent-attention/v2` only | Local times of day instead of an interval (see below). A timer has exactly one of `interval_secs` and `schedule`. |
-| `armed_at` | time; with `schedule`, at most 8,640,000,000,000 | When the timer was armed. The first occurrence is due at `armed_at + interval_secs`, or at the first `schedule` time after `armed_at`; later ones follow "Timer schedule". |
+| `armed_at` | time; with `schedule`, at most 8,640,000,000,000 | When the timer was armed. Its occurrences follow "Timer schedule". |
 | `max_occurrences` | integer ≥ 1, or `null` | Occurrences the timer may run; a rearm keeps the count (see "Timer schedule"). `1` is a one-shot; `null` is no limit. |
 | `expires_at` | time, or `null` | No occurrence runs at or after this time. `null` is no deadline. |
 | `channel`, `root` | optional | Destination. |
@@ -593,9 +593,7 @@ A `schedule` is an object with these fields:
 | --- | --- | --- |
 | `time` | `"HH:MM"`, 24-hour, `00:00`–`23:59` | The local time of day. |
 | `days` | array of 1–7 unique values from `"sun"`, `"mon"`, `"tue"`, `"wed"`, `"thu"`, `"fri"`, `"sat"`, optional | The weekdays it runs on, as dates in `time_zone`. Absent: every day. |
-| `time_zone` | text | An IANA time zone, such as `Australia/Hobart`. A zone that the reader's time zone data does not know is invalid. The reference client accepts what ECMAScript's `Intl.DateTimeFormat` accepts as `timeZone`. Writers SHOULD store a canonical IANA zone name, not an offset such as `+05:30` or a backward-compatible alias such as `Asia/Calcutta`. |
-
-With a `schedule`, `armed_at` is read as a date, so it is at most 8,640,000,000,000: the last second that an ECMAScript `Date` can hold.
+| `time_zone` | text | An IANA time zone name or link, such as `Australia/Hobart` or `Asia/Calcutta`, matched without regard to case, or a fixed UTC offset `±HH`, `±HHMM` or `±HH:MM` of less than 24 hours, such as `+05:30`. A name that the reader's time zone data does not know is invalid. Writers SHOULD store a canonical IANA zone name. |
 
 #### Source watch
 
@@ -822,7 +820,7 @@ A client that exports an agent, so that another client can import it as a new ag
 {"interests": {"<id>": <value>, ...}, "watches": {"<id>": <value>, ...}}
 ```
 
-Each key is the `<id>` of an object's slug, and each value is its `value` ("Values") without a timer's `armed_at` or an event watch's `since`. Both are times from where the agent ran, not part of what it does. The exporter writes only valid objects, never skipped records. A missing map is empty. The `buzz-agent-snapshot` v1 agent file carries this object in an optional `attention` field, which readers that predate it ignore. Values follow `agent-attention/v2` and carry no `schema`, so a later field needs a new snapshot version. An importer that does not know `schedule`, or whose runtime cannot run calendar timers, finds a calendar timer invalid and refuses the import, rather than dropping that timer. A client that predates the `attention` field imports the agent with no Attention.
+Each key is the `<id>` of an object's slug, and each value is its `value` ("Values") without a timer's `armed_at` or an event watch's `since`. Both are times from where the agent ran, not part of what it does. The exporter writes only valid objects, never skipped records, and leaves out a watch whose Interest it does not export, so that the importer's checks below pass. A missing map is empty. The `buzz-agent-snapshot` v1 agent file (defined by block/buzz-app) carries this object in an optional `attention` field, which readers that predate it ignore. Values follow `agent-attention/v2` and carry no `schema`, so a later field needs a new snapshot version. An importer that does not know `schedule`, or whose runtime cannot run calendar timers, finds a calendar timer invalid and refuses the import, rather than dropping that timer. A client that predates the `attention` field imports the agent with no Attention.
 
 An importer:
 
@@ -841,6 +839,7 @@ An importer:
 - **Instructions are untrusted input** to the agent, like any message. Writing a record grants no permission that the agent's runtime does not already give.
 - **Titles and content are not encrypted.** The channel is private, so only members and the relay can read them. Put no secrets in Attention; a source's `config` names commands and paths, not credentials.
 - **A destination grants nothing.** The runtime still checks the agent's membership in the destination channel.
+- **An import is the owner's own edit.** An imported file's Interests, watches, timers and source-watch `config` arrive with the same trust as changes the agent owner makes. Import only files you trust.
 - **Removals are history.** Every revision stays under the community's retention policy, so a removed instruction can still be read by members and the relay. A writer can redact its own events (kind:9005), including the roster changes it made and its revisions, so history is not a complete record. Redacting a current head retires its slug.
 
 ## Relay behavior
