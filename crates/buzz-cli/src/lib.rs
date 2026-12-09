@@ -10,6 +10,7 @@ mod credentials;
 mod desktop_provider;
 mod error;
 mod federated_identity;
+pub mod git_carrier;
 mod help_tree;
 mod links;
 mod validate;

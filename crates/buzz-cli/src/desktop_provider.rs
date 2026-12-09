@@ -758,6 +758,71 @@ pub fn inherited() -> Result<Option<(Endpoint, String)>, CliError> {
     Ok(Some((endpoint, inherited.token)))
 }
 
+/// A Git-only provider handle (`git_scope`): one repository, one service,
+/// short-lived. Git's process tree holds this, never the parent token.
+#[derive(serde::Deserialize, serde::Serialize, Clone)]
+pub struct GitHandle {
+    pub url: String,
+    pub token: String,
+    pub repo_url: String,
+    #[serde(default)]
+    pub service: String,
+}
+
+impl GitHandle {
+    /// Ask the provider behind `endpoint`/`token` for a handle limited to
+    /// `repo_url` and `service`.
+    pub async fn issue(
+        endpoint: &Endpoint,
+        token: &str,
+        repo_url: &str,
+        service: &str,
+    ) -> Result<Self, CliError> {
+        let raw = call(
+            endpoint,
+            Some(token),
+            true,
+            "git_scope",
+            &[repo_url.to_owned(), service.to_owned()],
+        )
+        .await
+        .map_err(|e| e.into_cli("git_scope"))?;
+        let mut handle: Self = serde_json::from_str(&raw)
+            .map_err(|_| CliError::Auth("Buzz desktop: unreadable `git_scope` answer".into()))?;
+        if !usable_token(&handle.token) {
+            return Err(CliError::Auth(
+                "Buzz desktop: `git_scope` returned an unusable token".into(),
+            ));
+        }
+        handle.service = service.to_owned();
+        Ok(handle)
+    }
+
+    /// Headers for one Git HTTP request (`git_http_auth`).
+    pub async fn http_auth(&self, method: &str, url: &str) -> Result<(String, String), CliError> {
+        #[derive(serde::Deserialize)]
+        struct Answer {
+            authorization: String,
+            #[serde(default)]
+            federated_identity: String,
+        }
+        let endpoint = Endpoint::parse(&self.url)?;
+        let raw = call(
+            &endpoint,
+            Some(&self.token),
+            true,
+            "git_http_auth",
+            &[method.to_owned(), url.to_owned()],
+        )
+        .await
+        .map_err(|e| e.into_cli("git_http_auth"))?;
+        let answer: Answer = serde_json::from_str(&raw).map_err(|_| {
+            CliError::Auth("Buzz desktop: unreadable `git_http_auth` answer".into())
+        })?;
+        Ok((answer.authorization, answer.federated_identity))
+    }
+}
+
 fn usable_token(token: &str) -> bool {
     !token.is_empty() && token.bytes().all(|b| b.is_ascii_graphic())
 }
