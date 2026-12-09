@@ -830,11 +830,13 @@ async fn a_slow_batch_shrinks_the_next() {
 
 /// One psql session runs every batch: the script starts psql three times
 /// (the plan, the session, the plan again), however many batches it runs.
+/// The plan reads go to PLAN_DATABASE_URL, the batches to DATABASE_URL.
 ///
-/// Mutation: start psql for each batch → RED.
+/// Mutations: start psql for each batch → RED; read the plan from
+/// DATABASE_URL → RED.
 #[tokio::test]
 #[ignore = "requires Postgres"]
-async fn one_psql_session_runs_every_batch() {
+async fn one_psql_session_runs_every_batch_and_the_plan_reads_its_own_url() {
     use std::os::unix::fs::PermissionsExt;
 
     let (pool, scratch) = ScratchDb::migrated(&admin_url().await, "relay_lists_session").await;
@@ -842,7 +844,8 @@ async fn one_psql_session_runs_every_batch() {
     let mut seed = Seed::new(&pool).await;
     let (_, head) = seed_list(&pool, &mut seed, &[0; 6]).await;
 
-    // A psql on PATH that counts its starts, then runs the real one.
+    // A psql on PATH that records the URL of each start, then runs the real
+    // one.
     let mut which = std::process::Command::new("sh");
     which.args(["-c", "command -v psql"]);
     let real = String::from_utf8(with_pg_bin(&mut which).output().unwrap().stdout).unwrap();
@@ -853,7 +856,7 @@ async fn one_psql_session_runs_every_batch() {
     std::fs::write(
         &shim,
         format!(
-            "#!/bin/sh\necho start >> '{}'\nexec '{}' \"$@\"\n",
+            "#!/bin/sh\necho \"$1\" >> '{}'\nexec '{}' \"$@\"\n",
             calls.display(),
             real.trim()
         ),
@@ -871,7 +874,10 @@ async fn one_psql_session_runs_every_batch() {
         .and_then(|(_, value)| value)
         .map(|value| value.to_string_lossy().into_owned())
         .unwrap_or_default();
-    run.env("PATH", format!("{}:{path}", dir.display()));
+    // The same database under another URL, so the log tells them apart.
+    let plan_url = format!("{db_url}?application_name=relay-lists-plan");
+    run.env("PATH", format!("{}:{path}", dir.display()))
+        .env("PLAN_DATABASE_URL", &plan_url);
     let output = run.output().unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);
     let starts = std::fs::read_to_string(&calls).unwrap_or_default();
@@ -883,6 +889,10 @@ async fn one_psql_session_runs_every_batch() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(stdout.contains("ran 6 batches"), "{stdout}");
-    assert_eq!(starts.lines().count(), 3, "psql starts: {starts}");
+    assert_eq!(
+        starts.lines().collect::<Vec<_>>(),
+        vec![plan_url.as_str(), db_url.as_str(), plan_url.as_str()],
+        "psql starts: {starts}"
+    );
     assert_eq!(seed.ids(&pool).await, vec![head]);
 }

@@ -32,8 +32,17 @@
 # (for example, one an old relay soft-deleted during the run); run it again.
 # It is safe to stop and rerun at any point.
 #
+# PLAN_DATABASE_URL, if set, is where the plan is read (the list at the
+# start, the count at the end, and --dry-run); batches always run on
+# DATABASE_URL. On a large deployment, point it at a reader: the plan scans
+# every relay-signed list row and counts their event_mentions rows, which
+# can take minutes. A reader is safe because each batch checks every row
+# again on the writer, and a row stays superseded: the newer row in its list
+# is never one this script deletes. Replica lag can leave a just-deleted row
+# in the closing count; run it again.
+#
 # Usage:
-#   DATABASE_URL=postgres://... \
+#   DATABASE_URL=postgres://... [PLAN_DATABASE_URL=postgres://...] \
 #     scripts/maintenance/delete_superseded_relay_lists.sh \
 #     [--dry-run | --rehearse] [--batch-size N] [--max-batch-size N] \
 #     [--max-mentions N] [--target-ms MS] [--max-batches N] [--pause SECONDS] \
@@ -134,13 +143,14 @@ check_count --max-batches "$max_batches" 0 100000000
     exit 2
 }
 : "${DATABASE_URL:?set DATABASE_URL}"
+plan_url=${PLAN_DATABASE_URL:-$DATABASE_URL}
 lock_timeout=${LOCK_TIMEOUT:-5s}
 statement_timeout=${STATEMENT_TIMEOUT:-60s}
 plan_sql="$(cd "$(dirname "$0")" && pwd)/plan_superseded_relay_list_deletes.sql"
 # created_at goes out and back in as text, so fix its format.
 export PGTZ=UTC PGDATESTYLE=ISO
 
-psql_base=(psql "$DATABASE_URL" -X -q -v ON_ERROR_STOP=1 -v relay_pubkey="$relay_pubkey")
+psql_base=(psql "$plan_url" -X -q -v ON_ERROR_STOP=1 -v relay_pubkey="$relay_pubkey")
 if [[ -n $host ]]; then
     psql_base+=(-v community_host="$host")
 fi
