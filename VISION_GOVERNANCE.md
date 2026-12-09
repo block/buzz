@@ -152,11 +152,11 @@ operator-enforced private-only publishing policy is a separate feature.
 The relay hosts channel-bound Git repositories and supports NIP-34 pull
 requests, NIP-FI identity, and signed governance commands. Repo management
 requires admin-level authority in the bound channel. Community admins can set
-a floor and designate trusted check producers. Repo admins can set labels and
-add rules. Recorded owners can issue and revoke stored agent grants, capped
-by the owner's current role. Each push that reaches the land goes through a
-single policy decision. A successful land commits the ref state and its
-receipt together. See [Git governance](docs/git-governance.md) for the
+a floor, set repository labels, and designate trusted check producers. Repo
+admins can add rules. Recorded owners can issue and revoke stored agent
+grants, capped by the owner's current role. Each push that reaches the land
+goes through a single policy decision. A successful land commits the ref
+state and its receipt together. See [Git governance](docs/git-governance.md) for the
 rules the relay evaluates and the records it keeps.
 
 Work channels per branch remain a convention. Code owners, reviewer groups,

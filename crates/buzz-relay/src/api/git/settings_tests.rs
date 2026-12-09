@@ -6803,7 +6803,7 @@ mod external_infra {
     /// rules, adopts m1 before it applies; writes then build on m1.
     #[tokio::test]
     #[ignore = "requires isolated Postgres, Redis and MinIO"]
-    async fn r9_governing_adopts_a_pending_legacy_push_first() {
+    async fn governing_adopts_a_pending_legacy_push_first() {
         use super::super::super::land::{committed_for_write, coordinate};
         for document in ["floor", "rules"] {
             let f = Fixture::new().await;
@@ -6966,10 +6966,10 @@ mod external_infra {
 
     /// The enable's sweep follows the command's own checks: a command that
     /// will be refused moves no row, and an accepted command's replay reads
-    /// no object, so it succeeds with the store down. (Wren on e08a2bd23.)
+    /// no object, so it succeeds with the store down.
     #[tokio::test]
     #[ignore = "requires isolated Postgres, Redis and MinIO"]
-    async fn r9_a_refused_or_replayed_enable_touches_no_repository() {
+    async fn a_refused_or_replayed_enable_touches_no_repository() {
         use super::super::super::land::coordinate;
         let mut f = Fixture::new().await;
         let repo = coordinate(&f.owner.public_key().to_hex(), &f.repo);
@@ -7039,7 +7039,7 @@ mod external_infra {
     /// nothing, and the same enable succeeds once the check can finish.
     #[tokio::test]
     #[ignore = "requires isolated Postgres, Redis and MinIO"]
-    async fn r9_an_enable_whose_sweep_fails_is_refused_until_it_can_check() {
+    async fn an_enable_whose_sweep_fails_is_refused_until_it_can_check() {
         use super::super::super::land::{committed_for_write, coordinate};
         let f = Fixture::new().await;
         let repo = coordinate(&f.owner.public_key().to_hex(), &f.repo);
@@ -7191,7 +7191,7 @@ mod external_infra {
         assert_eq!(row(&f).await, Some(digest));
     }
 
-    // ---- PR 9873 r9 lane A: stranded repositories ----------------------
+    // Cache recovery and legacy adoption
 
     /// Hydrate `loaded` as receive-pack does into a fresh scratch dir named
     /// `dir`, and point `branch` at a new commit on top of `main` (or on
@@ -7235,9 +7235,9 @@ mod external_infra {
         let tree = git(push.path(), &[&wt, "write-tree"]).await;
         let mut args = vec![
             "-c",
-            "user.name=lane-a",
+            "user.name=Cache Test",
             "-c",
-            "user.email=lane-a@example.invalid",
+            "user.email=cache-test@example.invalid",
             "commit-tree",
             tree.trim(),
             "-m",
@@ -7423,10 +7423,9 @@ mod external_infra {
     /// between commit and pointer seed: no cache, no row manifest. It lands
     /// M1 (parent `None`); then the seed's create-only PUT beats the land's
     /// cache write. The repository must stay writable.
-    /// (Wes 4846921596, Will 4847165964.)
     #[tokio::test]
     #[ignore = "requires isolated Postgres, Redis and MinIO"]
-    async fn r9_seed_wins_after_a_fresh_push() {
+    async fn seed_wins_after_a_fresh_push() {
         use super::super::super::land::{committed_for_write, coordinate, write_cache, Verdict};
         let mut f = Fixture::new().await;
         let event = announce_fresh(&mut f, nostr::Timestamp::now());
@@ -7498,10 +7497,9 @@ mod external_infra {
     /// 2. A first land commits row M1 but its cache write fails, so no
     /// pointer exists. A same-owner re-announce then seeds the empty pointer
     /// E through `ensure_manifest_pointer`. The next push must land.
-    /// (Wes 4846921596, second paragraph.)
     #[tokio::test]
     #[ignore = "requires isolated Postgres, Redis and MinIO"]
-    async fn r9_reannounce_after_a_lost_cache_write() {
+    async fn reannounce_after_a_lost_cache_write() {
         use super::super::super::land::Verdict;
         let mut f = Fixture::new().await;
         let now = nostr::Timestamp::now().as_secs();
@@ -7542,10 +7540,9 @@ mod external_infra {
     /// 3. A relay that predates the land pushes twice (M2 on M1, M3 on M2)
     /// by the pointer alone while the row is at M1 and the repository is
     /// ungoverned. Reads must serve M3 and a push must land on it.
-    /// (Will 4847165983.)
     #[tokio::test]
     #[ignore = "requires isolated Postgres, Redis and MinIO"]
-    async fn r9_legacy_push_two_hops() {
+    async fn legacy_push_two_hops() {
         use super::super::super::land::{committed_for_read, coordinate, Verdict};
         let f = Fixture::new().await;
         let repo = coordinate(&f.owner.public_key().to_hex(), &f.repo);
@@ -7576,10 +7573,10 @@ mod external_infra {
     /// no serving lease writes the pointer: the default-branch GET
     /// (`settings.rs:88`) and receive-pack before it takes its lease
     /// (`transport.rs:1537` vs `:2324`, driven by a request with no
-    /// commands, which never takes one). (Wes 4846921690.)
+    /// commands, which never takes one).
     #[tokio::test]
     #[ignore = "requires isolated Postgres, Redis and MinIO"]
-    async fn r9_no_pointer_write_outside_a_lease() {
+    async fn no_pointer_write_outside_a_lease() {
         use super::super::super::store::{CasOutcome, Precond};
         let f = Fixture::new().await;
         let owner = f.owner.public_key().to_hex();
@@ -7638,10 +7635,9 @@ mod external_infra {
     /// 6. Only the exact announce-time seed trails the row. An empty
     /// parentless cache with another HEAD, or with a publish stamp, carries a
     /// choice the row lacks: a push is refused and the pointer is kept.
-    /// (Wren, lane A review.)
     #[tokio::test]
     #[ignore = "requires isolated Postgres, Redis and MinIO"]
-    async fn r9_only_the_exact_seed_trails() {
+    async fn only_the_exact_seed_trails() {
         use super::super::super::manifest::{pointer_key, Manifest};
         use super::super::super::store::{CasOutcome, Precond};
         let f = Fixture::new().await;
@@ -7699,7 +7695,7 @@ mod external_infra {
     /// (parent M1, parent M0) and the cache still at M0. A push must land.
     #[tokio::test]
     #[ignore = "requires isolated Postgres, Redis and MinIO"]
-    async fn r9_two_lost_cache_writes_in_a_row() {
+    async fn two_lost_cache_writes_in_a_row() {
         use super::super::super::land::Verdict;
         let f = Fixture::new().await;
         let m0 = f.snapshot().await;

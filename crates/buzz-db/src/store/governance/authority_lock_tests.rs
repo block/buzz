@@ -412,7 +412,7 @@ async fn multi_channel_membership_writer_takes_locks_in_uuid_order() {
 
 /// Only a repository sweep carries the preflight's freshness to the commit:
 /// a command that sweeps nothing gets no token, so a wait for the commit
-/// fence can't stretch its 120 seconds. (Wren on 18b7a35f6.)
+/// fence can't stretch its 120 seconds.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn only_a_sweep_carries_freshness_to_the_commit() {

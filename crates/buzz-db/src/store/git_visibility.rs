@@ -71,6 +71,7 @@ pub(crate) fn push_filter(q: &mut QueryBuilder<Postgres>, event: &str, reader: &
 // Bound both the depth and the total number of expanded nodes, including
 // repeated paths. A malformed, missing, cyclic or out-of-budget link cannot
 // establish an audience. Deleted ancestors still carry binding evidence.
+// A linear series fits 17 patches: the current patch and 16 ancestors.
 const MAX_ANCESTRY_DEPTH: i32 = 16;
 const MAX_ANCESTRY_NODES: i32 = 128;
 

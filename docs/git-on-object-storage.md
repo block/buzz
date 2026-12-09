@@ -1130,7 +1130,7 @@ serving leases to drain, then freezes the inventory.
 
 | Module | Restores | Result |
 |---|---|---|
-| `fixed` | the code at lane A | satisfies `safety` |
+| `fixed` | the implemented cache protocol | satisfies `safety` |
 | `doorWriteOnly` | a door repairing the cache with no lease | violates `noWriteAfterFreeze` |
 | `oneHopTrailOnly` | only the row's parent trails | violates `noStrand` |
 | `seedRaceOnly` | the seed that wins after a first push does not trail | violates `noStrand` |
@@ -1146,7 +1146,7 @@ serving leases to drain, then freezes the inventory.
 | `seedGovernedOnly` | a governed load seeds an empty row from any cache | violates `noLateServe` |
 | `unleasedAdvanceOnly` | the load's advance of a cache at the bound writes with no lease | violates `noWriteAfterFreeze` |
 | `fixedNearBound` | nothing, with `HOPS` = 2 | satisfies `safety` |
-| `current` | the code before lane A | violates `safety` |
+| `current` | cache recovery and door write fencing disabled | violates `safety` |
 
 ```
 quint run docs/spec/GitCache.qnt --main fixed --invariant safety \
@@ -1168,7 +1168,7 @@ the command if that check fails, and then commits governance. The model
 takes "after the command is authorized" as a precondition of `sweep` and
 doesn't prove that ordering; in the code, `newly_governed` runs the
 command's own `admit` first and selects only repositories nothing governs
-yet, and `r9_a_refused_or_replayed_enable_touches_no_repository` checks that
+yet, and `a_refused_or_replayed_enable_touches_no_repository` checks that
 a refused command or a replay moves no row. A reservation with an existing
 pointer and no committed manifest is initialized from that pointer. An
 announcement still awaiting its first pointer can complete or roll back.

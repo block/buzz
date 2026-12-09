@@ -192,7 +192,7 @@ Every record is an entry in the community's hash-chained audit log
 | Action | Written when |
 |---|---|
 | `git_landed` | A land committed a push or default-branch change, in the same transaction as the change. |
-| `git_refused` | A land refused the change (same transaction, nothing moved), or the pre-receive hook refused it before any land ran. The hook's receipt is best effort: the push is refused whether or not it commits. |
+| `git_refused` | A land refused the change in its transaction, or a pre-land check refused the push. A pre-storage secret-scan refusal has `stage: "scan"`. The scan and pre-receive hook record refusals on a best effort basis. |
 | `git_read` | A governed read was authorized and recorded before delivery, as below. |
 | `git_evidence` | Evidence (kind:9061) was admitted. |
 | `governance_changed` | A governance document changed. |
@@ -263,6 +263,14 @@ These reads produce no `git_read` entry:
 
 Other logging may also see these reads. The audit log is the record this
 document describes.
+
+### NIP-34 ancestry limit
+
+The relay follows at most 16 links to resolve the audience of a NIP-34
+event. A linear series can contain 17 patches, including the patch being
+read. From the eighteenth patch onward, its unresolved ancestor withholds
+the patch from every reader, including the author and channel members.
+This applies even if the patch has its own repository tag.
 
 ## What the proofs cover
 

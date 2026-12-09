@@ -34,6 +34,12 @@ how reviews and checks count, the receipts it writes) is described in
 [VISION_GOVERNANCE.md](../../VISION_GOVERNANCE.md). This NIP defines only
 what goes over the wire.
 
+Buzz follows at most 16 links when resolving NIP-34 ancestry for reads. A
+linear series can contain 17 patches, including the patch being read. A
+link beyond the bound withholds that patch from every reader, including
+its author and channel members, even if the patch has its own repository
+tag. See the [governance guide](../git-governance.md#nip-34-ancestry-limit).
+
 ## Conventions
 
 - A **key** or **event ID** is 64 lowercase hexadecimal characters. Uppercase
@@ -55,7 +61,10 @@ what goes over the wire.
   meanings from the same bytes.
 - Each named tag appears exactly once with exactly one value. A relay MUST
   reject a missing, repeated or malformed one, and any tag not listed for the
-  kind. Every kind also allows one NIP-OA `auth` tag.
+  kind. The three client kinds may carry an optional NIP-OA `auth` tag.
+  An event with more than one `auth` tag supplies no valid owner
+  attestation under [NIP-OA](NIP-OA.md). The relay still applies the
+  normal authorization checks, including any recorded owner link.
 - A relay MUST reject a command or evidence whose `created_at` is more than
   120 seconds from its own clock. The exception is resubmitting an event it
   already accepted, which it answers as accepted without applying it again.
@@ -92,13 +101,14 @@ differs. `absent` never recreates a document that was created once.
 | `trusted` | `trusted` | A community admin |
 | `labels:<repo>` | `labels` | A community admin |
 | `rules:<repo>` | `rules` | An admin of the repository's channel |
-| `bind:<repo>` | `bind` | An admin of both the current and the new channel |
+| `bind:<repo>` | `bind` | Admin authority in the current channel and direct admin authority in the destination |
 
-An agent writes as its recorded NIP-OA owner allows. For a community
-document, its owner must also be a community admin. For `rules` and `bind`,
-an agent that is not itself a channel admin needs a live `manage` grant
-(`kind:9062`) from an owner who is. The document's authority then lapses
-when the grant does.
+For a community document, an agent and its recorded owner must both be
+community admins. For `rules` and the current-channel check on `bind`, an
+agent may administer the channel directly or use a live `manage` grant
+(`kind:9062`) from an owner who administers that channel. For `bind`, the
+signer must also administer the destination in their own right. An expired
+grant can no longer authorize an edit. The accepted document stays in force.
 
 ```jsonc
 // floor: community-wide requirements, label schema and the grant lifetime cap

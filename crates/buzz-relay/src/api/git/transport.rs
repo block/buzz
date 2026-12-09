@@ -7400,9 +7400,8 @@ mod off_mode_precedence_tests {
                     // ── git-receive-pack (POST): same-key admission → 404 ─────
                     //
                     // receive-pack checks repository write access
-                    // before the permit, hydration or the subprocess (Will
-                    // 4847166082), as upload-pack does, so an admitted request
-                    // for this absent repo stops there with exactly 404
+                    // before the permit, hydration or the subprocess, so an
+                    // admitted request for this absent repo stops with 404
                     // `repository not found`. Any NIP-FI denial (401
                     // `authentication required\n`, 403 `evidence rejected\n` /
                     // `authorization denied\n`, 503 `authorization unavailable\n`)
