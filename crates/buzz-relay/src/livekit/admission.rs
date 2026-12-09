@@ -113,6 +113,14 @@ pub(crate) async fn check_membership_for_admission(
             })?;
         &parent_record
     };
+    // A group takes no posts. This is the channel itself, or the parent that
+    // an ephemeral huddle's lifecycle events go to (a group never has a ttl).
+    // A channel's type never changes, so no commit-time recheck is needed.
+    if crate::handlers::groups::is_group(&write_scope.channel_type) {
+        return Err(AdmissionRefusal::Denied(
+            crate::handlers::groups::GROUP_TAKES_NO_POSTS,
+        ));
+    }
     let scope_member = state
         .is_member_cached(tenant.community(), lifecycle_parent_id, pubkey_bytes)
         .await
@@ -175,7 +183,9 @@ pub(crate) async fn check_membership_for_admission(
     }
 
     // Auto-add path: private ephemeral channel + caller is member of parent.
-    if channel.ttl_seconds.is_some() {
+    // With `admin_adds` on, only the huddle's owners and admins add anyone,
+    // so nobody is auto-added on the parent's authority.
+    if channel.ttl_seconds.is_some() && !channel.admin_adds {
         let parent_member = state
             .is_member_cached(tenant.community(), lifecycle_parent_id, pubkey_bytes)
             .await

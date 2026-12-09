@@ -109,6 +109,17 @@ pub(super) async fn prepare(
             .await
             .map_err(|_| Error::unavailable())?
         {
+            // `admin_adds` turned on since the pre-check: no auto-add.
+            if buzz_db::channel_members::channel_write_settings_in_transaction(
+                membership.tx(),
+                huddle,
+            )
+            .await
+            .map_err(|_| Error::unavailable())?
+            .is_none_or(|settings| settings.admin_adds)
+            {
+                return Err(denied());
+            }
             membership
                 .insert_auto_membership(huddle, actor, channel_created_by)
                 .await

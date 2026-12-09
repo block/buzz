@@ -444,6 +444,8 @@ pub struct HuddleChannelAuthority {
     pub roles: Vec<(Uuid, Vec<u8>, Option<String>)>,
     /// Each key's effective ban and timeout, in `keys` order.
     pub restrictions: Vec<crate::moderation::RestrictionState>,
+    /// Whether the community itself admits only roster members.
+    pub members_only: bool,
     /// Each key's direct relay membership, in `keys` order.
     pub relay_members: Vec<bool>,
     /// The first key's stored agent owner, if it is a bound agent.
@@ -518,11 +520,9 @@ async fn read_huddle_channel_authority(
         huddle_read_hook::after_channel(community_id).await;
     }
     // Last, so a pause after the channels shows restrictions share their snapshot.
-    let (relay_members, restrictions) =
-        crate::moderation::membership_and_restrictions_on(conn, community_id, keys)
-            .await?
-            .into_iter()
-            .unzip();
+    let (members_only, reads) =
+        crate::moderation::membership_and_restrictions_on(conn, community_id, keys).await?;
+    let (relay_members, restrictions) = reads.into_iter().unzip();
     let agent_owner = match keys.first() {
         Some(agent) => sqlx::query_scalar(
             "SELECT agent_owner_pubkey FROM users WHERE community_id = $1 AND pubkey = $2",
@@ -539,6 +539,7 @@ async fn read_huddle_channel_authority(
         linked,
         roles,
         restrictions,
+        members_only,
         relay_members,
         agent_owner,
     })

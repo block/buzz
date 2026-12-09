@@ -1789,3 +1789,111 @@ async fn presence_reads_relay_membership_and_restrictions_from_one_snapshot() {
     mock.server.abort();
     let _ = mock.server.await;
 }
+
+/// Presence re-judges a seat against rules main added to channel writes: a
+/// community's own members-only setting (with the deployment floor off) and
+/// a group, which takes no huddle.
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn presence_withdraws_seats_in_members_only_communities_and_groups() {
+    let fixture = crate::api::bridge::postgres_tests::bridge_handler_test_state()
+        .await
+        .unwrap();
+    let mut state = (*fixture).clone();
+    Arc::make_mut(&mut state.config).require_relay_membership = false;
+    let host = format!("policy-{}.local", Uuid::new_v4());
+    let community = state
+        .db
+        .ensure_configured_community(buzz_db::Scope::Fleet, &host)
+        .await
+        .unwrap()
+        .id;
+    let creator = Keys::generate();
+    let actor = Keys::generate();
+    let huddle = state
+        .db
+        .create_channel(
+            buzz_db::Scope::Home(community),
+            "policy",
+            buzz_db::channel::ChannelType::Stream,
+            buzz_db::channel::ChannelVisibility::Private,
+            None,
+            &creator.public_key().to_bytes(),
+            None,
+        )
+        .await
+        .unwrap()
+        .id;
+    state
+        .db
+        .add_member(
+            buzz_db::Scope::Channel(community, huddle),
+            &actor.public_key().to_bytes(),
+            buzz_db::channel::MemberRole::Member,
+            Some(&creator.public_key().to_bytes()),
+        )
+        .await
+        .unwrap();
+    let mock = Mock::start().await;
+    state.livekit = Arc::new(mock.control.clone().into());
+    let party = Party {
+        key: Key::from_bytes(actor.public_key().to_bytes()),
+        admission: 1,
+        community: community.as_uuid().as_u128(),
+        owner: None,
+        authorized: true,
+        timed_out: false,
+    };
+    let room = Room::Main {
+        community: party.community,
+        huddle: huddle.as_u128(),
+    };
+    let info = participant(
+        &mock,
+        &party,
+        &room,
+        huddle,
+        vec![TrackSource::Microphone as i32],
+        true,
+        (chrono::Utc::now().timestamp() + 15) as u64,
+    );
+    let seated = || super::sweep::main_seat(&state, party.community, huddle.as_u128(), &info);
+    let exec = |sql: &'static str, id: Uuid| {
+        let pool = state.db.pool().clone();
+        async move {
+            sqlx::query(sql).bind(id).execute(&pool).await.unwrap();
+        }
+    };
+    assert!(
+        seated().await.unwrap().is_some(),
+        "control: an open community seats a member"
+    );
+
+    exec(
+        "UPDATE communities SET require_relay_membership=true WHERE id=$1",
+        *community.as_uuid(),
+    )
+    .await;
+    assert!(
+        seated().await.unwrap().is_none(),
+        "a non-member kept a seat in a members-only community"
+    );
+    exec(
+        "UPDATE communities SET require_relay_membership=false WHERE id=$1",
+        *community.as_uuid(),
+    )
+    .await;
+    assert!(seated().await.unwrap().is_some(), "control: reopened");
+
+    exec(
+        "UPDATE channels SET channel_type='group',admin_adds=true WHERE id=$1",
+        huddle,
+    )
+    .await;
+    assert!(
+        seated().await.unwrap().is_none(),
+        "a group kept a huddle seat"
+    );
+    mock.server.abort();
+    let _ = mock.server.await;
+}

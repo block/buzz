@@ -345,7 +345,7 @@ fn authority(
     // Each key is a direct member, or the actor is a delegated agent whose
     // owner (the second key) is one. An open relay requires neither.
     let owner_member = owner.is_some() && read.relay_members[1];
-    let members = !state.config.require_relay_membership
+    let members = !(state.config.require_relay_membership || read.members_only)
         || read
             .relay_members
             .iter()
@@ -363,6 +363,7 @@ fn authority(
         && read.linked
         && read.channels.iter().all(|channel| {
             channel.archived_at.is_none()
+                && !crate::handlers::groups::is_group(&channel.channel_type)
                 && read
                     .roles
                     .iter()

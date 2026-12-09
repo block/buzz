@@ -204,7 +204,7 @@ pub(crate) async fn handle(
         .collect();
     #[cfg(test)]
     crate::nip_fi_test_hooks::before_huddle_mint_authority_read(principal.tenant.community()).await;
-    let reads = buzz_db::moderation::membership_and_restrictions_in_transaction(
+    let (members_only, reads) = buzz_db::moderation::membership_and_restrictions_in_transaction(
         &mut tx,
         &keys.iter().map(|key| key.as_slice()).collect::<Vec<_>>(),
     )
@@ -212,7 +212,7 @@ pub(crate) async fn handle(
     .map_err(|_| Error::unavailable())?;
     let owner_member = reads.get(1).is_some_and(|(member, _)| *member);
     for (i, (member, restriction)) in reads.iter().enumerate() {
-        if state.config.require_relay_membership
+        if (state.config.require_relay_membership || members_only)
             && !member
             && !(i == 0 && delegated && owner_member)
         {

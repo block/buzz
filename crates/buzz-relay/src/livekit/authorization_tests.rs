@@ -195,11 +195,13 @@ async fn http_huddle_authority_requires_both_scopes_and_commits_auto_add_only_on
         (f.child, "guest"),
         (f.parent, "archive"),
         (f.child, "archive"),
+        (f.child, "admin_adds"),
+        // Last: the link stays deleted.
         (f.parent, "unlink"),
     ] {
         f.role(f.parent, &f.actor, Some("member")).await;
         f.role(f.child, &f.actor, None).await;
-        sqlx::query("UPDATE channels SET archived_at=NULL,created_by=$3 WHERE community_id=$1 AND id=ANY($2)")
+        sqlx::query("UPDATE channels SET archived_at=NULL,admin_adds=false,created_by=$3 WHERE community_id=$1 AND id=ANY($2)")
             .bind(f.community.as_uuid())
             .bind(vec![f.parent, f.child])
             .bind(f.creator.public_key().to_bytes().to_vec())
@@ -235,6 +237,15 @@ async fn http_huddle_authority_requires_both_scopes_and_commits_auto_add_only_on
             "unlink" => {
                 sqlx::query("UPDATE events SET deleted_at=NOW() WHERE community_id=$1 AND channel_id=$2 AND kind=48100")
                 .bind(f.community.as_uuid()).bind(f.parent).execute(f.state.db.pool()).await.unwrap();
+            }
+            // Only the huddle's owners and admins add anyone now.
+            "admin_adds" => {
+                sqlx::query("UPDATE channels SET admin_adds=true WHERE community_id=$1 AND id=$2")
+                    .bind(f.community.as_uuid())
+                    .bind(scope)
+                    .execute(f.state.db.pool())
+                    .await
+                    .unwrap();
             }
             // The huddle UUID now names a row with another creator: only the
             // locked row's creator may select the link.
@@ -1106,5 +1117,112 @@ async fn http_mint_reads_relay_membership_and_restrictions_from_one_snapshot() {
         status == StatusCode::FORBIDDEN
             || (status == StatusCode::OK && can_publish(&response) == false),
         "mint granted a microphone no committed state allowed: {status} {response}"
+    );
+}
+
+/// Rules main added to channel writes hold for a huddle join: a group takes
+/// no huddle, `admin_adds` auto-adds nobody into a private huddle, and a
+/// community's own members-only setting is read in the mint's snapshot.
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn http_join_honors_groups_admin_adds_and_community_members_only() {
+    let f = Fixture::new().await;
+    let set = |sql: &'static str, id: Uuid| {
+        let (pool, community) = (f.state.db.pool().clone(), f.community);
+        async move {
+            sqlx::query(sql)
+                .bind(community.as_uuid())
+                .bind(id)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+    };
+    f.role(f.parent, &f.actor, Some("member")).await;
+    f.role(f.child, &f.actor, None).await;
+
+    set(
+        "UPDATE channels SET admin_adds=true WHERE community_id=$1 AND id=$2",
+        f.child,
+    )
+    .await;
+    let (status, response) = f.join(f.child, Some(f.parent), &f.actor, None).await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "admin_adds auto-added: {response}"
+    );
+    assert!(!f.member().await);
+    set(
+        "UPDATE channels SET admin_adds=false WHERE community_id=$1 AND id=$2",
+        f.child,
+    )
+    .await;
+    let (status, response) = f.join(f.child, Some(f.parent), &f.actor, None).await;
+    assert_eq!(status, StatusCode::OK, "control: auto-add: {response}");
+    assert!(f.member().await);
+
+    set(
+        "UPDATE channels SET channel_type='group',admin_adds=true WHERE community_id=$1 AND id=$2",
+        f.parent,
+    )
+    .await;
+    f.role(f.parent, &f.actor, Some("member")).await;
+    for (channel, parent) in [(f.child, Some(f.parent)), (f.parent, None)] {
+        let (status, response) = f.join(channel, parent, &f.actor, None).await;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "a group took a huddle: {response}"
+        );
+    }
+    set(
+        "UPDATE channels SET channel_type='stream',admin_adds=false WHERE community_id=$1 AND id=$2",
+        f.parent,
+    )
+    .await;
+    f.role(f.parent, &f.actor, Some("member")).await;
+
+    // The actor is no relay member and the deployment floor is off. The
+    // community closes after the HTTP admission checks, before the mint's
+    // authority read: the mint must see it.
+    let (status, response) = f.join(f.child, Some(f.parent), &f.actor, None).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "control: open community: {response}"
+    );
+    let (arrived, release) = crate::nip_fi_test_hooks::huddle_mint_authority_hook::arm(f.community);
+    let joining = {
+        let (state, host, child, parent, actor) = (
+            f.state.clone(),
+            f.host.clone(),
+            f.child,
+            f.parent,
+            f.actor.clone(),
+        );
+        tokio::spawn(async move {
+            let path = format!("/huddle/{child}");
+            let body =
+                serde_json::to_vec(&json!({"op":"join", "parent_channel_id":parent})).unwrap();
+            let signed = proof(&actor, &host, &path, &body);
+            request_with_tag(state, &host, &path, &signed, &body, None).await
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(10), arrived)
+        .await
+        .unwrap()
+        .unwrap();
+    sqlx::query("UPDATE communities SET require_relay_membership=true WHERE id=$1")
+        .bind(f.community.as_uuid())
+        .execute(f.state.db.pool())
+        .await
+        .unwrap();
+    release.notify_one();
+    let (status, response) = joining.await.unwrap();
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "mint ignored the community's members-only setting: {response}"
     );
 }
