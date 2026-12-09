@@ -14,6 +14,26 @@ fn auth(keys: &Keys) -> IngestAuth {
     }
 }
 
+/// These fixtures reserve repository names without publishing a Git pointer.
+/// Serve missing GETs locally so the sweep exercises the real storage client.
+pub(super) async fn use_empty_git_store(state: &mut std::sync::Arc<crate::state::AppState>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = axum::Router::new().fallback_service(axum::routing::get(|| async {
+        axum::http::StatusCode::NOT_FOUND
+    }));
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    std::sync::Arc::make_mut(state).git_store = crate::api::git::store::GitStore::new(
+        &format!("http://{addr}"),
+        "fixture",
+        "fixture",
+        "fixture",
+        "us-east-1",
+        buzz_media::config::S3AddressingStyle::Path,
+    )
+    .unwrap();
+}
+
 async fn fixture() -> (
     std::sync::Arc<crate::state::AppState>,
     buzz_core::TenantContext,
@@ -35,7 +55,7 @@ async fn fixture_on(
 }
 
 async fn fixture_with_channel_on(
-    state: std::sync::Arc<crate::state::AppState>,
+    mut state: std::sync::Arc<crate::state::AppState>,
 ) -> (
     std::sync::Arc<crate::state::AppState>,
     buzz_core::TenantContext,
@@ -43,6 +63,7 @@ async fn fixture_with_channel_on(
     Evidence,
     uuid::Uuid,
 ) {
+    use_empty_git_store(&mut state).await;
     let tenant = community(&state, "git-evidence").await;
     let keys = Keys::generate();
     let channel = create_channel(&state, &tenant, &keys, &[]).await;

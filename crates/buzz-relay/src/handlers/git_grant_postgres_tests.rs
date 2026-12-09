@@ -355,7 +355,8 @@ async fn only_the_recorded_owner_grants_within_its_role() {
 #[tokio::test]
 #[ignore = "requires PostgreSQL"]
 async fn the_floor_caps_a_grant_at_issuance() {
-    let f = F::new().await;
+    let mut f = F::new().await;
+    super::governance_postgres_tests::use_empty_git_store(&mut f.state).await;
     let scope = f.scope();
     f.role(f.channel, &f.owner, Some("admin")).await;
     f.submit(&f.grant_event(&f.owner, &f.agent, &scope, GrantAction::Push, None))
