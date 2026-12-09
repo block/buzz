@@ -146,19 +146,23 @@ its periodic history read until the new subscription is live.
   buffer under 1000, never more), newest first. A `limit` above it, or none,
   is clamped to it, like any NIP-01 relay clamps. The cap is headroom, not an
   exact fit: it keeps the replays of the subscriptions a connection may hold
-  well inside the send buffer that the connection's other backfills share,
-  and a replay frame that still finds the buffer full waits for room (see
-  above) before the connection ends. A client that gets a full page keeps the
-  live REQ open and reads the rest of the history separately, with a request
-  that leaves out the `buzz:mentions` marker (a REQ or a `POST /query`) and
-  whose filter adds `until` set to the `created_at` of the page's last row
-  and `before_id` set to its `id`. The last row is the last in the order
-  received: the oldest `created_at` and, among rows with that `created_at`,
-  the highest `id`. `before_id` is 64 hex characters; both fields go in the
-  filter object, and `before_id` without `until` is rejected. `until`
-  alone includes its own second, so timestamp-only paging could return the
-  same full page again. The client repeats from the last row of each page and
-  stops on a short page, deduplicating by event ID.
+  well inside the send buffer that the connection's other backfills share, and
+  a replay frame that still finds the buffer full waits for room (see above)
+  before the connection ends. A client that gets a full page keeps the live
+  REQ open and reads the history separately, with `POST /query` requests that
+  leave out the `buzz:mentions` marker. A REQ would not do: with no `#h` it
+  also delivers live events, which can arrive among its page before EOSE. The
+  first query uses the same `since` as the marked REQ. Each later one adds
+  `until` set to the `created_at` of the previous history-only page's last row
+  and `before_id` set to its `id`. A cursor never comes from a REQ's frames: a
+  live EVENT taken as the last row would skip the rows between it and the real
+  one. The last row is the last in the order received: the oldest `created_at`
+  and, among rows with that `created_at`, the highest `id`. `before_id` is 64
+  hex characters; both fields go in the filter object, and `before_id` without
+  `until` is rejected. `until` alone includes its own second, so
+  timestamp-only paging could return the same full page again. The client
+  repeats from the last row of each page and stops on a short page,
+  deduplicating by event ID.
 - Each such REQ reads its history from the relay's primary database, since a
   lagging replica could miss a mention committed before live delivery was in
   place. When replica reads are enabled (`BUZZ_REPLICA_READ_MAX_AGE_MS`) this
