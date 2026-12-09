@@ -131,7 +131,10 @@ running `start`, so the same flow also
 **Prerequisite:** every running relay must be on the release that supports
 blue/green fan-out and backfill fencing (migrations `0125` and `0126`) before
 running `start`. An older relay taking the indexer lease mid-build would drain
-tagged rows into `active` instead of `building`.
+tagged rows into `active` instead of `building`. When the rebuild changes the
+mapping, every relay must also support both the active generation's version
+and the new one, from before `start` until after `promote`: see
+[Changing the mapping](#changing-the-mapping).
 
 1. Confirm the active generation's backfill is complete:
    `buzz-admin search-index list` shows `"state": "active"` and
@@ -404,7 +407,12 @@ To move from version N-1 to N:
 release: an older release ignores a `building` generation it cannot write,
 but aborting leaves nothing half built. There is no binary rollback past
 `promote`: the active generation is then version N, which an older release
-cannot read. Fix forward instead.
+cannot read. Fix forward instead. If the new mapping itself is the problem,
+there is one way back, and only while searches can still be served from
+Postgres: set `buzz.relay.search.backend` to `0`, roll back the release, and
+run [`replace`](#replacing-the-index) with the older release's `buzz-admin`.
+It builds a version N-1 generation, and searches run on Postgres until its
+backfill finishes.
 
 **New query features wait for `promote`.** While N-1 is active, a search
 that needs a field only version N has has no index that can answer it, and no
