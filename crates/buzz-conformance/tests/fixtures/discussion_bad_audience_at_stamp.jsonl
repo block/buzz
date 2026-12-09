@@ -33,3 +33,5 @@
 {"schema_version":1,"origin":"relay","action":{"type":"grant","reader":"g","repo":"r1"}}
 {"schema_version":1,"origin":"relay","action":{"type":"deliver","pass":"p8","event":"c2","conn":"conn-g","reader":"g","coord":{"state":"resolved","repo":"r1"},"required":[{"channel":"00000000-0000-0000-0000-000000000001","private":true,"member":false,"in_scope":true}],"verdict":"withheld"}}
 {"schema_version":1,"origin":"relay","action":{"type":"pass","pass":"p8","path":"count","seam":"http_count","candidates":1}}
+{"schema_version":1,"origin":"relay","action":{"type":"deliver","pass":"p10","event":"c2","conn":"conn-x","reader":"x","coord":{"state":"resolved","repo":"r1"},"required":[{"channel":"00000000-0000-0000-0000-000000000001","private":true,"member":false,"in_scope":true}],"verdict":"withheld"}}
+{"schema_version":1,"origin":"relay","action":{"type":"pass","pass":"p10","path":"history","seam":"feed_mentions","candidates":1}}

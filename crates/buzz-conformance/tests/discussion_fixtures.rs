@@ -35,6 +35,7 @@ const SEAMS: &[&str] = &[
     "count",
     "http_query",
     "http_count",
+    "feed_mentions",
 ];
 const ALL: Coverage<'static> = Coverage {
     kinds: KINDS,
@@ -178,6 +179,10 @@ fn good() -> Vec<S> {
         }),
         deliver("p8", "c2", "g", repo(), req(true, false), W),
         pass("p8", Count, "http_count", 1),
+        // The mentions feed is a history read: the outsider tagged in the
+        // private reply still does not get it.
+        deliver("p10", "c2", "x", repo(), req(true, false), W),
+        pass("p10", History, "feed_mentions", 1),
     ]
 }
 
@@ -281,6 +286,17 @@ fn grant_is_audience() -> Vec<S> {
 // before its root exists.
 fn orphan_uses_own_a_tag() -> Vec<S> {
     with(3, stamp("reply", repo(), Phase::Ingest, Some("issue")))
+}
+
+// Coverage: a history page over the relay's 1,024-row observation budget.
+// It traces every delivered candidate and the first 1,024 withheld ones, and
+// closes with its full candidate count, so replay cannot certify it.
+fn over_budget_page() -> Vec<S> {
+    let mut t = good();
+    t.push(deliver("p9", "note", "x", Coord::NotRepo, vec![], D));
+    t.extend((0..1024).map(|_| deliver("p9", "issue", "x", repo(), req(true, false), W)));
+    t.push(pass("p9", History, "req_history", 5000));
+    t
 }
 
 // Coverage: a fanout that judged two candidates and traced one.
@@ -468,6 +484,15 @@ fn a_silent_seam_fails() {
         "discussion_bad_guard_dropped.jsonl",
         &guard_dropped(),
         Want::Breach("search exited without recording"),
+    );
+}
+
+#[test]
+fn an_over_budget_page_fails() {
+    fails(
+        "discussion_bad_over_budget_page.jsonl",
+        &over_budget_page(),
+        Want::Breach("req_history judged 5000 candidates but traced 1025"),
     );
 }
 

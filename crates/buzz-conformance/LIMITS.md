@@ -130,7 +130,7 @@ existing e2e suite with a `JsonlTracer` per request and assert
 five properties against facts the relay emits. Its fixtures run in
 `cargo test -p buzz-conformance --test discussion_fixtures`. Traces
 recorded from live laps replay with
-`BUZZ_DISCUSSION_TRACES=<dir> BUZZ_DISCUSSION_SEAMS=fanout,req_history,search,count,http_query,http_count cargo test -p buzz-conformance --test discussion_replay`.
+`BUZZ_DISCUSSION_TRACES=<dir> BUZZ_DISCUSSION_SEAMS=fanout,req_history,search,count,http_query,http_count,feed_mentions cargo test -p buzz-conformance --test discussion_replay`.
 What it still does not see:
 
 - **Resolution from tags.** The checker derives a reply's repository from
@@ -152,10 +152,17 @@ What it still does not see:
 - **Fixture preludes.** A rolling-upgrade scenario starts from state an old
   relay wrote (`origin: fixture`). That state is the test's claim, not
   something observed.
-- **Observation budget.** A history or search page records at most 1,024
-  withheld candidates, and its `pass` still counts every candidate. A page
-  over the budget therefore fails replay as a short pass. The failure is
-  deliberate: replay can't certify candidates it never saw, so a run with
-  that much withheld data proves nothing about that page.
+- **Traced reads run a different query.** With tracing on, history and
+  COUNT skip recent-pass splitting and the per-channel lateral, and page in a
+  CTE so withheld rows can be seen. The audience predicate is the same code
+  in both modes; the query around it is not. Replay therefore proves the
+  traced shapes only. The untraced shapes are covered by the untraced laps
+  and the existing unit tests, not by replay.
+- **Observation budget.** A traced history page or COUNT records every
+  delivered candidate and at most 1,024 withheld ones, and its `pass` still
+  counts every candidate. A pass over the budget therefore fails replay as a
+  short pass (`discussion_bad_over_budget_page.jsonl`). The failure is
+  deliberate: replay doesn't vouch for candidates it never saw, so a run
+  with that much withheld data proves nothing about that page.
 - **Ancestry bound.** The checker restates the relay's depth bound of 16
   links. It does not restate the 128-node budget.

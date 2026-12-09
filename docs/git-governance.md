@@ -394,7 +394,7 @@ five properties of `GitDiscussionAudience.tla`. The relay emits each ingest
 stamp, each delivery candidate on every path (live, history, search, count),
 each eviction at membership revocation, and the membership, binding and grant
 writes. The checker rebuilds audience from those writes and never trusts the
-inputs a delivery reports. Three limits apply (full list in
+inputs a delivery reports. Five limits apply (full list in
 `crates/buzz-conformance/LIMITS.md`):
 
 - It derives a reply's repository from its root's stamp and parses no tags.
@@ -403,6 +403,12 @@ inputs a delivery reports. Three limits apply (full list in
   it, and so is credential scope (`in_scope`).
 - Withholding is always allowed. Over-withholding is caught by the laps,
   not by the replay.
+- Traced reads run a different query. History and COUNT skip recent-pass
+  splitting and the per-channel lateral, and page in a CTE. Those shapes are
+  covered by the untraced laps and the existing unit tests, not by replay.
+- Over 1,024 withheld candidates the trace stops observing, and replay
+  reports that pass as a coverage breach rather than vouching for rows it
+  never saw.
 
 **Limits the decision keeps on purpose.** Each one fails closed or is
 documented as unsupported:
