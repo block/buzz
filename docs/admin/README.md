@@ -57,6 +57,29 @@ operator origin and an authorized operator’s NIP-98 signature over the full re
 The relay authenticates the operator, not a Builderlab end-user session; the
 operator is responsible for choosing the appropriate member pubkey.
 
+`POST /operator/communities/members` with
+`{"community_id": "<uuid>", "pubkey": "<64-char hex>", "action": "add" | "remove"}`
+adds a member or removes one, with the effect of a NIP-43 kind 9030 or 9031
+command. Both are idempotent and return `{community_id, pubkey, changed}`, where
+`changed` is false when the member was already present or already gone. Removing
+the owner returns `409 is_owner`. A removal that deleted the row but could not
+finish closing the member's live sessions returns `503 revoke_incomplete`; the
+caller retries the removal until it returns 200.
+`GET /operator/communities/members?community_id=<uuid>&after=<pubkey>&limit=<1-500>`
+returns `{members: [{pubkey, role}], next_after}`, ordered by pubkey; pass
+`next_after` as `after` for the next page, and it is null on the last one.
+Both use the same operator origin and NIP-98 signature as the `joined` route.
+
+`POST /operator/communities/membership-policy` with body
+`{"community_id": "<uuid>", "expected_host": "<host>", "require_relay_membership": true}`
+closes a community to non-members (`false` reopens it) and drops this pod's
+live non-member sessions; other pods drop theirs on their next sweep.
+`GET /operator/communities/membership-policy?community_id=<uuid>&expected_host=<host>`
+returns the stored and effective setting. `buzz-admin membership-policy` wraps
+both (`close`, `open`, `status`). Open communities do not add users to
+`relay_members`, so closing one drops everyone not on the roster: add members
+first.
+
 #### Auto-discovery via NIP-11
 
 When `BUZZ_ADMIN_HOST` is set, the relay advertises the admin API origin in its
@@ -335,8 +358,9 @@ the delete preview. It prints the member npubs and message `note`/`nevent` ids
 to paste. Rerunning it restores the seeded state, including deleted messages,
 restrictions, kicked message authors and feedback status. It refuses, writing
 nothing, while a seeded report or admin action is still in progress; finish or
-cancel it first. To use it from the desktop admin console with `just dev`, add
-these to `.env` and restart `just dev`:
+cancel it first. To use it from the desktop admin console (the desktop app
+lives in [block/buzz-app](https://github.com/block/buzz-app)), add these to
+`.env` and restart the relay:
 
 ```bash
 BUZZ_ADMIN_HOST=admin.localhost:3000

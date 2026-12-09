@@ -805,6 +805,100 @@ async fn match_nothing_reads_take_no_connection() {
     );
 }
 
+/// Routed reads naming NIP-SL schedule kinds (`30360` or `30361`) must pin
+/// directly to the writer pool without touching the reader pool across all
+/// three routed entry points (`query_events_routed`,
+/// `query_events_routed_bounded`, and `count_events_routed`), while a normal
+/// kind (`9`) still routes through the reader first.
+#[tokio::test]
+async fn schedule_kind_routed_reads_skip_reader_pool() {
+    use buzz_core::kind::{KIND_SCHEDULE_INSTRUCTION, KIND_SCHEDULE_STATUS};
+    use metrics_util::debugging::DebuggingRecorder;
+
+    let dead_pool = || {
+        sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_millis(200))
+            .connect_lazy("postgres://unused@127.0.0.1:1/unused") // sadscan:disable np.postgres.1
+            .expect("lazy pool")
+    };
+    let mut db = Db::from_pools(dead_pool(), dead_pool());
+    db.set_replica_read_max_age_for_tests(Some(std::time::Duration::from_secs(3600)));
+    db.fence().force_open_for_tests(chrono::Utc::now());
+    let community = CommunityId::from_uuid(Uuid::new_v4());
+
+    let query_for = |kinds: Vec<i32>| {
+        let mut q = EventQuery::for_community(community);
+        q.kinds = Some(kinds);
+        q.limit = Some(1);
+        q
+    };
+
+    for (label, kinds) in [
+        ("instruction", vec![KIND_SCHEDULE_INSTRUCTION as i32]),
+        ("status", vec![KIND_SCHEDULE_STATUS as i32]),
+        ("mixed", vec![9, KIND_SCHEDULE_INSTRUCTION as i32]),
+    ] {
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        let q = query_for(kinds);
+
+        db.query_events_routed(q.scope(), "test", &q)
+            .await
+            .expect_err("dead writer pool must fail");
+        db.query_events_routed_bounded(q.scope(), "test", &q)
+            .await
+            .expect_err("dead writer pool must fail");
+        db.count_events_routed(q.scope(), "test", &q)
+            .await
+            .expect_err("dead writer pool must fail");
+
+        let roles: std::collections::BTreeSet<_> = snapshotter
+            .snapshot()
+            .into_vec()
+            .into_iter()
+            .filter(|(key, _, _, _)| key.key().name() == "buzz_db_pool_acquire_attempts_total")
+            .filter_map(|(key, _, _, _)| {
+                key.key()
+                    .labels()
+                    .find(|label| label.key() == "pool_role")
+                    .map(|label| label.value().to_owned())
+            })
+            .collect();
+        assert_eq!(
+            roles,
+            ["writer"].map(str::to_owned).into(),
+            "{label} routed reads must pin directly to writer without trying reader"
+        );
+    }
+
+    // Control: a non-schedule kind still attempts the reader first.
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let control = query_for(vec![9]);
+    db.query_events_routed(control.scope(), "test", &control)
+        .await
+        .expect_err("dead pools must fail");
+    let control_roles: std::collections::BTreeSet<_> = snapshotter
+        .snapshot()
+        .into_vec()
+        .into_iter()
+        .filter(|(key, _, _, _)| key.key().name() == "buzz_db_pool_acquire_attempts_total")
+        .filter_map(|(key, _, _, _)| {
+            key.key()
+                .labels()
+                .find(|label| label.key() == "pool_role")
+                .map(|label| label.value().to_owned())
+        })
+        .collect();
+    assert_eq!(
+        control_roles,
+        ["reader", "writer"].map(str::to_owned).into(),
+        "control kind:9 read must try reader before falling back to writer"
+    );
+}
+
 #[test]
 fn read_budget_zero_disables_and_large_values_clamp_to_staleness() {
     assert_eq!(read_budget_from_ms(0), None, "0 = bounded routing off");
@@ -1733,6 +1827,290 @@ async fn query_events_routed_defaults_dark_and_routes_covered_when_enabled() {
         "budget set + covered-eligible must route to the replica"
     );
     assert!(!contents(&rows).contains("writer-only"));
+}
+
+/// Compare the actual routes before and after adding Git authorization to
+/// the same synthetic workload, with a fresh replica and bounded reads enabled.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn git_visibility_routes_history_and_count_to_primary() {
+    use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+
+    let (writer, _writer_db) = ScratchDb::migrated(&admin_url().await, "git_route_w").await;
+    let (replica, _replica_db) = ScratchDb::migrated(&admin_url().await, "git_route_r").await;
+    let mut db = Db::from_pools(writer, replica);
+    db.set_replica_read_max_age_for_tests(Some(std::time::Duration::from_secs(30)));
+    db.fence().force_open_for_tests(chrono::Utc::now());
+    let community = CommunityId::from_uuid(Uuid::new_v4());
+    let pubkey = nostr::Keys::generate().public_key().to_bytes();
+    let reader = crate::git_visibility::Reader {
+        pubkey,
+        channel_ids: None,
+    };
+    let issue = buzz_core::kind::KIND_GIT_ISSUE as i32;
+    let mut kindless_id = EventQuery::for_community(community);
+    kindless_id.ids = Some(vec![vec![0; 32]]);
+    let mut kindless_author = EventQuery::for_community(community);
+    kindless_author.authors = Some(vec![pubkey.to_vec()]);
+
+    let with_kinds = |kinds| {
+        let mut query = EventQuery::for_community(community);
+        query.kinds = Some(kinds);
+        query
+    };
+    let sample = [
+        (kindless_id, 2, 0),
+        (kindless_author, 2, 0),
+        (with_kinds(vec![issue]), 2, 2),
+        (with_kinds(vec![9, issue]), 2, 2),
+        (with_kinds(vec![9]), 2, 0),
+        (with_kinds(vec![]), 1, 1),
+    ];
+    let mut baseline_replica = 0;
+    let mut shifted = 0;
+    let mut observed = Vec::new();
+    let mut expected = Vec::new();
+    for (mut query, expected_replica, expected_shift) in sample {
+        for (authorized, path) in [(false, "git_sample_baseline"), (true, "git_sample_current")] {
+            let recorder = DebuggingRecorder::new();
+            let snapshot = recorder.snapshotter();
+            let _guard = metrics::set_default_local_recorder(&recorder);
+            if authorized && crate::git_visibility::can_match(query.kinds.as_deref()) {
+                query.git_reader = Some(reader.clone());
+            }
+            db.query_events_routed(query.scope(), path, &query)
+                .await
+                .unwrap();
+            db.count_events_routed(query.scope(), path, &query)
+                .await
+                .unwrap();
+
+            let mut replica_routes = 0;
+            let mut forced_primary = 0;
+            for (key, _, _, value) in snapshot.snapshot().into_vec() {
+                if key.key().name() != "buzz_db_route_decision" {
+                    continue;
+                }
+                let DebugValue::Counter(count) = value else {
+                    continue;
+                };
+                let labels = || key.key().labels();
+                replica_routes += count
+                    * u64::from(
+                        labels()
+                            .any(|label| label.key() == "decision" && label.value() == "replica"),
+                    );
+                forced_primary +=
+                    count
+                        * u64::from(labels().any(|label| {
+                            label.key() == "reason" && label.value() == "git_visibility"
+                        }));
+            }
+            if authorized {
+                observed.push((replica_routes, forced_primary));
+                expected.push((expected_replica - expected_shift, expected_shift));
+                shifted += forced_primary;
+            } else {
+                assert_eq!(replica_routes, expected_replica);
+                assert_eq!(forced_primary, 0);
+                baseline_replica += replica_routes;
+            }
+        }
+    }
+    eprintln!("Git route sample: {shifted}/{baseline_replica} baseline replica routes shifted");
+    assert_eq!(observed, expected);
+}
+
+/// A Git candidate forces a fresh page and COUNT, even when the replica
+/// still has channel membership the reader lost on the primary.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn kindless_replica_candidates_recheck_git_on_primary() {
+    let (writer, writer_db) = ScratchDb::migrated(&admin_url().await, "git_probe_w").await;
+    let (replica, replica_db) = ScratchDb::migrated(&admin_url().await, "git_probe_r").await;
+    let owner = nostr::Keys::generate();
+    let community = CommunityId::from_uuid(Uuid::new_v4());
+    let channel = Uuid::new_v4();
+    let public_channel = Uuid::new_v4();
+    let base = 1_700_000_000;
+    let chat = signed_event_at(&owner, "ordinary mixedquery", base);
+    let repo = nostr::EventBuilder::new(nostr::Kind::Custom(30617), "repository mixedquery")
+        .tag(nostr::Tag::identifier("app"))
+        .custom_created_at(nostr::Timestamp::from(base + 1))
+        .sign_with_keys(&owner)
+        .unwrap();
+    for pool in [&writer, &replica] {
+        // Exercise deployments whose FTS projection includes Git metadata.
+        // Empty migration-backed fixtures install a narrower allowlist in 0008.
+        sqlx::raw_sql(
+            "ALTER TABLE events DROP COLUMN search_tsv; \
+             ALTER TABLE events ADD COLUMN search_tsv tsvector GENERATED ALWAYS AS (\
+                 CASE WHEN kind IN (9, 30617) THEN to_tsvector('simple', content) END\
+             ) STORED",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        seed_community_channel(pool, *community.as_uuid(), channel, &owner).await;
+        sqlx::query("UPDATE channels SET visibility='private' WHERE community_id=$1 AND id=$2")
+            .bind(community.as_uuid())
+            .bind(channel)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO git_repo_names (community_id, repo_id, owner_pubkey, channel_id) VALUES ($1, 'app', $2, $3)")
+            .bind(community.as_uuid())
+            .bind(owner.public_key().to_hex())
+            .bind(channel)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO channels (id, community_id, name, channel_type, visibility, created_by) \
+             VALUES ($1, $2, 'public chat', 'stream', 'open', $3)",
+        )
+        .bind(public_channel)
+        .bind(community.as_uuid())
+        .bind(owner.public_key().to_bytes().as_slice())
+        .execute(pool)
+        .await
+        .unwrap();
+        crate::test_support::insert_historical_event(pool, community, &chat, public_channel).await;
+        crate::test_support::insert_historical_event(pool, community, &repo, channel).await;
+        sqlx::query("UPDATE events SET channel_id = NULL WHERE community_id=$1 AND id=$2")
+            .bind(community.as_uuid())
+            .bind(repo.id.as_bytes().as_slice())
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+    let replica_only = signed_event_at(&owner, "ordinary replica", base + 2);
+    crate::test_support::insert_historical_event(
+        &replica,
+        community,
+        &replica_only,
+        public_channel,
+    )
+    .await;
+    let search = crate::SearchStore::connect(&DbConfig {
+        database_url: writer_db.url().to_owned(),
+        read_database_url: Some(replica_db.url().to_owned()),
+        ..DbConfig::default()
+    })
+    .unwrap();
+    let mut fts = crate::search::SearchQuery {
+        community,
+        q: "mixedquery".into(),
+        channel_scope: crate::search::ChannelScope::Any,
+        kinds: None,
+        authors: None,
+        since: None,
+        until: None,
+        page: 1,
+        per_page: 1,
+        mode: crate::search::SearchMode::FullText,
+        sort: crate::search::SearchSort::Newest,
+        from: None,
+    };
+    let reader = crate::git_visibility::Reader {
+        pubkey: owner.public_key().to_bytes(),
+        channel_ids: None,
+    };
+    let hits = search
+        .search_git_visible(&fts, reader.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        hits.hits[0].event_id,
+        repo.id.to_bytes(),
+        "positive Git search control"
+    );
+    let hit_key = [(repo.id.to_bytes(), repo.created_at.as_secs() as i64)];
+    let hydrated = search
+        .hydrate_git_visible(Scope::Community(community), &hit_key, reader.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        hydrated[0].event.id, repo.id,
+        "positive Git hydration control"
+    );
+    sqlx::query(
+        "UPDATE channel_members SET removed_at = now() WHERE community_id=$1 AND channel_id=$2",
+    )
+    .bind(community.as_uuid())
+    .bind(channel)
+    .execute(&writer)
+    .await
+    .unwrap();
+    let mut db = Db::from_pools(writer.clone(), replica);
+    db.set_replica_read_max_age_for_tests(Some(std::time::Duration::from_secs(30)));
+    db.fence().force_open_for_tests(chrono::Utc::now());
+    let mut query = EventQuery::for_community(community);
+    query.ids = Some(vec![
+        repo.id.to_bytes().to_vec(),
+        chat.id.to_bytes().to_vec(),
+    ]);
+    query.limit = Some(1);
+    query.git_reader = Some(reader.clone());
+    let page = db
+        .query_events_routed(query.scope(), "git_probe", &query)
+        .await
+        .unwrap();
+    assert_eq!(
+        page.iter().map(|row| row.event.id).collect::<Vec<_>>(),
+        [chat.id]
+    );
+    assert_eq!(
+        db.count_events_routed(query.scope(), "git_probe", &query)
+            .await
+            .unwrap(),
+        1
+    );
+    let rows = db
+        .query_events_routed_bounded(query.scope(), "git_probe", &query)
+        .await
+        .unwrap();
+    assert_eq!(
+        rows.iter().map(|row| row.event.id).collect::<Vec<_>>(),
+        [chat.id]
+    );
+    let hits = search
+        .search_git_visible(&fts, reader.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        hits.hits[0].event_id,
+        chat.id.to_bytes(),
+        "primary fills the missed Git slot"
+    );
+    // Exhaust the application writer pool. The dedicated search pool can
+    // still recheck and discard the previously authorized Git hit.
+    let mut checked_out = Vec::new();
+    for _ in 0..writer.options().get_max_connections() {
+        checked_out.push(writer.acquire().await.unwrap());
+    }
+    let hydrated = search
+        .hydrate_git_visible(
+            Scope::Community(community),
+            &hit_key,
+            query.git_reader.unwrap(),
+        )
+        .await
+        .expect("Git search hydration must not need an application writer connection");
+    assert!(
+        hydrated.is_empty(),
+        "hydrate with current Git authorization"
+    );
+    drop(checked_out);
+    eprintln!("Git visibility controls passed for page, COUNT, search, and hydration.");
+
+    fts.q = "ordinary".into();
+    let hits = search.search_git_visible(&fts, reader).await.unwrap();
+    assert_eq!(
+        hits.hits[0].event_id,
+        replica_only.id.to_bytes(),
+        "ordinary first page stays on replica"
+    );
 }
 
 /// COUNT is bounded-only (rev 5 deletion-visibility rule): a

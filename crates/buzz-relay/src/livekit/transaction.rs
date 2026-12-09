@@ -129,8 +129,12 @@ pub(super) async fn prepare(
                 )
                 .await
                 .map_err(|_| Error::unavailable())?
-                .is_some_and(|(visibility, join_role)| {
-                    crate::handlers::ingest::non_member_may_post(&visibility, &join_role)
+                .is_some_and(|settings| {
+                    crate::handlers::ingest::non_member_may_post(
+                        &settings.visibility,
+                        &settings.join_role,
+                        settings.admin_adds,
+                    )
                 }),
             };
             if !allowed {

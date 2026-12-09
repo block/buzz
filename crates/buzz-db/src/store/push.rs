@@ -1277,7 +1277,9 @@ pub async fn author_admitted(
                     SELECT 1 FROM community_bans b \
                     WHERE b.community_id = $1 AND b.pubkey IN (SELECT pubkey FROM principals) \
                       AND b.banned AND (b.ban_expires_at IS NULL OR b.ban_expires_at > now())) \
-            AND (NOT $3 OR EXISTS ( \
+            AND (NOT ($3 OR COALESCE(( \
+                    SELECT require_relay_membership FROM communities WHERE id = $1), true)) \
+                 OR EXISTS ( \
                     SELECT 1 FROM relay_members rm \
                     WHERE rm.community_id = $1 AND rm.pubkey IN ( \
                         SELECT encode(p.pubkey, 'hex') FROM principals p \
@@ -1973,6 +1975,7 @@ mod postgres_tests {
         query.kinds = Some(vec![30_350]);
         query.authors = Some(vec![keys.public_key().to_bytes().to_vec()]);
         query.d_tag = Some("install".to_string());
+        query.reader = Some(keys.public_key().to_bytes().to_vec());
         query.limit = Some(1);
         let events = crate::event::query_events(&pool, &query)
             .await

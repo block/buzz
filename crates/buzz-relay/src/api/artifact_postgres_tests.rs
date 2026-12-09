@@ -543,7 +543,8 @@ async fn lifecycle_routes_duplicate_replay_delete_and_redaction() {
     let filter = serde_json::from_value(json!({"kinds":[45010],"#h":[f.home],"since":0})).unwrap();
     let query = crate::handlers::req::build_event_query_from_filter(
         &filter,
-        f.owner.public_key().as_bytes(),
+        &f.owner.public_key().to_bytes(),
+        None,
         &f.state,
         f.community,
     )

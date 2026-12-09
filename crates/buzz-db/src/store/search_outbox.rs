@@ -80,16 +80,27 @@ pub(crate) async fn enable(pool: &PgPool) -> Result<()> {
                       AND table_name = 'search_outbox' \
                       AND column_name = 'parked_at' \
                 ) \
+                AND EXISTS ( \
+                    SELECT 1 FROM information_schema.columns \
+                    WHERE table_schema = 'public' \
+                      AND table_name = 'search_outbox' \
+                      AND column_name = 'generation' \
+                ) \
                 AND to_regclass('public.search_index_version') IS NOT NULL \
-                AND to_regclass('public.search_index_generations') IS NOT NULL",
+                AND EXISTS ( \
+                    SELECT 1 FROM information_schema.columns \
+                    WHERE table_schema = 'public' \
+                      AND table_name = 'search_index_generations' \
+                      AND column_name = 'promoted_at' \
+                )",
     )
     .fetch_one(pool)
     .await?;
     if !exists {
         return Err(crate::DbError::InvalidData(
-            "the search_outbox table (with parked_at), search_index_version sequence or \
-             search_index_generations table is missing; run migrations before enabling \
-             search indexing"
+            "the search_outbox table (with parked_at and generation), search_index_version \
+             sequence or search_index_generations table (with promoted_at) is missing; run \
+             migrations before enabling search indexing"
                 .into(),
         ));
     }
@@ -294,6 +305,26 @@ pub struct SearchDocument {
     pub mentions: Vec<String>,
 }
 
+/// One claimed row in [`SearchOutboxBatch`].
+struct ClaimedRow {
+    id: Uuid,
+    event_id: [u8; 32],
+    event_created_at: DateTime<Utc>,
+    generation: Option<i64>,
+}
+
+/// Per-generation outcomes for a batch's events, passed to
+/// [`SearchOutboxBatch::complete_for_generations`].
+#[derive(Debug, Clone, Default)]
+pub struct GenerationOutcome {
+    /// The generation that was written.
+    pub generation: i64,
+    /// Events that failed transiently for this generation.
+    pub retry: Vec<[u8; 32]>,
+    /// Events this generation refused for good.
+    pub park: Vec<[u8; 32]>,
+}
+
 /// Rows claimed for one community, with the current state of their events.
 ///
 /// Holds an admitted transaction, so the community cannot be fenced for
@@ -303,7 +334,7 @@ pub struct SearchDocument {
 pub struct SearchOutboxBatch {
     tx: CommunityTx,
     /// Claimed rows and the events they name.
-    rows: Vec<(Uuid, [u8; 32])>,
+    rows: Vec<ClaimedRow>,
     /// Events to write to the index.
     pub documents: Vec<SearchDocument>,
     /// Queued events that are gone, deleted or not searchable: their
@@ -337,49 +368,108 @@ impl SearchOutboxBatch {
         self.parked
     }
 
+    /// Whether this batch has no documents to write or remove (for example,
+    /// when a claim only dropped rows tagged with retired generations).
+    pub fn is_empty(&self) -> bool {
+        self.documents.is_empty() && self.removed.is_empty()
+    }
+
+    /// Whether every claimed row in this batch targets `generation` (either
+    /// untagged `NULL` or explicitly tagged with `generation`).
+    pub fn all_target(&self, generation: i64) -> bool {
+        self.rows
+            .iter()
+            .all(|row| row.generation.is_none() || row.generation == Some(generation))
+    }
+
+    /// The documents and removals in this batch that target `generation`:
+    /// events with a `NULL` (all writable) row or a row tagged with
+    /// `generation`.
+    pub fn targets_for(&self, generation: i64) -> (Vec<SearchDocument>, Vec<[u8; 32]>) {
+        let targeted: std::collections::BTreeSet<[u8; 32]> = self
+            .rows
+            .iter()
+            .filter(|row| row.generation.is_none() || row.generation == Some(generation))
+            .map(|row| row.event_id)
+            .collect();
+        let documents = self
+            .documents
+            .iter()
+            .filter(|doc| targeted.contains(&doc.event_id))
+            .cloned()
+            .collect();
+        let removed = self
+            .removed
+            .iter()
+            .copied()
+            .filter(|event| targeted.contains(event))
+            .collect();
+        (documents, removed)
+    }
+
     /// Delete the claimed rows and commit. Call once the index holds the
-    /// batch.
+    /// batch. Test-only: production code must use [`Self::complete_for_generations`]
+    /// so outcomes are tied to the specific generations that were actually written.
+    #[cfg(test)]
     pub async fn complete(self) -> Result<()> {
         self.complete_with(&[], &[]).await
     }
 
-    /// Finish a batch with per-event outcomes and commit:
-    /// - For an active batch, events in `retry` stay untouched (`parked_at IS NULL`)
-    ///   so a later batch claims them again immediately.
-    /// - For a parked batch, events in `retry` have `parked_at` refreshed to
-    ///   `now()`, rotating them behind the cooldown so a persistently failing
-    ///   parked batch cannot starve other communities.
-    /// - Events in `park` (and not in `retry`) keep one row marked with
-    ///   `parked_at = now()`, so normal claims and backfill skip them while
-    ///   rate-limited parked retries still re-read them later.
-    /// - Every other event's claimed rows, and any stale parked rows for the
-    ///   events that succeeded or were re-parked, are deleted.
-    ///
-    /// Safe because this batch holds the partition advisory lock for every
-    /// event it claimed, and new writes insert rows with `parked_at IS NULL`.
+    /// Finish a batch with uniform per-event outcomes across all currently
+    /// writable generations and commit. Test-only.
+    #[cfg(test)]
     pub async fn complete_with(mut self, retry: &[[u8; 32]], park: &[[u8; 32]]) -> Result<()> {
+        let current_writable: Vec<i64> = sqlx::query_scalar(
+            "SELECT generation FROM search_index_generations \
+             WHERE state IN ('active', 'building') \
+             ORDER BY generation",
+        )
+        .fetch_all(self.tx.conn())
+        .await?;
+        if current_writable.is_empty() {
+            return self.complete_without_generations(retry, park).await;
+        }
+        let outcomes: Vec<GenerationOutcome> = current_writable
+            .into_iter()
+            .map(|generation| GenerationOutcome {
+                generation,
+                retry: retry.to_vec(),
+                park: park.to_vec(),
+            })
+            .collect();
+        self.complete_for_generations(&outcomes).await
+    }
+
+    /// Legacy single-lane completion used only when no generations are
+    /// recorded in `search_index_generations` (such as unit/DB tests that
+    /// exercise the outbox without registering a generation).
+    #[cfg(test)]
+    async fn complete_without_generations(
+        mut self,
+        retry: &[[u8; 32]],
+        park: &[[u8; 32]],
+    ) -> Result<()> {
         let community = self.tx.community();
         let mut done_rows: Vec<Uuid> = Vec::new();
         let mut park_rows: Vec<Uuid> = Vec::new();
         let mut parked_events = std::collections::BTreeSet::<[u8; 32]>::new();
         let mut settled_events = std::collections::BTreeSet::<[u8; 32]>::new();
 
-        for (id, event) in &self.rows {
-            let is_retry = retry.contains(event);
+        for row in &self.rows {
+            let is_retry = retry.contains(&row.event_id);
             if is_retry && !self.parked {
                 continue;
             }
-            if is_retry || park.contains(event) {
-                if parked_events.insert(*event) {
-                    park_rows.push(*id);
+            if is_retry || park.contains(&row.event_id) {
+                if parked_events.insert(row.event_id) {
+                    park_rows.push(row.id);
                 } else {
-                    // Collapse duplicate claimed rows for the same parked event.
-                    done_rows.push(*id);
+                    done_rows.push(row.id);
                 }
-                settled_events.insert(*event);
+                settled_events.insert(row.event_id);
             } else {
-                done_rows.push(*id);
-                settled_events.insert(*event);
+                done_rows.push(row.id);
+                settled_events.insert(row.event_id);
             }
         }
 
@@ -406,6 +496,262 @@ impl SearchOutboxBatch {
             .bind(&done_rows)
             .bind(&settled)
             .bind(&park_rows)
+            .execute(self.tx.conn())
+            .await?;
+        }
+        self.tx.commit().await
+    }
+
+    /// Finish a batch with per-generation outcomes and commit:
+    ///
+    /// 1. **Re-read the writable set** (`state IN ('active', 'building')`)
+    ///    inside this transaction. If a generation became writable since the
+    ///    pass read its targets, any `NULL` row is narrowed to it instead of
+    ///    being deleted.
+    /// 2. **Split on divergence.** An event with unfinished generations keeps
+    ///    one row per unfinished generation, narrowing claimed rows in place
+    ///    and inserting a second row only when two generations end in
+    ///    different unfinished states (e.g. one parked, one retried). When all
+    ///    writable generations end in the same unfinished state for a `NULL`
+    ///    row, one `NULL` row is kept. A tagged row (`generation = Some(g)`)
+    ///    is never widened to `NULL`.
+    /// 3. **Generation-aware parked cleanup.** A success (or re-park) in one
+    ///    generation clears stale parked rows for that generation only; parked
+    ///    `NULL` rows are cleared only when every writable generation
+    ///    succeeded (or when every writable generation was re-parked into one
+    ///    `NULL` row). After a split, a pre-existing parked `NULL` row for the
+    ///    same event can briefly coexist with a narrowed row until the parked
+    ///    retry clears it (counted twice in `buzz_search_outbox_parked` in the
+    ///    meantime, which is harmless).
+    ///
+    /// Safe because this batch holds the partition advisory lock for every
+    /// event it claimed, and new writes insert rows with `parked_at IS NULL`.
+    pub async fn complete_for_generations(mut self, outcomes: &[GenerationOutcome]) -> Result<()> {
+        if self.rows.is_empty() {
+            return self.tx.commit().await;
+        }
+        let community = self.tx.community();
+        let current_writable: Vec<i64> = sqlx::query_scalar(
+            "SELECT generation FROM search_index_generations \
+             WHERE state IN ('active', 'building') \
+             ORDER BY generation",
+        )
+        .fetch_all(self.tx.conn())
+        .await?;
+        if current_writable.is_empty() {
+            // Never delete claimed rows if no writable generation is recorded;
+            // returning an error drops and rolls back the transaction.
+            return Err(crate::DbError::InvalidData(
+                "no writable search index generation recorded".into(),
+            ));
+        }
+
+        let outcome_by_gen: std::collections::HashMap<i64, &GenerationOutcome> = outcomes
+            .iter()
+            .map(|outcome| (outcome.generation, outcome))
+            .collect();
+
+        let mut by_event: std::collections::BTreeMap<[u8; 32], Vec<&ClaimedRow>> =
+            std::collections::BTreeMap::new();
+        for row in &self.rows {
+            by_event.entry(row.event_id).or_default().push(row);
+        }
+
+        let mut kept_row_ids: Vec<Uuid> = Vec::new();
+        let mut update_ids: Vec<Uuid> = Vec::new();
+        let mut update_gens: Vec<Option<i64>> = Vec::new();
+        let mut update_parked: Vec<bool> = Vec::new();
+        let mut insert_events: Vec<&[u8]> = Vec::new();
+        let mut insert_created_at: Vec<DateTime<Utc>> = Vec::new();
+        let mut insert_gens: Vec<Option<i64>> = Vec::new();
+        let mut insert_parked: Vec<bool> = Vec::new();
+        let mut delete_row_ids: Vec<Uuid> = Vec::new();
+        let mut clear_null_parked_events: Vec<&[u8]> = Vec::new();
+        let mut clear_gen_parked_events: Vec<&[u8]> = Vec::new();
+        let mut clear_gen_parked_gens: Vec<i64> = Vec::new();
+
+        for (event_id, event_rows) in &by_event {
+            let has_null_row = event_rows.iter().any(|row| row.generation.is_none());
+            let required_gens: Vec<i64> = if has_null_row {
+                current_writable.clone()
+            } else {
+                let mut gens: Vec<i64> = event_rows
+                    .iter()
+                    .filter_map(|row| row.generation)
+                    .filter(|generation| current_writable.contains(generation))
+                    .collect();
+                gens.sort_unstable();
+                gens.dedup();
+                gens
+            };
+
+            let mut done_gens: Vec<i64> = Vec::new();
+            let mut retry_gens: Vec<i64> = Vec::new();
+            let mut new_target_gens: Vec<i64> = Vec::new();
+            let mut park_gens: Vec<i64> = Vec::new();
+
+            for &generation in &required_gens {
+                if let Some(outcome) = outcome_by_gen.get(&generation) {
+                    if outcome.retry.contains(event_id) {
+                        retry_gens.push(generation);
+                    } else if outcome.park.contains(event_id) {
+                        park_gens.push(generation);
+                    } else {
+                        done_gens.push(generation);
+                    }
+                } else {
+                    // This generation became writable after the pass read its
+                    // targets, so it has not seen this batch yet.
+                    new_target_gens.push(generation);
+                }
+            }
+
+            // Desired surviving rows: (generation, is_parked).
+            let desired: Vec<(Option<i64>, bool)> = if retry_gens.is_empty()
+                && new_target_gens.is_empty()
+                && park_gens.is_empty()
+            {
+                Vec::new()
+            } else if has_null_row && done_gens.is_empty() && park_gens.is_empty() && !self.parked {
+                // Active batch where every writable generation needs an unparked retry.
+                vec![(None, false)]
+            } else if has_null_row
+                && done_gens.is_empty()
+                && park_gens.is_empty()
+                && new_target_gens.is_empty()
+                && self.parked
+            {
+                // Parked batch where every writable generation failed transiently.
+                vec![(None, true)]
+            } else if has_null_row
+                && done_gens.is_empty()
+                && retry_gens.is_empty()
+                && new_target_gens.is_empty()
+            {
+                // Every writable generation rejected the document.
+                vec![(None, true)]
+            } else {
+                let mut rows =
+                    Vec::with_capacity(retry_gens.len() + new_target_gens.len() + park_gens.len());
+                for &generation in &retry_gens {
+                    rows.push((Some(generation), self.parked));
+                }
+                for &generation in &new_target_gens {
+                    rows.push((Some(generation), false));
+                }
+                for &generation in &park_gens {
+                    rows.push((Some(generation), true));
+                }
+                rows
+            };
+
+            for (idx, &(target_gen, target_parked)) in desired.iter().enumerate() {
+                if let Some(row) = event_rows.get(idx) {
+                    kept_row_ids.push(row.id);
+                    if !target_parked && !self.parked && row.generation == target_gen {
+                        // Already unparked with the exact right generation.
+                        continue;
+                    }
+                    update_ids.push(row.id);
+                    update_gens.push(target_gen);
+                    update_parked.push(target_parked);
+                } else {
+                    insert_events.push(event_id.as_slice());
+                    insert_created_at.push(event_rows[0].event_created_at);
+                    insert_gens.push(target_gen);
+                    insert_parked.push(target_parked);
+                }
+            }
+            for row in event_rows.iter().skip(desired.len()) {
+                delete_row_ids.push(row.id);
+            }
+
+            // Generation-aware parked cleanup.
+            for &generation in done_gens.iter().chain(park_gens.iter()) {
+                clear_gen_parked_events.push(event_id.as_slice());
+                clear_gen_parked_gens.push(generation);
+            }
+            let all_writable_succeeded = done_gens.len() == current_writable.len();
+            let all_writable_reparked_null = desired.len() == 1 && desired[0] == (None, true);
+            if all_writable_succeeded || all_writable_reparked_null {
+                clear_null_parked_events.push(event_id.as_slice());
+            }
+        }
+
+        if !update_ids.is_empty() {
+            sqlx::query(
+                "UPDATE search_outbox o \
+                 SET generation = u.generation, \
+                     parked_at = CASE WHEN u.parked THEN now() ELSE NULL END \
+                 FROM unnest($2::uuid[], $3::bigint[], $4::bool[]) AS u(id, generation, parked) \
+                 WHERE o.community_id = $1 AND o.id = u.id",
+            )
+            .bind(community.as_uuid())
+            .bind(&update_ids)
+            .bind(&update_gens)
+            .bind(&update_parked)
+            .execute(self.tx.conn())
+            .await?;
+        }
+        if !insert_events.is_empty() {
+            let inserted_ids: Vec<Uuid> = sqlx::query_scalar(
+                "INSERT INTO search_outbox \
+                     (community_id, event_id, event_created_at, parked_at, generation) \
+                 SELECT $1, i.event_id, i.event_created_at, \
+                        CASE WHEN i.parked THEN now() ELSE NULL END, \
+                        i.generation \
+                 FROM unnest($2::bytea[], $3::timestamptz[], $4::bigint[], $5::bool[]) \
+                   AS i(event_id, event_created_at, generation, parked) \
+                 RETURNING id",
+            )
+            .bind(community.as_uuid())
+            .bind(&insert_events)
+            .bind(&insert_created_at)
+            .bind(&insert_gens)
+            .bind(&insert_parked)
+            .fetch_all(self.tx.conn())
+            .await?;
+            kept_row_ids.extend(inserted_ids);
+        }
+        if !delete_row_ids.is_empty() {
+            sqlx::query(
+                "DELETE FROM search_outbox \
+                 WHERE community_id = $1 AND id = ANY($2)",
+            )
+            .bind(community.as_uuid())
+            .bind(&delete_row_ids)
+            .execute(self.tx.conn())
+            .await?;
+        }
+        if !clear_null_parked_events.is_empty() {
+            sqlx::query(
+                "DELETE FROM search_outbox \
+                 WHERE community_id = $1 \
+                   AND parked_at IS NOT NULL \
+                   AND generation IS NULL \
+                   AND event_id = ANY($2) \
+                   AND NOT (id = ANY($3))",
+            )
+            .bind(community.as_uuid())
+            .bind(&clear_null_parked_events)
+            .bind(&kept_row_ids)
+            .execute(self.tx.conn())
+            .await?;
+        }
+        if !clear_gen_parked_events.is_empty() {
+            sqlx::query(
+                "DELETE FROM search_outbox o \
+                 USING unnest($2::bytea[], $3::bigint[]) AS c(event_id, generation) \
+                 WHERE o.community_id = $1 \
+                   AND o.parked_at IS NOT NULL \
+                   AND o.event_id = c.event_id \
+                   AND o.generation = c.generation \
+                   AND NOT (o.id = ANY($4))",
+            )
+            .bind(community.as_uuid())
+            .bind(&clear_gen_parked_events)
+            .bind(&clear_gen_parked_gens)
+            .bind(&kept_row_ids)
             .execute(self.tx.conn())
             .await?;
         }
@@ -438,6 +784,11 @@ enum ClaimMode {
     Parked { cooldown: std::time::Duration },
 }
 
+/// Maximum consecutive batches of retired/retiring rows dropped inside a
+/// single [`claim_batch_inner`] call before returning an empty batch so the
+/// caller can check its drain budget and lease.
+const MAX_RETIRED_DROP_BATCHES: usize = 16;
+
 /// [`claim_batch`] for one of `workers` workers: the batch locks at most
 /// `ceil(64 / workers)` of the community's partitions, picked at random
 /// among the free ones holding its oldest rows, and claims only their rows,
@@ -451,7 +802,28 @@ pub async fn claim_batch_share(
     skip: &[CommunityId],
     workers: usize,
 ) -> Result<Option<SearchOutboxBatch>> {
-    claim_batch_inner(pool, limit, skip, ClaimMode::Active { workers }).await
+    claim_batch_inner(pool, limit, skip, ClaimMode::Active { workers }, None).await
+}
+
+/// [`claim_batch_share`] scoped to the leader's known writable `generations`.
+/// Rows tagged with a `retiring` or `retired` generation are deleted at claim;
+/// rows tagged with a generation not in `generations` and not `retiring` or
+/// `retired` are left alone.
+pub async fn claim_batch_share_for(
+    pool: &PgPool,
+    limit: i64,
+    skip: &[CommunityId],
+    workers: usize,
+    generations: &[i64],
+) -> Result<Option<SearchOutboxBatch>> {
+    claim_batch_inner(
+        pool,
+        limit,
+        skip,
+        ClaimMode::Active { workers },
+        Some(generations),
+    )
+    .await
 }
 
 /// Claim up to `limit` parked rows of one active community whose `parked_at`
@@ -466,7 +838,46 @@ pub async fn claim_parked_batch(
     cooldown: std::time::Duration,
     skip: &[CommunityId],
 ) -> Result<Option<SearchOutboxBatch>> {
-    claim_batch_inner(pool, limit, skip, ClaimMode::Parked { cooldown }).await
+    claim_batch_inner(pool, limit, skip, ClaimMode::Parked { cooldown }, None).await
+}
+
+/// [`claim_parked_batch`] scoped to the leader's known writable `generations`.
+pub async fn claim_parked_batch_for(
+    pool: &PgPool,
+    limit: i64,
+    cooldown: std::time::Duration,
+    skip: &[CommunityId],
+    generations: &[i64],
+) -> Result<Option<SearchOutboxBatch>> {
+    claim_batch_inner(
+        pool,
+        limit,
+        skip,
+        ClaimMode::Parked { cooldown },
+        Some(generations),
+    )
+    .await
+}
+
+fn generation_filter_sql(table_alias: &str, writable_param: Option<usize>) -> String {
+    match writable_param {
+        Some(param) => format!(
+            "({table_alias}.generation IS NULL \
+              OR {table_alias}.generation = ANY(${param}) \
+              OR EXISTS ( \
+                  SELECT 1 FROM search_index_generations g \
+                  WHERE g.generation = {table_alias}.generation \
+                    AND g.state IN ('retiring', 'retired') \
+              ))"
+        ),
+        None => format!(
+            "({table_alias}.generation IS NULL \
+              OR EXISTS ( \
+                  SELECT 1 FROM search_index_generations g \
+                  WHERE g.generation = {table_alias}.generation \
+              ))"
+        ),
+    }
 }
 
 async fn claim_batch_inner(
@@ -474,6 +885,7 @@ async fn claim_batch_inner(
     limit: i64,
     skip: &[CommunityId],
     mode: ClaimMode,
+    known_writable: Option<&[i64]>,
 ) -> Result<Option<SearchOutboxBatch>> {
     let workers = match mode {
         ClaimMode::Active { workers } => i32::try_from(workers.max(1)).unwrap_or(CLAIM_PARTITIONS),
@@ -485,37 +897,58 @@ async fn claim_batch_inner(
         ClaimMode::Parked { cooldown } => Some(cooldown.as_secs_f64()),
     };
     let (filter_sql, order_col) = match mode {
-        ClaimMode::Active { .. } => ("parked_at IS NULL", "created_at"),
+        ClaimMode::Active { .. } => ("o.parked_at IS NULL", "created_at"),
         ClaimMode::Parked { .. } => (
-            "parked_at IS NOT NULL AND parked_at <= now() - make_interval(secs => $6)",
+            "o.parked_at IS NOT NULL AND o.parked_at <= now() - make_interval(secs => $6)",
             "parked_at",
         ),
     };
+    let candidate_gen_filter = generation_filter_sql(
+        "o",
+        known_writable.map(|_| if cooldown_secs.is_some() { 3 } else { 2 }),
+    );
+    let part_gen_filter = generation_filter_sql(
+        "o",
+        known_writable.map(|_| if cooldown_secs.is_some() { 7 } else { 6 }),
+    );
+    let claim_gen_filter = generation_filter_sql(
+        "o",
+        known_writable.map(|_| if cooldown_secs.is_some() { 6 } else { 5 }),
+    );
+
     let mut refused: Vec<Uuid> = skip.iter().map(|community| *community.as_uuid()).collect();
-    for _ in 0..CLAIM_COMMUNITY_CANDIDATES {
+    let mut candidate_attempts = 0usize;
+    let mut retired_drop_batches = 0usize;
+    while candidate_attempts < CLAIM_COMMUNITY_CANDIDATES {
         // scope-lint: fleet: picks the next community with queued rows
         let candidate_sql = match mode {
-            ClaimMode::Active { .. } => {
+            ClaimMode::Active { .. } => format!(
                 "SELECT o.community_id FROM search_outbox o \
                  JOIN communities c ON c.id = o.community_id \
                  WHERE c.deletion_state = 'active' AND c.deleted_at IS NULL \
                    AND o.parked_at IS NULL \
                    AND o.community_id <> ALL($1) \
+                   AND {candidate_gen_filter} \
                  ORDER BY o.created_at LIMIT 1"
-            }
-            ClaimMode::Parked { .. } => {
+            ),
+            ClaimMode::Parked { .. } => format!(
                 "SELECT o.community_id FROM search_outbox o \
                  JOIN communities c ON c.id = o.community_id \
                  WHERE c.deletion_state = 'active' AND c.deleted_at IS NULL \
                    AND o.parked_at IS NOT NULL \
                    AND o.parked_at <= now() - make_interval(secs => $2) \
                    AND o.community_id <> ALL($1) \
+                   AND {candidate_gen_filter} \
                  ORDER BY o.parked_at LIMIT 1"
-            }
+            ),
         };
-        let mut candidate_query = sqlx::query_scalar::<_, Uuid>(candidate_sql).bind(&refused);
+        let mut candidate_query =
+            sqlx::query_scalar::<_, Uuid>(sqlx::AssertSqlSafe(candidate_sql)).bind(&refused);
         if let Some(secs) = cooldown_secs {
             candidate_query = candidate_query.bind(secs);
+        }
+        if let Some(writable) = known_writable {
+            candidate_query = candidate_query.bind(writable);
         }
         let Some(id) = candidate_query.fetch_optional(pool).await? else {
             return Ok(None);
@@ -529,6 +962,7 @@ async fn claim_batch_inner(
         .await?
         else {
             refused.push(id);
+            candidate_attempts += 1;
             continue;
         };
         // Lock up to `share` free partitions among those of the community's
@@ -542,14 +976,15 @@ async fn claim_batch_inner(
             ClaimMode::Active { .. } => &[head, head.saturating_mul(16)],
             ClaimMode::Parked { .. } => &[head],
         };
-        // scope-lint: manual: search_outbox WHERE community_id = $2; {filter_sql} only adds AND terms
+        // scope-lint: manual: search_outbox WHERE o.community_id = $2; {filter_sql} and {part_gen_filter} only add AND terms
         let part_sql = format!(
             "SELECT p FROM ( \
                  SELECT p FROM ( \
                      SELECT DISTINCT get_byte(event_id, 0) % $3 AS p FROM ( \
-                         SELECT event_id FROM search_outbox \
-                         WHERE community_id = $2 AND {filter_sql} \
-                         ORDER BY {order_col} LIMIT $5 \
+                         SELECT o.event_id FROM search_outbox o \
+                         WHERE o.community_id = $2 AND {filter_sql} \
+                           AND {part_gen_filter} \
+                         ORDER BY o.{order_col} LIMIT $5 \
                      ) head \
                  ) candidates ORDER BY random() OFFSET 0 \
              ) shuffled \
@@ -567,6 +1002,9 @@ async fn claim_batch_inner(
             if let Some(secs) = cooldown_secs {
                 q = q.bind(secs);
             }
+            if let Some(writable) = known_writable {
+                q = q.bind(writable);
+            }
             partitions = q.fetch_all(tx.conn()).await?;
             if !partitions.is_empty() {
                 break;
@@ -574,28 +1012,34 @@ async fn claim_batch_inner(
         }
         if partitions.is_empty() {
             refused.push(id);
+            candidate_attempts += 1;
             continue;
         }
         let claim_sql = match mode {
-            ClaimMode::Active { .. } => {
-                "SELECT id, event_id, event_created_at FROM search_outbox \
-                 WHERE community_id = $1 AND parked_at IS NULL \
-                   AND get_byte(event_id, 0) % $3 = ANY($4) \
-                 ORDER BY created_at \
+            ClaimMode::Active { .. } => format!(
+                "SELECT o.id, o.event_id, o.event_created_at, o.generation \
+                 FROM search_outbox o \
+                 WHERE o.community_id = $1 AND o.parked_at IS NULL \
+                   AND get_byte(o.event_id, 0) % $3 = ANY($4) \
+                   AND {claim_gen_filter} \
+                 ORDER BY o.created_at \
                  FOR UPDATE SKIP LOCKED \
                  LIMIT $2"
-            }
-            ClaimMode::Parked { .. } => {
-                "SELECT id, event_id, event_created_at FROM search_outbox \
-                 WHERE community_id = $1 AND parked_at IS NOT NULL \
-                   AND parked_at <= now() - make_interval(secs => $5) \
-                   AND get_byte(event_id, 0) % $3 = ANY($4) \
-                 ORDER BY parked_at \
+            ),
+            ClaimMode::Parked { .. } => format!(
+                "SELECT o.id, o.event_id, o.event_created_at, o.generation \
+                 FROM search_outbox o \
+                 WHERE o.community_id = $1 AND o.parked_at IS NOT NULL \
+                   AND o.parked_at <= now() - make_interval(secs => $5) \
+                   AND get_byte(o.event_id, 0) % $3 = ANY($4) \
+                   AND {claim_gen_filter} \
+                 ORDER BY o.parked_at \
                  FOR UPDATE SKIP LOCKED \
                  LIMIT $2"
-            }
+            ),
         };
-        let mut claim_query = sqlx::query(claim_sql)
+        // scope-lint: manual: search_outbox WHERE o.community_id = $1; {claim_gen_filter} only adds AND terms
+        let mut claim_query = sqlx::query(sqlx::AssertSqlSafe(claim_sql))
             .bind(community.as_uuid())
             .bind(limit)
             .bind(CLAIM_PARTITIONS)
@@ -603,20 +1047,104 @@ async fn claim_batch_inner(
         if let Some(secs) = cooldown_secs {
             claim_query = claim_query.bind(secs);
         }
+        if let Some(writable) = known_writable {
+            claim_query = claim_query.bind(writable);
+        }
         let rows = claim_query.fetch_all(tx.conn()).await?;
         if rows.is_empty() {
             // Other workers hold every partition with rows, or the rows
             // were completed since the candidate read.
             refused.push(id);
+            candidate_attempts += 1;
             continue;
         }
+
+        // Check tagged rows against search_index_generations: rows tagged with
+        // a retiring or retired generation are deleted at claim without writing
+        // to OpenSearch; rows tagged with an unknown generation are left alone.
+        let mut tagged_gens: Vec<i64> = rows
+            .iter()
+            .filter_map(|row| row.try_get::<Option<i64>, _>("generation").ok().flatten())
+            .collect();
+        tagged_gens.sort_unstable();
+        tagged_gens.dedup();
+        let gen_states: std::collections::HashMap<i64, String> = if tagged_gens.is_empty() {
+            std::collections::HashMap::new()
+        } else {
+            let state_rows: Vec<(i64, String)> = sqlx::query_as(
+                "SELECT generation, state FROM search_index_generations \
+                 WHERE generation = ANY($1)",
+            )
+            .bind(&tagged_gens)
+            .fetch_all(tx.conn())
+            .await?;
+            state_rows.into_iter().collect()
+        };
+
         let mut claimed = Vec::with_capacity(rows.len());
+        let mut drop_ids: Vec<Uuid> = Vec::new();
         let mut queued = std::collections::BTreeMap::<[u8; 32], DateTime<Utc>>::new();
         for row in &rows {
+            let row_id: Uuid = row.try_get("id")?;
             let event = bytes32(row.try_get("event_id")?)?;
-            claimed.push((row.try_get("id")?, event));
-            queued.insert(event, row.try_get("event_created_at")?);
+            let event_created_at: DateTime<Utc> = row.try_get("event_created_at")?;
+            let generation: Option<i64> = row.try_get("generation")?;
+            if let Some(target_gen) = generation {
+                match gen_states.get(&target_gen).map(String::as_str) {
+                    Some("retiring" | "retired") => {
+                        drop_ids.push(row_id);
+                        continue;
+                    }
+                    Some("active" | "building")
+                        if known_writable.is_none_or(|w| w.contains(&target_gen)) => {}
+                    _ => {
+                        // Generation unknown to this leader: leave the row alone.
+                        continue;
+                    }
+                }
+            }
+            claimed.push(ClaimedRow {
+                id: row_id,
+                event_id: event,
+                event_created_at,
+                generation,
+            });
+            queued.insert(event, event_created_at);
         }
+
+        if !drop_ids.is_empty() {
+            sqlx::query(
+                "DELETE FROM search_outbox \
+                 WHERE community_id = $1 AND id = ANY($2)",
+            )
+            .bind(community.as_uuid())
+            .bind(&drop_ids)
+            .execute(tx.conn())
+            .await?;
+        }
+
+        if claimed.is_empty() {
+            if !drop_ids.is_empty() {
+                retired_drop_batches += 1;
+                if retired_drop_batches < MAX_RETIRED_DROP_BATCHES {
+                    tx.commit().await?;
+                    continue;
+                }
+                return Ok(Some(SearchOutboxBatch {
+                    tx,
+                    rows: Vec::new(),
+                    documents: Vec::new(),
+                    removed: Vec::new(),
+                    version: 0,
+                    idle_limit: None,
+                    parked: matches!(mode, ClaimMode::Parked { .. }),
+                }));
+            }
+            refused.push(id);
+            candidate_attempts += 1;
+            continue;
+        }
+
         let documents = read_documents(&mut tx, &queued).await?;
         let (version, idle_limit_ms): (i64, i64) = sqlx::query_as(
             "SELECT nextval('search_index_version'), \
@@ -773,6 +1301,22 @@ pub struct OutboxStats {
     pub lag: std::time::Duration,
 }
 
+/// Outbox readiness snapshot for promoting a `building` generation, from
+/// [`SearchOutboxStore::promote_readiness`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PromoteOutboxStatus {
+    /// Unparked outbox rows tagged with the `building` generation, across
+    /// active communities.
+    pub building_queued: i64,
+    /// Parked outbox rows tagged with the `building` generation, across
+    /// active communities. Parked `NULL` rows from before `start` are excluded
+    /// (the parked retry narrows them per generation).
+    pub building_parked: i64,
+    /// Age of the oldest unparked `NULL`-generation row across active
+    /// communities, on the Postgres clock, or `None` if there are none.
+    pub oldest_null_lag: Option<std::time::Duration>,
+}
+
 /// The search indexer's handle to the queue and its backfill, over the
 /// writer pool. Clone is cheap.
 #[derive(Debug, Clone)]
@@ -800,6 +1344,17 @@ impl SearchOutboxStore {
         claim_batch_share(&self.pool, limit, skip, workers).await
     }
 
+    /// See [`claim_batch_share_for`].
+    pub async fn claim_batch_share_for(
+        &self,
+        limit: i64,
+        skip: &[CommunityId],
+        workers: usize,
+        generations: &[i64],
+    ) -> Result<Option<SearchOutboxBatch>> {
+        claim_batch_share_for(&self.pool, limit, skip, workers, generations).await
+    }
+
     /// See [`claim_parked_batch`].
     pub async fn claim_parked_batch(
         &self,
@@ -808,6 +1363,17 @@ impl SearchOutboxStore {
         skip: &[CommunityId],
     ) -> Result<Option<SearchOutboxBatch>> {
         claim_parked_batch(&self.pool, limit, cooldown, skip).await
+    }
+
+    /// See [`claim_parked_batch_for`].
+    pub async fn claim_parked_batch_for(
+        &self,
+        limit: i64,
+        cooldown: std::time::Duration,
+        skip: &[CommunityId],
+        generations: &[i64],
+    ) -> Result<Option<SearchOutboxBatch>> {
+        claim_parked_batch_for(&self.pool, limit, cooldown, skip, generations).await
     }
 
     /// See [`parked_counts`].
@@ -832,6 +1398,57 @@ impl SearchOutboxStore {
             depth,
             lag: std::time::Duration::from_secs_f64(lag_seconds.unwrap_or(0.0).max(0.0)),
         })
+    }
+
+    /// Read the outbox state needed by the blue/green `promote` guards for
+    /// `building_generation`: unparked and parked rows tagged with that
+    /// generation (via the partial `search_outbox_generation` index), plus the
+    /// age of the oldest unparked `NULL`-generation row, across active
+    /// communities.
+    pub async fn promote_readiness(&self, building_generation: i64) -> Result<PromoteOutboxStatus> {
+        // scope-lint: fleet: promote checks outbox readiness across all active communities
+        let (building_queued, building_parked, oldest_null_lag_ms): (i64, i64, Option<i64>) =
+            sqlx::query_as(
+                "SELECT \
+                     (SELECT count(*) FROM search_outbox o \
+                      JOIN communities c ON c.id = o.community_id \
+                      WHERE o.generation = $1 AND o.parked_at IS NULL \
+                        AND c.deletion_state = 'active' AND c.deleted_at IS NULL), \
+                     (SELECT count(*) FROM search_outbox o \
+                      JOIN communities c ON c.id = o.community_id \
+                      WHERE o.generation = $1 AND o.parked_at IS NOT NULL \
+                        AND c.deletion_state = 'active' AND c.deleted_at IS NULL), \
+                     (SELECT (EXTRACT(EPOCH FROM now() - min(o.created_at)) * 1000)::bigint \
+                      FROM search_outbox o \
+                      JOIN communities c ON c.id = o.community_id \
+                      WHERE o.generation IS NULL AND o.parked_at IS NULL \
+                        AND c.deletion_state = 'active' AND c.deleted_at IS NULL)",
+            )
+            .bind(building_generation)
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(PromoteOutboxStatus {
+            building_queued,
+            building_parked,
+            oldest_null_lag: oldest_null_lag_ms
+                .map(|ms| std::time::Duration::from_millis(u64::try_from(ms).unwrap_or_default())),
+        })
+    }
+
+    /// Count unparked outbox rows tagged for `generation` across active
+    /// communities, using the partial `search_outbox_generation` index.
+    pub async fn generation_queued_count(&self, generation: i64) -> Result<i64> {
+        // scope-lint: fleet: indexer gauge reports stalled-build backlog across all active communities
+        let count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM search_outbox o \
+             JOIN communities c ON c.id = o.community_id \
+             WHERE o.generation = $1 AND o.parked_at IS NULL \
+               AND c.deletion_state = 'active' AND c.deleted_at IS NULL",
+        )
+        .bind(generation)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(count)
     }
 
     /// See [`crate::search_backfill::outbox_below`].

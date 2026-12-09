@@ -148,6 +148,40 @@ async fn executor_completes_two_communities_and_completed_rerun_is_read_only() {
             .unwrap(),
         0
     );
+    let users = Db::from_pool(f.pool.clone()).user_deletion_store();
+    let fresh = users
+        .submit(&store.get(id).await.unwrap().target, "submitter", None)
+        .await
+        .unwrap();
+    assert_ne!(fresh.id, id);
+    assert_ne!(
+        fresh.inventory_digest,
+        store.get(id).await.unwrap().inventory_digest
+    );
+    let fresh_state = store.inspect(fresh.id).await.unwrap();
+    assert!(fresh_state.approvals.is_empty());
+    assert!(fresh_state.stage_history.is_empty());
+    users
+        .approve(
+            fresh.id,
+            "approver",
+            fresh.inventory_digest.as_deref().unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        run(
+            store,
+            fresh.id,
+            "worker",
+            &f.options(),
+            &CancellationToken::new()
+        )
+        .await
+        .unwrap(),
+        0
+    );
+    assert_eq!(store.get(fresh.id).await.unwrap().status, "completed");
     assert_eq!(
         serde_json::to_value(store.inspect(id).await.unwrap()).unwrap(),
         before
@@ -176,7 +210,7 @@ async fn next_step_advances_one_handler_at_a_time_through_completion() {
     assert_eq!(paused.stage_history[1].stage, "wait_for_draining");
     assert_eq!(paused.stage_history[1].status, "pending");
     let gate = serde_json::to_value(&paused.stage_history[0]).unwrap();
-    for completed_handlers in 2..=10 {
+    for completed_handlers in 2..=11 {
         run(store, id, "worker-b", &one, &CancellationToken::new())
             .await
             .unwrap();
@@ -190,13 +224,13 @@ async fn next_step_advances_one_handler_at_a_time_through_completion() {
                 .count(),
             completed_handlers
         );
-        if completed_handlers < 10 {
+        if completed_handlers < 11 {
             assert_eq!(after.stage_history.len(), completed_handlers + 1);
             let current = after.stage_history.iter().find(|s| s.is_current).unwrap();
             assert_eq!(current.status, "pending");
             assert!(current.started_at.is_none());
         } else {
-            assert_eq!(after.stage_history.len(), 10);
+            assert_eq!(after.stage_history.len(), 11);
             assert!(!after.stage_history.iter().any(|s| s.is_current));
         }
     }
@@ -223,6 +257,7 @@ async fn read_only_run_writes_selected_keys_and_preserves_source_rows() {
     let path = std::env::temp_dir().join(format!("buzz-rows-{}.ndjson", Uuid::new_v4()));
     let mut options = f.options();
     options.delete = false;
+    options.identity = None;
     options.row_ids = Some(path.clone());
     options.next_step = true;
     run(
@@ -248,6 +283,18 @@ async fn read_only_run_writes_selected_keys_and_preserves_source_rows() {
     let done = f.store.inspect(preview.id).await.unwrap();
     assert_eq!(done.request.status, "completed");
     assert!(done.approvals.is_empty());
+    assert_eq!(
+        done.stage_history.last().unwrap().stage,
+        "wait_for_completion"
+    );
+    for name in ["gate_user", "delete_account"] {
+        let skipped = done
+            .stage_history
+            .iter()
+            .find(|row| row.stage == name)
+            .unwrap();
+        assert_eq!(skipped.metadata_json["result"]["skipped"], true);
+    }
     let rows = std::fs::read_to_string(&path).unwrap();
     std::fs::remove_file(&path).unwrap();
     let rows: Vec<serde_json::Value> = rows
@@ -419,4 +466,44 @@ async fn an_unapproved_preview_waits_on_a_quiescing_community() {
         current.metadata_json["waiting"]["community_state"],
         "quiescing"
     );
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn no_provider_records_both_skips_and_completes_local_deletion() {
+    let f = media_fixture::approved_fixture(&["member", "member"]).await;
+    // Model a former member with retained media. Live membership writes need a relay signer.
+    sqlx::query("DELETE FROM relay_members WHERE pubkey = $1")
+        .bind(f.store.get(f.id).await.unwrap().target)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let cancel = CancellationToken::new();
+    let mut options = f.options();
+    options.identity = None;
+    options.cleanup_verified = false;
+    assert_eq!(
+        run(&f.store, f.id, "local", &options, &cancel)
+            .await
+            .unwrap(),
+        3
+    );
+    options.cleanup_verified = true;
+    assert_eq!(
+        run(&f.store, f.id, "finish", &options, &cancel)
+            .await
+            .unwrap(),
+        0
+    );
+    let saved = f.store.inspect(f.id).await.unwrap();
+    assert_eq!(saved.request.status, "completed");
+    for name in ["gate_user", "delete_account"] {
+        let stage = saved
+            .stage_history
+            .iter()
+            .find(|row| row.stage == name)
+            .unwrap();
+        assert_eq!(stage.metadata_json["result"], crate::user::gate::skipped());
+    }
+    assert_eq!(f.uploader_count().await, 0);
 }

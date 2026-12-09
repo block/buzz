@@ -596,7 +596,9 @@ async fn claimant_ban_and_timeout_commit_before_queued_claim_without_consuming_a
                 )
                 .await
             } else {
-                ban_member(&writer_pool, community, &[2; 32], &[3; 32], None, None).await
+                ban_member(&writer_pool, community, &[2; 32], &[3; 32], None, None)
+                    .await
+                    .map(|_| ())
             }
         });
         wait_for_lock(&pool, &name, "transactionid", &restriction).await;

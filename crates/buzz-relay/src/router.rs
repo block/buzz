@@ -531,12 +531,21 @@ pub fn build_router(state: Arc<AppState>) -> Router {
                 .post(api::operator::set_community_nip_fi_policy),
         )
         .route(
+            "/operator/communities/membership-policy",
+            get(api::operator::community_membership_policy)
+                .post(api::operator::set_community_membership_policy),
+        )
+        .route(
             "/operator/communities/transfer",
             post(api::operator::transfer_community),
         )
         .route(
             "/operator/communities/invites",
             post(api::operator::mint_community_invite),
+        )
+        .route(
+            "/operator/communities/members",
+            get(api::operator::list_community_members).post(api::operator::write_community_member),
         )
         // Relay invites: mint/list (owner/admin), revoke (admin or creator) + claim (membership-gate exempt)
         .route(
@@ -2669,6 +2678,8 @@ mod tests {
             max_connection_lifetime_secs: 3600,
             command_configs: Vec::new(),
             communities: crate::nip_fi_core::test_support::any_host("https://relay.example"),
+            max_retained_disconnect_records_per_issuer:
+                buzz_db::DEFAULT_MAX_RETAINED_DISCONNECT_RECORDS_PER_ISSUER,
         };
 
         // Unreachable database: port 1 refuses every connection, so each
@@ -3003,6 +3014,9 @@ mod tests {
 
     #[path = "policy_sweep_postgres_tests.rs"]
     mod policy_sweep;
+
+    #[path = "members_only_postgres_tests.rs"]
+    mod members_only;
 
     // ── F6: document fallback (postgres-only) ───────────────────────────────────
     //
@@ -4503,6 +4517,8 @@ mod tests {
             command_configs: vec![],
             communities: crate::nip_fi_core::test_support::any_host(DENY_TEST_AUD),
             max_connection_lifetime_secs: 3600,
+            max_retained_disconnect_records_per_issuer:
+                buzz_db::DEFAULT_MAX_RETAINED_DISCONNECT_RECORDS_PER_ISSUER,
         };
 
         // 100ms acquire timeout: the port-1 stub must fail fast instead of

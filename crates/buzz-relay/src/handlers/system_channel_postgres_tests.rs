@@ -15,13 +15,13 @@ use super::group_state_postgres_tests::{create_channel, edit_channel, http_auth,
 use crate::handlers::ingest::ingest_event;
 use crate::state::AppState;
 
-struct Fixture {
-    state: Arc<AppState>,
-    tenant: TenantContext,
-    host: String,
+pub(super) struct Fixture {
+    pub(super) state: Arc<AppState>,
+    pub(super) tenant: TenantContext,
+    pub(super) host: String,
 }
 
-async fn fixture() -> Fixture {
+pub(super) async fn fixture() -> Fixture {
     let state = crate::api::bridge::postgres_tests::bridge_handler_test_state()
         .await
         .expect("local Postgres and Redis");
@@ -41,7 +41,13 @@ async fn fixture() -> Fixture {
 }
 
 /// Ingest an event that `keys` signs and return its ID.
-async fn publish(f: &Fixture, keys: &Keys, kind: u16, content: &str, tags: &[&[&str]]) -> String {
+pub(super) async fn publish(
+    f: &Fixture,
+    keys: &Keys,
+    kind: u16,
+    content: &str,
+    tags: &[&[&str]],
+) -> String {
     let tags: Vec<Tag> = tags
         .iter()
         .map(|tag| Tag::parse(tag.iter().copied()).unwrap())
@@ -82,7 +88,7 @@ async fn group_state_id(f: &Fixture, channel: Uuid, kind: i32) -> String {
 
 /// Run one historical REQ and return the event IDs sent before EOSE. A
 /// CLOSED reply counts as no events.
-async fn req(f: &Fixture, reader: &Keys, filter: Value) -> Vec<String> {
+pub(super) async fn req(f: &Fixture, reader: &Keys, filter: Value) -> Vec<String> {
     req_all(f, reader, json!([filter])).await
 }
 
@@ -139,7 +145,7 @@ async fn req_all_scoped(
 }
 
 /// Run one WebSocket COUNT and return the count. A CLOSED reply counts as 0.
-async fn count(f: &Fixture, reader: &Keys, filter: Value) -> u64 {
+pub(super) async fn count(f: &Fixture, reader: &Keys, filter: Value) -> u64 {
     count_all(f, reader, json!([filter])).await
 }
 
@@ -174,7 +180,12 @@ async fn count_all_scoped(
 
 /// POST `filters` to an HTTP bridge route as `reader`. Returns the JSON body
 /// of a 200, or `None` for a refusal.
-async fn bridge(f: &Fixture, reader: &Keys, path: &str, filters: Value) -> Option<Value> {
+pub(super) async fn bridge(
+    f: &Fixture,
+    reader: &Keys,
+    path: &str,
+    filters: Value,
+) -> Option<Value> {
     use axum::body::Body;
     use axum::http::{header, Request};
     use tower::ServiceExt;
@@ -208,7 +219,7 @@ async fn bridge(f: &Fixture, reader: &Keys, path: &str, filters: Value) -> Optio
     }
 }
 
-fn bridge_ids(body: Option<Value>) -> Vec<String> {
+pub(super) fn bridge_ids(body: Option<Value>) -> Vec<String> {
     let Some(body) = body else {
         return Vec::new();
     };
@@ -222,7 +233,7 @@ fn bridge_ids(body: Option<Value>) -> Vec<String> {
         .collect()
 }
 
-fn bridge_count(body: Option<Value>) -> u64 {
+pub(super) fn bridge_count(body: Option<Value>) -> u64 {
     body.map_or(0, |body| {
         body["count"]
             .as_u64()
@@ -230,7 +241,7 @@ fn bridge_count(body: Option<Value>) -> u64 {
     })
 }
 
-fn sorted<T: Ord>(mut ids: Vec<T>) -> Vec<T> {
+pub(super) fn sorted<T: Ord>(mut ids: Vec<T>) -> Vec<T> {
     ids.sort();
     ids
 }
@@ -1497,14 +1508,14 @@ async fn workflows_in_system_channels_follow_channel_access() {
 
 /// A live REQ through the production handler, on a connection that fan-out
 /// can reach. `history` holds the event IDs sent before EOSE.
-struct LiveReq {
+pub(super) struct LiveReq {
     conn: Arc<crate::connection::ConnectionState>,
     rx: tokio::sync::mpsc::Receiver<axum::extract::ws::Message>,
-    history: Vec<String>,
+    pub(super) history: Vec<String>,
 }
 
 impl LiveReq {
-    async fn open(f: &Fixture, reader: &Keys, filters: Value) -> Self {
+    pub(super) async fn open(f: &Fixture, reader: &Keys, filters: Value) -> Self {
         let (conn, rx) = test_conn(&f.tenant, reader);
         f.state.conn_manager.register(
             conn.conn_id,
@@ -1571,7 +1582,7 @@ impl LiveReq {
     }
 
     /// The next live event, as `(kind, d or h tag, id)`.
-    async fn next_event(&mut self) -> (u16, String, String) {
+    pub(super) async fn next_event(&mut self) -> (u16, String, String) {
         let (kind, frame) = self
             .frame(std::time::Duration::from_secs(5))
             .await
@@ -1587,7 +1598,7 @@ impl LiveReq {
         (event.kind.as_u16(), scope, event.id.to_hex())
     }
 
-    async fn assert_quiet(&mut self, who: &str) {
+    pub(super) async fn assert_quiet(&mut self, who: &str) {
         if let Some(frame) = self.frame(std::time::Duration::from_millis(200)).await {
             panic!("{who}: unexpected frame {frame:?}");
         }
@@ -2141,5 +2152,217 @@ async fn a_strong_refresh_reads_the_member_half_only_after_a_cache_hit() {
         named(&warm),
         [(channel, "system".to_owned())],
         "a cached half is read again"
+    );
+}
+
+/// Store `event` straight into the database, past ingest, as old or
+/// hand-written data would be.
+async fn store_directly(f: &Fixture, channel: Uuid, event: &nostr::Event) {
+    f.state
+        .db
+        .replace_addressable_event(Scope::Channel(f.tenant.community(), channel), event)
+        .await
+        .expect("store group state");
+}
+
+/// Group-state reads look rows up by the relay key, and system discovery lists
+/// the reader's system channels by `d_tag`, on every read path. Results do
+/// not change: clients cannot publish group state, and only system channels
+/// carry `["t","system"]`. The rows stored here past ingest show which rows
+/// each read can reach.
+/// Mutation: drop the relay-key arm of `filter_to_query_params` → RED (the
+/// stranger-signed row is read). Drop any `narrow_system_discovery` call (REQ,
+/// `/query`, COUNT, `/count`) → RED on that path (the ordinary channel's row
+/// tagged `system` is read). Leave `#p` out of its SQL tag match, or push
+/// only a single `#p` value → RED (a newer open roster fills the page and a
+/// matching roster is cut).
+/// Remove group state from `is_relay_only_kind` → RED (a client publishes it).
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn group_state_reads_by_relay_key_and_system_ids() {
+    let f = fixture().await;
+    let reader = Keys::generate();
+    let other = Keys::generate();
+    let joiner = Keys::generate();
+    let stranger = Keys::generate();
+    let reader_hex = reader.public_key().to_hex();
+
+    let mine = create_channel(&f.state, &f.tenant, &reader, &[&["channel_type", "system"]]).await;
+    let open = create_channel(&f.state, &f.tenant, &other, &[&["channel_type", "system"]]).await;
+    edit_channel(
+        &f.state,
+        &f.tenant,
+        &other,
+        open,
+        &[&["visibility", "open"]],
+    )
+    .await
+    .expect("open the system channel");
+    // A join republishes the open roster strictly after its last one, so it
+    // is newer than the reader's roster and comes first in a page.
+    publish(&f, &joiner, 9021, "", &[&["h", &open.to_string()]]).await;
+    let ordinary = create_channel(&f.state, &f.tenant, &reader, &[]).await;
+    let mine_meta = group_state_id(&f, mine, 39000).await;
+    let open_meta = group_state_id(&f, open, 39000).await;
+    let mine_roster = group_state_id(&f, mine, 39002).await;
+
+    // Clients cannot publish group state.
+    for kind in 39000..=39003u16 {
+        let event = EventBuilder::new(Kind::Custom(kind), "")
+            .tags([Tag::parse(["d", &mine.to_string()]).unwrap()])
+            .sign_with_keys(&reader)
+            .expect("sign");
+        let refused = ingest_event(&f.state, &f.tenant, event, http_auth(&reader)).await;
+        let error = match refused {
+            Ok(_) => panic!("a client kind:{kind} was accepted"),
+            Err(error) => format!("{error:?}"),
+        };
+        assert!(
+            error.contains("relay-only"),
+            "a client kind:{kind}: {error}"
+        );
+    }
+
+    // A row another key signed, stored past ingest, is not group state.
+    let forged = EventBuilder::new(Kind::Custom(39000), "")
+        .tags([
+            Tag::parse(["d", &mine.to_string()]).unwrap(),
+            Tag::parse(["t", "system"]).unwrap(),
+        ])
+        .sign_with_keys(&stranger)
+        .expect("sign");
+    store_directly(&f, mine, &forged).await;
+    let by_id = json!({"kinds": [39000], "#d": [mine.to_string()]});
+    assert_eq!(
+        req(&f, &reader, by_id.clone()).await,
+        vec![mine_meta.clone()],
+        "REQ #d"
+    );
+    assert_eq!(count(&f, &reader, by_id.clone()).await, 1, "COUNT #d");
+    assert_eq!(
+        bridge_ids(bridge(&f, &reader, "/query", json!([by_id])).await),
+        vec![mine_meta.clone()],
+        "/query #d"
+    );
+
+    // A relay-signed row tagged `system` on an ordinary channel is outside
+    // the system channels, so discovery does not list it.
+    let tagged = EventBuilder::new(Kind::Custom(39000), "")
+        .tags([
+            Tag::parse(["d", &ordinary.to_string()]).unwrap(),
+            Tag::parse(["t", "system"]).unwrap(),
+        ])
+        .custom_created_at(nostr::Timestamp::now() + 120)
+        .sign_with_keys(&f.state.relay_keypair)
+        .expect("sign");
+    store_directly(&f, ordinary, &tagged).await;
+    let discovery = json!({"kinds": [39000], "#t": ["system"]});
+    let expected = sorted(vec![mine_meta.clone(), open_meta.clone()]);
+    assert_eq!(
+        sorted(req(&f, &reader, discovery.clone()).await),
+        expected,
+        "REQ #t"
+    );
+    assert_eq!(count(&f, &reader, discovery.clone()).await, 2, "COUNT #t");
+    assert_eq!(
+        sorted(bridge_ids(
+            bridge(&f, &reader, "/query", json!([discovery.clone()])).await
+        )),
+        expected,
+        "/query #t"
+    );
+    assert_eq!(
+        bridge_count(bridge(&f, &reader, "/count", json!([discovery])).await),
+        2,
+        "/count #t"
+    );
+
+    // The reader's own roster fills a one-row page, though the open
+    // channel's roster is newer.
+    let rosters = json!({"kinds": [39002], "#p": [reader_hex], "#t": ["system"], "limit": 1});
+    assert_eq!(
+        req(&f, &reader, rosters.clone()).await,
+        vec![mine_roster.clone()],
+        "REQ roster"
+    );
+    assert_eq!(
+        bridge_ids(bridge(&f, &reader, "/query", json!([rosters])).await),
+        vec![mine_roster.clone()],
+        "/query roster"
+    );
+
+    // A reader with no system channel finds only the open one's metadata.
+    let outsider = Keys::generate();
+    assert_eq!(
+        req(&f, &outsider, json!({"kinds": [39000], "#t": ["system"]})).await,
+        vec![open_meta],
+        "outsider #t"
+    );
+    assert!(
+        req(
+            &f,
+            &outsider,
+            json!({"kinds": [39002], "#p": [outsider.public_key().to_hex()], "#t": ["system"]})
+        )
+        .await
+        .is_empty(),
+        "outsider rosters"
+    );
+
+    // Every `#p` value is matched in SQL, before the limit. A newer open
+    // system roster that names neither value must not fill the page.
+    let third = Keys::generate();
+    let newest = create_channel(&f.state, &f.tenant, &third, &[&["channel_type", "system"]]).await;
+    edit_channel(
+        &f.state,
+        &f.tenant,
+        &third,
+        newest,
+        &[&["visibility", "open"]],
+    )
+    .await
+    .expect("open the newest system channel");
+    // The DB accepts only a roster that matches membership, so build it as
+    // the relay does and only move its timestamp.
+    let newest_scope = Scope::Channel(f.tenant.community(), newest);
+    let newest_record = f.state.db.get_channel(newest_scope).await.expect("channel");
+    let newest_members = f
+        .state
+        .db
+        .get_members(Scope::Channel(f.tenant.community(), newest))
+        .await
+        .expect("members");
+    let newest_roster = EventBuilder::new(Kind::Custom(39002), "")
+        .tags(
+            buzz_db::channel::group_members_tags(
+                &newest.to_string(),
+                Some(&newest_record.identity()),
+                &newest_members,
+            )
+            .expect("roster tags"),
+        )
+        .custom_created_at(nostr::Timestamp::now() + 180)
+        .sign_with_keys(&f.state.relay_keypair)
+        .expect("sign");
+    store_directly(&f, newest, &newest_roster).await;
+    let open_roster = group_state_id(&f, open, 39002).await;
+    let either = json!({
+        "kinds": [39002],
+        "#p": [reader_hex, other.public_key().to_hex()],
+        "#t": ["system"],
+        "limit": 2,
+    });
+    let expected = sorted(vec![mine_roster, open_roster]);
+    assert_eq!(
+        sorted(req(&f, &reader, either.clone()).await),
+        expected,
+        "REQ two #p values"
+    );
+    assert_eq!(
+        sorted(bridge_ids(
+            bridge(&f, &reader, "/query", json!([either])).await
+        )),
+        expected,
+        "/query two #p values"
     );
 }

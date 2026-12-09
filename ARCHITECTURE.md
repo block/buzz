@@ -145,7 +145,7 @@ buzz-admin          (operator CLI: relay membership + key generation)
 buzz-test-client    (integration test harness + manual CLI)
 ```
 
-**Key architectural principle:** The relay is the single source of truth. `buzz-relay` orchestrates all subsystems by calling them directly — it imports `buzz-db`, `buzz-auth`, `buzz-pubsub`, `buzz-search`, `buzz-audit`, and `buzz-workflow`. However, those subsystems are isolated from each other: `buzz-workflow` never calls `buzz-pubsub`, etc. The one sanctioned exception is `buzz-audit`, which stores its chain through `buzz_db::AuditLog`. `buzz-audit` computes and checks the hashes; `AuditLog` owns the audit pool and the chain's appends and reads. Every crate reaches Postgres only through `buzz-db`, except `buzz-push-gateway`, a separate service that builds its own pool. CI enforces this with `scripts/check-sqlx-boundary.py`: it fails when any other crate depends on SQLx, or turns on the `buzz-db` `test-support` feature, outside `[dev-dependencies]`. Cross-subsystem coordination happens only through the relay. In multi-community mode, the relay also owns propagation of `TenantContext`; service crates should receive community-scoped inputs rather than independently deriving tenancy from client-controlled event tags.
+**Key architectural principle:** The relay is the single source of truth. `buzz-relay` orchestrates all subsystems by calling them directly — it imports `buzz-db`, `buzz-auth`, `buzz-pubsub`, `buzz-search`, `buzz-audit`, and `buzz-workflow`. However, those subsystems are isolated from each other: `buzz-workflow` never calls `buzz-pubsub`, etc. The one sanctioned exception is `buzz-audit`, which stores its chain through `buzz_db::AuditLog`. `buzz-audit` computes and checks the hashes; `AuditLog` owns the audit pool and the chain's appends and reads. Every relay crate reaches Postgres through `buzz-db`. The standalone `buzz-push-gateway` and `buzz-webhook-gateway` services each own a separate database and connection pool. CI enforces this with `scripts/check-sqlx-boundary.py`: it fails when any other crate depends on SQLx, or turns on the `buzz-db` `test-support` feature, outside `[dev-dependencies]`. Cross-subsystem coordination happens only through the relay. In multi-community mode, the relay also owns propagation of `TenantContext`; service crates should receive community-scoped inputs rather than independently deriving tenancy from client-controlled event tags.
 
 ---
 
@@ -816,10 +816,11 @@ Subcommands:
 | `add-member` | Add a pubkey to the relay membership list (`--pubkey`, `--role`); accepts npub or hex; publishes kind:13534 roster |
 | `remove-member` | Remove a pubkey from the relay membership list (`--pubkey`, optional `--role` guard); publishes kind:13534 roster |
 | `list-members` | List all relay members |
+| `membership-policy` | Close, open or show one community's members-only setting through the signed operator route (`--origin`, `--key-file`, `--community-id`, `--host`, then `close`, `open` or `status`) |
 | `generate-key` | Generate a new Nostr keypair (for bootstrapping) |
 | `deletions` | Submit, inspect, approve, abort, unblock, run, or drain durable whole-community deletion requests |
 | `storage-snapshot` | Run one isolated S3 accounting scan and publish its complete Postgres snapshot |
-| `reconcile-channels` | Emit kind:39000/39002 discovery events for channels missing them (idempotent) |
+| `reconcile-channels` | Emit kind:39000–39002 discovery events for channels that have no kind:39000, or republish one channel's kind:39002 roster with `--channel` (requires `--relay-key` or `BUZZ_RELAY_PRIVATE_KEY`) |
 
 The `buzz-admin` binary is shipped in the relay Docker image (`/usr/local/bin/buzz-admin`) and is the recommended way to manage relay membership in production. Use `./run.sh add-member`, `./run.sh remove-member`, and `./run.sh list-members` in Docker Compose deployments.
 

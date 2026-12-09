@@ -86,6 +86,8 @@ async fn accessory_router_signed_url_body_replay_and_actor_boundary() {
     config.require_auth_token = true;
     config.require_relay_membership = true;
     config.buzz_v1_enabled = true;
+    // As `main` does: the API's routes and its background writer.
+    buzz_db::activity::set_writer_enabled(true);
     state.nip98_replay = Arc::new(buzz_pubsub::RedisNip98ReplayGuard::new(
         state.redis_pool.clone(),
     ));
@@ -99,7 +101,7 @@ async fn accessory_router_signed_url_body_replay_and_actor_boundary() {
         .id;
     let actor = Keys::generate();
     let other = Keys::generate();
-    let path = "/buzz/v1/me/sidebar?limit=1";
+    let path = "/buzz/v1/me/activity?limit=1";
     let auth = proof(&actor, &host, path, "GET", None);
     assert_eq!(
         request(state.clone(), &host, path, "GET", Some(&auth), b"")
@@ -127,7 +129,7 @@ async fn accessory_router_signed_url_body_replay_and_actor_boundary() {
             .0,
         StatusCode::UNAUTHORIZED
     );
-    let wrong_query = proof(&actor, &host, "/buzz/v1/me/sidebar?limit=2", "GET", None);
+    let wrong_query = proof(&actor, &host, "/buzz/v1/me/activity?limit=2", "GET", None);
     assert_eq!(
         request(state.clone(), &host, path, "GET", Some(&wrong_query), b"")
             .await
@@ -150,31 +152,46 @@ async fn accessory_router_signed_url_body_replay_and_actor_boundary() {
             .0,
         StatusCode::UNAUTHORIZED
     );
-    // Targeted refresh is exclusive with paging and bounded to unique IDs.
+    // Parameters are strict: the ones this version does not have are
+    // rejected, and `since` is exclusive with paging.
     let id = uuid::Uuid::new_v4();
-    let many = (0..21)
-        .map(|_| uuid::Uuid::new_v4().to_string())
-        .collect::<Vec<_>>()
-        .join(",");
     for (query, status) in [
-        (format!("channel_ids={id}"), StatusCode::OK),
-        (format!("channel_ids={id},{id}"), StatusCode::BAD_REQUEST),
-        (format!("channel_ids={id}&limit=1"), StatusCode::BAD_REQUEST),
-        (
-            format!("channel_ids={id}&cursor={id}"),
-            StatusCode::BAD_REQUEST,
-        ),
-        ("channel_ids=".into(), StatusCode::BAD_REQUEST),
-        ("channel_ids=not-a-uuid".into(), StatusCode::BAD_REQUEST),
-        (format!("channel_ids={many}"), StatusCode::BAD_REQUEST),
+        (format!("ids={id}"), StatusCode::BAD_REQUEST),
+        ("unread=true".to_owned(), StatusCode::BAD_REQUEST),
+        ("since=0.1&limit=1".into(), StatusCode::BAD_REQUEST),
+        ("since=0.1&before=abc".into(), StatusCode::BAD_REQUEST),
+        ("before=not-a-cursor".into(), StatusCode::BAD_REQUEST),
+        ("since=not-a-marker".into(), StatusCode::BAD_REQUEST),
+        ("kinds=sidebar".into(), StatusCode::BAD_REQUEST),
+        ("limit=501".into(), StatusCode::BAD_REQUEST),
+        ("kinds=thread,dm&limit=500".into(), StatusCode::OK),
+        ("kinds=mention".into(), StatusCode::BAD_REQUEST),
     ] {
-        let path = format!("/buzz/v1/me/sidebar?{query}");
+        let path = format!("/buzz/v1/me/activity?{query}");
         let auth = proof(&actor, &host, &path, "GET", None);
         let (got, body) = request(state.clone(), &host, &path, "GET", Some(&auth), b"").await;
         assert_eq!(got, status, "{query}: {body}");
         if status == StatusCode::OK {
-            assert_eq!(body["channels"], json!([]), "unjoined ID is simply absent");
-            assert!(body["next_cursor"].is_null());
+            assert_eq!(body["rows"], json!([]), "an unjoined id is simply absent");
+            assert!(body["next"].is_null());
+            assert_eq!(body["reset"], false);
+        }
+    }
+    // The mention feed is its own resource: rows and where they continue.
+    for (query, status) in [
+        ("", StatusCode::OK),
+        ("?limit=500&unread=true", StatusCode::OK),
+        ("?since=0.1", StatusCode::BAD_REQUEST),
+        ("?kinds=mention", StatusCode::BAD_REQUEST),
+        ("?before=not-a-cursor", StatusCode::BAD_REQUEST),
+        ("?limit=501", StatusCode::BAD_REQUEST),
+    ] {
+        let path = format!("/buzz/v1/me/mentions{query}");
+        let auth = proof(&actor, &host, &path, "GET", None);
+        let (got, body) = request(state.clone(), &host, &path, "GET", Some(&auth), b"").await;
+        assert_eq!(got, status, "{query}: {body}");
+        if status == StatusCode::OK {
+            assert_eq!(body, json!({"rows": [], "next": null}));
         }
     }
     let channel = state
@@ -246,17 +263,14 @@ async fn accessory_router_signed_url_body_replay_and_actor_boundary() {
     assert_eq!(applied.0, StatusCode::OK, "{}", applied.1);
     assert_eq!(applied.1["outcomes"][0]["status"], "applied");
     // The frontier belongs to the signer alone.
-    let path = format!("/buzz/v1/me/sidebar?channel_ids={channel}");
+    let path = "/buzz/v1/me/activity?kinds=channel".to_owned();
     start_before_everything(&state, community, &other).await;
-    for (key, unread, read_through) in [
-        (&actor, false, json!(event.id.to_hex())),
-        (&other, true, Value::Null),
-    ] {
+    for (key, unread) in [(&actor, false), (&other, true)] {
         let auth = proof(key, &host, &path, "GET", None);
         let page = request(state.clone(), &host, &path, "GET", Some(&auth), b"").await;
         assert_eq!(page.0, StatusCode::OK, "{}", page.1);
-        assert_eq!(page.1["channels"][0]["unread"], unread, "{}", page.1);
-        assert_eq!(page.1["channels"][0]["read_through_id"], read_through);
+        assert_eq!(page.1["rows"][0]["channel_id"], channel.to_string());
+        assert_eq!(page.1["rows"][0]["unread"], unread, "{}", page.1);
     }
 }
 
@@ -268,6 +282,7 @@ async fn accessory_batch_outcomes_are_independent_and_return_applied_rows() {
         .unwrap();
     let mut state = (*fixture).clone();
     Arc::make_mut(&mut state.config).buzz_v1_enabled = true;
+    buzz_db::activity::set_writer_enabled(true);
     let state = Arc::new(state);
     let host = format!("bff-batch-{}.local", uuid::Uuid::new_v4());
     let community = state
@@ -310,18 +325,37 @@ async fn accessory_batch_outcomes_are_independent_and_return_applied_rows() {
                 .insert_event(Scope::Channel(community, channel), &event)
                 .await
                 .unwrap();
-            event.id.to_hex()
+            (
+                event.id.to_hex(),
+                event.pubkey.to_hex(),
+                event.created_at.as_secs(),
+            )
         }
     };
-    let (event, elsewhere) = (post(channel).await, post(unjoined).await);
+    let ((event, author, created_at), (elsewhere, ..)) =
+        (post(channel).await, post(unjoined).await);
+    // Arrival time is the relay's clock: read it back rather than guess it.
+    let result_at = |body: &Value| body["rows"][0]["at"].clone();
     start_before_everything(&state, community, &actor).await;
-    let path = format!("/buzz/v1/me/sidebar?channel_ids={channel}");
+    let path = "/buzz/v1/me/activity?kinds=channel".to_owned();
     let auth = proof(&actor, &host, &path, "GET", None);
     let result = request(state.clone(), &host, &path, "GET", Some(&auth), b"").await;
     assert_eq!(result.0, StatusCode::OK, "{}", result.1);
-    let unread = json!({"channel_id":channel,"unread":true,"mentions":0,
-        "read_through_id":null,"latest_id":event,"threads":[]});
-    assert_eq!(result.1["channels"], json!([unread]));
+    // The whole row: nothing else is sent.
+    let row = |unread: bool| {
+        json!({"kind":"channel","id":channel,"channel_id":channel,
+            "at":result_at(&result.1),
+            "preview":{"id":event,"pubkey":author,"created_at":created_at,
+                "text":"read state"},
+            "unread":unread,"state":"default"})
+    };
+    assert_eq!(result.1["rows"], json!([row(true)]));
+    assert_eq!(result.1["removed"], json!([]));
+    assert_eq!(
+        result.1["totals"],
+        json!({"channel":1,"dm":0,"solo":0,"thread":0,"mention":0})
+    );
+    assert!(result.1["marker"].is_string());
     let write_path = "/buzz/v1/me/read-state";
     let body = serde_json::to_vec(&json!({"intents":[
         {"type":"unknown"},
@@ -342,9 +376,57 @@ async fn accessory_batch_outcomes_are_independent_and_return_applied_rows() {
     );
     // One updated row per applied channel; the blocked and the unjoined
     // channels have none.
-    let read = json!({"channel_id":channel,"unread":false,"mentions":0,
-        "read_through_id":event,"latest_id":event,"threads":[]});
-    assert_eq!(result.1["channels"], json!([read]));
+    assert_eq!(result.1["rows"], json!([row(false)]));
+
+    // The other intents: a manual unread, then muting.
+    for (intent, unread, state_name) in [
+        (
+            json!({"type":"mark_unread","target":{"channel_id":channel}}),
+            true,
+            "default",
+        ),
+        (
+            json!({"type":"set_state","target":{"channel_id":channel},"state":"muted"}),
+            false,
+            "muted",
+        ),
+        (
+            json!({"type":"set_state","target":{"channel_id":channel},"state":"loud"}),
+            false,
+            "",
+        ),
+        // A malformed root is invalid, not blocked, and takes no lock.
+        (
+            json!({"type":"mark_unread","target":{"channel_id":channel,"root_id":"not a root"}}),
+            false,
+            "",
+        ),
+    ] {
+        let seq = || async {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT seq FROM personal_read_accounts WHERE community_id=$1 AND actor=$2",
+            )
+            .bind(community.as_uuid())
+            .bind(actor.public_key().to_bytes().as_slice())
+            .fetch_one(state.db.pool())
+            .await
+            .unwrap()
+        };
+        let before = seq().await;
+        let body = serde_json::to_vec(&json!({ "intents": [intent] })).unwrap();
+        let auth = proof(&actor, &host, write_path, "POST", Some(&body));
+        let result = request(state.clone(), &host, write_path, "POST", Some(&auth), &body).await;
+        assert_eq!(result.0, StatusCode::OK, "{}", result.1);
+        if state_name.is_empty() {
+            assert_eq!(result.1["outcomes"], json!([{"status":"invalid"}]));
+            assert_eq!(result.1["rows"], json!([]));
+            assert_eq!(seq().await, before, "an invalid intent changes nothing");
+            continue;
+        }
+        assert_eq!(result.1["outcomes"], json!([{"status":"applied"}]));
+        assert_eq!(result.1["rows"][0]["unread"], unread, "{}", result.1);
+        assert_eq!(result.1["rows"][0]["state"], state_name, "{}", result.1);
+    }
 
     // The removed context read is not served, however well signed.
     let targets = json!([{"target":{"channel_id":channel},"message_ids":[event]}]);
@@ -377,6 +459,7 @@ async fn accessory_write_revocation_is_terminal_before_persistence() {
     let mut state = (*fixture).clone();
     let config = Arc::make_mut(&mut state.config);
     config.buzz_v1_enabled = true;
+    buzz_db::activity::set_writer_enabled(true);
     config.require_relay_membership = true;
     let state = Arc::new(state);
     let host = format!("bff-revocation-{}.local", uuid::Uuid::new_v4());
@@ -462,12 +545,16 @@ async fn accessory_write_revocation_is_terminal_before_persistence() {
     // Exercise the same per-item function the batch handler uses after admission.
     let result = super::handlers::write_intent(&state, &headers, &principal, &intent).await;
     assert_eq!(result, json!({"status":"blocked"}));
-    let persisted: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM personal_read_accounts WHERE community_id=$1")
-            .bind(community.as_uuid())
-            .fetch_one(state.db.pool())
-            .await
-            .unwrap();
+    // The message's author gets a row of their own from the background
+    // writer; only the denied actor's matters here.
+    let persisted: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM personal_read_accounts WHERE community_id=$1 AND actor=$2",
+    )
+    .bind(community.as_uuid())
+    .bind(actor.public_key().to_bytes().as_slice())
+    .fetch_one(state.db.pool())
+    .await
+    .unwrap();
     assert_eq!(persisted, 0, "denied intent must not persist");
 }
 
@@ -527,8 +614,8 @@ async fn accessory_discovery_is_host_bound_and_opt_in() {
                     // Exactly these fields: context and thread-cap limits are gone.
                     assert_eq!(
                         doc["buzz_v1"],
-                        json!({"version":1,"base_path":"/buzz/v1","retention_seconds":1234,
-                            "max_channels":20,"max_intents":100,
+                        json!({"version":2,"base_path":"/buzz/v1","retention_seconds":1234,
+                            "max_rows":500,"max_intents":100,
                             "eligible_kinds":[9, 40002, 45001, 45003]})
                     );
                 }
@@ -536,7 +623,7 @@ async fn accessory_discovery_is_host_bound_and_opt_in() {
         }
         // Disabled means unmounted: indistinguishable from a path that never existed.
         let mut statuses = Vec::new();
-        for path in ["/buzz/v1/me/sidebar", "/buzz/v1-never-existed"] {
+        for path in ["/buzz/v1/me/activity", "/buzz/v1-never-existed"] {
             let request = Request::builder().uri(path).header("host", host.as_str());
             let response = crate::router::build_router(state.clone())
                 .oneshot(request.body(Body::empty()).unwrap())
@@ -580,6 +667,7 @@ async fn accessory_shadow_matches_off() {
             let mut state = (*fixture).clone();
             let config = Arc::make_mut(&mut state.config);
             config.buzz_v1_enabled = true;
+            buzz_db::activity::set_writer_enabled(true);
             config.nip_fi.mode = mode;
             config.nip_fi.communities = crate::nip_fi_config::NipFiCommunities::for_test(
                 &format!("https://{host}"),
@@ -592,7 +680,7 @@ async fn accessory_shadow_matches_off() {
             let snapshotter = recorder.snapshotter();
             let _guard = metrics::set_default_local_recorder(&recorder);
             // An assertion the guard accepts, and no NIP-98 proof.
-            let req = Request::get("/buzz/v1/me/sidebar")
+            let req = Request::get("/buzz/v1/me/activity")
                 .header("host", &host)
                 .header(buzz_auth::CLIENT_ATTACHED_HEADER, "Bearer a.b.c")
                 .body(Body::empty())
@@ -625,7 +713,7 @@ async fn accessory_shadow_matches_off() {
 
 // Exercise the real signed HTTP ingest path, including deletion side effects,
 // rather than directly tombstoning an event in the database.
-async fn signed_sidebar_deletion(deletion_kind: u16) {
+async fn signed_activity_deletion(deletion_kind: u16) {
     let fixture = crate::api::bridge::postgres_tests::bridge_handler_test_state()
         .await
         .unwrap();
@@ -634,6 +722,7 @@ async fn signed_sidebar_deletion(deletion_kind: u16) {
     config.require_auth_token = true;
     config.require_relay_membership = true;
     config.buzz_v1_enabled = true;
+    buzz_db::activity::set_writer_enabled(true);
     let state = Arc::new(state);
     let host = format!("bff-deletion-{}.local", uuid::Uuid::new_v4());
     let community = state
@@ -704,7 +793,7 @@ async fn signed_sidebar_deletion(deletion_kind: u16) {
         .tags(tags)
         .sign_with_keys(signer)
         .unwrap();
-    let path = format!("/buzz/v1/me/sidebar?channel_ids={channel}");
+    let path = "/buzz/v1/me/activity?kinds=channel".to_owned();
     start_before_everything(&state, community, &reader).await;
     for (event, key, count) in [(&message, &author, 1), (&deletion, signer, 0)] {
         let body = serde_json::to_vec(event).unwrap();
@@ -732,15 +821,16 @@ async fn signed_sidebar_deletion(deletion_kind: u16) {
         // This distinct member never writes a frontier. Reads alone must not
         // erase unread state; only the accepted signed deletion changes it.
         let auth = proof(&reader, &host, &path, "GET", None);
-        let (status, sidebar) = request(state.clone(), &host, &path, "GET", Some(&auth), b"").await;
-        assert_eq!(status, StatusCode::OK, "{sidebar}");
-        let channels = sidebar["channels"].as_array().unwrap();
-        assert_eq!(channels.len(), 1, "{sidebar}");
+        let (status, activity) =
+            request(state.clone(), &host, &path, "GET", Some(&auth), b"").await;
+        assert_eq!(status, StatusCode::OK, "{activity}");
+        let channels = activity["rows"].as_array().unwrap();
+        assert_eq!(channels.len(), 1, "{activity}");
         assert_eq!(channels[0]["channel_id"], channel.to_string());
         assert_eq!(
-            (&channels[0]["unread"], &channels[0]["mentions"]),
+            (&channels[0]["unread"], &activity["totals"]["mention"]),
             (&json!(count == 1), &json!(count)),
-            "kind {deletion_kind}, after kind {}: {sidebar}",
+            "kind {deletion_kind}, after kind {}: {activity}",
             event.kind.as_u16()
         );
     }
@@ -748,12 +838,376 @@ async fn signed_sidebar_deletion(deletion_kind: u16) {
 
 #[tokio::test]
 #[ignore = "requires Postgres"]
-async fn accessory_signed_kind5_deletion_clears_another_readers_sidebar_count() {
-    signed_sidebar_deletion(5).await;
+async fn accessory_signed_kind5_deletion_clears_another_readers_unread_count() {
+    signed_activity_deletion(5).await;
 }
 
 #[tokio::test]
 #[ignore = "requires Postgres"]
-async fn accessory_signed_kind9005_deletion_clears_another_readers_sidebar_count() {
-    signed_sidebar_deletion(9005).await;
+async fn accessory_signed_kind9005_deletion_clears_another_readers_unread_count() {
+    signed_activity_deletion(9005).await;
+}
+
+/// Pages continue from `next`, a `since` read returns what changed after its
+/// marker, and the mention feed pages and narrows to unread, all through the
+/// signed HTTP routes.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn accessory_cursors_markers_and_the_mention_feed_round_trip() {
+    let fixture = crate::api::bridge::postgres_tests::bridge_handler_test_state()
+        .await
+        .unwrap();
+    let mut state = (*fixture).clone();
+    Arc::make_mut(&mut state.config).buzz_v1_enabled = true;
+    buzz_db::activity::set_writer_enabled(true);
+    let state = Arc::new(state);
+    let host = format!("bff-pages-{}.local", uuid::Uuid::new_v4());
+    let community = state
+        .db
+        .ensure_configured_community(Scope::Fleet, &host)
+        .await
+        .unwrap()
+        .id;
+    let actor = Keys::generate();
+    let other = Keys::generate();
+    let mut channels = Vec::new();
+    for name in ["first", "second", "third"] {
+        let channel = state
+            .db
+            .create_channel(
+                Scope::Home(community),
+                name,
+                buzz_db::channel::ChannelType::Stream,
+                buzz_db::channel::ChannelVisibility::Open,
+                None,
+                &actor.public_key().to_bytes(),
+                None,
+            )
+            .await
+            .unwrap()
+            .id;
+        channels.push(channel);
+    }
+    start_before_everything(&state, community, &actor).await;
+    let base = nostr::Timestamp::now().as_secs() - 600;
+    let mut offset = 0;
+    let mut post = |channel: uuid::Uuid, tagged: bool| {
+        offset += 1;
+        let state = state.clone();
+        let mut tags = vec![Tag::parse(["h", &channel.to_string()]).unwrap()];
+        if tagged {
+            tags.push(Tag::public_key(actor.public_key()));
+        }
+        let event = EventBuilder::new(Kind::Custom(9), "page")
+            .tags(tags)
+            .custom_created_at(nostr::Timestamp::from(base + offset))
+            .sign_with_keys(&other)
+            .unwrap();
+        async move {
+            state
+                .db
+                .insert_event(Scope::Channel(community, channel), &event)
+                .await
+                .unwrap();
+            state
+                .db
+                .insert_mentions(Scope::Channel(community, channel), &event)
+                .await
+                .unwrap();
+            event.id.to_hex()
+        }
+    };
+    // One message per channel, oldest first, the last two tagging the actor.
+    let mut tagged = Vec::new();
+    for (i, &channel) in channels.iter().enumerate() {
+        let id = post(channel, i > 0).await;
+        if i > 0 {
+            tagged.push(id);
+        }
+    }
+    let get = |path: String| {
+        let (state, host, auth) = (
+            state.clone(),
+            host.clone(),
+            proof(&actor, &host, &path, "GET", None),
+        );
+        async move {
+            let (status, body) = request(state, &host, &path, "GET", Some(&auth), b"").await;
+            assert_eq!(status, StatusCode::OK, "{path}: {body}");
+            body
+        }
+    };
+    let ids = |body: &Value| -> Vec<String> {
+        body["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["id"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let channel_ids: Vec<String> = channels.iter().rev().map(|c| c.to_string()).collect();
+
+    // Two pages of the list, newest first, joined by `next`.
+    let first = get("/buzz/v1/me/activity?kinds=channel&limit=2".into()).await;
+    assert_eq!(ids(&first), channel_ids[..2]);
+    let next = first["next"].as_str().unwrap();
+    let second = get(format!(
+        "/buzz/v1/me/activity?kinds=channel&limit=2&before={next}"
+    ))
+    .await;
+    assert_eq!(ids(&second), channel_ids[2..]);
+    assert!(second["next"].is_null(), "{second}");
+    assert!(second["totals"].is_null(), "only a first page has totals");
+
+    // A `since` read returns the conversation that changed, now first, with
+    // its new preview and fresh totals. (Rows changed within 30 seconds of
+    // the marker may come again.)
+    let marker = first["marker"].as_str().unwrap();
+    let newest = post(channels[0], false).await;
+    let since = get(format!("/buzz/v1/me/activity?kinds=channel&since={marker}")).await;
+    assert_eq!(since["rows"][0]["id"], channels[0].to_string(), "{since}");
+    assert_eq!(since["rows"][0]["preview"]["id"], newest, "{since}");
+    assert_eq!(since["totals"]["channel"], 3, "{since}");
+    assert_eq!(since["reset"], false, "{since}");
+    assert!(since["marker"].is_string() && since["marker"] != first["marker"]);
+
+    // The mention feed, one row a page, then unread only.
+    let newest_first: Vec<String> = tagged.iter().rev().cloned().collect();
+    let feed = get("/buzz/v1/me/mentions?limit=1".into()).await;
+    assert_eq!(ids(&feed), newest_first[..1]);
+    let next = feed["next"].as_str().unwrap();
+    let rest = get(format!("/buzz/v1/me/mentions?limit=1&before={next}")).await;
+    assert_eq!(ids(&rest), newest_first[1..]);
+    let unread = get("/buzz/v1/me/mentions?unread=true".into()).await;
+    assert_eq!(ids(&unread), newest_first);
+    // A cursor of the full feed does not continue the unread one.
+    let path = format!("/buzz/v1/me/mentions?unread=true&before={next}");
+    let auth = proof(&actor, &host, &path, "GET", None);
+    let (status, _) = request(state.clone(), &host, &path, "GET", Some(&auth), b"").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Marking the newest tagged channel read takes its mention off the unread feed.
+    let write_path = "/buzz/v1/me/read-state";
+    let body = serde_json::to_vec(&json!({"intents":[{"type":"mark_through",
+        "target":{"channel_id":channels[2]},"message_id":tagged[1]}]}))
+    .unwrap();
+    let auth = proof(&actor, &host, write_path, "POST", Some(&body));
+    let (status, result) =
+        request(state.clone(), &host, write_path, "POST", Some(&auth), &body).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(result["outcomes"], json!([{"status":"applied"}]));
+    assert_eq!(result["rows"][0]["unread"], false, "{result}");
+    let unread = get("/buzz/v1/me/mentions?unread=true".into()).await;
+    assert_eq!(ids(&unread), newest_first[1..]);
+}
+
+/// One person's open channel behind the /buzz/v1 router, with the writer
+/// on, for the message intent and carryover round trips.
+struct Accessory {
+    state: Arc<crate::state::AppState>,
+    host: String,
+    community: buzz_core::CommunityId,
+    channel: uuid::Uuid,
+    actor: Keys,
+    other: Keys,
+    base: u64,
+}
+
+impl Accessory {
+    async fn new() -> Self {
+        let fixture = crate::api::bridge::postgres_tests::bridge_handler_test_state()
+            .await
+            .unwrap();
+        let mut state = (*fixture).clone();
+        Arc::make_mut(&mut state.config).buzz_v1_enabled = true;
+        buzz_db::activity::set_writer_enabled(true);
+        let state = Arc::new(state);
+        let host = format!("bff-message-{}.local", uuid::Uuid::new_v4());
+        let community = state
+            .db
+            .ensure_configured_community(Scope::Fleet, &host)
+            .await
+            .unwrap()
+            .id;
+        let actor = Keys::generate();
+        let channel = state
+            .db
+            .create_channel(
+                Scope::Home(community),
+                "messages",
+                buzz_db::channel::ChannelType::Stream,
+                buzz_db::channel::ChannelVisibility::Open,
+                None,
+                &actor.public_key().to_bytes(),
+                None,
+            )
+            .await
+            .unwrap()
+            .id;
+        Self {
+            state,
+            host,
+            community,
+            channel,
+            actor,
+            other: Keys::generate(),
+            base: nostr::Timestamp::now().as_secs() - 600,
+        }
+    }
+
+    /// Another member's message, `offset` seconds after the base, tagging
+    /// the person when `tagged`. Its id.
+    async fn post(&self, text: &str, offset: u64, tagged: bool) -> String {
+        let mut tags = vec![Tag::parse(["h", &self.channel.to_string()]).unwrap()];
+        if tagged {
+            tags.push(Tag::public_key(self.actor.public_key()));
+        }
+        let event = EventBuilder::new(Kind::Custom(9), text)
+            .tags(tags)
+            .custom_created_at(nostr::Timestamp::from(self.base + offset))
+            .sign_with_keys(&self.other)
+            .unwrap();
+        let db = &self.state.db;
+        db.insert_event(Scope::Channel(self.community, self.channel), &event)
+            .await
+            .unwrap();
+        db.insert_mentions(Scope::Channel(self.community, self.channel), &event)
+            .await
+            .unwrap();
+        event.id.to_hex()
+    }
+
+    async fn get(&self, path: &str) -> Value {
+        let auth = proof(&self.actor, &self.host, path, "GET", None);
+        let (status, body) = request(
+            self.state.clone(),
+            &self.host,
+            path,
+            "GET",
+            Some(&auth),
+            b"",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{path}: {body}");
+        body
+    }
+
+    async fn write(&self, intents: Value) -> Value {
+        let path = "/buzz/v1/me/read-state";
+        let body = serde_json::to_vec(&json!({ "intents": intents })).unwrap();
+        let auth = proof(&self.actor, &self.host, path, "POST", Some(&body));
+        let (status, result) = request(
+            self.state.clone(),
+            &self.host,
+            path,
+            "POST",
+            Some(&auth),
+            &body,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        result
+    }
+
+    async fn unread_mentions(&self) -> Vec<String> {
+        self.get("/buzz/v1/me/mentions?unread=true").await["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["id"].as_str().unwrap().to_owned())
+            .collect()
+    }
+}
+
+/// The NIP-RS carryover over the wire: it flags a conversation the floor
+/// made read, names no message, and after a mark in the same batch changes
+/// nothing.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn accessory_the_carryover_round_trip() {
+    let f = Accessory::new().await;
+    let old = f.post("before the account", 1, false).await;
+    let target = json!({ "channel_id": f.channel });
+    let carry = json!({"type":"carry_unread","target":target});
+
+    // The account starts now: what came before is read by the floor.
+    let list = f.get("/buzz/v1/me/activity?kinds=channel").await;
+    assert_eq!(list["rows"][0]["unread"], false, "{list}");
+    assert!(f.unread_mentions().await.is_empty());
+
+    // The carryover flags it, and a retry is harmless. It names no message.
+    let result = f
+        .write(json!([
+            carry,
+            carry,
+            {"type":"carry_unread","target":target,"message_id":old}
+        ]))
+        .await;
+    assert_eq!(
+        result["outcomes"],
+        json!([{"status":"applied"},{"status":"applied"},{"status":"invalid"}])
+    );
+    assert_eq!(result["rows"].as_array().unwrap().len(), 1, "{result}");
+    assert_eq!(result["rows"][0]["unread"], true, "{result}");
+    // A mark later in the same batch closes the carryover: the carry after
+    // it is applied and changes nothing, and the row returned is the one
+    // after all three.
+    let result = f
+        .write(json!([
+            carry,
+            {"type":"mark_through","target":target,"message_id":old},
+            carry
+        ]))
+        .await;
+    assert_eq!(
+        result["outcomes"],
+        json!([{"status":"applied"},{"status":"applied"},{"status":"applied"}])
+    );
+    assert_eq!(result["rows"].as_array().unwrap().len(), 1, "{result}");
+    assert_eq!(result["rows"][0]["unread"], false, "{result}");
+}
+
+/// The intents a message names over the wire: a mention read with the
+/// conversation, unread from a message, and read on its own.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn accessory_message_intents_round_trip() {
+    let f = Accessory::new().await;
+    // The account starts before the messages, so they are unread.
+    f.get("/buzz/v1/me/activity?kinds=channel").await;
+    let target = json!({ "channel_id": f.channel });
+
+    // A mention, read with the conversation.
+    let ping = f.post("for you", 2, true).await;
+    let later = f.post("later", 3, false).await;
+    assert_eq!(f.unread_mentions().await, [ping.as_str()]);
+    let result = f
+        .write(json!([
+            {"type":"mark_through","target":target,"message_id":later}
+        ]))
+        .await;
+    assert_eq!(result["outcomes"], json!([{"status":"applied"}]));
+    assert!(f.unread_mentions().await.is_empty());
+    // Mark unread from the mention: the conversation and the mention are
+    // unread again.
+    let result = f
+        .write(json!([
+            {"type":"mark_unread","target":target,"message_id":ping}
+        ]))
+        .await;
+    assert_eq!(result["outcomes"], json!([{"status":"applied"}]));
+    assert_eq!(result["rows"][0]["unread"], true, "{result}");
+    assert_eq!(f.unread_mentions().await, [ping.as_str()]);
+    // Reading the mention on its own leaves the conversation unread.
+    let result = f
+        .write(json!([
+            {"type":"mark_read","target":target,"message_id":ping}
+        ]))
+        .await;
+    assert_eq!(result["outcomes"], json!([{"status":"applied"}]));
+    assert_eq!(result["rows"][0]["unread"], true, "{result}");
+    assert!(f.unread_mentions().await.is_empty());
+    // mark_read names a message.
+    let result = f.write(json!([{"type":"mark_read","target":target}])).await;
+    assert_eq!(result["outcomes"], json!([{"status":"invalid"}]));
 }

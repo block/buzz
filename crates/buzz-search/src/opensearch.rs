@@ -69,7 +69,7 @@ pub const DEFAULT_INDEX_PREFIX: &str = "buzz-";
 
 /// Bound on every request, so a stalled cluster cannot hold an indexer batch
 /// (and its admitted transaction) or a search open.
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// Bound on a search that serves results, sent to OpenSearch too so it
 /// stops a search the relay gave up on. Below the Postgres search's 20
 /// second statement timeout and the desktop's 30 second request timeout, so
@@ -998,19 +998,19 @@ impl SearchIndex {
                 page,
             })
         };
-        let Some(text) = normalized_search_text(&query.q)
-            .and_then(|text| relevance::text_query(&text, query.sort == SearchSort::Relevance))
-        else {
+        let Some(text) = normalized_search_text(&query.q).and_then(|text| {
+            relevance::text_query(&text, query.mode, query.sort == SearchSort::Relevance)
+        }) else {
             return empty();
         };
         if offset + i64::from(per_page) > MAX_RESULT_WINDOW {
             return empty();
         }
-        let rescored = query.sort == SearchSort::Relevance;
-        // Relevance results end at the rescore window: hits past it keep Q
-        // without the age factor, so a page reaching past it would mix them
-        // with the window's and repeat or skip hits of other pages.
-        let size = if rescored {
+        let relevance = query.sort == SearchSort::Relevance;
+        // Every relevance search stops at the rescore window so all relevance
+        // queries share the same depth and rescored pages never interleave
+        // with unscored hits past the window.
+        let size = if relevance {
             (relevance::RESCORE_WINDOW - offset).min(i64::from(per_page))
         } else {
             i64::from(per_page)
@@ -1019,6 +1019,7 @@ impl SearchIndex {
             return empty();
         };
         let now = chrono::Utc::now().timestamp();
+        let age_at = (relevance && query.since.is_none() && query.until.is_none()).then_some(now);
         let response = self
             .client
             // This version's index, not the alias: if the alias still points
@@ -1026,7 +1027,7 @@ impl SearchIndex {
             // instead of quietly matching less.
             .search(SearchParts::Index(&[&self.index]))
             .request_timeout(timeout)
-            .body(search_body(query, text, offset, size, now, timeout))
+            .body(search_body(query, text, offset, size, age_at, timeout))
             .send()
             .await
             .map_err(transport_error)?;
@@ -1046,9 +1047,9 @@ impl SearchIndex {
             .flatten()
             .map(|hit| {
                 let hit = parse_hit(hit)?;
-                // Every relevance hit is in the rescore window, so its rank
-                // carries the age factor; a hit sorted by time has none.
-                let parts = if rescored {
+                // Only undated relevance hits carry the age factor; date-filtered
+                // queries and newest sort omit the age rescore.
+                let parts = if let Some(now) = age_at {
                     let age = relevance::age_factor(hit.created_at, now);
                     ScoreParts {
                         query_match: (f64::from(hit.rank) / age) as f32,
@@ -1115,6 +1116,36 @@ impl SearchIndex {
                 bytes.try_into().map_err(|_| invalid())
             })
             .collect()
+    }
+
+    /// Count all indexed documents in this index. Used by the blue/green
+    /// `promote` document-count parity guard. Uses `_search` with `size: 0`
+    /// and `track_total_hits: true` so it works identically on Managed
+    /// OpenSearch and OpenSearch Serverless.
+    pub async fn count_documents(&self) -> Result<u64, SearchError> {
+        let response = self
+            .client
+            .search(SearchParts::Index(&[&self.index]))
+            .body(json!({
+                "size": 0,
+                "track_total_hits": true,
+                "query": { "match_all": {} }
+            }))
+            .send()
+            .await
+            .map_err(transport_error)?;
+        let body = checked(response).await?;
+        if body["timed_out"] == true {
+            return Err(SearchError::Engine("index document count timed out".into()));
+        }
+        if body["_shards"]["failed"].as_u64().unwrap_or(0) > 0 {
+            return Err(SearchError::Engine(
+                "index document count shards failed".into(),
+            ));
+        }
+        body["hits"]["total"]["value"]
+            .as_u64()
+            .ok_or_else(|| SearchError::Engine("missing hit total in document count".into()))
     }
 
     /// Count indexed documents remaining for `community`. Returns `0` when
@@ -1254,14 +1285,15 @@ fn document_source(community: CommunityId, document: &SearchDocument) -> Value {
 
 /// The request body of a search: filters on the community first, then on
 /// scope, kinds, authors and time; `text` decides what matches and its Q.
-/// Relevance order is Q times the age factor at `now`; newest order is by
-/// time alone. `timeout` bounds the search on the cluster.
+/// Relevance order multiplies Q by the age factor when `age_at` is `Some`
+/// (omitted when `since` or `until` is set); newest order is by time alone.
+/// `timeout` bounds the search on the cluster.
 fn search_body(
     query: &SearchQuery,
     text: relevance::TextQuery,
     offset: i64,
     per_page: u32,
-    now: i64,
+    age_at: Option<i64>,
     timeout: Duration,
 ) -> Value {
     let mut filter =
@@ -1313,9 +1345,20 @@ fn search_body(
         "query": { "bool": { "filter": filter, "must": [text.matched.clone()] } },
     });
     match query.sort {
-        // A rescore cannot follow a sort, so ties keep the engine's order;
-        // the age factor already puts the newer of two equal matches first.
-        SearchSort::Relevance => body["rescore"] = relevance::rescore(&text, now),
+        SearchSort::Relevance => {
+            if let Some(rescore) = relevance::rescore(&text, age_at) {
+                // A rescore cannot follow a sort, so ties keep the engine's order;
+                // without a date filter the age factor already puts the newer of
+                // two equal matches first.
+                body["rescore"] = rescore;
+            } else {
+                body["sort"] = json!([
+                    { "_score": "desc" },
+                    { "created_at": "desc" },
+                    { "event_id": "asc" }
+                ]);
+            }
+        }
         // No scores: computing them made a common word's search six times
         // slower on a million messages, and time alone orders the hits.
         SearchSort::Newest => {
@@ -1751,6 +1794,7 @@ mod tests {
             mapping_version: MAPPING_VERSION as i32,
             state: buzz_db::search_index::IndexState::Active,
             created_age: None,
+            promoted_age: None,
         });
         let mut documents = [
             large_document(1),
@@ -1829,10 +1873,13 @@ mod tests {
     #[tokio::test]
     async fn unknown_upstream_error_type_sentinel_never_reaches_error_or_bulk_reason() {
         let sentinel = "upstream_sentinel_xyz";
+        // The bulk handler reads the whole request body, as OpenSearch does:
+        // a server that answers without reading it closes the connection
+        // while the client is still sending, and the reset fails the write.
         let app = axum::Router::new()
             .route(
                 "/_bulk",
-                axum::routing::post(move || async move {
+                axum::routing::post(move |_body: axum::body::Bytes| async move {
                     axum::Json(json!({
                         "errors": true,
                         "items": [{
@@ -1851,7 +1898,8 @@ mod tests {
                         "error": { "type": sentinel, "reason": "secret query text" }
                     })),
                 )
-            });
+            })
+            .layer(axum::extract::DefaultBodyLimit::disable());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind");
@@ -1974,5 +2022,128 @@ mod tests {
             outcome.rejected_reason.as_deref(),
             Some("mapper_parsing_exception")
         );
+    }
+
+    #[test]
+    fn opensearch_config_is_optional_and_validated() {
+        let some = |value: &str| Some(value.to_string());
+        assert!(OpenSearchConfig::parse_parts(None, None, None)
+            .unwrap()
+            .is_none());
+        assert!(OpenSearchConfig::parse_parts(some(" "), None, None)
+            .unwrap()
+            .is_none());
+        assert!(OpenSearchConfig::parse_parts(None, some(""), some(""))
+            .unwrap()
+            .is_none());
+        let config =
+            OpenSearchConfig::parse_parts(some("http://localhost:9200"), some(""), some(" "))
+                .unwrap()
+                .unwrap();
+        assert!(config.basic_auth.is_none());
+
+        let config = OpenSearchConfig::parse_parts(some("http://localhost:9200"), None, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(config.url, "http://localhost:9200/");
+        assert!(config.basic_auth.is_none());
+        assert_eq!(config.index_prefix, "buzz-");
+
+        let config = OpenSearchConfig::parse_parts(
+            some("https://search.example.org"),
+            some("relay"),
+            some("secret"),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(config.basic_auth, Some(("relay".into(), "secret".into())));
+        assert!(!format!("{config:?}").contains("secret"));
+
+        for (url, username, password) in [
+            (some("ftp://search.example.org"), None, None),
+            (some("https://user:pw@search.example.org"), None, None),
+            (some("https://search.example.org?x=1"), None, None),
+            (some("not a url"), None, None),
+            (some("https://search.example.org"), some("relay"), None),
+            (None, some("relay"), some("secret")),
+        ] {
+            assert!(
+                OpenSearchConfig::parse_parts(url.clone(), username, password).is_err(),
+                "{url:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn opensearch_aws_sigv4_is_off_by_default_and_validated() {
+        let some = |value: &str| Some(value.to_string());
+        let cluster = |username: Option<String>, password: Option<String>| {
+            OpenSearchConfig::parse_parts(some("https://search.example.org"), username, password)
+                .unwrap()
+        };
+        let signing = |config: Option<OpenSearchConfig>| config.and_then(|config| config.aws_sigv4);
+
+        let unsigned = OpenSearchConfig::with_aws_sigv4(
+            cluster(None, None),
+            None,
+            some(" "),
+            some("us-east-1"),
+        );
+        assert_eq!(signing(unsigned.unwrap()), None);
+        let basic = OpenSearchConfig::with_aws_sigv4(
+            cluster(some("relay"), some("secret")),
+            None,
+            None,
+            some("us-east-1"),
+        );
+        assert!(basic.unwrap().unwrap().basic_auth.is_some());
+
+        for (service, region, aws_region, expected) in [
+            ("aoss", some("eu-west-1"), some("us-east-1"), "eu-west-1"),
+            ("es", None, some("us-east-1"), "us-east-1"),
+        ] {
+            let signed = OpenSearchConfig::with_aws_sigv4(
+                cluster(None, None),
+                some(service),
+                region,
+                aws_region,
+            );
+            let signed = signing(signed.unwrap()).unwrap();
+            assert_eq!(
+                (signed.service.as_str(), signed.region.as_str()),
+                (service, expected)
+            );
+        }
+
+        for (opensearch, service, region, aws_region, why) in [
+            (cluster(None, None), some("aoss"), None, None, "no region"),
+            (
+                cluster(None, None),
+                some("s3"),
+                some("us-east-1"),
+                None,
+                "unknown service",
+            ),
+            (
+                cluster(some("relay"), some("secret")),
+                some("aoss"),
+                some("us-east-1"),
+                None,
+                "with basic auth",
+            ),
+            (None, some("aoss"), some("us-east-1"), None, "no URL"),
+            (
+                cluster(None, None),
+                None,
+                some("us-east-1"),
+                None,
+                "region without service",
+            ),
+        ] {
+            assert!(
+                OpenSearchConfig::with_aws_sigv4(opensearch, service, region, aws_region).is_err(),
+                "{why}"
+            );
+        }
     }
 }

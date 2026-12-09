@@ -270,7 +270,8 @@ async fn failed_preconditions_leave_free_policy_and_no_receipt() {
         CommunityAuthPolicy {
             community_id: request.community_id,
             requires_nip_fi: false,
-            policy_generation: 0
+            policy_generation: 0,
+            require_relay_membership: false,
         }
     );
     assert!(db
@@ -317,29 +318,43 @@ async fn blocked_upgrade(
                 !task.is_finished(),
                 "enable escaped before taking its precondition lock"
             );
-            let row: Option<(String, Vec<i32>)> = sqlx::query_as(
-                "SELECT query, pg_blocking_pids(pid) FROM pg_stat_activity
+            let blockers: Option<Vec<i32>> = sqlx::query_scalar(
+                "SELECT pg_blocking_pids(pid) FROM pg_stat_activity
                  WHERE application_name = $1 AND wait_event_type = 'Lock'",
             )
             .bind(&application)
             .fetch_optional(&db.pool)
             .await
             .unwrap();
-            if let Some((query, blockers)) = row {
-                if blockers.contains(&locker_pid) {
-                    let query = query.split_whitespace().collect::<Vec<_>>().join(" ");
-                    assert!(
-                        query.starts_with(statement),
-                        "enable reached a later statement without the precondition lock: {query}"
-                    );
-                    break;
-                }
+            if blockers.is_some_and(|blockers| blockers.contains(&locker_pid)) {
+                break;
             }
             tokio::task::yield_now().await;
         }
     })
     .await
     .expect("observe the enable statement blocked by the held transaction");
+    // Read the statement only once the block is seen, in a new transaction.
+    // pg_stat_activity takes its query text from a snapshot made at a
+    // transaction's first read of it, but reads the wait live, so the read
+    // that saw the wait can still name the statement before it. Requiring the
+    // same wait again proves this read describes the blocked statement.
+    let query: String = sqlx::query_scalar(
+        "SELECT query FROM pg_stat_activity
+         WHERE application_name = $1 AND wait_event_type = 'Lock'
+         AND $2 = ANY(pg_blocking_pids(pid))",
+    )
+    .bind(&application)
+    .bind(locker_pid)
+    .fetch_optional(&db.pool)
+    .await
+    .unwrap()
+    .expect("enable left the lock wait before the held transaction committed");
+    let query = query.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        query.starts_with(statement),
+        "enable reached a later statement without the precondition lock: {query}"
+    );
     task
 }
 
@@ -555,6 +570,7 @@ async fn migration_schema_expansion_preserves_existing_optional_rows_with_and_wi
                 community_id: *community.as_uuid(),
                 requires_nip_fi: false,
                 policy_generation: 0,
+                require_relay_membership: false,
             })
         );
     }
@@ -641,7 +657,8 @@ async fn host_policy_tracks_primary_requirement_and_serving_lifecycle() {
         Some(CommunityAuthPolicy {
             community_id: request.community_id,
             requires_nip_fi: false,
-            policy_generation: 0
+            policy_generation: 0,
+            require_relay_membership: false,
         })
     );
     let upgraded = accepted(&db, &request).await;
@@ -652,7 +669,8 @@ async fn host_policy_tracks_primary_requirement_and_serving_lifecycle() {
         Some(CommunityAuthPolicy {
             community_id: request.community_id,
             requires_nip_fi: true,
-            policy_generation: upgraded.policy_generation
+            policy_generation: upgraded.policy_generation,
+            require_relay_membership: false,
         })
     );
     assert!(db
@@ -1036,4 +1054,81 @@ async fn policy_disable_serializes_behind_enable_drain() {
             .policy_generation,
         2
     );
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn lease_fill_does_not_queue_behind_serving_or_upgrade_reads() {
+    let db = Db::from_pool(
+        sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(std::time::Duration::from_secs(5))
+            .connect(&crate::test_support::database_url())
+            .await
+            .unwrap(),
+    );
+    let host = format!("auth-{}.example", Uuid::new_v4().simple());
+    let owner = Keys::generate().public_key().to_hex();
+    let _ = db
+        .create_community_with_owner_and_nip_fi_issuers(
+            Scope::Fleet,
+            &host,
+            &owner,
+            &[ISSUER.to_owned()],
+            &Keys::generate(),
+        )
+        .await
+        .unwrap();
+    // Dial the lease connection first, so the budget below measures queueing.
+    assert!(db
+        .community_auth_policy_lease_for_host(Scope::Fleet, &host)
+        .await
+        .unwrap()
+        .is_some());
+    let _held = db.pool.acquire().await.unwrap();
+    // A reconnect burst: many upgrade binding reads waiting at once.
+    let upgrades: Vec<_> = (0..16)
+        .map(|_| {
+            let (db, host) = (db.clone(), host.clone());
+            tokio::spawn(async move {
+                db.community_auth_binding_for_host(Scope::Fleet, &host)
+                    .await
+            })
+        })
+        .collect();
+    tokio::task::yield_now().await;
+
+    let lease = tokio::time::timeout(
+        std::time::Duration::from_millis(500),
+        db.community_auth_policy_lease_for_host(Scope::Fleet, &host),
+    )
+    .await
+    .expect("lease fill queued behind serving or upgrade reads");
+    assert!(lease.unwrap().is_some());
+    // Upgrades wait on the serving pool, so they cannot hold the lease's slots.
+    for upgrade in upgrades {
+        assert!(
+            !upgrade.is_finished(),
+            "upgrade read took a lease-pool slot"
+        );
+        upgrade.abort();
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn lease_pool_sessions_bound_every_fill() {
+    // The lease pool sets no lock timeout, so these session settings alone
+    // bound a fill stuck behind a DDL lock on communities. A table lock here
+    // would stall every parallel test, so check the settings directly.
+    let (db, _, _) = fixture().await;
+    let mut connection = db.host_policy_pool.acquire().await.unwrap();
+    let (statement, idle): (String, String) = sqlx::query_as(
+        "SELECT current_setting('statement_timeout'), \
+         current_setting('idle_in_transaction_session_timeout')",
+    )
+    .fetch_one(&mut *connection)
+    .await
+    .unwrap();
+    assert_eq!((statement.as_str(), idle.as_str()), ("400ms", "400ms"));
 }

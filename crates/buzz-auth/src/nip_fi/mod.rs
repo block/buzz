@@ -23,8 +23,8 @@ pub mod startup;
 pub mod verifier;
 
 pub use assertion::{
-    CanonicalCapabilities, ConfidentialAssertion, FederatedIdentity, RevalidationDependencies,
-    VerifiedAssertion,
+    ActorClass, CanonicalCapabilities, ConfidentialAssertion, FederatedIdentity,
+    RevalidationDependencies, VerifiedAssertion,
 };
 pub use command::{
     CommandError, CommandIssuerPolicy, CommandPolicyError, CommandResult, CommandVerifier,

@@ -1005,6 +1005,41 @@ async fn test_ws_search_isolation_other_user_cannot_find_reminder() {
 
 #[tokio::test]
 #[ignore]
+async fn test_ws_count_includes_own_reminders() {
+    let author_keys = Keys::generate();
+    let client = http_client();
+    for _ in 0..2 {
+        let d_tag = uuid::Uuid::new_v4().to_string();
+        let reminder = build_reminder(
+            &author_keys,
+            &d_tag,
+            vec![Tag::parse(["not_before", "1717000000"]).unwrap()],
+        );
+        let (accepted, msg) = submit_event_http(&client, &author_keys, &reminder).await;
+        assert!(accepted, "reminder setup failed: {msg}");
+    }
+
+    // A mixed-kind COUNT takes the SQL count, which sees the author's own
+    // reminders only when the WS path passes the reader.
+    let mut ws = BuzzTestClient::connect(&relay_url(), &author_keys)
+        .await
+        .expect("connect author");
+    let sid = sub_id("ws-count-own");
+    let filter = Filter::new()
+        .kinds(vec![Kind::TextNote, Kind::Custom(KIND_EVENT_REMINDER)])
+        .author(author_keys.public_key());
+    ws.send_raw(&serde_json::json!(["COUNT", sid, filter]))
+        .await
+        .expect("send COUNT");
+    match ws.recv_event(Duration::from_secs(5)).await {
+        Ok(RelayMessage::Count { count, .. }) => assert_eq!(count, 2),
+        other => panic!("expected COUNT for own reminders, got: {other:?}"),
+    }
+    ws.disconnect().await.expect("disconnect");
+}
+
+#[tokio::test]
+#[ignore]
 async fn test_ws_count_returns_zero_for_other_users_reminders() {
     let url = relay_url();
     let author_keys = Keys::generate();

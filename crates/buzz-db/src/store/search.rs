@@ -12,6 +12,7 @@ use sqlx::postgres::PgPoolOptions;
 use sqlx::{PgPool, QueryBuilder, Row};
 use uuid::Uuid;
 
+use buzz_core::kind::{KIND_SCHEDULE_INSTRUCTION, KIND_SCHEDULE_STATUS};
 use buzz_core::CommunityId;
 use buzz_datastore_tracing::datastore_span;
 
@@ -45,6 +46,7 @@ pub fn test_pool_options() -> PgPoolOptions {
 #[derive(Debug, Clone)]
 pub struct SearchStore {
     pool: PgPool,
+    writer: Option<PgPool>,
 }
 
 impl SearchStore {
@@ -57,21 +59,39 @@ impl SearchStore {
             .read_database_url
             .as_deref()
             .unwrap_or(&config.database_url);
-        let pool = pool_options()
-            .acquire_timeout(std::time::Duration::from_secs(config.acquire_timeout_secs))
-            .connect_lazy(url)?;
-        Ok(Self { pool })
+        let connect = |options: PgPoolOptions, url: &str| {
+            options
+                .acquire_timeout(std::time::Duration::from_secs(config.acquire_timeout_secs))
+                .connect_lazy(url)
+        };
+        let pool = connect(pool_options(), url)?;
+        let writer = config
+            .read_database_url
+            .as_ref()
+            .map(|_| {
+                connect(
+                    pool_options().max_connections(config.primary_search_max_connections.max(1)),
+                    &config.database_url,
+                )
+            })
+            .transpose()?;
+        Ok(Self { pool, writer })
     }
 
     /// Create a handle over an existing pool. For tests.
     #[cfg(any(test, feature = "test-support"))]
     pub fn from_pool(pool: PgPool) -> Self {
-        Self { pool }
+        Self { pool, writer: None }
     }
 
-    /// Pool utilisation, for the relay's pool metrics.
+    /// Utilization of the ordinary search pool.
     pub fn pool_stats(&self) -> DbPoolStats {
         DbPoolStats::from_pool(&self.pool)
+    }
+
+    /// Utilization of the dedicated primary search pool, when configured.
+    pub fn primary_pool_stats(&self) -> Option<DbPoolStats> {
+        self.writer.as_ref().map(DbPoolStats::from_pool)
     }
 
     /// Execute a community-scoped FTS query.
@@ -96,7 +116,59 @@ impl SearchStore {
     /// `community_id = $ctx` is the first predicate and is non-negotiable. There
     /// is no code path through this method that omits it.
     pub async fn search(&self, query: &SearchQuery) -> Result<SearchResult> {
-        search(&self.pool, query).await
+        search(&self.pool, query, None).await
+    }
+
+    /// Check Git visibility on a dedicated primary connection before ranking
+    /// or paging. A kindless first page may come from the replica when none
+    /// of its candidates requires a Git visibility decision.
+    pub async fn search_git_visible(
+        &self,
+        query: &SearchQuery,
+        reader: crate::git_visibility::Reader,
+    ) -> Result<SearchResult> {
+        if self.writer.is_some()
+            && query.kinds.as_ref().is_none_or(Vec::is_empty)
+            && query.page <= 1
+            && !(query.mode == SearchMode::Prefix && query.sort == SearchSort::Relevance)
+        {
+            // An offset or the prefix rank window can skip a candidate that
+            // still affects the returned page. Only probe without either.
+            match self.search(query).await {
+                Ok(result) if !result.includes_git_metadata() => return Ok(result),
+                Err(error) if error.is_statement_cancelled() => return Err(error),
+                Ok(_) | Err(_) => {}
+            }
+        }
+        search(self.primary_pool(), query, Some(reader)).await
+    }
+
+    fn primary_pool(&self) -> &PgPool {
+        self.writer.as_ref().unwrap_or(&self.pool)
+    }
+
+    /// Hydrate search hits on the same dedicated primary pool as Git-visible
+    /// FTS, rechecking bindings and membership at hydration time.
+    pub async fn hydrate_git_visible(
+        &self,
+        scope: crate::Scope,
+        hits: &[([u8; 32], i64)],
+        reader: crate::git_visibility::Reader,
+    ) -> Result<Vec<buzz_core::StoredEvent>> {
+        let community = scope.community_key()?;
+        let role = if self.writer.is_some() {
+            crate::DbPoolRole::SearchPrimary
+        } else {
+            crate::DbPoolRole::Search
+        };
+        super::event_hydration::hydrate_git_visible(
+            self.primary_pool(),
+            role,
+            community,
+            hits,
+            reader,
+        )
+        .await
     }
 
     /// Find people whose current kind:0 `name` or `display_name` matches `q`,
@@ -176,8 +248,7 @@ pub enum ChannelScope {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SearchMode {
     /// Standard NIP-50-ish word/lexeme search: `websearch_to_tsquery` on
-    /// Postgres; on OpenSearch, most query words matched exactly, by stem or
-    /// with a typo.
+    /// Postgres; on OpenSearch, every query word matched exactly or by stem.
     FullText,
     /// Prefix-match the trailing normalized query token (`pro` matches `project`).
     ///
@@ -187,8 +258,9 @@ pub enum SearchMode {
     /// the newest 1000 matches. It does not change the access boundary. A
     /// trailing token that yields a lexeme shorter than three characters
     /// returns no hits unless the query is kind:0-only (see `PREFIX_MIN_CHARS`).
-    /// These limits are Postgres's: OpenSearch matches whole words, stems and
-    /// typos without prefix expansion, and ranks every match.
+    /// These limits are Postgres's: OpenSearch matches whole words and stems
+    /// without prefix expansion (keeping only the trailing word optional in
+    /// multi-word relevance searches), and ranks every match.
     Prefix,
 }
 
@@ -290,16 +362,28 @@ pub struct SearchResult {
     pub page: u32,
 }
 
+impl SearchResult {
+    /// Whether a hit is Git metadata, which must be hydrated with fresh
+    /// authority. A hit's kind is part of its signed event ID.
+    pub fn includes_git_metadata(&self) -> bool {
+        self.hits
+            .iter()
+            .any(|hit| crate::git_visibility::KINDS.contains(&hit.kind))
+    }
+}
+
 /// The parts of a hit's relevance score, for tests, tuning and ranking
-/// evaluation; never sent to clients. An OpenSearch hit ranked by relevance
-/// has the rank Q × T: those results end at the age rescore's window, so
-/// every hit is in it. A hit sorted by time, or from Postgres, has T = 1.
+/// evaluation; never sent to clients. An undated OpenSearch hit ranked by
+/// relevance has the rank Q × T: those results end at the rescore window, so
+/// every hit is in it. A hit with a date filter (`since` or `until`), sorted
+/// by time, or from Postgres, has T = 1.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ScoreParts {
     /// Q, how well the message matches the query.
     pub query_match: f32,
-    /// T, the age factor: 1 for a new message, falling towards 0.2. A search
-    /// sorted by time or run on Postgres has no age factor and reports 1.
+    /// T, the age factor: 1 for a new message, falling towards 0.5. A search
+    /// with a date filter (`since` or `until`), sorted by time, or run on
+    /// Postgres has no age factor and reports 1.
     pub age: f32,
 }
 
@@ -483,7 +567,11 @@ pub fn normalized_search_text(q: &str) -> Option<String> {
 
 /// Implements [`SearchStore::search`].
 #[datastore_span(name = "search", system = "postgresql", pool = "search")]
-pub(crate) async fn search(pool: &PgPool, query: &SearchQuery) -> Result<SearchResult> {
+pub(crate) async fn search(
+    pool: &PgPool,
+    query: &SearchQuery,
+    git_reader: Option<crate::git_visibility::Reader>,
+) -> Result<SearchResult> {
     let profile_only = query.kinds.as_deref() == Some(&[0][..]);
     let Some(search_text) = normalized_search_text(&query.q) else {
         return Ok(SearchResult {
@@ -547,6 +635,12 @@ pub(crate) async fn search(pool: &PgPool, query: &SearchQuery) -> Result<SearchR
 
     // Search is a current-state surface; old artifact snapshots cannot match.
     qb.push(" AND (events.kind <> 45010 OR EXISTS (SELECT 1 FROM artifact_heads ah WHERE ah.community_id=events.community_id AND ah.event_id=events.id AND NOT ah.deleted))");
+
+    // NIP-SL kinds are private. `search_tsv` cannot learn a kind without
+    // rewriting `events` (docs/database.md rule 6), so the query excludes them.
+    qb.push(format_args!(
+        " AND events.kind NOT IN ({KIND_SCHEDULE_INSTRUCTION}, {KIND_SCHEDULE_STATUS})"
+    ));
 
     // Channel scope — see `ChannelScope` doc for the four-case mapping. The
     // emitted SQL fragments are identical to the legacy 2x2 tuple for the
@@ -617,6 +711,10 @@ pub(crate) async fn search(pool: &PgPool, query: &SearchQuery) -> Result<SearchR
         qb.push(" AND created_at <= to_timestamp(");
         qb.push_bind(until);
         qb.push(")");
+    }
+
+    if let Some(reader) = git_reader {
+        crate::git_visibility::push_filter(&mut qb, "events", &reader);
     }
 
     if let Some(window) = rank_window {
@@ -925,10 +1023,30 @@ mod tests {
         let store = SearchStore::connect(&config).expect("lazy construction must not dial");
         assert_eq!(store.pool.connect_options().get_host(), "192.0.2.1");
         assert_eq!(
+            store
+                .writer
+                .as_ref()
+                .unwrap()
+                .options()
+                .get_max_connections(),
+            2
+        );
+        assert_eq!(
             store.pool.options().get_acquire_timeout(),
             std::time::Duration::from_secs(config.acquire_timeout_secs),
             "a dead reader must fail a search within the writer's acquire bound"
         );
+    }
+
+    #[tokio::test]
+    async fn primary_search_pool_capacity_is_configurable() {
+        let config = DbConfig {
+            read_database_url: Some("postgres://u:p@192.0.2.1:5432/none".to_owned()), // sadscan:disable np.postgres.1
+            primary_search_max_connections: 8,
+            ..DbConfig::default()
+        };
+        let store = SearchStore::connect(&config).expect("lazy construction must not dial");
+        assert_eq!(store.primary_pool().options().get_max_connections(), 8);
     }
 
     #[test]

@@ -4,6 +4,10 @@
 //! authenticated via NIP-98 signed events.
 
 mod effective_edit;
+mod git_effective;
+mod git_grants;
+mod git_receipts;
+mod governance;
 mod membership_snapshot;
 mod read_state_snapshot;
 pub(crate) mod search_slots;
@@ -110,7 +114,14 @@ pub(crate) struct ProvenCaller {
     pub(crate) signed_at: Option<u64>,
     /// The owner named by a verified agent token (Enforce only).
     pub(crate) token_owner: Option<nostr::PublicKey>,
+    /// The class the verified assertion states (Enforce only).
+    pub(crate) issuer: Option<buzz_auth::ActorClass>,
+    /// Verified NIP-FI assertion + admission timestamps moved from admission so
+    /// `DeferredNipFi` is built lazily only for `kind:30360`.
+    deferred_nip_fi_inputs: Option<crate::nip_fi_http::DeferredNipFiInputs>,
     slot: AccessSlot,
+    /// Set on admission: whether the request proved an agent owner.
+    admitted_agent: Option<bool>,
 }
 
 impl ProvenCaller {
@@ -123,18 +134,46 @@ impl ProvenCaller {
     ) -> Self {
         slot.in_community(tenant.community());
         let (pubkey, token_owner) = (*admission.proven_pubkey(), admission.token_owner());
-        let (event_id_bytes, signed_at) = admission.into_extra();
+        let issuer = admission
+            .assertion()
+            .map(buzz_auth::VerifiedAssertion::actor_class);
+        let ((event_id_bytes, signed_at), deferred_nip_fi_inputs) = admission.into_deferred_parts();
         Self {
             pubkey,
             event_id_bytes,
             signed_at,
             token_owner,
+            issuer,
+            deferred_nip_fi_inputs,
             slot: slot.clone(),
+            admitted_agent: None,
         }
     }
 
-    /// Record the filters the request reads.
+    /// Build `DeferredNipFi` lazily for `kind:30360` instructions only.
+    pub(crate) fn deferred_nip_fi(&self) -> Option<crate::handlers::ingest::DeferredNipFi> {
+        self.deferred_nip_fi_inputs.as_ref().map(|inputs| {
+            crate::handlers::ingest::DeferredNipFi::from_assertion(
+                &inputs.assertion,
+                inputs.admitted_at_mono,
+                inputs.admitted_at_storage,
+            )
+        })
+    }
+
+    /// Count this read in `buzz_reads_total` by the caller's actor type.
+    fn count_read(&self, shape: crate::metrics::ReadShape) {
+        crate::metrics::record_read(
+            "http",
+            crate::metrics::actor_type(self.admitted_agent),
+            shape,
+        );
+    }
+
+    /// Record and count the parsed filters the request reads, with the
+    /// same shape a WebSocket REQ or COUNT of these filters gets.
     pub(crate) fn read(&self, filters: &[nostr::Filter]) {
+        self.count_read(crate::metrics::ReadShape::of_filters(filters));
         self.slot.read(filters);
     }
 
@@ -145,18 +184,26 @@ impl ProvenCaller {
     /// dimensions do not parse leaves the line without a summary. An
     /// incremental read is summarized by the query it wraps. Skipped below
     /// WARN, the level a failed or aborted request logs at.
+    /// The read is counted once routed, by the tags of the predicates it
+    /// selects on (the wrapped query for summary and incremental reads).
     fn read_artifact(&self, raw: &[Value]) {
         const SUMMARIZED: [&str; 9] = [
             "kinds", "authors", "ids", "#h", "#p", "since", "until", "limit", "search",
         ];
+        fn predicates(v: &Value) -> &Value {
+            match v.get("artifact").and_then(Value::as_str) {
+                Some("incremental" | "summary") => v.get("query").unwrap_or(v),
+                _ => v,
+            }
+        }
+        self.count_read(crate::metrics::ReadShape::of_raw(
+            raw.iter().map(predicates),
+        ));
         if !tracing::enabled!(target: crate::access::TARGET, tracing::Level::WARN) {
             return;
         }
         let standard = |v: &Value| -> Value {
-            let v = match v.get("artifact").and_then(Value::as_str) {
-                Some("incremental" | "summary") => v.get("query").unwrap_or(v),
-                _ => v,
-            };
+            let v = predicates(v);
             let mut kept = serde_json::Map::new();
             if let Some(obj) = v.as_object() {
                 for key in SUMMARIZED {
@@ -229,15 +276,18 @@ impl ProvenCaller {
         Ok(admitted)
     }
 
-    /// [`Self::admit`] for the relay membership and ban check.
-    pub(crate) fn admit_member<T>(
+    /// [`Self::admit`] for the relay membership and ban check. An admitted
+    /// caller that proved an agent owner is noted as an agent.
+    pub(crate) fn admit_member(
         &mut self,
-        membership: Result<T, super::relay_members::MembershipRefusal>,
-    ) -> Result<T, super::relay_members::MembershipRefusal> {
-        self.admit(
+        membership: Result<Option<nostr::PublicKey>, super::relay_members::MembershipRefusal>,
+    ) -> Result<Option<nostr::PublicKey>, super::relay_members::MembershipRefusal> {
+        let owner = self.admit(
             membership,
             super::relay_members::MembershipRefusal::auth_result,
-        )
+        )?;
+        self.admitted_agent = Some(owner.is_some());
+        Ok(owner)
     }
 }
 
@@ -1509,7 +1559,7 @@ async fn submit_event_authed(
     }
     let is_typing = kind_u32 == buzz_core::kind::KIND_TYPING_INDICATOR;
 
-    // Enforce relay membership (with NIP-OA fallback via x-auth-tag header).
+    // Enforce relay membership (with plain NIP-OA fallback via x-auth-tag header).
     let auth_tag = super::relay_members::extract_auth_tag_header(headers);
     let membership = super::relay_members::enforce_relay_membership(
         state,
@@ -1530,20 +1580,58 @@ async fn submit_event_authed(
         pubkey,
         scopes: buzz_auth::Scope::all_known(), // Pure Nostr: full scopes, channel access via membership
         auth_method: crate::handlers::ingest::HttpAuthMethod::Nip98,
+        issuer: caller.issuer,
     };
 
-    // Typing indicators are ephemeral: broadcast to the channel, never stored.
+    // Typing indicators and observer frames are ephemeral: fanned out, never
+    // stored.
+    let event_id = event.id.to_hex();
+    let published = move |published: Result<(), IngestError>| {
+        published.map(|()| crate::handlers::ingest::IngestResult {
+            event_id,
+            accepted: true,
+            message: String::new(),
+        })
+    };
     let result = if is_typing {
-        let event_id = event.id.to_hex();
-        crate::handlers::event::publish_http_typing(state, tenant, event, pubkey)
-            .await
-            .map(|()| crate::handlers::ingest::IngestResult {
-                event_id,
-                accepted: true,
-                message: String::new(),
-            })
+        published(crate::handlers::event::publish_http_typing(state, tenant, event, pubkey).await)
+    } else if kind_u32 == buzz_core::kind::KIND_AGENT_OBSERVER_FRAME {
+        published(
+            crate::handlers::event::publish_http_agent_observer(state, tenant, event, pubkey).await,
+        )
     } else {
-        crate::handlers::ingest::ingest_event(state, tenant, event, auth).await
+        // Only `kind:30360` consumes `DeferredActionAdmission`; avoid parsing
+        // and running a redundant Schnorr verification on `x-auth-tag` for
+        // ordinary live events (`kind:9`, reactions, profiles, agent posts).
+        let deferred = (u32::from(event.kind.as_u16())
+            == buzz_core::kind::KIND_SCHEDULE_INSTRUCTION)
+            .then(|| {
+                // Populate the deferred NIP-OA credential only when NIP-OA actually
+                // verified the admitted owner and no NIP-FI token owner superseded it.
+                let (admitted_owner, nip_oa_auth_tag) = if let Some(owner) = token_owner {
+                    (Some(owner.to_bytes()), None)
+                } else if let Some(tag) = auth_tag {
+                    match super::relay_members::extract_nip_oa_owner(
+                        &pubkey_bytes,
+                        Some(tag),
+                        signed_auth_created_at,
+                    ) {
+                        Some(owner) => (Some(owner.to_bytes()), Some(tag.to_owned())),
+                        None => (None, None),
+                    }
+                } else {
+                    (None, None)
+                };
+                crate::handlers::ingest::DeferredActionAdmission {
+                    nip_fi: caller.deferred_nip_fi(),
+                    nip_oa_auth_tag,
+                    admitted_owner,
+                }
+            });
+        crate::handlers::ingest::ingest_event_with_deferred_admission(
+            state, tenant, event, auth, deferred,
+        )
+        .await
     };
 
     // A ban caught after admission is still an admission refusal: a verified
@@ -1571,6 +1659,14 @@ async fn submit_event_authed(
             }
             return SubmitOutcome::Err {
                 response: crate::nip_fi_core::http_denial(class),
+            };
+        }
+        Err(IngestError::NipFiDenied(_)) => {
+            crate::handlers::ingest::reject_with_transport("http", "auth");
+            return SubmitOutcome::Err {
+                response: crate::nip_fi_core::http_denial(
+                    buzz_auth::DenialClass::AuthorizationDenied,
+                ),
             };
         }
         other => other.map_err(IngestError::into_legacy),
@@ -1621,10 +1717,10 @@ async fn submit_event_authed(
                 response: e.into_response(),
             }
         }
-        // `into_legacy` never returns `Ban`; it would fail closed here.
-        Err(IngestError::Ban { .. }) => {
+        // `into_legacy` never returns `Ban` or `NipFiDenied`; fail closed here.
+        Err(IngestError::Ban { .. } | IngestError::NipFiDenied(_)) => {
             crate::handlers::ingest::reject_with_transport("http", "error");
-            let e = internal_error("ban refusal reached the legacy mapping");
+            let e = internal_error("ban/nip-fi refusal reached the legacy mapping");
             SubmitOutcome::Err {
                 response: e.into_response(),
             }
@@ -1780,6 +1876,22 @@ async fn query_member_events(
     // depth_limit, feed_types) that nostr::Filter silently drops.
     let raw_filters: Vec<Value> = serde_json::from_slice(body)
         .map_err(|e| api_error(StatusCode::BAD_REQUEST, &format!("invalid filters: {e}")))?;
+    if git_effective::requested(&raw_filters) {
+        caller.read_artifact(&raw_filters);
+        return git_effective::query(state, tenant, &pubkey, &raw_filters).await;
+    }
+    if git_grants::requested(&raw_filters) {
+        caller.read_artifact(&raw_filters);
+        return git_grants::query(state, tenant, &pubkey, &raw_filters).await;
+    }
+    if git_receipts::requested(&raw_filters) {
+        caller.read_artifact(&raw_filters);
+        return git_receipts::query(state, tenant, &pubkey, &raw_filters).await;
+    }
+    if governance::requested(&raw_filters) {
+        caller.read_artifact(&raw_filters);
+        return governance::query(state, tenant, &pubkey, &raw_filters).await;
+    }
     if membership_snapshot::requested(&raw_filters) {
         caller.read_artifact(&raw_filters);
         return membership_snapshot::query(
@@ -1916,6 +2028,7 @@ async fn query_member_events(
                 "mixed search and non-search filters not supported",
             ));
         }
+        let search_pubkey = pubkey.to_bytes();
         let search = handle_bridge_search(
             state,
             &raw_filters,
@@ -1924,7 +2037,7 @@ async fn query_member_events(
             &named_only,
             tenant,
             &authed_pubkey_hex,
-            &pubkey_bytes,
+            &search_pubkey,
         );
         return state
             .search_slots
@@ -2231,7 +2344,8 @@ async fn query_member_events(
 
         let mut query = crate::handlers::req::build_event_query_from_filter(
             filter,
-            &pubkey_bytes,
+            &pubkey.to_bytes(),
+            None,
             state,
             tenant.community(),
         )
@@ -2242,14 +2356,12 @@ async fn query_member_events(
             extract_channel_from_filter(filter),
             &accessible_channels,
         );
+        crate::handlers::system_channels::narrow_system_discovery(&mut query, filter, &named_only);
         if let Some(channel) = extract_buzz_channel(raw) {
             query.custom_tag = Some(("buzz-channel".into(), channel.into()));
         }
-        // Shared-gated visibility pushdown: must mirror WS REQ so that a page of
-        // newer private events does not starve older shared ones off the page.
-        if crate::handlers::req::filter_can_match_shared_gated_kinds(filter) {
-            query.shared_gated_reader = Some(pubkey_bytes.clone());
-        }
+        // SQL visibility pushdown (author-only and shared-gated kinds) before ORDER/LIMIT.
+        query.reader = Some(pubkey_bytes.clone());
 
         match extract_before_id(raw) {
             BeforeId::Malformed => {
@@ -2595,8 +2707,6 @@ async fn count_member_events(
             &accessible_channels,
             &named_only,
         );
-        let needs_author_only_filtering =
-            crate::handlers::req::filter_can_match_author_only_kinds(filter);
         // Same result-gated guard as the WS COUNT handler: force the per-event
         // fallback for filters that can match 44200 or 30622 unless #p=[self]
         // is safely pushed down (existence leak otherwise).
@@ -2631,7 +2741,8 @@ async fn count_member_events(
             // Channel is accessible — count with pushability check.
             let mut query = crate::handlers::req::build_event_query_from_filter(
                 filter,
-                &pubkey_bytes,
+                &pubkey.to_bytes(),
+                None,
                 state,
                 tenant.community(),
             )
@@ -2645,19 +2756,9 @@ async fn count_member_events(
             if let Some(channel) = extract_buzz_channel(raw) {
                 query.custom_tag = Some(("buzz-channel".into(), channel.into()));
             }
-            // Shared-gated visibility pushdown: same as REQ and /query paths, so
-            // the fallback's query_events call doesn't over-fetch private rows.
-            if needs_shared_gate_filtering {
-                query.shared_gated_reader = Some(pubkey_bytes.clone());
-            }
-            let author_is_self = filter.authors.as_ref().is_some_and(|authors| {
-                !authors.is_empty()
-                    && authors
-                        .iter()
-                        .all(|a| a.to_hex().eq_ignore_ascii_case(&authed_pubkey_hex))
-            });
+            // SQL visibility pushdown (author-only and shared-gated kinds) before ORDER/LIMIT.
+            query.reader = Some(pubkey_bytes.clone());
             if crate::handlers::req::filter_fully_pushable(filter)
-                && (!needs_author_only_filtering || author_is_self)
                 && !needs_result_gated_filtering
                 && !needs_shared_gate_filtering
             {
@@ -2712,29 +2813,25 @@ async fn count_member_events(
             // only events in accessible channels (+ global events).
             let mut query = crate::handlers::req::build_event_query_from_filter(
                 filter,
-                &pubkey_bytes,
+                &pubkey.to_bytes(),
+                None,
                 state,
                 tenant.community(),
             )
             .await;
             query.channel_ids = Some(accessible_channels.to_vec());
+            crate::handlers::system_channels::narrow_system_discovery(
+                &mut query,
+                filter,
+                &named_only,
+            );
             if let Some(channel) = extract_buzz_channel(raw) {
                 query.custom_tag = Some(("buzz-channel".into(), channel.into()));
             }
-            // Shared-gated visibility pushdown: pre-filter before ORDER/LIMIT on
-            // the fallback query_events path.
-            if needs_shared_gate_filtering {
-                query.shared_gated_reader = Some(pubkey_bytes.clone());
-            }
+            // SQL visibility pushdown (author-only and shared-gated kinds) before ORDER/LIMIT.
+            query.reader = Some(pubkey_bytes.clone());
 
-            let author_is_self = filter.authors.as_ref().is_some_and(|authors| {
-                !authors.is_empty()
-                    && authors
-                        .iter()
-                        .all(|a| a.to_hex().eq_ignore_ascii_case(&authed_pubkey_hex))
-            });
             if crate::handlers::req::filter_fully_pushable(filter)
-                && (!needs_author_only_filtering || author_is_self)
                 && !needs_result_gated_filtering
                 && !needs_shared_gate_filtering
             {
@@ -2837,7 +2934,7 @@ async fn handle_bridge_search(
     named_only: &crate::handlers::system_channels::NamedOnlyChannels,
     tenant: &buzz_core::tenant::TenantContext,
     reader_pubkey_hex: &str,
-    pubkey_bytes: &[u8],
+    pubkey_bytes: &[u8; 32],
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let mut events: Vec<Value> = Vec::new();
     let mut seen_ids: std::collections::HashSet<[u8; 32]> = std::collections::HashSet::new();
@@ -2905,6 +3002,8 @@ async fn handle_bridge_search(
         let since = filter.since.map(|s| s.as_secs() as i64);
         let until = filter.until.map(|u| u.as_secs() as i64);
 
+        let git_reader =
+            crate::handlers::req::git_metadata_reader(kinds.as_deref(), pubkey_bytes, None);
         let search_query = buzz_search::SearchQuery {
             community: tenant.community(),
             q: search_text,
@@ -2927,7 +3026,7 @@ async fn handle_bridge_search(
 
         let search_result = state
             .search
-            .search(&search_query)
+            .search_with_git_reader(&search_query, git_reader.clone())
             .await
             .map_err(|e| search_read_error("search error", &e))?;
 
@@ -2944,11 +3043,14 @@ async fn handle_bridge_search(
         }
 
         let stored_events = state
-            .db
-            .get_events_by_ids_at_routed(
+            .search
+            .hydrate_hits(
+                &state.db,
                 Scope::Community(tenant.community()),
                 "bridge_search_hydrate",
                 &hit_keys,
+                git_reader,
+                &search_result,
             )
             .await
             .map_err(|e| db_read_error("search fetch error", &e))?;
@@ -3624,7 +3726,10 @@ pub(crate) mod postgres_tests {
                 event_id_bytes: fresh_nip98_event_id_bytes(),
                 signed_at: None,
                 token_owner: None,
+                issuer: None,
+                deferred_nip_fi_inputs: None,
                 slot: AccessSlot::default(),
+                admitted_agent: None,
             };
             caller.read_artifact(&raw);
             caller.slot.emit("/query", 500);
@@ -6931,6 +7036,127 @@ pub(crate) mod postgres_tests {
         }
     }
 
+    /// `/query` and `/count` count each admitted read in `buzz_reads_total` by
+    /// actor and filter shape. A signed read with a valid NIP-OA tag is
+    /// `agent`. The proof is per request: the same agent key, already linked
+    /// to its owner, is `human` on a later read without the tag. A refused
+    /// read, or one whose filters fail to parse, counts nothing. A NIP-AR read
+    /// is shaped by the predicates it selects on, also inside a summary or
+    /// incremental wrapper, as the same sync over WebSocket is.
+    /// Mutations: drop `admitted_agent` from `ProvenCaller::admit_member`,
+    /// return the delegation-only owner from the membership gate, classify by
+    /// the stored owner, drop either `count_read` call, count before the
+    /// filter parse, or shape the wrapper instead of its query → RED.
+    #[tokio::test(flavor = "current_thread")]
+    #[ignore = "requires Postgres"]
+    async fn bridge_reads_are_counted_by_actor_and_shape() {
+        let state = nip_fi_off_test_state().await.expect("local Postgres");
+        let host = with_community(&state).await;
+        let (owner, agent, human) = (Keys::generate(), Keys::generate(), Keys::generate());
+        let tag = buzz_sdk::nip_oa::compute_auth_tag(&owner, &agent.public_key(), "")
+            .expect("sign NIP-OA credential");
+        let mentions = serde_json::to_vec(&serde_json::json!([
+            {"kinds": [1], "#p": [agent.public_key().to_hex()], "limit": 1}
+        ]))
+        .expect("mentions filter");
+        // A different body gives the untagged agent read its own NIP-98
+        // event, so the replay guard does not refuse it.
+        let untagged = br#"[{"kinds":[1],"limit":2}]"#.as_slice();
+        let (recorder, handle) = crate::metrics::readiness_test_recorder();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+
+        let channel = uuid::Uuid::new_v4().to_string();
+        let current = serde_json::json!({"artifact": "current", "#h": [channel], "#d": [channel]});
+        let artifact_reads = [
+            ("/query", serde_json::json!([current])),
+            ("/count", serde_json::json!([current])),
+            (
+                "/query",
+                serde_json::json!([{"artifact": "summary", "query": current, "bodyContains": "x"}]),
+            ),
+            (
+                "/query",
+                serde_json::json!([{"artifact": "incremental", "query": current}]),
+            ),
+        ];
+        for (route, filters) in artifact_reads {
+            let body = serde_json::to_vec(&filters).expect("artifact filters");
+            let url = format!("https://{host}{route}");
+            let status = oneshot_request(
+                state.clone(),
+                "POST",
+                route,
+                &host,
+                make_nip98_headers(&human, &url, "POST", &body),
+                &body,
+            )
+            .await;
+            assert_ne!(status, StatusCode::UNAUTHORIZED, "{route} {filters}");
+        }
+        for route in ["/query", "/count"] {
+            let url = format!("https://{host}{route}");
+            // Admitted, but the filter does not parse.
+            let invalid = br##"[{"kinds":[1],"#p":null}]"##.as_slice();
+            assert_eq!(
+                oneshot_request(
+                    state.clone(),
+                    "POST",
+                    route,
+                    &host,
+                    make_nip98_headers(&human, &url, "POST", invalid),
+                    invalid,
+                )
+                .await,
+                StatusCode::BAD_REQUEST,
+                "{route}"
+            );
+            let mut tagged = make_nip98_headers(&agent, &url, "POST", &mentions);
+            tagged.insert("x-auth-tag", tag.parse().expect("header value"));
+            let cases = [
+                (tagged, mentions.as_slice(), StatusCode::OK),
+                (
+                    make_nip98_headers(&agent, &url, "POST", untagged),
+                    untagged,
+                    StatusCode::OK,
+                ),
+                (
+                    make_nip98_headers(&human, &url, "POST", QUERY_BODY),
+                    QUERY_BODY,
+                    StatusCode::OK,
+                ),
+                (HeaderMap::new(), QUERY_BODY, StatusCode::UNAUTHORIZED),
+            ];
+            for (headers, body, status) in cases {
+                assert_eq!(
+                    oneshot_request(state.clone(), "POST", route, &host, headers, body).await,
+                    status,
+                    "{route}"
+                );
+            }
+        }
+
+        assert_eq!(
+            counted_http_reads(&handle.render()),
+            [
+                r#"buzz_reads_total{transport="http",actor_type="agent",shape="mentions"} 2"#,
+                r#"buzz_reads_total{transport="http",actor_type="human",shape="dtag"} 4"#,
+                r#"buzz_reads_total{transport="http",actor_type="human",shape="other"} 4"#,
+            ]
+        );
+    }
+
+    /// The nonzero `buzz_reads_total` lines for HTTP reads, sorted.
+    fn counted_http_reads(exported: &str) -> Vec<&str> {
+        let mut lines: Vec<&str> = exported
+            .lines()
+            .filter(|line| {
+                line.starts_with(r#"buzz_reads_total{transport="http""#) && !line.ends_with(" 0")
+            })
+            .collect();
+        lines.sort_unstable();
+        lines
+    }
+
     /// Assert `lines` is one refusal for `route` carrying `status`, the
     /// status the client actually received.
     fn assert_one_refusal(
@@ -8030,8 +8256,14 @@ pub(crate) mod postgres_tests {
     // Keep each route independent so the unfixed adapter fails both tests.
     #[tokio::test]
     #[ignore = "requires Postgres"]
-    async fn nip_fi_buzz_v1_sidebar_wire_contract() {
-        buzz_v1_wire_contract("GET", "/buzz/v1/me/sidebar?limit=1", b"").await;
+    async fn nip_fi_buzz_v1_activity_wire_contract() {
+        buzz_v1_wire_contract("GET", "/buzz/v1/me/activity?limit=1", b"").await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn nip_fi_buzz_v1_mentions_wire_contract() {
+        buzz_v1_wire_contract("GET", "/buzz/v1/me/mentions?limit=1", b"").await;
     }
 
     #[tokio::test]
@@ -8137,16 +8369,21 @@ pub(crate) mod postgres_tests {
 
     /// The owner of an agent's verified token decides HTTP admission, and
     /// every refusal is NIP-FI's fixed denial on `/query` (bridge),
-    /// `/buzz/v1/me/sidebar` and git `info/refs`: an owner other than the stored one, a banned
+    /// `/buzz/v1/me/activity` and git `info/refs`: an owner other than the stored one, a banned
     /// owner, and a failed owner-link write. The body never shows which step
     /// refused or that a stored owner exists.
+    /// The admitted token-only `/query` counts as an `agent` read, and the
+    /// refused ones count nothing.
     /// Mutations: return the relay's own body for token-owner refusals in
-    /// `enforce_membership`, or git's mismatch body for `OwnerLink::Conflict`
-    /// → RED.
+    /// `enforce_membership`, git's mismatch body for `OwnerLink::Conflict`,
+    /// or drop the token owner from the membership gate's return → RED.
     #[tokio::test]
     #[ignore = "requires Postgres"]
     async fn token_owner_refusals_are_the_fixed_nip_fi_denial_on_http() {
         use axum::http::{header, StatusCode};
+
+        let (recorder, handle) = crate::metrics::readiness_test_recorder();
+        let _guard = metrics::set_default_local_recorder(&recorder);
 
         let fixture = nip_fi_enforce_test_state().await.expect("local Postgres");
         let mut state = (*fixture).clone();
@@ -8243,8 +8480,8 @@ pub(crate) mod postgres_tests {
                 ),
                 (
                     "GET",
-                    "/buzz/v1/me/sidebar",
-                    "/buzz/v1/me/sidebar",
+                    "/buzz/v1/me/activity",
+                    "/buzz/v1/me/activity",
                     b"".as_slice(),
                 ),
                 // Git signs the repository root, not the request path.
@@ -8305,6 +8542,11 @@ pub(crate) mod postgres_tests {
                 );
             }
         }
+
+        assert_eq!(
+            counted_http_reads(&handle.render()),
+            [r#"buzz_reads_total{transport="http",actor_type="agent",shape="other"} 1"#]
+        );
     }
 
     /// Every HTTP route that admits a NIP-FI agent token passes the token's
@@ -8490,8 +8732,8 @@ pub(crate) mod postgres_tests {
                 ("HEAD", format!("/media/{sha}.png"), None, vec![]),
                 (
                     "GET",
-                    "/buzz/v1/me/sidebar".into(),
-                    Some("/buzz/v1/me/sidebar".into()),
+                    "/buzz/v1/me/activity".into(),
+                    Some("/buzz/v1/me/activity".into()),
                     vec![],
                 ),
                 (
@@ -8598,7 +8840,7 @@ pub(crate) mod postgres_tests {
     }
 
     /// The fresh ban reread after the shared membership check also answers a
-    /// verified agent token with NIP-FI's fixed denial, on `/buzz/v1/me/sidebar`
+    /// verified agent token with NIP-FI's fixed denial, on `/buzz/v1/me/activity`
     /// and git `default-branch` settings. The shared check passes; then, at
     /// the reread, the agent is banned or the pool is closed.
     /// Mutations: return the legacy response for token-bearing requests from
@@ -8673,7 +8915,7 @@ pub(crate) mod postgres_tests {
                 });
 
                 let path = match route {
-                    "buzz_v1" => "/buzz/v1/me/sidebar".to_owned(),
+                    "buzz_v1" => "/buzz/v1/me/activity".to_owned(),
                     _ => format!("/git/{}/repo/default-branch", owner.public_key().to_hex()),
                 };
                 let url = format!("https://{host}{path}");
@@ -9011,10 +9253,16 @@ pub(crate) mod postgres_tests {
             // A blocked intent applies to no channel, so no row is refreshed.
             assert_eq!(
                 body.as_ref(),
-                br#"{"channels":[],"outcomes":[{"status":"blocked"}]}"#
+                br#"{"outcomes":[{"status":"blocked"}],"rows":[]}"#
             );
+        } else if path.starts_with("/buzz/v1/me/mentions") {
+            // The feed carries only rows and where they continue.
+            assert_eq!(value, serde_json::json!({"rows": [], "next": null}));
         } else {
-            assert_eq!(value, serde_json::json!({"channels":[],"next_cursor":null}));
+            assert_eq!(value["rows"], serde_json::json!([]));
+            assert_eq!(value["removed"], serde_json::json!([]));
+            assert_eq!(value["next"], serde_json::Value::Null);
+            assert_eq!(value["reset"], false);
         }
 
         for case in [
@@ -11762,7 +12010,10 @@ pub(crate) mod postgres_tests {
                         event_id_bytes: fresh_nip98_event_id_bytes(),
                         signed_at: Some(nostr::Timestamp::now().as_secs()),
                         token_owner: None,
+                        issuer: None,
+                        deferred_nip_fi_inputs: None,
                         slot: AccessSlot::default(),
+                        admitted_agent: None,
                     },
                     None,
                 )
@@ -11857,7 +12108,8 @@ pub(crate) mod postgres_tests {
                      (LIKE public.join_policy_acceptances INCLUDING ALL); \
                  CREATE TABLE {schema}.communities (LIKE public.communities INCLUDING ALL); \
                  CREATE TABLE {schema}.events (LIKE public.events INCLUDING ALL); \
-                 CREATE TABLE {schema}.event_mentions (LIKE public.event_mentions INCLUDING ALL);"
+                 CREATE TABLE {schema}.event_mentions (LIKE public.event_mentions INCLUDING ALL); \
+                 CREATE TABLE {schema}.scheduled_sends (LIKE public.scheduled_sends INCLUDING ALL);"
             )))
             .execute(state.db.pool())
             .await
@@ -11936,7 +12188,10 @@ pub(crate) mod postgres_tests {
                     event_id_bytes: fresh_nip98_event_id_bytes(),
                     signed_at: Some(nostr::Timestamp::now().as_secs()),
                     token_owner: None,
+                    issuer: None,
+                    deferred_nip_fi_inputs: None,
                     slot: AccessSlot::default(),
+                    admitted_agent: None,
                 },
                 None,
             )
@@ -12054,7 +12309,8 @@ pub(crate) mod postgres_tests {
         let filter: nostr::Filter = serde_json::from_value(raw[0].clone()).expect("filter");
         let mut query = crate::handlers::req::build_event_query_from_filter(
             &filter,
-            &[],
+            &[0; 32],
+            None,
             &state,
             tenant.community(),
         )
@@ -12087,7 +12343,10 @@ pub(crate) mod postgres_tests {
                         event_id_bytes: fresh_nip98_event_id_bytes(),
                         signed_at: None,
                         token_owner: None,
+                        issuer: None,
                         slot: AccessSlot::default(),
+                        deferred_nip_fi_inputs: None,
+                        admitted_agent: None,
                     };
                     query_member_events(&state, &tenant, &body, &caller)
                         .await

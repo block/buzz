@@ -292,6 +292,10 @@ enum Cmd {
     /// Create, configure, and manage channels
     #[command(subcommand)]
     Channels(ChannelsCmd),
+    /// Create and manage groups: named lists of people (people only, never
+    /// agents) that only their owners and admins can add to
+    #[command(subcommand)]
+    Groups(GroupsCmd),
     /// Get and set channel canvas documents
     #[command(subcommand)]
     Canvas(CanvasCmd),
@@ -329,8 +333,11 @@ enum Cmd {
     #[command(subcommand)]
     Notes(NotesCmd),
     /// Announce and discover git repositories (NIP-34)
-    #[command(subcommand)]
+    #[command(subcommand, visible_alias = "repo")]
     Repos(ReposCmd),
+    /// Publish community Git governance
+    #[command(subcommand)]
+    Gov(GovCmd),
     /// Create and manage multi-repo projects (NIP-MP)
     #[command(subcommand)]
     Projects(ProjectsCmd),
@@ -872,6 +879,105 @@ pub enum MessagesCmd {
     },
 }
 
+/// `buzz groups`. A group is a named list of people: always open, so anyone
+/// in the community can read its name, description and members; only its
+/// owners and admins add or remove people; and agents can never be members.
+/// Refused if the relay does not advertise `buzz-groups`.
+#[derive(Subcommand)]
+pub enum GroupsCmd {
+    /// Create a group. You become its owner.
+    Create {
+        /// Group name
+        #[arg(long)]
+        name: String,
+        /// Group description
+        #[arg(long)]
+        description: Option<String>,
+        /// Person to add as a member (64-char hex pubkey); repeat for several,
+        /// at most 32
+        #[arg(long)]
+        member: Vec<String>,
+    },
+    /// List groups in the community
+    List {
+        /// Only groups you belong to
+        #[arg(long)]
+        member: bool,
+        /// Include archived groups
+        #[arg(long)]
+        include_archived: bool,
+        /// Maximum number of groups to return
+        #[arg(long, default_value_t = 500)]
+        limit: u32,
+    },
+    /// Get a group with its members and their roles
+    Get {
+        /// Group UUID
+        #[arg(long)]
+        group: String,
+    },
+    /// Rename a group or change its description (owners and admins)
+    Update {
+        /// Group UUID
+        #[arg(long)]
+        group: String,
+        /// New name
+        #[arg(long)]
+        name: Option<String>,
+        /// New description
+        #[arg(long)]
+        description: Option<String>,
+    },
+    /// Add people to a group (owners and admins)
+    Add {
+        /// Group UUID
+        #[arg(long)]
+        group: String,
+        /// Person's pubkey (64-char hex); repeat to add several people
+        #[arg(long, required_unless_present = "pubkeys_file")]
+        pubkey: Vec<String>,
+        /// File with one pubkey per line (`-` reads stdin)
+        #[arg(long)]
+        pubkeys_file: Option<String>,
+        /// Role to give them: `member`, `admin` (can also add and remove
+        /// people) or `owner`. Also changes the role of people already in
+        /// the group. Without it, new people join with the group's join
+        /// role (member unless changed) and people already in the group keep
+        /// their role.
+        #[arg(long, value_enum)]
+        role: Option<GroupRoleArg>,
+    },
+    /// Remove a person from a group (owners and admins)
+    Remove {
+        /// Group UUID
+        #[arg(long)]
+        group: String,
+        /// Person's pubkey (64-char hex)
+        #[arg(long)]
+        pubkey: String,
+    },
+}
+
+/// A role `buzz groups add --role` gives. Groups hold people only, so the
+/// channel roles `guest` and `bot` are not offered.
+#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+pub enum GroupRoleArg {
+    Member,
+    Admin,
+    Owner,
+}
+
+impl GroupRoleArg {
+    /// The role as `channels add-member --role` names it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Member => "member",
+            Self::Admin => "admin",
+            Self::Owner => "owner",
+        }
+    }
+}
+
 #[derive(Subcommand)]
 pub enum ChannelsCmd {
     /// List channels visible to the current identity
@@ -931,7 +1037,7 @@ pub enum ChannelsCmd {
     },
     /// Create a new channel
     #[command(
-        after_help = "Examples:\n  buzz channels create --name general --type stream --visibility open\n  buzz channels create --name design --type forum --visibility open --description \"Design discussions\"\n  buzz channels create --name standup --type stream --visibility open --ttl 3600  # ephemeral, archived after 1h idle\n  buzz channels create --name project-x --template \"Buzz Team\"  # type/visibility/canvas/roster from the template; explicit flags override\n  buzz channels create --name notes --type stream --visibility private --unlisted  # never listed, even after it is made open"
+        after_help = "Examples:\n  buzz channels create --name general --type stream --visibility open\n  buzz channels create --name design --type forum --visibility open --description \"Design discussions\"\n  buzz channels create --name standup --type stream --visibility open --ttl 3600  # ephemeral, archived after 1h idle\n  buzz channels create --name project-x --template \"Buzz Team\"  # type/visibility/canvas/roster from the template; explicit flags override\n  buzz channels create --name notes --type stream --visibility private --unlisted  # never listed, even after it is made open\n  buzz channels create --name leads --type stream --visibility open --admin-adds  # only owners and admins add people"
     )]
     Create {
         /// Channel name
@@ -958,6 +1064,12 @@ pub enum ChannelsCmd {
         /// `buzz-unlisted-channels`.
         #[arg(long)]
         unlisted: bool,
+        /// Let only owners and admins add people: nobody else can add
+        /// anyone, and nobody can join on their own. Change it later with
+        /// `channels update --admin-adds`. Refused if the relay does not
+        /// advertise `buzz-admin-adds`.
+        #[arg(long)]
+        admin_adds: bool,
         /// Apply a desktop-local channel template by name (case-insensitive):
         /// supplies default type/visibility/description/canvas, and resolves
         /// its agent roster against the relay to add as members.
@@ -968,9 +1080,9 @@ pub enum ChannelsCmd {
         #[arg(long, value_name = "PATH")]
         templates_file: Option<String>,
     },
-    /// Update channel name, description, visibility, join role, unlisted, auto-join, or ephemeral TTL
+    /// Update channel name, description, visibility, join role, unlisted, admin-only adds, auto-join, or ephemeral TTL
     #[command(
-        after_help = "Examples:\n  buzz channels update --channel <uuid> --name general\n  buzz channels update --channel <uuid> --visibility open\n  buzz channels update --channel <uuid> --visibility private\n  buzz channels update --channel <uuid> --join-role guest\n  buzz channels update --channel <uuid> --visibility open --unlisted true\n  buzz channels update --channel <uuid> --auto-join true"
+        after_help = "Examples:\n  buzz channels update --channel <uuid> --name general\n  buzz channels update --channel <uuid> --visibility open\n  buzz channels update --channel <uuid> --visibility private\n  buzz channels update --channel <uuid> --join-role guest\n  buzz channels update --channel <uuid> --visibility open --unlisted true\n  buzz channels update --channel <uuid> --admin-adds true\n  buzz channels update --channel <uuid> --auto-join true"
     )]
     Update {
         /// Channel UUID
@@ -1004,6 +1116,12 @@ pub enum ChannelsCmd {
         /// does not advertise `buzz-unlisted-channels`.
         #[arg(long, value_name = "BOOL", action = clap::ArgAction::Set)]
         unlisted: Option<bool>,
+        /// Let only owners and admins add people (`true`): nobody else can
+        /// add anyone or change a role, and nobody can join on their own.
+        /// `false` restores the usual rules. Owner/admin only. `true` is
+        /// refused if the relay does not advertise `buzz-admin-adds`.
+        #[arg(long, value_name = "BOOL", action = clap::ArgAction::Set)]
+        admin_adds: Option<bool>,
         /// Whether the relay joins every new community member into this
         /// channel (a default channel). Relay owner/admin only; accepted only
         /// on an open, unarchived stream channel.
@@ -1791,7 +1909,106 @@ pub enum NotesCmd {
 }
 
 #[derive(Subcommand)]
+pub enum GovCmd {
+    /// Read or publish the community floor
+    #[command(subcommand)]
+    Floor(GovernanceDocumentCmd),
+    /// Read or publish trusted check identities
+    #[command(subcommand)]
+    Trusted(GovernanceDocumentCmd),
+}
+
+#[derive(Subcommand)]
+pub enum GovernanceDocumentCmd {
+    /// Read the signed current head (or authenticated absence)
+    Get,
+    /// Replace the whole document at an exact head
+    Set {
+        /// JSON document file
+        #[arg(long)]
+        file: std::path::PathBuf,
+        /// Current event ID, or 'absent' for first publication
+        #[arg(long)]
+        expected: String,
+    },
+}
+
+#[derive(clap::Args)]
+pub struct RepoGovernanceArgs {
+    /// Exact 30617:<owner-pubkey>:<repository-id> coordinate
+    #[arg(long)]
+    repo: String,
+    #[command(subcommand)]
+    command: GovernanceDocumentCmd,
+}
+
+#[derive(clap::Args)]
+pub struct RepoGrantArgs {
+    /// Exact 30617:<owner-pubkey>:<repository-id> coordinate
+    #[arg(long, required_unless_present = "all", conflicts_with = "all")]
+    repo: Option<String>,
+    /// Every repository in this community you can act in
+    #[arg(long)]
+    all: bool,
+    /// Agent's lowercase hexadecimal public key (you must be its recorded owner)
+    #[arg(long)]
+    agent: String,
+    /// Maximum Git authority (each level includes the levels below it)
+    #[arg(long, value_parser = ["read", "push", "manage"])]
+    git: String,
+    /// Duration such as 30m, 2h, or 7d; omit for no expiry (a floor
+    /// max_grant_seconds requires one within it)
+    #[arg(long = "for")]
+    duration: Option<String>,
+}
+
+#[derive(clap::Args)]
+pub struct RepoRevokeArgs {
+    /// The coordinate the grant covers
+    #[arg(long, required_unless_present = "all", conflicts_with = "all")]
+    repo: Option<String>,
+    /// The grant covers every repository in this community
+    #[arg(long)]
+    all: bool,
+    /// The grant's ID: its granting event ID, as listed
+    #[arg(long)]
+    grant: String,
+}
+
+#[derive(Subcommand)]
 pub enum ReposCmd {
+    /// Read current governance and legacy protection policy with source heads
+    Effective {
+        /// Original repository coordinate (30617:author:name)
+        #[arg(long)]
+        repo: String,
+    },
+    /// Read recorded Git successes and refusals under current repository access
+    Receipts {
+        /// Original repository coordinate (30617:author:name)
+        #[arg(long)]
+        repo: String,
+        /// Exclusive audit sequence cursor from the previous page
+        #[arg(long)]
+        before: Option<i64>,
+        /// Maximum receipts per page (1..200)
+        #[arg(long, default_value_t = 30)]
+        limit: u32,
+    },
+    /// Read or replace additional repository rules
+    Rules(RepoGovernanceArgs),
+    /// Read or replace protected labels (community admin required)
+    Labels(RepoGovernanceArgs),
+    /// Grant your agent Git access to one repository, or every one here
+    Grant(RepoGrantArgs),
+    /// Revoke a grant (its issuer, a repository admin, or for --all a community admin)
+    Revoke(RepoRevokeArgs),
+    /// List live grants that reach a repository
+    Grants {
+        /// Original repository coordinate (30617:author:name)
+        #[arg(long)]
+        repo: String,
+    },
     /// Announce a git repository (NIP-34)
     Create {
         /// Repository identifier: [a-zA-Z0-9._-]{1,64}
@@ -1838,15 +2055,16 @@ pub enum ReposCmd {
     },
     /// Bind (or rebind) one of your repositories to a channel.
     ///
-    /// The `buzz-channel` tag on the announcement is the git ACL: the relay
-    /// authorizes clone/fetch/push by membership in the bound channel. A
-    /// repo announced without it (e.g. by a vanilla NIP-34 client) returns
-    /// 404 for everyone until its author binds it here.
+    /// The relay authorizes clone/fetch/push by membership in the bound
+    /// channel. A repo announced without a `buzz-channel` tag (e.g. by a
+    /// vanilla NIP-34 client) returns 404 for everyone until its author binds
+    /// it here. Moving a bound repo is a governed bind: you must be an admin
+    /// of both its channel and the new one.
     Bind {
         /// Repository identifier (d-tag).
         #[arg(long)]
         id: String,
-        /// Channel UUID to bind. Replaces any existing binding.
+        /// Channel UUID to bind.
         #[arg(long)]
         channel: String,
     },
@@ -2762,6 +2980,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
         Cmd::Agents(sub) => commands::agents::dispatch(sub, &client).await,
         Cmd::Messages(sub) => commands::messages::dispatch(sub, &client, &cli.format).await,
         Cmd::Channels(sub) => commands::channels::dispatch(sub, &client, &cli.format).await,
+        Cmd::Groups(sub) => commands::groups::dispatch(sub, &client, &cli.format).await,
         Cmd::Canvas(sub) => commands::channels::dispatch_canvas(sub, &client).await,
         Cmd::Sidebar(sub) => commands::sidebar::dispatch(sub, &client).await,
         Cmd::Reactions(sub) => commands::reactions::dispatch(sub, &client).await,
@@ -2775,6 +2994,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
         Cmd::Social(sub) => commands::social::dispatch(sub, &client).await,
         Cmd::Notes(sub) => commands::notes::dispatch(sub, &client).await,
         Cmd::Repos(sub) => commands::repos::dispatch(sub, &client).await,
+        Cmd::Gov(sub) => commands::governance::dispatch(sub, &client).await,
         Cmd::Projects(sub) => commands::projects::dispatch(sub, &client).await,
         Cmd::Patches(sub) => commands::patches::dispatch(sub, &client).await,
         Cmd::Issues(sub) => commands::issues::dispatch(sub, &client).await,
@@ -3050,6 +3270,46 @@ mod tests {
     }
 
     #[test]
+    fn governance_set_requires_explicit_expected_and_repo_alias_works() {
+        assert!(
+            Cli::try_parse_from(["buzz", "gov", "floor", "set", "--file", "floor.json"]).is_err()
+        );
+        assert!(Cli::try_parse_from([
+            "buzz",
+            "gov",
+            "floor",
+            "set",
+            "--file",
+            "floor.json",
+            "--expected",
+            "absent"
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from([
+            "buzz",
+            "repo",
+            "rules",
+            "--repo",
+            "30617:owner:repo",
+            "get"
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from([
+            "buzz",
+            "repo",
+            "grant",
+            "--repo",
+            "30617:owner:repo",
+            "--agent",
+            "key",
+            "set",
+            "--file",
+            "grant.json"
+        ])
+        .is_err());
+    }
+
+    #[test]
     fn command_inventory_is_stable() {
         let expected_groups: Vec<&str> = vec![
             "agents",
@@ -3060,6 +3320,8 @@ mod tests {
             "emoji",
             "feed",
             "gifs",
+            "gov",
+            "groups",
             "huddles",
             "issues",
             "media",
@@ -3167,6 +3429,10 @@ mod tests {
             ]
         );
         assert_eq!(
+            names(&cmd, "groups"),
+            vec!["add", "create", "get", "list", "remove", "update"]
+        );
+        assert_eq!(
             names(&cmd, "canvas"),
             vec!["get", "history", "restore", "set"]
         );
@@ -3209,7 +3475,21 @@ mod tests {
         );
         assert_eq!(
             names(&cmd, "repos"),
-            vec!["bind", "create", "default-branch", "get", "list", "protect"]
+            vec![
+                "bind",
+                "create",
+                "default-branch",
+                "effective",
+                "get",
+                "grant",
+                "grants",
+                "labels",
+                "list",
+                "protect",
+                "receipts",
+                "revoke",
+                "rules"
+            ]
         );
         let repos = cmd
             .get_subcommands()
@@ -3290,7 +3570,8 @@ mod tests {
             ("projects", 8),
             ("raw", 2),
             ("reactions", 3),
-            ("repos", 6),
+            ("repos", 13),
+            ("gov", 2),
             ("social", 7),
             ("upload", 1),
             ("users", 6),

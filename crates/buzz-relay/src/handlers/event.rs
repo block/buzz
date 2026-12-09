@@ -64,7 +64,12 @@ fn record_event_processing(start: std::time::Instant, outcome: &'static str) {
 }
 
 fn event_frame_for_sub(sub_id: &str, event_json: &str) -> String {
-    format!(r#"["EVENT","{}",{}]"#, sub_id, event_json)
+    // A JSON `Value` displays as JSON, so quotes and backslashes are escaped.
+    format!(
+        r#"["EVENT",{},{}]"#,
+        serde_json::Value::from(sub_id),
+        event_json
+    )
 }
 
 fn event_frame_bytes_for_sub(sub_id: &str, event_json: &str) -> Arc<Bytes> {
@@ -237,6 +242,34 @@ async fn check_fanout_access(
         matches
     };
 
+    let matches = if buzz_db::git_visibility::KINDS.contains(&(kind as i32)) {
+        let ids: std::collections::HashSet<_> = matches.iter().map(|(id, _)| *id).collect();
+        let recipients: Vec<_> = ids
+            .into_iter()
+            .filter_map(|id| state.conn_manager.git_subscription_reader(id))
+            .collect();
+        let allowed = match state
+            .db
+            .git_metadata_recipients(community_id, stored_event, &recipients)
+            .await
+        {
+            Ok(ids) => ids.into_iter().collect::<std::collections::HashSet<_>>(),
+            Err(error) => {
+                warn!(error_kind = %error.kind(), "Git metadata access lookup failed");
+                return FanoutAccess {
+                    allowed: Vec::new(),
+                    unverified: matches,
+                };
+            }
+        };
+        matches
+            .into_iter()
+            .filter(|(id, _)| allowed.contains(id))
+            .collect()
+    } else {
+        matches
+    };
+
     let Some(channel_id) = stored_event.channel_id else {
         return verified(matches);
     };
@@ -378,6 +411,39 @@ pub(crate) async fn fan_out_event_to_local_subscribers(
             "fan-out: {drop_count} connection(s) cancelled due to full/closed buffers"
         );
     }
+}
+
+/// Deliver a committed relay-signed event once: to other relays through Redis,
+/// then to this relay's subscribers. Both sides pass every recipient through
+/// the access gate. Clients that miss it read the stored event on their next
+/// fetch. Whether Redis accepted it.
+pub(crate) async fn deliver_relay_event(
+    state: &AppState,
+    tenant: &TenantContext,
+    stored: &StoredEvent,
+) -> bool {
+    let community = tenant.community();
+    let topic = match stored.channel_id {
+        Some(channel) => EventTopic::Channel(channel),
+        None => EventTopic::Global,
+    };
+    state.mark_local_event(community, &stored.event.id);
+    let published = match state
+        .pubsub
+        .publish_event(tenant, topic, &stored.event)
+        .await
+    {
+        Ok(_) => true,
+        Err(e) => {
+            state
+                .local_event_ids
+                .invalidate(&(community, stored.event.id.to_bytes()));
+            warn!(event_id = %stored.event.id.to_hex(), "Redis publish failed: {e}");
+            false
+        }
+    };
+    fan_out_event_to_local_subscribers(state, community, stored).await;
+    published
 }
 
 /// Fan out one event received from Redis pub/sub to this relay's local subscribers.
@@ -777,8 +843,10 @@ pub async fn handle_event(event: Event, conn: Arc<ConnectionState>, state: Arc<A
                 .await
         {
             let (message, reason) = match e.into_legacy() {
-                // `into_legacy` never returns `Ban`; it would fail closed here.
-                IngestError::Internal(_) | IngestError::Ban { .. } => (
+                // `into_legacy` never returns `Ban` or `NipFiDenied`; fail closed here.
+                IngestError::Internal(_)
+                | IngestError::Ban { .. }
+                | IngestError::NipFiDenied(_) => (
                     "error: internal error checking restriction state".to_string(),
                     "error",
                 ),
@@ -919,8 +987,8 @@ pub async fn handle_event(event: Event, conn: Arc<ConnectionState>, state: Arc<A
                     IngestError::CanvasConflict(message) => (message, "invalid"),
                     IngestError::AuthFailed(message) => (message, "auth"),
                     IngestError::Internal(message) => (message, "error"),
-                    // `into_legacy` never returns `Ban`; it would fail closed here.
-                    IngestError::Ban { .. } => {
+                    // `into_legacy` never returns `Ban` or `NipFiDenied`; fail closed here.
+                    IngestError::Ban { .. } | IngestError::NipFiDenied(_) => {
                         ("error: internal server error".to_string(), "error")
                     }
                 };
@@ -931,11 +999,18 @@ pub async fn handle_event(event: Event, conn: Arc<ConnectionState>, state: Arc<A
         return;
     }
 
+    // The permit below is refused once the session's deadline, which the
+    // assertion's own deadline bounds, has passed, and is held through
+    // ingest: a class is recorded only while its assertion is live.
     let ingest_auth = IngestAuth::Nip42 {
         pubkey: auth_pubkey,
         scopes,
         channel_ids,
         conn_id,
+        issuer: conn
+            .nip_fi_assertion
+            .as_ref()
+            .map(buzz_auth::VerifiedAssertion::actor_class),
     };
 
     // B2: acquire effect permit immediately before the persistent ingest call.
@@ -962,7 +1037,39 @@ pub async fn handle_event(event: Event, conn: Arc<ConnectionState>, state: Arc<A
         }
     };
 
-    match super::ingest::ingest_event(&state, &conn.tenant, event, ingest_auth).await {
+    // Only `kind:30360` consumes `DeferredActionAdmission`; avoid locking
+    // `nip_fi_gate` / `auth_state` or allocating strings on ordinary live events.
+    let deferred = (u32::from(event.kind.as_u16()) == buzz_core::kind::KIND_SCHEDULE_INSTRUCTION)
+        .then(|| super::ingest::DeferredActionAdmission {
+            nip_fi: conn.nip_fi_assertion.as_ref().map(|a| {
+                super::ingest::DeferredNipFi::from_assertion(
+                    a,
+                    conn.nip_fi_gate.admitted_at_mono,
+                    conn.nip_fi_gate.admitted_at_storage,
+                )
+            }),
+            nip_oa_auth_tag: conn.nip_fi_gate.nip_oa_auth_tag(),
+            admitted_owner: conn
+                .nip_fi_assertion
+                .as_ref()
+                .and_then(|a| a.owner().map(|pk| pk.to_bytes()))
+                .or_else(|| match conn.auth_state_snapshot() {
+                    crate::connection::AuthState::Authenticated(ctx) => {
+                        ctx.agent_owner_pubkey.map(|pk| pk.to_bytes())
+                    }
+                    _ => None,
+                }),
+        });
+
+    match super::ingest::ingest_event_with_deferred_admission(
+        &state,
+        &conn.tenant,
+        event,
+        ingest_auth,
+        deferred,
+    )
+    .await
+    {
         Ok(result) => {
             if result.accepted {
                 // buzz_events_stored_total is emitted inside ingest_event()
@@ -991,8 +1098,10 @@ pub async fn handle_event(event: Event, conn: Arc<ConnectionState>, state: Arc<A
                 IngestError::Rejected(m) => (m.clone(), "invalid"),
                 IngestError::CanvasConflict(m) => (m.clone(), "invalid"),
                 IngestError::AuthFailed(m) => (m.clone(), "auth"),
-                // `into_legacy` never returns `Ban`; it would fail closed here.
-                IngestError::Internal(_) | IngestError::Ban { .. } => {
+                // `into_legacy` never returns `Ban` or `NipFiDenied`; fail closed here.
+                IngestError::Internal(_)
+                | IngestError::Ban { .. }
+                | IngestError::NipFiDenied(_) => {
                     ("error: internal server error".to_string(), "error")
                 }
             };
@@ -1219,13 +1328,29 @@ async fn set_agent_presence(
 
 /// Publishes a verified channel-scoped ephemeral event to the channel's live
 /// subscribers, on this node and through Redis to the others. The sender must
-/// be a channel member.
+/// be a channel member, and the channel must not be a group.
 async fn publish_channel_ephemeral(
     state: &Arc<AppState>,
     tenant: &TenantContext,
     event: Event,
     ch_id: uuid::Uuid,
     pubkey_bytes: &[u8],
+) -> Result<(), IngestError> {
+    // The membership gate reads this row anyway, so fetching it here costs
+    // no extra query on the per-pulse typing path.
+    let channel = super::ingest::load_channel_for_write(tenant, state, ch_id).await?;
+    publish_channel_ephemeral_read(state, tenant, event, ch_id, pubkey_bytes, channel).await
+}
+
+/// [`publish_channel_ephemeral`] after its channel read: `channel` is the
+/// row read before the membership gate, `None` if it was missing then.
+pub(super) async fn publish_channel_ephemeral_read(
+    state: &Arc<AppState>,
+    tenant: &TenantContext,
+    event: Event,
+    ch_id: uuid::Uuid,
+    pubkey_bytes: &[u8],
+    channel: Option<buzz_db::channel::ChannelRecord>,
 ) -> Result<(), IngestError> {
     // Membership refusals are client-input rejections, and the shared
     // gate's message text is surfaced verbatim.
@@ -1234,11 +1359,24 @@ async fn publish_channel_ephemeral(
         state,
         ch_id,
         pubkey_bytes,
-        None,
+        channel.as_ref(),
         super::ingest::ChannelWrite::Post,
     )
-    .await
-    .map_err(IngestError::Rejected)?;
+    .await?;
+    // The gate refuses a channel that is still missing, so a miss that
+    // passed it is a channel created since, which may be a group whose
+    // creator the gate just passed. Refuse it rather than publish without
+    // the group check; typing is resent on the next pulse.
+    let Some(channel) = channel else {
+        return Err(IngestError::Rejected("invalid: channel not found".into()));
+    };
+    // A group is open, so anything published to it reaches anyone who names it.
+    if super::groups::is_group(&channel.channel_type) {
+        return Err(IngestError::Rejected(format!(
+            "invalid: {}",
+            super::groups::GROUP_TAKES_NO_POSTS
+        )));
+    }
 
     // Mark as local before Redis publish to prevent double-delivery when
     // the event comes back through the Redis subscriber loop.
@@ -1351,11 +1489,10 @@ fn observer_frame_rate_limited(
     }
 }
 
-/// Handle encrypted agent observer frames (kind 24200).
+/// Handle encrypted agent observer frames (kind 24200) sent over WebSocket.
 ///
-/// These frames bypass storage and are routed as global ephemeral events. The
-/// relay gates publication by the existing `agent_owner_pubkey` mapping and
-/// gates subscription in the REQ handler via the cleartext `p` tag.
+/// The publish rules are [`publish_agent_observer_frame`]'s; this maps its
+/// outcome onto the OK frame.
 async fn handle_agent_observer_event(
     event: Event,
     conn_id: uuid::Uuid,
@@ -1364,142 +1501,157 @@ async fn handle_agent_observer_event(
     state: Arc<AppState>,
     write: &mut crate::access::WriteLog,
 ) {
-    let event_clone = event.clone();
-    let verify_result = tokio::task::spawn_blocking(move || verify_event(&event_clone)).await;
-    match verify_result {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => {
-            write.ok(&conn, event_id_hex, false, &format!("invalid: {e}"));
-            return;
-        }
-        Err(_) => {
-            write.ok(&conn, event_id_hex, false, "error: internal error");
-            return;
+    // A connection that authenticated via NIP-OA already proved its owner.
+    let session_owner = match conn.auth_state_snapshot() {
+        crate::connection::AuthState::Authenticated(ctx) => ctx.agent_owner_pubkey,
+        _ => None,
+    };
+    match publish_agent_observer_frame(&state, &conn.tenant, event, session_owner.as_ref()).await {
+        Ok(()) => write.ok(&conn, event_id_hex, true, ""),
+        Err(e) => {
+            let (reason, message) = match e.into_legacy() {
+                IngestError::AuthFailed(m) => ("auth", m),
+                IngestError::Internal(m) => {
+                    warn!(conn_id = %conn_id, event_id = %event_id_hex, "agent observer frame failed: {m}");
+                    ("error", "error: internal server error".to_string())
+                }
+                IngestError::Rejected(m) | IngestError::CanvasConflict(m) => ("invalid", m),
+                // `into_legacy` never returns `Ban` or `NipFiDenied`; fail closed here.
+                IngestError::Ban { .. } | IngestError::NipFiDenied(_) => {
+                    ("error", "error: internal error".to_string())
+                }
+            };
+            reject(reason);
+            write.ok(&conn, event_id_hex, false, &message);
         }
     }
+}
 
-    // Freshness check: reject observer frames with stale/future timestamps
+/// Publish an observer frame (kind 24200) received over HTTP `POST /events`.
+///
+/// Agents that publish only over HTTP send their telemetry, such as a
+/// `control_result`, this way. The NIP-98 caller must be the frame's author;
+/// the rest are the WebSocket rules ([`publish_agent_observer_frame`]).
+pub(crate) async fn publish_http_agent_observer(
+    state: &Arc<AppState>,
+    tenant: &TenantContext,
+    event: Event,
+    auth_pubkey: PublicKey,
+) -> Result<(), IngestError> {
+    if event.pubkey != auth_pubkey {
+        return Err(IngestError::AuthFailed(
+            "invalid: event pubkey does not match authenticated identity".into(),
+        ));
+    }
+    super::ingest::enforce_write_restriction(
+        state,
+        tenant,
+        KIND_AGENT_OBSERVER_FRAME,
+        &auth_pubkey,
+    )
+    .await?;
+    super::ingest::map_serving_fence_state(
+        state.is_community_active_cached(tenant.community()).await,
+    )?;
+    publish_agent_observer_frame(state, tenant, event, None).await
+}
+
+/// Verify, authorize and fan out one encrypted agent observer frame
+/// (kind 24200), for every transport.
+///
+/// Frames are never stored: they go to local subscribers and, through Redis,
+/// to other nodes. The frame must be signed, within ±5 minutes of now, and
+/// either agent-to-owner telemetry or owner-to-agent control between an agent
+/// and its owner (`agent_owner_pubkey`). Telemetry is rate limited per agent;
+/// control frames are not. An unknown `frame` value is accepted and dropped.
+/// `session_owner`, the publisher's NIP-OA-verified owner when the transport
+/// knows it, skips the ownership lookup when it matches. Subscription is gated
+/// in the REQ handler by the cleartext `p` tag.
+pub(crate) async fn publish_agent_observer_frame(
+    state: &Arc<AppState>,
+    tenant: &TenantContext,
+    event: Event,
+    session_owner: Option<&PublicKey>,
+) -> Result<(), IngestError> {
+    let event_clone = event.clone();
+    match tokio::task::spawn_blocking(move || verify_event(&event_clone)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => return Err(IngestError::Rejected(format!("invalid: {e}"))),
+        Err(_) => return Err(IngestError::Internal("error: internal error".into())),
+    }
+
     let now = chrono::Utc::now().timestamp();
     let event_ts = event.created_at.as_secs() as i64;
     if (event_ts - now).unsigned_abs() > 300 {
-        write.ok(
-            &conn,
-            event_id_hex,
-            false,
-            "invalid: observer frame timestamp outside ±5 minute freshness window",
-        );
-        return;
+        return Err(IngestError::Rejected(
+            "invalid: observer frame timestamp outside ±5 minute freshness window".into(),
+        ));
     }
 
-    let route = match agent_observer_route(&event) {
-        Ok(Some(route)) => route,
-        Ok(None) => {
-            // Unknown frame value — silently drop, no error to publisher.
-            write.ok(&conn, event_id_hex, true, "");
-            return;
-        }
-        Err(message) => {
-            reject("invalid");
-            write.ok(&conn, event_id_hex, false, &message);
-            return;
-        }
+    let Some(route) = agent_observer_route(&event).map_err(IngestError::Rejected)? else {
+        // Unknown frame value — silently drop, no error to publisher.
+        return Ok(());
     };
 
-    // Fast path: if this connection authenticated via NIP-OA and the verified
-    // owner matches the observer frame's target owner, skip the DB lookup entirely.
-    let session_owner_match = {
-        if let crate::connection::AuthState::Authenticated(ctx) = conn.auth_state_snapshot() {
-            ctx.agent_owner_pubkey.as_ref() == Some(&route.owner)
-        } else {
-            false
-        }
-    };
-
+    let community = tenant.community();
     let agent_bytes = route.agent.to_bytes().to_vec();
     let owner_bytes = route.owner.to_bytes().to_vec();
-    let cache_key = (
-        conn.tenant.community(),
-        agent_bytes.clone(),
-        owner_bytes.clone(),
-    );
-    let is_owner = if session_owner_match {
+    let cache_key = (community, agent_bytes.clone(), owner_bytes.clone());
+    let is_owner = if session_owner == Some(&route.owner) {
         true
+    } else if let Some(cached) = state.observer_owner_cache.get(&cache_key) {
+        cached
     } else {
-        match state.observer_owner_cache.get(&cache_key) {
-            Some(cached) => cached,
-            None => {
-                let result = state
-                    .db
-                    .is_agent_owner(
-                        Scope::Home(conn.tenant.community()),
-                        &agent_bytes,
-                        &owner_bytes,
-                    )
-                    .await;
-                match result {
-                    Ok(v) => {
-                        state.observer_owner_cache.insert(cache_key, v);
-                        v
-                    }
-                    Err(e) => {
-                        warn!(conn_id = %conn_id, event_id = %event_id_hex, "agent observer owner check failed: {e}");
-                        write.ok(&conn, event_id_hex, false, "error: internal server error");
-                        return;
-                    }
-                }
-            }
-        }
+        let is_owner = state
+            .db
+            .is_agent_owner(Scope::Home(community), &agent_bytes, &owner_bytes)
+            .await
+            .map_err(|e| {
+                IngestError::Internal(format!("agent observer owner check failed: {e}"))
+            })?;
+        state.observer_owner_cache.insert(cache_key, is_owner);
+        is_owner
     };
     if !is_owner {
-        reject("auth");
-        write.ok(
-            &conn,
-            event_id_hex,
-            false,
-            "restricted: observer frame is not authorized for this agent owner",
-        );
-        return;
+        return Err(IngestError::AuthFailed(
+            "restricted: observer frame is not authorized for this agent owner".into(),
+        ));
     }
 
     // Rate limit telemetry frames only (100/sec per agent).
     // Control frames (owner → agent) bypass the limiter — they are rare and must not
     // be starved by bursty telemetry from the agent.
     if matches!(route.direction, AgentObserverDirection::Telemetry) {
-        let agent_key: [u8; 32] = agent_bytes.as_slice().try_into().unwrap_or([0u8; 32]);
-        if observer_frame_rate_limited(&state, conn.tenant.community(), agent_key) {
-            write.ok(
-                &conn,
-                event_id_hex,
-                false,
-                "rate-limited: observer frame rate exceeded (100/sec per agent)",
-            );
-            return;
+        let agent_key: [u8; 32] = route.agent.to_bytes();
+        if observer_frame_rate_limited(state, community, agent_key) {
+            return Err(IngestError::Rejected(
+                "rate-limited: observer frame rate exceeded (100/sec per agent)".into(),
+            ));
         }
     }
 
-    state.mark_local_event(conn.tenant.community(), &event.id);
+    state.mark_local_event(community, &event.id);
     if let Err(e) = state
         .pubsub
-        .publish_event(&conn.tenant, EventTopic::Global, &event)
+        .publish_event(tenant, EventTopic::Global, &event)
         .await
     {
         state
             .local_event_ids
-            .invalidate(&(conn.tenant.community(), event.id.to_bytes()));
-        warn!(conn_id = %conn_id, event_id = %event_id_hex, "Agent observer publish failed: {e}");
+            .invalidate(&(community, event.id.to_bytes()));
+        warn!(event_id = %event.id.to_hex(), "Agent observer publish failed: {e}");
     }
 
-    let stored_event = StoredEvent::new(event.clone(), None);
     debug!(
-        event_id = %event_id_hex,
+        event_id = %event.id.to_hex(),
         agent = %route.agent.to_hex(),
         owner = %route.owner.to_hex(),
         direction = ?route.direction,
         "Agent observer fan-out"
     );
-    fan_out_event_to_local_subscribers(&state, conn.tenant.community(), &stored_event).await;
-
-    write.ok(&conn, event_id_hex, true, "");
+    let stored_event = StoredEvent::new(event, None);
+    fan_out_event_to_local_subscribers(state, community, &stored_event).await;
+    Ok(())
 }
 
 fn agent_observer_route(event: &Event) -> Result<Option<AgentObserverRoute>, String> {
@@ -1597,6 +1749,15 @@ mod tests {
                 .as_ref(),
             expected.as_bytes()
         );
+    }
+
+    #[test]
+    fn fanout_event_frame_escapes_sub_id() {
+        for sub_id in [r#"quote"d"#, r"back\slash", r#"a","b"#] {
+            let frame = super::event_frame_for_sub(sub_id, r#"{"id":"abc"}"#);
+            let parsed: serde_json::Value = serde_json::from_str(&frame).expect(&frame);
+            assert_eq!(parsed, serde_json::json!(["EVENT", sub_id, {"id": "abc"}]));
+        }
     }
 
     #[test]

@@ -167,7 +167,7 @@ async fn reporter_can_read(
     .await
     {
         Ok(()) => Ok(true),
-        Err(reason) if reason.starts_with("error:") => Err(reason),
+        Err(super::ingest::IngestError::Internal(reason)) => Err(reason),
         Err(_) => Ok(false),
     }
 }

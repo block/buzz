@@ -372,6 +372,7 @@ fn authority(
                         None => crate::handlers::ingest::non_member_may_post(
                             &channel.visibility,
                             &channel.join_role,
+                            channel.admin_adds,
                         ),
                     })
         }))

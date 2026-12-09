@@ -401,6 +401,11 @@ impl ActionSink for RelayActionSink {
                     channel_id_canonical.clone(),
                 ));
             }
+            if crate::handlers::groups::is_group(&channel.channel_type) {
+                return Err(ActionSinkError::InvalidInput(
+                    crate::handlers::groups::GROUP_TAKES_NO_POSTS.into(),
+                ));
+            }
 
             let author_pubkey = nostr::PublicKey::from_hex(&author_pubkey).map_err(|e| {
                 ActionSinkError::InvalidInput(format!("invalid author pubkey: {e}"))

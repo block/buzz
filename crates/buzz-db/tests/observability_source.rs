@@ -2285,36 +2285,115 @@ fn every_production_event_insert_names_d_tag() {
 /// This supplements the real PostgreSQL seam tests in `event_hydration`.
 #[test]
 fn every_search_hydrator_preserves_the_exact_hit_timestamp() {
-    for (source, path) in [
+    let compact_function = |source: &str, name: &str| -> String {
+        let signature = format!("fn {name}(");
+        let function = function_slices(source)
+            .into_iter()
+            .find(|function| function_header(function).contains(&signature))
+            .unwrap_or_else(|| panic!("missing {name}"));
+        let mut code = function.to_owned();
+        for span in source_spans(function).into_iter().rev() {
+            if span.kind == SpanKind::Comment {
+                code.replace_range(span.start..span.end, " ");
+            }
+        }
+        code.chars().filter(|c| !c.is_whitespace()).collect()
+    };
+    for (source, handler, path, method) in [
         (
             include_str!("../../buzz-relay/src/handlers/req.rs"),
+            "handle_search_req",
             "req_search_hydrate",
+            "hydrate_hits",
         ),
         (
             include_str!("../../buzz-relay/src/api/bridge.rs"),
+            "handle_bridge_search",
             "bridge_search_hydrate",
+            "hydrate_hits",
         ),
         (
             include_str!("../../buzz-relay/src/api/profiles.rs"),
+            "search_inner",
             "profile_search_hydrate",
+            "get_events_by_ids_at_routed",
         ),
     ] {
-        let compact: String = source.chars().filter(|c| !c.is_whitespace()).collect();
+        let handler = compact_function(source, handler);
         assert!(
-            compact
-                .split(".get_events_by_ids_at_routed(")
-                .skip(1)
-                .any(|call| call
-                    .split_once(&format!(",\"{path}\","))
-                    .is_some_and(|(scope, _)| scope.contains("Scope::"))),
-            "{path}: must use exact-key hydration"
+            ["", "buzz_db::"]
+                .into_iter()
+                .any(|scope| {
+                    let db = if method == "hydrate_hits" { "&state.db," } else { "" };
+                    handler.contains(&format!(
+                        ".{method}({db}{scope}Scope::Community(tenant.community()),\"{path}\",&hit_keys,"
+                    ))
+                }),
+            "{path}: pass the paired hit keys to scoped hydration"
         );
+        let hit_keys = handler
+            .split_once("lethit_keys:Vec<_>=")
+            .and_then(|(_, assignment)| assignment.split_once(';'))
+            .map(|(keys, _)| keys)
+            .unwrap_or_else(|| panic!("{path}: missing hit keys"));
         assert!(
-            source.contains("(h.event_id, h.created_at)")
-                || source.contains("(hit.event_id, hit.created_at)"),
+            hit_keys.ends_with("hits.iter().map(|h|(h.event_id,h.created_at)).collect()")
+                || hit_keys
+                    .ends_with("hits.iter().map(|hit|(hit.event_id,hit.created_at)).collect()"),
             "{path}: retain timestamp"
         );
     }
+
+    let service = compact_function(include_str!("../../buzz-search/src/lib.rs"), "hydrate_hits");
+    assert!(
+        service.contains("db.get_events_by_ids_at_routed(scope.clone(),path,hits).await")
+            && service.contains("self.store.hydrate_git_visible(scope,hits,reader).await"),
+        "both search hydration paths must forward the original hit pairs"
+    );
+    let search_store = compact_function(
+        include_str!("../src/store/search.rs"),
+        "hydrate_git_visible",
+    );
+    assert!(
+        search_store.contains("hydrate_git_visible(self.primary_pool(),role,community,hits,reader"),
+        "Git hydration must use the dedicated search pool"
+    );
+    let hydration = include_str!("../src/store/event_hydration.rs");
+    let reader = compact_function(hydration, "hydrate_git_visible");
+    assert!(
+        reader.contains("letkeys=validate(hits)?;")
+            && reader.contains("lookup_on(&mutconn,community,&keys,Some(reader)).await"),
+        "Git search hydration must validate and look up the original hit pairs"
+    );
+    let routed = compact_function(hydration, "get_events_by_ids_at_routed");
+    assert!(
+        routed.contains("letkeys=validate(hits)?;")
+            && routed.contains("lookup_on(&muttx,community,&keys,None).await")
+            && routed.contains("lookup_on(&mutconn,community,&keys,None).await"),
+        "routed hydration must validate and use the paired keys on both pools"
+    );
+    let validate = compact_function(hydration, "validate");
+    assert!(
+        validate.contains("for&(id,seconds)inhits{")
+            && validate.contains("DateTime::from_timestamp(seconds,0)")
+            && validate.contains("keys.push((id,timestamp));"),
+        "validation must retain each hit's exact timestamp"
+    );
+    let lookup = compact_function(hydration, "lookup_on");
+    assert!(
+        lookup.contains("letmutquery=lookup_sql(community,keys);")
+            && lookup.contains("query.build().persistent(false).fetch_all(conn).await?"),
+        "hydration must execute the SQL built from the paired keys"
+    );
+    let sql = compact_function(hydration, "lookup_sql");
+    assert!(
+        sql.contains("for(index,(id,timestamp))inkeys.iter().enumerate(){")
+            && sql.contains(concat!(
+                "query.push(\"(created_at=\").push_bind(*timestamp);",
+                "query.push(\"ANDid=\").push_bind(id.to_vec()).push(\")\");"
+            )),
+        "hydration SQL must bind the id and timestamp together for each hit"
+    );
 }
 
 // The two serving channel-NULL writers are exempt only while their INSERT
@@ -4154,6 +4233,7 @@ fn every_production_single_table_guard_writer_preserves_its_invariants() {
             "ensure_configured_community_with_operation",
             "set_community_icon",
             "set_community_nip_fi_policy",
+            "set_community_require_relay_membership",
             "soft_delete_on",
             "unarchive_community_owned_by",
             "update_channel_on",
@@ -4207,10 +4287,18 @@ fn queues_search_outbox(function_source: &str) -> bool {
 /// kinds that are never searchable (or columns search never reads). A slice
 /// runs to the next function, so a module-level SQL constant counts toward the
 /// function above it.
-const SEARCH_OUTBOX_EXEMPT_EVENT_WRITERS: [(&str, &str); 10] = [
+const SEARCH_OUTBOX_EXEMPT_EVENT_WRITERS: [(&str, &str); 12] = [
     (
         "store/event.rs: pub async fn soft_delete_discovery_events(",
         "NIP-29 discovery kinds 39000-39002",
+    ),
+    (
+        "store/scheduled_send.rs: async fn delete_schedule_event(",
+        "NIP-SL private schedule kinds 30360 and 30361 are never searchable",
+    ),
+    (
+        "store/scheduled_send.rs: async fn delete_schedule_events_batch(",
+        "NIP-SL private schedule kinds 30360 and 30361 are never searchable",
     ),
     (
         "store/event_deletion.rs: pub(crate) async fn remove_coordinate_versions_in_tx(",
