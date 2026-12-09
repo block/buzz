@@ -75,21 +75,16 @@ pub(crate) async fn create_channel(
     channel_id
 }
 
-/// Create a group named `name` as the kind:9007 create path stores one: open,
-/// listed, `admin_adds` on, no `ttl`, `creator` as owner and `members` beside
-/// them, with the creating kind:9007 and the relay-signed group-state events.
-/// A kind:9007 for a group is refused while this relay creates no groups, so
-/// tests that need a group make it here. `Err` is the store's refusal, such as
-/// `DbError::GroupNameTaken`.
+/// Create a group named `name` by ingesting the kind:9007 that `creator`
+/// signs, with `members` as its initial `p` tags. `Err` is ingest's refusal,
+/// such as a taken group name.
 pub(crate) async fn try_make_group(
     state: &Arc<AppState>,
     tenant: &TenantContext,
     creator: &Keys,
     name: &str,
     members: &[&Keys],
-) -> Result<Uuid, buzz_db::DbError> {
-    use buzz_db::channel::{ChannelCreate, ChannelType, NewChannel};
-
+) -> Result<Uuid, String> {
     let id = Uuid::new_v4();
     let mut tags = vec![
         Tag::parse(["h", &id.to_string()]).unwrap(),
@@ -103,46 +98,11 @@ pub(crate) async fn try_make_group(
         .tags(tags)
         .sign_with_keys(creator)
         .expect("sign 9007");
-    let creator_bytes = creator.public_key().to_bytes().to_vec();
-    let member_bytes: Vec<Vec<u8>> = members
-        .iter()
-        .map(|member| member.public_key().to_bytes().to_vec())
-        .collect();
-    for pubkey in std::iter::once(&creator_bytes).chain(&member_bytes) {
-        state
-            .db
-            .ensure_user(buzz_db::Scope::Home(tenant.community()), pubkey)
-            .await
-            .expect("ensure user");
+    match ingest_event(state, tenant, event, http_auth(creator)).await {
+        Ok(result) if result.accepted => Ok(id),
+        Ok(result) => Err(result.message),
+        Err(error) => Err(format!("{error:?}")),
     }
-    let created = state
-        .db
-        .create_channel_with_event(
-            buzz_db::Scope::Channel(tenant.community(), id),
-            NewChannel {
-                name,
-                channel_type: ChannelType::Group,
-                visibility: ChannelType::Group.default_visibility(),
-                description: None,
-                created_by: &creator_bytes,
-                ttl_seconds: None,
-                labels: &[],
-                unlisted: false,
-                admin_adds: true,
-                members: &member_bytes,
-            },
-            &event,
-        )
-        .await?;
-    assert!(matches!(created, ChannelCreate::Created(_)), "{created:?}");
-    state.invalidate_all_accessible_channels(tenant);
-    for pubkey in std::iter::once(&creator_bytes).chain(&member_bytes) {
-        state.invalidate_membership(tenant, id, pubkey);
-    }
-    super::side_effects::emit_group_discovery_events(tenant, state, id)
-        .await
-        .expect("emit group state");
-    Ok(id)
 }
 
 /// [`try_make_group`] with a fresh name, which must succeed.

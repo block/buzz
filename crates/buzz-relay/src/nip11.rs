@@ -523,6 +523,13 @@ pub(crate) async fn nip11_document(
         admin_api.as_deref(),
         state.config.klipy.as_ref().map(|_| "klipy"),
     );
+    // `channel_type = group` (NOSTR.md, Groups). A relay without it refuses
+    // the type on create; `BUZZ_GROUPS_ENABLED=false` turns creation off.
+    if state.config.groups_enabled {
+        info.supported_extensions
+            .get_or_insert_default()
+            .push("buzz-groups".to_string());
+    }
     info.webhook_gateway_api = state.config.webhook_gateway_api.clone();
     info.requires_nip_fi = policy.required;
     info.workflow_agent_mentions = state.config.workflow_agent_mentions;
@@ -763,6 +770,40 @@ mod tests {
             _: &buzz_feature_flags::EvaluationContext,
         ) -> i64 {
             flag.default()
+        }
+    }
+
+    // A client offers groups only where NIP-11 advertises `buzz-groups`, so
+    // the document carries it exactly when `BUZZ_GROUPS_ENABLED` is on.
+    #[tokio::test]
+    async fn buzz_groups_is_advertised_only_while_group_creation_is_on() {
+        let base = crate::state::tests::test_state_with_unreachable_database_url(
+            "postgres://127.0.0.1:1/none",
+        )
+        .await;
+        base.tenant_host_cache.insert(
+            "relay.example".into(),
+            (
+                buzz_core::CommunityId::from_uuid(uuid::Uuid::nil()),
+                std::time::Instant::now(),
+            ),
+        );
+        for groups_enabled in [true, false] {
+            let mut state = (*base).clone();
+            let mut config = (*state.config).clone();
+            config.groups_enabled = groups_enabled;
+            state.config = std::sync::Arc::new(config);
+            let document = serde_json::to_value(
+                super::nip11_document(&state, "relay.example")
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            let extensions = document["supported_extensions"].as_array().unwrap();
+            assert_eq!(
+                extensions.contains(&serde_json::json!("buzz-groups")),
+                groups_enabled
+            );
         }
     }
 
@@ -1047,8 +1088,6 @@ mod tests {
         assert!(extensions.contains(&"buzz-search-from".to_string()));
         assert!(extensions.contains(&"buzz-unlisted-channels".to_string()));
         assert!(extensions.contains(&"buzz-admin-adds".to_string()));
-        // Groups are enforced but not created yet (NOSTR.md, Groups).
-        assert!(!extensions.contains(&"buzz-groups".to_string()));
         assert!(extensions.contains(&"buzz-solo-member-role".to_string()));
         assert!(extensions.contains(&"buzz-dm-agents".to_string()));
     }

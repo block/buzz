@@ -1011,6 +1011,7 @@ async fn backfill_step_is_fenced_by_current_backfill_generation() {
             write_alias: format!("test-v4-g{n}-write"),
         },
         4,
+        &[4],
     )
     .await
     .expect("start")
@@ -1086,6 +1087,7 @@ async fn backfill_step_is_fenced_by_current_backfill_generation() {
             write_alias: format!("test-v4-g{n}-write"),
         },
         4,
+        &[4],
     )
     .await
     .expect("start gen 3")

@@ -226,15 +226,13 @@ pub enum Refused {
         /// How many active communities still have backfill work left.
         remaining: u64,
     },
-    /// The active generation has another mapping version; blue/green rebuilds
-    /// cover same-mapping rebuilds only.
-    MappingVersionMismatch {
+    /// The active generation's mapping version is not one the caller
+    /// supports, so the caller could not keep it serving during the build.
+    UnsupportedActiveVersion {
         /// The active generation.
         active: i64,
         /// Mapping version of the active generation.
         active_version: i32,
-        /// Mapping version requested for the new build.
-        requested_version: i32,
     },
     /// The generation is not `building`.
     NotBuilding(IndexState),
@@ -258,14 +256,18 @@ async fn lock(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>) -> Result<()> {
     Ok(())
 }
 
-/// Record a new `building` generation (`max(generation) + 1`) while the
-/// `active` generation keeps serving. Refuses unless an `active` generation
-/// exists at the same `mapping_version`, its backfill is complete, and no
-/// `building` generation exists.
+/// Record a new `building` generation (`max(generation) + 1`) at
+/// `mapping_version` while the `active` generation keeps serving. Refuses
+/// unless an `active` generation exists at one of `supported_versions` (the
+/// versions the caller reads and writes, so it can serve the active one
+/// while it builds the new one), its backfill is complete, and no `building`
+/// generation exists. The check runs in the transaction that records the new
+/// generation.
 pub async fn start(
     pool: &PgPool,
     names: &(dyn Fn(i64) -> GenerationNames + Sync),
     mapping_version: i32,
+    supported_versions: &[i32],
 ) -> Result<std::result::Result<IndexGeneration, Refused>> {
     let mut tx = pool.begin().await?;
     lock(&mut tx).await?;
@@ -285,11 +287,10 @@ pub async fn start(
     let Some((active, active_version)) = active_row else {
         return Ok(Err(Refused::NoActive));
     };
-    if active_version != mapping_version {
-        return Ok(Err(Refused::MappingVersionMismatch {
+    if !supported_versions.contains(&active_version) {
+        return Ok(Err(Refused::UnsupportedActiveVersion {
             active,
             active_version,
-            requested_version: mapping_version,
         }));
     }
     let remaining = crate::search_backfill::remaining_with(&mut *tx, active).await?;
@@ -611,8 +612,9 @@ impl SearchIndexStore {
         &self,
         names: &(dyn Fn(i64) -> GenerationNames + Sync),
         mapping_version: i32,
+        supported_versions: &[i32],
     ) -> Result<std::result::Result<IndexGeneration, Refused>> {
-        start(&self.pool, names, mapping_version).await
+        start(&self.pool, names, mapping_version, supported_versions).await
     }
 
     /// See [`abort_building`].
