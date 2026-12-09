@@ -57,7 +57,7 @@ const WEBHOOK_GATEWAY_MIGRATIONS: &str = "crates/buzz-webhook-gateway/migrations
 /// every migration added after this cutoff must use a 14-digit UTC timestamp
 /// prefix (`YYYYMMDDHHMMSS_<name>.sql`) so concurrent PRs do not collide on
 /// the next sequential number.
-const RELAY_LAST_SEQUENTIAL_MIGRATION: i64 = 125;
+const RELAY_LAST_SEQUENTIAL_MIGRATION: i64 = 126;
 /// The last legacy sequential push-gateway migration.
 const GATEWAY_LAST_SEQUENTIAL_MIGRATION: i64 = 9;
 /// The last legacy sequential webhook-gateway migration.

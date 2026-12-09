@@ -18,7 +18,7 @@ Before changing anything in this directory, read
 - Name every new migration with a 14-digit UTC timestamp prefix (from
   `20260101000000` through current UTC time + 1 day) and lowercase `snake_case`
   description (`YYYYMMDDHHMMSS_<name>.sql`); run `just new-migration <name>` to
-  generate one with `SET LOCAL lock_timeout`. Sequential numbering (`0001`–`0125`)
+  generate one with `SET LOCAL lock_timeout`. Sequential numbering (`0001`–`0126`)
   is frozen, and `just migration-lint` rejects new sequential numbers, invalid or
   future timestamps (more than 1 day ahead of current UTC time), and duplicate
   versions.

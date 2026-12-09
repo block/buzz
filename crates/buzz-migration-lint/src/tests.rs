@@ -753,9 +753,9 @@ fn lint_enforces_timestamp_naming_scheme_across_all_migration_dirs() {
         ),
         (
             "new sequential relay migration is rejected",
-            |f| f.write("migrations/0126_sequential.sql", LOCK),
+            |f| f.write("migrations/0127_sequential.sql", LOCK),
             Some((
-                "migrations/0126_sequential.sql",
+                "migrations/0127_sequential.sql",
                 "use `just new-migration <name>`",
             )),
         ),
@@ -806,9 +806,9 @@ fn lint_enforces_timestamp_naming_scheme_across_all_migration_dirs() {
         ),
         (
             "zero-padded sequential disguised as 14 digits is rejected",
-            |f| f.write("migrations/00000000000126_disguised.sql", LOCK),
+            |f| f.write("migrations/00000000000127_disguised.sql", LOCK),
             Some((
-                "migrations/00000000000126_disguised.sql",
+                "migrations/00000000000127_disguised.sql",
                 "invalid UTC timestamp prefix",
             )),
         ),
@@ -871,7 +871,7 @@ fn lint_enforces_timestamp_naming_scheme_across_all_migration_dirs() {
             },
             Some((
                 "migrations: missing frozen sequential migration 0005",
-                "1..=125",
+                "1..=126",
             )),
         ),
         (
