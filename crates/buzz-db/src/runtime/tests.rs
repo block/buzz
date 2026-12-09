@@ -2695,16 +2695,10 @@ async fn routed_reads_are_confined_to_the_requested_community() {
     //      accessible — so only the community predicate can exclude B.
     let both = [chan_a, chan_b];
     let rows = db
-        .query_feed_mentions_routed(
-            Scope::User(cid_a, mentioned.public_key()),
-            "sep_feed",
-            &both,
-            None,
-            50,
-        )
+        .query_feed_mentions(Scope::User(cid_a, mentioned.public_key()), &both, None, 50)
         .await
-        .expect("routed mentions");
-    assert_a_only(&rows, "a-replica-only", "query_feed_mentions_routed");
+        .expect("primary mentions");
+    assert_eq!(contents(&rows), ["a-shared".to_owned()].into());
 
     let rows = db
         .query_feed_needs_action_routed(
@@ -3915,12 +3909,6 @@ async fn replica_statement_cancel_propagates_without_writer_rerun() {
     // on a cancel: the writer would repeat the same expensive work.
     let mentioned = nostr::PublicKey::from_hex(&fx.mentioned_hex).expect("hex");
     let channels = [fx.channel];
-    cancelled(
-        db.query_feed_mentions_routed(Scope::User(fx.cid, mentioned), "t_cxl", &channels, None, 10)
-            .await
-            .map(drop),
-        "query_feed_mentions_routed",
-    );
     cancelled(
         db.query_feed_needs_action_routed(
             Scope::User(fx.cid, mentioned),

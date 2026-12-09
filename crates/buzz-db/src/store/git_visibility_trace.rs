@@ -209,6 +209,8 @@ pub enum TraceSeam {
     Count,
     /// Signed HTTP query.
     HttpQuery,
+    /// Signed HTTP mentions feed.
+    FeedMentions,
     /// Signed HTTP count.
     HttpCount,
 }
@@ -222,6 +224,7 @@ impl TraceSeam {
             Self::SearchHydrate => (DeliveryPath::Search, "search_hydrate"),
             Self::Count => (DeliveryPath::Count, "count"),
             Self::HttpQuery => (DeliveryPath::History, "http_query"),
+            Self::FeedMentions => (DeliveryPath::History, "feed_mentions"),
             Self::HttpCount => (DeliveryPath::Count, "http_count"),
         }
     }
@@ -370,6 +373,11 @@ mod tests {
             ),
             (TraceSeam::Count, DeliveryPath::Count, "count"),
             (TraceSeam::HttpQuery, DeliveryPath::History, "http_query"),
+            (
+                TraceSeam::FeedMentions,
+                DeliveryPath::History,
+                "feed_mentions",
+            ),
             (TraceSeam::HttpCount, DeliveryPath::Count, "http_count"),
         ] {
             let mut pass = Pass::start(CommunityId::from_uuid(Uuid::nil()), seam);

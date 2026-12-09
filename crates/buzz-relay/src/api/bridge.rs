@@ -2140,9 +2140,8 @@ async fn query_member_events(
             let type_events = match canonical {
                 "mentions" => state
                     .db
-                    .query_feed_mentions_routed(
+                    .query_feed_mentions(
                         Scope::User(tenant.community(), pubkey),
-                        "bridge_feed",
                         &accessible_channels,
                         since,
                         remaining,
