@@ -1126,6 +1126,7 @@ serving leases to drain, then freezes the inventory.
 | `rowLinear` | every move of the row keeps the old row in its history |
 | `governedMovesOnlyByLand` | a governed repository's row is never adopted |
 | `noClobber` | a land's cache write replaces only the seed or an ancestor of its manifest |
+| `noLateServe` | no door serves a legacy push made after governance went on |
 
 | Module | Restores | Result |
 |---|---|---|
@@ -1140,6 +1141,10 @@ serving leases to drain, then freezes the inventory.
 | `governUnreconciled` | the enable governs with no sweep over a pending legacy push | violates `noStrand` |
 | `sweepSwallowsOnly` | the enable governs after a sweep whose check failed | violates `noStrand` |
 | `sweepStaleOnly` | the sweep runs on a stale check that says ungoverned | satisfies `safety` (see below) |
+| `pastBoundOnly` | lost cache writes may leave the cache past `HOPS` | violates `noStrand` |
+| `unseededEnableOnly` | the enable leaves a row with no manifest to its first load | violates `noStrand` |
+| `seedGovernedOnly` | a governed load seeds an empty row from any cache | violates `noLateServe` |
+| `fixedNearBound` | nothing, with `HOPS` = 2 | satisfies `safety` |
 | `current` | the code before lane A | violates `safety` |
 
 ```
@@ -1170,8 +1175,10 @@ The sweep and the commit are two steps, and a
 legacy relay can't be fenced between them, so a legacy push while an enable
 is in flight is outside the rollout rules (it strands the repository as
 before): legacy writers must be quiescent for the whole enable. Every chain
-within the bounds is shorter than `CHAIN_HOPS`, so the model doesn't check
-that a longer chain is refused. The read is modeled as `committed_for_read`:
+`HOPS` is `CHAIN_HOPS`, 32, in `fixed`, which no chain within the bounds
+reaches; `fixedNearBound` and the bound's fault modules set it to 2. A land
+that would leave the cache more than `HOPS` behind advances it first; the
+model takes that advance and the row swap as one step. The read is modeled as `committed_for_read`:
 it adopts or serves the row, and never seeds or refuses. The push's load is
 one action that can refuse, so a load-then-abandon allows more refusals than
 the code and `noStrand` is conservative. The announcement seeds once: a
