@@ -56,7 +56,9 @@ use buzz_db::user_deletion::ExecutionMode;
 use buzz_db::{search_outbox, Db, DbConfig, DeletionTarget, Scope};
 use buzz_search::generations::{self, GenerationError, Retired};
 use buzz_search::indexer::{Indexer, IndexerError, UNAVAILABLE_GAUGE};
-use buzz_search::opensearch::{OpenSearchConfig, SearchIndex, MAPPING_VERSION};
+use buzz_search::opensearch::{
+    supports_mapping_version, OpenSearchConfig, SearchIndex, MAPPING_VERSION, TEST_MAPPING_VERSION,
+};
 use buzz_search::{ChannelScope, SearchMode, SearchQuery, SearchService, SearchSort};
 use nostr::{Event, EventBuilder, Keys, Kind, Tag, Timestamp};
 use opensearch::http::transport::Transport;
@@ -333,6 +335,13 @@ async fn admission_queues_while_opensearch_is_unreachable() {
     index.delete().await.expect("delete index");
 }
 
+/// A mapping version this build does not support: a newer release's.
+fn unsupported_version() -> u32 {
+    let version = MAPPING_VERSION + 1;
+    assert!(!supports_mapping_version(version as i32));
+    version
+}
+
 fn raw_client() -> OpenSearch {
     OpenSearch::new(Transport::single_node(&opensearch_url()).expect("transport"))
 }
@@ -473,22 +482,22 @@ async fn writes_never_create_an_index() {
     index.delete().await.expect("delete index");
 }
 
-/// A relay on a newer mapping version neither adopts, writes into nor
-/// searches an older version's index behind the alias: `ensure`, which the
-/// indexer runs before every pass, refuses it and names the fix, and a
-/// search fails. Once that index is deleted, `ensure` creates this
+/// A relay neither adopts, writes into nor searches the index behind the
+/// alias when it has a mapping version the relay does not support: `ensure`,
+/// which the indexer runs before every pass, refuses it and names the fix,
+/// and a search fails. Once that index is deleted, `ensure` creates this
 /// version's and indexing resumes.
 #[tokio::test]
 #[ignore = "requires Postgres and OpenSearch"]
-async fn an_older_mapping_version_behind_the_alias_is_refused() {
+async fn an_unsupported_mapping_version_behind_the_alias_is_refused() {
     let db = sync_db().await;
     let prefix = format!("test-{}-", Uuid::new_v4().simple());
-    let older = format!("{prefix}messages-v{}", MAPPING_VERSION - 1);
+    let unsupported_index = format!("{prefix}messages-v{}", unsupported_version());
     let response = raw_client()
         .indices()
-        .create(IndicesCreateParts::Index(&older))
+        .create(IndicesCreateParts::Index(&unsupported_index))
         .body(serde_json::json!({
-            // Fields a search reads, as an older index had them.
+            // Fields a search reads, in another version's shape.
             "mappings": { "properties": {
                 "content": { "type": "text" },
                 "community": { "type": "keyword" },
@@ -500,7 +509,7 @@ async fn an_older_mapping_version_behind_the_alias_is_refused() {
         }))
         .send()
         .await
-        .expect("create older index");
+        .expect("create unsupported index");
     assert!(response.status_code().is_success());
     let index = SearchIndex::new(&OpenSearchConfig {
         url: opensearch_url(),
@@ -510,8 +519,14 @@ async fn an_older_mapping_version_behind_the_alias_is_refused() {
     })
     .expect("client");
 
-    let refused = index.ensure().await.expect_err("an older index is refused");
-    assert!(refused.to_string().contains(&older), "{refused}");
+    let refused = index
+        .ensure()
+        .await
+        .expect_err("an unsupported index is refused");
+    assert!(
+        refused.to_string().contains(&unsupported_index),
+        "{refused}"
+    );
     let community = search_suite::mk_community(db.pool(), "versioned.example").await;
     let service = SearchService::with_opensearch(
         buzz_db::SearchStore::from_pool(db.pool().clone()),
@@ -519,14 +534,16 @@ async fn an_older_mapping_version_behind_the_alias_is_refused() {
     );
     search(&service, community, "versioned")
         .await
-        .expect_err("a search does not read an older index");
+        .expect_err("a search does not read an unsupported index");
 
     raw_client()
         .indices()
-        .delete(opensearch::indices::IndicesDeleteParts::Index(&[&older]))
+        .delete(opensearch::indices::IndicesDeleteParts::Index(&[
+            &unsupported_index,
+        ]))
         .send()
         .await
-        .expect("delete older index");
+        .expect("delete unsupported index");
     index.ensure().await.expect("create this version's index");
     db.insert_event(
         Scope::Home(community),
@@ -2634,20 +2651,21 @@ async fn generation_states(db: &Db) -> Vec<(i64, String)> {
         .expect("generations")
 }
 
-/// Changing the mapping: the indexer adopts an index of an older mapping
-/// version but never writes it, searches refuse it, and it reports the index
-/// unavailable. The operator replaces it with a generation of this version,
-/// which the indexer creates and backfills, then retires the old one; only a
-/// replaced generation can be retired.
+/// An unsupported active index: the indexer adopts an index of a mapping
+/// version it does not support but never writes it, searches refuse it, it
+/// reports the index unavailable, and a blue/green `start` refuses it. The
+/// operator replaces it with a generation of this version, which the indexer
+/// creates and backfills, then retires the old one; only a replaced
+/// generation can be retired.
 #[tokio::test]
 #[ignore = "requires Postgres and OpenSearch"]
-async fn an_older_mapping_version_is_rebuilt_by_replace_and_retire() {
+async fn an_unsupported_mapping_version_is_rebuilt_by_replace_and_retire() {
     let db = sync_db().await;
     let prefix = format!("test-{}-", Uuid::new_v4().simple());
-    let older = format!("{prefix}messages-v{}", MAPPING_VERSION - 1);
+    let unsupported_index = format!("{prefix}messages-v{}", unsupported_version());
     let response = raw_client()
         .indices()
-        .create(IndicesCreateParts::Index(&older))
+        .create(IndicesCreateParts::Index(&unsupported_index))
         .body(serde_json::json!({
             "mappings": { "properties": {
                 "content": { "type": "text" },
@@ -2660,7 +2678,7 @@ async fn an_older_mapping_version_is_rebuilt_by_replace_and_retire() {
         }))
         .send()
         .await
-        .expect("create older index");
+        .expect("create unsupported index");
     assert!(response.status_code().is_success());
     let index = SearchIndex::new(&OpenSearchConfig {
         url: opensearch_url(),
@@ -2690,14 +2708,23 @@ async fn an_older_mapping_version_is_rebuilt_by_replace_and_retire() {
     )
     .with_index_registry(db.search_index_store());
 
-    // Adopted, never written, and refused by searches.
-    let previous = i32::try_from(MAPPING_VERSION - 1).expect("version");
-    wait_for_generation(&db, |generation| generation.mapping_version == previous).await;
+    // Adopted, never written, refused by searches, and no blue/green build
+    // can start from it.
+    let unsupported = i32::try_from(unsupported_version()).expect("version");
+    wait_for_generation(&db, |generation| generation.mapping_version == unsupported).await;
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert!(search_outbox::depth(db.pool()).await.expect("depth") > 0);
-    search(&service, community, "remapword")
+    let refused = search(&service, community, "remapword")
         .await
-        .expect_err("a search does not read an older index");
+        .expect_err("a search does not read an unsupported index");
+    assert!(refused.to_string().contains("mapping version"), "{refused}");
+    let refused = generations::start(&db, &index)
+        .await
+        .expect_err("a build cannot start beside an unsupported active index");
+    assert!(
+        matches!(&refused, GenerationError::Refused(message) if message.contains("mapping version")),
+        "{refused}"
+    );
 
     // The active generation cannot be retired.
     let refused = generations::retire(&db, &index, 1)
@@ -2781,8 +2808,8 @@ async fn an_older_mapping_version_is_rebuilt_by_replace_and_retire() {
         .indices()
         .update_aliases()
         .body(serde_json::json!({ "actions": [
-            { "remove": { "index": older, "alias": format!("{older}-write") } },
-            { "add": { "index": decoy, "alias": format!("{older}-write") } }
+            { "remove": { "index": unsupported_index, "alias": format!("{unsupported_index}-write") } },
+            { "add": { "index": decoy, "alias": format!("{unsupported_index}-write") } }
         ] }))
         .send()
         .await
@@ -2792,7 +2819,7 @@ async fn an_older_mapping_version_is_rebuilt_by_replace_and_retire() {
         generations::retire(&db, &index, 1).await.expect("retire"),
         Retired::Now
     );
-    assert!(!raw_exists(&older).await);
+    assert!(!raw_exists(&unsupported_index).await);
     assert_eq!(
         generation_states(&db).await,
         vec![(1, "retired".into()), (2, "active".into())]
@@ -4247,6 +4274,14 @@ async fn mixed_whole_request_400_and_503_isolates_building_from_active() {
 async fn bootstrap_bluegreen_active(
     db: &Db,
 ) -> (SearchIndex, buzz_db::search_index::IndexGeneration, Indexer) {
+    bootstrap_bluegreen_active_at(db, MAPPING_VERSION as i32).await
+}
+
+/// [`bootstrap_bluegreen_active`] with generation 1 at mapping `version`.
+async fn bootstrap_bluegreen_active_at(
+    db: &Db,
+    version: i32,
+) -> (SearchIndex, buzz_db::search_index::IndexGeneration, Indexer) {
     sqlx::query("DELETE FROM search_index_generations")
         .execute(db.pool())
         .await
@@ -4260,17 +4295,27 @@ async fn bootstrap_bluegreen_active(
         .await
         .expect("clear outbox");
 
+    let prefix = format!("test-{}-", Uuid::new_v4().simple());
     let base = SearchIndex::new(&OpenSearchConfig {
         url: opensearch_url(),
         basic_auth: None,
         aws_sigv4: None,
-        index_prefix: format!("test-{}-", Uuid::new_v4().simple()),
+        index_prefix: prefix.clone(),
     })
     .expect("OpenSearch client");
-    let names1 = base.generation_names(1);
+    let names1 = if version == MAPPING_VERSION as i32 {
+        base.generation_names(1)
+    } else {
+        // `generation_names` names only the newest version's generations.
+        let index_name = format!("{prefix}messages-v{version}-g1-{}", Uuid::new_v4().simple());
+        buzz_db::search_index::GenerationNames {
+            write_alias: format!("{index_name}-write"),
+            index_name,
+        }
+    };
     let gen1 = db
         .search_index_store()
-        .register_first(names1, MAPPING_VERSION as i32, false)
+        .register_first(names1, version, false)
         .await
         .expect("register gen 1");
     let idx1 = base.at(&gen1);
@@ -4295,7 +4340,54 @@ async fn bootstrap_bluegreen_active(
     (base, gen1, indexer)
 }
 
-/// Full zero-downtime blue/green lifecycle:
+/// Full zero-downtime blue/green lifecycle at one mapping version.
+#[tokio::test]
+#[ignore = "requires Postgres and OpenSearch"]
+async fn bluegreen_start_live_dual_write_promote_and_retire_drain_window() {
+    bluegreen_lifecycle(MAPPING_VERSION as i32).await;
+}
+
+/// The same lifecycle changing the mapping: the active generation has the
+/// test-only mapping (the `N-1` version), and the build is at the newest. Each
+/// generation gets every write in its own document shape, and searches
+/// succeed on either side of `promote`.
+#[tokio::test]
+#[ignore = "requires Postgres and OpenSearch"]
+async fn bluegreen_mapping_change_writes_each_generation_in_its_own_shape() {
+    bluegreen_lifecycle(TEST_MAPPING_VERSION).await;
+}
+
+/// The stored source of `event`'s document in `index`.
+async fn stored_source(
+    index: &SearchIndex,
+    community: CommunityId,
+    event: &Event,
+) -> serde_json::Value {
+    let response = raw_client()
+        .get(GetParts::IndexId(
+            index.index_name(),
+            &format!("{}:{}", community.as_uuid(), event.id.to_hex()),
+        ))
+        .send()
+        .await
+        .expect("get document");
+    let document: serde_json::Value = response.json().await.expect("document body");
+    assert_eq!(document["found"], true, "{document}");
+    document["_source"].clone()
+}
+
+/// The time field a document of mapping `version` carries, and one only the
+/// other mapping carries.
+fn shape_fields(version: i32) -> (&'static str, &'static str) {
+    if version == TEST_MAPPING_VERSION {
+        ("sent_at", "created_at")
+    } else {
+        ("created_at", "sent_at")
+    }
+}
+
+/// Zero-downtime blue/green lifecycle from an active generation at mapping
+/// `active_version` to a build at the newest version:
 /// - `start` refuses while active backfill is incomplete, then succeeds once complete.
 /// - `start` refuses a second time and `replace` refuses while building exists.
 /// - Live searches on `active` succeed with zero errors throughout the build.
@@ -4303,11 +4395,13 @@ async fn bootstrap_bluegreen_active(
 /// - `promote` atomically switches `active -> retiring`, `building -> active` with `promoted_at`.
 /// - `SearchService` switches reads to the promoted generation within `CACHE_AGE` (5s).
 /// - `retire` refuses during the 65s drain window, then succeeds once the window has elapsed.
-#[tokio::test]
-#[ignore = "requires Postgres and OpenSearch"]
-async fn bluegreen_start_live_dual_write_promote_and_retire_drain_window() {
+async fn bluegreen_lifecycle(active_version: i32) {
     let db = sync_db().await;
-    let community = search_suite::mk_community(db.pool(), "bluegreen-lifecycle.example").await;
+    let community = search_suite::mk_community(
+        db.pool(),
+        &format!("bluegreen-lifecycle-v{active_version}.example"),
+    )
+    .await;
     let keys = Keys::generate();
     let ch = channel(&db, community, &keys).await;
 
@@ -4321,7 +4415,7 @@ async fn bluegreen_start_live_dual_write_promote_and_retire_drain_window() {
         .await
         .expect("insert pre2");
 
-    let (base, gen1, indexer) = bootstrap_bluegreen_active(&db).await;
+    let (base, gen1, indexer) = bootstrap_bluegreen_active_at(&db, active_version).await;
     let idx1 = base.at(&gen1);
     idx1.refresh().await.expect("refresh gen 1");
 
@@ -4353,6 +4447,7 @@ async fn bluegreen_start_live_dual_write_promote_and_retire_drain_window() {
         .expect("start building gen 2");
     assert_eq!(gen2.generation, 2);
     assert_eq!(gen2.state, buzz_db::search_index::IndexState::Building);
+    assert_eq!(gen2.mapping_version, MAPPING_VERSION as i32);
 
     // Second `start` and `replace` while building exists both refuse.
     assert!(matches!(
@@ -4448,7 +4543,17 @@ async fn bluegreen_start_live_dual_write_promote_and_retire_drain_window() {
     let idx2 = base.at(&gen2);
     idx1.refresh().await.expect("refresh gen 1");
     idx2.refresh().await.expect("refresh gen 2");
-    for (label, idx) in [("gen 1 (active)", &idx1), ("gen 2 (building)", &idx2)] {
+    for (label, idx, version) in [
+        ("gen 1 (active)", &idx1, gen1.mapping_version),
+        ("gen 2 (building)", &idx2, gen2.mapping_version),
+    ] {
+        // Under `dynamic: strict`, each index accepts only its own shape.
+        let (own, other) = shape_fields(version);
+        for event in [&pre1, &live_insert, &live_to_edit] {
+            let source = stored_source(idx, community, event).await;
+            assert!(source.get(own).is_some(), "{label}: {source}");
+            assert!(source.get(other).is_none(), "{label}: {source}");
+        }
         let s = SearchService::with_opensearch(
             buzz_db::SearchStore::from_pool(db.pool().clone()),
             idx.clone(),
@@ -4559,6 +4664,158 @@ async fn bluegreen_start_live_dual_write_promote_and_retire_drain_window() {
     );
 
     idx2.delete().await.expect("cleanup gen 2");
+}
+
+/// Record generation `generation` in `state` at mapping `version`, with an
+/// index of its own on the cluster under `prefix` that holds `event`'s
+/// document in a shape of its own: only `community` and `event_id`, which
+/// every mapping keeps, are the same.
+async fn record_foreign_generation(
+    db: &Db,
+    prefix: &str,
+    generation: i64,
+    state: &str,
+    version: i32,
+    community: CommunityId,
+    event: &Event,
+) -> buzz_db::search_index::IndexGeneration {
+    let index_name = format!(
+        "{prefix}messages-v{version}-g{generation}-{}",
+        Uuid::new_v4().simple()
+    );
+    let write_alias = format!("{index_name}-write");
+    let response = raw_client()
+        .indices()
+        .create(IndicesCreateParts::Index(&index_name))
+        .body(serde_json::json!({
+            "mappings": { "dynamic": "strict", "properties": {
+                "community": { "type": "keyword" },
+                "event_id": { "type": "keyword" },
+                "words": { "type": "text" }
+            } },
+            "aliases": { write_alias.clone(): {} }
+        }))
+        .send()
+        .await
+        .expect("create foreign index");
+    assert!(response.status_code().is_success());
+    let response = raw_client()
+        .index(opensearch::IndexParts::IndexId(
+            &index_name,
+            &format!("{}:{}", community.as_uuid(), event.id.to_hex()),
+        ))
+        .refresh(opensearch::params::Refresh::True)
+        .body(serde_json::json!({
+            "community": community.as_uuid().to_string(),
+            "event_id": event.id.to_hex(),
+            "words": event.content,
+        }))
+        .send()
+        .await
+        .expect("index foreign document");
+    assert!(response.status_code().is_success());
+    sqlx::query(
+        "INSERT INTO search_index_generations \
+             (generation, index_name, write_alias, mapping_version, state, index_created_at) \
+         VALUES ($1, $2, $3, $4, $5, now())",
+    )
+    .bind(generation)
+    .bind(&index_name)
+    .bind(&write_alias)
+    .bind(version)
+    .bind(state)
+    .execute(db.pool())
+    .await
+    .expect("record foreign generation");
+    db.search_index_store()
+        .get(generation)
+        .await
+        .expect("read generation")
+        .expect("recorded")
+}
+
+/// A generation of a mapping version this build does not support, as a
+/// newer release records, is never searched or written with documents, and
+/// `promote` refuses it. Counting, deleting by id, `abort` and `retire` need
+/// no document shape and work on it, so an operator can always clear it.
+/// (Community purge on such a generation is checked in `buzz-deletion`.)
+#[tokio::test]
+#[ignore = "requires Postgres and OpenSearch"]
+async fn an_unsupported_generation_is_aborted_and_retired_but_never_searched_or_written() {
+    let db = sync_db().await;
+    let (base, gen1, _indexer) = bootstrap_bluegreen_active(&db).await;
+    let prefix = base
+        .index_name()
+        .strip_suffix(&format!("messages-v{MAPPING_VERSION}"))
+        .expect("configured index name")
+        .to_string();
+    let community = search_suite::mk_community(
+        db.pool(),
+        &format!("unsupported-{}.example", Uuid::new_v4().simple()),
+    )
+    .await;
+    let version = i32::try_from(unsupported_version()).expect("version");
+    let event = message(&Keys::generate(), "unsupportedword");
+    let building =
+        record_foreign_generation(&db, &prefix, 2, "building", version, community, &event).await;
+    let foreign = base.at(&building);
+
+    let service = SearchService::with_opensearch(
+        buzz_db::SearchStore::from_pool(db.pool().clone()),
+        foreign.clone(),
+    );
+    let refused = search(&service, community, "unsupportedword")
+        .await
+        .expect_err("an unsupported index is never searched");
+    assert!(refused.to_string().contains("mapping version"), "{refused}");
+    let document = document_of(&event, Uuid::new_v4(), "unsupportedword");
+    let refused = foreign
+        .write(community, &[document], &[], next_version(&db).await)
+        .await
+        .expect_err("documents are never written to an unsupported index");
+    assert!(refused.to_string().contains("mapping version"), "{refused}");
+    let refused = generations::promote(&db, &base, 2, generations::PromoteOptions::default())
+        .await
+        .expect_err("an unsupported generation is never promoted");
+    assert!(
+        matches!(&refused, GenerationError::Refused(message) if message.contains("mapping version")),
+        "{refused}"
+    );
+
+    assert_eq!(foreign.count_documents().await.expect("count"), 1);
+    let outcome = foreign
+        .write(
+            community,
+            &[],
+            &[*event.id.as_bytes()],
+            next_version(&db).await,
+        )
+        .await
+        .expect("delete by id");
+    assert!(
+        outcome.failed.is_empty() && outcome.rejected.is_empty(),
+        "{outcome:?}"
+    );
+    foreign.refresh().await.expect("refresh");
+    assert_eq!(
+        foreign
+            .count_community_documents(community)
+            .await
+            .expect("count community"),
+        0
+    );
+
+    generations::abort(&db, &base, 2).await.expect("abort");
+    assert!(!raw_exists(&building.index_name).await);
+
+    let retiring =
+        record_foreign_generation(&db, &prefix, 3, "retiring", version, community, &event).await;
+    assert_eq!(
+        generations::retire(&db, &base, 3).await.expect("retire"),
+        Retired::Now
+    );
+    assert!(!raw_exists(&retiring.index_name).await);
+    base.at(&gen1).delete().await.expect("cleanup gen 1");
 }
 
 /// `abort` deletes the building index, marks it retired, restores
