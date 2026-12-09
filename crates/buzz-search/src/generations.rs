@@ -120,7 +120,13 @@ pub async fn abort(db: &Db, index: &SearchIndex, generation: i64) -> Result<i64,
     // Close the window where the lease holder created the building index
     // between the pre-commit delete and `abort_building` committing: delete
     // once more now that `generation` is `retired` (404 is a no-op).
-    building.delete().await?;
+    building.delete().await.map_err(|err| {
+        GenerationError::Search(SearchError::Engine(format!(
+            "generation {generation} is already retired, but post-commit cleanup of index {} \
+             failed ({err}); delete index {} manually if it still exists",
+            recorded.index_name, recorded.index_name
+        )))
+    })?;
     Ok(active)
 }
 

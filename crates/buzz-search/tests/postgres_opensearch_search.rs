@@ -4848,8 +4848,6 @@ async fn bluegreen_promote_guards_and_overrides() {
     idx2.delete().await.expect("cleanup gen 2");
 }
 
-/// Community deletion sees both `active` and `building` via `search_index::live`
-/// and purges documents from both indexes.
 /// If `abort_building` retires a `building` generation while the lease holder
 /// is in the middle of creating its OpenSearch index, `prepare_generation`
 /// sees `mark_created` return `false` and deletes the orphan index rather than
