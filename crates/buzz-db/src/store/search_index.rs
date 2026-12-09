@@ -318,10 +318,15 @@ pub async fn start(
     Ok(Ok(building))
 }
 
-/// Abort a `building` generation after its OpenSearch index has been deleted:
-/// mark it `retired` and, in the same transaction, rewrite `search_backfill`
-/// rows that belonged to it back to the `active` generation as complete so
-/// `active` is never re-backfilled. Returns the `active` generation number.
+/// Fence a `building` generation before deleting its OpenSearch index: in one
+/// serialized transaction, transition it from `building` to `retiring` (so a
+/// concurrent `promote` cannot make it `active` and the indexer stops targeting
+/// it, while community deletion still sees it in [`live`] until its index is
+/// gone) and rewrite `search_backfill` rows that belonged to it back to the
+/// `active` generation as complete so `active` is never re-backfilled.
+///
+/// Call [`mark_retired`] once the OpenSearch index is verified gone. Returns
+/// the `active` generation number.
 pub async fn abort_building(
     pool: &PgPool,
     generation: i64,
@@ -346,13 +351,10 @@ pub async fn abort_building(
     else {
         return Ok(Err(Refused::NoActive));
     };
-    sqlx::query(
-        "UPDATE search_index_generations SET state = 'retired', retired_at = now() \
-         WHERE generation = $1",
-    )
-    .bind(generation)
-    .execute(&mut *tx)
-    .await?;
+    sqlx::query("UPDATE search_index_generations SET state = 'retiring' WHERE generation = $1")
+        .bind(generation)
+        .execute(&mut *tx)
+        .await?;
     // scope-lint: fleet: aborting a building generation restores backfill progress to the active generation across all communities
     sqlx::query(
         "UPDATE search_backfill \

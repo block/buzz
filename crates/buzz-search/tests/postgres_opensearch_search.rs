@@ -4926,10 +4926,10 @@ async fn bluegreen_prepare_generation_deletes_orphan_index_when_aborted_mid_crea
         .await
         .expect("get gen 2")
         .expect("gen 2 row exists");
-    assert_eq!(recorded.state, buzz_db::search_index::IndexState::Retired);
+    assert_eq!(recorded.state, buzz_db::search_index::IndexState::Retiring);
     assert!(
         recorded.created_age.is_none(),
-        "retired generation must not be marked created"
+        "aborted generation must not be marked created"
     );
 
     task.abort();

@@ -84,10 +84,12 @@ pub async fn start(db: &Db, index: &SearchIndex) -> Result<IndexGeneration, Gene
     })
 }
 
-/// Abort a `building` generation: delete its OpenSearch index, verify it is
-/// gone, then in one Postgres transaction mark it `retired` and rewrite
-/// `search_backfill` rows back to the `active` generation as complete so
-/// `active` is not re-backfilled. Returns the `active` generation number.
+/// Abort a `building` generation: first transition it from `building` to
+/// `retiring` in a serialized Postgres transaction (fencing it against a
+/// concurrent [`promote`] and restoring `search_backfill` rows to `active` as
+/// complete so `active` is not re-backfilled), then delete its OpenSearch
+/// index, verify it is gone, and mark it `retired`. Returns the `active`
+/// generation number.
 pub async fn abort(db: &Db, index: &SearchIndex, generation: i64) -> Result<i64, GenerationError> {
     let Some(recorded) = db.search_index_store().get(generation).await? else {
         return Err(GenerationError::Refused(format!(
@@ -101,14 +103,11 @@ pub async fn abort(db: &Db, index: &SearchIndex, generation: i64) -> Result<i64,
         )));
     }
     index.check_prefix(&recorded.index_name)?;
-    let building = index.at(&recorded);
-    building.delete().await?;
-    if building.index_exists().await? {
-        return Err(GenerationError::Refused(format!(
-            "index {} still answers after its delete; run the command again",
-            recorded.index_name
-        )));
-    }
+    // Fence `generation` (`building -> retiring`) under the registry table lock
+    // BEFORE deleting anything in OpenSearch: if a concurrent `promote` won,
+    // `abort_building` refuses and the newly active index is untouched. While
+    // `retiring`, community deletion still includes it in `live()` and the
+    // indexer stops targeting it.
     let active = match db.search_index_store().abort_building(generation).await? {
         Ok(active) => active,
         Err(refused) => {
@@ -117,17 +116,28 @@ pub async fn abort(db: &Db, index: &SearchIndex, generation: i64) -> Result<i64,
             )));
         }
     };
-    // Close the window where the lease holder created the building index
-    // between the pre-commit delete and `abort_building` committing: delete
-    // once more now that `generation` is `retired` (404 is a no-op).
+    let building = index.at(&recorded);
     building.delete().await.map_err(|err| {
         GenerationError::Search(SearchError::Engine(format!(
-            "generation {generation} is already retired, but post-commit cleanup of index {} \
-             failed ({err}); delete index {} manually if it still exists",
-            recorded.index_name, recorded.index_name
+            "generation {generation} is now retiring (no longer building), but deleting index {} \
+             failed ({err}); run `buzz-admin search-index retire --generation {generation}` to \
+             finish cleanup",
+            recorded.index_name
         )))
     })?;
-    Ok(active)
+    if building.index_exists().await? {
+        return Err(GenerationError::Refused(format!(
+            "generation {generation} is now retiring, but index {} still answers after its delete; \
+             run `buzz-admin search-index retire --generation {generation}` to finish cleanup",
+            recorded.index_name
+        )));
+    }
+    match db.search_index_store().mark_retired(generation).await? {
+        Ok(()) => Ok(active),
+        Err(refused) => Err(GenerationError::Refused(format!(
+            "generation {generation} changed while it was retired after abort: {refused:?}"
+        ))),
+    }
 }
 
 /// Guard overrides and thresholds for [`promote`].

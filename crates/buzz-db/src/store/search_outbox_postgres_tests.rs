@@ -1041,7 +1041,7 @@ async fn backfill_step_is_fenced_by_current_backfill_generation() {
     .expect("count gen 2 rows");
     assert_eq!(tagged_gen2, 1);
 
-    // Abort gen 2: marks gen 2 retired and restores search_backfill to gen 1 complete.
+    // Abort gen 2: marks gen 2 retiring and restores search_backfill to gen 1 complete.
     let active_after_abort = crate::search_index::abort_building(pool, 2)
         .await
         .expect("abort")
