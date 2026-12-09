@@ -281,6 +281,7 @@ gcheck gov-reads         pass reads
 gcheck gov-governance    pass governance
 gcheck gov-roles         pass roles
 gcheck gov-repush        pass repush
+gcheck gov-alias         pass alias
 gcheck gov-fence         pass fence
 gcheck gov-attest        pass attest
 gcheck gov-unattested    pass unattested
@@ -359,6 +360,7 @@ echo
 echo "Governance coverage (behaviors of the design that must be reachable)"
 gcheck wildcard-land-revoked NeverStopsAfterWildcardLand stored
 gcheck lands-reviewed      NeverLandsReviewed review
+gcheck alias-creator-reviews NeverAliasCreatorReviews alias
 gcheck lands-checked       NeverLandsChecked  check
 gcheck lands-owned         NeverLandsOwned    owners
 gcheck lands-by-agent      NeverLandsByAgent  review

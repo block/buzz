@@ -76,7 +76,9 @@
 (*     is archived.                                                        *)
 (*                                                                         *)
 (* Not modeled: commit signatures (the relay verifies none, so "own work"  *)
-(* is every key that brought a commit to a ref of the repo), ref patterns  *)
+(* is every key that brought a commit to the repo: a commit no ref in      *)
+(* force reached when it landed; pointing a ref at a commit another ref    *)
+(* carries brings nothing), ref patterns                                   *)
 (* (rules name refs), and secrets found after a push landed (removing     *)
 (* them is an operator purge).                                            *)
 (*                                                                         *)
@@ -325,6 +327,13 @@ Scanned(p) ==
 \* Whose work a ref change carries: every key that ever brought one of its
 \* commits to a ref of the repo, and the pusher.
 Brings(c) == Ancestry(c.new) \ Ancestry(c.old)
+
+\* What a push brings to the repo: its commits that no ref in force
+\* reaches.  A commit that is visible but on no ref (a deleted branch) is
+\* brought again by whoever puts it back; pointing a ref at a commit
+\* another ref already carries brings nothing.
+InForce(r) == UNION {Ancestry(refs[r][f]) : f \in Refs}
+RepoNew(p) == UNION {Ancestry(c.new) : c \in p.cmds} \ InForce(p.repo)
 Authors(p, c) ==
     {Principal(e[1]) : e \in {e \in pushed : e[2] = p.repo /\ e[3] \in Brings(c)}}
       \cup (IF Brings(c) # {} THEN {Principal(p.by)} ELSE {})
@@ -651,8 +660,8 @@ Publish(x) ==
     /\ visible' = [visible EXCEPT ![p.repo] = @ \cup Incoming(p)]
     /\ pushed' = pushed \cup {<<p.by, p.repo, y>> : y \in
                      IF "pusher-of-new-only" \in Faults THEN Incoming(p)
-                     ELSE UNION {Brings(c) : c \in p.cmds}}
-    /\ brought' = brought \cup {<<p.by, p.repo, y>> : y \in UNION {Brings(c) : c \in p.cmds}}
+                     ELSE RepoNew(p)}
+    /\ brought' = brought \cup {<<p.by, p.repo, y>> : y \in RepoNew(p)}
     /\ reserved' = reserved \ {x}
     /\ receipts' = CASE "receipt-at-accept" \in Faults -> receipts
                      [] "receipt-at-publish" \in Faults -> receipts \cup {Receipt(p, TRUE)}

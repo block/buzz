@@ -32,6 +32,8 @@
 (* unowned, approving with b's attestation, under a review floor.         *)
 (* "unattested" enforces NIP-FI with g unowned and approving with no       *)
 (* attestation, beside d's approval, under a review floor.                 *)
+(* "alias" has a's c1 on feat and b pointing the new tag v1 at it, under *)
+(* a review floor: b brought nothing, so b may approve c1 for main.       *)
 (* "named" has c's approvals name their base, as the relay's do, under a  *)
 (* fresh-target floor: one for c1 on c0, and two for c2, on c1 and on c0. *)
 (*                                                                         *)
@@ -82,7 +84,7 @@ MCAttested == S = "unattested"
 StartFloor ==
     CASE S \in {"review", "fresh", "check", "owners", "rules", "secrets"} -> S
       [] S = "named" -> "fresh"
-      [] S \in {"staleok", "repush", "attest", "unattested"} -> "review"
+      [] S \in {"staleok", "repush", "alias", "attest", "unattested"} -> "review"
       [] OTHER -> "none"
 
 MCInit ==
@@ -111,9 +113,13 @@ MCInit ==
                        [] x[1] = "bind"    -> "bind1"
                        [] x[1] = "head"    -> "main"],
      refs     |-> [r \in Repos |-> [f \in Refs |->
-                     IF r = r2 /\ f = main THEN c1 ELSE c0]],
-     visible  |-> [r \in Repos |-> IF r = r2 \/ S \in {"repush", "attest", "unattested"} THEN {c0, c1} ELSE {c0}],
-     pushed   |-> IF S = "repush" THEN {<<a, r1, c1>>} ELSE {}]
+                     CASE r = r2 /\ f = main -> c1
+                       [] S = "alias" /\ r = r1 /\ f = feat -> c1
+                       [] S = "alias" /\ r = r1 /\ f = v1 -> NoCommit
+                       [] OTHER -> c0]],
+     visible  |-> [r \in Repos |-> IF r = r2 \/ S \in {"repush", "alias", "attest", "unattested"}
+                                   THEN {c0, c1} ELSE {c0}],
+     pushed   |-> IF S \in {"repush", "alias"} THEN {<<a, r1, c1>>} ELSE {}]
 
 Push(k, cmds) == <<k, r1, cmds>>
 One(f, x) == {<<f, x>>}
@@ -132,6 +138,7 @@ MCProposals ==
                              Push(b, {<<feat, c1>>, <<main, c1>>})}
       [] S = "reads"     -> {Push(b, One(feat, c1))}
       [] S = "repush"    -> {Push(b, One(feat, c1)), Push(c, One(main, c1))}
+      [] S = "alias"     -> {Push(b, One(v1, c1)), Push(c, One(main, c1))}
       [] S \in {"attest", "unattested"} -> {Push(c, One(main, c1))}
       [] S = "fence"     -> {Push(b, One(main, c1)), Push(g, One(main, x1))}
       [] OTHER -> {}
@@ -144,6 +151,7 @@ MCReviews ==
       [] S \in {"fresh", "staleok"} -> Approves({c}, main, c1) \cup Approves({c}, main, c2)
       [] S = "owners" -> Approves({c, d}, main, c1)
       [] S = "repush" -> Approves({b}, main, c1)
+      [] S = "alias"  -> Approves({a, b}, main, c1)
       [] S = "attest" -> Approves({g}, main, c1)
       [] S = "unattested" -> {<<g, r1, main, c1, None>>, <<d, r1, main, c1, None>>}
       [] S = "named"  -> {<<c, r1, main, c1, None, c0>>, <<c, r1, main, c2, None, c1>>,
@@ -208,6 +216,12 @@ NeverStopsAfterWildcardLand ==
          /\ (\E rec \in receipts : rec.ok /\ rec.repo = r2 /\ rec.by = g)
          /\ act'.kind = "accept" /\ ~act'.ok /\ act'.p.by = g /\ act'.p.repo = r2
          /\ \A cmd \in act'.p.cmds : cmd.old = refs[r2][cmd.ref])]_vars
+
+\* In "alias", b only points v1 at c1, which feat already carries: b
+\* brought nothing, so b's approval may count for c1 on main after that.
+NeverAliasCreatorReviews ==
+    ~\E x, y \in receipts : /\ y.ok /\ y.by = b /\ x.ok /\ x.seq > y.seq
+                           /\ \E e \in x.evidence : e.by = b
 
 Bounded ==
     /\ Cardinality(receipts) <= MaxDecisions /\ Cardinality(audit) <= MaxDecisions
