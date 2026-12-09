@@ -2,6 +2,8 @@
 
 Keep the relay online throughout. Configure the identity adapter base URL when using an external provider.
 
+**Staging development tests.** A developer may test deletion of a staging test account without a second operator's approval. Verify the target and review the preview in steps 1–3. The current worker requires an approval record in every environment, so a staging run with zero recorded approvals needs a worker change. Production deletions require [independent approval](#4-approve-the-deletion-and-run-it-with-a-separate-row-file).
+
 **Phase 2 warning.** Even after the provider blocks login and revokes access, relays without write enforcement can still accept writes and uploads from the user and their agents during cleanup. After deletion, an old key can reconnect wherever relay admission rules allow it. Relay-side write and upload blocking is planned for Phase 3.
 
 ## What changed in submit and run
@@ -14,7 +16,7 @@ Previously the operator submitted a read-only request, then submitted the same u
 | Preview the full workflow | Pass `DELETE_ID` to `run --read-only`. Save the returned `.id` as `PREVIEW`. | `inspect PREVIEW` shows that preview's stages, results and errors. The preview needs no approval and leaves the user's data in place. |
 | Resume a stopped preview | Pass **that preview's ID** to `run --read-only` | The worker continues from its saved progress. Existing read-only IDs from the earlier submission flow also work here. |
 | Start a second preview | Pass **the original ID** to `run --read-only` with a fresh report path | The second preview gets another UUID and independent history. You can still inspect the first one. |
-| Approve and delete | A second person approves `DELETE_ID` and its digest. The requester runs `DELETE_ID` with `--delete`. | `inspect DELETE_ID` shows the approval and actual deletion stages. A retry uses this same original ID. |
+| Run the current worker with approval | A second person approves `DELETE_ID` and its digest. The requester runs `DELETE_ID` with `--delete`. | `inspect DELETE_ID` shows the approval and actual deletion stages. A retry uses this same original ID. |
 
 For example, suppose Alice belongs to Studio and owns Garden. Submission saves those communities and her relationship to each. If the preview selects ten Studio messages, its row file identifies those messages and its stage history records the handler result. Inspecting the original immediately afterward still shows zero deletion stages. The digest covers the saved inventory. Each run selects matching rows from the data present when its handlers run, so later writes can change which messages appear in the next report.
 
