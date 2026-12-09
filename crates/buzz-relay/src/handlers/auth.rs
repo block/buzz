@@ -409,7 +409,8 @@ pub(crate) const OWNER_LINK_ERROR: &str = "error: internal error recording agent
 
 /// Socket refusal for an owner link that did not land. A different stored
 /// owner is `authorization denied` only for a NIP-FI token owner; for NIP-OA
-/// it stays the link error it has always been.
+/// it stays the link error it has always been. A group-bound key is refused
+/// as `agent_key_group_bound` for both.
 pub(crate) fn owner_link_denial(
     link: crate::api::relay_members::OwnerLink,
     token_owner: bool,
@@ -423,6 +424,13 @@ pub(crate) fn owner_link_denial(
             outcome: AuthOutcome::NotRelayMember,
             class: buzz_auth::DenialClass::AuthorizationDenied,
             owner_reason: Some("not_stored_owner"),
+        }),
+        OwnerLink::GroupBound => Some(AdmissionDenial {
+            metric: "agent_key_group_bound",
+            reason: "restricted: agent_key_group_bound",
+            outcome: AuthOutcome::NotRelayMember,
+            class: buzz_auth::DenialClass::AuthorizationDenied,
+            owner_reason: token_owner.then_some(crate::api::relay_members::AGENT_KEY_GROUP_BOUND),
         }),
         OwnerLink::Conflict | OwnerLink::Unavailable => Some(AdmissionDenial {
             metric: "agent_owner_link_error",
