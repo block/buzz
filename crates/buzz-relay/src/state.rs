@@ -1895,10 +1895,6 @@ pub struct AppState {
     /// Primary-database policy lookup; tests can substitute the same source seam.
     pub(crate) nip_fi_policy: Arc<dyn crate::nip_fi_policy::PolicySource>,
 
-    /// Read-only empty group binding store for protocol-only unit fixtures.
-    #[cfg(test)]
-    pub(crate) empty_group_bindings_for_test: bool,
-
     /// The shared JWKS source backing `nip_fi_verifier`, exposed so `main.rs`
     /// can warm it at startup and drive the background refresh loop.
     /// `None` iff `nip_fi_verifier` is `None`.
@@ -2053,8 +2049,6 @@ impl AppState {
         let shared_read_wait = db.acquire_timeout() + SHARED_READ_STATEMENT_WAIT;
         let state = Self {
             config: Arc::new(config),
-            #[cfg(test)]
-            empty_group_bindings_for_test: false,
             db,
             redis_pool,
             audit: audit_arc,

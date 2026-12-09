@@ -1222,7 +1222,6 @@ pub(crate) mod route_integration_tests {
             nostr::Keys::generate(),
             media_storage,
         );
-        state.empty_group_bindings_for_test = true;
 
         // Wire NIP-FI S4 components.
         let jwks_configs = vec![test_jwks_config()];

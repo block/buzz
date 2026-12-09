@@ -62,7 +62,7 @@ pub async fn bind_agent(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Result<(StatusCode, Json<Value>), (StatusCode, Json<Value>)> {
-    if !state.config.agent_bindings {
+    if !state.config.agent_binding_protection || !state.config.agent_bindings {
         return Err(api_error(
             StatusCode::NOT_FOUND,
             "agent bindings are not enabled on this relay",

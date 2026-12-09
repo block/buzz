@@ -321,8 +321,13 @@ pub(crate) async fn final_admission_denial(
     signed_auth_created_at: Option<u64>,
     assertion: Option<&buzz_auth::VerifiedAssertion>,
 ) -> Option<AdmissionDenial> {
-    if let Err(class) =
-        crate::group_agent_admission::authorize(state, community, pubkey, assertion).await
+    if let Err(class) = crate::group_agent_admission::authorize(
+        state,
+        std::future::ready(Ok(community)),
+        pubkey,
+        assertion,
+    )
+    .await
     {
         return Some(AdmissionDenial {
             metric: "group_agent_admission",

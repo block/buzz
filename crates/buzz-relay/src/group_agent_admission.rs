@@ -1,3 +1,5 @@
+use std::future::Future;
+
 use buzz_auth::{DenialClass, VerifiedAssertion};
 use buzz_core::CommunityId;
 use buzz_db::Scope;
@@ -11,11 +13,18 @@ pub(crate) const REFUSAL: &str = "restricted: group-owned agent admission refuse
 /// restricted even when the pilot is off or the relay accepts legacy proofs.
 pub(crate) async fn authorize(
     state: &AppState,
-    community: CommunityId,
+    community: impl Future<Output = Result<CommunityId, DenialClass>>,
     pubkey: PublicKey,
     assertion: Option<&VerifiedAssertion>,
 ) -> Result<(), DenialClass> {
-    let workload = assertion.filter(|assertion| assertion.actor_class() == buzz_auth::ActorClass::Client);
+    let workload = assertion.filter(|assertion| assertion.is_client_subject());
+    if !state.config.agent_binding_protection {
+        return workload
+            .is_none()
+            .then_some(())
+            .ok_or(DenialClass::AuthorizationDenied);
+    }
+    let community = community.await?;
     let binding = tokio::time::timeout(
         crate::nip_fi_policy::POLICY_READ_BUDGET,
         state

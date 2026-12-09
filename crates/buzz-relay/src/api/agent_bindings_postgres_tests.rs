@@ -52,7 +52,9 @@ impl Bindings {
     pub(super) async fn new(owner: &Keys, members: &[&Keys], enabled: bool) -> Self {
         let mut state = Arc::try_unwrap(state().await).unwrap_or_else(|_| panic!("sole state"));
         state.nip98_replay = Arc::new(SeenOnce::default());
-        Arc::make_mut(&mut state.config).agent_bindings = enabled;
+        let config = Arc::make_mut(&mut state.config);
+        config.agent_binding_protection = enabled;
+        config.agent_bindings = enabled;
         let state = Arc::new(state);
         let tenant = community(&state, "agent-bindings").await;
         let group = make_group(&state, &tenant, owner, members).await;

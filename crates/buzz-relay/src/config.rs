@@ -475,6 +475,9 @@ pub struct Config {
     /// recovery/status remain available (`BUZZ_NIP_FI_CHANGES`).
     pub nip_fi_changes: bool,
 
+    /// Enforce existing bindings on every serving replica, including during rollback.
+    pub agent_binding_protection: bool,
+
     /// Serve `POST /agent-bindings` (`BUZZ_AGENT_BINDINGS`). Default off: turn
     /// it on only after every relay and deletion executor that can run knows
     /// the bindings table (see `docs/agent-group-binding-deployment.md`).
@@ -1763,11 +1766,28 @@ impl Config {
             serve_git_web_gui,
             nip_fi_provision_binding,
             nip_fi_changes: parse_bool("BUZZ_NIP_FI_CHANGES", false)?,
+            agent_binding_protection: parse_bool("BUZZ_AGENT_BINDING_PROTECTION", false)?,
             agent_bindings: parse_bool("BUZZ_AGENT_BINDINGS", false)?,
             group_agent_admission: parse_bool("BUZZ_GROUP_AGENT_ADMISSION", false)?,
             nip_fi_resolver_bounds,
             nip_fi,
         })
+    }
+
+    /// Check the binding protection setting after migrations and before serving.
+    pub async fn validate_agent_binding_protection(&self, db: &buzz_db::Db) -> anyhow::Result<()> {
+        if self.agent_binding_protection {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            !self.agent_bindings && !self.group_agent_admission,
+            "BUZZ_AGENT_BINDING_PROTECTION is required for agent binding writes or admission"
+        );
+        anyhow::ensure!(
+            !db.has_agent_group_bindings(buzz_db::Scope::Fleet).await?,
+            "existing agent group bindings require BUZZ_AGENT_BINDING_PROTECTION"
+        );
+        Ok(())
     }
 
     /// Build a baseline `Config` suitable for test fixtures that need a
@@ -1931,10 +1951,34 @@ mod tests {
     }
 
     #[test]
-    fn agent_bindings_are_default_off() {
+    fn group_agent_pilot_settings_default_off() {
         let (_fi, _cfg) = env_guards();
         std::env::remove_var("BUZZ_AGENT_BINDINGS");
-        assert!(!Config::from_env().unwrap().agent_bindings);
+        std::env::remove_var("BUZZ_GROUP_AGENT_ADMISSION");
+        std::env::remove_var("BUZZ_AGENT_BINDING_PROTECTION");
+        let config = Config::from_env().unwrap();
+        assert!(!config.agent_bindings);
+        assert!(!config.group_agent_admission);
+        assert!(!config.agent_binding_protection);
+    }
+
+    #[tokio::test]
+    async fn startup_requires_protection_for_either_pilot_flag() {
+        let mut config = Config::for_test();
+        let db = &crate::state::tests::test_state().await.db;
+        config.agent_bindings = true;
+        let write_error = config
+            .validate_agent_binding_protection(db)
+            .await
+            .unwrap_err();
+        config.agent_bindings = false;
+        config.group_agent_admission = true;
+        let admission_error = config
+            .validate_agent_binding_protection(db)
+            .await
+            .unwrap_err();
+        assert_eq!(write_error.to_string(), admission_error.to_string());
+        assert!(write_error.to_string().contains("is required"));
     }
 
     #[test]

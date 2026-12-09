@@ -638,26 +638,20 @@ async fn authorize_group_agent(
     assertion: Option<&VerifiedAssertion>,
 ) -> Result<(), DenialClass> {
     let Some(state) = state else { return Ok(()) };
-    #[cfg(test)]
-    if state.empty_group_bindings_for_test {
-        return match assertion {
-            Some(assertion) if assertion.actor_class() == buzz_auth::ActorClass::Client => {
-                Err(DenialClass::AuthorizationDenied)
-            }
-            _ => Ok(()),
+    let community = async {
+        let host = headers
+            .get(axum::http::header::HOST)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default();
+        let tenant = match crate::nip_fi_policy::request_tenant(host) {
+            Some(tenant) => tenant.ok_or(DenialClass::AuthorizationUnavailable)?,
+            None => crate::tenant::bind_community(state, host)
+                .await
+                .map_err(|_| DenialClass::AuthorizationUnavailable)?,
         };
-    }
-    let host = headers
-        .get(axum::http::header::HOST)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or_default();
-    let tenant = match crate::nip_fi_policy::request_tenant(host) {
-        Some(tenant) => tenant.ok_or(DenialClass::AuthorizationUnavailable)?,
-        None => crate::tenant::bind_community(state, host)
-            .await
-            .map_err(|_| DenialClass::AuthorizationUnavailable)?,
+        Ok(tenant.community())
     };
-    crate::group_agent_admission::authorize(state, tenant.community(), pubkey, assertion).await
+    crate::group_agent_admission::authorize(state, community, pubkey, assertion).await
 }
 
 fn group_agent_denial(slot: &AccessSlot, class: DenialClass) -> Response<Body> {
@@ -2101,8 +2095,6 @@ mod tests {
         agent: PublicKey,
         owner: PublicKey,
     ) {
-        let mut state = state.clone();
-        state.empty_group_bindings_for_test = true;
         let verifier = AgentVerifier(crate::nip_fi_shadow_session::tests::owned_assertion(
             agent, owner,
         ));
@@ -2114,7 +2106,7 @@ mod tests {
             Some(&verifier as &dyn VerifyAssertion),
             NipFiMode::Shadow,
             &AlwaysAdmitStubDenyMap,
-            Some(&state),
+            Some(state),
         )
         .await;
         assert!(admission.is_ok(), "shadow admits");
@@ -2615,12 +2607,11 @@ mod tests {
         assert_eq!(line["outcome"], "undecided", "{line}");
     }
 
-    /// Capture the assertion's monotonic admission time before the storage
-    /// clock projection is available. Model an empty group binding store.
+    /// With binding protection off, ordinary HTTP admission works with a
+    /// closed writer pool and still records the monotonic admission instant.
     #[tokio::test]
-    async fn http_admission_records_monotonic_instant_without_a_storage_clock() {
+    async fn http_admission_records_monotonic_instant_without_touching_database() {
         let mut state = (*crate::state::tests::test_state().await).clone();
-        state.empty_group_bindings_for_test = true;
         let closed_pool = sqlx::postgres::PgPoolOptions::new()
             .max_connections(1)
             .connect_lazy("postgres://buzz:buzz@127.0.0.1:1/unused")
@@ -2642,7 +2633,7 @@ mod tests {
             Some(&state),
         )
         .await
-        .expect("HTTP admission with an empty binding store and no storage clock");
+        .expect("ordinary HTTP admission with binding protection off");
         assert!(admitted.admitted_at_mono().is_some());
         assert!(admitted.admitted_at_storage.is_none());
     }

@@ -401,6 +401,8 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         info!("Skipping database migrations because BUZZ_AUTO_MIGRATE is not enabled");
     }
 
+    config.validate_agent_binding_protection(&db).await?;
+
     let partition_policy = buzz_db::partition::PartitionMaintenancePolicy {
         create_enabled: config.partition_manager_create_enabled,
         advance_enabled: config.partition_manager_advance_enabled,

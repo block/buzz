@@ -289,7 +289,7 @@ impl NipFiSession {
     pub(crate) fn from_assertion(assertion: &VerifiedAssertion) -> Self {
         Self {
             issuer: assertion.identity().issuer().to_owned(),
-            client_subject: assertion.actor_class() == buzz_auth::ActorClass::Client,
+            client_subject: assertion.is_client_subject(),
             owner: assertion.owner().map(|owner| owner.to_bytes()),
             issued_at: assertion.issued_at(),
         }

@@ -618,6 +618,30 @@ impl AgentBindingAdmission {
 }
 
 impl crate::Db {
+    /// Whether any community has a binding in any state. Used to validate
+    /// the deployment's admission configuration at startup.
+    ///
+    /// Scope: [`crate::Scope::Fleet`].
+    pub async fn has_agent_group_bindings(&self, scope: crate::Scope) -> Result<bool> {
+        scope.fleet_key()?;
+        let mut conn = crate::observability::acquire_writer(
+            &self.pool,
+            crate::observability::WriterOperation::Authorization,
+        )
+        .await?;
+        let exists =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM public.agent_group_bindings)")
+                .fetch_one(&mut *conn)
+                .await;
+        match exists {
+            // An out-of-band migration may not have created the table yet.
+            Err(sqlx::Error::Database(error)) if error.code().as_deref() == Some("42P01") => {
+                Ok(false)
+            }
+            result => Ok(result?),
+        }
+    }
+
     /// Read from the writer so suspension and retirement take effect even
     /// when a valid assertion or a replica still reflects the old state.
     #[buzz_datastore_tracing::datastore_span(name = "group_agent_admission", system = "postgresql")]
