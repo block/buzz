@@ -593,7 +593,7 @@ pub(super) async fn write_cache(
             None
         }
         Err(e) => {
-            warn!(repo = %repo, error = %e, "git land: serving lease lost; cache not written");
+            warn!(repo = %repo, error = %e, "git land: serving lease lost; cache write unconfirmed");
             None
         }
     }
