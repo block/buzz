@@ -531,7 +531,7 @@ jobs:
               extra_hosts:
                 relay: host-gateway
           COMPOSE
-          curl --retry 30 --retry-connrefused --retry-delay 1 --max-time 2 \
+          curl --retry 30 --retry-all-errors --retry-delay 1 --max-time 2 \
             -fsS http://127.0.0.1:7880/
       - name: Start relay
         env:
