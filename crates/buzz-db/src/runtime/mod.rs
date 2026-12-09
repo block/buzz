@@ -1951,6 +1951,13 @@ impl Db {
         &self.pool
     }
 
+    /// Return a reference to the host-policy lease pool. Tests only (the
+    /// `test-support` feature outside this crate).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn host_policy_pool(&self) -> &PgPool {
+        &self.host_policy_pool
+    }
+
     /// How long a writer-pool acquire waits for a connection before it fails.
     pub fn acquire_timeout(&self) -> Duration {
         self.pool.options().get_acquire_timeout()

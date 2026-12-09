@@ -1114,3 +1114,21 @@ async fn lease_fill_does_not_queue_behind_serving_or_upgrade_reads() {
         upgrade.abort();
     }
 }
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn lease_pool_sessions_bound_every_fill() {
+    // The lease pool sets no lock timeout, so these session settings alone
+    // bound a fill stuck behind a DDL lock on communities. A table lock here
+    // would stall every parallel test, so check the settings directly.
+    let (db, _, _) = fixture().await;
+    let mut connection = db.host_policy_pool.acquire().await.unwrap();
+    let (statement, idle): (String, String) = sqlx::query_as(
+        "SELECT current_setting('statement_timeout'), \
+         current_setting('idle_in_transaction_session_timeout')",
+    )
+    .fetch_one(&mut *connection)
+    .await
+    .unwrap();
+    assert_eq!((statement.as_str(), idle.as_str()), ("400ms", "400ms"));
+}
