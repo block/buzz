@@ -1529,7 +1529,7 @@ fn validate_approved_schema(
     // The approved catalog binds exactly, with two bounded exceptions. A table
     // may join the catalog after approval if this binary purges and verifies
     // it: a migration added it, or an older release that did not list it froze
-    // the approval. And an approval from before migration 0125 may freeze a
+    // the approval. And an approval from before migration 20261209173346 may freeze a
     // table listed in DROPPED_SCOPED_TABLES, which that migration dropped. The
     // frozen manifest and its digest are never rewritten.
     let frozen_tables = frozen
@@ -2304,7 +2304,7 @@ mod postgres_tests {
         assert!(resolve_submit_host(None, Some("not a URL")).is_err());
     }
 
-    /// An approval from before migration 0125 froze the tables it dropped, and
+    /// An approval from before migration 20261209173346 froze the tables it dropped, and
     /// its catalog tolerates exactly those being gone: any other frozen table
     /// that is gone, or a table added after approval that this binary does not
     /// purge, is still drift.
@@ -3105,7 +3105,7 @@ mod postgres_tests {
         validate_approved_schema(&live, &decoded)
             .expect("legacy fence list is no longer structural");
 
-        // An approval from before migration 0125 froze the tables it dropped.
+        // An approval from before migration 20261209173346 froze the tables it dropped.
         let mut approved_before_drop = decoded.clone();
         approved_before_drop.schema.scoped_tables.extend(
             buzz_db::deletion::DROPPED_SCOPED_TABLES
@@ -3113,7 +3113,7 @@ mod postgres_tests {
                 .map(|table| (*table).to_owned()),
         );
         validate_approved_schema(&live, &approved_before_drop)
-            .expect("a table dropped by migration 0125 is not drift");
+            .expect("a table dropped by migration 20261209173346 is not drift");
 
         // A table this binary purges may appear after approval: an expand
         // migration added it, or the approving release did not list it. A
@@ -3446,7 +3446,7 @@ mod postgres_tests {
     /// request whose inventory an older release froze without a table this
     /// release requires. A table no list names is skipped and its rows stay.
     /// A frozen table that is gone stops the request before fencing, unless
-    /// migration 0125 dropped it.
+    /// migration 20261209173346 dropped it.
     async fn approval_before_an_expand_migration_completes() {
         let redis_url = std::env::var("BUZZ_TEST_REDIS_URL")
             .or_else(|_| std::env::var("REDIS_URL"))
@@ -3616,7 +3616,7 @@ mod postgres_tests {
             .expect("load request");
         assert!(request.fence_generation.is_none());
 
-        // An approval from before migration 0125 froze `delivery_log` and
+        // An approval from before migration 20261209173346 froze `delivery_log` and
         // `subscriptions`, which are gone now. The executor still advances
         // through the Approved stage on the original digest.
         let (db, services, claim) =

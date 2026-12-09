@@ -212,10 +212,10 @@ and operator CLI before the next starts.
    migration's version, so run it with auto-migration off once the drop has
    applied.
 
-Migration `0125` dropped `delivery_log` and `subscriptions` this way, after
+Migration `20261209173346` dropped `delivery_log` and `subscriptions` this way, after
 #9746 removed their code. It discards any rows in them, including rows the
-legacy cutover script copied in; export those before `0125` if you need them.
-Deployments that apply `schema/` with pgschema apply `0125` first.
+legacy cutover script copied in; export those before `20261209173346` if you need them.
+Deployments that apply `schema/` with pgschema apply `20261209173346` first.
 
 #### Checklist: adding a provenance-only table
 
@@ -508,7 +508,7 @@ which the parent's drop already removed (`42704`). A deployment that applies
 `schema/` with pgschema applies the dropping migration first, under that
 migration's lock budgets, then runs pgschema. For the trigger drops see
 [trigger-retirement-deployment.md](trigger-retirement-deployment.md); for the
-foreign keys on `events` and, before `0125` dropped it, `delivery_log`, apply
+foreign keys on `events` and, before `20261209173346` dropped it, `delivery_log`, apply
 `0104`.
 
 ### 6. Bound every lock and statement

@@ -54,8 +54,8 @@ pub(crate) async fn run_migrations_through(pool: &PgPool, target: i64) -> Result
 pub(crate) async fn add_catalog_schema_after_fence_retirement(pool: &PgPool) -> Result<()> {
     // Tenant tables (0106, 0107, 0117), operator-global NIP-FI disconnect
     // tables indexed by 0117 (0114), upload lease attribution (0111), and the
-    // delivery table drop (0125; the tables' fence triggers go with them).
-    for version in [106, 107, 111, 114, 117, 125] {
+    // delivery table drop (20261209173346; the tables' fence triggers go with them).
+    for version in [106, 107, 111, 114, 117, 20261209173346] {
         let migration = MIGRATOR
             .iter()
             .find(|migration| migration.version == version)
@@ -1612,7 +1612,7 @@ mod postgres_tests {
             Vec::<String>::new(),
             "the migrations leave a trigger, function, rule or foreign key"
         );
-        // Migration 0125 dropped the delivery enums, and schema/ declares none.
+        // Migration 20261209173346 dropped the delivery enums, and schema/ declares none.
         async fn delivery_types(pool: &PgPool) -> Vec<String> {
             sqlx::query_scalar(
                 "SELECT t.typname::text FROM pg_type t \
@@ -2663,7 +2663,7 @@ mod postgres_tests {
             .contains("migration 0111"));
         // Deletion needs every tenant table this binary purges, and tables
         // added after the retirement are not there yet. The delivery tables
-        // that 0125 drops are still there and no longer listed.
+        // that 20261209173346 drops are still there and no longer listed.
         let drift = store
             .validate_catalog()
             .await
@@ -2725,7 +2725,7 @@ mod postgres_tests {
             .contains("migration 0111"));
         // Deletion needs every tenant table this binary purges, and tables
         // added after the retirement are not there yet. The delivery tables
-        // that 0125 drops are still there and no longer listed.
+        // that 20261209173346 drops are still there and no longer listed.
         let drift = store
             .validate_catalog()
             .await
@@ -2766,14 +2766,14 @@ mod postgres_tests {
         store.validate_serving_catalog().await.unwrap();
     }
 
-    /// 0125 drops the delivery tables and their types with lock budgets and
+    /// 20261209173346 drops the delivery tables and their types with lock budgets and
     /// without `CASCADE`, so an unexpected dependent fails the migration.
     #[test]
-    fn migration_0125_drops_delivery_tables_without_cascade() {
+    fn migration_drops_delivery_tables_without_cascade() {
         let migration = MIGRATOR
             .iter()
-            .find(|migration| migration.version == 125)
-            .expect("migration 0125 is embedded");
+            .find(|migration| migration.version == 20261209173346)
+            .expect("migration 20261209173346 is embedded");
         assert_eq!(migration.description, "drop delivery tables");
         let sql = normalize_sql(migration.sql.as_ref());
         assert!(sql.contains("set local lock_timeout = '300ms';"), "{sql}");
@@ -2789,18 +2789,18 @@ mod postgres_tests {
         assert!(!sql.contains("cascade"), "{sql}");
     }
 
-    /// Migration 0125 discards any rows in the delivery tables. No Buzz
+    /// Migration 20261209173346 discards any rows in the delivery tables. No Buzz
     /// release ever wrote them, but an operator copy (for example one made by
     /// the legacy cutover script) may hold rows. The drop must not depend on
     /// the tables being empty.
     #[tokio::test]
     #[ignore = "requires Postgres"]
-    async fn migration_0125_drops_populated_delivery_tables() {
+    async fn migration_drops_populated_delivery_tables() {
         let pool = connect_test_pool().await;
         reset_public_schema(&pool).await;
-        run_migrations_through(&pool, 124)
+        run_migrations_through(&pool, 126)
             .await
-            .expect("apply migrations through 0124");
+            .expect("apply migrations through 0126");
         let community = uuid::Uuid::new_v4();
         for statement in [
             "INSERT INTO subscriptions (community_id, id, owner_pubkey) \
@@ -2813,7 +2813,7 @@ mod postgres_tests {
                 .await
                 .expect("seed delivery table");
         }
-        run_migrations(&pool).await.expect("apply 0125");
+        run_migrations(&pool).await.expect("apply 20261209173346");
         let present: (bool, bool, bool, bool, bool) = sqlx::query_as(
             "SELECT to_regclass('delivery_log') IS NOT NULL, \
              to_regclass('subscriptions') IS NOT NULL, \

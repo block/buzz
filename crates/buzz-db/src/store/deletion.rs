@@ -146,16 +146,16 @@ pub const EXPECTED_SCOPED_TABLES: &[&str] = &[
     "workflows",
 ];
 
-/// Tenant tables that migration 0125 dropped, kept only for frozen approvals.
+/// Tenant tables that migration 20261209173346 dropped, kept only for frozen approvals.
 ///
 /// No database has these tables at this version: deployments apply migrations
 /// before code, and auto-migration runs before the relay serves. A live table
 /// with one of these names is an unlisted tenant table: the exact
 /// [`DeletionStore::validate_catalog`] check reports it, and deletion skips it
 /// like any other unlisted table. The one use is `validate_approved_schema` in
-/// `buzz-deletion`: a deletion request approved before migration 0125 froze an
+/// `buzz-deletion`: a deletion request approved before migration 20261209173346 froze an
 /// inventory that lists these tables, and its executor must still accept that
-/// they are gone. Remove this list once no approval from before migration 0125
+/// they are gone. Remove this list once no approval from before migration 20261209173346
 /// can remain.
 pub const DROPPED_SCOPED_TABLES: &[&str] = &["delivery_log", "subscriptions"];
 
@@ -12047,7 +12047,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         );
     }
 
-    /// Migration 0125 dropped `delivery_log` and `subscriptions`, so deletion
+    /// Migration 20261209173346 dropped `delivery_log` and `subscriptions`, so deletion
     /// no longer lists them as tenant tables. A live table with either name is
     /// an unlisted tenant table: the exact catalog check reports it.
     #[tokio::test]
