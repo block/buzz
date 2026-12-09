@@ -1129,6 +1129,7 @@ serving leases to drain, then freezes the inventory.
 | `adoptForkOnly` | adoption without the ancestry check | violates `rowLinear` and `noStrand` |
 | `governUnreconciled` | the enable governs with no sweep over a pending legacy push | violates `noStrand` |
 | `sweepSwallowsOnly` | the enable governs after a sweep whose check failed | violates `noStrand` |
+| `sweepStaleOnly` | the sweep runs on a stale check that says ungoverned | satisfies `safety` (see below) |
 | `current` | the code before lane A | violates `safety` |
 
 ```
@@ -1138,6 +1139,10 @@ quint run docs/spec/GitCache.qnt --main fixed --invariant safety \
 
 Each fault module violates the invariant named in the table; `adoptForkOnly`
 also violates `noStrand`, since a fork it adopts strands the next load.
+`sweepStaleOnly` is reachable but harmless: a sweep that runs after
+governance went on still adopts through `adopted`, whose own
+ungoverned check under `fence_community_shared` refuses it. Removing that
+check too makes the sweep's adoption violate `governedMovesOnlyByLand`.
 `oneHopAdoptOnly` and `sweepSwallowsOnly` need deep traces: 20,000 samples
 can miss them, and 200,000 finds both. The enable adopts first: after the
 command is authorized it sweeps the repository through `adopted`, refuses

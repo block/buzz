@@ -53,6 +53,9 @@ module gitcache {
   // `committed_for_read` does).
   const GUARD_SWEEP: bool
   const GUARD_SWEEP_ERRORS: bool
+  // The sweep selects only ungoverned repositories. Off, it runs on a stale
+  // check that says ungoverned after governance went on.
+  const GUARD_SWEEP_FRESH: bool
 
   type M = { parent: int, empty: bool, seed: bool }
   type Push = { phase: str, base: int, seen: int }
@@ -304,7 +307,7 @@ module gitcache {
   // r9_an_enable_leaves_a_repository_with_no_row_to_its_first_load checks
   // that the sweep seeds no missing row.
   action sweep = all {
-    not(governed),
+    not(GUARD_SWEEP_FRESH) or not(governed),
     enabling == "idle",
     nondet fails = Set(true, false).oneOf()
     val adopt = not(fails) and row != NONE and cache != row and adoptable(row, cache)
@@ -312,7 +315,7 @@ module gitcache {
       enabling' = if (fails) "failed" else "swept",
       row' = if (adopt) cache else row,
       forked' = (forked or (adopt and not(within(manifests, cache, row, ALL_HOPS)))),
-      governedAdopt' = governedAdopt,
+      governedAdopt' = (governedAdopt or (adopt and governed)),
     },
     cache' = cache, cacheVer' = cacheVer, manifests' = manifests,
     nextId' = nextId, seeded' = seeded, governed' = governed, frozen' = frozen,
@@ -399,60 +402,60 @@ module gitcache {
 
 module fixed {
   import gitcache(FIX_NO_DOOR_WRITE = true, FIX_TRAILS = true, FIX_SEED_TRAILS = true, FIX_EXACT_SEED = true,
-    FIX_ADOPT_CHAIN = true, GUARD_UNGOVERNED = true, GUARD_DESCENDS = true, GUARD_SWEEP = true, GUARD_SWEEP_ERRORS = true).*
+    FIX_ADOPT_CHAIN = true, GUARD_UNGOVERNED = true, GUARD_DESCENDS = true, GUARD_SWEEP = true, GUARD_SWEEP_ERRORS = true, GUARD_SWEEP_FRESH = true).*
 }
 
 // The code before lane A: violates safety.
 module current {
   import gitcache(FIX_NO_DOOR_WRITE = false, FIX_TRAILS = false, FIX_SEED_TRAILS = false, FIX_EXACT_SEED = false,
-    FIX_ADOPT_CHAIN = false, GUARD_UNGOVERNED = true, GUARD_DESCENDS = true, GUARD_SWEEP = true, GUARD_SWEEP_ERRORS = true).*
+    FIX_ADOPT_CHAIN = false, GUARD_UNGOVERNED = true, GUARD_DESCENDS = true, GUARD_SWEEP = true, GUARD_SWEEP_ERRORS = true, GUARD_SWEEP_FRESH = true).*
 }
 
 // A door repairs a trailing cache with no lease: violates noWriteAfterFreeze
 // (JM 6, Wes 4846921690).
 module doorWriteOnly {
   import gitcache(FIX_NO_DOOR_WRITE = false, FIX_TRAILS = true, FIX_SEED_TRAILS = true, FIX_EXACT_SEED = true,
-    FIX_ADOPT_CHAIN = true, GUARD_UNGOVERNED = true, GUARD_DESCENDS = true, GUARD_SWEEP = true, GUARD_SWEEP_ERRORS = true).*
+    FIX_ADOPT_CHAIN = true, GUARD_UNGOVERNED = true, GUARD_DESCENDS = true, GUARD_SWEEP = true, GUARD_SWEEP_ERRORS = true, GUARD_SWEEP_FRESH = true).*
 }
 
 // Only the row's direct parent trails: two lost cache writes violate
 // noStrand.
 module oneHopTrailOnly {
   import gitcache(FIX_NO_DOOR_WRITE = true, FIX_TRAILS = false, FIX_SEED_TRAILS = true, FIX_EXACT_SEED = true,
-    FIX_ADOPT_CHAIN = true, GUARD_UNGOVERNED = true, GUARD_DESCENDS = true, GUARD_SWEEP = true, GUARD_SWEEP_ERRORS = true).*
+    FIX_ADOPT_CHAIN = true, GUARD_UNGOVERNED = true, GUARD_DESCENDS = true, GUARD_SWEEP = true, GUARD_SWEEP_ERRORS = true, GUARD_SWEEP_FRESH = true).*
 }
 
 // The seed that wins after a first push does not trail: violates noStrand
 // (JM 5, Wes 4846921596, Will 4847165964).
 module seedRaceOnly {
   import gitcache(FIX_NO_DOOR_WRITE = true, FIX_TRAILS = true, FIX_SEED_TRAILS = false, FIX_EXACT_SEED = false,
-    FIX_ADOPT_CHAIN = true, GUARD_UNGOVERNED = true, GUARD_DESCENDS = true, GUARD_SWEEP = true, GUARD_SWEEP_ERRORS = true).*
+    FIX_ADOPT_CHAIN = true, GUARD_UNGOVERNED = true, GUARD_DESCENDS = true, GUARD_SWEEP = true, GUARD_SWEEP_ERRORS = true, GUARD_SWEEP_FRESH = true).*
 }
 
 // Only a direct legacy child is adopted: two legacy pushes violate noStrand
 // (Will 4847165983).
 module oneHopAdoptOnly {
   import gitcache(FIX_NO_DOOR_WRITE = true, FIX_TRAILS = true, FIX_SEED_TRAILS = true, FIX_EXACT_SEED = true,
-    FIX_ADOPT_CHAIN = false, GUARD_UNGOVERNED = true, GUARD_DESCENDS = true, GUARD_SWEEP = true, GUARD_SWEEP_ERRORS = true).*
+    FIX_ADOPT_CHAIN = false, GUARD_UNGOVERNED = true, GUARD_DESCENDS = true, GUARD_SWEEP = true, GUARD_SWEEP_ERRORS = true, GUARD_SWEEP_FRESH = true).*
 }
 
 // Adoption without the governance check: violates governedMovesOnlyByLand.
 module adoptGovernedOnly {
   import gitcache(FIX_NO_DOOR_WRITE = true, FIX_TRAILS = true, FIX_SEED_TRAILS = true, FIX_EXACT_SEED = true,
-    FIX_ADOPT_CHAIN = true, GUARD_UNGOVERNED = false, GUARD_DESCENDS = true, GUARD_SWEEP = true, GUARD_SWEEP_ERRORS = true).*
+    FIX_ADOPT_CHAIN = true, GUARD_UNGOVERNED = false, GUARD_DESCENDS = true, GUARD_SWEEP = true, GUARD_SWEEP_ERRORS = true, GUARD_SWEEP_FRESH = true).*
 }
 
 // Adoption without the ancestry check: violates rowLinear.
 module adoptForkOnly {
   import gitcache(FIX_NO_DOOR_WRITE = true, FIX_TRAILS = true, FIX_SEED_TRAILS = true, FIX_EXACT_SEED = true,
-    FIX_ADOPT_CHAIN = true, GUARD_UNGOVERNED = true, GUARD_DESCENDS = false, GUARD_SWEEP = true, GUARD_SWEEP_ERRORS = true).*
+    FIX_ADOPT_CHAIN = true, GUARD_UNGOVERNED = true, GUARD_DESCENDS = false, GUARD_SWEEP = true, GUARD_SWEEP_ERRORS = true, GUARD_SWEEP_FRESH = true).*
 }
 
 // Any empty parentless manifest counts as the seed (96a717442): a land
 // overwrites a legacy HEAD choice, violating noClobber (Wren).
 module looseSeedOnly {
   import gitcache(FIX_NO_DOOR_WRITE = true, FIX_TRAILS = true, FIX_SEED_TRAILS = true, FIX_EXACT_SEED = false,
-    FIX_ADOPT_CHAIN = true, GUARD_UNGOVERNED = true, GUARD_DESCENDS = true, GUARD_SWEEP = true, GUARD_SWEEP_ERRORS = true).*
+    FIX_ADOPT_CHAIN = true, GUARD_UNGOVERNED = true, GUARD_DESCENDS = true, GUARD_SWEEP = true, GUARD_SWEEP_ERRORS = true, GUARD_SWEEP_FRESH = true).*
 }
 
 // The enable governs with no sweep while a legacy push waits to be adopted:
@@ -461,7 +464,7 @@ module looseSeedOnly {
 module governUnreconciled {
   import gitcache(FIX_NO_DOOR_WRITE = true, FIX_TRAILS = true, FIX_SEED_TRAILS = true, FIX_EXACT_SEED = true,
     FIX_ADOPT_CHAIN = true, GUARD_UNGOVERNED = true, GUARD_DESCENDS = true,
-    GUARD_SWEEP = false, GUARD_SWEEP_ERRORS = true).*
+    GUARD_SWEEP = false, GUARD_SWEEP_ERRORS = true, GUARD_SWEEP_FRESH = true).*
 }
 
 // The enable governs after a sweep whose check failed, as reusing
@@ -469,5 +472,13 @@ module governUnreconciled {
 module sweepSwallowsOnly {
   import gitcache(FIX_NO_DOOR_WRITE = true, FIX_TRAILS = true, FIX_SEED_TRAILS = true,
     FIX_EXACT_SEED = true, FIX_ADOPT_CHAIN = true, GUARD_UNGOVERNED = true, GUARD_DESCENDS = true,
-    GUARD_SWEEP = true, GUARD_SWEEP_ERRORS = false).*
+    GUARD_SWEEP = true, GUARD_SWEEP_ERRORS = false, GUARD_SWEEP_FRESH = true).*
+}
+
+// The sweep runs on a stale check that says the repository is ungoverned
+// after governance went on.
+module sweepStaleOnly {
+  import gitcache(FIX_NO_DOOR_WRITE = true, FIX_TRAILS = true, FIX_SEED_TRAILS = true,
+    FIX_EXACT_SEED = true, FIX_ADOPT_CHAIN = true, GUARD_UNGOVERNED = true, GUARD_DESCENDS = true,
+    GUARD_SWEEP = true, GUARD_SWEEP_ERRORS = true, GUARD_SWEEP_FRESH = false).*
 }
