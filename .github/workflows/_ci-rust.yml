@@ -71,19 +71,19 @@ jobs:
         with:
           tool: cargo-nextest@0.9.136
       # Verus ships as one ~450 MB archive, so allow each attempt longer than
-      # the default deadline. The huddle proof runs on every Rust run, so
-      # Verus is fetched every time.
+      # the default deadline. A PR fetches it only when a path that can change
+      # a proof changed (ci.yml `git-gate`); main proves every commit.
       - name: Fetch Verus
+        if: github.event_name == 'push' || inputs.git_gate
         env:
           CI_HERMIT_ATTEMPT_SECONDS: "300"
         run: scripts/ci-hermit-retry.sh ./bin/verus --version
-      # Proves the huddle seat decision. Cargo erases the proofs, so the
-      # unit tests below do not check what this step checks.
+      # Proves the huddle seat decision and the governed Git decision. Cargo
+      # erases the proofs, so the unit tests below do not check what these
+      # steps check.
       - name: Verify huddle gate
+        if: github.event_name == 'push' || inputs.git_gate
         run: just verify-huddle-gate
-      # Proves the governed Git decision. A PR proves it only when a path
-      # that can change the proof changed (ci.yml `git-gate`); main proves
-      # every commit.
       - name: Verify Git gate
         if: github.event_name == 'push' || inputs.git_gate
         run: just verify-git-gate
