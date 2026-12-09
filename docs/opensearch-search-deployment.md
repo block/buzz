@@ -383,7 +383,10 @@ To move from version N-1 to N:
 
 1. Deploy the release that adds version N to every relay and to
    `buzz-admin deletions`, and let the rollout finish. Nothing changes yet:
-   the active generation is still N-1, and the release serves it.
+   the active generation is still N-1, and the release serves it. Check that
+   every relay runs this release before `start`: a relay still on the older
+   one fails its searches once you `promote` (see "Relays from before the
+   release" below).
 2. Run the [blue/green rebuild](#bluegreen-rebuild-zero-downtime) with that
    release's `buzz-admin`: `start` records the `building` generation at
    version N, the indexer backfills it and writes every live change to both
