@@ -568,39 +568,48 @@ async fn is_ancestor(
     )
 }
 
-/// Write the cache after a land committed. Losing the race is benign: the
-/// only writers after a commit are later lands and readers advancing the
-/// cache past it.
+/// Write the cache under `serving_write`, conditioned on `seen`; its new
+/// ETag, or `None` when it was not written. Losing the race is benign: the
+/// only other writers are later lands and loads advancing it to the row.
 pub(super) async fn write_cache(
+    serving_write: &buzz_deletion::ServingWriteGuard,
     store: &GitStore,
     tenant: &TenantContext,
     repo: &RepoCoordinate,
     seen: Option<&ETag>,
     digest: &str,
-) {
+) -> Option<ETag> {
     let pointer = pointer_key(tenant.community(), &repo.owner, &repo.name);
     let precond = seen.map_or(Precond::IfNoneMatchStar, |e| Precond::IfMatch(e.clone()));
-    match store
-        .put_pointer(&pointer, digest.as_bytes(), precond)
-        .await
-    {
-        Ok(CasOutcome::Won(_)) => {}
-        Ok(CasOutcome::LostRace) => {
-            warn!(repo = %repo, "git land: cache moved after commit; leaving it to its writer")
+    let put = store.put_pointer(&pointer, digest.as_bytes(), precond);
+    match serving_write.protect(put).await {
+        Ok(Ok(CasOutcome::Won(etag))) => Some(etag),
+        Ok(Ok(CasOutcome::LostRace)) => {
+            warn!(repo = %repo, "git land: cache moved; leaving it to its writer");
+            None
         }
-        Err(e) => warn!(repo = %repo, error = %e, "git land: cache write failed after commit"),
+        Ok(Err(e)) => {
+            warn!(repo = %repo, error = %e, "git land: cache write failed");
+            None
+        }
+        Err(e) => {
+            warn!(repo = %repo, error = %e, "git land: serving lease lost; cache not written");
+            None
+        }
     }
 }
 
 /// How many manifests a cache may trail the row by, or legacy pushes lead
-/// it by, and still be followed. Past it, writes refuse with 409.
-const CHAIN_HOPS: usize = 32;
+/// it by, and still be followed. Past it, writes refuse with 409, so a
+/// write's load advances a cache this far behind before building on it.
+pub(super) const CHAIN_HOPS: usize = 32;
 
 /// The committed state a write builds on: the row's manifest, and the cache
 /// ETag the land's cache write is conditioned on. A cache that trails the
-/// row is left for that write, which runs under the serving lease; this
-/// writes nothing to the object store. `None` for a repository with no
-/// state yet.
+/// row is left for that write, which runs under the serving lease, unless
+/// it is [`CHAIN_HOPS`] behind: one more lost cache write would strand the
+/// repository, so it is advanced to the row first ([`advance`]). `None`
+/// for a repository with no state yet.
 pub(super) async fn committed_for_write(
     state: &AppState,
     tenant: &TenantContext,
@@ -617,8 +626,14 @@ pub(super) async fn committed_for_write(
         return Ok(cache.map(|(etag, digest, manifest)| (Some(etag), digest, manifest)));
     }
     let manifest = read_manifest(store, repo, &row).await?;
-    if trails(store, repo, &manifest, cache.as_ref()).await? {
-        return Ok(Some((cache.map(|(etag, _, _)| etag), row, manifest)));
+    if let Some(behind) = trails(store, repo, &manifest, cache.as_ref()).await? {
+        let etag = match cache {
+            Some((etag, _, _)) if behind == CHAIN_HOPS => {
+                Some(advance(state, tenant, repo, &etag, &row).await?)
+            }
+            cache => cache.map(|(etag, _, _)| etag),
+        };
+        return Ok(Some((etag, row, manifest)));
     }
     if adopted(state, tenant, repo, &row, cache.as_ref()).await? {
         return Ok(cache.map(|(etag, digest, manifest)| (Some(etag), digest, manifest)));
@@ -660,6 +675,47 @@ pub(super) async fn committed_for_read(
     Ok(Some((row, manifest)))
 }
 
+/// Move the cache at `seen` to `row` under a serving lease of its own; its
+/// new ETag. Refuses while the repository can still recover: the cache is
+/// left within the bound for the next load to retry.
+async fn advance(
+    state: &AppState,
+    tenant: &TenantContext,
+    repo: &RepoCoordinate,
+    seen: &ETag,
+    row: &str,
+) -> Result<ETag, Response> {
+    let serving_write =
+        buzz_deletion::acquire_serving_write(&state.db, tenant.community(), "git_cache")
+            .await
+            .map_err(|_| {
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "community writes are fenced",
+                )
+                    .into_response()
+            })?;
+    let advanced = write_cache(
+        &serving_write,
+        &state.git_store,
+        tenant,
+        repo,
+        Some(seen),
+        row,
+    )
+    .await;
+    if let Err(e) = serving_write.finish().await {
+        warn!(repo = %repo, error = %e, "git: failed to release the cache advance's serving lease");
+    }
+    advanced.ok_or_else(|| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "repository cache could not be advanced; retry",
+        )
+            .into_response()
+    })
+}
+
 /// Before governance first applies to `repo`, adopt any legacy chain built
 /// on its row, as a load would while it is still ungoverned: once governed,
 /// adoption is refused and that chain would strand every later write. A
@@ -686,39 +742,40 @@ pub(crate) async fn adopt_before_governing(
     Ok(())
 }
 
-/// Whether `cache` trails the committed `row`: it holds no state (absent,
-/// or exactly the announce-time seed, which can win its race with a first
-/// push's cache write), or it is an ancestor of the row within
-/// [`CHAIN_HOPS`] (lands whose cache writes were lost).
+/// How many lands `cache` trails the committed `row` by, if it trails: 0
+/// when it holds no state (absent, or exactly the announce-time seed, which
+/// can win its race with a first push's cache write), else its distance as
+/// an ancestor of the row within [`CHAIN_HOPS`] (lands whose cache writes
+/// were lost).
 async fn trails(
     store: &GitStore,
     repo: &RepoCoordinate,
     row: &Manifest,
     cache: Option<&(ETag, String, Manifest)>,
-) -> Result<bool, Response> {
+) -> Result<Option<usize>, Response> {
     match cache {
-        None => Ok(true),
-        Some((_, _, cached)) if cached.is_seed() => Ok(true),
+        None => Ok(Some(0)),
+        Some((_, _, cached)) if cached.is_seed() => Ok(Some(0)),
         Some((_, digest, _)) => descends(store, repo, row, digest).await,
     }
 }
 
-/// Whether `ancestor` is among `from`'s first [`CHAIN_HOPS`] parents.
+/// Which of `from`'s first [`CHAIN_HOPS`] parents `ancestor` is, if any.
 async fn descends(
     store: &GitStore,
     repo: &RepoCoordinate,
     from: &Manifest,
     ancestor: &str,
-) -> Result<bool, Response> {
+) -> Result<Option<usize>, Response> {
     let mut parent = from.parent.clone();
-    for _ in 0..CHAIN_HOPS {
+    for hop in 1..=CHAIN_HOPS {
         match parent {
-            None => return Ok(false),
-            Some(digest) if digest == ancestor => return Ok(true),
+            None => return Ok(None),
+            Some(digest) if digest == ancestor => return Ok(Some(hop)),
             Some(digest) => parent = read_manifest(store, repo, &digest).await?.parent,
         }
     }
-    Ok(false)
+    Ok(None)
 }
 
 /// Whether the row now holds `cache`: manifests a relay that predates
@@ -734,7 +791,10 @@ async fn adopted(
     let Some((_, digest, manifest)) = cache else {
         return Ok(false);
     };
-    if !descends(&state.git_store, repo, manifest, row).await? {
+    if descends(&state.git_store, repo, manifest, row)
+        .await?
+        .is_none()
+    {
         return Ok(false);
     }
     let adopted = state

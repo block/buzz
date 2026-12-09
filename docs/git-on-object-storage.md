@@ -275,8 +275,11 @@ object store first (§Push steps 4–6), content-addressed and inert until the
 row names them. Only the pointer changes role. The announcement creates it
 once, create-only (`If-None-Match: *`) under the announcement's serving-write
 lease, naming the seed: the canonical empty manifest with HEAD `refs/heads/main` and no publish
-stamp. After that it is a cache written after commit, still by CAS, and only by
-a land under its serving lease: a read or a write's load writes nothing to the
+stamp. After that it is a cache written after commit, still by CAS, and only
+under a serving lease: by a land, or by a write's load that finds it 32 lands
+behind, which advances it to the row before building on it (one more lost
+cache write would put it past the bound; if the advance fails, the write is
+refused with 503 and the next load retries). A read writes nothing to the
 object store. Each manifest names its parent, so a reader tells a trailing
 cache from a pointer written outside the land, on which writes are refused. A
 cache trails when it is absent, is exactly that seed (which can win the

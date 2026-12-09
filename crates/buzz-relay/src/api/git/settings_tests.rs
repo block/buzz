@@ -1929,6 +1929,7 @@ mod external_infra {
             .unwrap();
             if cache && verdict == super::super::super::land::Verdict::Landed {
                 super::super::super::land::write_cache(
+                    &serving_write,
                     &self.state.git_store,
                     &self.tenant,
                     &repo,
@@ -7381,7 +7382,24 @@ mod external_infra {
         // The seed wins the pointer, then the land's cache write loses.
         gate.resume.notify_one();
         seeding.await.unwrap().unwrap();
-        write_cache(&f.state.git_store, &f.tenant, &repo, None, &m1).await;
+        let serving_write =
+            buzz_deletion::acquire_serving_write(&f.state.db, f.tenant.community(), "git_test")
+                .await
+                .unwrap();
+        let written = write_cache(
+            &serving_write,
+            &f.state.git_store,
+            &f.tenant,
+            &repo,
+            None,
+            &m1,
+        )
+        .await;
+        assert!(
+            written.is_none(),
+            "the land's create-only cache write loses"
+        );
+        serving_write.finish().await.unwrap();
         let (_, cached) = pointer_now(&f).await.expect("the seed wrote the pointer");
         let seed = manifest_at(&f, &cached).await;
         assert!(
@@ -7625,6 +7643,109 @@ mod external_infra {
             Ok(Verdict::Landed),
             "the next push with the row two lands ahead of the cache"
         );
+    }
+
+    /// Land `n` pushes from `m0` whose cache writes are all lost, each
+    /// building on the last as its load would: the cache stays at `m0`.
+    /// Returns the chain, `m0` first.
+    async fn lose_cache_writes(f: &Fixture, m0: &DefaultBranchSnapshot, n: usize) -> Vec<String> {
+        use super::super::super::land::Verdict;
+        let mut loaded = Some((m0.etag.clone(), m0.digest.clone(), m0.manifest.clone()));
+        let mut chain = vec![m0.digest.clone()];
+        for i in 0..n {
+            let branch = format!("lost-{i}");
+            let (push, parent) = hydrate_with_commit(f, loaded.take(), &branch, &branch).await;
+            let (verdict, digest) = f
+                .land_push_with(&f.owner, &push, &parent, None, false)
+                .await;
+            assert_eq!(verdict, Verdict::Landed, "{branch}");
+            let manifest = manifest_at(f, &digest).await;
+            assert_eq!(manifest.parent.as_ref(), chain.last());
+            loaded = Some((m0.etag.clone(), digest.clone(), manifest));
+            chain.push(digest);
+        }
+        assert_eq!(
+            row(f).await.as_ref(),
+            chain.last(),
+            "row at the chain's tip"
+        );
+        assert_eq!(
+            pointer_now(f).await.map(|(_, digest)| digest).as_ref(),
+            chain.first(),
+            "cache still at M0"
+        );
+        chain
+    }
+
+    /// A cache `CHAIN_HOPS` lands behind the row is one lost cache write
+    /// from stranding the repository. The next write's load advances it to
+    /// the row under a serving lease first, so a land that loses its own
+    /// cache write leaves it one land behind, and writes go on.
+    #[tokio::test]
+    #[ignore = "requires isolated Postgres, Redis and MinIO"]
+    async fn a_cache_at_the_chain_bound_is_advanced_before_the_next_land() {
+        use super::super::super::land::{committed_for_write, coordinate, Verdict, CHAIN_HOPS};
+        let f = Fixture::new().await;
+        let m0 = f.snapshot().await;
+        let chain = lose_cache_writes(&f, &m0, CHAIN_HOPS).await;
+        let repo = coordinate(&f.owner.public_key().to_hex(), &f.repo);
+        let loaded = committed_for_write(&f.state, &f.tenant, &repo)
+            .await
+            .map_err(|r| r.status())
+            .expect("a cache at the bound loads")
+            .expect("committed state");
+        assert_eq!(Some(&loaded.1), chain.last(), "the load builds on the row");
+        let (push, parent) = hydrate_with_commit(&f, Some(loaded), "at-bound", "at-bound").await;
+        let (verdict, digest) = f
+            .land_push_with(&f.owner, &push, &parent, None, false)
+            .await;
+        assert_eq!(verdict, Verdict::Landed);
+        assert_eq!(
+            row(&f).await,
+            Some(digest),
+            "a land past the bound, its cache write lost"
+        );
+        let cache = pointer_now(&f).await.map(|(_, digest)| digest);
+        assert_eq!(
+            next_push(&f, "after").await,
+            Ok(Verdict::Landed),
+            "the next push after a cache write lost at the bound"
+        );
+        assert_eq!(
+            cache.as_ref(),
+            chain.last(),
+            "the load advanced the cache to the row before that land"
+        );
+    }
+
+    /// A cache already past the bound (an operator must reconcile it):
+    /// the default-branch GET serves the row, as every read does, while
+    /// pushes and the default-branch set still refuse with 409.
+    #[tokio::test]
+    #[ignore = "requires isolated Postgres, Redis and MinIO"]
+    async fn the_default_branch_get_serves_the_row_past_the_chain_bound() {
+        use super::super::super::land::CHAIN_HOPS;
+        let f = Fixture::new().await;
+        let m0 = f.snapshot().await;
+        let chain = lose_cache_writes(&f, &m0, CHAIN_HOPS + 1).await;
+        let (status, body) = f.call(&f.owner, None, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["manifest"].as_str(), chain.last().map(String::as_str));
+        let tip = manifest_at(&f, chain.last().unwrap()).await;
+        assert_eq!(
+            body["head"].as_str(),
+            Some(tip.head.as_str()),
+            "the row's HEAD"
+        );
+        let (set, body) = f
+            .call(
+                &f.owner,
+                Some(json!({"branch": "main", "expected_manifest": chain.last()})),
+                None,
+            )
+            .await;
+        assert_eq!(set, StatusCode::CONFLICT, "{body}");
+        assert_eq!(next_push(&f, "after").await, Err(StatusCode::CONFLICT));
     }
 
     /// The land's last refusal in the fixture repo: its reasons.

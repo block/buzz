@@ -123,7 +123,7 @@ impl DefaultBranchSnapshot {
     }
 
     fn response(&self) -> Value {
-        json!({"branch": self.manifest.head.strip_prefix("refs/heads/"), "head": self.manifest.head, "manifest": self.digest})
+        shown(&self.digest, &self.manifest)
     }
 
     /// The manifest naming `request.branch` as the default, stored but not
@@ -255,6 +255,7 @@ impl DefaultBranchSnapshot {
         }
         if changed {
             super::land::write_cache(
+                serving_write,
                 &state.git_store,
                 &self.tenant,
                 &self.repo,
@@ -372,6 +373,11 @@ async fn authenticate(
     })
 }
 
+/// The default branch of the committed `manifest` at `digest`.
+fn shown(digest: &str, manifest: &Manifest) -> Value {
+    json!({"branch": manifest.head.strip_prefix("refs/heads/"), "head": manifest.head, "manifest": digest})
+}
+
 fn refusal(reason: &str) -> Vec<buzz_core::git_perms::Denial> {
     vec![buzz_core::git_perms::Denial {
         ref_name: "HEAD".into(),
@@ -401,9 +407,21 @@ async fn get_default_branch(
         open,
     )
     .await?;
+    // A read serves the committed row, as fetch does, even where writes
+    // refuse until an operator reconciles the cache.
     let repo = super::land::coordinate(&owner, repo_name);
-    let snapshot = DefaultBranchSnapshot::read(&state, &auth.tenant, repo, &auth.caller).await?;
-    Ok(Json(snapshot.response()))
+    let (digest, manifest) = super::transport::read_picked(
+        &state.db,
+        auth.tenant.community(),
+        &repo,
+        &auth.caller,
+        open,
+        super::reads::Door::State,
+        || super::land::committed_for_read(&state, &auth.tenant, &repo),
+    )
+    .await?
+    .ok_or_else(unpublished)?;
+    Ok(Json(shown(&digest, &manifest)))
 }
 
 async fn set_default_branch(

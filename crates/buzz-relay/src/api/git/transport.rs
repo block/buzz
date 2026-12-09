@@ -2573,6 +2573,7 @@ async fn finalize_push_inner(
         }
     }
     super::land::write_cache(
+        &serving_write,
         &state.git_store,
         &ctx.tenant,
         &repo,
@@ -3999,8 +4000,8 @@ mod track_c_tests {
                 .get_pointer(&pointer)
                 .await
                 .expect("read pointer")
-                .is_some(),
-            "the CAS landed"
+                .is_none(),
+            "no cache write after the lease is lost"
         );
         let mut query = buzz_db::event::EventQuery::for_community(community);
         query.kinds = Some(vec![30_618]);
