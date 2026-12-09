@@ -82,7 +82,7 @@ pub enum Audited<T> {
     /// The request ID belongs to another actor, action or backfill. The
     /// attempt is audited and nothing else changed: the requested backfill's
     /// row as it is now, if it exists.
-    RequestReused(Option<BackfillRecord>),
+    RequestReused(Option<Box<BackfillRecord>>),
 }
 
 /// Outcome of diagnostic validation.
@@ -243,7 +243,7 @@ pub(super) enum Admission<T> {
     /// A new request: act on the transaction, then settle it.
     Proceed(Transaction<'static, Postgres>),
     /// Already answered: replayed, or refused as reused.
-    Done(Audited<T>),
+    Done(Box<Audited<T>>),
 }
 
 /// The row for `id`, read on `conn`.
@@ -381,16 +381,17 @@ impl BackfillStore {
             };
             append(&mut tx, request, entry).await?;
             tx.commit().await?;
-            return Ok(Admission::Done(Audited::RequestReused(current)));
+            return Ok(Admission::Done(Box::new(Audited::RequestReused(
+                current.map(Box::new),
+            ))));
         }
         let outcome: String = owner.try_get("outcome")?;
         if outcome == "current_state" {
             return Ok(Admission::Proceed(tx));
         }
         let detail = owner.try_get("detail")?;
-        Ok(Admission::Done(Audited::Replayed(T::rebuild(
-            &outcome, detail, current,
-        )?)))
+        let replayed = T::rebuild(&outcome, detail, current)?;
+        Ok(Admission::Done(Box::new(Audited::Replayed(replayed))))
     }
 
     /// Audit `outcome` for `request` in `tx` and commit. Without a request (an
@@ -433,7 +434,7 @@ impl BackfillStore {
     ) -> Result<Audited<T>> {
         let tx = self.pool.begin().await?;
         match self.admit(tx, request, action, id).await? {
-            Admission::Done(done) => Ok(done),
+            Admission::Done(done) => Ok(*done),
             Admission::Proceed(_) => Err(DbError::InvalidData(
                 "backfill audit refused a request ID that has not settled".to_owned(),
             )),
@@ -454,7 +455,7 @@ impl BackfillStore {
         lock_row(&mut tx, id).await?;
         let mut tx = match self.admit(tx, request, action, id).await? {
             Admission::Proceed(tx) => tx,
-            Admission::Done(done) => return Ok(done),
+            Admission::Done(done) => return Ok(*done),
         };
         let control = match read_row(&mut tx, id).await? {
             Some(current) => Control::Refused {
@@ -481,7 +482,7 @@ impl BackfillStore {
         let tx = self.pool.begin().await?;
         let mut tx = match self.admit(tx, request, action, id).await? {
             Admission::Proceed(tx) => tx,
-            Admission::Done(done) => return Ok(done),
+            Admission::Done(done) => return Ok(*done),
         };
         let checked = match read_row(&mut tx, id).await? {
             Some(current) => Checked::CurrentState {
@@ -518,7 +519,7 @@ impl BackfillStore {
         let locked = try_validation_lock(&mut tx, id).await?;
         let mut tx = match self.admit(tx, request, action, id).await? {
             Admission::Proceed(tx) => tx,
-            Admission::Done(done) => return Ok(done),
+            Admission::Done(done) => return Ok(*done),
         };
         let Some(current) = read_row(&mut tx, id).await? else {
             return self

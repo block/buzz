@@ -95,7 +95,8 @@ pub async fn run(args: Args) -> Result<i32> {
         Some(id) => format!("--request-id {id}"),
         None => "read (reads are safe to retry)".to_owned(),
     };
-    let (status, bytes) = signed_exchange(&keys, url, body, &correlation, MAX_RESPONSE_BYTES).await?;
+    let (status, bytes) =
+        signed_exchange(&keys, url, body, &correlation, MAX_RESPONSE_BYTES).await?;
     let value: Value = serde_json::from_slice(&bytes).with_context(|| {
         format!(
             "unconfirmed: invalid JSON response (HTTP {})",
@@ -191,14 +192,17 @@ mod tests {
             assert_eq!(exit_code(&serde_json::json!({ "outcome": outcome })), code);
         }
         assert_eq!(exit_code(&serde_json::json!({ "backfills": [] })), 0);
-
     }
 
     #[test]
     fn a_missing_backfill_read_exits_one_and_other_read_errors_fail() {
         use reqwest::StatusCode;
-        let not_found = serde_json::json!({ "code": "backfill_not_found", "error": "backfill not found" });
-        assert_eq!(conclude(StatusCode::NOT_FOUND, &not_found, None).unwrap(), 1);
+        let not_found =
+            serde_json::json!({ "code": "backfill_not_found", "error": "backfill not found" });
+        assert_eq!(
+            conclude(StatusCode::NOT_FOUND, &not_found, None).unwrap(),
+            1
+        );
         let unavailable = serde_json::json!({ "code": "backfills_unavailable" });
         assert!(conclude(StatusCode::SERVICE_UNAVAILABLE, &unavailable, None).is_err());
         let list = serde_json::json!({ "backfills": [] });
@@ -210,7 +214,10 @@ mod tests {
         use reqwest::StatusCode;
         let id = Uuid::new_v4();
         let reused = serde_json::json!({ "request_id": id, "outcome": "reused", "code": "request_id_reused" });
-        assert_eq!(conclude(StatusCode::CONFLICT, &reused, Some(id)).unwrap(), 1);
+        assert_eq!(
+            conclude(StatusCode::CONFLICT, &reused, Some(id)).unwrap(),
+            1
+        );
         let other = serde_json::json!({ "request_id": Uuid::new_v4(), "outcome": "applied" });
         assert!(conclude(StatusCode::OK, &other, Some(id)).is_err());
         let untyped = serde_json::json!({ "code": "backfills_unavailable" });

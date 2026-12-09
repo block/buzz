@@ -153,7 +153,7 @@ async fn respond(
     let (name, record, detail, replayed) = match &outcome {
         Audited::Fresh(outcome) => (outcome.name(), outcome.row(), outcome.detail(), false),
         Audited::Replayed(outcome) => (outcome.name(), outcome.row(), outcome.detail(), true),
-        Audited::RequestReused(current) => ("reused", current.as_ref(), None, false),
+        Audited::RequestReused(current) => ("reused", current.as_deref(), None, false),
     };
     let (status, code, error) = match name {
         "conflict" => (StatusCode::CONFLICT, Some("backfill_conflict"), None),

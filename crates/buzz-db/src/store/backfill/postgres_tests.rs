@@ -1814,10 +1814,7 @@ async fn each_control_commits_with_one_audit_row_and_a_repeat_replays_it() {
     );
     assert_eq!(row(&store, &definition).await.state, BackfillState::Running);
     let rows = audit(&pool, &start).await;
-    let outcomes: Vec<(&str, &str)> = rows
-        .iter()
-        .map(|r| (r.0.as_str(), r.1.as_str()))
-        .collect();
+    let outcomes: Vec<(&str, &str)> = rows.iter().map(|r| (r.0.as_str(), r.1.as_str())).collect();
     assert_eq!(
         outcomes,
         [
@@ -1998,7 +1995,9 @@ async fn diagnostic_validation_records_only_its_outcome() {
         .await
         .expect("latest");
     assert_eq!(
-        latest.get(&id).map(|c| (c.outcome.as_str(), c.detail.as_deref())),
+        latest
+            .get(&id)
+            .map(|c| (c.outcome.as_str(), c.detail.as_deref())),
         Some(("failure", Some("1 rows unfixed"))),
         "the newest result wins"
     );
@@ -2134,10 +2133,7 @@ async fn validation_without_a_result_reports_current_state_and_can_rerun() {
         .await
         .map(fresh)
         .expect("start");
-    let checked = store
-        .check(&never, &limits(), &op())
-        .await
-        .expect("check");
+    let checked = store.check(&never, &limits(), &op()).await.expect("check");
     assert!(
         matches!(&checked, Audited::Fresh(Checked::CurrentState { current, reason }) if current.state == BackfillState::Blocked && reason.contains("not started")),
         "{checked:?}"

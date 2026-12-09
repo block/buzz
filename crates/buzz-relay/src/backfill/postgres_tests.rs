@@ -454,7 +454,9 @@ async fn a_validation_behind_an_operator_one_is_deferred_while_other_work_runs()
         .start(&store, &limits, &op())
         .await
         .expect("start held");
-    let other = backfills.catalog.definition(&BackfillId::new("other").expect("valid id"));
+    let other = backfills
+        .catalog
+        .definition(&BackfillId::new("other").expect("valid id"));
     other
         .expect("in catalog")
         .start(&store, &limits, &op())

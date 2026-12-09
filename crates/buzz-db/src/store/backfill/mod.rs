@@ -379,7 +379,7 @@ impl BackfillStore {
                 lock_row(&mut tx, id).await?;
                 match self.admit(tx, request, action, id).await? {
                     Admission::Proceed(tx) => tx,
-                    Admission::Done(done) => return Ok(done),
+                    Admission::Done(done) => return Ok(*done),
                 }
             }
             None => {
@@ -429,7 +429,9 @@ impl BackfillStore {
             } else {
                 Control::Unchanged(current)
             };
-            return self.settle(tx.tx, request, action, id, prior, control).await;
+            return self
+                .settle(tx.tx, request, action, id, prior, control)
+                .await;
         }
         sqlx::query("SAVEPOINT backfill_capture")
             .execute(&mut *tx.tx)
@@ -594,7 +596,7 @@ impl BackfillStore {
         lock_row(&mut tx, id).await?;
         let mut tx = match self.admit(tx, request, action, id).await? {
             Admission::Proceed(tx) => tx,
-            Admission::Done(done) => return Ok(done),
+            Admission::Done(done) => return Ok(*done),
         };
         let Some(prior) = read_row(&mut tx, id).await? else {
             return self
