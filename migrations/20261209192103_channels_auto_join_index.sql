@@ -8,10 +8,17 @@
 -- flagged rows, so it stays tiny and each read becomes one index probe.
 -- Additive and expand-only: the running relay ignores it or uses it.
 --
--- Built inline under the budgets below, as 0049 does (docs/database.md).
--- A deployment that applies migrations out of band and cannot build it within
--- them prebuilds the exact index first, then applies this migration, which
--- only verifies it:
+-- Rollout: build the index concurrently first, then apply this migration,
+-- which only verifies it. Every deployment that applies migrations out of
+-- band does this on the primary:
+--   1. Run the CREATE INDEX CONCURRENTLY below. It does not block writes.
+--   2. Check that the index is valid (pg_index.indisvalid). If the build
+--      failed, DROP INDEX CONCURRENTLY it and run step 1 again.
+--   3. Apply this migration.
+-- With BUZZ_AUTO_MIGRATE on, nothing is prebuilt, so this migration builds
+-- the index inline under the budgets below, as 0049 does (docs/database.md
+-- Rule 6). CONCURRENTLY cannot run here: sqlx runs each migration in a
+-- transaction.
 --   CREATE INDEX CONCURRENTLY idx_channels_auto_join ON public.channels (community_id)
 --       WHERE auto_join AND NOT admin_adds AND channel_type = 'stream'
 --         AND visibility = 'open' AND archived_at IS NULL AND deleted_at IS NULL;
