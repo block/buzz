@@ -787,18 +787,21 @@ impl SearchIndex {
         budget: Duration,
     ) -> Result<BulkOutcome, SearchError> {
         let deadline = std::time::Instant::now() + budget;
-        let sources: Vec<Value> = if documents.is_empty() {
-            Vec::new()
+        // Deletes need no document shape, so only documents need a supported
+        // mapping. Each source is built to measure it, then dropped: requests
+        // build their own, so the batch is never held as JSON.
+        let mapping = if documents.is_empty() {
+            None
         } else {
-            let mapping = self.mapping()?;
-            documents
-                .iter()
-                .map(|document| mapping.document_source(community, document))
-                .collect()
+            Some(self.mapping()?)
         };
-        let sizes = sources
-            .iter()
-            .map(source_bytes)
+        let sizes = mapping
+            .into_iter()
+            .flat_map(|mapping| {
+                documents.iter().map(move |document| {
+                    source_bytes(&mapping.document_source(community, document))
+                })
+            })
             .chain(removed.iter().map(|_| BULK_ITEM_OVERHEAD));
         let mut pending: VecDeque<Range<usize>> =
             request_ranges(sizes, MAX_BULK_BYTES).into_iter().collect();
@@ -806,9 +809,6 @@ impl SearchIndex {
         let mut stopped = false;
         let mut any_processed = false;
         while let Some(range) = pending.pop_front() {
-            // `sources` holds one entry per document, and documents come
-            // first in the range.
-            let sources = &sources[range.start.min(sources.len())..range.end.min(sources.len())];
             let (documents, removed) = split_items(documents, removed, &range);
             let left = deadline.saturating_duration_since(std::time::Instant::now());
             if range.start > 0 && left.is_zero() && !stopped {
@@ -827,7 +827,7 @@ impl SearchIndex {
                 continue;
             }
             let part = match self
-                .write_request(community, documents, sources, removed, version, left)
+                .write_request(community, mapping, documents, removed, version, left)
                 .await
             {
                 Ok(RequestResult::Outcome(part)) => {
@@ -892,8 +892,8 @@ impl SearchIndex {
     async fn write_request(
         &self,
         community: CommunityId,
+        mapping: Option<Mapping>,
         documents: &[SearchDocument],
-        sources: &[Value],
         removed: &[[u8; 32]],
         version: i64,
         timeout: Duration,
@@ -904,15 +904,18 @@ impl SearchIndex {
         let index = &self.write_alias;
         let mut operations: Vec<BulkOperation<Value>> =
             Vec::with_capacity(documents.len() + removed.len());
-        for (document, source) in documents.iter().zip(sources) {
-            operations.push(
-                BulkOperation::index(source.clone())
-                    .id(document_id(community, &document.event_id))
-                    .index(index)
-                    .version(version)
-                    .version_type(VersionType::External)
-                    .into(),
-            );
+        if !documents.is_empty() {
+            let mapping = mapping.map_or_else(|| self.mapping(), Ok)?;
+            for document in documents {
+                operations.push(
+                    BulkOperation::index(mapping.document_source(community, document))
+                        .id(document_id(community, &document.event_id))
+                        .index(index)
+                        .version(version)
+                        .version_type(VersionType::External)
+                        .into(),
+                );
+            }
         }
         for event_id in removed {
             operations.push(
