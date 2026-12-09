@@ -703,6 +703,33 @@ pub(crate) fn harden_git_env(cmd: &mut Command) {
         .env("GIT_NO_REPLACE_OBJECTS", "1");
 }
 
+fn requested_git_v2(headers: &axum::http::HeaderMap) -> bool {
+    let values = headers.get_all("git-protocol");
+    let mut values = values.iter();
+    values.next().is_some_and(|value| value == "version=2") && values.next().is_none()
+}
+
+fn upload_pack_command(protocol_v2: bool) -> Command {
+    let mut cmd = Command::new("git");
+    harden_git_env(&mut cmd);
+    if protocol_v2 {
+        // Use Git's pkt-line and filter parsers. Allow only the two filters
+        // with fixed bounds, including when Git adds new filter kinds.
+        cmd.env("GIT_PROTOCOL", "version=2").args([
+            "-c",
+            "uploadpack.allowFilter=true",
+            "-c",
+            "uploadpackfilter.allow=false",
+            "-c",
+            "uploadpackfilter.blob:none.allow=true",
+            "-c",
+            "uploadpackfilter.tree.maxDepth=0",
+        ]);
+    }
+    cmd.arg("upload-pack");
+    cmd
+}
+
 /// Acquire the global git-subprocess semaphore permit, or respond 503.
 ///
 /// Bounds total in-flight git subprocesses across all routes. Returned
@@ -1087,7 +1114,8 @@ fn pkt_line(out: &mut Vec<u8>, payload: &[u8]) {
 /// with `git upload-pack --advertise-refs` for the branches-only case that
 /// [`fast_path_eligible`] gates on.
 ///
-/// Layout (matches the subprocess oracle, git 2.51):
+/// Protocol v2 advertises only capabilities here. Its `ls-refs` command is
+/// handled by the upload-pack RPC. The v0 layout is:
 /// ```text
 /// <pkt># service=git-upload-pack\n
 /// 0000
@@ -1100,7 +1128,10 @@ fn pkt_line(out: &mut Vec<u8>, payload: &[u8]) {
 /// POST, so any subset the real upload-pack supports is safe. `object-format`
 /// is derived from the oid width (40 hex = sha1, 64 = sha256) rather than
 /// hardcoded. Caller guarantees [`fast_path_eligible`] returned true.
-fn build_upload_pack_advertisement(manifest: &super::manifest::Manifest) -> Vec<u8> {
+fn build_upload_pack_advertisement(
+    manifest: &super::manifest::Manifest,
+    protocol_v2: bool,
+) -> Vec<u8> {
     // head ref is guaranteed present by `fast_path_eligible`.
     let head_oid = &manifest.refs[&manifest.head];
     let object_format = if head_oid.len() == 64 {
@@ -1108,6 +1139,22 @@ fn build_upload_pack_advertisement(manifest: &super::manifest::Manifest) -> Vec<
     } else {
         "sha1"
     };
+    let mut out = Vec::new();
+    if protocol_v2 {
+        // Smart HTTP v2 starts with the version packet. Refs are sent only
+        // in response to ls-refs, through the separately authorized RPC.
+        pkt_line(&mut out, b"version 2\n");
+        pkt_line(&mut out, b"agent=buzz-git\n");
+        pkt_line(&mut out, b"ls-refs=unborn\n");
+        pkt_line(&mut out, b"fetch=shallow filter\n");
+        pkt_line(&mut out, b"server-option\n");
+        pkt_line(
+            &mut out,
+            format!("object-format={object_format}\n").as_bytes(),
+        );
+        out.extend_from_slice(b"0000");
+        return out;
+    }
 
     // Capability offer. Conservative, version-agnostic. The symref tells the
     // client which branch HEAD tracks (so `git clone` checks it out).
@@ -1119,8 +1166,6 @@ fn build_upload_pack_advertisement(manifest: &super::manifest::Manifest) -> Vec<
         head = manifest.head,
         fmt = object_format,
     );
-
-    let mut out = Vec::new();
 
     // 1. service header + flush.
     let svc_line = b"# service=git-upload-pack\n";
@@ -1173,6 +1218,7 @@ pub async fn info_refs(
     auth: GitAuth,
     AxumPath(params): AxumPath<GitRepoParams>,
     Query(query): Query<InfoRefsQuery>,
+    headers: axum::http::HeaderMap,
 ) -> Result<Response, Response> {
     // Validate service parameter: exact allowlist.
     let service = match query.service.as_str() {
@@ -1218,8 +1264,10 @@ pub async fn info_refs(
     // delete-refs, atomic, …) that we don't reproduce, so it always takes
     // the subprocess path below, as does an upload-pack advertisement of a
     // tagged repo.
-    if service == "git-upload-pack" && fast_path_eligible(&manifest) {
-        let body = build_upload_pack_advertisement(&manifest);
+    let upload_pack = service == "git-upload-pack";
+    let protocol_v2 = upload_pack && requested_git_v2(&headers);
+    if upload_pack && fast_path_eligible(&manifest) {
+        let body = build_upload_pack_advertisement(&manifest, protocol_v2);
         return Ok(Response::builder()
             .status(StatusCode::OK)
             .header(
@@ -1230,7 +1278,7 @@ pub async fn info_refs(
             .body(Body::from(body))
             .unwrap());
     }
-    info_refs_subprocess(&state, service, &params, manifest).await
+    info_refs_subprocess(&state, service, &params, manifest, protocol_v2).await
 }
 
 /// Subprocess-backed `info/refs` advertisement: hydrate the published state
@@ -1245,6 +1293,7 @@ async fn info_refs_subprocess(
     service: &str,
     params: &GitRepoParams,
     manifest: super::manifest::Manifest,
+    protocol_v2: bool,
 ) -> Result<Response, Response> {
     let _permit = acquire_git_permit(state, "info_refs")?;
 
@@ -1287,15 +1336,20 @@ async fn info_refs_subprocess(
         (StatusCode::INTERNAL_SERVER_ERROR, "git error").into_response()
     })?;
 
-    let mut cmd = Command::new("git");
-    cmd.arg(git_subcmd)
-        .arg("--stateless-rpc")
+    let mut cmd = if service == "git-upload-pack" {
+        upload_pack_command(protocol_v2)
+    } else {
+        let mut cmd = Command::new("git");
+        harden_git_env(&mut cmd);
+        cmd.arg(git_subcmd);
+        cmd
+    };
+    cmd.arg("--stateless-rpc")
         .arg("--advertise-refs")
         .arg(repo.path())
         .stdout(std::process::Stdio::from(stdout_file))
         .stderr(std::process::Stdio::from(stderr_file))
         .kill_on_drop(true);
-    harden_git_env(&mut cmd);
 
     let mut child = cmd.spawn().map_err(|e| {
         error!(error = %e, "git subprocess failed to spawn");
@@ -1349,13 +1403,15 @@ async fn info_refs_subprocess(
     // guarantees that.
     drop(repo);
 
-    // Build pkt-line response: service header + flush + git output.
-    let svc_line = format!("# service={service}\n");
-    let svc_pkt = format!("{:04x}{svc_line}", svc_line.len() + 4);
-    let mut body = Vec::with_capacity(svc_pkt.len() + 4 + stdout.len());
-    body.extend_from_slice(svc_pkt.as_bytes());
-    body.extend_from_slice(b"0000"); // flush packet
-    body.extend_from_slice(&stdout);
+    let body = if protocol_v2 {
+        stdout
+    } else {
+        let mut body = Vec::new();
+        pkt_line(&mut body, format!("# service={service}\n").as_bytes());
+        body.extend_from_slice(b"0000");
+        body.extend_from_slice(&stdout);
+        body
+    };
 
     let content_type = format!("application/x-{service}-advertisement");
     Ok(Response::builder()
@@ -1452,6 +1508,7 @@ pub async fn upload_pack(
     )
     .await?;
 
+    let protocol_v2 = requested_git_v2(&headers);
     let body = decode_git_request_body(&headers, body, UPLOAD_PACK_MAX_DECODED_BYTES);
     let permit = acquire_git_permit(&state, "upload_pack")?;
 
@@ -1490,8 +1547,7 @@ pub async fn upload_pack(
     stream_git_read(
         repo,
         permit,
-        "upload-pack",
-        &[],
+        protocol_v2,
         body,
         Vec::new(),
         "application/x-git-upload-pack-result".to_string(),
@@ -2000,26 +2056,21 @@ impl Drop for StreamingGit {
 fn stream_git_read(
     repo: HydratedRepo,
     permit: tokio::sync::OwnedSemaphorePermit,
-    service: &'static str,
-    extra_args: &[&str],
+    protocol_v2: bool,
     body: Body,
     prefix: Vec<u8>,
     content_type: String,
 ) -> Result<Response, Response> {
-    let mut cmd = Command::new("git");
-    cmd.arg(service).arg("--stateless-rpc");
-    for a in extra_args {
-        cmd.arg(a);
-    }
-    cmd.arg(repo.path())
+    let mut cmd = upload_pack_command(protocol_v2);
+    cmd.arg("--stateless-rpc")
+        .arg(repo.path())
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true);
-    harden_git_env(&mut cmd);
 
     let mut child = cmd.spawn().map_err(|e| {
-        error!(error = %e, service = %service, "git subprocess failed to spawn");
+        error!(error = %e, "git upload-pack failed to spawn");
         (StatusCode::INTERNAL_SERVER_ERROR, "git error").into_response()
     })?;
 
@@ -2044,7 +2095,7 @@ fn stream_git_read(
                     // decoded-size cap) surface to git as early EOF; log so
                     // there is a server-side signal, not just an opaque
                     // client-side hangup.
-                    warn!(error = %e, service = %service, "git request body stream failed");
+                    warn!(error = %e, "git upload-pack request body stream failed");
                     break;
                 }
             }
@@ -5046,8 +5097,47 @@ mod track_c_tests {
     }
 
     #[test]
+    fn git_v2_requires_one_exact_header() {
+        let mut headers = axum::http::HeaderMap::new();
+        assert!(!requested_git_v2(&headers));
+        for value in [
+            "version=1",
+            "version=2:agent=client",
+            "version=2, version=2",
+        ] {
+            headers.insert("git-protocol", value.parse().unwrap());
+            assert!(!requested_git_v2(&headers));
+            let command = upload_pack_command(requested_git_v2(&headers));
+            assert!(!command
+                .as_std()
+                .get_envs()
+                .any(|(key, _)| key == "GIT_PROTOCOL"));
+        }
+        headers.insert("git-protocol", "version=2".parse().unwrap());
+        assert!(requested_git_v2(&headers));
+        let command = upload_pack_command(requested_git_v2(&headers));
+        assert!(command.as_std().get_envs().any(|(key, value)| {
+            key == "GIT_PROTOCOL" && value == Some(std::ffi::OsStr::new("version=2"))
+        }));
+        headers.append("git-protocol", "version=2".parse().unwrap());
+        assert!(!requested_git_v2(&headers));
+    }
+
+    #[test]
+    fn v2_advertisement_starts_with_version_and_offers_filtering() {
+        let body = build_upload_pack_advertisement(&branches_only_manifest(), true);
+        let frames = parse_pkt_lines(&body);
+        assert_eq!(frames.first().unwrap(), b"version 2\n");
+        assert!(frames.iter().any(|frame| frame == b"ls-refs=unborn\n"));
+        assert!(frames
+            .iter()
+            .any(|frame| frame == b"fetch=shallow filter\n"));
+        assert!(frames.last().unwrap().is_empty());
+    }
+
+    #[test]
     fn advertisement_framing_matches_git_oracle_shape() {
-        let body = build_upload_pack_advertisement(&branches_only_manifest());
+        let body = build_upload_pack_advertisement(&branches_only_manifest(), false);
         let frames = parse_pkt_lines(&body);
 
         // Layout: [service header, flush, HEAD line, feature, main, flush]
@@ -5090,7 +5180,7 @@ mod track_c_tests {
         let oid256 = "a".repeat(64);
         m.refs.insert("refs/heads/main".to_string(), oid256.clone());
         m.refs.insert("refs/heads/feature".to_string(), oid256);
-        let body = build_upload_pack_advertisement(&m);
+        let body = build_upload_pack_advertisement(&m, false);
         let caps = String::from_utf8_lossy(&body);
         assert!(caps.contains("object-format=sha256"));
     }
