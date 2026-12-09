@@ -91,6 +91,13 @@ fn minimax_environment_to_http() {
             "https://openrouter.ai/api/v1",
             "minimax/minimax-m3.1-flash:free",
         ),
+        (
+            "openrouter",
+            Some("minimax/minimax-m4"),
+            None,
+            "https://openrouter.ai/api/v1",
+            "minimax/minimax-m4",
+        ),
     ];
     for (provider, model, override_model, base, expected) in cases {
         let mut cmd = Command::new(std::env::current_exe().unwrap());

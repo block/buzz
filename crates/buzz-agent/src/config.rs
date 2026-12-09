@@ -430,7 +430,10 @@ const DEFAULT_MINIMAX_MODEL: &str = "MiniMax-M3.1-Flash";
 pub(crate) fn is_always_thinking_minimax(model: &str) -> bool {
     matches!(
         model,
-        "MiniMax-M3.1-Flash" | "MiniMax-M4" | "minimax/minimax-m3.1-flash:free" | "minimax/minimax-m4"
+        "MiniMax-M3.1-Flash"
+            | "MiniMax-M4"
+            | "minimax/minimax-m3.1-flash:free"
+            | "minimax/minimax-m4"
     )
 }
 const DEFAULT_CONTEXT_TOKENS: u64 = 200_000;

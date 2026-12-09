@@ -707,19 +707,20 @@ fn anthropic_body(
     let mut body = json!({ "model": effective_model, "max_tokens": cfg.max_output_tokens,
         "system": system_value, "messages": messages });
     if let Some(e) = effort {
-        let (thinking, output_config) = if matches!(effective_model, "MiniMax-M3.1-Flash" | "MiniMax-M4") {
-            (
-                Some(json!({ "type": "adaptive" })),
-                Some(json!({ "effort": e.openai_effort_str() })),
-            )
-        } else {
-            crate::config::anthropic_thinking_config(
-                provider,
-                effective_model,
-                e,
-                cfg.max_output_tokens,
-            )
-        };
+        let (thinking, output_config) =
+            if matches!(effective_model, "MiniMax-M3.1-Flash" | "MiniMax-M4") {
+                (
+                    Some(json!({ "type": "adaptive" })),
+                    Some(json!({ "effort": e.openai_effort_str() })),
+                )
+            } else {
+                crate::config::anthropic_thinking_config(
+                    provider,
+                    effective_model,
+                    e,
+                    cfg.max_output_tokens,
+                )
+            };
         if let Some(t) = thinking {
             body["thinking"] = t;
         }
