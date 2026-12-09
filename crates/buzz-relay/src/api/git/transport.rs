@@ -329,6 +329,16 @@ impl GitAuth {
                             .into_response(),
                     ));
                 }
+                OwnerLink::GroupBound => {
+                    crate::nip_fi_http::owner_refused(
+                        buzz_auth::DenialClass::AuthorizationDenied,
+                        crate::api::relay_members::AGENT_KEY_GROUP_BOUND,
+                    );
+                    slot.finish(AuthResult::Denied(crate::access::AuthReason::Restricted));
+                    return Err(crate::nip_fi_core::http_denial(
+                        buzz_auth::DenialClass::AuthorizationDenied,
+                    ));
+                }
                 OwnerLink::Unavailable => {
                     if token_owner.is_some() {
                         crate::nip_fi_http::owner_refused(

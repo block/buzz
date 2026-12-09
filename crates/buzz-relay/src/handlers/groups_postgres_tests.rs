@@ -424,6 +424,64 @@ async fn a_bound_key_may_not_found_a_group() {
     );
 }
 
+/// A bound key that presents a NIP-OA `auth` tag is refused as
+/// `agent_key_group_bound` (403), not as an owner-link outage, on HTTP and on
+/// socket AUTH, and keeps no personal owner.
+/// Mutation: drop the `AgentKeyGroupBound` arm in `write_agent_owner` → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_bound_key_with_an_auth_tag_is_refused_as_group_bound() {
+    use crate::api::relay_members::{enforce_relay_membership, MembershipRefusal};
+    let state = state().await;
+    let tenant = community(&state, "groups-bound-auth-tag").await;
+    let owner = Keys::generate();
+    let group = make_group(&state, &tenant, &owner, &[]).await;
+    let agent = bound_agent(&state, &tenant, group, &owner).await;
+    let tag = buzz_sdk::nip_oa::compute_auth_tag(&owner, &agent.public_key(), "").expect("tag");
+    let signed_at = nostr::Timestamp::now().as_secs();
+
+    let refusal = enforce_relay_membership(
+        &state,
+        &tenant,
+        &agent.public_key().to_bytes(),
+        Some(&tag),
+        Some(signed_at),
+        None,
+    )
+    .await
+    .expect_err("a bound key takes no personal owner");
+    let MembershipRefusal::Api(reason, (status, body)) = refusal else {
+        panic!("{refusal:?}");
+    };
+    assert_eq!(reason, crate::access::AuthReason::Restricted);
+    assert_eq!(status, axum::http::StatusCode::FORBIDDEN);
+    assert_eq!(body.0, json!({ "error": "agent_key_group_bound" }));
+
+    let link = crate::api::relay_members::link_agent_owner(
+        &state,
+        &tenant,
+        &agent.public_key(),
+        &owner.public_key(),
+    )
+    .await;
+    let denial = crate::handlers::auth::owner_link_denial(link, false).expect("refused");
+    assert_eq!(denial.reason, "restricted: agent_key_group_bound");
+    assert_eq!(denial.class, buzz_auth::DenialClass::AuthorizationDenied);
+
+    let stored = state
+        .db
+        .get_agent_channel_policy(
+            buzz_db::Scope::Home(tenant.community()),
+            &agent.public_key().to_bytes(),
+        )
+        .await
+        .expect("read owner");
+    assert!(
+        stored.and_then(|(_, owner)| owner).is_none(),
+        "owner recorded"
+    );
+}
+
 /// Anyone in the community reads a group by naming it or with
 /// `#t:["group"]`; ordinary reads and the system-channel opt-in leave it
 /// out.
