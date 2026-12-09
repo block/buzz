@@ -364,7 +364,8 @@ async fn check_channel_fanout_access(
     };
 
     let matches = if buzz_db::git_visibility::KINDS.contains(&(kind as i32)) {
-        let ids: std::collections::HashSet<_> = matches.iter().map(|(id, _)| *id).collect();
+        let ids: std::collections::HashSet<_> =
+            matches.iter().map(|found| found.conn_id()).collect();
         let recipients: Vec<_> = ids
             .into_iter()
             .filter_map(|id| state.conn_manager.git_subscription_reader(id))
@@ -385,7 +386,7 @@ async fn check_channel_fanout_access(
         };
         matches
             .into_iter()
-            .filter(|(id, _)| allowed.contains(id))
+            .filter(|found| allowed.contains(&found.conn_id()))
             .collect()
     } else {
         matches
