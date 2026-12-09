@@ -2863,3 +2863,57 @@ async fn a_thread_keeps_its_own_read_anchor() {
 async fn activity_a_thread_keeps_its_own_read_anchor() {
     a_thread_keeps_its_own_read_anchor().await;
 }
+
+/// A move to the very position "mark unread from here" set, but with a
+/// message, hides the unread-from message: the position alone does not prove
+/// it current.
+async fn an_anchored_position_hides_the_unread_from_message() {
+    let f = fixture().await;
+    f.list().await;
+    let first = f.post(&f.other, "first", 10).await;
+    let second = f.post(&f.other, "second", 20).await;
+    assert_eq!(f.mark_through(None, &second).await, IntentOutcome::Applied);
+    f.mark_unread_from(None, &second).await;
+    let rewound = f.received(&second).await - chrono::Duration::microseconds(1);
+    older_relay_moves(&f, rewound, Some(&first)).await;
+    assert_eq!(
+        anchor(&f.conversation().await),
+        (hex(&first), rewound.timestamp(), None)
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_an_anchored_position_hides_the_unread_from_message() {
+    an_anchored_position_hides_the_unread_from_message().await;
+}
+
+/// "Mark unread from here" at a message from before the account started
+/// leaves the position below the floor: the row names no unread-from message.
+async fn unread_from_below_the_floor_names_nothing() {
+    let f = fixture().await;
+    f.list().await;
+    let first = f.post(&f.other, "first", 10).await;
+    let second = f.post(&f.other, "second", 20).await;
+    assert_eq!(f.mark_through(None, &second).await, IntentOutcome::Applied);
+    sqlx::query(
+        "UPDATE personal_read_accounts SET started_at = now() + interval '1 hour' \
+         WHERE community_id = $1 AND actor = $2",
+    )
+    .bind(f.community.as_uuid())
+    .bind(f.me.public_key().to_bytes().as_slice())
+    .execute(&f.pool)
+    .await
+    .expect("start later");
+    f.mark_unread_from(None, &first).await;
+    assert_eq!(
+        anchor(&f.conversation().await),
+        (None, f.start_second().await, None)
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_unread_from_below_the_floor_names_nothing() {
+    unread_from_below_the_floor_names_nothing().await;
+}
