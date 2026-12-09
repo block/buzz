@@ -726,15 +726,26 @@ async fn concurrent_announcements_cannot_disagree_with_the_first_pin() {
     use buzz_db::replaceable::ParameterizedReplacePrecondition;
     use std::time::Duration;
 
-    let (state, tenant, keys, subject, first_channel) =
-        fixture_with_channel_on(state().await).await;
-    let repo: RepoCoordinate = subject.repo.parse().unwrap();
-    assert_eq!(
-        pin(&state, &tenant, &repo).await,
-        None,
-        "legacy unpinned row"
-    );
+    let state = state().await;
+    let tenant = community(&state, "concurrent-announcements").await;
+    let keys = Keys::generate();
+    let first_channel = create_channel(&state, &tenant, &keys, &[]).await;
     let second_channel = create_channel(&state, &tenant, &keys, &[]).await;
+    let repo = RepoCoordinate {
+        owner: keys.public_key().to_hex(),
+        name: "concurrent-announcements".into(),
+    };
+    // Reserve the name without a stored announcement so either tag could
+    // supply the first binding when its writer reaches the repository row.
+    buzz_db::git_repo::reserve_repo_name(
+        state.db.pool(),
+        tenant.community(),
+        &repo.name,
+        &repo.owner,
+    )
+    .await
+    .unwrap();
+    assert_eq!(pin(&state, &tenant, &repo).await, None);
     let now = nostr::Timestamp::now().as_secs();
     let first = announce(&keys, &repo.name, Some(&first_channel.to_string()), now + 5);
     let second = announce(
