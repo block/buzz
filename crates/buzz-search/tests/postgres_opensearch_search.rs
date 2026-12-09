@@ -218,6 +218,31 @@ async fn admitted_messages_become_searchable() {
         find(&service, community, "syncword").await,
         vec![*kept.id.as_bytes()]
     );
+    // The engine reported is the one that answered: the index, unless the
+    // search must stay on Postgres, as one naming no kinds does.
+    for (kinds, engine) in [
+        (Some(search_outbox::SEARCHABLE_KINDS.to_vec()), "opensearch"),
+        (None, "postgres"),
+    ] {
+        let (answered, result) = service
+            .search_with_engine(&SearchQuery {
+                community,
+                q: "syncword".into(),
+                channel_scope: ChannelScope::Any,
+                kinds,
+                authors: None,
+                since: None,
+                until: None,
+                page: 1,
+                per_page: 10,
+                mode: SearchMode::FullText,
+                sort: SearchSort::Newest,
+                from: None,
+            })
+            .await;
+        assert_eq!(answered, engine);
+        assert_eq!(result.expect("search").hits.len(), 1, "{engine}");
+    }
 
     let client = OpenSearch::new(Transport::single_node(&opensearch_url()).expect("transport"));
     let document: serde_json::Value = client

@@ -85,6 +85,8 @@ pub mod push_runtime;
 pub mod readiness;
 /// Axum router construction.
 pub mod router;
+/// One log line per message search.
+pub(crate) mod search_log;
 /// Lets concurrent identical author lookups on `/query` share one read.
 mod shared_lookups;
 /// Per-key gates that let concurrent cache misses share one database read.
