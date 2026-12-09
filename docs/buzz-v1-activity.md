@@ -558,9 +558,9 @@ These are accepted. Each is rare, and the counters above watch the first two.
 - 64 KiB write body; 1 MiB response. DB statement and lock deadlines and an
   eight-second request deadline bound the work.
 
-Apply migrations through 20261209170110 (or the equivalent desired schema).
-That also applies search's 0125 and 0126, described in [the search deployment
-guide](opensearch-search-deployment.md). 0123 adds two nullable columns,
+Apply every migration this build ships (or the equivalent desired schema),
+including 20261209170110. They include search's 0125 and 0126, described in
+[the search deployment guide](opensearch-search-deployment.md). 0123 adds two nullable columns,
 `event_mentions.read_at` and `personal_read_accounts.carry_closed_at`, with no
 default and no index. 0118 creates `channel_heads` and `thread_heads` empty,
 adds nullable or defaulted columns to the three existing tables and makes
