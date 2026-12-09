@@ -71,6 +71,28 @@ guard at entry — that's enforced by code review, not by the harness.
   wrong, both pass. Spec correctness is the proof obligation of
   `docs/spec/MultiTenantRelay.tla`, machine-checked by TLC.
 
+## Git read seam (`git_read.rs`)
+
+The read checker sees what the trace carries, and no more:
+
+- **Receipts match by count.** A served read and a receipt pair up by
+  `(repo, actor, manifest)`, not by request. If one read goes unrecorded
+  while another identical read is recorded twice, the counts balance and
+  replay passes.
+- **The checker trusts the `read` step.** The emitter reports `served`
+  from the decision the handler acted on. A handler that streams objects
+  after emitting `refused` is not caught here. The live laps catch it, by
+  checking what the client received.
+- **Delivery is out of scope.** A receipt proves an authorized read
+  attempt, not that bytes reached the client (`reads.rs`). The trace does
+  not see which objects upload-pack sent. Whether a filter was honoured,
+  or whether an unreachable object id was served, is for the laps and Git's
+  own config to show.
+- **Governance is read once.** The harness emits `governed` from storage
+  before the reads it judges. Governance only grows, so a repository that
+  becomes governed during a run can make early reads look unrecorded. That
+  is a false failure, never a false pass.
+
 ## What turning the harness off means
 
 `Tracer = NoopTracer` (the production default) makes every emit and

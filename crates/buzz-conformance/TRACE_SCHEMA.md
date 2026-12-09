@@ -144,6 +144,40 @@ normalized away the violation. The checker assumes you *did not*.
 | `crates/buzz-conformance/src/transitions.rs` | spec `Next` re-implementation |
 | `crates/buzz-conformance/src/checker.rs` | replay engine: `IllegalTransition` / `StateMismatch` / `NonInterference` / `CoverageBreach` |
 
+## Git read seam (`git_read.rs`)
+
+Schema version: **1** (`READ_SCHEMA_VERSION`). Grounded in
+`ReadsAreGovernedAndRecorded` (`docs/spec/GitGovernance.tla`): a governed
+repository is shown only to a reader the door has recorded. The rule holds
+per HTTP request, so a partial clone's deferred blob fetches owe records
+of their own.
+
+Each fact comes from one place, so neither side can vouch for the other:
+
+| Step | Source | Fields |
+|------|--------|--------|
+| `read` | relay, one per request at a Git read door, from the decision it acted on | `repo`, `actor`, `door` (`info_refs` / `upload_pack`), `filter` (or `null`), `outcome` (`served` / `refused`), `manifest` (or `null` when refused) |
+| `governed` | harness, read from storage | `repo` |
+| `receipt` | harness, one per committed `git_read` audit row of the fetch door | `repo`, `actor`, `manifest` |
+| `impl_bug` | `ReadGuard::drop`, when a door recorded nothing | `seam` |
+
+`filter` and `manifest` are required on the wire: an emitter that leaves
+them out must not read as an unfiltered or empty read.
+
+`check_read_trace` fails a trace when:
+
+- **Coverage breach.** A read served after `governed` has no receipt, a door
+  exited silently (`impl_bug`), the trace is empty, or a required kind is
+  missing.
+- **Illegal transition.** A receipt is owed to no served read (a refused or
+  ungoverned read was recorded), a served read names no manifest, or a
+  refused one names a manifest.
+- **State mismatch.** A receipt records a manifest the reader was not shown.
+
+Receipts match reads by `(repo, actor, manifest)` counts, not by a request
+id. The audit row carries no request id, and adding one would change
+production storage for the trace's sake.
+
 ## Failure modes — what makes the gate bite
 
 `check_trace` returns `Err(CheckError)` on any of:
