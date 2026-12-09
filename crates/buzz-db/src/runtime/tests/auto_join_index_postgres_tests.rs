@@ -8,6 +8,9 @@ use super::*;
 /// The last migration before 20261209192103.
 const BEFORE_INDEX: i64 = 20261209182216;
 
+/// The migration that adds the index.
+const INDEX_MIGRATION: i64 = 20261209192103;
+
 const PREBUILD: &str = "CREATE INDEX CONCURRENTLY idx_channels_auto_join \
      ON public.channels (community_id) \
      WHERE auto_join AND NOT admin_adds AND channel_type = 'stream' \
@@ -41,7 +44,7 @@ async fn auto_join_index_migration_accepts_a_prebuild_without_waiting_for_writer
         .execute(&mut *writer)
         .await
         .unwrap();
-    migration::run_migrations_through(&pool, BEFORE_INDEX + 1)
+    migration::run_migrations_through(&pool, INDEX_MIGRATION)
         .await
         .expect("accept the prebuild without waiting for channel writers");
     writer.rollback().await.unwrap();
@@ -68,7 +71,7 @@ async fn auto_join_index_migration_rejects_a_different_prebuild() {
     .await
     .expect("prebuild a different idx_channels_auto_join");
 
-    let error = migration::run_migrations_through(&pool, BEFORE_INDEX + 1)
+    let error = migration::run_migrations_through(&pool, INDEX_MIGRATION)
         .await
         .expect_err("a different definition is refused");
     assert!(
