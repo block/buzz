@@ -1,7 +1,7 @@
 //! Public intake: `POST /v1/webhooks/{integration_id}`.
 //!
 //! ```text
-//! provider ──POST──▶ host == integration.community_host? ──▶ enabled? ──▶ adapter.verify
+//! provider ──POST──▶ host == delivery host? ──▶ enabled? ──▶ adapter.verify
 //!                                                                        (opened secrets)
 //!                                                                              │
 //!                     202 queued / 200 duplicate ◀── insert_delivery ◀── rate limit
@@ -107,7 +107,7 @@ async fn receive(
             )
         }
     };
-    if request_host(&headers).as_deref() != Some(integration.community_host.as_str()) {
+    if request_host(&headers).as_deref() != Some(state.delivery_host(&integration.community_host)) {
         return reply(IntakeOutcome::NotFound, StatusCode::NOT_FOUND, "not_found");
     }
     if integration.disabled_at.is_some() {
@@ -288,6 +288,7 @@ mod tests {
             now: Utc::now,
             draining: tokio_util::sync::CancellationToken::new(),
             public_scheme: crate::config::RelayScheme::Https,
+            public_host: None,
         };
         let public = crate::http::router(state);
         Fixture { public, store, id }

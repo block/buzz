@@ -40,6 +40,8 @@ pub struct Config {
     pub management_origins: HashMap<String, String>,
     /// Scheme of the URL providers deliver to, reported as `delivery_url`.
     pub public_scheme: RelayScheme,
+    /// Optional hostname for every integration's public delivery URL.
+    pub public_host: Option<String>,
     pub max_body_bytes: usize,
     /// Accepted skew between a provider's signed timestamp and gateway time.
     pub timestamp_tolerance_seconds: i64,
@@ -149,6 +151,11 @@ impl Config {
             (_, None) => relay_scheme,
         };
         let public_scheme = scheme(env, "BUZZ_WEBHOOK_PUBLIC_SCHEME")?;
+        let public_host = match env.get("BUZZ_WEBHOOK_PUBLIC_HOST") {
+            Some(host) if valid_community_host(host) => Some(host.clone()),
+            Some(_) => return Err(ConfigError::Invalid("BUZZ_WEBHOOK_PUBLIC_HOST")),
+            None => None,
+        };
         let management_origins: HashMap<String, String> = env
             .get("BUZZ_WEBHOOK_MANAGEMENT_ORIGINS")
             .map(|value| serde_json::from_str(value))
@@ -176,6 +183,7 @@ impl Config {
             secret_keyring,
             relay_scheme,
             public_scheme,
+            public_host,
             max_body_bytes: bounded_positive(env, "BUZZ_WEBHOOK_MAX_BODY_BYTES", 1 << 20, 16 << 20)?
                 as usize,
             timestamp_tolerance_seconds: bounded_positive(
@@ -314,6 +322,7 @@ mod tests {
         assert_eq!(c.private_addr.to_string(), "0.0.0.0:8081");
         assert_eq!(c.relay_scheme, RelayScheme::Https);
         assert_eq!(c.public_scheme, RelayScheme::Https);
+        assert_eq!(c.public_host, None);
         assert_eq!(c.max_body_bytes, 1 << 20);
         assert_eq!(c.timestamp_tolerance_seconds, 300);
         assert_eq!(c.forward_concurrency, 16);
@@ -330,6 +339,19 @@ mod tests {
         assert_eq!(
             Config::from_map(&env).unwrap().private_addr.to_string(),
             "127.0.0.1:9091"
+        );
+    }
+
+    #[test]
+    fn public_host_can_be_overridden() {
+        let mut env = base();
+        env.insert(
+            "BUZZ_WEBHOOK_PUBLIC_HOST".into(),
+            "hooks.example.org".into(),
+        );
+        assert_eq!(
+            Config::from_map(&env).unwrap().public_host.as_deref(),
+            Some("hooks.example.org")
         );
     }
 
@@ -357,6 +379,7 @@ mod tests {
             ("BUZZ_WEBHOOK_SIGNING_KEY", "zz"),
             ("BUZZ_WEBHOOK_SECRET_KEYRING", "k1:short"),
             ("BUZZ_WEBHOOK_RELAY_SCHEME", "ftp"),
+            ("BUZZ_WEBHOOK_PUBLIC_HOST", "https://hooks.example.org"),
             ("BUZZ_WEBHOOK_MAX_BODY_BYTES", "0"),
             ("BUZZ_WEBHOOK_RETENTION_DAYS", "9999"),
             ("BUZZ_WEBHOOK_FORWARD_CONCURRENCY", "-1"),

@@ -37,6 +37,12 @@ agent's latest kind-0 profile from the mapped relay. With a remote signer it aut
 as the source agent over WebSocket. With a local key it uses the HTTP `/query` endpoint. Apply the gateway
 migrations before enabling the route.
 
+If providers send to a shared hostname, set `BUZZ_WEBHOOK_PUBLIC_HOST` to that
+hostname, such as `hooks.example.org`, and route webhook POSTs there to the
+gateway. Intake requires that Host, and the owner API advertises it in
+`delivery_url` with `BUZZ_WEBHOOK_PUBLIC_SCHEME` (HTTPS by default). When the
+setting is absent, intake and delivery URLs use the integration's community host.
+
 The client provisions the source-agent directly with its hosted key service. It waits
 for relay acceptance of the signed kind-0 profile carrying
 `["t","buzz:integration-source"]`, then sets the delivery mode in the create request. The gateway ignores any delivery mode tag on older profiles.
