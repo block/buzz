@@ -12,6 +12,8 @@ use std::time::Duration;
 use sqlx::PgPool;
 use tokio::sync::oneshot;
 
+use buzz_core::CommunityId;
+
 use super::*;
 use crate::DbConfig;
 
@@ -30,6 +32,14 @@ struct Faults {
     stall: Option<Duration>,
     /// Hold the next batch after mutating until released.
     gate: Option<Gate>,
+    /// Fail bound capture with this error.
+    capture_fail: Option<StepError>,
+    /// Fail validation with this error.
+    validate_fail: Option<StepError>,
+    /// Sleep this long inside validation.
+    validate_stall: Option<Duration>,
+    /// Hold the next validation until released.
+    validate_gate: Option<Gate>,
 }
 
 struct Items {
@@ -53,14 +63,30 @@ impl Items {
 
     /// Hold the next batch after it mutates. Returns (entered, release).
     fn hold_next_batch(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
-        let (entered_tx, entered_rx) = oneshot::channel();
-        let (release_tx, release_rx) = oneshot::channel();
-        self.faults().gate = Some(Gate {
+        let (gate, entered, release) = gate();
+        self.faults().gate = Some(gate);
+        (entered, release)
+    }
+
+    /// Hold the next validation. Returns (entered, release).
+    fn hold_next_validation(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (gate, entered, release) = gate();
+        self.faults().validate_gate = Some(gate);
+        (entered, release)
+    }
+}
+
+fn gate() -> (Gate, oneshot::Receiver<()>, oneshot::Sender<()>) {
+    let (entered_tx, entered_rx) = oneshot::channel();
+    let (release_tx, release_rx) = oneshot::channel();
+    (
+        Gate {
             entered: entered_tx,
             release: release_rx,
-        });
-        (entered_rx, release_tx)
-    }
+        },
+        entered_rx,
+        release_tx,
+    )
 }
 
 impl Backfill for Items {
@@ -83,6 +109,9 @@ impl Backfill for Items {
         tx: &'a mut BackfillTx,
     ) -> BoxFuture<'a, StepResult<Option<i64>>> {
         Box::pin(async move {
+            if let Some(error) = self.faults().capture_fail.clone() {
+                return Err(error);
+            }
             Ok(sqlx::query_scalar("SELECT max(id) FROM backfill_items")
                 .fetch_one(tx.conn())
                 .await?)
@@ -139,6 +168,24 @@ impl Backfill for Items {
         bound: Option<&'a i64>,
     ) -> BoxFuture<'a, StepResult<Validation>> {
         Box::pin(async move {
+            let (fail, stall, gate) = {
+                let mut faults = self.faults();
+                (
+                    faults.validate_fail.clone(),
+                    faults.validate_stall,
+                    faults.validate_gate.take(),
+                )
+            };
+            if let Some(gate) = gate {
+                let _ = gate.entered.send(());
+                let _ = gate.release.await;
+            }
+            if let Some(stall) = stall {
+                tokio::time::sleep(stall).await;
+            }
+            if let Some(error) = fail {
+                return Err(error);
+            }
             let Some(bound) = bound else {
                 return Ok(Validation::Holds);
             };
@@ -500,7 +547,7 @@ async fn pause_and_takeover_reject_an_in_flight_batch_at_commit() {
             .await
             .expect("resume after the previous pause");
         let claim = store
-            .claim(&[id.clone()], "w1", limits().lease)
+            .claim(std::slice::from_ref(&id), "w1", limits().lease)
             .await
             .expect("claim")
             .expect("claimable");
@@ -522,7 +569,7 @@ async fn pause_and_takeover_reject_an_in_flight_batch_at_commit() {
         } else {
             expire_claim(&pool, &id).await;
             let takeover = store
-                .claim(&[id.clone()], "w2", limits().lease)
+                .claim(std::slice::from_ref(&id), "w2", limits().lease)
                 .await
                 .expect("claim")
                 .expect("takeover");
@@ -579,7 +626,7 @@ async fn only_successful_validation_completes_and_completion_is_final() {
         matches!(store.retry(&id).await.expect("retry"), Control::Applied(r) if r.state == BackfillState::Validating)
     );
     let claim = store
-        .claim(&[id.clone()], "w1", limits().lease)
+        .claim(std::slice::from_ref(&id), "w1", limits().lease)
         .await
         .expect("claim")
         .expect("claimable");
@@ -598,7 +645,7 @@ async fn only_successful_validation_completes_and_completion_is_final() {
         .expect("repair");
     store.retry(&id).await.expect("retry");
     let claim = store
-        .claim(&[id.clone()], "w1", limits().lease)
+        .claim(std::slice::from_ref(&id), "w1", limits().lease)
         .await
         .expect("claim")
         .expect("claimable");
@@ -623,7 +670,7 @@ async fn only_successful_validation_completes_and_completion_is_final() {
         );
     }
     assert!(store
-        .claim(&[id.clone()], "w1", limits().lease)
+        .claim(std::slice::from_ref(&id), "w1", limits().lease)
         .await
         .expect("claim")
         .is_none());
@@ -680,7 +727,7 @@ async fn persistent_errors_fail_after_bounded_attempts_and_retry_keeps_progress(
     definition.faults().fail = Some(StepError::retryable("injected"));
     let mut dispositions = Vec::new();
     while let Some(claim) = store
-        .claim(&[id.clone()], "w1", limits().lease)
+        .claim(std::slice::from_ref(&id), "w1", limits().lease)
         .await
         .expect("claim")
     {
@@ -808,4 +855,247 @@ async fn controls_converge_and_report_conflicts() {
         2,
         "unregistered required ids count as incomplete"
     );
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_crossed_definition_is_refused_without_touching_the_row() {
+    let (store, pool) = setup(5).await;
+    let definition = Items::new("test.items", 10);
+    let other = Items::new("test.other", 10);
+    let claim = started(&store, &definition, "w1").await;
+    let before = row(&store, &definition).await;
+    assert!(matches!(
+        store.run_batch(&other, &claim, &limits()).await,
+        Err(DbError::InvalidData(_))
+    ));
+    assert!(matches!(
+        store.validate_and_complete(&other, &claim, &limits()).await,
+        Err(DbError::InvalidData(_))
+    ));
+    let after = row(&store, &definition).await;
+    assert_eq!(
+        (after.state, after.checkpoint, after.attempts, after.generation),
+        (before.state, before.checkpoint, before.attempts, before.generation)
+    );
+    assert_eq!(fixed(&pool).await, 0);
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_commit_past_the_batch_time_bound_still_counts() {
+    let (store, pool) = setup(25).await;
+    let limits = ExecutionLimits {
+        batch_timeout: Duration::from_millis(300),
+        ..limits()
+    };
+    let definition = Items::new("test.items", 10);
+    let claim = started(&store, &definition, "w1").await;
+    let store = store.with_commit_delay(Duration::from_millis(600));
+    assert_eq!(
+        store
+            .run_batch(&definition, &claim, &limits)
+            .await
+            .expect("batch"),
+        BatchOutcome::Advanced { items: 10 }
+    );
+    let after = row(&store, &definition).await;
+    assert_eq!(after.attempts, 0, "a slow COMMIT is not a failure");
+    assert_eq!(after.last_error, None);
+    assert_eq!(after.checkpoint, Some(serde_json::json!(10)));
+    assert_eq!(fixed(&pool).await, 10);
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn community_admission_admits_active_retries_fenced_and_skips_gone() {
+    let (_store, pool) = setup(0).await;
+    let community = |state: &'static str, deleted: bool| {
+        let pool = pool.clone();
+        async move {
+            let id = uuid::Uuid::new_v4();
+            sqlx::query(
+                "INSERT INTO communities (id, host, deletion_state, deleted_at) \
+                 VALUES ($1, $2, $3, CASE WHEN $4 THEN now() END)",
+            )
+            .bind(id)
+            .bind(format!("backfill-{id}.example"))
+            .bind(state)
+            .bind(deleted)
+            .execute(&pool)
+            .await
+            .expect("seed community");
+            CommunityId::from_uuid(id)
+        }
+    };
+    let active = community("active", false).await;
+    let fenced = community("fenced", false).await;
+    let deleted = community("tombstone", true).await;
+    let missing = CommunityId::from_uuid(uuid::Uuid::new_v4());
+
+    let mut tx = BackfillTx {
+        tx: pool.begin().await.expect("begin"),
+    };
+    assert!(tx.admit_community(active).await.expect("active"));
+    let error = tx.admit_community(fenced).await.expect_err("fenced");
+    assert_eq!(error.kind, StepErrorKind::Retryable, "{error:?}");
+    assert!(!tx.admit_community(deleted).await.expect("deleted"));
+    assert!(!tx.admit_community(missing).await.expect("missing"));
+    drop(tx);
+
+    let mut tx = BackfillTx {
+        tx: pool.begin().await.expect("begin"),
+    };
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        .execute(&mut *tx.tx)
+        .await
+        .expect("isolation");
+    let error = tx
+        .admit_community(active)
+        .await
+        .expect_err("wrong isolation");
+    assert_eq!(error.kind, StepErrorKind::Blocked, "{error:?}");
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_failed_start_stays_pending_with_its_diagnostic() {
+    let (store, _pool) = setup(5).await;
+    let definition = Items::new("test.items", 10);
+    let id = Backfill::id(&definition).clone();
+    store.register(&id, "test").await.expect("register");
+    definition.faults().capture_fail = Some(StepError::retryable("capture\0failed"));
+    assert!(store.start(&definition, &limits()).await.is_err());
+    let pending = row(&store, &definition).await;
+    assert_eq!(pending.state, BackfillState::Pending);
+    assert_eq!(pending.upper_bound, None);
+    assert_eq!(
+        pending.last_error.as_deref(),
+        Some("capture\u{FFFD}failed"),
+        "the diagnostic is kept, with NUL replaced so Postgres accepts it"
+    );
+
+    definition.faults().capture_fail = None;
+    let started = store.start(&definition, &limits()).await.expect("start");
+    assert!(
+        matches!(&started, Control::Applied(r) if r.state == BackfillState::Running && r.last_error.is_none()),
+        "{started:?}"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn exhausted_work_stays_in_validation_across_pause_and_retry() {
+    let (store, pool) = setup(25).await;
+    let definition = Items::new("test.items", 10);
+    let id = Backfill::id(&definition).clone();
+    let claim = started(&store, &definition, "w1").await;
+    // Every source row through the bound disappears before the first batch.
+    sqlx::query("DELETE FROM backfill_items")
+        .execute(&pool)
+        .await
+        .expect("delete source rows");
+    assert_eq!(
+        store
+            .run_batch(&definition, &claim, &limits())
+            .await
+            .expect("batch"),
+        BatchOutcome::ReachedBound { items: 0 }
+    );
+    let exhausted = row(&store, &definition).await;
+    assert_eq!(exhausted.state, BackfillState::Validating);
+    assert_eq!(exhausted.checkpoint, exhausted.upper_bound);
+
+    store.pause(&id).await.expect("pause");
+    assert!(
+        matches!(store.resume(&id).await.expect("resume"), Control::Applied(r) if r.state == BackfillState::Validating)
+    );
+
+    definition.faults().validate_fail = Some(StepError::blocked("injected"));
+    let claim = store
+        .claim(std::slice::from_ref(&id), "w1", limits().lease)
+        .await
+        .expect("claim")
+        .expect("claimable");
+    assert_eq!(
+        store
+            .validate_and_complete(&definition, &claim, &limits())
+            .await
+            .expect("validate"),
+        ValidationOutcome::Failed(Disposition::Blocked)
+    );
+    assert!(
+        matches!(store.retry(&id).await.expect("retry"), Control::Applied(r) if r.state == BackfillState::Validating)
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn validation_on_a_one_connection_pool_outlives_the_lease() {
+    let (_store, _pool) = setup(5).await;
+    let database_url = std::env::var("BUZZ_TEST_DATABASE_URL").expect("database url");
+    let db = Db::new(&DbConfig {
+        database_url,
+        max_connections: 1,
+        min_connections: 0,
+        acquire_timeout_secs: 1,
+        ..DbConfig::default()
+    })
+    .await
+    .expect("connect");
+    let store = db.backfill_store();
+    let limits = ExecutionLimits {
+        lease: Duration::from_millis(900),
+        ..limits()
+    };
+    let definition = Items::new("test.items", 10);
+    let id = Backfill::id(&definition).clone();
+    store.register(&id, "test").await.expect("register");
+    store.start(&definition, &limits).await.expect("start");
+    let claim = store
+        .claim(std::slice::from_ref(&id), "w1", limits.lease)
+        .await
+        .expect("claim")
+        .expect("claimable");
+    store
+        .run_batch(&definition, &claim, &limits)
+        .await
+        .expect("batch");
+    // Validation holds the only connection for longer than the lease.
+    definition.faults().validate_stall = Some(Duration::from_millis(1500));
+    assert_eq!(
+        store
+            .validate_and_complete(&definition, &claim, &limits)
+            .await
+            .expect("validate"),
+        ValidationOutcome::Completed
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_pause_during_validation_wins() {
+    let (store, _pool) = setup(5).await;
+    let definition = Items::new("test.items", 10);
+    let id = Backfill::id(&definition).clone();
+    let claim = started(&store, &definition, "w1").await;
+    store
+        .run_batch(&definition, &claim, &limits())
+        .await
+        .expect("batch");
+    let (entered, release) = definition.hold_next_validation();
+    let validation = store.validate_and_complete(&definition, &claim, &limits());
+    let interrupt = async {
+        entered.await.expect("validation is waiting");
+        assert!(matches!(
+            store.pause(&id).await.expect("pause"),
+            Control::Applied(_)
+        ));
+        release.send(()).expect("release validation");
+    };
+    let (outcome, ()) = tokio::join!(validation, interrupt);
+    assert_eq!(outcome.expect("validate"), ValidationOutcome::Stale);
+    let paused = row(&store, &definition).await;
+    assert_eq!(paused.state, BackfillState::Paused);
+    assert_eq!(paused.validation_outcome, None);
 }

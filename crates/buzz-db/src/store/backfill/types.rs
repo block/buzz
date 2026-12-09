@@ -286,7 +286,14 @@ impl From<sqlx::Error> for StepError {
 }
 
 /// Truncate `text` to [`MAX_DIAGNOSTIC_CHARS`] characters.
-pub(crate) fn bounded(mut text: String) -> String {
+pub(crate) fn bounded(text: String) -> String {
+    // PostgreSQL text cannot hold NUL, and a diagnostic it rejects would
+    // leave the failure unrecorded.
+    let mut text = if text.contains('\0') {
+        text.replace('\0', "\u{FFFD}")
+    } else {
+        text
+    };
     if let Some((index, _)) = text.char_indices().nth(MAX_DIAGNOSTIC_CHARS) {
         text.truncate(index);
     }
@@ -323,7 +330,7 @@ pub struct ExecutionLimits {
     pub batch_timeout: Duration,
     /// Longest wait for any one lock inside a batch.
     pub lock_timeout: Duration,
-    /// Longest validation run. The claim is renewed while it runs.
+    /// Longest validation run. The claim is extended to cover it first.
     pub validation_timeout: Duration,
     /// Backoff and attempt limit for retryable failures.
     pub retry: RetryPolicy,

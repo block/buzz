@@ -4,15 +4,19 @@
 //! This implements the persistence half of `docs/data-backfills.md`. One row
 //! in `backfills` per stable ID holds the lifecycle, the captured bound, the
 //! checkpoint, the claim and its generation, retry state and the latest
-//! validation result. The `buzz-backfill` crate drives these operations; this
-//! module owns every statement, so the SQLx boundary stays in `buzz-db`.
+//! validation result. The relay (`buzz-relay/src/backfill.rs`) drives these
+//! operations; this module owns every statement, so the SQLx boundary stays
+//! in `buzz-db`.
 //!
 //! Fencing: claiming a row and every operator transition advance its
 //! generation. Every write that can advance execution checks, in the same
 //! statement that makes it, that the lifecycle allows it, that the generation
 //! is the caller's and, for workers, that the caller still holds an unexpired
 //! claim by `clock_timestamp()`. A batch's mutations and its checkpoint commit
-//! in one transaction, so a stale worker's batch rolls back whole.
+//! in one transaction, so a stale worker's batch rolls back whole. Writes
+//! serialize on the row lock, and every takeover or operator transition
+//! changes the row, so a write that waited on that lock re-checks the new
+//! generation and is rejected.
 
 mod definition;
 mod types;
@@ -81,6 +85,8 @@ impl Db {
     pub fn backfill_store(&self) -> BackfillStore {
         BackfillStore {
             pool: self.pool.clone(),
+            #[cfg(test)]
+            commit_delay: None,
         }
     }
 }
@@ -89,6 +95,15 @@ impl Db {
 #[derive(Clone, Debug)]
 pub struct BackfillStore {
     pool: PgPool,
+    /// Test-only pause between a batch's fenced write and its commit.
+    #[cfg(test)]
+    commit_delay: Option<Duration>,
+}
+
+/// A batch that either finished without writing, or is ready to commit.
+enum Prepared {
+    Done(BatchOutcome),
+    Commit(BackfillTx, BatchOutcome),
 }
 
 fn seconds(duration: Duration) -> f64 {
@@ -166,6 +181,13 @@ fn next_state<P: Ord>(last: Option<&P>, bound: &P) -> BackfillState {
 }
 
 impl BackfillStore {
+    /// Pause `delay` between each batch's fenced write and its commit.
+    #[cfg(test)]
+    pub(crate) fn with_commit_delay(mut self, delay: Duration) -> Self {
+        self.commit_delay = Some(delay);
+        self
+    }
+
     /// Register `id`, or refresh its description. Idempotent: repeated, late
     /// or out-of-order registration converges on one row and never changes
     /// lifecycle, bound, checkpoint or claim.
@@ -253,22 +275,25 @@ impl BackfillStore {
         if current.state != BackfillState::Pending {
             return Ok(Control::Unchanged(current));
         }
-        let bound = match definition.capture_bound(&mut tx).await {
+        let bound = match definition
+            .capture_bound(&mut tx)
+            .await
+            .and_then(|bound| bound.as_ref().map(encode).transpose())
+        {
             Ok(bound) => bound,
-            Err(error) => return Err(step_error_to_db(error)),
+            Err(error) => {
+                drop(tx);
+                self.note_start_failure(definition.id(), &error).await?;
+                return Err(step_error_to_db(error));
+            }
         };
-        let bound = bound
-            .as_ref()
-            .map(encode)
-            .transpose()
-            .map_err(step_error_to_db)?;
         let state = if bound.is_some() {
             BackfillState::Running
         } else {
             BackfillState::Validating
         };
         let row = sqlx::query(concat!(
-            "UPDATE backfills SET state = $2, upper_bound = $3, \
+            "UPDATE backfills SET state = $2, upper_bound = $3, last_error = NULL, \
                  started_at = clock_timestamp(), generation = generation + 1, \
                  updated_at = clock_timestamp() \
              WHERE id = $1 AND state = 'pending' RETURNING ",
@@ -282,6 +307,20 @@ impl BackfillStore {
         let started = record(&row)?;
         tx.tx.commit().await?;
         Ok(Control::Applied(started))
+    }
+
+    /// Keep a failed `start`'s diagnostic on the still-`pending` row, so an
+    /// operator can see why it has not started.
+    async fn note_start_failure(&self, id: &BackfillId, error: &StepError) -> Result<()> {
+        sqlx::query(
+            "UPDATE backfills SET last_error = $2, updated_at = clock_timestamp() \
+             WHERE id = $1 AND state = 'pending'",
+        )
+        .bind(id.as_str())
+        .bind(bounded(error.diagnostic.clone()))
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 
     /// `pause`: from `running` or `validating`, enter `paused`, advance the
@@ -437,19 +476,28 @@ impl BackfillStore {
     /// definition error, a timeout, an out-of-range checkpoint or a failed
     /// fence rolls everything back. Errors are then durably recorded with
     /// [`BackfillStore::record_failure`].
+    ///
+    /// The time bound covers the work, not the `COMMIT`. A failed `COMMIT`
+    /// may still have committed, so it returns an error without recording a
+    /// failure; the next batch resumes from whatever checkpoint committed.
     pub async fn run_batch<B: Backfill>(
         &self,
         definition: &B,
         claim: &Claim,
         limits: &ExecutionLimits,
     ) -> Result<BatchOutcome> {
+        check_definition(definition.id(), claim)?;
         let attempt = tokio::time::timeout(
             limits.batch_timeout,
             self.batch_transaction(definition, claim, limits),
         )
         .await;
         let error = match attempt {
-            Ok(Ok(outcome)) => return Ok(outcome),
+            Ok(Ok(Prepared::Done(outcome))) => return Ok(outcome),
+            Ok(Ok(Prepared::Commit(tx, outcome))) => {
+                self.commit_batch(tx).await?;
+                return Ok(outcome);
+            }
             Ok(Err(error)) => error,
             Err(_) => StepError::retryable("batch exceeded its time bound"),
         };
@@ -459,23 +507,32 @@ impl BackfillStore {
         Ok(BatchOutcome::Failed(disposition))
     }
 
+    async fn commit_batch(&self, tx: BackfillTx) -> Result<()> {
+        #[cfg(test)]
+        if let Some(delay) = self.commit_delay {
+            tokio::time::sleep(delay).await;
+        }
+        tx.tx.commit().await?;
+        Ok(())
+    }
+
     async fn batch_transaction<B: Backfill>(
         &self,
         definition: &B,
         claim: &Claim,
         limits: &ExecutionLimits,
-    ) -> StepResult<BatchOutcome> {
+    ) -> StepResult<Prepared> {
         let mut tx = BackfillTx {
             tx: self.pool.begin().await?,
         };
         set_batch_timeouts(&mut tx, limits).await?;
         let Some(current) = self.current(&mut tx, claim).await? else {
-            return Ok(BatchOutcome::Stale);
+            return Ok(Prepared::Done(BatchOutcome::Stale));
         };
         match current.state {
             BackfillState::Running => {}
-            BackfillState::Validating => return Ok(BatchOutcome::NeedsValidation),
-            _ => return Ok(BatchOutcome::Stale),
+            BackfillState::Validating => return Ok(Prepared::Done(BatchOutcome::NeedsValidation)),
+            _ => return Ok(Prepared::Done(BatchOutcome::Stale)),
         }
         let bound: Option<B::Position> = decode(current.upper_bound.as_ref(), "bound")?;
         let checkpoint: Option<B::Position> = decode(current.checkpoint.as_ref(), "checkpoint")?;
@@ -517,7 +574,14 @@ impl BackfillStore {
             (Some(bound), Some(last)) => next_state(Some(last), bound),
             _ => BackfillState::Validating,
         };
-        let new_checkpoint = last.as_ref().map(encode).transpose()?;
+        let new_checkpoint = match (&last, &bound) {
+            (Some(last), _) => Some(encode(last)?),
+            // No source rows remain through the bound, so every position is
+            // covered. Recording that keeps a later resume or retry in
+            // validation instead of rerunning exhausted work.
+            (None, Some(bound)) => Some(encode(bound)?),
+            (None, None) => None,
+        };
         let committed = sqlx::query(
             "UPDATE backfills SET checkpoint = COALESCE($5, checkpoint), state = $6, \
                  batches = batches + 1, items = items + $7, attempts = 0, retry_at = NULL, \
@@ -541,13 +605,15 @@ impl BackfillStore {
         .rows_affected();
         if committed != 1 {
             // Dropping the transaction rolls the batch back.
-            return Ok(BatchOutcome::Stale);
+            return Ok(Prepared::Done(BatchOutcome::Stale));
         }
-        tx.tx.commit().await?;
-        Ok(match state {
-            BackfillState::Running => BatchOutcome::Advanced { items },
-            _ => BatchOutcome::ReachedBound { items },
-        })
+        Ok(Prepared::Commit(
+            tx,
+            match state {
+                BackfillState::Running => BatchOutcome::Advanced { items },
+                _ => BatchOutcome::ReachedBound { items },
+            },
+        ))
     }
 
     /// The row, when `claim` is still current on it.
@@ -616,27 +682,32 @@ impl BackfillStore {
     /// Validate `definition` under `claim` and complete the row when the
     /// postcondition holds.
     ///
-    /// Validation runs in a read-only transaction while the claim is renewed
-    /// beside it. The result then commits in a second transaction that
-    /// checks the row is still `validating` under this claim, so a paused or
-    /// taken-over validation cannot complete. A violated postcondition fails
-    /// the row; a step error is recorded like a batch error.
+    /// The claim is first extended to cover the whole validation, so nothing
+    /// renews beside it and validation needs one connection. Validation runs
+    /// in a read-only transaction. The result then commits in a second
+    /// statement that checks the row is still `validating` under this claim,
+    /// so a paused or taken-over validation cannot complete. A violated
+    /// postcondition fails the row; a step error is recorded like a batch
+    /// error. If the worker dies mid-validation, takeover waits for the
+    /// extended claim: at most `validation_timeout + lease`.
     pub async fn validate_and_complete<B: Backfill>(
         &self,
         definition: &B,
         claim: &Claim,
         limits: &ExecutionLimits,
     ) -> Result<ValidationOutcome> {
-        let verdict = tokio::select! {
-            verdict = tokio::time::timeout(
-                limits.validation_timeout,
-                self.read_validation(definition, claim, limits),
-            ) => verdict,
-            lost = self.keep_renewed(claim, limits.lease) => {
-                lost?;
-                return Ok(ValidationOutcome::Stale);
-            }
-        };
+        check_definition(definition.id(), claim)?;
+        if !self
+            .renew(claim, limits.validation_timeout + limits.lease)
+            .await?
+        {
+            return Ok(ValidationOutcome::Stale);
+        }
+        let verdict = tokio::time::timeout(
+            limits.validation_timeout,
+            self.read_validation(definition, claim, limits),
+        )
+        .await;
         let verdict = match verdict {
             Ok(Ok(Some(verdict))) => verdict,
             Ok(Ok(None)) => return Ok(ValidationOutcome::Stale),
@@ -712,18 +783,18 @@ impl BackfillStore {
         tx.tx.rollback().await?;
         Ok(Some(verdict))
     }
+}
 
-    /// Renew `claim` every third of `lease` until renewal fails. Resolves
-    /// only when the claim is lost (`Ok`) or renewal errors.
-    async fn keep_renewed(&self, claim: &Claim, lease: Duration) -> Result<()> {
-        let mut ticker = tokio::time::interval(lease / 3);
-        ticker.tick().await;
-        loop {
-            ticker.tick().await;
-            if !self.renew(claim, lease).await? {
-                return Ok(());
-            }
-        }
+/// Refuse to run `claim` with another definition: its steps would mutate or
+/// validate one target and advance another's row.
+fn check_definition(id: &BackfillId, claim: &Claim) -> Result<()> {
+    if id == &claim.id {
+        Ok(())
+    } else {
+        Err(DbError::InvalidData(format!(
+            "backfill definition {id} cannot run the claim for {}",
+            claim.id
+        )))
     }
 }
 
@@ -749,7 +820,8 @@ fn bounded_description(description: &str) -> String {
 }
 
 /// `start` runs outside a claim, so a failing bound capture is the caller's
-/// error, not a recorded failure: the row stays `pending`.
+/// error, not a retry-counted failure: the row stays `pending` with the
+/// diagnostic in `last_error`.
 fn step_error_to_db(error: StepError) -> DbError {
     DbError::InvalidData(format!("backfill start failed: {}", error.diagnostic))
 }

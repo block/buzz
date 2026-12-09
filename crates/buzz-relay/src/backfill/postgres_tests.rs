@@ -3,13 +3,13 @@
 //! in its own isolated, migrated database.
 
 use std::num::NonZeroU32;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use buzz_db::backfill::{
     BackfillId, BackfillState, BackfillStore, BackfillTx, Batch, BatchProgress, BoxFuture, Control,
-    StepResult, Validation,
+    StepError, StepResult, Validation,
 };
 use buzz_db::{Db, DbConfig};
 use tokio_util::sync::CancellationToken;
@@ -21,6 +21,8 @@ use super::{Backfills, Registration};
 struct Counter {
     id: BackfillId,
     total: i64,
+    /// Fail this many bound captures before succeeding.
+    capture_failures: AtomicU32,
 }
 
 impl buzz_db::backfill::Backfill for Counter {
@@ -42,7 +44,16 @@ impl buzz_db::backfill::Backfill for Counter {
         &'a self,
         _tx: &'a mut BackfillTx,
     ) -> BoxFuture<'a, StepResult<Option<i64>>> {
-        Box::pin(async move { Ok((self.total > 0).then_some(self.total)) })
+        Box::pin(async move {
+            let failing = self
+                .capture_failures
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |left| left.checked_sub(1))
+                .is_ok();
+            if failing {
+                return Err(StepError::retryable("source not ready"));
+            }
+            Ok((self.total > 0).then_some(self.total))
+        })
     }
 
     fn run_batch<'a>(
@@ -70,10 +81,15 @@ impl buzz_db::backfill::Backfill for Counter {
 }
 
 fn counter(id: &str, total: i64, automatic: bool) -> Registration {
+    failing_counter(id, total, automatic, 0)
+}
+
+fn failing_counter(id: &str, total: i64, automatic: bool, capture_failures: u32) -> Registration {
     Registration {
         definition: Arc::new(Counter {
             id: BackfillId::new(id).expect("valid id"),
             total,
+            capture_failures: AtomicU32::new(capture_failures),
         }),
         automatic,
     }
@@ -314,4 +330,41 @@ async fn cancel_releases_the_claim() {
         "the claim is given back on shutdown"
     );
     assert_eq!(record.state, BackfillState::Running);
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_failed_automatic_start_keeps_the_gate_closed_until_the_worker_starts_it() {
+    let db = db().await;
+    let store = db.backfill_store();
+    let gate = Arc::new(AtomicBool::new(false));
+    let backfills = Backfills::prepare(
+        &db,
+        vec![failing_counter("auto", 25, true, 1)],
+        true,
+        Arc::clone(&gate),
+    )
+    .await
+    .expect("a failed start does not fail startup");
+
+    let pending = store
+        .get(&BackfillId::new("auto").expect("valid id"))
+        .await
+        .expect("read backfill")
+        .expect("registered");
+    assert_eq!(pending.state, BackfillState::Pending);
+    assert_eq!(pending.last_error.as_deref(), Some("source not ready"));
+    assert!(
+        gate.load(Ordering::Acquire),
+        "unstarted required work gates"
+    );
+
+    run_until(backfills, async || !gate.load(Ordering::Acquire)).await;
+    let completed = store
+        .get(&BackfillId::new("auto").expect("valid id"))
+        .await
+        .expect("read backfill")
+        .expect("registered");
+    assert_eq!(completed.state, BackfillState::Completed);
+    assert_eq!(completed.last_error, None);
 }

@@ -87,13 +87,26 @@ pub struct BackfillTx {
 
 impl BackfillTx {
     /// Take the shared community deletion lock for `community` and check that
-    /// it still admits writes. Returns `false` when it does not: skip that
-    /// community's rows. Call it before touching any of its tenant rows.
-    pub async fn admit_community(&mut self, community: CommunityId) -> Result<bool> {
-        match crate::store::deletion::guard_community_write(&mut self.tx, community).await {
-            Ok(()) => Ok(true),
-            Err(DbError::AccessDenied(_)) => Ok(false),
-            Err(error) => Err(error),
+    /// it still admits writes. Call it before touching any of its tenant rows.
+    ///
+    /// - `Ok(true)`: the community is active; write its rows.
+    /// - `Ok(false)`: the community is missing or tombstoned, which is final;
+    ///   skip its rows.
+    /// - A retryable error: a deletion has write-fenced the community and may
+    ///   still be aborted. Return it, so the batch rolls back and retries
+    ///   later without moving the checkpoint past those rows.
+    pub async fn admit_community(&mut self, community: CommunityId) -> StepResult<bool> {
+        use crate::store::deletion::{community_write_admission, CommunityAdmission};
+        match community_write_admission(&mut self.tx, community).await {
+            Ok(CommunityAdmission::Active) => Ok(true),
+            Ok(CommunityAdmission::Gone) => Ok(false),
+            Ok(CommunityAdmission::Fenced(state)) => Err(StepError::retryable(format!(
+                "community {community} is write-fenced ({state})"
+            ))),
+            // Admission refuses a transaction it cannot read safely, such as
+            // the wrong isolation level: a definition defect.
+            Err(DbError::AccessDenied(why)) => Err(StepError::blocked(why)),
+            Err(error) => Err(error.into()),
         }
     }
 

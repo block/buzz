@@ -506,17 +506,13 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
             }
             Err(e) => {
                 if config.require_relay_membership {
-                    error!(
-                        "Fatal: failed to ensure deployment community with membership enforcement enabled: {e}"
-                    );
+                    error!("Fatal: failed to ensure deployment community with membership enforcement enabled: {e}");
                     return Err(anyhow::anyhow!(
                         "Failed to ensure deployment community (required when BUZZ_REQUIRE_RELAY_MEMBERSHIP=true): {e}"
                     ));
                 }
                 step.degrade();
-                error!(
-                    "Failed to ensure deployment community (non-fatal, membership not required): {e}"
-                );
+                error!("Failed to ensure deployment community (non-fatal, membership not required): {e}");
                 None
             }
         }
@@ -583,9 +579,7 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
                     // Membership enforcement is on — a missing owner means no one
                     // can administer the relay. Fail fast rather than silently start
                     // in a broken state.
-                    error!(
-                        "Fatal: failed to bootstrap relay owner with membership enforcement enabled: {e}"
-                    );
+                    error!("Fatal: failed to bootstrap relay owner with membership enforcement enabled: {e}");
                     return Err(anyhow::anyhow!(
                         "Failed to bootstrap relay owner (required when BUZZ_REQUIRE_RELAY_MEMBERSHIP=true): {e}"
                     ));
@@ -1433,9 +1427,7 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
                 Arc::clone(&state),
             )))
         } else {
-            info!(
-                "NIP-SL scheduled release loop not started (missing relay_private_key or NIP-FI deferred actions disabled)"
-            );
+            info!("NIP-SL scheduled release loop not started (missing relay_private_key or NIP-FI deferred actions disabled)");
             None
         };
 
@@ -1692,6 +1684,7 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         Arc::clone(&state),
         jwks_refresh_cancel,
         jwks_refresh_handle,
+        backfill_cancel.clone(),
     )
     .await?;
     state.push_cancel.cancel();
@@ -1723,14 +1716,14 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     }
     state.community_revalidator_cancel.cancel();
     concurrency_limits_cancel.cancel();
-    // Give the backfill claim back so another relay takes over at once
-    // instead of waiting out the lease. An in-flight batch rolls back.
+    // The shutdown handler cancelled the backfill worker when draining
+    // began (this covers any other exit path); wait for it to give its
+    // claim back so another relay takes over at once.
     backfill_cancel.cancel();
-    if tokio::time::timeout(std::time::Duration::from_secs(5), backfill_worker)
-        .await
-        .is_err()
-    {
-        tracing::warn!("backfill worker did not stop within 5s");
+    match tokio::time::timeout(std::time::Duration::from_secs(5), backfill_worker).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => tracing::warn!(%error, "backfill worker ended abnormally"),
+        Err(_) => tracing::warn!("backfill worker did not stop within 5s"),
     }
     state.dependency_sampler_cancel.cancel();
     state.dependency_completion_publisher_cancel.cancel();
@@ -2356,6 +2349,7 @@ async fn serve(
     state: Arc<AppState>,
     jwks_refresh_cancel: CancellationToken,
     jwks_refresh_handle: Option<tokio::task::JoinHandle<()>>,
+    shutdown_backfills: CancellationToken,
 ) -> anyhow::Result<()> {
     let config = &state.config;
 
@@ -2404,6 +2398,9 @@ async fn serve(
     let shutdown_handle = tokio::spawn(async move {
         shutdown_signal().await;
         shutdown_state.begin_shutdown();
+        // Stop claiming and running backfill batches while the pod drains.
+        // An in-flight batch rolls back.
+        shutdown_backfills.cancel();
         info!("Shutdown signal received — readiness now returns 503");
         // 5s grace: let K8s stop routing new traffic before we close listeners.
         tokio::time::sleep(std::time::Duration::from_secs(5)).await;

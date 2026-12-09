@@ -533,7 +533,9 @@ This section is non-normative.
 3. Use a `Position` with a total, stable order: a compound key such as
    `(created_at, id)` when the natural key is not unique.
 4. Call `BackfillTx::admit_community` for each community whose rows a batch
-   changes. Skip that community when it returns `false`.
+   changes. `false` means the community is gone for good: skip its rows. A
+   community that is being deleted returns a retryable error: return it, so
+   the batch rolls back and runs again later.
 5. Make each batch idempotent. A batch that fails, times out, or loses its
    claim rolls back and runs again.
 6. Add the definition to `buzz_relay::backfill::registrations()`. Set

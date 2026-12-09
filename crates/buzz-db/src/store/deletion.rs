@@ -3909,6 +3909,34 @@ pub(crate) async fn guard_community_write(
     tx: &mut Transaction<'_, Postgres>,
     community: CommunityId,
 ) -> Result<()> {
+    match community_write_admission(tx, community).await? {
+        CommunityAdmission::Active => Ok(()),
+        CommunityAdmission::Fenced(state) => Err(DbError::AccessDenied(format!(
+            "community {community} is write-fenced ({state})"
+        ))),
+        CommunityAdmission::Gone => Err(DbError::AccessDenied(format!(
+            "community {community} is missing or tombstoned"
+        ))),
+    }
+}
+
+/// Whether a community admits writes, read under the shared deletion lock.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum CommunityAdmission {
+    /// `active` and not tombstoned.
+    Active,
+    /// Write-fenced by a deletion that may still be aborted.
+    Fenced(String),
+    /// Missing or tombstoned. Final.
+    Gone,
+}
+
+/// Take the shared community deletion lock and read whether `community`
+/// admits writes. The lock is held until the transaction ends.
+pub(crate) async fn community_write_admission(
+    tx: &mut Transaction<'_, Postgres>,
+    community: CommunityId,
+) -> Result<CommunityAdmission> {
     lock_community_deletion_shared(tx, community).await?;
     let state: Option<String> = sqlx::query_scalar(
         "SELECT deletion_state FROM communities WHERE id = $1 AND deleted_at IS NULL",
@@ -3916,15 +3944,11 @@ pub(crate) async fn guard_community_write(
     .bind(community.as_uuid())
     .fetch_optional(&mut **tx)
     .await?;
-    match state.as_deref() {
-        Some("active") => Ok(()),
-        Some(other) => Err(DbError::AccessDenied(format!(
-            "community {community} is write-fenced ({other})"
-        ))),
-        None => Err(DbError::AccessDenied(format!(
-            "community {community} is missing or tombstoned"
-        ))),
-    }
+    Ok(match state {
+        Some(state) if state == "active" => CommunityAdmission::Active,
+        Some(state) => CommunityAdmission::Fenced(state),
+        None => CommunityAdmission::Gone,
+    })
 }
 
 /// Take the shared community deletion lock before an admission read.
