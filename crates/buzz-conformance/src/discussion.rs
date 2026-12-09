@@ -380,7 +380,8 @@ impl<'a> Model<'a> {
     // unresolved event with a root follows its root: it waits while the
     // root is absent or unresolved, and takes the root's repository once
     // the root resolves. A legacy row without a root has what its own tags
-    // say. Links deeper than the relay's ancestry bound stay unresolved.
+    // say. A chain longer than the relay's node budget stays unresolved.
+    // `depth` counts links from the candidate, so it is node `depth + 1`.
     fn derive(&self, event: &OpaqueId, depth: usize) -> Derived {
         let (coord, root, own) = match (self.stamps.get(event), self.legacy.get(event)) {
             (Some((coord, root)), _) => (*coord, *root, None),
@@ -393,7 +394,7 @@ impl<'a> Model<'a> {
         let Some(root) = root else {
             return Derived::Is(own.unwrap_or(&Coord::Unresolved).clone());
         };
-        if depth == MAX_ANCESTRY_DEPTH {
+        if depth + 1 == MAX_ANCESTRY_NODES {
             return Derived::Is(Coord::Unresolved);
         }
         match self.derive(root, depth + 1) {
@@ -404,8 +405,10 @@ impl<'a> Model<'a> {
     }
 }
 
-// The relay's ancestry bound, restated: a reply this deep stays unresolved.
-const MAX_ANCESTRY_DEPTH: usize = 16;
+// The relay's ancestry budget, restated for a single-root chain: 128
+// distinct events including the candidate. A reply whose root would be the
+// 129th stays unresolved.
+const MAX_ANCESTRY_NODES: usize = 128;
 
 /// Check a discussion-seam trace.
 pub fn check_discussion_trace(

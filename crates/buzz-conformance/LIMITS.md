@@ -164,5 +164,8 @@ What it still does not see:
   short pass (`discussion_bad_over_budget_page.jsonl`). The failure is
   deliberate: replay doesn't vouch for candidates it never saw, so a run
   with that much withheld data proves nothing about that page.
-- **Ancestry bound.** The checker restates the relay's depth bound of 16
-  links. It does not restate the 128-node budget.
+- **Ancestry budget.** The checker restates the relay's budget of 128
+  distinct events, including the candidate, for a single-root chain. A trace
+  carries one `root` per event, so multi-parent traversal (several `e`
+  tags, shared ancestors counted once) is outside replay coverage and
+  belongs to `git_visibility`'s PostgreSQL tests.

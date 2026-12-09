@@ -496,6 +496,48 @@ fn an_over_budget_page_fails() {
     );
 }
 
+/// The checker restates the relay's 128-event ancestry budget: a reply
+/// chain of 128 events including the candidate resolves through its root,
+/// and one more link leaves the candidate unresolved. A 20-deep thread, past
+/// the old 16-link bound, is the common case the budget must admit.
+#[test]
+fn a_reply_chain_resolves_within_the_ancestry_budget_only() {
+    let chain = |events: usize| {
+        let mut t = vec![
+            S::fixture(A::Bind {
+                repo: id("r1"),
+                channel: Some(ch()),
+            }),
+            S::fixture(A::Visibility {
+                channel: ch(),
+                private: false,
+            }),
+            S::fixture(A::Legacy {
+                event: id("n0"),
+                root: None,
+                own: repo(),
+            }),
+        ];
+        t.extend((1..events).map(|k| {
+            S::fixture(A::Legacy {
+                event: id(&format!("n{k}")),
+                root: Some(id(&format!("n{}", k - 1))),
+                own: Coord::Unresolved,
+            })
+        }));
+        let last = format!("n{}", events - 1);
+        t.push(deliver("a1", &last, "x", repo(), req(false, false), W));
+        t.push(pass("a1", History, "req_history", 1));
+        check_discussion_trace(&t, Coverage::default())
+    };
+    chain(20).unwrap();
+    chain(128).unwrap();
+    assert!(matches!(
+        chain(129),
+        Err(TransitionError::StateMismatch { detail, .. }) if detail.contains("Unresolved")
+    ));
+}
+
 /// A fixture step once the relay has started is not setup.
 #[test]
 fn a_fixture_step_after_the_relay_starts_fails() {
