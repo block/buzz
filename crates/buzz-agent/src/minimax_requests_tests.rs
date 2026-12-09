@@ -37,6 +37,20 @@ fn minimax_environment_to_http() {
         ),
         (
             "minimax",
+            Some("MiniMax-M4"),
+            None,
+            "https://api.minimax.io/v1",
+            "MiniMax-M4",
+        ),
+        (
+            "anthropic",
+            Some("MiniMax-M4"),
+            None,
+            "https://api.minimax.io/anthropic",
+            "MiniMax-M4",
+        ),
+        (
+            "minimax",
             Some("MiniMax-M2.7"),
             None,
             "https://api.minimax.io/v1",
@@ -177,7 +191,7 @@ async fn minimax_request_child() {
     if !anthropic && !gateway && model == "MiniMax-M3.1-Flash" {
         assert_eq!(cfg.max_context_tokens, 1_000_000);
     }
-    let flash = model.contains("3.1-flash") || model.contains("3.1-Flash");
+    let flash = crate::config::is_always_thinking_minimax(&model);
     if flash {
         // Session model switches pass the effective model independently of Config.
         cfg.model = "saved-prior-model".into();

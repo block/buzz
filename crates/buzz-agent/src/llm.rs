@@ -98,7 +98,7 @@ impl Llm {
     ) -> Result<LlmResponse, AgentError> {
         let effort = cfg.thinking_effort;
         // Validate the effective model at request time, including session/set_model.
-        if crate::config::is_minimax_flash(effective_model)
+        if crate::config::is_always_thinking_minimax(effective_model)
             && matches!(effort, Some(ThinkingEffort::None | ThinkingEffort::Minimal))
         {
             return Err(AgentError::Llm(format!(
@@ -148,7 +148,7 @@ impl Llm {
                     // [low,medium,high]) are enforced here; the openai fallback's effort set
                     // carries the former "unknown model: max→xhigh, others pass" behavior.
                     let e = effort.map(|ef| {
-                        if crate::config::is_minimax_flash(request_model) {
+                        if crate::config::is_always_thinking_minimax(request_model) {
                             ef
                         } else {
                             normalize_effort_for_provider(provider_str, request_model, ef)
@@ -678,7 +678,7 @@ fn anthropic_body(
     let mut body = json!({ "model": effective_model, "max_tokens": cfg.max_output_tokens,
         "system": system_value, "messages": messages });
     if let Some(e) = effort {
-        let (thinking, output_config) = if effective_model == "MiniMax-M3.1-Flash" {
+        let (thinking, output_config) = if matches!(effective_model, "MiniMax-M3.1-Flash" | "MiniMax-M4") {
             (
                 Some(json!({ "type": "adaptive" })),
                 Some(json!({ "effort": e.openai_effort_str() })),
