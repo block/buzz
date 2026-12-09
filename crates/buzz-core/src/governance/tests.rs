@@ -261,4 +261,117 @@ fn nip_gg_names_every_kind_and_wire_variant() {
     ] {
         assert!(nip.contains(d), "{d}");
     }
+    assert!(nip.contains("max_grant"), "NIP-GG does not name max_grant");
+}
+
+#[test]
+fn label_max_grant_validates_preserves_legacy_bytes_and_takes_strictest_ceiling() {
+    let legacy = r#"{"version":1,"body":{"type":"floor","rules":[],"labels":{"tier":{"values":["core","prod"],"default":"core"}},"max_grant_seconds":3600}}"#;
+    let parsed = Document::parse(legacy, &DocumentId::Floor).expect("legacy floor parses");
+    assert_eq!(
+        serde_json::to_string(&parsed).unwrap(),
+        legacy,
+        "empty max_grant must not alter legacy serialized bytes"
+    );
+
+    let capped = serde_json::json!({
+        "version": 1,
+        "body": {
+            "type": "floor",
+            "rules": [],
+            "labels": {
+                "tier": {
+                    "values": ["core", "prod"],
+                    "default": "prod",
+                    "max_grant": {"prod": "push", "core": "manage"}
+                },
+                "sensitivity": {
+                    "values": ["low", "high"],
+                    "default": "low",
+                    "max_grant": {"high": "read"}
+                }
+            },
+            "max_grant_seconds": 3600
+        }
+    });
+    let doc = Document::parse(&capped.to_string(), &DocumentId::Floor).expect("capped floor");
+    let Body::Floor {
+        labels: floor_labels,
+        ..
+    } = doc.body
+    else {
+        panic!("expected floor");
+    };
+
+    // Absent repo labels head: floor defaults apply (tier=prod -> Push, sensitivity=low -> none).
+    let defaulted = effective_labels(&floor_labels, None);
+    assert_eq!(
+        delegation_ceiling(&floor_labels, &defaulted),
+        Some(GrantAction::Push)
+    );
+
+    // Multiple capped labels: strictest (minimum) ceiling wins.
+    let multi = std::collections::BTreeMap::from([
+        ("tier".into(), "prod".into()),
+        ("sensitivity".into(), "high".into()),
+    ]);
+    assert_eq!(
+        delegation_ceiling(
+            &floor_labels,
+            &effective_labels(&floor_labels, Some(&multi))
+        ),
+        Some(GrantAction::Read)
+    );
+
+    // Uncapped label combination returns None.
+    let uncapped = std::collections::BTreeMap::from([("sensitivity".into(), "low".into())]);
+    assert_eq!(
+        delegation_ceiling(
+            &floor_labels,
+            &effective_labels(&floor_labels, Some(&uncapped))
+        ),
+        None
+    );
+
+    // Reject max_grant key outside label values.
+    let bad_key = serde_json::json!({
+        "version": 1,
+        "body": {
+            "type": "floor",
+            "rules": [],
+            "labels": {
+                "tier": {
+                    "values": ["core"],
+                    "default": null,
+                    "max_grant": {"prod": "read"}
+                }
+            },
+            "max_grant_seconds": 3600
+        }
+    });
+    assert!(Document::parse(&bad_key.to_string(), &DocumentId::Floor)
+        .unwrap_err()
+        .contains("outside enum"));
+
+    // Reject unknown grant level.
+    let bad_level = serde_json::json!({
+        "version": 1,
+        "body": {
+            "type": "floor",
+            "rules": [],
+            "labels": {
+                "tier": {
+                    "values": ["core"],
+                    "default": null,
+                    "max_grant": {"core": "none"}
+                }
+            },
+            "max_grant_seconds": 3600
+        }
+    });
+    assert!(Document::parse(&bad_level.to_string(), &DocumentId::Floor).is_err());
+
+    // Reject duplicate keys inside max_grant.
+    let dup = r#"{"version":1,"body":{"type":"floor","rules":[],"labels":{"tier":{"values":["core"],"default":null,"max_grant":{"core":"read","core":"push"}}},"max_grant_seconds":3600}}"#;
+    assert!(Document::parse(dup, &DocumentId::Floor).is_err());
 }

@@ -1,7 +1,8 @@
 //! Repository authority is the greater of direct channel membership and a
-//! live owner grant capped by the owner's channel role. The read door checks
-//! community and owner admission; the land rechecks under its authority locks.
-//! Announcing a repository grants no authority.
+//! live owner grant capped by the owner's channel role and the repository's
+//! delegation ceiling. The read door checks community and owner admission; the
+//! land rechecks under its authority locks. Announcing a repository grants no
+//! authority.
 
 use buzz_core::channel::MemberRole;
 use buzz_core::governance::{GrantAction, RepoCoordinate};
@@ -11,8 +12,18 @@ use uuid::Uuid;
 /// Why a key is credited with nothing.
 pub(crate) const NOT_A_MEMBER: &str = "not a channel member";
 
-/// Resolve the hook's channel roles with the agent's stored grants. The
-/// final land rechecks them all under its locks.
+/// Raw authority snapshot for a read decision: admission, live grant level
+/// before capping, the repository's delegation ceiling, and the credited role.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CreditSnapshot {
+    pub(crate) admitted: bool,
+    pub(crate) grant_level: Option<GrantAction>,
+    pub(crate) cap: Option<GrantAction>,
+    pub(crate) credited: Option<MemberRole>,
+}
+
+/// Resolve the hook's channel roles with the agent's stored grants and
+/// delegation ceiling. The final land rechecks them all under its locks.
 pub(crate) async fn channel_role(
     db: &buzz_db::Db,
     community: buzz_core::CommunityId,
@@ -23,7 +34,7 @@ pub(crate) async fn channel_role(
     let own = db
         .get_member_role(buzz_db::Scope::Channel(community, channel), key)
         .await?;
-    let (owner, grant) = match db
+    let (owner, grant, ceiling) = match db
         .get_agent_channel_policy(buzz_db::Scope::Home(community), key)
         .await?
     {
@@ -34,13 +45,15 @@ pub(crate) async fn channel_role(
             ),
             db.git_live_grant_level(community, repo, key, &owner)
                 .await?,
+            db.git_repo_delegation_ceiling(community, repo).await?,
         ),
-        _ => (None, None),
+        _ => (None, None, None),
     };
     let role = credit(
         own.as_deref(),
         owner.as_ref().map(|r| r.as_deref()),
         grant.map(grant_role),
+        ceiling.map(grant_role),
     );
     Ok(role.ok_or(NOT_A_MEMBER))
 }
@@ -63,9 +76,47 @@ pub(crate) async fn credited_role(
     Ok(role)
 }
 
+/// The raw inputs and credited role `facts` earn in `repo`: admission, live
+/// grant level before capping, the repository's delegation ceiling, and the
+/// resulting role.
+pub(crate) async fn credited_snapshot(
+    tx: &mut buzz_db::CommunityTx,
+    facts: &buzz_db::git_land::KeyFacts,
+    repo: &RepoCoordinate,
+    key: &[u8],
+    open: bool,
+    lock_membership: bool,
+) -> buzz_db::Result<CreditSnapshot> {
+    let admitted = facts.read_admitted(tx, key, open, lock_membership).await?;
+    let cap = buzz_db::governance::repo_delegation_ceiling(tx, repo).await?;
+    let grant_level = match &facts.owner {
+        Some((owner, _)) => buzz_db::governance::live_grant_level(tx, repo, key, owner).await?,
+        None => None,
+    };
+    let credited = if admitted {
+        credit(
+            facts.key.channel_role.as_deref(),
+            facts
+                .owner
+                .as_ref()
+                .map(|(_, owner)| owner.channel_role.as_deref()),
+            grant_level.map(grant_role),
+            cap.map(grant_role),
+        )
+    } else {
+        None
+    };
+    Ok(CreditSnapshot {
+        admitted,
+        grant_level,
+        cap,
+        credited,
+    })
+}
+
 /// The role `facts`, the facts of `key`, earn in `repo`: their admission,
 /// then the greater of direct membership and a live grant capped by the
-/// recorded owner's role.
+/// recorded owner's role and the repository's delegation ceiling.
 pub(crate) async fn credited(
     tx: &mut buzz_db::CommunityTx,
     facts: &buzz_db::git_land::KeyFacts,
@@ -74,22 +125,12 @@ pub(crate) async fn credited(
     open: bool,
     lock_membership: bool,
 ) -> buzz_db::Result<Result<MemberRole, &'static str>> {
-    if !facts.read_admitted(tx, key, open, lock_membership).await? {
-        return Ok(Err(NOT_A_MEMBER));
-    }
-    let level = match &facts.owner {
-        Some((owner, _)) => buzz_db::governance::live_grant_level(tx, repo, key, owner).await?,
-        None => None,
-    };
-    let role = credit(
-        facts.key.channel_role.as_deref(),
-        facts
-            .owner
-            .as_ref()
-            .map(|(_, owner)| owner.channel_role.as_deref()),
-        level.map(grant_role),
-    );
-    Ok(role.ok_or(NOT_A_MEMBER))
+    Ok(
+        credited_snapshot(tx, facts, repo, key, open, lock_membership)
+            .await?
+            .credited
+            .ok_or(NOT_A_MEMBER),
+    )
 }
 
 /// Translate the three delegation levels to channel authority.
@@ -101,19 +142,27 @@ pub(crate) fn grant_role(level: GrantAction) -> MemberRole {
     }
 }
 
-/// Combine direct membership with a grant capped by the recorded owner's role.
-/// Admission (including owner bans) is checked by the caller.
+/// Combine direct membership with a grant capped by the recorded owner's role
+/// and the repository's delegation ceiling. Admission (including owner bans)
+/// is checked by the caller.
 pub(crate) fn credit(
     own: Option<&str>,
     owner: Option<Option<&str>>,
     grant: Option<MemberRole>,
+    ceiling: Option<MemberRole>,
 ) -> Option<MemberRole> {
     let own = own.and_then(git_role);
     let delegated = owner
         .flatten()
         .and_then(git_role)
         .zip(grant)
-        .map(|(owner, grant)| lesser(owner, grant));
+        .map(|(owner, grant)| {
+            let role = lesser(owner, grant);
+            match ceiling {
+                Some(cap) => lesser(role, cap),
+                None => role,
+            }
+        });
     own.into_iter()
         .chain(delegated)
         .max_by_key(|r| r.permission_level())
@@ -175,20 +224,22 @@ mod tests {
         for own in roles {
             for owner in std::iter::once(None).chain(roles.into_iter().map(Some)) {
                 for grant in [None, Some(Guest), Some(Member), Some(Admin)] {
-                    let direct = own.and_then(git_role);
-                    let delegated = owner
-                        .flatten()
-                        .and_then(git_role)
-                        .zip(grant)
-                        .map(|(r, g)| lesser(r, g));
-                    let got = credit(own, owner, grant);
-                    for need in [Guest, Member, Admin, Owner] {
-                        assert_eq!(
-                            got.is_some_and(|r| r.has_at_least(need)),
-                            direct.is_some_and(|r| r.has_at_least(need))
-                                || delegated.is_some_and(|r| r.has_at_least(need)),
-                            "own={own:?} owner={owner:?} grant={grant:?} need={need:?}"
-                        );
+                    for ceiling in [None, Some(Guest), Some(Member), Some(Admin)] {
+                        let direct = own.and_then(git_role);
+                        let delegated =
+                            owner.flatten().and_then(git_role).zip(grant).map(|(r, g)| {
+                                let role = lesser(r, g);
+                                ceiling.map_or(role, |cap| lesser(role, cap))
+                            });
+                        let got = credit(own, owner, grant, ceiling);
+                        for need in [Guest, Member, Admin, Owner] {
+                            assert_eq!(
+                                got.is_some_and(|r| r.has_at_least(need)),
+                                direct.is_some_and(|r| r.has_at_least(need))
+                                    || delegated.is_some_and(|r| r.has_at_least(need)),
+                                "own={own:?} owner={owner:?} grant={grant:?} ceiling={ceiling:?} need={need:?}"
+                            );
+                        }
                     }
                 }
             }
@@ -323,25 +374,17 @@ mod postgres_tests {
             let preflight = credited_role(&state.db, cid, channel, &repo, key.as_bytes(), true)
                 .await
                 .unwrap();
-            let snapshot = reads::decide(
-                &state.db,
-                cid,
-                &repo,
-                key.as_bytes(),
-                true,
-                Door::Fetch,
-                None,
-            )
-            .await
-            .unwrap();
+            let snapshot =
+                reads::decide(&state, cid, &repo, key.as_bytes(), true, Door::Fetch, None)
+                    .await
+                    .unwrap();
             let mut tx = state
                 .db
                 .begin_event_write_transaction(buzz_db::WriteScope::Community(cid))
                 .await
                 .unwrap();
-            let locked = reads::decide_in(&mut tx, &repo, key.as_bytes(), true, None)
-                .await
-                .unwrap();
+            let trace = reads::ReadTrace::arm(&state, &repo, key.as_bytes(), Door::Fetch);
+            let locked = reads::decide_in(&mut tx, &trace, true, None).await.unwrap();
             tx.rollback().await.unwrap();
             let expected = if banned {
                 Decision::Refused

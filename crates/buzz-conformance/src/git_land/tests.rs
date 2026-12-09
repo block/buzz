@@ -24,6 +24,8 @@ fn decide(git_ref: &str, tip: &str, read_version: u64, verdict: LandVerdict) -> 
         valid_until: None,
         evidence: ids(&["a1"]),
         checks: ids(&["ci1"]),
+        authority: MEMBER,
+        command: FF,
     })
 }
 
@@ -45,6 +47,76 @@ fn receipt(git_ref: &str, verdict: LandVerdict) -> LandStep {
         evidence: ids(&["a1"]),
         checks: ids(&["ci1"]),
     })
+}
+
+/// A fast-forward of a branch: members may.
+const FF: Command = Command::Push {
+    create: false,
+    delete: false,
+    fast_forward: true,
+    is_branch: true,
+    admin_push: false,
+};
+
+fn decide_cmd(authority: Authority, command: Command, verdict: LandVerdict) -> LandStep {
+    let mut s = decide_on(authority, verdict);
+    if let LandAction::Decide { command: c, .. } = &mut s.action {
+        *c = command;
+    }
+    s
+}
+
+/// A direct member: own role member, no owner.
+const MEMBER: Authority = Authority::Read {
+    admitted: true,
+    own_role: Role::Member,
+    owner_role: None,
+    grant_level: Role::None,
+    cap: Role::Admin,
+};
+
+/// An owned agent with no channel role of its own, acting on a grant.
+fn agent(owner: Role, grant: Role, cap: Role) -> Authority {
+    Authority::Read {
+        admitted: true,
+        own_role: Role::None,
+        owner_role: Some(owner),
+        grant_level: grant,
+        cap,
+    }
+}
+
+fn decide_on(authority: Authority, verdict: LandVerdict) -> LandStep {
+    let mut s = decide(MAIN, "t1", 7, verdict);
+    if let LandAction::Decide { authority: a, .. } = &mut s.action {
+        *a = authority;
+    }
+    s
+}
+
+fn read(authority: Authority, outcome: ReadOutcome) -> LandStep {
+    LandStep::new(LandAction::Read {
+        repo: id("r1"),
+        actor: ActorLabel("g".to_string()),
+        door: ReadDoor::Fetch,
+        read_version: Some(7),
+        authority,
+        outcome,
+    })
+}
+
+fn cap_set(cap: Role) -> LandStep {
+    LandStep::new(LandAction::CapSet {
+        repo: id("r1"),
+        cap,
+    })
+}
+
+fn mismatch_at(r: Result<(), TransitionError>, at: usize) {
+    match r {
+        Err(TransitionError::StateMismatch { step_index, .. }) => assert_eq!(step_index, at),
+        other => panic!("expected StateMismatch at {at}, got {other:?}"),
+    }
 }
 
 const MAIN: &str = "refs/heads/main";
@@ -286,4 +358,269 @@ fn guard_reports_the_inner_tracer_enabled_bit() {
     assert!(on.enabled());
     let (_g, off) = LandGuard::arm(Arc::new(NoopLandTracer), "land");
     assert!(!off.enabled());
+}
+
+// ---- v2: authority inputs -------------------------------------------------
+
+#[test]
+fn credited_restates_the_spec_for_every_input() {
+    use Role::*;
+    let roles = [None, Guest, Member, Admin];
+    for admitted in [false, true] {
+        for own in roles {
+            for owner in [
+                Option::None,
+                Some(None),
+                Some(Guest),
+                Some(Member),
+                Some(Admin),
+            ] {
+                for grant in roles {
+                    for cap in roles {
+                        let a = Authority::Read {
+                            admitted,
+                            own_role: own,
+                            owner_role: owner,
+                            grant_level: grant,
+                            cap,
+                        };
+                        // MaxRole(own, MinRole(MinRole(grant, owner), Ceiling)) by rank.
+                        let rank = |r: Role| r as u8;
+                        let via = owner.map_or(0, |o| rank(grant).min(rank(o)).min(rank(cap)));
+                        let want = if admitted { rank(own).max(via) } else { 0 };
+                        assert_eq!(rank(a.credited()), want, "{a:?}");
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(Authority::Unavailable.credited(), None);
+}
+
+#[test]
+fn an_allow_through_a_grant_over_the_cap_is_illegal() {
+    let control = vec![
+        decide_on(
+            agent(Role::Admin, Role::Member, Role::Member),
+            LandVerdict::Allow,
+        ),
+        land(&[(MAIN, "t1")], 7, CasOutcome::Won),
+        receipt(MAIN, LandVerdict::Allow),
+    ];
+    check_land_trace(&control, ALL).unwrap();
+    for over in [
+        agent(Role::Admin, Role::Member, Role::Guest), // cap
+        agent(Role::Guest, Role::Member, Role::Admin), // owner
+        agent(Role::Admin, Role::Guest, Role::Admin),  // grant
+        Authority::Unavailable,
+    ] {
+        let mut t = control.clone();
+        t[0] = decide_on(over, LandVerdict::Allow);
+        illegal_at(check_land_trace(&t, ALL), 0);
+    }
+}
+
+#[test]
+fn own_role_carries_a_land_whatever_the_cap() {
+    let a = Authority::Read {
+        admitted: true,
+        own_role: Role::Member,
+        owner_role: Some(Role::Admin),
+        grant_level: Role::Admin,
+        cap: Role::None,
+    };
+    let t = vec![
+        decide_on(a, LandVerdict::Allow),
+        land(&[(MAIN, "t1")], 7, CasOutcome::Won),
+        receipt(MAIN, LandVerdict::Allow),
+    ];
+    check_land_trace(&t, ALL).unwrap();
+}
+
+#[test]
+fn an_unadmitted_key_or_owner_credits_nothing() {
+    let t = vec![
+        decide_on(
+            Authority::Read {
+                admitted: false,
+                own_role: Role::Admin,
+                owner_role: None,
+                grant_level: Role::None,
+                cap: Role::Admin,
+            },
+            LandVerdict::Allow,
+        ),
+        receipt(MAIN, LandVerdict::Allow),
+    ];
+    illegal_at(check_land_trace(&t, &["decide"]), 0);
+}
+
+#[test]
+fn a_decision_after_a_cap_write_must_read_that_cap() {
+    let fresh = vec![
+        cap_set(Role::Guest),
+        decide_on(
+            agent(Role::Admin, Role::Member, Role::Guest),
+            LandVerdict::Deny,
+        ),
+        receipt(MAIN, LandVerdict::Deny),
+        read(
+            agent(Role::Admin, Role::Member, Role::Guest),
+            ReadOutcome::Shown,
+        ),
+    ];
+    check_land_trace(&fresh, &["decide", "read", "cap_set"]).unwrap();
+    // A stale ceiling, even on a deny or a read, is a mismatch.
+    let mut stale = fresh.clone();
+    stale[1] = decide_on(
+        agent(Role::Admin, Role::Member, Role::Admin),
+        LandVerdict::Deny,
+    );
+    mismatch_at(check_land_trace(&stale, &["decide"]), 1);
+    let mut stale = fresh;
+    stale[3] = read(
+        agent(Role::Admin, Role::Member, Role::Member),
+        ReadOutcome::Shown,
+    );
+    mismatch_at(check_land_trace(&stale, &["read"]), 3);
+}
+
+#[test]
+fn a_read_is_shown_only_to_a_reader_and_refused_only_to_a_non_reader() {
+    let guest = agent(Role::Admin, Role::Guest, Role::Guest);
+    let nobody = agent(Role::None, Role::Guest, Role::Admin);
+    check_land_trace(&[read(guest, ReadOutcome::Shown)], &["read"]).unwrap();
+    check_land_trace(&[read(nobody, ReadOutcome::Refused)], &["read"]).unwrap();
+    check_land_trace(
+        &[read(Authority::Unavailable, ReadOutcome::Refused)],
+        &["read"],
+    )
+    .unwrap();
+    check_land_trace(&[read(guest, ReadOutcome::Moved)], &["read"]).unwrap();
+    illegal_at(
+        check_land_trace(&[read(nobody, ReadOutcome::Shown)], &["read"]),
+        0,
+    );
+    illegal_at(
+        check_land_trace(
+            &[read(Authority::Unavailable, ReadOutcome::Shown)],
+            &["read"],
+        ),
+        0,
+    );
+    mismatch_at(
+        check_land_trace(&[read(guest, ReadOutcome::Refused)], &["read"]),
+        0,
+    );
+    let mut unheld = read(guest, ReadOutcome::Shown);
+    if let LandAction::Read { read_version, .. } = &mut unheld.action {
+        *read_version = Option::None;
+    }
+    illegal_at(check_land_trace(&[unheld], &["read"]), 0);
+}
+
+#[test]
+fn a_missing_read_is_a_coverage_breach() {
+    is_breach(check_land_trace(&good(), &["decide", "read"]));
+    is_breach(check_land_trace(
+        &[LandStep::new(LandAction::ImplBug {
+            seam: "git_read".into(),
+        })],
+        &[],
+    ));
+}
+
+#[test]
+fn authority_fields_are_required_on_the_wire() {
+    let step = decide_on(
+        agent(Role::Admin, Role::Member, Role::Admin),
+        LandVerdict::Deny,
+    );
+    let v = serde_json::to_value(&step).unwrap();
+    assert!(
+        serde_json::from_value::<LandStep>(v.clone()).is_ok(),
+        "control must parse"
+    );
+    let mut gone = v.clone();
+    gone["action"].as_object_mut().unwrap().remove("authority");
+    assert!(
+        serde_json::from_value::<LandStep>(gone).is_err(),
+        "authority"
+    );
+    let mut gone = v.clone();
+    gone["action"].as_object_mut().unwrap().remove("command");
+    assert!(serde_json::from_value::<LandStep>(gone).is_err(), "command");
+    for field in ["admitted", "own_role", "owner_role", "grant_level", "cap"] {
+        let mut gone = v.clone();
+        gone["action"]["authority"]
+            .as_object_mut()
+            .unwrap()
+            .remove(field);
+        assert!(serde_json::from_value::<LandStep>(gone).is_err(), "{field}");
+    }
+    let r = serde_json::to_value(read(Authority::Unavailable, ReadOutcome::Refused)).unwrap();
+    assert!(
+        serde_json::from_value::<LandStep>(r.clone()).is_ok(),
+        "read control must parse"
+    );
+    let mut gone = r;
+    gone["action"]
+        .as_object_mut()
+        .unwrap()
+        .remove("read_version");
+    assert!(
+        serde_json::from_value::<LandStep>(gone).is_err(),
+        "read_version"
+    );
+}
+
+#[test]
+fn an_admin_operation_through_a_member_capped_grant_is_illegal() {
+    use Role::*;
+    let push = |create, delete, fast_forward, is_branch, admin_push| Command::Push {
+        create,
+        delete,
+        fast_forward,
+        is_branch,
+        admin_push,
+    };
+    let capped = agent(Admin, Admin, Member);
+    let full = agent(Admin, Admin, Admin);
+    for (name, cmd) in [
+        ("delete", push(false, true, false, true, false)),
+        // A delete is admin-only whatever the emitter says of its ancestry.
+        (
+            "delete marked fast-forward",
+            push(false, true, true, true, false),
+        ),
+        ("force", push(false, false, false, true, false)),
+        ("tag move", push(false, false, true, false, false)),
+        ("admin-push rule", push(false, false, true, true, true)),
+        ("settings", Command::Settings),
+    ] {
+        let t = |a| {
+            vec![
+                decide_cmd(a, cmd, LandVerdict::Allow),
+                land(&[(MAIN, "t1")], 7, CasOutcome::Won),
+                receipt(MAIN, LandVerdict::Allow),
+            ]
+        };
+        check_land_trace(&t(full), ALL).unwrap_or_else(|e| panic!("{name} control: {e:?}"));
+        illegal_at(check_land_trace(&t(capped), ALL), 0);
+    }
+    // The same capped grant may still create a ref or fast-forward a branch.
+    for cmd in [FF, push(true, false, false, false, false)] {
+        let t = vec![
+            decide_cmd(capped, cmd, LandVerdict::Allow),
+            land(&[(MAIN, "t1")], 7, CasOutcome::Won),
+            receipt(MAIN, LandVerdict::Allow),
+        ];
+        check_land_trace(&t, ALL).unwrap();
+    }
+    // A decision whose command was never read allows nothing, even to an admin.
+    let t = vec![
+        decide_cmd(full, Command::Unavailable, LandVerdict::Allow),
+        receipt(MAIN, LandVerdict::Allow),
+    ];
+    illegal_at(check_land_trace(&t, &["decide"]), 0);
 }

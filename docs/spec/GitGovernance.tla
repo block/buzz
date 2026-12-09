@@ -40,7 +40,13 @@
 (*     agent with a recorded owner may also act under a live grant from    *)
 (*     that owner, at the lesser of the grant's level and the owner's      *)
 (*     role, and takes the higher of the two routes.  A grant never        *)
-(*     narrows, and it reaches the repo, not the channel.  An owner ban    *)
+(*     narrows, and it reaches the repo, not the channel.  The floor may   *)
+(*     cap delegated authority per label: the cap bounds the grant route   *)
+(*     only, when a grant is issued and on every use, so lowering it cuts  *)
+(*     existing grants at once; an agent's own role is never capped.  A    *)
+(*     wildcard grant is admitted whatever the caps and capped per repo at *)
+(*     use.                                                                *)
+(*     An owner ban                                                        *)
 (*     ends both routes.  The agent's work is its owner's work.            *)
 (*     Stored grants cover one repo or every repo in the community. The    *)
 (*     issuer or a direct admin of the grant's scope may revoke it.        *)
@@ -159,6 +165,9 @@ MaxRole(a, b) == IF Rank[a] >= Rank[b] THEN a ELSE b
 (*   <<"bind", r>>        the channel whose roles are r's permissions      *)
 (*   <<"head", r>>        r's default branch; the relay changes it by a    *)
 (*                        land, not a document                             *)
+(* A ceiling is a floor entry with req "grant-cap", ref None, a label as  *)
+(* scope, and check naming the highest role a grant may credit in a repo  *)
+(* with that label; it is not a rule, so no ref is governed by it.        *)
 (* A rule is [req, ref, scope, n, check]: scope is "all", a label, or     *)
 (* "repo"; req is "admin-push", "no-force", "no-delete", "review" (n       *)
 (* approvals), "fresh-target", "check" (the check named), "codeowners", or *)
@@ -247,6 +256,14 @@ Owned(k) == k \in Agents /\ owner[k] # None
 
 CoversRepo(g, r) == g[2] \in {r, "*"}
 
+\* The highest role a grant may credit in repo r: the lowest ceiling the
+\* floor sets for one of r's protected labels, or admin where it sets none.
+\* The same ceiling bounds issue and use.
+Caps(r) == {x \in Floor : x.req = "grant-cap" /\ x.scope \in LabelsOf(r)}
+Ceiling(r) ==
+    IF Caps(r) = {} THEN "admin"
+    ELSE CHOOSE l \in {x.check : x \in Caps(r)} : \A x \in Caps(r) : Rank[l] <= Rank[x.check]
+
 \* The role a live grant from k's owner credits k with in repo r: the
 \* highest level among k's grants for r, capped by the owner's role there.
 ViaGrant(k, r) ==
@@ -256,7 +273,8 @@ ViaGrant(k, r) ==
         level == IF levels = {} THEN "none" ELSE CHOOSE l \in levels : \A l2 \in levels : Rank[l] >= Rank[l2]
     IN IF ~Owned(k) THEN "none"
        ELSE IF "grant-uncapped" \in Faults THEN level
-       ELSE MinRole(level, chanRole[ch][owner[k]])
+       ELSE MinRole(MinRole(level, chanRole[ch][owner[k]]),
+                    IF "grant-cap-ignored" \in Faults THEN "admin" ELSE Ceiling(r))
 
 \* The role the relay credits k with in repo r: the higher of k's own role
 \* in the repo's bound channel and, for an owned agent, what a live grant
@@ -488,6 +506,8 @@ Register(g) ==
 GrantWritable(g) == IF g[2] = "*" THEN reserved = {} ELSE ~Fenced(g[2])
 IssueLevel(k, g) ==
     IF g[2] = "*" THEN TRUE ELSE Rank[chanRole[ChanOf(g[2])][k]] >= Rank[g[3]]
+IssueCeiling(g) ==
+    g[2] = "*" \/ Rank[Ceiling(g[2])] >= Rank[g[3]] \/ "grant-cap-at-use-only" \in Faults
 ScopeAdmin(k, g) ==
     /\ ~Owned(k) /\ commRole[k] # "none"
     /\ IF g[2] = "*" THEN commRole[k] = "admin" ELSE chanRole[ChanOf(g[2])][k] = "admin"
@@ -495,7 +515,7 @@ ScopeAdmin(k, g) ==
 Grant(k, g) ==
     /\ g \notin grants /\ ~Owned(k) /\ commRole[k] # "none"
     /\ owner[g[1]] = k \/ "issue-by-nonowner" \in Faults
-    /\ IssueLevel(k, g) /\ GrantWritable(g)
+    /\ IssueLevel(k, g) /\ IssueCeiling(g) /\ GrantWritable(g)
     /\ grants' = grants \cup {g}
     /\ act' = [kind |-> "grant", by |-> k, grant |-> g]
     /\ UNCHANGED <<archived, commRole, chanRole, owner, gov, ver, sent, govlog, gitVars, receipts, audit>>
@@ -744,11 +764,15 @@ TypeOK ==
     /\ \A r \in Repos : visible[r] \subseteq Commits /\ ChanOf(r) \in Channels
     /\ \A x \in receipts : x.for \in Keys
 
+\* No ceiling the floor sets for one of repo r's labels is below level n.
+CapsAllow(r, n) ==
+    \A x \in Floor : x.req = "grant-cap" /\ x.scope \in LabelsOf(r) => Rank[x.check] >= Rank[n]
+
 \* k may act at level n in repo r now.  Authority comes only from the
 \* channel r is bound to, by one of two routes: k's own role there, or,
 \* for an agent with a recorded owner, a live grant for r at level n or
-\* above from an owner who holds level n there himself.  Neither k nor its
-\* owner is banned.
+\* above from an owner who holds level n there himself, where no ceiling
+\* the floor sets for r is below n.  Neither k nor its owner is banned.
 MayAct(k, r, n) ==
     LET ch == ChanOf(r) IN
     /\ commRole[k] # "none"
@@ -757,6 +781,7 @@ MayAct(k, r, n) ==
        \/ /\ k \in Agents /\ owner[k] # None
           /\ \E x \in grants : x[1] = k /\ CoversRepo(x, r) /\ Rank[x[3]] >= Rank[n]
           /\ Rank[chanRole[ch][owner[k]]] >= Rank[n]
+          /\ CapsAllow(r, n)
 
 Person(k) == IF k \in Agents /\ owner[k] # None THEN owner[k] ELSE k
 
@@ -893,6 +918,7 @@ GrantCommandsAuthorized ==
                LET k == act'.by  g == act'.grant IN
                /\ k = owner[g[1]] /\ ~Owned(k) /\ commRole[k] # "none"
                /\ g[2] \in Repos => Rank[chanRole[ChanOf(g[2])][k]] >= Rank[g[3]]
+               /\ g[2] \in Repos => CapsAllow(g[2], g[3])
          [] act'.kind = "revoke" ->
                LET k == act'.by  g == act'.grant IN
                k # owner[g[1]] =>
@@ -1010,6 +1036,11 @@ NeverLandsOverLowerGrant ==
           /\ (\E x \in grants : x[1] = p.by /\ CoversRepo(x, p.repo)) =>
           \E x \in grants : /\ x[1] = p.by /\ CoversRepo(x, p.repo)
                            /\ \A c \in p.cmds : Rank[x[3]] >= Rank[Baseline(c)]]_vars
+\* An owned agent is accepted while a ceiling in force for the repo is below
+\* what the push needs: its own role is never capped.
+NeverLandsOverCeiling ==
+    [][\A p \in pending : Accepted(p) /\ p.by \in Agents /\ owner[p.by] # None =>
+          \A c \in p.cmds : CapsAllow(p.repo, Baseline(c))]_vars
 \* A member agent keeps its own role when its owner leaves the channel.
 NeverLandsWithOwnerOutside ==
     [][\A p \in pending : Accepted(p) /\ p.by \in Agents /\ owner[p.by] # None =>

@@ -332,6 +332,16 @@ pub async fn prepare_command(
                 })
                 .transpose()?;
             let repo = command.scope.repo();
+            if let Some(repo) = repo {
+                if let Some(cap) = crate::governance::repo_delegation_ceiling(tx, repo).await? {
+                    if level > cap {
+                        return Err(denied(&format!(
+                            "this repository caps delegated grants at {}",
+                            level_str(&cap)
+                        )));
+                    }
+                }
+            }
             sqlx::query(
                 "INSERT INTO git_grants (community_id, grant_event_id, owner_pubkey, \
                  agent_pubkey, repo_owner, repo_id, level, created_at, expires_at) \

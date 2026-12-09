@@ -16,6 +16,7 @@ fn person(key: u64, role: Role) -> KeyFacts {
         role,
         who: Who::Person,
         grant: Role::None,
+        ceiling: Role::Admin,
         check_key: false,
     }
 }
@@ -31,6 +32,7 @@ fn agent(key: u64, role: Role, owner: u64, owner_role: Role) -> KeyFacts {
             role: owner_role,
         }),
         grant: Role::None,
+        ceiling: Role::Admin,
         check_key: false,
     }
 }
@@ -159,6 +161,45 @@ fn an_agent_acts_on_its_own_role_or_on_a_grant_capped_by_its_owner() {
         KeyFacts {
             admitted: false,
             ..agent(3, Role::Admin, 2, Role::Admin)
+        },
+        vec![]
+    )));
+}
+
+#[test]
+fn the_floor_ceiling_caps_the_grant_route_only() {
+    let capped = |own, grant, ceiling| KeyFacts {
+        grant,
+        ceiling,
+        ..agent(3, own, 2, Role::Admin)
+    };
+    // A grant above the ceiling credits only up to it.
+    assert!(decide(&push(
+        capped(Role::None, Role::Member, Role::Member),
+        vec![]
+    )));
+    assert!(!decide(&push(
+        capped(Role::None, Role::Member, Role::Guest),
+        vec![]
+    )));
+    assert!(!decide(&push(
+        capped(Role::None, Role::Admin, Role::Member),
+        vec![rule(Req::AdminPush)]
+    )));
+    // The agent's own role is never capped.
+    assert!(decide(&push(
+        capped(Role::Member, Role::Admin, Role::None),
+        vec![]
+    )));
+    assert!(decide(&push(
+        capped(Role::Admin, Role::None, Role::Guest),
+        vec![rule(Req::AdminPush)]
+    )));
+    // Nor is a person's.
+    assert!(decide(&push(
+        KeyFacts {
+            ceiling: Role::None,
+            ..person(3, Role::Member)
         },
         vec![]
     )));

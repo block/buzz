@@ -161,3 +161,81 @@ normalized away the violation. The checker assumes you *did not*.
 Each failure mode has a unit test in
 `crates/buzz-conformance/src/checker.rs::tests` proving the gate bites
 when you'd want it to.
+
+## Git land seam (`src/git_land.rs`, `LAND_SCHEMA_VERSION` = 2)
+
+A separate schema from the ingest seam above, replayed by
+`check_land_trace` against the row protocol of
+[`docs/spec/GitGovernanceLand.tla`](../../docs/spec/GitGovernanceLand.tla)
+and the authority rules of `CreditedRole`/`ViaGrant` in
+[`docs/spec/GitGovernance.tla`](../../docs/spec/GitGovernance.tla). One
+JSON object per line: `{"schema_version": 2, "action": {...}}`.
+
+| Action | Emitted by | Carries |
+|---|---|---|
+| `decide` | `land.rs` `Trace::decide`, one per ref | push, repo, ref, tip, actor, `read_version`, verdict, `valid_until`, evidence, checks, **`authority`**, **`command`** |
+| `land` | `Trace::land` | refs, `cas_version`, `swapped_at`, won/lost |
+| `receipt` | `Trace::receipts`, after commit | verdict, evidence, checks |
+| `read` | `reads::decide` / `decide_in` | repo, actor, door (`fetch`/`state`), `read_version` (`null` = no row held), **`authority`**, outcome (`shown`/`refused`/`moved`) |
+| `cap_set` | the lap or test that wrote a floor or labels document, after commit | repo, the ceiling now in force |
+| `pointer_observed` | fixtures only | the stored refs |
+| `impl_bug` | `LandGuard` drop with no step | seam name |
+
+v2 (PR 3) adds `authority`, `command`, `read` and `cap_set`. Every field
+is required on the wire, including the nullable ones: an emitter that
+forgets one fails to parse rather than reading as a default.
+
+`authority` is the raw input the decision read, from its own snapshot,
+never the role the relay credited:
+
+```jsonc
+{"state": "unavailable"}   // decided before authority was read
+{"state": "read", "admitted": true, "own_role": "none",
+ "owner_role": "admin",    // null: not an owned agent
+ "grant_level": "member",  // the live grant on the route decided, before any cap
+ "cap": "guest"}           // the floor's ceiling for this repo; "admin" when uncapped
+```
+
+The checker credits `none` unless admitted, else
+`max(own_role, min(owner_role, grant_level, cap))`, the grant arm only
+for an owned agent. The own-role arm ignores the cap, so a direct member
+is untouched by it.
+
+`command` is what the decision was asked to permit, so the checker can
+recover the role it needs (`baseline` and `Req::AdminPush` in
+`buzz-git-gate`):
+
+```jsonc
+{"op": "unavailable"}      // refused before the command was read
+{"op": "push", "create": false, "delete": true, "fast_forward": false,
+ "is_branch": true, "admin_push": false}  // admin_push: an AdminPush rule governs the ref
+{"op": "settings"}         // the default-branch land: admin, even as a no-op
+```
+
+A create, or a fast-forward of a branch that is not a delete, needs
+member unless `admin_push`; everything else needs admin.
+
+### What fails
+
+- **IllegalTransition:** an `allow` whose credited role is below what its
+  `command` needs, or whose `command` or `authority` is `unavailable`; a
+  `read` shown below guest, on `unavailable` authority, or with no row
+  held; plus the v1 land rules (land without an allow, an undecided tip,
+  a receipt that differs from its decision).
+- **StateMismatch:** a `read` refused on `read` authority that credits
+  guest or more; a `decide` or `read` whose `cap` differs from the last
+  `cap_set` for its repo; a land whose `cas_version` differs from the
+  decision's `read_version` or that swapped at or after `valid_until`; a
+  pointer that moved with no won land.
+- **CoverageBreach:** an `impl_bug`, a decision with no receipt, a
+  required action kind that never appeared, or an empty trace.
+
+A cap write bumps no repository's `authority_version`
+(`buzz-db/src/store/governance.rs`, authority fences), so `read_version`
+cannot show a stale ceiling; `cap_set` is the witness that can.
+
+Fixtures: `tests/fixtures/git_land_*.jsonl`, built in
+`tests/git_land_fixtures.rs` and compared byte for byte
+(`BUZZ_CONFORMANCE_UPDATE=1` to regenerate). PR 3 adds
+`git_land_cap_lowered.jsonl` (good) and `git_land_bad_{stale_cap,
+over_cap_allow,member_capped_delete}.jsonl`.

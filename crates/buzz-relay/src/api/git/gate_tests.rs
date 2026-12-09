@@ -532,6 +532,7 @@ fn a_restricted_relay_admits_an_agent_through_its_owner() {
             read,
             None,
             Some(buzz_core::channel::MemberRole::Member),
+            None,
             false,
             &BTreeSet::new(),
         )
@@ -656,4 +657,60 @@ fn git_controller_is_independent_of_the_grant_issuer() {
     assert!(!c.lands());
     c.rows = vec![approve(2, BOB)];
     assert!(c.lands());
+}
+
+#[test]
+fn floor_label_max_grant_caps_delegated_pushes_only() {
+    let mut p = policy(vec![], vec![]);
+    p.floor.value.1.insert(
+        "tier".into(),
+        LabelDefinition {
+            values: BTreeSet::from(["prod".into(), "core".into()]),
+            default: Some("prod".into()),
+            max_grant: BTreeMap::from([
+                ("prod".into(), GrantAction::Read),
+                ("core".into(), GrantAction::Push),
+            ]),
+        },
+    );
+    p.labels.value.insert("tier".into(), "prod".into());
+
+    // Agent acting via push grant (no direct role) is refused when ceiling is read.
+    let mut capped = Case::new(p.clone());
+    capped.pusher = git_land::KeyFacts {
+        key: Facts {
+            channel_role: None,
+            ..facts("member")
+        },
+        owner: Some((hex::decode(OWNER).unwrap(), facts("admin"))),
+    };
+    capped.grant = Some(buzz_core::channel::MemberRole::Member);
+    assert!(!capped.lands(), "read ceiling must block push grant");
+
+    // Direct channel member without a grant is unaffected by the delegation cap.
+    let mut direct = Case::new(p.clone());
+    direct.pusher = person("member");
+    direct.grant = None;
+    assert!(direct.lands(), "direct member must ignore delegation cap");
+
+    // Agent with manage grant capped at push can fast-forward but cannot delete.
+    p.labels.value.insert("tier".into(), "core".into());
+    let mut ff_case = Case::new(p.clone());
+    ff_case.pusher = capped.pusher.clone();
+    ff_case.grant = Some(buzz_core::channel::MemberRole::Admin);
+    assert!(ff_case.lands(), "push ceiling allows fast-forward");
+
+    let mut del_case = Case::new(p);
+    del_case.pusher = capped.pusher;
+    del_case.grant = Some(buzz_core::channel::MemberRole::Admin);
+    del_case.updates = vec![RefUpdate {
+        ref_name: MAIN.into(),
+        kind: UpdateKind::Delete,
+        old_oid: OLD.into(),
+        new_oid: ZERO_OID.into(),
+    }];
+    assert!(
+        !del_case.lands(),
+        "push ceiling must block ref deletion even with a manage grant"
+    );
 }

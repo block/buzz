@@ -71,6 +71,24 @@ guard at entry — that's enforced by code review, not by the harness.
   wrong, both pass. Spec correctness is the proof obligation of
   `docs/spec/MultiTenantRelay.tla`, machine-checked by TLC.
 
+- **Git land seam: what the v2 cap rules do not see.**
+  - `cap_set` comes from the lap or test that made the write, not from
+    the production floor and labels writers. A relay path that changes a
+    ceiling with no test around it records nothing, and the checker
+    cannot tell a stale ceiling from a fresh one there.
+  - "The next request honours a lowered cap" is checked only for
+    decisions that started after the `cap_set` write committed. A decision
+    that read before the commit may report the old ceiling and is in
+    spec. The trace has no start time, so ordering comes from the order
+    in which the lap issues requests, not from the trace.
+  - `authority` and `command` are what the emitter says it read. A relay
+    that computes the right inputs and then decides with different ones
+    is caught only where the verdict contradicts the inputs. The Verus
+    proof of `decide`, not replay, covers the pure gate.
+  - Approvers' keys, reviewer counting and check evidence are not
+    re-derived. The checker judges only whether the pusher's authority
+    reaches the command's role.
+
 ## What turning the harness off means
 
 `Tracer = NoopTracer` (the production default) makes every emit and

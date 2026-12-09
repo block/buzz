@@ -3468,7 +3468,11 @@ mod external_infra {
     async fn a_read_is_decided_once_under_current_authority() {
         for door in ["advertisement", "upload-pack", "default branch"] {
             for case in ["revoked before", "revoked after", "moved", "unrecorded"] {
-                let f = Fixture::new().await;
+                let mut f = Fixture::new().await;
+                let tracer = Arc::new(VecLandTracer::default());
+                let mut state = (*f.state).clone();
+                state.land_tracer = tracer.clone();
+                f.state = Arc::new(state);
                 f.floor().await;
                 let community = f.tenant.community();
                 let picked = f.snapshot().await;
@@ -3538,6 +3542,7 @@ mod external_infra {
                     _ => None,
                 };
                 let router = super::super::super::transport::git_router(f.state.clone());
+                tracer.take();
                 let read = tokio::spawn(async move { router.oneshot(request).await.unwrap() });
                 if let Some((arrived, release)) = hook {
                     tokio::time::timeout(std::time::Duration::from_secs(30), arrived)
@@ -3551,8 +3556,9 @@ mod external_infra {
                     }
                     release.notify_one();
                 }
-                let landed = f.snapshot().await.digest;
                 let response = read.await.unwrap();
+                let steps = tracer.take();
+                let landed = f.snapshot().await.digest;
                 if case == "unrecorded" {
                     sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
                         "DROP TRIGGER {fail} ON audit_log; DROP FUNCTION {fail}()"
@@ -3581,6 +3587,35 @@ mod external_infra {
                 .unwrap();
                 match case {
                     "revoked before" => {
+                        buzz_conformance::git_land::check_land_trace(&steps, &["read"])
+                            .expect("the final door's refused read replays");
+                        let expected_version: i64 = sqlx::query_scalar(
+                            "SELECT authority_version FROM git_repo_names WHERE community_id=$1 AND repo_id=$2 AND owner_pubkey=$3",
+                        )
+                        .bind(community.as_uuid())
+                        .bind(&f.repo)
+                        .bind(&owner)
+                        .fetch_one(&f.pool)
+                        .await
+                        .unwrap();
+                        assert!(
+                            matches!(
+                                steps.as_slice(),
+                                [buzz_conformance::git_land::LandStep {
+                                    action: buzz_conformance::git_land::LandAction::Read {
+                                        authority: buzz_conformance::git_land::Authority::Read {
+                                            own_role: buzz_conformance::git_land::Role::None,
+                                            owner_role: None,
+                                            ..
+                                        },
+                                        outcome: buzz_conformance::git_land::ReadOutcome::Refused,
+                                        read_version: Some(read_version),
+                                        ..
+                                    }, ..
+                                }] if *read_version == u64::try_from(expected_version).unwrap()
+                            ),
+                            "{label}: {steps:?}"
+                        );
                         assert_eq!(status, StatusCode::NOT_FOUND, "{label}");
                         assert!(!served, "{label}");
                         assert!(rows.is_empty(), "{label}: refused, unrecorded");
