@@ -123,3 +123,34 @@ The integration replay is the **next** ratchet — once the read-seam
 emitter lands on Eva's integration branch the harness will drive the
 existing e2e suite with a `JsonlTracer` per request and assert
 `check_trace` for every captured trace.
+
+## Discussion audience (`discussion`)
+
+`check_discussion_trace` replays `docs/spec/GitDiscussionAudience.tla`'s
+five properties against facts the relay emits. Its fixtures run in
+`cargo test -p buzz-conformance --test discussion_fixtures`. Traces
+recorded from live laps replay with
+`BUZZ_DISCUSSION_TRACES=<dir> BUZZ_DISCUSSION_SEAMS=fanout,req_history,search,count,http_query,http_count cargo test -p buzz-conformance --test discussion_replay`.
+What it still does not see:
+
+- **Resolution from tags.** The checker derives a reply's repository from
+  its root's stamp. It does not parse tags, so a root event's own stamp,
+  and an unresolved reply to a non-repository root, are taken as the relay
+  wrote them. Whether a signed `a` tag names the right repository belongs to
+  the classifier's SQL tests.
+- **Write-site facts are trusted.** Membership, binding, visibility and
+  grants come from `member`, `bind`, `visibility` and `grant` facts emitted
+  where they are written. A write path that doesn't emit is invisible, and
+  so is a change the database makes without the relay. The checker can catch
+  a decision that disagrees with those writes. It cannot catch writes that
+  are wrong themselves.
+- **Credential scope.** `in_scope` is the decision's own reading. No
+  write-site fact backs it, so a wrong scope reading is not detected.
+- **Withheld events are not judged further.** A withhold is always allowed.
+  Over-withholding is a liveness bug, which the laps' positive controls
+  catch, not this checker.
+- **Fixture preludes.** A rolling-upgrade scenario starts from state an old
+  relay wrote (`origin: fixture`). That state is the test's claim, not
+  something observed.
+- **Ancestry bound.** The checker restates the relay's depth bound of 16
+  links. It does not restate the 128-node budget.

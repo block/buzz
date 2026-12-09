@@ -367,6 +367,21 @@ tracer armed (tests; production uses `NoopLandTracer`). Three limits apply:
 - The relay emits no `PointerObserved`. Only fixtures do, so replay never
   checks that the stored pointer moved only by a won land.
 
+`buzz_conformance::discussion` replays discussion audience against the
+five properties of `GitDiscussionAudience.tla`. The relay emits each ingest
+stamp, each delivery candidate on every path (live, history, search, count),
+each eviction at membership revocation, and the membership, binding and grant
+writes. The checker rebuilds audience from those writes and never trusts the
+inputs a delivery reports. Three limits apply (full list in
+`crates/buzz-conformance/LIMITS.md`):
+
+- It derives a reply's repository from its root's stamp and parses no tags.
+  A root's own stamp is taken as written.
+- A membership, binding or grant write that emits no fact is invisible to
+  it, and so is credential scope (`in_scope`).
+- Withholding is always allowed. Over-withholding is caught by the laps,
+  not by the replay.
+
 **Limits the decision keeps on purpose.** Each one fails closed or is
 documented as unsupported:
 
