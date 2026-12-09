@@ -81,11 +81,11 @@ async fn cluster_global_concurrent_dm_creation_reports_only_the_inserter() {
                 create_dm_if_missing(&second_pool, community, &[&author, &recipient], &author).await
             }
         });
-        let both_at_insert = tokio::time::timeout(Duration::from_secs(10), async {
+        let both_waiting = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 let waiting: i64 = sqlx::query_scalar(
                     "SELECT count(*) FROM pg_locks WHERE pid = ANY($1) \
-                     AND relation = 'channels'::regclass AND NOT granted",
+                     AND NOT granted AND (relation = 'channels'::regclass OR locktype = 'advisory')",
                 )
                 .bind(&pids)
                 .fetch_one(db.pool())
@@ -99,7 +99,8 @@ async fn cluster_global_concurrent_dm_creation_reports_only_the_inserter() {
         })
         .await;
         barrier.rollback().await.expect("release inserts");
-        both_at_insert.expect("both callers must reach INSERT before the barrier is released");
+        // A caller waiting on the other caller's admission lock is also in the race.
+        both_waiting.expect("both callers must contend before the barrier is released");
         let (first_result, second_result) = tokio::time::timeout(Duration::from_secs(10), async {
             tokio::join!(first_task, second_task)
         })

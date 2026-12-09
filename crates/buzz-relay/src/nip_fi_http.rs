@@ -513,8 +513,8 @@ where
     }
     let communities = communities.into();
 
-    // Off and Shadow: the NIP-98 result passes through unchanged (legacy
-    // behavior); shadow only records the enforce verdict.  [FI-INV-15 exemption]
+    // Off and Shadow use the NIP-98 identity. Shadow records the NIP-FI enforce
+    // verdict, and the separate group binding policy still applies.
     if !mode.restricts() {
         let proof = extract_nip98();
         if mode.observes_only() {
@@ -2101,6 +2101,8 @@ mod tests {
         agent: PublicKey,
         owner: PublicKey,
     ) {
+        let mut state = state.clone();
+        state.empty_group_bindings_for_test = true;
         let verifier = AgentVerifier(crate::nip_fi_shadow_session::tests::owned_assertion(
             agent, owner,
         ));
@@ -2112,7 +2114,7 @@ mod tests {
             Some(&verifier as &dyn VerifyAssertion),
             NipFiMode::Shadow,
             &AlwaysAdmitStubDenyMap,
-            Some(state),
+            Some(&state),
         )
         .await;
         assert!(admission.is_ok(), "shadow admits");

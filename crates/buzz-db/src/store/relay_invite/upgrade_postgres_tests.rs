@@ -771,10 +771,11 @@ async fn migration_schema_optional_expiry_keeps_populated_invites_and_admits_per
         .execute(&pool)
         .await
         .unwrap();
-    assert!(matches!(
-        claim_outcome(&pool, community, &exhausted.code).await,
-        ClaimOutcome::Joined { .. }
-    ));
+    sqlx::query("UPDATE relay_invites SET use_count = max_uses WHERE id = $1")
+        .bind(exhausted.invite_id)
+        .execute(&pool)
+        .await
+        .unwrap();
     let before = invite_rows(&pool).await;
 
     crate::migration::run_migrations(&pool).await.unwrap();
