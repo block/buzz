@@ -1479,7 +1479,16 @@ async fn a_timed_out_start_leaves_a_newer_generation_alone() {
         tx.commit().await.expect("commit");
     };
     let (started, ()) = tokio::join!(start, operator);
-    assert!(started.is_err(), "the capture timed out");
+    // The fallback ran to its fenced write: a failed lock or UPDATE would
+    // return a different error.
+    assert!(
+        matches!(
+            &started,
+            Err(DbError::InvalidData(message))
+                if message == "backfill start failed: bound capture exceeded its time bound"
+        ),
+        "{started:?}"
+    );
 
     let after = row(&store, &definition).await;
     assert_eq!(after.generation, before.generation + 1);
