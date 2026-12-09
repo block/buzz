@@ -331,7 +331,7 @@ async fn scrub_keeps_multiple_ancestors_and_matches_manual_delete_counters() {
     let mut summaries = Vec::new();
     for thread in [&root, &root2] {
         let summary = db
-            .get_thread_summary(c, thread.id.as_bytes())
+            .get_thread_summary(Scope::Community(c), thread.id.as_bytes())
             .await
             .unwrap()
             .unwrap();

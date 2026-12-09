@@ -1512,7 +1512,7 @@ mod postgres_tests {
             (3, 2)
         );
         let window = db
-            .get_channel_window(community, channel, 10, None, None)
+            .get_channel_window(Scope::Channel(community, channel), 10, None, None)
             .await
             .expect("window");
         let window_summary = window
@@ -1524,8 +1524,7 @@ mod postgres_tests {
         assert_eq!(window_summary.agent_descendant_count, 2);
         let resolved = db
             .resolve_thread_root_summaries(
-                community,
-                channel,
+                Scope::Channel(community, channel),
                 &[agent_reply.id.as_bytes().to_vec()],
             )
             .await
@@ -1533,7 +1532,7 @@ mod postgres_tests {
         assert_eq!(resolved[0].1.agent_descendant_count, 2);
 
         db.soft_delete_event_and_update_thread(
-            community,
+            Scope::Community(community),
             agent_reply.id.as_bytes(),
             Some(root.id.as_bytes()),
             Some(root.id.as_bytes()),
@@ -1541,7 +1540,7 @@ mod postgres_tests {
         .await
         .expect("delete agent reply");
         db.soft_delete_event_and_update_thread(
-            community,
+            Scope::Community(community),
             human_reply.id.as_bytes(),
             Some(root.id.as_bytes()),
             Some(root.id.as_bytes()),
@@ -1565,9 +1564,8 @@ mod postgres_tests {
             .expect("sign deletion");
         let (_, _, deleted, _) = db
             .insert_deletion_event(
-                community,
+                Scope::Channel(community, channel),
                 &deletion,
-                Some(channel),
                 None,
                 &[crate::event::DeletionTarget {
                     event_id: nested_agent_reply.id.as_bytes(),
