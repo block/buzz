@@ -113,6 +113,13 @@ Each registration binds the source agent’s `agent_pubkey` to the individual’
 Configure clients with the gateway’s external HTTPS origin. Use the same origin
 when signing requests to the owner API.
 
+For custody-backed relays behind an encrypted private transport, set
+`BUZZ_WEBHOOK_RELAY_WS_CONNECT_ADDR` to its trusted endpoint, such as
+`relay.internal.example.org:80`. The gateway uses plaintext WebSockets to
+that endpoint and keeps the public community URL for the Host header,
+identity assertion and NIP-42 proof. The private transport must encrypt
+and authenticate the connection between workloads.
+
 ## Run it locally
 
 This walkthrough runs a relay, the gateway, and a fake GitHub webhook on one
