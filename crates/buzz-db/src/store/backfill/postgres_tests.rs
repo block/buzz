@@ -1493,7 +1493,12 @@ async fn a_timed_out_start_leaves_a_newer_generation_alone() {
     let after = row(&store, &definition).await;
     assert_eq!(after.generation, before.generation + 1);
     assert_eq!(
-        (after.state, after.attempts, after.retry_at, after.last_error),
+        (
+            after.state,
+            after.attempts,
+            after.retry_at,
+            after.last_error
+        ),
         (BackfillState::Pending, 0, None, None),
         "the old timeout charges nothing to the retried generation"
     );
