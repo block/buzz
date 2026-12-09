@@ -49,7 +49,7 @@ async fn link_nip_oa_owner(
 /// nothing governs yet under governance. Adopt each one's pending legacy
 /// pushes first, which governance would otherwise strand
 /// (`docs/git-on-object-storage.md`, rollout). The command's own checks run
-/// first, in a transaction that changes nothing, so a command that will be
+/// first, in a transaction that commits nothing, so a command that will be
 /// refused, or is a replay, touches no repository and no object; the
 /// governance transaction checks everything again.
 async fn adopt_before_governing(

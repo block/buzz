@@ -3213,7 +3213,6 @@ mod external_infra {
         let reader = buzz_db::git_visibility::Reader {
             pubkey: f.member.public_key().to_bytes(),
             channel_ids: None,
-            relay: f.state.relay_keypair.public_key().to_bytes(),
         };
         let hydrate = || {
             f.state.search.hydrate_hits(

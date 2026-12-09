@@ -1139,12 +1139,13 @@ quint run docs/spec/GitCache.qnt --main fixed --invariant safety \
 Each fault module violates the invariant named in the table; `adoptForkOnly`
 also violates `noStrand`, since a fork it adopts strands the next load.
 `oneHopAdoptOnly` and `sweepSwallowsOnly` need deep traces: 20,000 samples
-can miss them, and 200,000 finds both. The enable adopts first: after the command is authorized it sweeps the
-repository through `adopted`, refuses the command if that check fails, and
-then commits governance. The model takes "after the command is
-authorized" as a precondition of `sweep` and doesn't prove that ordering;
-in the code at 9ee6294a0, `newly_governed` runs the command's own `admit`
-first and selects only repositories nothing governs yet, and
+can miss them, and 200,000 finds both. The enable adopts first: after the
+command is authorized it sweeps the repository through `adopted`, refuses
+the command if that check fails, and then commits governance. The model
+takes "after the command is authorized" as a precondition of `sweep` and
+doesn't prove that ordering; in the code at 9ee6294a0, `newly_governed` runs
+the command's own `admit` first and selects only repositories nothing
+governs yet, and
 `r9_a_refused_or_replayed_enable_touches_no_repository` checks that a
 refused command or a replay moves no row. A repository with no row is left
 for its first load to seed. The sweep and the commit are two steps, and a

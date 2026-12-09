@@ -2015,7 +2015,6 @@ async fn kindless_replica_candidates_recheck_git_on_primary() {
     let reader = crate::git_visibility::Reader {
         pubkey: owner.public_key().to_bytes(),
         channel_ids: None,
-        relay: nostr::Keys::generate().public_key().to_bytes(),
     };
     let hits = search
         .search_git_visible(&fts, reader.clone())
