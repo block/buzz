@@ -1897,3 +1897,45 @@ async fn presence_withdraws_seats_in_members_only_communities_and_groups() {
     mock.server.abort();
     let _ = mock.server.await;
 }
+
+/// Closing a community or changing its NIP-FI policy goes through the host
+/// invalidation, locally and on every peer: each wakes the sweep, so a seat
+/// the change withdraws goes now rather than at the next tick.
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn community_policy_changes_wake_the_sweep_here_and_on_peers() {
+    let fixture = crate::api::bridge::postgres_tests::bridge_handler_test_state()
+        .await
+        .unwrap();
+    let mut state = (*fixture).clone();
+    let mock = Mock::start().await;
+    state.livekit = Arc::new(mock.control.clone().into());
+    let community = buzz_core::CommunityId::from_uuid(Uuid::new_v4());
+    let woken = || {
+        tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            mock.control.wake.notified(),
+        )
+    };
+    assert!(woken().await.is_err(), "control: nothing woke the sweep");
+    state.invalidate_community_host(&buzz_core::TenantContext::resolved(
+        community,
+        "policy.local",
+    ));
+    assert!(
+        woken().await.is_ok(),
+        "a local policy change left seats until the tick"
+    );
+    state.apply_cache_invalidation(
+        community,
+        buzz_pubsub::cache_invalidation::CacheInvalidation::CommunityHost {
+            host: "policy.local".into(),
+        },
+    );
+    assert!(
+        woken().await.is_ok(),
+        "a peer's policy change left seats until the tick"
+    );
+    mock.server.abort();
+    let _ = mock.server.await;
+}

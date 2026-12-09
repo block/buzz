@@ -2302,6 +2302,7 @@ impl AppState {
             CacheInvalidation::CommunityHost { host } => {
                 self.tenant_host_cache.invalidate(&host);
                 self.community_active.invalidate(&community_id);
+                self.request_livekit_sweep();
             }
             CacheInvalidation::Membership { channel_id, pubkey } => {
                 self.invalidate_membership_local(community_id, channel_id, &pubkey);
@@ -2323,9 +2324,11 @@ impl AppState {
 
     /// Drop the host's policy/routing snapshot locally and best-effort on peers.
     /// Lease expiry, not notification delivery, protects acceptance consistency.
+    /// A policy change may withdraw a huddle seat: the sweep re-judges them.
     pub fn invalidate_community_host(&self, tenant: &TenantContext) {
         self.tenant_host_cache.invalidate(tenant.host());
         self.community_active.invalidate(&tenant.community());
+        self.request_livekit_sweep();
         self.spawn_cache_invalidation(
             tenant,
             CacheInvalidation::CommunityHost {
