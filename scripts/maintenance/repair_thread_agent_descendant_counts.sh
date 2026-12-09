@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
-# OUT-OF-BAND MAINTENANCE: recounts thread_agent_reply_counts (migration 0112)
-# for thread roots written before the relay counted `audience=agents` replies.
+# OUT-OF-BAND MAINTENANCE: recounts thread_agent_reply_counts (migration
+# 20261209200057) for thread roots written before the relay counted
+# `audience=agents` replies.
 # Until it runs, those threads report 0 agent replies, so clients show every
 # reply, as they did before the field existed.
 #
 # Run it only after every serving relay counts agent-audience replies on
-# insert and delete (the release that ships migration 0112) and older relays
-# have drained. An older relay keeps adding and deleting replies without
+# insert and delete (the release that ships migration 20261209200057) and older
+# relays have drained. An older relay keeps adding and deleting replies without
 # updating the table, so counts it touches would drift again.
 #
 # Safe to rerun: each root's count is recomputed from its live replies, never
