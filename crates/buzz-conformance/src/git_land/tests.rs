@@ -23,7 +23,14 @@ fn decide(git_ref: &str, tip: &str, read_version: u64, verdict: LandVerdict) -> 
         verdict,
         valid_until: None,
         evidence: ids(&["a1"]),
-        checks: ids(&["ci1"]),
+        checks: BTreeSet::new(),
+        check_snapshot: Some(CheckSnapshot {
+            community: id("community"),
+            head: id(tip),
+            base: id("t0"),
+            requirements: vec![],
+            statements: vec![],
+        }),
     })
 }
 
@@ -43,7 +50,7 @@ fn receipt(git_ref: &str, verdict: LandVerdict) -> LandStep {
         git_ref: git_ref.to_string(),
         verdict,
         evidence: ids(&["a1"]),
-        checks: ids(&["ci1"]),
+        checks: BTreeSet::new(),
     })
 }
 
@@ -192,7 +199,7 @@ fn receipt_must_record_the_evidence_and_checks_counted() {
         if omit_evidence {
             evidence.clear();
         } else {
-            checks.clear();
+            checks.insert(id("unexpected-check"));
         }
         illegal_at(check_land_trace(&t, ALL), 2);
     }

@@ -16,7 +16,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use buzz_conformance::git_land::{check_land_trace, CasOutcome, LandAction, LandStep, LandVerdict};
+use buzz_conformance::git_land::{
+    check_land_trace, CasOutcome, CheckSnapshot, LandAction, LandStep, LandVerdict,
+};
 use buzz_conformance::transitions::TransitionError;
 use buzz_conformance::{ActorLabel, OpaqueId};
 
@@ -55,7 +57,14 @@ fn decide(push: &str, read_version: u64, valid_until: u64, verdict: LandVerdict)
         verdict,
         valid_until: Some(valid_until),
         evidence: ids(&["approval-d"]),
-        checks: ids(&["ci-pass-3"]),
+        checks: BTreeSet::new(),
+        check_snapshot: Some(CheckSnapshot {
+            community: id("community"),
+            head: id("t1"),
+            base: id("t0"),
+            requirements: vec![],
+            statements: vec![],
+        }),
     })
 }
 
@@ -75,7 +84,7 @@ fn receipt(push: &str, verdict: LandVerdict) -> LandStep {
         git_ref: MAIN.to_string(),
         verdict,
         evidence: ids(&["approval-d"]),
-        checks: ids(&["ci-pass-3"]),
+        checks: BTreeSet::new(),
     })
 }
 
@@ -267,3 +276,6 @@ fn a_decision_without_valid_until_does_not_parse() {
     v["action"].as_object_mut().unwrap().remove("swapped_at");
     assert!(serde_json::from_value::<LandStep>(v).is_err());
 }
+
+#[path = "git_land_fixtures/checks.rs"]
+mod checks;

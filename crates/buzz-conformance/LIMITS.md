@@ -123,3 +123,28 @@ The integration replay is the **next** ratchet — once the read-seam
 emitter lands on Eva's integration branch the harness will drive the
 existing e2e suite with a `JsonlTracer` per request and assert
 `check_trace` for every captured trace.
+
+## Git check evidence replay
+
+The Git land checker compares admitted check statements, effective
+requirements, decisions and committed receipts from an instrumented run.
+For a captured admission, its fenced repo version identifies which
+decisions must see it, independent of emitter order. The checker can
+start from audit history read by a decision after tracing began, but it
+cannot independently establish whether that history is complete. A
+missing historical statement is detectable only if another captured fact
+makes the omission observable.
+
+The checker takes effective requirements and the update's original inputs
+from the deciding snapshot. It does not re-derive those requirements from
+the policy documents or verify the signed event, Git graph, database
+query, or SQL isolation. It checks conflicting terminal states observed
+in admitted history. Refused attempts and event-id replays do not produce
+an admission record. The guard covers armed append paths. Scenario
+requirements cover the actions named by the scenario, and a missing
+uncaptured append outside those paths can be invisible.
+
+The receipt comparison depends on emitting the committed receipt's actual
+check IDs. It cannot establish persistence if the emitter reconstructs the
+receipt from the decision. Multi-process replay likewise needs admission and
+decision traces collected into the same input to compare them.

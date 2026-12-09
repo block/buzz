@@ -161,3 +161,51 @@ normalized away the violation. The checker assumes you *did not*.
 Each failure mode has a unit test in
 `crates/buzz-conformance/src/checker.rs::tests` proving the gate bites
 when you'd want it to.
+
+## Git check evidence in land schema v3
+
+The Git land stream uses `LAND_SCHEMA_VERSION` independently of the tenant
+stream above. Version 3 adds the check evidence action and a required
+`check_snapshot` on `decide`.
+
+- `evidence_admitted { statement, repo_version }` records a committed check
+  append. The version comes from the admission transaction's exclusive repo
+  fence. An event-id replay or refusal creates no append. Arm the admission
+  guard on the check append path so a committed append without an action
+  produces `impl_bug`. A captured scenario expecting an append also requires
+  `evidence_admitted` when it calls the checker.
+- `statement` carries the audit sequence `seq`, producer label, check name,
+  signed subject, run, and status. The subject carries community, repository,
+  destination ref, head, base, context, and `merge_oid`. The latter is
+  required on the wire and is null outside merge context. A run encodes as
+  `{"type":"signed","run":17}` or `{"type":"legacy"}`. Status is pending,
+  passed, or failed.
+- `decide.check_snapshot` carries the community, incoming head, observed base,
+  effective `requirements` (check name, trusted producer or explicit null,
+  and context), and raw `statements` from the decision transaction. The surrounding decision has the
+  repo, ref, proposed published tip, and `read_version`. Preserve the candidate
+  statements before filtering on run or status. A denial before evaluation
+  uses explicit null and empty `checks`. Evaluated decisions carry a snapshot
+  even when they have no required checks.
+- `decide.checks` identifies what the decision counted by audit sequence.
+  `receipt.checks` identifies what the durable receipt stored. Read each from
+  its own result. Copying either set from the other hides a receipt mismatch.
+
+For an effective requirement, replay binds the exact producer and context.
+A requirement without a trusted producer is unmet.
+A commit-bound check matches the head. Target binding also matches the ref
+and observed base. Merge binding matches those fields and the published tip.
+For the matching subject, the highest signed run takes precedence. If only
+legacy statements exist, the greatest audit sequence takes precedence.
+A pending statement cannot undo a terminal result. Repeated passes for one
+run continue to credit the first admitted pass. Replay compares the computed
+credits with the reported set on both allows and denials, and refuses an
+allow with any unmet requirement.
+
+Check admissions and decisions may emit out of order. Replay compares
+`repo_version` with `read_version` for the same repo and community. A matching
+admission visible at that version must appear in the decision snapshot. An
+admission after that version cannot appear. When two actions describe the
+same audit identity, they must carry the same statement. Missing visible rows,
+future rows, and identity changes are state mismatches. Conflicting terminal
+statuses and wrong credits are illegal transitions.

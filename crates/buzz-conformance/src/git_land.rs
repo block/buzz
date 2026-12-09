@@ -36,8 +36,16 @@ use serde::{Deserialize, Serialize};
 use crate::transitions::TransitionError;
 use crate::{ActorLabel, OpaqueId};
 
+mod checks;
+
+pub use checks::{
+    CheckContext, CheckRequirement, CheckRun, CheckSnapshot, CheckStatement, CheckStatus,
+    CheckSubject,
+};
+use checks::{CheckDecision, CheckReplay};
+
 /// Land-seam schema version. Bump on any backwards-incompatible change.
-pub const LAND_SCHEMA_VERSION: u32 = 1;
+pub const LAND_SCHEMA_VERSION: u32 = 3;
 
 /// The decision for one ref update.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -89,9 +97,19 @@ pub enum LandAction {
         valid_until: Option<u64>,
         /// The approvals the decision counted, opaque.
         evidence: BTreeSet<OpaqueId>,
-        /// The newest trusted passing result it relied on for each required
-        /// check, opaque.
+        /// Audit identities of the check results that the decision counted.
         checks: BTreeSet<OpaqueId>,
+        /// Raw history and effective check rules read for this update, or null
+        /// for a denial before check evaluation. Required on the wire.
+        #[serde(deserialize_with = "Option::deserialize")]
+        check_snapshot: Option<CheckSnapshot>,
+    },
+    /// A check statement committed to the evidence log.
+    EvidenceAdmitted {
+        /// The statement actually admitted.
+        statement: CheckStatement,
+        /// Authority version returned by the admission's exclusive repo fence.
+        repo_version: u64,
     },
     /// The relay attempted to publish a push by swapping the pointer.
     Land {
@@ -145,6 +163,7 @@ impl LandAction {
     pub fn kind(&self) -> &'static str {
         match self {
             LandAction::Decide { .. } => "decide",
+            LandAction::EvidenceAdmitted { .. } => "evidence_admitted",
             LandAction::Land { .. } => "land",
             LandAction::Receipt { .. } => "receipt",
             LandAction::PointerObserved { .. } => "pointer_observed",
@@ -270,6 +289,9 @@ pub fn check_land_trace(trace: &[LandStep], required: &[&str]) -> Result<(), Tra
     // repo -> what its pointer must name, once observed.
     let mut pointer: BTreeMap<&OpaqueId, BTreeMap<String, OpaqueId>> = BTreeMap::new();
 
+    let mut check_replay = CheckReplay::default();
+    let mut check_decisions = Vec::new();
+
     for (i, step) in trace.iter().enumerate() {
         if step.schema_version != LAND_SCHEMA_VERSION {
             return Err(illegal(
@@ -292,8 +314,25 @@ pub fn check_land_trace(trace: &[LandStep], required: &[&str]) -> Result<(), Tra
                 valid_until,
                 evidence,
                 checks,
+                check_snapshot,
                 ..
             } => {
+                if let Some(snapshot) = check_snapshot {
+                    for statement in &snapshot.statements {
+                        check_replay.observe(i, statement)?;
+                    }
+                    let decision = CheckDecision {
+                        repo,
+                        git_ref,
+                        new_tip,
+                        read_version: *read_version,
+                        snapshot,
+                    };
+                    decision.verify(i, *verdict, checks)?;
+                    check_decisions.push((i, decision));
+                } else if *verdict == LandVerdict::Allow || !checks.is_empty() {
+                    return Err(illegal(i, format!("{git_ref} has no check snapshot")));
+                }
                 if *repo_of.entry(push).or_insert(repo) != repo {
                     return Err(illegal(
                         i,
@@ -312,6 +351,10 @@ pub fn check_land_trace(trace: &[LandStep], required: &[&str]) -> Result<(), Tra
                     return Err(illegal(i, format!("{git_ref} decided twice in one push")));
                 }
             }
+            LandAction::EvidenceAdmitted {
+                statement,
+                repo_version,
+            } => check_replay.admit(i, *repo_version, statement)?,
             LandAction::Land {
                 push,
                 refs,
@@ -418,6 +461,12 @@ pub fn check_land_trace(trace: &[LandStep], required: &[&str]) -> Result<(), Tra
                 return Err(breach(&format!("{seam} exited without recording a step")));
             }
         }
+    }
+
+    // Post-commit emitters can flush out of order. Compare fenced versions
+    // once every admission in the trace is known.
+    for (i, decision) in check_decisions {
+        check_replay.verify_visible_admissions(i, &decision)?;
     }
 
     if let Some(((_, git_ref), _)) = decided.iter().find(|(k, _)| !receipts.contains_key(*k)) {
