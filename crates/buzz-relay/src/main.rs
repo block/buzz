@@ -30,7 +30,8 @@ use buzz_relay::telemetry;
 use buzz_workflow::WorkflowEngine;
 use tokio_util::sync::CancellationToken;
 
-fn buzz_auto_migrate_enabled(value: Option<&str>) -> bool {
+/// Parses an opt-in boolean environment flag: off unless set to true/1/yes/on.
+fn opt_in_flag(value: Option<&str>) -> bool {
     value.map(str::trim).is_some_and(|value| {
         matches!(
             value.to_ascii_lowercase().as_str(),
@@ -390,8 +391,7 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         info!("Postgres connected");
     }
 
-    let auto_migrate =
-        buzz_auto_migrate_enabled(std::env::var("BUZZ_AUTO_MIGRATE").ok().as_deref());
+    let auto_migrate = opt_in_flag(std::env::var("BUZZ_AUTO_MIGRATE").ok().as_deref());
     if auto_migrate {
         let step = StepTimer::start(StartupStep::DbMigrate);
         db.migrate().await.map_err(|e| {
@@ -506,13 +506,17 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
             }
             Err(e) => {
                 if config.require_relay_membership {
-                    error!("Fatal: failed to ensure deployment community with membership enforcement enabled: {e}");
+                    error!(
+                        "Fatal: failed to ensure deployment community with membership enforcement enabled: {e}"
+                    );
                     return Err(anyhow::anyhow!(
                         "Failed to ensure deployment community (required when BUZZ_REQUIRE_RELAY_MEMBERSHIP=true): {e}"
                     ));
                 }
                 step.degrade();
-                error!("Failed to ensure deployment community (non-fatal, membership not required): {e}");
+                error!(
+                    "Failed to ensure deployment community (non-fatal, membership not required): {e}"
+                );
                 None
             }
         }
@@ -579,7 +583,9 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
                     // Membership enforcement is on — a missing owner means no one
                     // can administer the relay. Fail fast rather than silently start
                     // in a broken state.
-                    error!("Fatal: failed to bootstrap relay owner with membership enforcement enabled: {e}");
+                    error!(
+                        "Fatal: failed to bootstrap relay owner with membership enforcement enabled: {e}"
+                    );
                     return Err(anyhow::anyhow!(
                         "Failed to bootstrap relay owner (required when BUZZ_REQUIRE_RELAY_MEMBERSHIP=true): {e}"
                     ));
@@ -1427,7 +1433,9 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
                 Arc::clone(&state),
             )))
         } else {
-            info!("NIP-SL scheduled release loop not started (missing relay_private_key or NIP-FI deferred actions disabled)");
+            info!(
+                "NIP-SL scheduled release loop not started (missing relay_private_key or NIP-FI deferred actions disabled)"
+            );
             None
         };
 
@@ -1538,6 +1546,26 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
             jwks_refresh_cancel.child_token(),
         ));
     }
+
+    // Data backfills (docs/data-backfills.md). Registration and, in automatic
+    // mode, the readiness gate are settled before the health listener binds,
+    // so a required backfill never has a ready interval.
+    let backfill_cancel = CancellationToken::new();
+    let backfill_worker = {
+        let automatic = opt_in_flag(std::env::var("BUZZ_AUTOMATIC_BACKFILLS").ok().as_deref());
+        let backfills = buzz_relay::backfill::Backfills::prepare(
+            &state.db,
+            buzz_relay::backfill::registrations(),
+            automatic,
+            Arc::clone(&state.backfills_incomplete),
+        )
+        .await
+        .map_err(|e| {
+            error!("Backfill startup failed: {e:#}");
+            anyhow::anyhow!("Backfill startup failed: {e:#}")
+        })?;
+        tokio::spawn(backfills.run(backfill_cancel.child_token()))
+    };
 
     let router = build_router(Arc::clone(&state));
     let health_router = build_health_router(Arc::clone(&state));
@@ -1695,6 +1723,15 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     }
     state.community_revalidator_cancel.cancel();
     concurrency_limits_cancel.cancel();
+    // Give the backfill claim back so another relay takes over at once
+    // instead of waiting out the lease. An in-flight batch rolls back.
+    backfill_cancel.cancel();
+    if tokio::time::timeout(std::time::Duration::from_secs(5), backfill_worker)
+        .await
+        .is_err()
+    {
+        tracing::warn!("backfill worker did not stop within 5s");
+    }
     state.dependency_sampler_cancel.cancel();
     state.dependency_completion_publisher_cancel.cancel();
 
@@ -2665,11 +2702,10 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     use super::{
-        buzz_auto_migrate_enabled, counted_partition_audit, idle_timeout_secs,
-        jwks_next_retry_after_failed_refresh, nip_fi_jwks_refresh_loop,
-        refresh_legacy_active_gauge_recency, relay_keypair_from_config,
-        run_jwks_refresh_supervisor, run_periodic_until_cancelled, startup_partition_audit,
-        PartitionAuditSchedule,
+        counted_partition_audit, idle_timeout_secs, jwks_next_retry_after_failed_refresh,
+        nip_fi_jwks_refresh_loop, opt_in_flag, refresh_legacy_active_gauge_recency,
+        relay_keypair_from_config, run_jwks_refresh_supervisor, run_periodic_until_cancelled,
+        startup_partition_audit, PartitionAuditSchedule,
     };
     use metrics::GaugeFn;
     use metrics_util::{
@@ -2954,18 +2990,18 @@ mod tests {
     }
 
     #[test]
-    fn buzz_auto_migrate_is_opt_in() {
-        assert!(!buzz_auto_migrate_enabled(None));
-        assert!(!buzz_auto_migrate_enabled(Some("")));
-        assert!(!buzz_auto_migrate_enabled(Some("false")));
-        assert!(!buzz_auto_migrate_enabled(Some("0")));
-        assert!(!buzz_auto_migrate_enabled(Some("no")));
+    fn opt_in_flags_default_off() {
+        assert!(!opt_in_flag(None));
+        assert!(!opt_in_flag(Some("")));
+        assert!(!opt_in_flag(Some("false")));
+        assert!(!opt_in_flag(Some("0")));
+        assert!(!opt_in_flag(Some("no")));
 
-        assert!(buzz_auto_migrate_enabled(Some("true")));
-        assert!(buzz_auto_migrate_enabled(Some("TRUE")));
-        assert!(buzz_auto_migrate_enabled(Some(" 1 ")));
-        assert!(buzz_auto_migrate_enabled(Some("yes")));
-        assert!(buzz_auto_migrate_enabled(Some("on")));
+        assert!(opt_in_flag(Some("true")));
+        assert!(opt_in_flag(Some("TRUE")));
+        assert!(opt_in_flag(Some(" 1 ")));
+        assert!(opt_in_flag(Some("yes")));
+        assert!(opt_in_flag(Some("on")));
     }
 
     #[test]

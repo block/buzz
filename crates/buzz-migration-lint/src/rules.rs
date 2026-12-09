@@ -65,6 +65,7 @@ pub(crate) fn operator_global_tables(sql: &str) -> BTreeSet<String> {
         "search_index_generations",
         "nip_fi_command_replays",
         "nip_fi_disconnects",
+        "backfills",
     ] {
         if normalized[insert_pos..].contains(&format!("'{value}'")) {
             globals.insert(value.to_owned());

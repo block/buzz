@@ -241,8 +241,8 @@ listener returns the same lifecycle answer but does not change these metrics.
 
 | Metric | Type | Labels | Source |
 |--------|------|--------|--------|
-| `buzz_readiness_checks_total` | counter | `reason` ∈ {`ready`, `shutting_down`} | `/_readiness` |
-| `buzz_readiness_state` | gauge | `check="overall"`; latest private probe observation, 1 ready or 0 shutting down | `/_readiness` |
+| `buzz_readiness_checks_total` | counter | `reason` ∈ {`ready`, `shutting_down`, `backfills_incomplete`} | `/_readiness` |
+| `buzz_readiness_state` | gauge | `check="overall"`; latest private probe observation, 1 ready or 0 not ready | `/_readiness` |
 | `buzz_readiness_dependency_checks_total` | counter | `dependency`, typed bounded `outcome` | dependency sampler |
 | `buzz_readiness_check_duration_seconds` | histogram | `check` only | dependency sampler |
 | `buzz_readiness_dependency_sample_completed_timestamp_seconds` | gauge | none; Unix time the cached report completed | completion publisher |
@@ -282,7 +282,7 @@ present and flat rather than disappearing. And per-report freshness for a human
 reading a single pod is already on the `sample`, `sample_age_seconds`, and
 `sample_interval_seconds` fields of `/_status` above.
 
-The schema has a ceiling of 87 raw Prometheus series per pod: 2 probe reasons,
+The schema has a ceiling of 88 raw Prometheus series per pod: 3 probe reasons,
 11 valid dependency/outcome pairs, 72 histogram series, and 2 gauges (overall lifecycle + completion timestamp). Do not
 add pod, ReplicaSet, version, rollout, error text, SQL, URL, tenant, user,
 community, pubkey, header, query, or other request-controlled labels. A
