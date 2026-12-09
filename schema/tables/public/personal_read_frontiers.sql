@@ -18,7 +18,7 @@ CREATE TABLE personal_read_frontiers (
     engaged_at TIMESTAMPTZ,
     -- The message the last "mark unread from here" that moved the position back
     -- named, and the position it moved it to; read only while through_timestamp
-    -- is still that and through_message_id is NULL. 0126, without a CHECK.
+    -- is still that and through_message_id is NULL. 20261209170110, without a CHECK.
     unread_from_message_id BYTEA,
     unread_from_at TIMESTAMPTZ,
     PRIMARY KEY (community_id, actor, channel_id, root_id)

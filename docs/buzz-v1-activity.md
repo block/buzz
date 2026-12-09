@@ -545,24 +545,25 @@ These are accepted. Each is rare, and the counters above watch the first two.
 - 64 KiB write body; 1 MiB response. DB statement and lock deadlines and an
   eight-second request deadline bound the work.
 
-Apply migrations 0118 to 0126 (or the equivalent desired schema); 0125 is
-search's, described in [the search deployment guide](opensearch-search-deployment.md).
-0123 adds two nullable columns, `event_mentions.read_at` and
-`personal_read_accounts.carry_closed_at`, with no default and no index. 0118 creates
-`channel_heads` and `thread_heads` empty, adds nullable or defaulted columns to
-the three existing tables and makes `personal_read_frontiers.through_timestamp`
-nullable. The two shared tables have no index beyond their primary key: every
-read reaches them by key from the person's own rows. 0119 builds the one new index, on
-`event_mentions` by person and arrival, inline and verifies it. 0124 does the
-same for a partial index on the mentions read on their own, which "mark unread
-from here" scans; it holds only rows with `read_at` set, so it starts empty
-and ingest never writes it. 0126 adds two nullable columns,
+Apply migrations through 20261209170110 (or the equivalent desired schema).
+That also applies search's 0125 and 0126, described in [the search deployment
+guide](opensearch-search-deployment.md). 0123 adds two nullable columns,
+`event_mentions.read_at` and `personal_read_accounts.carry_closed_at`, with no
+default and no index. 0118 creates `channel_heads` and `thread_heads` empty,
+adds nullable or defaulted columns to the three existing tables and makes
+`personal_read_frontiers.through_timestamp` nullable. The two shared tables
+have no index beyond their primary key: every read reaches them by key from
+the person's own rows. 0119 builds the one new index, on `event_mentions` by
+person and arrival, inline and verifies it. 0124 does the same for a partial
+index on the mentions read on their own, which "mark unread from here" scans;
+it holds only rows with `read_at` set, so it starts empty and ingest never
+writes it. 20261209170110 adds two nullable columns,
 `personal_read_frontiers.unread_from_message_id` and `unread_from_at`, with no
 default, no CHECK and no index; only "mark unread from here" writes them, with
-the position it moved back to. A relay built before 0126 never reads or writes
-them. A read returns the message only while the position is still that one,
-so a value left behind once a relay of either build moves the position is
-never returned.
+the position it moved back to. A relay built before 20261209170110 never reads
+or writes them. A read returns the message only while the position is still
+that one, so a value left behind once a relay of either build moves the
+position is never returned.
 0119's inline build is bounded; on a large `event_mentions` build the index
 first (Rollout, step 0). The previous release never reads or writes the new columns, and its
 inserts keep working against the migrated schema.
@@ -612,7 +613,7 @@ WebSocket frames.
 
 Version 2 includes the intents `mark_read`, `mark_unread` with a
 `message_id`, and `carry_unread`. Rows carry `read_through` and `unread_from`
-from relays with migration 0126; the version is unchanged, so a client looks
+from relays with migration 20261209170110; the version is unchanged, so a client looks
 for the keys, and a row without them leaves the line to the client.
 
 Not in this version: a window of rows around a given message, search cursors,

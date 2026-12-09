@@ -1077,14 +1077,16 @@ mod postgres_tests {
             .sql
             .as_str()
             .contains("ALTER TABLE personal_read_accounts ADD COLUMN carry_closed_at TIMESTAMPTZ"));
-        // 0126 records the message "mark unread from here" named.
-        assert!(MIGRATOR
+        // 20261209170110 records the message "mark unread from here" named.
+        let read_anchor = MIGRATOR
             .iter()
-            .find(|m| m.version == 126)
+            .find(|m| m.version == 20261209170110)
             .expect("read anchor migration")
             .sql
-            .as_str()
-            .contains("ADD COLUMN unread_from_message_id BYTEA,\n    ADD COLUMN unread_from_at TIMESTAMPTZ;"));
+            .as_str();
+        assert!(read_anchor.contains("ALTER TABLE personal_read_frontiers"));
+        assert!(read_anchor.contains("ADD COLUMN unread_from_message_id BYTEA"));
+        assert!(read_anchor.contains("ADD COLUMN unread_from_at TIMESTAMPTZ"));
         let frontier_columns = "state text not null default 'default', \
             marked_unread boolean not null default false, \
             seq bigint not null default 0, engaged_at timestamptz, \
