@@ -2119,6 +2119,12 @@ mod tests {
                     )
                 );
                 state.backfills_incomplete.store(false, Ordering::Release);
+                // Reopen the gate on the private probe so the gauge reads ready
+                // again before the shutdown checks below.
+                assert_eq!(
+                    readiness_request(health.clone()).await,
+                    (StatusCode::OK, json!({"status": "ready"}))
+                );
 
                 let histogram_count_before = metric_value(
                     &handle.render(),
