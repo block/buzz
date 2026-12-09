@@ -7756,18 +7756,29 @@ mod external_infra {
         };
         let (loaded, ()) = tokio::join!(
             async {
-                committed_for_write(&f.state, &f.tenant, &repo)
-                    .await
-                    .map(|_| ())
-                    .map_err(|r| r.status())
+                match committed_for_write(&f.state, &f.tenant, &repo).await {
+                    Ok(_) => Ok(()),
+                    Err(r) => {
+                        let status = r.status();
+                        let body = axum::body::to_bytes(r.into_body(), 1024).await.unwrap();
+                        Err((status, String::from_utf8(body.to_vec()).unwrap()))
+                    }
+                }
             },
             race
         );
-        assert_eq!(loaded, Err(StatusCode::SERVICE_UNAVAILABLE));
+        assert_eq!(
+            loaded,
+            Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                "repository cache could not be advanced; retry".to_owned()
+            )),
+            "the advance itself lost"
+        );
         assert_eq!(
             pointer_now(&f).await.map(|(_, digest)| digest).as_ref(),
             Some(&chain[1]),
-            "the lost advance wrote nothing"
+            "the cache stays within the bound"
         );
         assert_eq!(row(&f).await.as_ref(), chain.last(), "nothing landed");
         assert_eq!(next_push(&f, "retry").await, Ok(Verdict::Landed));
