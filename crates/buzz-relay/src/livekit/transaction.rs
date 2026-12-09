@@ -3,7 +3,7 @@ use super::admission::MembershipAdmission;
 use crate::{api::buzz_v1::auth::Error, state::AppState};
 use axum::http::StatusCode;
 use buzz_core::TenantContext;
-use buzz_db::{Scope, WriteScope};
+use buzz_db::WriteScope;
 use uuid::Uuid;
 
 pub(super) fn denied() -> Error {
@@ -29,19 +29,6 @@ pub(super) async fn prepare(
     let mut scopes = vec![huddle, parent];
     scopes.sort_unstable();
     scopes.dedup();
-    let channel = state
-        .db
-        .get_channel_for_event_write(Scope::Channel(tenant.community(), huddle))
-        .await
-        .map_err(|error| match error {
-            buzz_db::DbError::ChannelNotFound(_) => denied(),
-            _ => Error::unavailable(),
-        })?;
-    if (channel.ttl_seconds.is_some() && parent == huddle)
-        || (channel.ttl_seconds.is_none() && parent != huddle)
-    {
-        return Err(denied());
-    }
     let mut tx = state
         .db
         .begin_event_write_transaction(WriteScope::Community(tenant.community()))
@@ -71,13 +58,18 @@ pub(super) async fn prepare(
         if *scope == huddle {
             created_by = creator;
         }
-        let live = buzz_db::channel_members::channel_write_settings_in_transaction(
+        let Some(live) = buzz_db::channel_members::channel_write_settings_in_transaction(
             membership.tx(),
             *scope,
         )
         .await
-        .map_err(|_| Error::unavailable())?;
-        if archived.is_some() || live.is_none() {
+        .map_err(|_| Error::unavailable())?
+        else {
+            return Err(denied());
+        };
+        if archived.is_some()
+            || (*scope == huddle && live.ttl_seconds.is_some() == (parent == huddle))
+        {
             return Err(denied());
         }
     }

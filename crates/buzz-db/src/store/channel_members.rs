@@ -364,7 +364,8 @@ pub async fn lock_channel_ttl_shared_in_transaction(
     Ok(())
 }
 
-/// The channel settings that decide whether a non-member may write.
+/// The channel settings that decide whether a non-member may write and
+/// whether the channel is ephemeral.
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
 pub struct ChannelWriteSettings {
     /// `"open"` or `"private"`.
@@ -373,19 +374,22 @@ pub struct ChannelWriteSettings {
     pub join_role: String,
     /// Whether only owners and admins may add people.
     pub admin_adds: bool,
+    /// Ephemeral TTL in seconds, or `None` for a permanent channel.
+    pub ttl_seconds: Option<i32>,
 }
 
 /// The live channel's [`ChannelWriteSettings`] on a caller-owned
-/// transaction, or `None` when the channel is missing or deleted. These
-/// settings change only under the channel's membership lock, so a caller
-/// holding that lock reads the value that stays in force until it commits.
+/// transaction, or `None` when the channel is missing or deleted. Admission
+/// settings change only under the channel's membership lock, and `ttl_seconds`
+/// changes only under the exclusive TTL lock and channel row lock, so a caller
+/// holding those locks reads values that stay in force until it commits.
 pub async fn channel_write_settings_in_transaction(
     tx: &mut CommunityTx,
     channel_id: Uuid,
 ) -> Result<Option<ChannelWriteSettings>> {
     let community_id = tx.community();
     let settings = sqlx::query_as::<_, ChannelWriteSettings>(
-        "SELECT visibility::text AS visibility, join_role, admin_adds FROM channels \
+        "SELECT visibility::text AS visibility, join_role, admin_adds, ttl_seconds FROM channels \
          WHERE community_id = $1 AND id = $2 AND deleted_at IS NULL",
     )
     .bind(community_id.as_uuid())

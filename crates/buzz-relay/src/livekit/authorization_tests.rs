@@ -1289,3 +1289,103 @@ async fn http_mint_refuses_agent_bound_before_authority_snapshot() {
         "mint issued a human grant after agent owner bound: {response}"
     );
 }
+
+/// A concurrent TTL change between admission's pre-check and the commit locks
+/// must neither auto-add a parent member into a now-permanent private channel
+/// nor mint a self-parented grant for a now-ephemeral channel.
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn http_join_rechecks_channel_ttl_under_lock() {
+    // 1. Ephemeral child turned permanent before lock: must refuse without auto-adding.
+    let f = Fixture::new().await;
+    f.role(f.parent, &f.actor, Some("member")).await;
+    assert!(!f.member().await);
+    let (arrived, release) =
+        crate::nip_fi_test_hooks::huddle_membership_lock_hook::arm(f.community);
+    let joining = {
+        let (state, host, child, parent, actor) = (
+            f.state.clone(),
+            f.host.clone(),
+            f.child,
+            f.parent,
+            f.actor.clone(),
+        );
+        tokio::spawn(async move {
+            let path = format!("/huddle/{child}");
+            let body =
+                serde_json::to_vec(&json!({"op":"join", "parent_channel_id":parent})).unwrap();
+            let signed = proof(&actor, &host, &path, &body);
+            request_with_tag(state, &host, &path, &signed, &body, None).await
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(10), arrived)
+        .await
+        .unwrap()
+        .unwrap();
+    f.state
+        .db
+        .update_channel(
+            buzz_db::Scope::Channel(f.community, f.child),
+            buzz_db::channel::ChannelUpdate {
+                ttl_seconds: Some(None),
+                ..Default::default()
+            },
+            &f.creator.public_key().to_bytes(),
+        )
+        .await
+        .unwrap();
+    release.notify_one();
+    let (status, response) = joining.await.unwrap();
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "join minted after ephemeral child became permanent: {response}"
+    );
+    assert!(
+        !f.member().await,
+        "join committed auto-added membership into now-permanent private channel"
+    );
+
+    // 2. Permanent channel turned ephemeral before lock: must refuse self-parented join.
+    let f2 = Fixture::new().await;
+    f2.role(f2.parent, &f2.actor, Some("member")).await;
+    let (arrived, release) =
+        crate::nip_fi_test_hooks::huddle_membership_lock_hook::arm(f2.community);
+    let joining = {
+        let (state, host, parent, actor) = (
+            f2.state.clone(),
+            f2.host.clone(),
+            f2.parent,
+            f2.actor.clone(),
+        );
+        tokio::spawn(async move {
+            let path = format!("/huddle/{parent}");
+            let body = serde_json::to_vec(&json!({"op":"join"})).unwrap();
+            let signed = proof(&actor, &host, &path, &body);
+            request_with_tag(state, &host, &path, &signed, &body, None).await
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(10), arrived)
+        .await
+        .unwrap()
+        .unwrap();
+    f2.state
+        .db
+        .update_channel(
+            buzz_db::Scope::Channel(f2.community, f2.parent),
+            buzz_db::channel::ChannelUpdate {
+                ttl_seconds: Some(Some(600)),
+                ..Default::default()
+            },
+            &f2.creator.public_key().to_bytes(),
+        )
+        .await
+        .unwrap();
+    release.notify_one();
+    let (status, response) = joining.await.unwrap();
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "join minted self-parented grant after permanent channel became ephemeral: {response}"
+    );
+}
