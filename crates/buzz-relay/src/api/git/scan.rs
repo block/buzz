@@ -25,6 +25,8 @@ use regex::bytes::Regex;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::process::Command;
 
+use super::gate::{SCAN_INCOMPLETE, SECRET_DETECTED};
+
 const ZERO_OID: &str = "0000000000000000000000000000000000000000";
 
 /// The scan is bounded like the other push-path Git work.
@@ -50,47 +52,82 @@ static SECRETS: LazyLock<Regex> = LazyLock::new(|| {
     .expect("secret patterns compile")
 });
 
+/// AWS's documented placeholder key, in SDK and Terraform fixtures. Only
+/// this exact key passes; every other key, and every private key, refuses.
+const EXAMPLE_KEY: &[u8] = concat!("AKIA", "IOSFODNN7EXAMPLE").as_bytes();
+
+/// How much of a path a refusal names.
+const PATH_LIMIT: usize = 200;
+
+/// The scan's verdict, and for a push it refuses, the reason given.
+pub(super) struct Outcome {
+    pub verdict: Scan,
+    pub refusal: Option<String>,
+}
+
+/// The object a match was found in, from its batch header.
+struct Hit {
+    oid: String,
+    kind: String,
+}
+
 /// Scan every object the push brings: reachable from `after`'s tips and not
 /// from `before`'s. Runs in `repo_path`, which holds both.
 pub(super) async fn push(
     repo_path: &Path,
     before: &BTreeMap<String, String>,
     after: &BTreeMap<String, String>,
-) -> Scan {
-    match tokio::time::timeout(SCAN_TIMEOUT, objects(repo_path, before, after)).await {
-        Ok(Ok(false)) => Scan::Clean,
-        Ok(Ok(true)) => Scan::Dirty,
+) -> Outcome {
+    let revs = revs(before, after);
+    let refused = |verdict, reason: String| Outcome {
+        verdict,
+        refusal: Some(reason),
+    };
+    match tokio::time::timeout(SCAN_TIMEOUT, objects(repo_path, &revs)).await {
+        Ok(Ok(None)) => Outcome {
+            verdict: Scan::Clean,
+            refusal: None,
+        },
+        // Only a hit pays for naming where it is.
+        Ok(Ok(Some(hit))) => {
+            let at = describe(&hit, path(repo_path, &revs, &hit).await.as_deref());
+            refused(Scan::Dirty, format!("{SECRET_DETECTED} in {at}"))
+        }
         Ok(Err(error)) => {
             tracing::warn!(%error, "git secret scan failed; the push is refused");
-            Scan::Unknown
+            refused(Scan::Unknown, SCAN_INCOMPLETE.into())
         }
         Err(_) => {
             tracing::warn!("git secret scan timed out; the push is refused");
-            Scan::Unknown
+            refused(Scan::Unknown, SCAN_INCOMPLETE.into())
         }
     }
 }
 
-/// Whether any object the push brings matches [`SECRETS`].
-async fn objects(
-    repo_path: &Path,
-    before: &BTreeMap<String, String>,
-    after: &BTreeMap<String, String>,
-) -> std::io::Result<bool> {
+/// `<new tips>` then `^<tips in force>`, one per line, for `--stdin`;
+/// empty when the push brings no tip.
+fn revs(before: &BTreeMap<String, String>, after: &BTreeMap<String, String>) -> String {
     let mut revs = String::new();
     for oid in after.values().filter(|o| *o != ZERO_OID) {
         revs.push_str(oid);
         revs.push('\n');
     }
     if revs.is_empty() {
-        return Ok(false);
+        return revs;
     }
     for oid in before.values().filter(|o| *o != ZERO_OID) {
         revs.push('^');
         revs.push_str(oid);
         revs.push('\n');
     }
+    revs
+}
 
+/// The first object the push brings that matches [`SECRETS`], if any.
+async fn objects(repo_path: &Path, revs: &str) -> std::io::Result<Option<Hit>> {
+    if revs.is_empty() {
+        return Ok(None);
+    }
     let mut list = git(
         repo_path,
         &["rev-list", "--objects", "--no-object-names", "--stdin"],
@@ -102,6 +139,7 @@ async fn objects(
     let mut read = git(repo_path, &["cat-file", "--batch"]);
     read.stdin(oids).stdout(Stdio::piped());
     let mut read = read.spawn()?;
+    let revs = revs.to_string();
     let feed = async move {
         tokio::io::AsyncWriteExt::write_all(&mut stdin, revs.as_bytes()).await
         // Dropping stdin ends the list.
@@ -111,33 +149,33 @@ async fn objects(
     fed?;
     let found = found?;
     // A match stops reading early; anything after it no longer matters.
-    if found {
-        return Ok(true);
+    if found.is_some() {
+        return Ok(found);
     }
     let (listed, read) = tokio::join!(list.wait(), read.wait());
     if !listed?.success() || !read?.success() {
         return Err(std::io::Error::other("git exited with an error"));
     }
-    Ok(false)
+    Ok(None)
 }
 
 /// Read `cat-file --batch` output to its end, or to the first match.
-async fn scan_batch(out: &mut (impl AsyncBufReadExt + Unpin)) -> std::io::Result<bool> {
+async fn scan_batch(out: &mut (impl AsyncBufReadExt + Unpin)) -> std::io::Result<Option<Hit>> {
     let mut header = String::new();
     let mut buf = vec![0u8; OVERLAP + 1 + CHUNK];
     loop {
         header.clear();
         if out.read_line(&mut header).await? == 0 {
-            return Ok(false);
+            return Ok(None);
         }
         // `<oid> <type> <size>`; anything else (`<oid> missing`) means the
         // push names an object it did not bring.
-        let size: u64 = header
-            .trim_end()
-            .rsplit(' ')
-            .next()
-            .and_then(|s| s.parse().ok())
-            .filter(|_| header.split(' ').count() == 3)
+        let fields: Vec<&str> = header.trim_end().split(' ').collect();
+        let (oid, kind, size) = match fields[..] {
+            [oid, kind, size] => (oid, kind, size.parse::<u64>().ok()),
+            _ => ("", "", None),
+        };
+        let size = size
             .ok_or_else(|| std::io::Error::other(format!("unexpected batch header {header:?}")))?;
         let (mut left, mut kept) = (size, 0usize);
         while left > 0 {
@@ -149,10 +187,18 @@ async fn scan_batch(out: &mut (impl AsyncBufReadExt + Unpin)) -> std::io::Result
             // byte is only context for the overlap after it, and a match that
             // ends at a cut waits for the next window, which carries it whole
             // with its right context.
-            if let Some(m) = SECRETS.find_at(&buf[..end], usize::from(kept > 0)) {
-                if left == 0 || m.end() < end || m.len() >= OVERLAP {
-                    return Ok(true);
+            let mut from = usize::from(kept > 0);
+            while let Some(m) = SECRETS.find_at(&buf[..end], from) {
+                if left > 0 && m.end() == end && m.len() < OVERLAP {
+                    break;
                 }
+                if m.as_bytes() != EXAMPLE_KEY {
+                    return Ok(Some(Hit {
+                        oid: oid.into(),
+                        kind: kind.into(),
+                    }));
+                }
+                from = m.end();
             }
             let tail = end.min(OVERLAP + 1);
             buf.copy_within(end - tail..end, 0);
@@ -161,6 +207,72 @@ async fn scan_batch(out: &mut (impl AsyncBufReadExt + Unpin)) -> std::io::Result
         let mut newline = [0u8; 1];
         out.read_exact(&mut newline).await?;
     }
+}
+
+/// A path the push brings `hit` at, if it is a blob Git can place quickly.
+async fn path(repo_path: &Path, revs: &str, hit: &Hit) -> Option<Vec<u8>> {
+    if hit.kind != "blob" {
+        return None;
+    }
+    let find = format!("--find-object={}", hit.oid);
+    let mut log = git(
+        repo_path,
+        &[
+            "log",
+            "-z",
+            "--format=",
+            "--name-only",
+            "--no-renames",
+            &find,
+            "--stdin",
+        ],
+    );
+    log.stdin(Stdio::piped()).stdout(Stdio::piped());
+    let mut log = log.spawn().ok()?;
+    let mut stdin = log.stdin.take()?;
+    let out = log.stdout.take()?;
+    let read = async {
+        tokio::io::AsyncWriteExt::write_all(&mut stdin, revs.as_bytes())
+            .await
+            .ok()?;
+        drop(stdin);
+        // The first NUL-terminated name, read no further than the limit.
+        let mut name = Vec::new();
+        BufReader::new(out)
+            .take(PATH_LIMIT as u64 + 1)
+            .read_until(0, &mut name)
+            .await
+            .ok()?;
+        if name.last() == Some(&0) {
+            name.pop();
+        }
+        (!name.is_empty()).then_some(name)
+    };
+    tokio::time::timeout(Duration::from_secs(10), read)
+        .await
+        .ok()
+        .flatten()
+}
+
+/// Where a secret is, safe to send: control and non-ASCII bytes escaped,
+/// at most [`PATH_LIMIT`] bytes of the path, and anything that looks like a
+/// secret withheld, so the reason never carries one.
+fn describe(hit: &Hit, path: Option<&[u8]>) -> String {
+    let object = format!("{} {}", hit.kind, hit.oid);
+    let Some(path) = path else {
+        return object;
+    };
+    let mut shown = String::new();
+    for byte in path {
+        let escaped = byte.escape_ascii().to_string();
+        if shown.len() + escaped.len() > PATH_LIMIT {
+            shown.push_str("...");
+            break;
+        }
+        shown.push_str(&escaped);
+    }
+    let shown = SECRETS.replace_all(shown.as_bytes(), &b"[withheld]"[..]);
+    format!("{} ({object})", String::from_utf8_lossy(&shown))
 }
 
 fn git(repo_path: &Path, args: &[&str]) -> Command {
@@ -219,7 +331,58 @@ mod tests {
     }
 
     async fn scan(stream: Vec<u8>) -> std::io::Result<bool> {
-        scan_batch(&mut BufReader::new(std::io::Cursor::new(stream))).await
+        Ok(
+            scan_batch(&mut BufReader::new(std::io::Cursor::new(stream)))
+                .await?
+                .is_some(),
+        )
+    }
+
+    /// AWS's placeholder passes only as itself: a real key beside it, or one
+    /// that merely starts like it, is still found.
+    #[tokio::test]
+    async fn only_the_exact_example_key_passes() {
+        let example = std::str::from_utf8(EXAMPLE_KEY).unwrap();
+        let real = &secrets()[3];
+        for (body, found) in [
+            (format!("id = {example}\n"), false),
+            (format!("id = {example} and {real}\n"), true),
+            (format!("id = {}\n", example.replace('E', "F")), true),
+        ] {
+            assert_eq!(
+                scan(batch(&[body.as_bytes()])).await.unwrap(),
+                found,
+                "{body}"
+            );
+        }
+    }
+
+    /// The path a refusal names can't break the report or carry a secret:
+    /// control bytes are escaped, it is cut at the limit without splitting
+    /// an escape, and a secret-shaped name is withheld.
+    #[test]
+    fn a_named_path_is_escaped_bounded_and_never_a_secret() {
+        let hit = Hit {
+            oid: "a".repeat(40),
+            kind: "blob".into(),
+        };
+        let object = format!("(blob {})", "a".repeat(40));
+        assert_eq!(
+            describe(&hit, Some(b"dir\nname\x01.txt")),
+            format!("dir\\nname\\x01.txt {object}")
+        );
+        assert_eq!(describe(&hit, None), object[1..object.len() - 1]);
+        let long = describe(&hit, Some(&[b'\n'; 300]));
+        let path = long.strip_suffix(&format!(" {object}")).unwrap();
+        assert_eq!(path, format!("{}...", "\\n".repeat(PATH_LIMIT / 2)));
+        let odd = describe(&hit, Some(&[&b"x"[..], &[1u8; 100]].concat()));
+        assert!(
+            odd.starts_with(&format!("x{}...", "\\x01".repeat(49))),
+            "{odd}"
+        );
+        let secret = &secrets()[3];
+        let named = describe(&hit, Some(format!("keys/{secret}.txt").as_bytes()));
+        assert_eq!(named, format!("keys/[withheld].txt {object}"));
     }
 
     #[tokio::test]

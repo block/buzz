@@ -720,6 +720,45 @@ fn hydrate_failed(repo: &RepoCoordinate, e: HydrateError) -> Response {
     super::transport::hydrate_error_to_response(&repo.owner, &repo.name, e)
 }
 
+/// Record a push the secret scan refused, as the hook records its own: the
+/// scan refuses before anything is stored or any land runs, so this is the
+/// refusal's only record. The push is refused whether or not it commits.
+pub(super) async fn refused_at_scan(
+    state: &AppState,
+    tenant: &TenantContext,
+    repo: &RepoCoordinate,
+    actor: &[u8],
+    updates: &[RefUpdate],
+    denials: &[Denial],
+) {
+    let entry = buzz_audit::NewAuditEntry {
+        community_id: tenant.community(),
+        action: buzz_audit::AuditAction::GitRefused,
+        actor_pubkey: Some(actor.to_vec()),
+        object_id: Some(repo.to_string()),
+        detail: json!({
+            "kind": "push",
+            "stage": "scan",
+            "updates": updates.iter().map(|u| json!({
+                "ref": u.ref_name, "old": u.old_oid, "new": u.new_oid, "kind": format!("{:?}", u.kind),
+            })).collect::<Vec<_>>(),
+            "reasons": denials.iter().map(|d| json!({"ref": d.ref_name, "reason": d.reason})).collect::<Vec<_>>(),
+        }),
+    };
+    let written = async {
+        let mut tx = state
+            .db
+            .begin_event_write_transaction(buzz_db::WriteScope::Community(tenant.community()))
+            .await?;
+        buzz_audit::AuditService::log_in_transaction(&mut tx, entry).await?;
+        tx.commit().await?;
+        Ok::<_, buzz_audit::AuditError>(())
+    };
+    if let Err(e) = written.await {
+        error!(%repo, error = %e, "git scan: refusal receipt failed");
+    }
+}
+
 pub(super) fn superseded() -> Response {
     (
         StatusCode::CONFLICT,

@@ -2153,6 +2153,29 @@ fn refused_report(
     Some(out)
 }
 
+/// A refused push's response: git's own report with each refused ref's
+/// `ok` turned to `ng` and its reason, or a 403 naming them.
+fn refused_response(
+    stdout: &[u8],
+    updates: &[buzz_core::git_perms::RefUpdate],
+    denials: &[buzz_core::git_perms::Denial],
+) -> Response {
+    if let Some(report) = refused_report(stdout, updates, denials) {
+        return build_git_response(
+            "receive-pack",
+            PackOutput {
+                stdout: report,
+                exited_ok: true,
+            },
+        );
+    }
+    let reasons: Vec<String> = denials
+        .iter()
+        .map(|d| format!("{}: {}", d.ref_name, d.reason))
+        .collect();
+    (StatusCode::FORBIDDEN, reasons.join("\n")).into_response()
+}
+
 /// Per-push state captured between subprocess completion and response
 /// construction. Constructing a `PushContext` is the only path from a
 /// push subprocess to a 2xx push response (see [`finalize_push`]) — the
@@ -2334,6 +2357,43 @@ async fn finalize_push_inner(
         }
     }
 
+    // The secret scan runs before anything is stored, so a refused push
+    // leaves nothing it brought in the bucket. Like the updates, it spawns
+    // Git, so it runs before the lease and the land's locks.
+    let repo = super::land::coordinate(&ctx.owner, &ctx.repo_id);
+    let updates = super::land::ref_updates(
+        ctx.repo_handle.path(),
+        &ctx.parent_state.parent.refs,
+        &workspace.refs,
+    )
+    .await;
+    let scan = super::scan::push(
+        ctx.repo_handle.path(),
+        &ctx.parent_state.parent.refs,
+        &workspace.refs,
+    )
+    .await;
+    if let Some(reason) = &scan.refusal {
+        let denials: Vec<_> = updates
+            .iter()
+            .map(|u| buzz_core::git_perms::Denial {
+                ref_name: u.ref_name.clone(),
+                reason: reason.clone(),
+            })
+            .collect();
+        warn!(owner = %ctx.owner, repo = %ctx.repo, ?denials, "push refused by the secret scan");
+        super::land::refused_at_scan(
+            state,
+            &ctx.tenant,
+            &repo,
+            &ctx.pusher.to_bytes(),
+            &updates,
+            &denials,
+        )
+        .await;
+        return refused_response(&ctx.pack.stdout, &updates, &denials);
+    }
+
     // An already-running receive-pack may cross the durable fence after
     // request admission. Revalidate immediately before object-store CAS;
     // database admission alone cannot roll back an S3 pointer mutation.
@@ -2393,21 +2453,6 @@ async fn finalize_push_inner(
 
     // Step 7: the land. The decision that binds is taken here, in the
     // transaction that commits the change, under the authority in force now.
-    let repo = super::land::coordinate(&ctx.owner, &ctx.repo_id);
-    let updates = super::land::ref_updates(
-        ctx.repo_handle.path(),
-        &ctx.parent_state.parent.refs,
-        &workspace.refs,
-    )
-    .await;
-    // Read before the land, like the updates: it spawns Git, and the land
-    // holds locks. Nothing it reads is visible until the land commits.
-    let scan = super::scan::push(
-        ctx.repo_handle.path(),
-        &ctx.parent_state.parent.refs,
-        &workspace.refs,
-    )
-    .await;
     let brought = match super::introducers::read(ctx.repo_handle.path(), &updates).await {
         Ok(brought) => brought,
         Err(e) => {
@@ -2445,7 +2490,7 @@ async fn finalize_push_inner(
                 &pusher,
                 &updates,
                 brought.as_deref(),
-                scan,
+                scan.verdict,
                 // A verified assertion admitted the push only in Enforce.
                 ctx.issuer_until.is_some(),
             )
@@ -2472,20 +2517,7 @@ async fn finalize_push_inner(
         Ok(super::land::Verdict::Refused(denials)) => {
             prepared.record("refused");
             warn!(owner = %ctx.owner, repo = %ctx.repo, ?denials, "push refused at the land");
-            if let Some(report) = refused_report(&ctx.pack.stdout, &updates, &denials) {
-                return build_git_response(
-                    "receive-pack",
-                    PackOutput {
-                        stdout: report,
-                        exited_ok: true,
-                    },
-                );
-            }
-            let reasons: Vec<String> = denials
-                .iter()
-                .map(|d| format!("{}: {}", d.ref_name, d.reason))
-                .collect();
-            return (StatusCode::FORBIDDEN, reasons.join("\n")).into_response();
+            return refused_response(&ctx.pack.stdout, &updates, &denials);
         }
         Err(response) => {
             prepared.record("publish_error");

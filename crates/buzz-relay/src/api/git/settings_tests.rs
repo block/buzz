@@ -1898,7 +1898,7 @@ mod external_infra {
                         &pusher,
                         &updates,
                         brought.as_deref(),
-                        scan,
+                        scan.verdict,
                         issuer_until.is_some(),
                     )
                     .await
@@ -4685,19 +4685,75 @@ mod external_infra {
         ];
         // Built at run time so no credential-shaped literal is in the source.
         let secret = ["AK", "IA", &"Q".repeat(16)].concat();
-        for (branch, body, lands) in [
-            ("scratch", format!("key = {secret}\n"), false),
-            ("clean", "key = from the environment\n".to_string(), true),
+        let example = ["AK", "IA", "IOSFODNN7EXAMPLE"].concat();
+        let bucket = s3::Bucket::new(
+            &std::env::var("BUZZ_TEST_S3_BUCKET").unwrap_or_else(|_| "buzz-git".into()),
+            s3::Region::Custom {
+                region: "us-east-1".into(),
+                endpoint: std::env::var("BUZZ_TEST_S3_ENDPOINT").unwrap(),
+            },
+            s3::creds::Credentials::new(
+                Some("buzz_dev"),
+                Some("buzz_dev_secret"),
+                None,
+                None,
+                None,
+            )
+            .unwrap(),
+        )
+        .unwrap()
+        .with_path_style();
+        let scratch = f.scratch.path().to_path_buf();
+        let refused = |path: &str| {
+            format!(
+                "{} in {path} (blob ",
+                super::super::super::gate::SECRET_DETECTED
+            )
+        };
+        for (branch, path, body, lands, says) in [
+            (
+                "scratch",
+                "config.txt",
+                format!("key = {secret}\n"),
+                false,
+                refused("config.txt"),
+            ),
+            // A path is named escaped, so it can't break the report line.
+            (
+                "newline",
+                "a\nb.txt",
+                format!("key = {secret}\n"),
+                false,
+                refused("a\\nb.txt"),
+            ),
+            (
+                "clean",
+                "config.txt",
+                "key = from the environment\n".to_string(),
+                true,
+                String::new(),
+            ),
+            (
+                "example",
+                "config.txt",
+                format!("key = {example}\n"),
+                true,
+                String::new(),
+            ),
         ] {
             git(&clone, &["checkout", "-q", "-B", branch, "origin/main"]).await;
-            std::fs::write(clone.join("config.txt"), body).unwrap();
-            git(&clone, &["add", "config.txt"]).await;
+            std::fs::write(clone.join(path), &body).unwrap();
+            git(&clone, &["add", "--", path]).await;
             git(
                 &clone,
                 &[&id[..], &["commit", "-qm", "add config"]].concat(),
             )
             .await;
-            git(&clone, &["rm", "-q", "config.txt"]).await;
+            let blob = git(&clone, &["rev-parse", &format!("HEAD:{path}")])
+                .await
+                .trim()
+                .to_string();
+            git(&clone, &["rm", "-q", "--", path]).await;
             git(
                 &clone,
                 &[&id[..], &["commit", "-qm", "remove config"]].concat(),
@@ -4705,6 +4761,7 @@ mod external_infra {
             .await;
             let tip = git(&clone, &["rev-parse", "HEAD"]).await.trim().to_string();
             let before = f.snapshot().await.digest;
+            let packs_before = pack_keys(&bucket).await;
             let mut push = tokio::process::Command::new("git");
             push.current_dir(&clone)
                 .args(["-c", &auth, "push", "--porcelain", "origin", branch]);
@@ -4713,16 +4770,76 @@ mod external_infra {
             let said = String::from_utf8_lossy(&pushed.stdout);
             assert_eq!(pushed.status.success(), lands, "{branch}: {said}");
             if !lands {
-                assert!(
-                    said.contains(super::super::super::gate::SECRET_DETECTED),
-                    "{branch}: {said}"
-                );
+                let ng: Vec<&str> = said.lines().filter(|l| l.starts_with('!')).collect();
+                assert_eq!(ng.len(), 1, "{branch}: one refusal line: {said}");
+                assert!(ng[0].contains(&says), "{branch}: names where: {said}");
+                assert!(!said.contains(&secret), "{branch}: never echoes the secret");
                 assert_eq!(f.snapshot().await.digest, before, "a refusal moves nothing");
+                let stage: Option<String> = sqlx::query_scalar(
+                    "SELECT detail->>'stage' FROM audit_log WHERE community_id = $1 \
+                     AND action = 'git_refused' ORDER BY seq DESC LIMIT 1",
+                )
+                .bind(f.tenant.community().as_uuid())
+                .fetch_optional(&f.pool)
+                .await
+                .unwrap();
+                assert_eq!(
+                    stage.as_deref(),
+                    Some("scan"),
+                    "{branch}: receipted at the scan"
+                );
             }
+            assert_eq!(
+                stored_since(&bucket, &packs_before, &scratch.join(branch), &blob).await,
+                lands,
+                "{branch}: the bucket holds what it brought only if it landed"
+            );
             f.assert_served(&addr.to_string(), &tip, lands, branch)
                 .await;
         }
         server.abort();
+    }
+
+    /// Every pack key in the test bucket.
+    async fn pack_keys(bucket: &s3::Bucket) -> std::collections::BTreeSet<String> {
+        let pages = bucket.list("packs/".into(), None).await.unwrap();
+        pages
+            .into_iter()
+            .flat_map(|p| p.contents)
+            .map(|o| o.key)
+            .collect()
+    }
+
+    /// Whether a pack stored since `before` holds `blob`, read by indexing
+    /// each new pack into a fresh bare repository at `scratch`.
+    async fn stored_since(
+        bucket: &s3::Bucket,
+        before: &std::collections::BTreeSet<String>,
+        scratch: &std::path::Path,
+        blob: &str,
+    ) -> bool {
+        use tokio::io::AsyncWriteExt;
+        git(
+            scratch.parent().unwrap(),
+            &["init", "-q", "--bare", scratch.to_str().unwrap()],
+        )
+        .await;
+        for key in pack_keys(bucket).await.difference(before) {
+            let bytes = bucket.get_object(key).await.unwrap().to_vec();
+            let mut index = tokio::process::Command::new("git");
+            index.current_dir(scratch).args(["index-pack", "--stdin"]);
+            super::super::super::transport::harden_git_env(&mut index);
+            index
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null());
+            let mut index = index.spawn().unwrap();
+            index.stdin.take().unwrap().write_all(&bytes).await.unwrap();
+            assert!(index.wait().await.unwrap().success(), "{key} indexes");
+        }
+        let mut has = tokio::process::Command::new("git");
+        has.current_dir(scratch).args(["cat-file", "-e", blob]);
+        super::super::super::transport::harden_git_env(&mut has);
+        has.status().await.unwrap().success()
     }
 
     /// A name announced as `<name>.git` is not a second door to `<name>`:
