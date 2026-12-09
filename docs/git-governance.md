@@ -366,7 +366,8 @@ tracer armed (tests; production uses `NoopLandTracer`). Three limits apply:
 Desktop Git auth replay joins the scoped provider’s issuance to each enforce-mode
 acceptance by public NIP-98 event ID. The checker compares the routed repo and
 service with the stored handle scope and balances relay decisions against an
-independent ingress count. The proof checks are observations from the verifier.
+independent ingress count. It also compares the observed FI subject with the
+NIP-98 signer. The proof checks are observations from the verifier.
 Cryptography and CI authorization remain outside this replay. See the
 [trace schema](../crates/buzz-conformance/TRACE_SCHEMA.md) and
 [limits](../crates/buzz-conformance/LIMITS.md).

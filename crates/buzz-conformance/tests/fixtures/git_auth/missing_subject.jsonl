@@ -1,0 +1,2 @@
+{"action":"begin","request_id":"r1"}
+{"action":"decision","request_id":"r1","event_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","repo":"https://relay.example/git/owner/repo","service":"git-upload-pack","nip98_ok":true,"fi_ok":true,"accepted":true,"nip98_pubkey":"1111111111111111111111111111111111111111111111111111111111111111","fi_pubkey":null}

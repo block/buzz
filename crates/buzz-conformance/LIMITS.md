@@ -127,7 +127,8 @@ existing e2e suite with a `JsonlTracer` per request and assert
 ### Desktop Git auth
 
 Replay checks action-fact correspondence with the provider issuance and relay
-acceptance in `MultiTenantAuth.spthy`. It trusts the observed proof verification
+acceptance in `MultiTenantAuth.spthy`. Replay independently compares the observed NIP-98 signer and FI subject.
+It trusts the observed proof verification
 results and the two emitters. It cannot verify cryptography, FI expiry arithmetic,
 the member/grant decision, or isolation of the parent credential. CI raw-key
 authorization needs separate evidence. A provider may issue a proof that never

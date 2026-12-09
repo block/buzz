@@ -11,6 +11,15 @@ fn replay_cli_checks_desktop_laps() {
         ("provider", "fi", 1, "accepted without FI"),
         ("provider", "repo", 1, "outside repo scope"),
         ("provider", "service", 1, "outside operation scope"),
+        (
+            "provider",
+            "key_mismatch",
+            1,
+            "FI subject differs from NIP-98 signer",
+        ),
+        ("provider", "missing_signer", 1, "missing NIP-98 signer"),
+        ("provider", "missing_subject", 1, "missing FI subject"),
+        ("provider", "invalid_keys", 1, "invalid public key encoding"),
         ("provider", "missing_id", 1, "missing event ID"),
         ("provider", "missing_issuance", 1, "missing issuance"),
         ("provider", "missing_decision", 1, "missing decision"),
@@ -61,6 +70,8 @@ fn guard_records_early_exit_and_completed_decision() {
         service: None,
         nip98_ok: false,
         fi_ok: false,
+        nip98_pubkey: None,
+        fi_pubkey: None,
         accepted: false,
     });
     assert!(matches!(&records.borrow()[..], [

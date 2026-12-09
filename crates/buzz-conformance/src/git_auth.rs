@@ -28,6 +28,10 @@ pub struct GitAuthDecision {
     pub nip98_ok: bool,
     /// Whether FI verification including signer pairing passed.
     pub fi_ok: bool,
+    /// Public signer from the verified NIP-98 event.
+    pub nip98_pubkey: Option<String>,
+    /// Nostr public key from the independently verified FI assertion.
+    pub fi_pubkey: Option<String>,
     /// Actual outcome of enforce-mode ingress authentication.
     pub accepted: bool,
 }
@@ -102,7 +106,7 @@ impl<F: Fn(GitAuthRecord)> Drop for GitAuthGuard<F> {
     }
 }
 
-fn public_id(id: &str) -> bool {
+fn lowercase_hex_32(id: &str) -> bool {
     id.len() == 64
         && id
             .bytes()
@@ -127,7 +131,7 @@ pub fn check_git_auth(
         else {
             return Err("unexpected provider record");
         };
-        if !public_id(event_id) || scope_repo.is_empty() {
+        if !lowercase_hex_32(event_id) || scope_repo.is_empty() {
             return Err("invalid issuance");
         }
         if scopes.insert(event_id, (scope_repo, scope_op)).is_some() {
@@ -160,6 +164,17 @@ pub fn check_git_auth(
                 }
                 if !decision.fi_ok {
                     return Err("accepted without FI");
+                }
+                let signer = decision
+                    .nip98_pubkey
+                    .as_deref()
+                    .ok_or("missing NIP-98 signer")?;
+                let subject = decision.fi_pubkey.as_deref().ok_or("missing FI subject")?;
+                if !lowercase_hex_32(signer) || !lowercase_hex_32(subject) {
+                    return Err("invalid public key encoding");
+                }
+                if signer != subject {
+                    return Err("FI subject differs from NIP-98 signer");
                 }
                 let id = decision.event_id.as_ref().ok_or("missing event ID")?;
                 let (repo, op) = scopes.get(id).ok_or("missing issuance")?;

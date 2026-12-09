@@ -173,9 +173,11 @@ The package test runner exercises the same executable with committed fixtures.
   proof. The canonical absolute repo root and Git service come from the stored
   handle used in the signing decision.
 - Relay emits `begin {request_id}` at ingress and
-  `decision {request_id, event_id, repo, service, nip98_ok, fi_ok, accepted}`
+  `decision {request_id, event_id, repo, service, nip98_ok, fi_ok, nip98_pubkey, fi_pubkey, accepted}`
   from the decision. Repo and service describe the routed request. A refusal
-  may have null repo, service or event ID. A guard dropped before recording
+  may have null repo, service, event ID or unavailable public keys. Acceptance
+  requires equal 32-byte lowercase hex keys from the NIP-98 signer and FI
+  assertion subject. Each field comes from its own verified evidence. A guard dropped before recording
   the outcome emits `missing_decision {request_id}`.
 - Each object has an `action` discriminator. Services are `git-upload-pack`
   or `git-receive-pack`. The public NIP-98 event ID joins the two files.
