@@ -205,6 +205,27 @@ make_hook!(audio_membership_check_hook, before_membership_check);
 // immediately before the relay membership lookup. Closing the pool here makes
 // that lookup fail with the tenant already bound.
 make_hook!(git_membership_hook, before_git_membership);
+// `before_git_swap`: fires in the governed land after the decision, under the
+// land's locks, immediately before the row swap. An assertion that lapses
+// here was live at the door and must still refuse the swap.
+make_hook!(git_swap_hook, before_git_swap);
+// `before_git_cache_advance`: fires when a write's load advances a cache at
+// the chain bound, under the advance's lease, before its CAS. Moving the
+// pointer here makes that CAS lose.
+make_hook!(git_cache_advance_hook, before_git_cache_advance);
+// `after_git_read_picked`: fires when a read door has picked what it shows:
+// a Git door before its decision, a state door under its decision's locks,
+// before it commits.
+make_hook!(git_read_picked_hook, after_git_read_picked);
+// `after_git_read_held`: fires when a Git door's read is decided, under its
+// decision's locks, before it is recorded and commits.
+make_hook!(git_read_held_hook, after_git_read_held);
+// `after_git_read_decided`: fires when a read is decided and committed,
+// before the door serves what it picked.
+make_hook!(git_read_decided_hook, after_git_read_decided);
+
+// Park a governance enable after admission and before its repository sweep.
+make_hook!(git_governance_sweep_hook, before_git_governance_sweep);
 // `before_auto_join_channel`: fires in the admission auto-join before each
 // default channel's effect permit. Cancelling the socket here proves that
 // channel is not joined.

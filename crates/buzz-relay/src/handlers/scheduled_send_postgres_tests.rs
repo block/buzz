@@ -175,6 +175,7 @@ impl Bench {
             pubkey: self.author.public_key(),
             scopes: Scope::all_non_admin(),
             auth_method: HttpAuthMethod::Nip98,
+            issuer: None,
         };
         match ingest_event(&self.f.state, &self.f.tenant, event.clone(), auth).await {
             Ok(result) => {
@@ -477,6 +478,7 @@ async fn an_active_instruction_meets_every_check_before_it_is_stored() {
         pubkey: b.author.public_key(),
         scopes: buzz_auth::Scope::all_known(),
         auth_method: crate::handlers::ingest::HttpAuthMethod::Nip98,
+        issuer: None,
     };
     assert!(matches!(
         crate::handlers::ingest::ingest_event_with_deferred_admission(
