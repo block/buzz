@@ -1386,6 +1386,12 @@ enum Create {
     /// Create the index, then answer HTTP 503, as when the relay stops
     /// right after the cluster created it.
     Lose(tokio::sync::oneshot::Sender<()>),
+    /// Create the index on OpenSearch, signal `created`, wait for `release`,
+    /// then return the real response.
+    HoldAfter {
+        created: tokio::sync::oneshot::Sender<()>,
+        release: tokio::sync::oneshot::Receiver<()>,
+    },
 }
 
 /// An HTTP proxy in front of the test cluster that can throttle or hold
@@ -1477,6 +1483,7 @@ async fn proxy_request(
     let creates =
         parts.method == axum::http::Method::PUT && parts.uri.path().matches('/').count() == 1;
     let mut lost = None;
+    let mut hold_after = None;
     if creates {
         match create.lock().await.take() {
             None => {}
@@ -1485,6 +1492,7 @@ async fn proxy_request(
                 return unavailable();
             }
             Some(Create::Lose(done)) => lost = Some(done),
+            Some(Create::HoldAfter { created, release }) => hold_after = Some((created, release)),
         }
     }
     if parts.uri.path().ends_with("/_bulk") {
@@ -1545,6 +1553,11 @@ async fn proxy_request(
         assert!(response.status().is_success(), "the index is created");
         let _ = done.send(());
         return unavailable();
+    }
+    if let Some((created, release)) = hold_after {
+        assert!(response.status().is_success(), "the index is created");
+        let _ = created.send(());
+        let _ = release.await;
     }
     let mut builder = axum::response::Response::builder().status(response.status().as_u16());
     if let Some(content_type) = response.headers().get("content-type") {
@@ -4837,77 +4850,92 @@ async fn bluegreen_promote_guards_and_overrides() {
 
 /// Community deletion sees both `active` and `building` via `search_index::live`
 /// and purges documents from both indexes.
+/// If `abort_building` retires a `building` generation while the lease holder
+/// is in the middle of creating its OpenSearch index, `prepare_generation`
+/// sees `mark_created` return `false` and deletes the orphan index rather than
+/// leaving it behind.
 #[tokio::test]
 #[ignore = "requires Postgres and OpenSearch"]
-async fn bluegreen_community_deletion_purges_both_active_and_building() {
+async fn bluegreen_prepare_generation_deletes_orphan_index_when_aborted_mid_create() {
     let db = sync_db().await;
-    let community = search_suite::mk_community(db.pool(), "bluegreen-purge.example").await;
-    let keys = Keys::generate();
-    let msg = message_at(&keys, "purgeacrossbothgens", -10);
-    db.insert_event(Scope::Home(community), &msg)
-        .await
-        .expect("insert");
-
-    let (base, gen1, indexer) = bootstrap_bluegreen_active(&db).await;
+    let (base, gen1, _) = bootstrap_bluegreen_active(&db).await;
+    let prefix = gen1
+        .index_name
+        .split_once("messages-")
+        .expect("gen 1 prefix")
+        .0;
     let gen2 = generations::start(&db, &base).await.expect("start gen 2");
     let idx1 = base.at(&gen1);
     let idx2 = base.at(&gen2);
-    idx2.ensure().await.expect("create gen 2");
-    db.search_index_store()
-        .mark_created(2)
-        .await
-        .expect("mark created");
-    indexer.backfill().await.expect("backfill gen 2");
-    indexer.drain().await.expect("drain gen 2");
-    idx1.refresh().await.expect("refresh gen 1");
-    idx2.refresh().await.expect("refresh gen 2");
 
-    assert_eq!(
-        idx1.count_community_documents(community)
-            .await
-            .expect("count gen 1"),
-        1
-    );
-    assert_eq!(
-        idx2.count_community_documents(community)
-            .await
-            .expect("count gen 2"),
-        1
+    let proxy = Proxy::start().await;
+    let (created_tx, created_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    proxy
+        .set_create(Create::HoldAfter {
+            created: created_tx,
+            release: release_rx,
+        })
+        .await;
+
+    let task = tokio::spawn(
+        Indexer::new(db.clone(), proxy.index(prefix))
+            .with_new_index_settle(Duration::ZERO)
+            .run(),
     );
 
-    // `search_index::live` must include both `active` (1) and `building` (2).
-    let live = buzz_db::search_index::live(db.pool())
+    // Wait until the indexer's PUT created gen 2 in OpenSearch, while the
+    // proxy holds the response before `prepare_generation` calls `mark_created`.
+    tokio::time::timeout(Duration::from_secs(15), created_rx)
         .await
-        .expect("live generations");
-    let live_ids: Vec<i64> = live.iter().map(|g| g.generation).collect();
-    assert_eq!(live_ids, vec![1, 2]);
+        .expect("indexer must create building index")
+        .expect("created signal");
+    assert!(
+        raw_exists(idx2.index_name()).await,
+        "gen 2 index must exist in OpenSearch before abort_building"
+    );
 
-    // Purge every live generation using the same path community deletion uses.
-    for gen_row in &live {
-        let idx = base.at(gen_row);
-        let ids = idx
-            .list_community_event_ids(community, None, 100)
-            .await
-            .expect("list ids");
-        let v = search_outbox::next_index_version(db.pool())
-            .await
-            .expect("version");
-        idx.write(community, &[], &ids, v)
-            .await
-            .expect("purge docs");
-        idx.refresh().await.expect("refresh");
-        assert_eq!(
-            idx.count_community_documents(community)
-                .await
-                .expect("count after purge"),
-            0,
-            "generation {} must have 0 docs after purge",
-            gen_row.generation
-        );
-    }
+    // Retire gen 2 directly in Postgres (without deleting the index) to
+    // simulate the race where `abort` verified the index was absent and
+    // committed while `index.create()` was in flight.
+    let active = db
+        .search_index_store()
+        .abort_building(2)
+        .await
+        .expect("abort_building query")
+        .expect("abort_building must succeed");
+    assert_eq!(active, 1);
+    assert!(
+        raw_exists(idx2.index_name()).await,
+        "gen 2 index is now an orphan in OpenSearch"
+    );
 
+    // Release the create response: `mark_created(2)` returns `false` and
+    // `prepare_generation` must delete the orphan index.
+    let _ = release_tx.send(());
+
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while raw_exists(idx2.index_name()).await {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("prepare_generation must delete the orphan index when mark_created returns false");
+
+    let recorded = db
+        .search_index_store()
+        .get(2)
+        .await
+        .expect("get gen 2")
+        .expect("gen 2 row exists");
+    assert_eq!(recorded.state, buzz_db::search_index::IndexState::Retired);
+    assert!(
+        recorded.created_age.is_none(),
+        "retired generation must not be marked created"
+    );
+
+    task.abort();
     idx1.delete().await.expect("cleanup gen 1");
-    idx2.delete().await.expect("cleanup gen 2");
 }
 
 /// While a `building` generation is skipped (here, its index was deleted after

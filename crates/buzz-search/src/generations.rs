@@ -109,12 +109,19 @@ pub async fn abort(db: &Db, index: &SearchIndex, generation: i64) -> Result<i64,
             recorded.index_name
         )));
     }
-    match db.search_index_store().abort_building(generation).await? {
-        Ok(active) => Ok(active),
-        Err(refused) => Err(GenerationError::Refused(format!(
-            "generation {generation} changed while it was aborted: {refused:?}"
-        ))),
-    }
+    let active = match db.search_index_store().abort_building(generation).await? {
+        Ok(active) => active,
+        Err(refused) => {
+            return Err(GenerationError::Refused(format!(
+                "generation {generation} changed while it was aborted: {refused:?}"
+            )));
+        }
+    };
+    // Close the window where the lease holder created the building index
+    // between the pre-commit delete and `abort_building` committing: delete
+    // once more now that `generation` is `retired` (404 is a no-op).
+    building.delete().await?;
+    Ok(active)
 }
 
 /// Guard overrides and thresholds for [`promote`].
