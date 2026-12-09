@@ -61,11 +61,14 @@ module gitcache {
   const HOPS: int
   // A write's load that finds the cache exactly HOPS behind the row first
   // advances it to the row, under a serving lease of its own, by CAS on the
-  // ETag it read; if that write is lost the push is refused with 503 and
-  // nothing changes (`advance` in land.rs). Off, nothing advances it.
+  // ETag it read; if that write is lost, or lands unconfirmed (lease lost
+  // after the PUT), the push is refused with 503, and the cache is at most
+  // advanced to the row (`advance` in land.rs). Off, nothing advances it.
   const FIX_BOUND: bool
-  // The advance's PUT runs inside its lease's `protect`, so it can't write
-  // after the freeze. Off, it writes the object store unleased.
+  // The advance's own lease: its acquire refuses once frozen (503) and its
+  // PUT runs inside `protect`, so it can't write after the freeze. Off drops
+  // both, and the advance writes the object store unleased. Model-only: no
+  // Rust test arms just this lease (cf. N's M2, which unguards write_cache).
   const GUARD_ADVANCE_LEASE: bool
   // The enable seeds a row with no manifest from the cache, so a legacy
   // push after governance hits the row's 409 instead of seeding it.
@@ -181,7 +184,8 @@ module gitcache {
   action load(p: int): bool = {
     val r = if (row == NONE) cache else row   // seed an empty row
     val repair = not(FIX_NO_DOOR_WRITE) and r != NONE and cache != r and trails(r, cache)
-    // At the bound: exactly HOPS behind the row (FIX_BOUND).
+    // At the bound: exactly HOPS behind the row (FIX_BOUND). A seed cache is
+    // never at it: `trails` in land.rs counts the seed as 0 hops behind.
     val atBound = FIX_BOUND and row != NONE and cache != NONE and not(isSeed(cache))
       and within(manifests, row, cache, HOPS) and not(within(manifests, row, cache, HOPS - 1))
     val outcome =
@@ -190,11 +194,13 @@ module gitcache {
       else if (trails(r, cache)) "trails"
       else if (adoptable(r, cache)) "adopt"
       else "refuse"
-    nondet lost = Set(true, false).oneOf()
-    // The advance, if any: lost, or fenced by the freeze, it answers 503.
-    val advanced = atBound and outcome == "trails" and not(lost)
-      and (not(GUARD_ADVANCE_LEASE) or not(frozen))
-    val unavailable = atBound and outcome == "trails" and not(advanced)
+    nondet cas = Set("won", "lost", "unconfirmed").oneOf()
+    // The advance, if any, is its own step before the land: its CAS can win,
+    // lose, or win with the lease lost after the PUT. Unless it won and was
+    // confirmed, or the freeze fences it, the load answers 503.
+    val fenced = GUARD_ADVANCE_LEASE and frozen
+    val advanced = atBound and outcome == "trails" and cas != "lost" and not(fenced)
+    val unavailable = atBound and outcome == "trails" and (cas != "won" or fenced)
     all {
       push.get(p).phase == "idle",
       row' = if (outcome == "adopt") cache else if (outcome == "refuse" or unavailable) row else r,

@@ -1180,9 +1180,11 @@ rollout rules (it strands the repository as before): legacy writers must be
 quiescent for the whole enable. `HOPS` is `CHAIN_HOPS`, 32, in `fixed`,
 which no chain within the bounds reaches; `fixedNearBound` and the bound's
 fault modules set it to 2. A write's load that finds the cache exactly
-`HOPS` behind the row advances it under a serving lease of its own, or
-answers 503 and changes nothing; `unleasedAdvanceOnly` shows that write
-needs the lease. The read is modeled as `committed_for_read`: it adopts or
+`HOPS` behind the row advances it under a serving lease of its own, as a
+step of its own before the land swaps the row, so other loads and lands
+interleave between them. If that advance is lost, or its lease is lost
+after the PUT, the load answers 503 and the cache is at most advanced to
+the row; `unleasedAdvanceOnly` shows that write needs the lease. The read is modeled as `committed_for_read`: it adopts or
 serves the row, never seeds, and refuses only a governed repository's first
 pointer that is not the announcement seed. The push's load is one action
 that can refuse, so a load-then-abandon allows more refusals than the code
