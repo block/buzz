@@ -30,7 +30,7 @@ pub enum Command {
         #[arg(long, value_parser = content_batches::parse_pubkey)]
         pubkey: String,
     },
-    /// Save a request. An identical resubmission returns the existing row.
+    /// Create a new request ID and capture the current community inventory.
     Submit {
         /// Compatibility with independently submitted previews.
         #[arg(long, hide = true, requires = "pubkey")]
