@@ -292,6 +292,10 @@ enum Cmd {
     /// Create, configure, and manage channels
     #[command(subcommand)]
     Channels(ChannelsCmd),
+    /// Create and manage groups: named lists of people (people only, never
+    /// agents) that only their owners and admins can add to
+    #[command(subcommand)]
+    Groups(GroupsCmd),
     /// Get and set channel canvas documents
     #[command(subcommand)]
     Canvas(CanvasCmd),
@@ -870,6 +874,105 @@ pub enum MessagesCmd {
         #[arg(long)]
         direction: String,
     },
+}
+
+/// `buzz groups`. A group is a named list of people: always open, so anyone
+/// in the community can read its name, description and members; only its
+/// owners and admins add or remove people; and agents can never be members.
+/// Refused if the relay does not advertise `buzz-groups`.
+#[derive(Subcommand)]
+pub enum GroupsCmd {
+    /// Create a group. You become its owner.
+    Create {
+        /// Group name
+        #[arg(long)]
+        name: String,
+        /// Group description
+        #[arg(long)]
+        description: Option<String>,
+        /// Person to add as a member (64-char hex pubkey); repeat for several,
+        /// at most 32
+        #[arg(long)]
+        member: Vec<String>,
+    },
+    /// List groups in the community
+    List {
+        /// Only groups you belong to
+        #[arg(long)]
+        member: bool,
+        /// Include archived groups
+        #[arg(long)]
+        include_archived: bool,
+        /// Maximum number of groups to return
+        #[arg(long, default_value_t = 500)]
+        limit: u32,
+    },
+    /// Get a group with its members and their roles
+    Get {
+        /// Group UUID
+        #[arg(long)]
+        group: String,
+    },
+    /// Rename a group or change its description (owners and admins)
+    Update {
+        /// Group UUID
+        #[arg(long)]
+        group: String,
+        /// New name
+        #[arg(long)]
+        name: Option<String>,
+        /// New description
+        #[arg(long)]
+        description: Option<String>,
+    },
+    /// Add people to a group (owners and admins)
+    Add {
+        /// Group UUID
+        #[arg(long)]
+        group: String,
+        /// Person's pubkey (64-char hex); repeat to add several people
+        #[arg(long, required_unless_present = "pubkeys_file")]
+        pubkey: Vec<String>,
+        /// File with one pubkey per line (`-` reads stdin)
+        #[arg(long)]
+        pubkeys_file: Option<String>,
+        /// Role to give them: `member`, `admin` (can also add and remove
+        /// people) or `owner`. Also changes the role of people already in
+        /// the group. Without it, new people join with the group's join
+        /// role (member unless changed) and people already in the group keep
+        /// their role.
+        #[arg(long, value_enum)]
+        role: Option<GroupRoleArg>,
+    },
+    /// Remove a person from a group (owners and admins)
+    Remove {
+        /// Group UUID
+        #[arg(long)]
+        group: String,
+        /// Person's pubkey (64-char hex)
+        #[arg(long)]
+        pubkey: String,
+    },
+}
+
+/// A role `buzz groups add --role` gives. Groups hold people only, so the
+/// channel roles `guest` and `bot` are not offered.
+#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+pub enum GroupRoleArg {
+    Member,
+    Admin,
+    Owner,
+}
+
+impl GroupRoleArg {
+    /// The role as `channels add-member --role` names it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Member => "member",
+            Self::Admin => "admin",
+            Self::Owner => "owner",
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -2774,6 +2877,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
         Cmd::Agents(sub) => commands::agents::dispatch(sub, &client).await,
         Cmd::Messages(sub) => commands::messages::dispatch(sub, &client, &cli.format).await,
         Cmd::Channels(sub) => commands::channels::dispatch(sub, &client, &cli.format).await,
+        Cmd::Groups(sub) => commands::groups::dispatch(sub, &client, &cli.format).await,
         Cmd::Canvas(sub) => commands::channels::dispatch_canvas(sub, &client).await,
         Cmd::Sidebar(sub) => commands::sidebar::dispatch(sub, &client).await,
         Cmd::Reactions(sub) => commands::reactions::dispatch(sub, &client).await,
@@ -3072,6 +3176,7 @@ mod tests {
             "emoji",
             "feed",
             "gifs",
+            "groups",
             "huddles",
             "issues",
             "media",
@@ -3177,6 +3282,10 @@ mod tests {
                 "unread",
                 "update"
             ]
+        );
+        assert_eq!(
+            names(&cmd, "groups"),
+            vec!["add", "create", "get", "list", "remove", "update"]
         );
         assert_eq!(
             names(&cmd, "canvas"),

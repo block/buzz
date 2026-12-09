@@ -1,6 +1,6 @@
 # buzz-webhook-gateway
 
-Receives webhooks from providers (GitHub, PagerDuty),
+Receives webhooks from GitHub, PagerDuty, and internal services,
 verifies them, and delivers a message to the channel selected by the payload
 or to each channel whose subscription matches.
 
@@ -14,9 +14,11 @@ provider ──POST /v1/webhooks/{integration}──▶ intake: Host check, HMAC
                                            forwarder: sign and publish the message, reply or edit to the community relay
 ```
 
-The gateway serves webhook deliveries, owner configuration, Kubernetes probes
-(`/_liveness` and `/_readiness`), and Prometheus scrapes (`/metrics`) on port 8080 by default. Readiness returns HTTP 503 during shutdown or when
-PostgreSQL fails to respond within one second.
+The gateway serves webhook deliveries and owner configuration on port 8080 by default.
+Kubernetes probes (`/_liveness` and `/_readiness`) and Prometheus scrapes (`/metrics`)
+use the private listener on port 8081, configurable with `BUZZ_WEBHOOK_PRIVATE_ADDR`.
+Readiness returns HTTP 503 during shutdown or when PostgreSQL fails to respond within
+one second.
 
 On the owner API, `PUT /v1/integrations/{id}` replaces the complete set of CEL
 expressions. Send a new `operation_id`, a higher `revision`, and the desired
@@ -34,6 +36,12 @@ public listener behind TLS and preserve its Host header. The gateway reads the
 agent's latest kind-0 profile from the mapped relay. With a remote signer it authenticates
 as the source agent over WebSocket. With a local key it uses the HTTP `/query` endpoint. Apply the gateway
 migrations before enabling the route.
+
+If providers send to a shared hostname, set `BUZZ_WEBHOOK_PUBLIC_HOST` to that
+hostname, such as `hooks.example.org`, and route webhook POSTs there to the
+gateway. Intake requires that Host, and the owner API advertises it in
+`delivery_url` with `BUZZ_WEBHOOK_PUBLIC_SCHEME` (HTTPS by default). When the
+setting is absent, intake and delivery URLs use the integration's community host.
 
 The client provisions the source-agent directly with its hosted key service. It waits
 for relay acceptance of the signed kind-0 profile carrying
@@ -81,7 +89,8 @@ Send only the operation ID, revision, and desired CEL expressions to
 GitHub registrations require a secret on creation. For PagerDuty, create the
 registration first and give PagerDuty the returned webhook URL. Once PagerDuty
 provides the secret, sign a separate `PUT /v1/integrations/{id}/secret` with
-the next revision. Use the same route for immediate rotation.
+the next revision. Internal services can supply a secret at registration or add
+it later through the same route. Use this route for immediate rotation.
 
 ```json
 {
@@ -134,6 +143,13 @@ For local HTTP on an unprivileged port, set `BUZZ_WEBHOOK_RELAY_PORT` in the
 gateway and use the same port in `BUZZ_BIND_ADDR`, `RELAY_URL` and
 `BUZZ_RELAY_URL`. The integration's `community_host` remains `localhost`.
 
+`BUZZ_WEBHOOK_RELAY_SCHEME` selects the transport scheme (default `https`).
+When a private network carries HTTP to a relay whose public address is HTTPS,
+set `BUZZ_WEBHOOK_RELAY_SCHEME=http` and `BUZZ_WEBHOOK_RELAY_AUTH_SCHEME=https`.
+The latter controls signed relay addresses and defaults to the transport scheme.
+An HTTPS transport with HTTP authentication, or an HTTPS authentication override
+with `BUZZ_WEBHOOK_RELAY_PORT`, is rejected.
+
 ```bash
 (set -a && . ./.env && set +a && \
  BUZZ_BIND_ADDR=0.0.0.0:80 RELAY_URL=ws://localhost BUZZ_AUTO_MIGRATE=true BUZZ_PUSH_ENABLED=false \
@@ -175,15 +191,16 @@ DATABASE_URL=$ADMIN_URL BUZZ_WEBHOOK_RUNTIME_DATABASE_ROLE=gateway_runtime \
 
 DATABASE_URL=$RUNTIME_URL \
 BUZZ_WEBHOOK_LISTEN_ADDR=127.0.0.1:8480 \
+BUZZ_WEBHOOK_PRIVATE_ADDR=127.0.0.1:8081 \
 BUZZ_WEBHOOK_SIGNING_KEY=$(cat $GW/gateway.sk) \
 BUZZ_WEBHOOK_SECRET_KEYRING="k1:$(cat $GW/keyring)" \
 BUZZ_WEBHOOK_MANAGEMENT_ORIGINS='{"https://gateway.example.org":"localhost"}' \
 BUZZ_WEBHOOK_RELAY_SCHEME=http BUZZ_WEBHOOK_PUBLIC_SCHEME=http RUST_LOG=info \
   nohup ./target/debug/buzz-webhook-gateway > $GW/gateway.log 2>&1 &
-sleep 2 && curl -s http://127.0.0.1:8480/_readiness
+sleep 2 && curl -s http://127.0.0.1:8081/_readiness
 ```
 
-The local example uses port 8480 for all gateway requests.
+The local example uses port 8480 for intake and management requests, and port 8081 for health and metrics.
 
 ### 5. Create a channel
 
@@ -288,8 +305,10 @@ When present, either object also carries `message_data_json`. The signed event
 must contain exactly one `message-data` tag with that string. When the field is
 absent, the signed event must omit the tag.
 
-The gateway verifies the returned event and saves it before publication. A
-retry reuses that signed event. If its timestamp expires, the gateway checks
+The gateway verifies the returned event and measures its serialized WebSocket
+frame. Frames over 512 KiB fail the outbox row before the gateway saves or
+sends the event. For events within the limit, the gateway saves the signed
+event before publication and reuses it on retry. If its timestamp expires, the gateway checks
 the relay for its ID before requesting a fresh signature. The same agent
 authenticates the profile and subscription reads. Each gateway process shares one
 WebSocket per community and remote source agent across subscription updates,
@@ -301,7 +320,8 @@ uses NIP-42 alone, set `BUZZ_WEBHOOK_SIGNER_ASSERTIONS=false`.
 
 A remote-only deployment can omit `BUZZ_WEBHOOK_SIGNING_KEY`. When both are
 configured, the local key serves legacy registrations without a bound agent.
-A refusal by the remote custodian fails or retries the bound agent's request.
+An HTTP 413 from `sign-message` fails the outbox row on the first attempt.
+Transient custody failures such as HTTP 503 retry with backoff.
 
 ### 7. Send a webhook
 
@@ -449,6 +469,19 @@ PagerDuty integrations use `"provider":"pagerduty"`. Sign the body with
 `event.id`, and the event type is `event.event_type`, for example
 `incident.triggered`.
 
+Internal services use `"provider":"internal"`. Send `X-Internal-Signature: v1=<hex HMAC-SHA256>`,
+computed over the exact request body with the integration's secret. During rotation,
+the header can carry up to eight comma-separated `v1=<hex>` signatures.
+
+The only required JSON field is a top-level string `event_id`. Reuse it when retrying
+a delivery. Other fields are available to subscription filters and message expressions
+under `payload`, for example `payload.result`. The gateway sets `event.type` to
+`webhook` for all internal deliveries.
+
+```json
+{"event_id":"build-42","result":"passed"}
+```
+
 ## Limits
 
 - **Channel-owned subscriptions:** a posting identity must have fewer than 1,000
@@ -489,3 +522,11 @@ On relevant pushes to `main`, it publishes them together as
 includes the multi-architecture digest for pinning a deployment.
 
 The workflow also publishes a [Helm chart](../../deploy/charts/buzz-webhook-gateway/README.md) configured to use the image from the same commit.
+
+### Upgrade across the 64-bit advisory lock change
+
+Stop all gateway replicas that share the database before starting replicas with
+the new lock key. For Helm, scale the gateway to `replicaCount: 0`, wait for all
+gateway pods to exit, then upgrade the image and restore the replica count.
+Apply the same sequence when rolling back across this change. Admission,
+rotation, and deletion coordinate only when every replica uses the same key.

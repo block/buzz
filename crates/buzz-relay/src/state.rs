@@ -1814,6 +1814,10 @@ pub struct AppState {
     pub tenant_host_cache: Arc<crate::host_cache::HostCache>,
     /// Lets concurrent misses on [`Self::tenant_host_cache`] share one read.
     pub(crate) tenant_host_reads: Arc<crate::shared_reads::SharedReads<String>>,
+    /// Lets concurrent host-policy fills share one read. Kept apart from
+    /// [`Self::tenant_host_reads`]: a routing read holds that gate while it
+    /// waits on the serving pool, and a policy fill must not wait behind it.
+    pub(crate) policy_host_reads: Arc<crate::shared_reads::SharedReads<String>>,
     /// Lets concurrent identical author lookups on the bridge `/query` path
     /// share one read (see [`crate::shared_lookups`]).
     pub(crate) shared_lookups: Arc<crate::shared_lookups::SharedLookups>,
@@ -2128,6 +2132,10 @@ impl AppState {
             )),
             tenant_host_cache: Arc::new(crate::host_cache::HostCache::new()),
             tenant_host_reads: Arc::new(crate::shared_reads::SharedReads::new(
+                10_000,
+                shared_read_wait,
+            )),
+            policy_host_reads: Arc::new(crate::shared_reads::SharedReads::new(
                 10_000,
                 shared_read_wait,
             )),

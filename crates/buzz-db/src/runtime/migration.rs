@@ -1068,6 +1068,15 @@ mod postgres_tests {
         assert!(activity.contains("ALTER COLUMN through_timestamp DROP NOT NULL"));
         assert!(activity.contains("ADD COLUMN engaged_at TIMESTAMPTZ"));
         let account_seq_column = "seq bigint not null default 0, ";
+        // 0123 closes the NIP-RS unread carryover on the first other change.
+        let account_carry_column = "carry_closed_at timestamptz, ";
+        assert!(MIGRATOR
+            .iter()
+            .find(|m| m.version == 123)
+            .expect("read actions migration")
+            .sql
+            .as_str()
+            .contains("ALTER TABLE personal_read_accounts ADD COLUMN carry_closed_at TIMESTAMPTZ"));
         let frontier_columns = "state text not null default 'default', \
             marked_unread boolean not null default false, \
             seq bigint not null default 0, engaged_at timestamptz, ";
@@ -1079,6 +1088,7 @@ mod postgres_tests {
                     schema_definition
                         .replacen(started_at_column, "", 1)
                         .replacen(account_seq_column, "", 1)
+                        .replacen(account_carry_column, "", 1)
                 } else if table == "personal_read_frontiers" {
                     assert!(schema_definition.contains(frontier_columns));
                     schema_definition

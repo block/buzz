@@ -398,6 +398,8 @@ with `BUZZ_GROUPS_ENABLED=false`; the reason is then `invalid: group creation
 is turned off on this relay`. A client offers groups, creating, listing and
 managing them, only on a relay that advertises `buzz-groups`.
 
+The CLI manages groups with `buzz groups create|list|get|update|add|remove`.
+
 ### Group Discovery
 
 The relay emits NIP-29 group state events when channels are created, updated, or membership changes.

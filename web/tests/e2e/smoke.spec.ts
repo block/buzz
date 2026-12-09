@@ -727,6 +727,7 @@ for (const phone of phones) {
       `repo?owner=${owner}&d=demo-repo`,
       `pr?owner=${owner}&d=demo-repo&id=${event}`,
       `issue?owner=${owner}&d=demo-repo&id=${event}`,
+      `dm/new?to=${owner}`,
     ]) {
       await page.goto(`/open/${rest}`);
       await expect(
@@ -765,12 +766,19 @@ test("open link forwards every navigation form", async ({ page }) => {
     `repo?owner=${owner.toUpperCase()}&d=demo-repo`,
     `pr?owner=${owner.toUpperCase()}&d=demo-repo&id=${event.toUpperCase()}`,
     `issue?owner=${owner.toUpperCase()}&d=demo-repo&id=${event.toUpperCase()}`,
+    `dm/new?to=${owner}`,
+    `dm/new?to=${owner}&utm_source=chat`,
   ]) {
     await page.goto(`/open/${rest}`);
     await expect(
       page.getByRole("link", { name: "Open in Buzz" }),
     ).toHaveAttribute("href", `buzz://${rest}`);
   }
+  // The router drops a trailing slash before the page reads its URL.
+  await page.goto(`/open/dm/new/?to=${owner}`);
+  await expect(
+    page.getByRole("link", { name: "Open in Buzz" }),
+  ).toHaveAttribute("href", `buzz://dm/new?to=${owner}`);
 });
 
 const malformedHexLinks = (() => {
@@ -788,6 +796,7 @@ const malformedHexLinks = (() => {
     `pr?owner=${owner}&d=demo-repo&id=${bad}`,
     `issue?owner=${bad}&d=demo-repo&id=${event}`,
     `issue?owner=${owner}&d=demo-repo&id=${bad}`,
+    `dm/new?to=${bad}`,
   ]);
 })();
 
@@ -855,6 +864,17 @@ test("open link refuses links that are not navigation", async ({ page }) => {
     `/open/pr?owner=${owner}&d=demo-repo`,
     `/open/issue?owner=${owner}&d=demo-repo&id=`,
     `/open/issue/extra?owner=${owner}&d=demo-repo&id=${event}`,
+    "/open/dm",
+    "/open/dm/new",
+    `/open/dm?to=${owner}`,
+    `/open/dm/?to=${owner}`,
+    `/open/dm/new/extra?to=${owner}`,
+    `/open/dm/open?to=${owner}`,
+    `/open/DM/new?to=${owner}`,
+    `/open/dm/NEW?to=${owner}`,
+    "/open/dm/new?to=",
+    `/open/dm/new?to=${owner}&to=${owner}`,
+    `/open/dm/new?to=${owner.toUpperCase()}`,
   ]) {
     await page.goto(path);
     await expect(

@@ -60,9 +60,36 @@ pub enum ReadIntent {
         /// Fixed anchor; retry must not substitute the latest message.
         message_id: String,
     },
-    /// Flag a context unread until the next `mark_through`.
+    /// Read one message without moving the context's read position. Only
+    /// what the list draws per message changes: a mention of the person
+    /// stops being unread. For a message that does not tag them the intent is
+    /// still applied: it changes nothing the list draws, but takes the next
+    /// counter value and, like any mark, closes the NIP-RS carryover.
+    MarkRead {
+        /// Channel or canonical thread the message belongs to.
+        target: ReadTarget,
+        /// The message read.
+        message_id: String,
+    },
+    /// Flag a context unread until the next `mark_through`. With a message,
+    /// also move the read position back to just before it, if it had
+    /// passed it: that message and everything after it is unread again,
+    /// mentions included. Nothing before it is read by this.
     MarkUnread {
         /// Channel or canonical thread being flagged.
+        target: ReadTarget,
+        /// The first message to show unread.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message_id: Option<String>,
+    },
+    /// The one-time carryover of NIP-RS unread state at the switch to
+    /// `/buzz/v1`: flag a context unread, as `MarkUnread` without a message
+    /// does, but only while the person has made no mark or unread here; a
+    /// `set_state` of any kind leaves it open. After their first mark or
+    /// unread it changes nothing, so a carryover retried late cannot undo what
+    /// they did since.
+    CarryUnread {
+        /// Channel or canonical thread unread under NIP-RS.
         target: ReadTarget,
     },
     /// Follow, mute or reset a context.
@@ -79,7 +106,9 @@ impl ReadIntent {
     pub fn target(&self) -> &ReadTarget {
         match self {
             ReadIntent::MarkThrough { target, .. }
-            | ReadIntent::MarkUnread { target }
+            | ReadIntent::MarkRead { target, .. }
+            | ReadIntent::MarkUnread { target, .. }
+            | ReadIntent::CarryUnread { target }
             | ReadIntent::SetState { target, .. } => target,
         }
     }
@@ -95,4 +124,40 @@ pub enum IntentOutcome {
     Blocked,
     /// Invalid operands; no changes committed for this intent.
     Invalid,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn intents_parse_strictly() {
+        let target = json!({"channel_id": Uuid::nil()});
+        let parse = |value: serde_json::Value| serde_json::from_value::<ReadIntent>(value);
+        assert!(matches!(
+            parse(json!({"type":"mark_unread","target":target})),
+            Ok(ReadIntent::MarkUnread {
+                message_id: None,
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse(json!({"type":"mark_unread","target":target,"message_id":"ab"})),
+            Ok(ReadIntent::MarkUnread {
+                message_id: Some(_),
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse(json!({"type":"mark_read","target":target,"message_id":"ab"})),
+            Ok(ReadIntent::MarkRead { .. })
+        ));
+        assert!(parse(json!({"type":"mark_read","target":target})).is_err());
+        assert!(matches!(
+            parse(json!({"type":"carry_unread","target":target})),
+            Ok(ReadIntent::CarryUnread { .. })
+        ));
+        assert!(parse(json!({"type":"carry_unread","target":target,"message_id":"ab"})).is_err());
+    }
 }

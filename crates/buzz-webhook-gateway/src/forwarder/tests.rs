@@ -1,8 +1,8 @@
 use super::*;
 use crate::signer::GatewayKeySigner;
 use crate::store::{
-    DeliveryState, FanoutOutcome, FollowUp, GroupKeyAction, IntegrationConfig, MemoryStore,
-    MessageKey, Mutation, NewDelivery, NewMessage, Operation, OutboxStore, Provider,
+    seed_test_secret, DeliveryState, FanoutOutcome, FollowUp, GroupKeyAction, IntegrationConfig,
+    MemoryStore, MessageKey, Mutation, NewDelivery, NewMessage, Operation, OutboxStore, Provider,
 };
 use async_trait::async_trait;
 use chrono::TimeZone;
@@ -243,9 +243,11 @@ async fn seed_message(
         )
         .await
         .unwrap();
+    let secret_id = seed_test_secret(store.as_ref(), integration_id, t0()).await;
     store
         .insert_delivery(NewDelivery {
             integration_id,
+            secret_id,
             delivery_id: "d-1".to_owned(),
             event_type: "push".to_owned(),
             body: b"{}".to_vec(),
@@ -262,8 +264,8 @@ async fn seed_message(
         group: None,
         subscription_id,
         channel_id: Uuid::from_u128(7),
-        content: Ok("github: push".to_owned()),
-        data: data.map(str::to_owned),
+        content: Ok("github: push".into()),
+        data: data.map(Arc::from),
     };
     store
         .complete_fanout(
@@ -304,6 +306,67 @@ fn forwarder(
 
 fn one_second_later() -> DateTime<Utc> {
     t0() + Duration::seconds(1)
+}
+
+#[tokio::test]
+async fn a_signed_message_over_the_frame_limit_fails_without_being_sent() {
+    // Send one message with `data_bytes` of message data. Returns its state,
+    // its error, and the frame size of the event the relay saw, if any.
+    async fn send(data_bytes: usize) -> (DeliveryState, Option<String>, Option<usize>) {
+        let data = "x".repeat(data_bytes);
+        let (store, key) = seed_message("acme.communities.example.org", None, Some(&data)).await;
+        let relay = FakeRelay::new(vec![SubmitResult::Accepted]);
+        let signer = Arc::new(GatewayKeySigner::new(Keys::generate()));
+        let f = forwarder(store.clone(), relay.clone(), signer, one_second_later);
+        assert_eq!(f.run_once().await.unwrap(), 1);
+        assert_eq!(f.run_once().await.unwrap(), 0, "settled, not retried");
+        let seen = relay.seen.lock().unwrap();
+        let sent = seen.first().map(|(_, event, _)| frame_bytes(event));
+        let row = store.message(&key).unwrap();
+        (row.state, row.last_error, sent)
+    }
+    // Every byte of this ASCII data adds one byte to the frame.
+    let (_, _, small) = send(1).await;
+    let fits = MAX_FRAME_BYTES - (small.unwrap() - 1);
+
+    assert_eq!(
+        send(fits).await,
+        (DeliveryState::Accepted, None, Some(MAX_FRAME_BYTES))
+    );
+    assert_eq!(
+        send(fits + 1).await,
+        (
+            DeliveryState::Failed,
+            Some("signed message exceeds 524288 bytes".to_owned()),
+            None
+        )
+    );
+}
+
+#[tokio::test]
+async fn an_oversized_event_already_in_the_journal_is_never_sent() {
+    let data = "x".repeat(MAX_FRAME_BYTES);
+    let (store, key) = seed_message("localhost", None, Some(&data)).await;
+    let message = store
+        .claim_due_messages(t0(), Duration::seconds(1), 1)
+        .await
+        .unwrap()
+        .remove(0);
+    let keys = Keys::generate();
+    let signer: Arc<dyn NostrSigner> = Arc::new(keys.clone());
+    let event = build_message_event(&signer, &message).await.unwrap();
+    assert!(store.save_signed_event(&message, &event).await.unwrap());
+
+    let relay = FakeRelay::new(vec![SubmitResult::Accepted]);
+    let worker = forwarder(
+        store.clone(),
+        relay.clone(),
+        Arc::new(GatewayKeySigner::new(keys)),
+        one_second_later,
+    );
+    assert_eq!(worker.run_once().await.unwrap(), 1);
+    assert_eq!(store.message(&key).unwrap().state, DeliveryState::Failed);
+    assert!(relay.seen.lock().unwrap().is_empty());
 }
 
 #[tokio::test]

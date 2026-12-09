@@ -307,6 +307,9 @@ pub struct Db {
     pub(crate) media_authorization_slots: std::sync::Arc<tokio::sync::Semaphore>,
     /// Optional bounded post-commit producer, shared across handle clones.
     pub(crate) push_enqueue: Option<push_enqueue::PushEnqueue>,
+    /// Host-policy lease reads, off the serving pool (see
+    /// [`crate::community_auth::connect_host_policy_pool`]).
+    pub(crate) host_policy_pool: PgPool,
     /// Maximum connections configured for this pool (from [`DbConfig::max_connections`]).
     pub(crate) max_connections: u32,
     /// Optional read-replica pool (from [`DbConfig::read_database_url`]).
@@ -955,6 +958,7 @@ impl Db {
             .then(|| push_enqueue::PushEnqueue::new(&pool));
         Ok(Self {
             media_authorization_slots: media_authorization_slots(&pool),
+            host_policy_pool: crate::community_auth::connect_host_policy_pool(&pool),
             push_enqueue,
             pool,
             max_connections: config.max_connections,
@@ -976,15 +980,18 @@ impl Db {
     /// constructor so they inherit the timeout and isolation
     /// policy installed by [`Db::new`].
     ///
-    /// Two single-connection side pools deliberately do not, so serving-pool
-    /// saturation cannot delay their work. Neither inserts into `events`, so
-    /// neither needs the app-side floor check, and each installs
+    /// Three small side pools deliberately do not, so serving-pool
+    /// saturation cannot delay their work. None inserts into `events`, so
+    /// none needs the app-side floor check, and each installs
     /// its own shorter timeouts so it fails fast instead of queueing:
     /// - [`replica_fence::connect_probe_pool`]: the fence probe takes the
     ///   floor lock itself (exclusive) and writes only `replica_heartbeat`.
     /// - the push-enqueue pool (`push_enqueue::PushEnqueue::new`): it writes
     ///   only `push_match_queue`, and is lazy so relay startup never depends
     ///   on push.
+    /// - the host-policy pool
+    ///   ([`crate::community_auth::connect_host_policy_pool`]): it serves
+    ///   only the lease fill every request depends on, and only reads.
     ///
     /// New pools follow the rule above unless they have a reason as specific
     /// as these.
@@ -1547,6 +1554,7 @@ impl Db {
     pub fn from_pool(pool: PgPool) -> Self {
         Self {
             media_authorization_slots: media_authorization_slots(&pool),
+            host_policy_pool: crate::community_auth::connect_host_policy_pool(&pool),
             push_enqueue: None,
             max_connections: pool.options().get_max_connections(),
             read_max_connections: pool.options().get_max_connections(),
@@ -1571,6 +1579,7 @@ impl Db {
     pub fn from_pools(pool: PgPool, read_pool: PgPool) -> Self {
         Self {
             media_authorization_slots: media_authorization_slots(&pool),
+            host_policy_pool: crate::community_auth::connect_host_policy_pool(&pool),
             push_enqueue: None,
             max_connections: pool.options().get_max_connections(),
             read_max_connections: read_pool.options().get_max_connections(),
@@ -1940,6 +1949,13 @@ impl Db {
     #[cfg(any(test, feature = "test-support"))]
     pub fn pool(&self) -> &PgPool {
         &self.pool
+    }
+
+    /// Return a reference to the host-policy lease pool. Tests only (the
+    /// `test-support` feature outside this crate).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn host_policy_pool(&self) -> &PgPool {
+        &self.host_policy_pool
     }
 
     /// How long a writer-pool acquire waits for a connection before it fails.

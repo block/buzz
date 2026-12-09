@@ -8,7 +8,7 @@ use metrics_exporter_prometheus::{BuildError, Matcher, PrometheusBuilder, Promet
 
 /// Install the global metrics recorder and return the render handle.
 ///
-/// The public listener uses the handle to serve `GET /metrics`.
+/// The private listener uses the handle to serve `GET /metrics`.
 /// Must be called at most once per process, from within a Tokio runtime.
 pub fn install() -> Result<PrometheusHandle, BuildError> {
     PrometheusBuilder::new()
