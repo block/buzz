@@ -345,7 +345,7 @@ async fn search_matches_home_rows() {
         ChannelScope::ChannelsOrChannelLess(vec![f.channel]),
     ] {
         let label = format!("{scope:?}");
-        let result = search::search(f.pool(), &search_query(&f, "zephyrhomeword", scope))
+        let result = search::search(f.pool(), &search_query(&f, "zephyrhomeword", scope), None)
             .await
             .expect("search");
         let hits: Vec<_> = result.hits.iter().map(|h| h.event_id).collect();
