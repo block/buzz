@@ -70,7 +70,7 @@ operator and reason. Each ID keeps its own inventory, approvals and stage histor
 Use the saved UUID to inspect or resume a request.
 
 **Upgrade order.** Deploy the compatibility writer from commit `51a758b5b` to
-all operator CLIs before applying migration 0127 or its desired-state equivalent.
+all operator CLIs before applying migration `20261209182216` or its desired-state equivalent.
 Earlier submitters use the unique target constraint in their conflict clause.
 Apply the new indexes before removing that constraint. Existing rows and IDs
 carry forward without a backfill.
