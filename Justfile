@@ -131,6 +131,10 @@ fmt:
 fmt-check:
     cargo fmt --all -- --check
 
+# Prove the governed Git decision (crates/buzz-git-gate) with Verus
+verify-git-gate:
+    ./scripts/verify-git-gate.sh
+
 # Run clippy with warnings as errors
 clippy:
     cargo clippy --workspace --all-targets -- -D warnings

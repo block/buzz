@@ -89,6 +89,7 @@ pub(crate) fn lookup_key(query: &EventQuery) -> Option<LookupKey> {
         // them (kind 5 is not replaceable), so both reader clauses are skipped
         // for every shareable kind set and readers can share one result.
         reader: _,
+        git_reader,
         notice_channel_types,
         exact_match,
     } = query;
@@ -104,6 +105,7 @@ pub(crate) fn lookup_key(query: &EventQuery) -> Option<LookupKey> {
         || d_tag_values.is_some()
         || custom_tag.is_some()
         || max_limit.is_some()
+        || git_reader.is_some()
         // An explicit `#h` filter, which reads channel rows by request.
         || !channel_ids_include_global;
     if unshareable {

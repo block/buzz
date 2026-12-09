@@ -803,7 +803,7 @@ async fn a_group_stores_no_member_notices() {
         ])
         .sign_with_keys(&owner)
         .expect("sign");
-    super::side_effects::handle_side_effects(&tenant, 9007, &create, &state)
+    super::side_effects::handle_side_effects(&tenant, 9007, &create, &state, None)
         .await
         .expect("a group create's side effects");
     assert_eq!(notices(founded).await, ["channel_created"]);
