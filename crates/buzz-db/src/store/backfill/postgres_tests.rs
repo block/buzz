@@ -1427,6 +1427,71 @@ async fn a_capture_past_its_deadline_is_recorded_on_a_fresh_connection() {
 
 #[tokio::test]
 #[ignore = "requires Postgres"]
+async fn a_timed_out_start_leaves_a_newer_generation_alone() {
+    let (store, pool) = setup(5).await;
+    let limits = ExecutionLimits {
+        batch_timeout: Duration::from_millis(300),
+        lock_timeout: Duration::from_secs(2),
+        retry: RetryPolicy {
+            max_attempts: 1,
+            ..limits().retry
+        },
+        ..limits()
+    };
+    let definition = Items::new("test.items", 10);
+    let id = Backfill::id(&definition).clone();
+    store.register(&id, "test").await.expect("register");
+    let before = row(&store, &definition).await;
+    let (entered, _release) = definition.hold_next_capture();
+
+    let start = store.start(&definition, &limits);
+    let operator = async {
+        entered.await.expect("the capture holds the row");
+        // Queue behind the capture's row lock, so this transaction takes the
+        // row after the timed-out capture rolls back and before the fallback.
+        let mut tx = pool.begin().await.expect("begin");
+        sqlx::query("SELECT 1 FROM backfills WHERE id = $1 FOR UPDATE")
+            .bind(id.as_str())
+            .execute(&mut *tx)
+            .await
+            .expect("lock row");
+        let seen: i32 = sqlx::query_scalar("SELECT attempts FROM backfills WHERE id = $1")
+            .bind(id.as_str())
+            .fetch_one(&mut *tx)
+            .await
+            .expect("attempts");
+        assert_eq!(seen, 0, "the operator took the row before the fallback");
+        // Another replica blocks the start; an operator then retries it,
+        // which restores the attempt fields the fallback read.
+        sqlx::query("UPDATE backfills SET state = 'blocked', last_error = 'replica' WHERE id = $1")
+            .bind(id.as_str())
+            .execute(&mut *tx)
+            .await
+            .expect("block");
+        sqlx::query(
+            "UPDATE backfills SET state = 'pending', attempts = 0, retry_at = NULL, \
+                 last_error = NULL, generation = generation + 1 WHERE id = $1",
+        )
+        .bind(id.as_str())
+        .execute(&mut *tx)
+        .await
+        .expect("retry");
+        tx.commit().await.expect("commit");
+    };
+    let (started, ()) = tokio::join!(start, operator);
+    assert!(started.is_err(), "the capture timed out");
+
+    let after = row(&store, &definition).await;
+    assert_eq!(after.generation, before.generation + 1);
+    assert_eq!(
+        (after.state, after.attempts, after.retry_at, after.last_error),
+        (BackfillState::Pending, 0, None, None),
+        "the old timeout charges nothing to the retried generation"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
 async fn replicas_racing_on_a_due_start_make_one_attempt() {
     let (store, _pool) = setup(5).await;
     let limits = ExecutionLimits {

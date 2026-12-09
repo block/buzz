@@ -405,8 +405,9 @@ impl BackfillStore {
             Ok(Ok(bound)) => bound.as_ref().map(encode).transpose(),
             Ok(Err(error)) => Err(error),
             Err(_) => {
-                // The connection may be mid-statement: discard it and record
-                // the attempt on a fresh one, fenced to the row as read.
+                // Drop the transaction; SQLx rolls it back when the connection
+                // returns to the pool. Record the attempt in a new pooled
+                // transaction, fenced to the row and generation as read.
                 drop(tx);
                 let error = StepError::retryable("bound capture exceeded its time bound");
                 let mut fresh = self.pool.begin().await?;
@@ -993,7 +994,7 @@ async fn record_start_failure(
         "UPDATE backfills SET ",
         failure_accounting!("$4::text", "$5", "$6", "$7"),
         ", last_error = $8, updated_at = clock_timestamp() \
-         WHERE id = $1 AND state = 'pending' AND attempts = $2 \
+         WHERE id = $1 AND state = 'pending' AND generation = $9 AND attempts = $2 \
            AND retry_at IS NOT DISTINCT FROM $3"
     ))
     .bind(current.id.as_str())
@@ -1004,6 +1005,7 @@ async fn record_start_failure(
     .bind(seconds(policy.initial_backoff))
     .bind(seconds(policy.max_backoff))
     .bind(bounded(error.diagnostic.clone()))
+    .bind(current.generation)
     .execute(&mut *conn)
     .await?;
     Ok(())
