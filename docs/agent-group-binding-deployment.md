@@ -43,8 +43,9 @@ table leaves its rows behind (see the tenant-table rules in
 3. Upgrade every serving relay to a release that has the table. Leave
    `BUZZ_AGENT_BINDINGS` unset during the rollout, so a mixed fleet writes no
    binding.
-4. In production, also deploy binding-aware admission on every relay (see
-   above). Until then, turn bindings on only in a test deployment.
+4. In production, also deploy binding-aware admission on every relay, and a
+   bind route that accepts only groups provisioned for shared agents (see
+   above). Until both ship, turn bindings on only in a test deployment.
 5. Set `BUZZ_AGENT_BINDINGS=true` on every relay.
 6. Check it: bind one key, confirm that a personal claim of that key is
    refused and, in production, that an ordinary invite claim by it is
