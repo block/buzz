@@ -1254,6 +1254,7 @@ pub async fn build_event_query_from_filter(
     filter: &Filter,
     pubkey_bytes: &[u8; 32],
     channel_ids: Option<&[uuid::Uuid]>,
+    state: &AppState,
     community: buzz_core::CommunityId,
 ) -> EventQuery {
     let channel_id = extract_channel_id_from_filter(filter);

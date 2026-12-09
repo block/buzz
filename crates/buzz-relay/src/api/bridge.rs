@@ -2346,6 +2346,7 @@ async fn query_member_events(
             filter,
             &pubkey.to_bytes(),
             None,
+            state,
             tenant.community(),
         )
         .await;
@@ -2742,6 +2743,7 @@ async fn count_member_events(
                 filter,
                 &pubkey.to_bytes(),
                 None,
+                state,
                 tenant.community(),
             )
             .await;
@@ -2813,6 +2815,7 @@ async fn count_member_events(
                 filter,
                 &pubkey.to_bytes(),
                 None,
+                state,
                 tenant.community(),
             )
             .await;
@@ -12316,6 +12319,7 @@ pub(crate) mod postgres_tests {
             &filter,
             &[0; 32],
             None,
+            &state,
             tenant.community(),
         )
         .await;

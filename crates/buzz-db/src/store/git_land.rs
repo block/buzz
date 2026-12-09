@@ -617,7 +617,11 @@ pub async fn controlling_person(
     .fetch_all(tx.conn())
     .await?;
     for (key, next, depth) in path {
-        if depth >= 2 && !facts(tx, channel, &key, true).await?.admitted(open) {
+        if depth >= 2
+            && !facts(tx.conn(), community, channel, &key, true)
+                .await?
+                .admitted(open)
+        {
             return Ok(Err("controlling owner is not admitted"));
         }
         if next.is_none() {

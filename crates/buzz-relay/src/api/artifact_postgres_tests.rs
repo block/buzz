@@ -545,6 +545,7 @@ async fn lifecycle_routes_duplicate_replay_delete_and_redaction() {
         &filter,
         &f.owner.public_key().to_bytes(),
         None,
+        &f.state,
         f.community,
     )
     .await;
