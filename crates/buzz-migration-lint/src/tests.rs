@@ -629,54 +629,61 @@ fn layout_reports_a_listed_file_that_cannot_be_read() {
 
 #[test]
 fn utc_timestamp_and_description_validators_cover_edge_cases() {
-    let unix_year_cases = [
-        (0_u64, 1970_u32),     // 1970-01-01T00:00:00Z
-        (1_767_225_599, 2025), // 2025-12-31T23:59:59Z
-        (1_767_225_600, 2026), // 2026-01-01T00:00:00Z
-        (1_798_761_599, 2026), // 2026-12-31T23:59:59Z
-        (1_798_761_600, 2027), // 2027-01-01T00:00:00Z
-        (1_835_438_400, 2028), // 2028-02-29T12:00:00Z (leap day)
-        (1_861_919_999, 2028), // 2028-12-31T23:59:59Z
-        (1_861_920_000, 2029), // 2029-01-01T00:00:00Z
-        (4_070_908_800, 2099), // 2099-01-01T00:00:00Z
+    let unix_timestamp_cases = [
+        (0_u64, 19700101000000_u64),     // 1970-01-01T00:00:00Z
+        (1_767_225_599, 20251231235959), // 2025-12-31T23:59:59Z
+        (1_767_225_600, 20260101000000), // 2026-01-01T00:00:00Z
+        (1_796_829_295, 20261209151455), // 2026-12-09T15:14:55Z
+        (1_798_761_599, 20261231235959), // 2026-12-31T23:59:59Z
+        (1_798_761_600, 20270101000000), // 2027-01-01T00:00:00Z
+        (1_835_438_400, 20280229120000), // 2028-02-29T12:00:00Z (leap day)
+        (1_861_919_999, 20281231235959), // 2028-12-31T23:59:59Z
+        (1_861_920_000, 20290101000000), // 2029-01-01T00:00:00Z
+        (4_070_908_800, 20990101000000), // 2099-01-01T00:00:00Z
     ];
-    for (secs, expected_year) in unix_year_cases {
+    for (secs, expected_ts) in unix_timestamp_cases {
         assert_eq!(
-            crate::utc_year_from_unix_secs(secs),
-            expected_year,
-            "unexpected UTC year for unix timestamp {secs}"
+            crate::utc_timestamp_from_unix_secs(secs),
+            expected_ts,
+            "unexpected UTC timestamp for unix timestamp {secs}"
         );
     }
 
+    let max_dec_10 = 20261210151455_u64; // 2026-12-09T15:14:55Z + 1 day
+    let max_year_rollover = 20270101120000_u64; // 2026-12-31T12:00:00Z + 1 day
+    let max_far = 24001231235959_u64;
     let timestamp_cases = [
-        ("20260101000000", 2026, true),
-        ("20261208153000", 2026, true),
-        ("20261231235959", 2026, true),
-        ("20270101000000", 2026, false),    // future year rejected
-        ("20990101000000", 2026, false),    // far-future typo rejected
-        ("20270101000000", 2027, true),     // allowed once 2027 arrives
-        ("20280229120000", 2400, true),     // 2028 is a leap year
-        ("21000229120000", 2400, false),    // 2100 is not a leap year
-        ("24000229120000", 2400, true),     // 2400 is a leap year
-        ("20260229120000", 2026, false),    // 2026 is not a leap year
-        ("20260431120000", 2026, false),    // April has 30 days
-        ("20260001000000", 2026, false),    // month 00
-        ("20261301000000", 2026, false),    // month 13
-        ("20261200000000", 2026, false),    // day 00
-        ("20261208240000", 2026, false),    // hour 24
-        ("20261208126000", 2026, false),    // minute 60
-        ("20261208120060", 2026, false),    // second 60
-        ("20251231235959", 2026, false),    // predates 2026 cutover
-        ("00000000000125", 2026, false),    // zero-padded sequential number
-        ("20261208", 2026, false),          // too short
-        ("20261208153000123", 2026, false), // too long (milliseconds)
-        ("2026-12-08T153", 2026, false),    // non-digits
+        ("20260101000000", max_dec_10, true),
+        ("20261208153000", max_dec_10, true),
+        ("20261210151455", max_dec_10, true), // exact upper bound (now + 1 day)
+        ("20261210151456", max_dec_10, false), // 1 second past upper bound
+        ("20261231235959", max_dec_10, false), // future date in same year rejected
+        ("20270101000000", max_dec_10, false), // future year rejected
+        ("20990101000000", max_dec_10, false), // far-future typo rejected
+        ("20270101120000", max_year_rollover, true), // +1 day across Dec 31 -> Jan 1
+        ("20270101120001", max_year_rollover, false), // 1 second past year-boundary +1 day
+        ("20280229120000", max_far, true),    // 2028 is a leap year
+        ("21000229120000", max_far, false),   // 2100 is not a leap year
+        ("24000229120000", max_far, true),    // 2400 is a leap year
+        ("20260229120000", max_dec_10, false), // 2026 is not a leap year
+        ("20260431120000", max_dec_10, false), // April has 30 days
+        ("20260001000000", max_dec_10, false), // month 00
+        ("20261301000000", max_dec_10, false), // month 13
+        ("20261200000000", max_dec_10, false), // day 00
+        ("20261208240000", max_dec_10, false), // hour 24
+        ("20261208126000", max_dec_10, false), // minute 60
+        ("20261208120060", max_dec_10, false), // second 60
+        ("20251231235959", max_dec_10, false), // predates 2026 cutover
+        ("00000000000125", max_dec_10, false), // zero-padded sequential number
+        ("20261208", max_dec_10, false),      // too short
+        ("20261208153000123", max_dec_10, false), // too long (milliseconds)
+        ("2026-12-08T153", max_dec_10, false), // non-digits
     ];
-    for (prefix, max_year, expected) in timestamp_cases {
+    for (prefix, max_timestamp, expected) in timestamp_cases {
         assert_eq!(
-            crate::is_valid_utc_timestamp(prefix, max_year),
+            crate::is_valid_utc_timestamp(prefix, max_timestamp),
             expected,
-            "unexpected result for timestamp prefix {prefix:?} with max_year={max_year}"
+            "unexpected result for timestamp prefix {prefix:?} with max_timestamp={max_timestamp}"
         );
     }
 
@@ -711,10 +718,19 @@ fn lint_enforces_timestamp_naming_scheme_across_all_migration_dirs() {
     const GATEWAY: &str = "crates/buzz-push-gateway/migrations";
     const WEBHOOK: &str = "crates/buzz-webhook-gateway/migrations";
 
-    let cases: [(&str, Plant, Expected); 24] = [
+    let cases: [(&str, Plant, Expected); 26] = [
         (
             "valid timestamped relay migration",
             |f| f.write("migrations/20261208153000_add_widget_index.sql", LOCK),
+            None,
+        ),
+        (
+            "near-future timestamp within +1 day clock-skew allowance is accepted",
+            |f| {
+                let near_future =
+                    crate::utc_timestamp_from_unix_secs(crate::current_utc_unix_secs() + 3_600);
+                f.write(&format!("migrations/{near_future:014}_skew_ok.sql"), LOCK);
+            },
             None,
         ),
         (
@@ -760,15 +776,25 @@ fn lint_enforces_timestamp_naming_scheme_across_all_migration_dirs() {
             )),
         ),
         (
-            "future-year timestamp is rejected",
+            "future timestamp beyond +1 day allowance is rejected",
             |f| {
-                let next_year = crate::current_utc_year() + 1;
+                let two_days_ahead = crate::utc_timestamp_from_unix_secs(
+                    crate::current_utc_unix_secs() + 2 * 86_400,
+                );
                 f.write(
-                    &format!("migrations/{next_year:04}0101000000_future_year.sql"),
+                    &format!("migrations/{two_days_ahead:014}_too_far_ahead.sql"),
                     LOCK,
                 );
             },
-            Some(("migrations/", "invalid UTC timestamp prefix")),
+            Some(("migrations/", "current UTC time + 1 day")),
+        ),
+        (
+            "far-future year timestamp is rejected",
+            |f| f.write("migrations/20990101000000_future_year.sql", LOCK),
+            Some((
+                "migrations/20990101000000_future_year.sql",
+                "invalid UTC timestamp prefix",
+            )),
         ),
         (
             "date-only 8-digit timestamp is rejected",

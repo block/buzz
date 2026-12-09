@@ -67,6 +67,11 @@ const WEBHOOK_GATEWAY_LAST_SEQUENTIAL_MIGRATION: i64 = 2;
 /// the scheme was adopted). Rejects zero-padded sequential numbers disguised
 /// as 14 digits (for example `00000000000125`) and obvious typos.
 const MIN_TIMESTAMP_YEAR: u32 = 2026;
+/// Clock-skew allowance above current UTC time when validating migration
+/// timestamps (1 day). Rejects future-dated timestamps (for example
+/// `20261231235959`) that would otherwise sort after every real migration
+/// until that date.
+const MAX_FUTURE_SKEW_SECS: u64 = 86_400;
 
 /// The last relay migration that predates Rule 6 (`lock_timeout`).
 const RELAY_LAST_WITHOUT_LOCK_TIMEOUT: i64 = 66;
@@ -83,27 +88,27 @@ const GATEWAY_LAST_SCHEMA_OBJECT_RETIREMENT_MIGRATION: i64 = 8;
 /// repository passes.
 pub fn lint(repo_root: &Path) -> Vec<String> {
     let mut violations = Vec::new();
-    let max_year = current_utc_year();
+    let max_timestamp = max_allowed_utc_timestamp();
 
     let relay = load_migrations(
         repo_root,
         RELAY_MIGRATIONS,
         RELAY_LAST_SEQUENTIAL_MIGRATION,
-        max_year,
+        max_timestamp,
         &mut violations,
     );
     let gateway = load_migrations(
         repo_root,
         GATEWAY_MIGRATIONS,
         GATEWAY_LAST_SEQUENTIAL_MIGRATION,
-        max_year,
+        max_timestamp,
         &mut violations,
     );
     let webhook_gateway = load_migrations(
         repo_root,
         WEBHOOK_GATEWAY_MIGRATIONS,
         WEBHOOK_GATEWAY_LAST_SEQUENTIAL_MIGRATION,
-        max_year,
+        max_timestamp,
         &mut violations,
     );
 
@@ -193,13 +198,13 @@ fn sql_file_names(repo_root: &Path, dir: &str, violations: &mut Vec<String>) -> 
 /// Legacy sequential migrations `1..=last_sequential` stay frozen with 4-digit
 /// zero-padded prefixes and no gaps or duplicates. Every migration outside
 /// that historical range must use a unique 14-digit UTC timestamp prefix
-/// (`YYYYMMDDHHMMSS_<name>.sql`, with year in `MIN_TIMESTAMP_YEAR..=max_year`)
-/// and a lowercase `snake_case` description.
+/// (`YYYYMMDDHHMMSS_<name>.sql`, from `MIN_TIMESTAMP_YEAR` through
+/// `max_timestamp`) and a lowercase `snake_case` description.
 fn load_migrations(
     repo_root: &Path,
     dir: &str,
     last_sequential: i64,
-    max_year: u32,
+    max_timestamp: u64,
     violations: &mut Vec<String>,
 ) -> Vec<Migration> {
     let hint = new_migration_command(dir);
@@ -239,7 +244,14 @@ fn load_migrations(
                 ));
             }
         } else {
-            validate_new_migration_name(&path, prefix, description, max_year, hint, violations);
+            validate_new_migration_name(
+                &path,
+                prefix,
+                description,
+                max_timestamp,
+                hint,
+                violations,
+            );
         }
 
         match fs::read_to_string(repo_root.join(&path)) {
@@ -284,7 +296,7 @@ fn validate_new_migration_name(
     path: &str,
     prefix: &str,
     description: &str,
-    max_year: u32,
+    max_timestamp: u64,
     hint: &str,
     violations: &mut Vec<String>,
 ) {
@@ -294,10 +306,11 @@ fn validate_new_migration_name(
              <YYYYMMDDHHMMSS>_<name>.sql, not sequential numbering \
              (use `{hint}`)"
         ));
-    } else if !is_valid_utc_timestamp(prefix, max_year) {
+    } else if !is_valid_utc_timestamp(prefix, max_timestamp) {
         violations.push(format!(
             "{path}: invalid UTC timestamp prefix {prefix:?}; expected a valid \
-             YYYYMMDDHHMMSS date/time with year in {MIN_TIMESTAMP_YEAR}..={max_year}"
+             YYYYMMDDHHMMSS date/time from {MIN_TIMESTAMP_YEAR}0101000000 through \
+             {max_timestamp:014} (current UTC time + 1 day)"
         ));
     }
 
@@ -309,18 +322,26 @@ fn validate_new_migration_name(
     }
 }
 
-pub(crate) fn current_utc_year() -> u32 {
-    let secs = SystemTime::now()
+pub(crate) fn current_utc_unix_secs() -> u64 {
+    SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs())
-        .unwrap_or(0);
-    utc_year_from_unix_secs(secs)
+        .unwrap_or(0)
 }
 
-/// Gregorian UTC year for `secs` seconds after `1970-01-01T00:00:00Z`
-/// (Howard Hinnant's civil-from-days algorithm).
-pub(crate) fn utc_year_from_unix_secs(secs: u64) -> u32 {
+pub(crate) fn max_allowed_utc_timestamp() -> u64 {
+    utc_timestamp_from_unix_secs(current_utc_unix_secs().saturating_add(MAX_FUTURE_SKEW_SECS))
+}
+
+/// 14-digit UTC timestamp (`YYYYMMDDHHMMSS`) for `secs` seconds after
+/// `1970-01-01T00:00:00Z` (Howard Hinnant's civil-from-days algorithm).
+pub(crate) fn utc_timestamp_from_unix_secs(secs: u64) -> u64 {
     let days = (secs / 86_400) as i64;
+    let secs_of_day = secs % 86_400;
+    let hour = secs_of_day / 3_600;
+    let minute = (secs_of_day % 3_600) / 60;
+    let second = secs_of_day % 60;
+
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z.rem_euclid(146_097);
@@ -328,11 +349,19 @@ pub(crate) fn utc_year_from_unix_secs(secs: u64) -> u32 {
     let y = yoe + era * 400;
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
     let mp = (5 * doy + 2) / 153;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    (y + i64::from(month <= 2)) as u32
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u64;
+    let month = (if mp < 10 { mp + 3 } else { mp - 9 }) as u64;
+    let year = (y + i64::from(month <= 2)) as u64;
+
+    year * 10_000_000_000
+        + month * 100_000_000
+        + day * 1_000_000
+        + hour * 10_000
+        + minute * 100
+        + second
 }
 
-pub(crate) fn is_valid_utc_timestamp(prefix: &str, max_year: u32) -> bool {
+pub(crate) fn is_valid_utc_timestamp(prefix: &str, max_timestamp: u64) -> bool {
     if prefix.len() != 14 || !prefix.bytes().all(|b| b.is_ascii_digit()) {
         return false;
     }
@@ -354,14 +383,17 @@ pub(crate) fn is_valid_utc_timestamp(prefix: &str, max_year: u32) -> bool {
     let Ok(second) = prefix[12..14].parse::<u32>() else {
         return false;
     };
+    let Ok(timestamp) = prefix.parse::<u64>() else {
+        return false;
+    };
 
     year >= MIN_TIMESTAMP_YEAR
-        && year <= max_year
         && (1..=12).contains(&month)
         && (1..=days_in_month(year, month)).contains(&day)
         && hour <= 23
         && minute <= 59
         && second <= 59
+        && timestamp <= max_timestamp
 }
 
 fn days_in_month(year: u32, month: u32) -> u32 {
