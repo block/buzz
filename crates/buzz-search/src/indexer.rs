@@ -36,7 +36,10 @@ use buzz_db::search_outbox::{self, GenerationOutcome};
 use buzz_db::{Db, DbError};
 use tracing::{debug, error, info, warn};
 
-use crate::opensearch::{SearchIndex, WriteAlias, BULK_TIMEOUT, MAPPING_VERSION};
+use crate::opensearch::{
+    supported_versions_text, supports_mapping_version, SearchIndex, WriteAlias, BULK_TIMEOUT,
+    MAPPING_VERSION,
+};
 use crate::SearchError;
 use buzz_core::CommunityId;
 
@@ -1217,7 +1220,7 @@ impl Indexer {
             SearchError::Engine(format!("cannot read the mapping version of index {name}"))
         })?;
         let names = SearchIndex::adopted_names(&name);
-        let adopted = self.index.at_names(&names);
+        let adopted = self.index.at_names(&names, version);
         if adopted.write_alias().await? == WriteAlias::Detached {
             adopted.attach_write_alias().await?;
         }
@@ -1234,11 +1237,14 @@ impl Indexer {
     /// mapping version.
     fn checked(&self, generation: IndexGeneration) -> Result<Target, IndexerError> {
         self.index.check_prefix(&generation.index_name)?;
-        if u32::try_from(generation.mapping_version) != Ok(MAPPING_VERSION) {
+        if !supports_mapping_version(generation.mapping_version) {
             return Err(SearchError::Engine(format!(
-                "search index {} has mapping version {}, this relay writes {MAPPING_VERSION}: \
+                "search index {} has mapping version {}, this relay writes {}: \
                  run `buzz-admin search-index replace --active {}` at this version to rebuild it",
-                generation.index_name, generation.mapping_version, generation.generation
+                generation.index_name,
+                generation.mapping_version,
+                supported_versions_text(),
+                generation.generation
             ))
             .into());
         }
