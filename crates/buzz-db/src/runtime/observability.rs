@@ -381,8 +381,6 @@ fn publish_waiters(pair: PoolOperation, value: u64) {
     .set(value as f64);
 }
 
-/// Re-publish every valid waiter pair, including healthy zero, so exporter
-/// idle eviction cannot turn an expected zero into ambiguous missing data.
 /// Writer tenant-resolution acquires waiting right now, across the process.
 #[cfg(test)]
 pub(crate) fn writer_tenant_resolution_waiters() -> u64 {
@@ -391,6 +389,8 @@ pub(crate) fn writer_tenant_resolution_waiters() -> u64 {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// Re-publish every valid waiter pair, including healthy zero, so exporter
+/// idle eviction cannot turn an expected zero into ambiguous missing data.
 pub(crate) fn refresh_pool_waiters(include_reader: bool) {
     for pair in PoolOperation::ALL {
         if pair.pool_role() == DbPoolRole::Reader.as_str() && !include_reader {

@@ -124,7 +124,9 @@ pub(crate) async fn cached_lookup(
         }
     })
     .await
-    .map_err(|_| ())?
+    .map_err(|_| {
+        metrics::counter!("buzz_nip_fi_policy_budget_timeouts_total").increment(1);
+    })?
 }
 
 #[allow(clippy::result_large_err)] // Axum responses are the ingress error contract.
