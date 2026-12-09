@@ -3692,6 +3692,14 @@ async fn ingest_event_in_mode(
             .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
         let admin_adds = super::groups::create_admin_adds(channel_type, &event, admin_adds)
             .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
+        // Checked after the shape checks above, so each of those keeps its
+        // own reason. Only creation is gated; existing groups keep every rule.
+        if channel_type == buzz_db::channel::ChannelType::Group && !state.config.groups_enabled {
+            return Err(IngestError::Rejected(format!(
+                "invalid: {}",
+                super::groups::GROUP_CREATION_OFF
+            )));
+        }
 
         if let Some(client_uuid) = channel_id {
             let members = super::side_effects::initial_members(&event)

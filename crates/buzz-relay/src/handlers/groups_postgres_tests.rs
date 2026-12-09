@@ -15,8 +15,8 @@ use super::group_state_postgres_tests::{
     metadata_event_id, req_event_ids, state, try_make_group,
 };
 use super::groups::{
-    GROUP_ADMIN_ADDS_REQUIRED, GROUP_MUST_BE_LISTED, GROUP_MUST_BE_OPEN, GROUP_NEVER_EXPIRES,
-    GROUP_PEOPLE_ONLY, GROUP_TAKES_NO_POSTS,
+    GROUP_ADMIN_ADDS_REQUIRED, GROUP_CREATION_OFF, GROUP_MUST_BE_LISTED, GROUP_MUST_BE_OPEN,
+    GROUP_NEVER_EXPIRES, GROUP_PEOPLE_ONLY, GROUP_TAKES_NO_POSTS,
 };
 use crate::handlers::ingest::ingest_event;
 use crate::state::AppState;
@@ -595,6 +595,121 @@ async fn anyone_creates_a_group_and_owns_it() {
     let mut expected = vec![creator_hex, person_hex];
     expected.sort();
     assert_eq!(members, expected);
+}
+
+/// With `BUZZ_GROUPS_ENABLED=false`, a valid kind:9007 for a group is refused
+/// with the creation-off reason and writes nothing: no channel row and no
+/// stored create, even when it asks for `admin_adds` or names a person. A
+/// create the shape checks refuse keeps its own reason. A group created
+/// before keeps every rule: it takes no posts, stays open, holds only people,
+/// and its admins still add people and edit it. A stream create still works,
+/// and NIP-11 leaves out `buzz-groups`.
+/// Mutation: drop the `groups_enabled` check from ingest, or from
+/// `nip11_document` → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn group_creation_off_refuses_creates_and_keeps_existing_groups_rules() {
+    let on = state().await;
+    let tenant = community(&on, "groups-creation-off").await;
+    let (owner, agent) = person_and_agent(&on, &tenant).await;
+    let person = Keys::generate();
+    let (agent_hex, person_hex) = (agent.public_key().to_hex(), person.public_key().to_hex());
+    let group = make_group(&on, &tenant, &owner, &[]).await;
+    let h = group.to_string();
+
+    let off = {
+        let mut state = (*on).clone();
+        let mut config = (*state.config).clone();
+        config.groups_enabled = false;
+        state.config = Arc::new(config);
+        Arc::new(state)
+    };
+    let stored_creates = || async {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM events WHERE community_id = $1 AND kind = 9007",
+        )
+        .bind(tenant.community().as_uuid())
+        .fetch_one(on.db.pool())
+        .await
+        .expect("count creates")
+    };
+
+    for extra in [
+        &[][..],
+        &[&["admin_adds", "true"][..]][..],
+        &[&["p", person_hex.as_str()][..]][..],
+    ] {
+        let (id, created) = try_create_group(&off, &tenant, &owner, extra).await;
+        refused_with(created, GROUP_CREATION_OFF);
+        assert!(
+            matches!(
+                off.db
+                    .get_channel(buzz_db::Scope::Channel(tenant.community(), id))
+                    .await,
+                Err(buzz_db::DbError::ChannelNotFound(_))
+            ),
+            "{extra:?} left a channel row"
+        );
+    }
+    assert_eq!(stored_creates().await, 1, "a refused create was stored");
+    refused_with(
+        try_create_group(&off, &tenant, &owner, &[&["visibility", "private"]])
+            .await
+            .1,
+        GROUP_MUST_BE_OPEN,
+    );
+
+    refused_with(
+        try_publish(&off, &tenant, &owner, 9, &[&["h", &h]]).await,
+        GROUP_TAKES_NO_POSTS,
+    );
+    refused_with(
+        edit_channel(&off, &tenant, &owner, group, &[&["visibility", "private"]]).await,
+        GROUP_MUST_BE_OPEN,
+    );
+    refused_with(
+        try_publish(
+            &off,
+            &tenant,
+            &owner,
+            9000,
+            &[&["h", &h], &["p", &agent_hex]],
+        )
+        .await,
+        GROUP_PEOPLE_ONLY,
+    );
+    try_publish(
+        &off,
+        &tenant,
+        &owner,
+        9000,
+        &[&["h", &h], &["p", &person_hex]],
+    )
+    .await
+    .expect("an existing group still takes adds");
+    edit_channel(&off, &tenant, &owner, group, &[&["about", "Reviewers"]])
+        .await
+        .expect("an existing group can still be edited");
+
+    create_channel(&off, &tenant, &owner, &[]).await;
+    assert_eq!(stored_creates().await, 2, "a stream create is stored");
+
+    for (state, advertised) in [(&on, true), (&off, false)] {
+        let document = serde_json::to_value(
+            crate::nip11::nip11_document(state, tenant.host())
+                .await
+                .expect("NIP-11 document"),
+        )
+        .expect("serialize NIP-11");
+        let extensions = document["supported_extensions"]
+            .as_array()
+            .expect("supported_extensions");
+        assert_eq!(
+            extensions.contains(&json!("buzz-groups")),
+            advertised,
+            "{extensions:?}"
+        );
+    }
 }
 
 /// A group takes no workflow: a kind:30620 definition naming a group as its
