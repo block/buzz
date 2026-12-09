@@ -328,13 +328,13 @@ pub async fn rebind(tx: &mut CommunityTx, repo: &RepoCoordinate, channel: Uuid) 
 /// land's locks. Locks the key's community membership, and an agent's
 /// owner's, so neither can be removed before commit.
 ///
-/// The owner's row is locked first: removing a member locks its row and then
-/// its agents', so at one level the same order cannot deadlock with it. Only
-/// one level is read here. `read_admitted` and `controlling_person` lock
-/// further owners afterwards, in chain order. That reverses a removal's
-/// owner-then-agents order, so removing a key two levels up can deadlock with
-/// it; Postgres then aborts one side, which fails closed. The owner link itself
-/// cannot move under the land, which holds admission.
+/// The owner's row is locked first, then the key's. `read_admitted` and
+/// `controlling_person` lock further owners afterwards, in chain order, which
+/// reverses a member removal's owner-then-agents order. Callers hold the
+/// community fence, which a removal takes exclusively before it locks any row
+/// (`begin_member_removal`), so the two never interleave; were they to, Postgres
+/// would abort one side, which fails closed. The owner link itself cannot move
+/// under the land, which holds admission.
 pub async fn key_facts(tx: &mut CommunityTx, channel: Uuid, key: &[u8]) -> Result<KeyFacts> {
     let community = tx.community();
     load_key_facts(tx.conn(), community, channel, key, true).await
