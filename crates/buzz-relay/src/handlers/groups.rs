@@ -151,7 +151,7 @@ pub(crate) fn require_people(users: &HashMap<Vec<u8>, AgentChannelPolicy>) -> an
 }
 
 /// After a group archive, restore or delete commits: fan out each changed
-/// binding's kind:39010, and close a suspended agent's live sessions. The
+/// binding's kind:39011, and close a suspended agent's live sessions. The
 /// changes are committed, so a failure is logged.
 pub(crate) async fn publish_binding_changes(
     tenant: &TenantContext,

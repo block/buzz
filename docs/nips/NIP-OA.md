@@ -150,12 +150,12 @@ A bound key is an agent, so a group roster refuses it in any role, the group tha
 
 ### Receipt
 
-The relay signs a kind `39010` receipt, replaceable by `d`.
-Only the relay may publish kind `39010`.
+The relay signs a kind `39011` receipt, replaceable by `d`.
+Only the relay may publish kind `39011`.
 
 ```json
 {
-  "kind": 39010,
+  "kind": 39011,
   "pubkey": "<relay pubkey>",
   "content": "",
   "tags": [
@@ -173,7 +173,7 @@ Only the relay may publish kind `39010`.
 }
 ```
 
-Community members read one agent's receipt with `{"kinds":[39010],"#d":["<agent pubkey>"]}` and a group's agents with `{"kinds":[39010],"#a":["39000:<relay pubkey>:<group id>"]}`.
+Community members read one agent's receipt with `{"kinds":[39011],"#d":["<agent pubkey>"]}` and a group's agents with `{"kinds":[39011],"#a":["39000:<relay pubkey>:<group id>"]}`.
 Verifiers SHOULD check the signature against the relay's NIP-11 `self` key.
 
 ### Lifecycle

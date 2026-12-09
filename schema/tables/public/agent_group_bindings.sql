@@ -4,7 +4,7 @@
 -- a binding and a personal owner (`users.agent_owner_pubkey`) never both
 -- exist for one key. `state` moves to `suspended` when the group is archived
 -- or deleted, and back to `active` when it is unarchived. `retired` is
--- reserved. Each change increments `rev` and replaces the kind:39010 receipt.
+-- reserved. Each change increments `rev` and replaces the kind:39011 receipt.
 
 CREATE TABLE agent_group_bindings (
     community_id     UUID        NOT NULL,
