@@ -117,6 +117,8 @@ struct GrantsResponse {
     _community_id: uuid::Uuid,
     #[serde(rename = "grants")]
     _grants: Vec<GrantRow>,
+    #[serde(default, rename = "truncated")]
+    _truncated: bool,
 }
 
 #[derive(Deserialize)]

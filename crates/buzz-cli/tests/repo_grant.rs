@@ -55,6 +55,10 @@ async fn grants_command_requires_an_authoritative_query_response() {
     let mut valid = json!({
         "git_grants": 1, "community_id": community_id, "repo": repo, "grants": []
     });
+    let legacy_empty = valid.clone();
+    valid["truncated"] = json!(false);
+    let mut wrong_truncated = valid.clone();
+    wrong_truncated["truncated"] = json!("true");
     let mut wrong_repo = valid.clone();
     wrong_repo["repo"] = json!(format!("{repo}-other"));
     let mut wrong_version = valid.clone();
@@ -72,13 +76,19 @@ async fn grants_command_requires_an_authoritative_query_response() {
         "created_at": "2026-01-01T00:00:00Z"
     }]);
 
+    let mut truncated = valid.clone();
+    truncated["truncated"] = json!(true);
+
     for (response, success) in [
         (json!([note]), false),
         (wrong_repo, false),
         (wrong_version, false),
         (invalid_rows, false),
+        (wrong_truncated, false),
+        (legacy_empty, true),
         (empty, true),
         (valid, true),
+        (truncated, true),
     ] {
         let expected = response.clone();
         let app = Router::new().route("/query", post(move || async move { Json(response) }));
