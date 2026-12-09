@@ -52,9 +52,9 @@ pub(crate) async fn run_migrations_through(pool: &PgPool, target: i64) -> Result
 /// the historical fence objects. These fixtures never migrate further.
 #[cfg(test)]
 pub(crate) async fn add_catalog_schema_after_fence_retirement(pool: &PgPool) -> Result<()> {
-    // Tenant tables (0106, 0107, 0117, 0128), operator-global NIP-FI disconnect
+    // Tenant tables (0106, 0107, 0117, 0129), operator-global NIP-FI disconnect
     // tables indexed by 0117 (0114), and upload lease attribution (0111).
-    for version in [106, 107, 111, 114, 117, 128] {
+    for version in [106, 107, 111, 114, 117, 129] {
         let migration = MIGRATOR
             .iter()
             .find(|migration| migration.version == version)
@@ -2791,15 +2791,15 @@ mod postgres_tests {
 
     #[tokio::test]
     #[ignore = "requires Postgres"]
-    async fn migration_0126_verifies_a_prebuilt_governance_head_index() {
+    async fn migration_0127_verifies_a_prebuilt_governance_head_index() {
         let pool = connect_test_pool().await;
         reset_public_schema(&pool).await;
-        run_migrations_through(&pool, 125).await.unwrap();
+        run_migrations_through(&pool, 126).await.unwrap();
         sqlx::query("CREATE INDEX idx_audit_governance_head ON audit_log (created_at)")
             .execute(&pool)
             .await
             .unwrap();
-        let error = run_migrations_through(&pool, 126).await.unwrap_err();
+        let error = run_migrations_through(&pool, 127).await.unwrap_err();
         assert!(
             error
                 .to_string()
@@ -2816,9 +2816,9 @@ mod postgres_tests {
         .execute(&pool)
         .await
         .unwrap();
-        run_migrations_through(&pool, 126)
+        run_migrations_through(&pool, 127)
             .await
-            .expect("0126 applies over a verified prebuild");
+            .expect("0127 applies over a verified prebuild");
     }
 
     /// Verify migration 0044 applies cleanly against a DB that has rows in

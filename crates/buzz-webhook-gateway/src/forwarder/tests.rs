@@ -264,8 +264,8 @@ async fn seed_message(
         group: None,
         subscription_id,
         channel_id: Uuid::from_u128(7),
-        content: Ok("github: push".to_owned()),
-        data: data.map(str::to_owned),
+        content: Ok("github: push".into()),
+        data: data.map(Arc::from),
     };
     store
         .complete_fanout(
@@ -341,6 +341,32 @@ async fn a_signed_message_over_the_frame_limit_fails_without_being_sent() {
             None
         )
     );
+}
+
+#[tokio::test]
+async fn an_oversized_event_already_in_the_journal_is_never_sent() {
+    let data = "x".repeat(MAX_FRAME_BYTES);
+    let (store, key) = seed_message("localhost", None, Some(&data)).await;
+    let message = store
+        .claim_due_messages(t0(), Duration::seconds(1), 1)
+        .await
+        .unwrap()
+        .remove(0);
+    let keys = Keys::generate();
+    let signer: Arc<dyn NostrSigner> = Arc::new(keys.clone());
+    let event = build_message_event(&signer, &message).await.unwrap();
+    assert!(store.save_signed_event(&message, &event).await.unwrap());
+
+    let relay = FakeRelay::new(vec![SubmitResult::Accepted]);
+    let worker = forwarder(
+        store.clone(),
+        relay.clone(),
+        Arc::new(GatewayKeySigner::new(keys)),
+        one_second_later,
+    );
+    assert_eq!(worker.run_once().await.unwrap(), 1);
+    assert_eq!(store.message(&key).unwrap().state, DeliveryState::Failed);
+    assert!(relay.seen.lock().unwrap().is_empty());
 }
 
 #[tokio::test]

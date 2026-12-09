@@ -514,8 +514,9 @@ impl OutboxStore for MemoryStore {
                 content: content.to_owned(),
                 data: message
                     .data
-                    .clone()
-                    .filter(|_| state == DeliveryState::Queued),
+                    .as_deref()
+                    .filter(|_| state == DeliveryState::Queued)
+                    .map(str::to_owned),
                 state,
                 event_id: None,
                 attempts: 0,
