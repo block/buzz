@@ -69,7 +69,7 @@ pub const DEFAULT_INDEX_PREFIX: &str = "buzz-";
 
 /// Bound on every request, so a stalled cluster cannot hold an indexer batch
 /// (and its admitted transaction) or a search open.
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// Bound on a search that serves results, sent to OpenSearch too so it
 /// stops a search the relay gave up on. Below the Postgres search's 20
 /// second statement timeout and the desktop's 30 second request timeout, so
@@ -1118,6 +1118,36 @@ impl SearchIndex {
             .collect()
     }
 
+    /// Count all indexed documents in this index. Used by the blue/green
+    /// `promote` document-count parity guard. Uses `_search` with `size: 0`
+    /// and `track_total_hits: true` so it works identically on Managed
+    /// OpenSearch and OpenSearch Serverless.
+    pub async fn count_documents(&self) -> Result<u64, SearchError> {
+        let response = self
+            .client
+            .search(SearchParts::Index(&[&self.index]))
+            .body(json!({
+                "size": 0,
+                "track_total_hits": true,
+                "query": { "match_all": {} }
+            }))
+            .send()
+            .await
+            .map_err(transport_error)?;
+        let body = checked(response).await?;
+        if body["timed_out"] == true {
+            return Err(SearchError::Engine("index document count timed out".into()));
+        }
+        if body["_shards"]["failed"].as_u64().unwrap_or(0) > 0 {
+            return Err(SearchError::Engine(
+                "index document count shards failed".into(),
+            ));
+        }
+        body["hits"]["total"]["value"]
+            .as_u64()
+            .ok_or_else(|| SearchError::Engine("missing hit total in document count".into()))
+    }
+
     /// Count indexed documents remaining for `community`. Returns `0` when
     /// neither the write alias nor the index exists.
     pub async fn count_community_documents(
@@ -1764,6 +1794,7 @@ mod tests {
             mapping_version: MAPPING_VERSION as i32,
             state: buzz_db::search_index::IndexState::Active,
             created_age: None,
+            promoted_age: None,
         });
         let mut documents = [
             large_document(1),

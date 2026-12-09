@@ -93,7 +93,7 @@ pub(crate) async fn cached_lookup(
             metrics::counter!("buzz_nip_fi_policy_cache_hits_total").increment(1);
             return Ok(Some(policy));
         }
-        let _turn = state.tenant_host_reads.turn(host.to_owned()).await;
+        let _turn = state.policy_host_reads.turn(host.to_owned()).await;
         if let Some(policy) = state.tenant_host_cache.policy(host) {
             metrics::counter!("buzz_nip_fi_policy_cache_hits_total").increment(1);
             return Ok(Some(policy));

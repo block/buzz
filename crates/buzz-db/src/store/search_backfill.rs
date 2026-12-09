@@ -15,7 +15,7 @@
 
 use buzz_core::CommunityId;
 use chrono::{DateTime, Utc};
-use sqlx::{PgPool, Row};
+use sqlx::{PgExecutor, PgPool, Row};
 use uuid::Uuid;
 
 use crate::search_index::FIRST_GENERATION;
@@ -68,6 +68,14 @@ pub async fn outbox_below(pool: &PgPool, bound: i64) -> Result<bool> {
 /// `generation`: those whose backfill of it has not completed, including
 /// those not yet started.
 pub async fn remaining(pool: &PgPool, generation: i64) -> Result<u64> {
+    remaining_with(pool, generation).await
+}
+
+/// [`remaining`] over any executor (such as an open transaction).
+pub(crate) async fn remaining_with<'e>(
+    executor: impl PgExecutor<'e>,
+    generation: i64,
+) -> Result<u64> {
     // scope-lint: fleet: counts backfill work left in every community
     let remaining: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM communities c \
@@ -77,7 +85,7 @@ pub async fn remaining(pool: &PgPool, generation: i64) -> Result<u64> {
     )
     .bind(generation)
     .bind(FIRST_GENERATION)
-    .fetch_one(pool)
+    .fetch_one(executor)
     .await?;
     Ok(u64::try_from(remaining).unwrap_or_default())
 }
@@ -142,6 +150,24 @@ pub async fn step(
             refused.push(id);
             continue;
         };
+        // Fence this step against a concurrent `abort` or `promote`: verify
+        // inside the transaction (before locking `search_backfill`, matching
+        // `abort_building`'s lock order) that `generation` is still the one
+        // being backfilled (`building` if one exists, else `active`).
+        let backfill_target: Option<i64> = sqlx::query_scalar(
+            "SELECT generation FROM search_index_generations \
+             WHERE state IN ('building', 'active') \
+             ORDER BY CASE WHEN state = 'building' THEN 0 ELSE 1 END \
+             LIMIT 1 \
+             FOR SHARE",
+        )
+        .fetch_optional(tx.conn())
+        .await?;
+        if backfill_target != Some(generation) {
+            return Ok(None);
+        }
+        let outbox_generation = Some(generation);
+
         let marker = sqlx::query(
             "SELECT cursor_created_at, cursor_event_id, completed_at, \
                     COALESCE(generation, $2) AS generation \
@@ -180,7 +206,7 @@ pub async fn step(
         // The events primary key (community_id, created_at, id), scanned
         // backwards from the cursor; other kinds are skipped as it goes.
         let below_cursor = if cursor.is_some() {
-            "AND (e.created_at, e.id) < ($4, $5)"
+            "AND (e.created_at, e.id) < ($5, $6)"
         } else {
             ""
         };
@@ -192,8 +218,8 @@ pub async fn step(
                    {below_cursor} \
                  ORDER BY e.created_at DESC, e.id DESC LIMIT $3 \
              ), queued AS ( \
-                 INSERT INTO search_outbox (community_id, event_id, event_created_at) \
-                 SELECT $1, id, created_at FROM batch \
+                 INSERT INTO search_outbox (community_id, event_id, event_created_at, generation) \
+                 SELECT $1, id, created_at, $4 FROM batch \
                  RETURNING event_id, event_created_at \
              ) \
              SELECT count(*) AS queued, \
@@ -204,7 +230,8 @@ pub async fn step(
         let mut query = sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(id)
             .bind(SEARCHABLE_KINDS.as_slice())
-            .bind(limit);
+            .bind(limit)
+            .bind(outbox_generation);
         if let Some((at, event)) = &cursor {
             query = query.bind(at).bind(event);
         }

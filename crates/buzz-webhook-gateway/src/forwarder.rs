@@ -207,44 +207,46 @@ impl Sender {
             let error = format!("signed message exceeds {MAX_FRAME_BYTES} bytes");
             return failed(None, error);
         }
+        // A new claimant can take over while the custodian is responding.
+        if message.signed_event.is_none()
+            && matches!(author, Identity::Remote { .. })
+            && !matches!(
+                self.store.save_signed_event(message, &event).await,
+                Ok(true)
+            )
+        {
+            let error = "signed event could not be journaled under this claim".into();
+            return self.retry_or_fail(message, None, error, None);
+        }
         let event_id = event.id.to_hex();
         let started = std::time::Instant::now();
         let result = self.client.submit(&events, &event, &author).await;
         self.submitted(message, event_id, result, started.elapsed().as_secs_f64())
     }
 
-    /// Sign the message as `author`. A custodian's event is journaled before
-    /// its first send, so every retry sends that event instead of signing anew.
+    /// Sign the message as `author`.
     async fn sign(
         &self,
         author: &Identity,
         message: &ClaimedMessage,
     ) -> Result<nostr::Event, ForwardOutcome> {
-        let (custodian, agent) = match author {
+        match author {
             Identity::Local(signer) => {
-                return build_message_event(signer, message).await.map_err(|error| {
+                build_message_event(signer, message).await.map_err(|error| {
                     let error = format!("event signing failed: {error}");
                     self.retry_or_fail(message, None, error, None)
                 })
             }
-            Identity::Remote { custodian, agent } => (custodian, *agent),
-        };
-        let event = match custodian.sign_message(agent, message).await {
-            Ok(event) => event,
-            Err(error @ SignerError::Unconfigured(_)) => {
-                return Err(failed(None, error.to_string()))
-            }
-            Err(error) => return Err(self.retry_or_fail(message, None, error.to_string(), None)),
-        };
-        // A new claimant can take over while the custodian is responding.
-        if !matches!(
-            self.store.save_signed_event(message, &event).await,
-            Ok(true)
-        ) {
-            let error = "signed event could not be journaled under this claim".into();
-            return Err(self.retry_or_fail(message, None, error, None));
+            Identity::Remote { custodian, agent } => custodian
+                .sign_message(*agent, message)
+                .await
+                .map_err(|error| match error {
+                    SignerError::Unconfigured(_) => failed(None, error.to_string()),
+                    SignerError::Unavailable(_) => {
+                        self.retry_or_fail(message, None, error.to_string(), None)
+                    }
+                }),
         }
-        Ok(event)
     }
 
     fn submitted(

@@ -1,6 +1,7 @@
 //! Client for operator-provided source-agent custody. Only typed message and relay-auth
 //! requests cross this boundary. The deployment authenticates the gateway to the custodian.
 use crate::{
+    config::RelayScheme,
     forwarder::{message_tag, MESSAGE_DATA_TAG},
     relay_client::bounded_body,
     relay_ws::{shared::SharedSockets, RelaySession},
@@ -30,6 +31,7 @@ pub struct RemoteSigner {
     client: reqwest::Client,
     base: Url,
     assertions: bool,
+    auth_scheme: Option<RelayScheme>,
     sockets: SharedSockets,
 }
 
@@ -66,8 +68,15 @@ impl RemoteSigner {
             client: buzz_core::http::client_builder().timeout(TIMEOUT).build()?,
             base,
             assertions,
+            auth_scheme: None,
             sockets: SharedSockets::default(),
         })
+    }
+
+    /// Override the scheme used in signer requests and relay authentication.
+    pub fn with_auth_scheme(mut self, scheme: Option<RelayScheme>) -> Self {
+        self.auth_scheme = scheme;
+        self
     }
 
     async fn call<T: DeserializeOwned>(&self, method: &str, body: Value) -> Result<T, SignerError> {
@@ -82,10 +91,11 @@ impl RemoteSigner {
         let status = response.status();
         if !status.is_success() {
             let msg = format!("custody service {method} returned {}", status.as_u16());
-            return Err(if matches!(status.as_u16(), 400 | 401 | 403 | 404 | 422) {
-                SignerError::Unconfigured(msg)
-            } else {
-                SignerError::Unavailable(msg)
+            return Err(match (method, status.as_u16()) {
+                (_, 400 | 401 | 403 | 404 | 422) | ("sign-message", 413) => {
+                    SignerError::Unconfigured(msg)
+                }
+                _ => SignerError::Unavailable(msg),
             });
         }
         let body = bounded_body(response, MAX_RESPONSE + 1)
@@ -204,6 +214,13 @@ impl RemoteSigner {
         origin: &str,
         agent: PublicKey,
     ) -> Result<NostrWsConnection, WsClientError> {
+        let auth_origin = match self.auth_scheme {
+            Some(RelayScheme::Https) => origin
+                .strip_prefix("ws://")
+                .map(|host| format!("wss://{host}"))
+                .unwrap_or_else(|| origin.to_owned()),
+            _ => origin.to_owned(),
+        };
         let mut headers = HeaderMap::new();
         if self.assertions {
             #[derive(Deserialize)]
@@ -213,7 +230,7 @@ impl RemoteSigner {
             let token: Assertion = self
                 .call(
                     "relay-assertion",
-                    json!({"agent_pubkey":agent,"community_url":origin}),
+                    json!({"agent_pubkey":agent,"community_url":auth_origin}),
                 )
                 .await
                 .map_err(ws_error)?;
@@ -245,7 +262,7 @@ impl RemoteSigner {
             })
             .await
             .map_err(|_| WsClientError::NoAuthChallenge)??;
-            let auth = self.sign_challenge(origin, agent, challenge).await?;
+            let auth = self.sign_challenge(&auth_origin, agent, challenge).await?;
             let event_id = auth.id.to_hex();
             let ack_wait = Duration::from_secs(AUTH_OK_TIMEOUT_SECS);
             timeout(ack_wait, async {

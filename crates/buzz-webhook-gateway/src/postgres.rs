@@ -229,7 +229,7 @@ async fn load_verifying_secrets(
 }
 
 async fn lock_integration(tx: &mut Transaction<'_, Postgres>, id: Uuid) -> Result<(), StoreError> {
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1::text))")
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))")
         .bind(id)
         .execute(&mut **tx)
         .await?;
@@ -612,7 +612,7 @@ impl Store for PostgresStore {
     async fn insert_delivery(&self, delivery: NewDelivery) -> Result<InsertOutcome, StoreError> {
         let mut tx = self.pool.begin().await?;
         // Rotation and deletion take the exclusive lock on this same key.
-        sqlx::query("SELECT pg_advisory_xact_lock_shared(hashtext($1::text))")
+        sqlx::query("SELECT pg_advisory_xact_lock_shared(hashtextextended($1::text, 0))")
             .bind(delivery.integration_id)
             .execute(&mut *tx)
             .await?;

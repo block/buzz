@@ -505,7 +505,7 @@ mod postgres_tests {
                 group: None,
                 subscription_id: all,
                 channel_id: channel,
-                content: Ok("late".to_owned()),
+                content: Ok("late".into()),
                 data: None,
             }],
         };
