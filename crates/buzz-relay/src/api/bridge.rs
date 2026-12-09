@@ -2350,7 +2350,7 @@ async fn query_member_events(
             tenant.community(),
         )
         .await;
-        query.repo_trace_path = Some("http_query");
+        query.repo_trace_path = Some(buzz_db::git_visibility::TraceSeam::HttpQuery);
         crate::handlers::req::apply_channel_scope_to_query(
             &mut query,
             filter,
@@ -2748,7 +2748,7 @@ async fn count_member_events(
                 tenant.community(),
             )
             .await;
-            query.repo_trace_path = Some("http_count");
+            query.repo_trace_path = Some(buzz_db::git_visibility::TraceSeam::HttpCount);
             crate::handlers::req::apply_channel_scope_to_query(
                 &mut query,
                 filter,
@@ -2821,7 +2821,7 @@ async fn count_member_events(
                 tenant.community(),
             )
             .await;
-            query.repo_trace_path = Some("http_count");
+            query.repo_trace_path = Some(buzz_db::git_visibility::TraceSeam::HttpCount);
             query.channel_ids = Some(accessible_channels.to_vec());
             crate::handlers::system_channels::narrow_system_discovery(
                 &mut query,

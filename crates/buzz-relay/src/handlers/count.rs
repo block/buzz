@@ -230,7 +230,7 @@ pub async fn handle_count(
                 conn.tenant.community(),
             )
             .await;
-            query.repo_trace_path = Some("count");
+            query.repo_trace_path = Some(buzz_db::git_visibility::TraceSeam::Count);
             super::req::apply_channel_scope_to_query(&mut query, filter, ch_id, &filter_scope);
             // SQL visibility pushdown (author-only and shared-gated kinds) before ORDER/LIMIT.
             query.reader = Some(pubkey_bytes.clone());
@@ -308,7 +308,7 @@ pub async fn handle_count(
                 conn.tenant.community(),
             )
             .await;
-            query.repo_trace_path = Some("count");
+            query.repo_trace_path = Some(buzz_db::git_visibility::TraceSeam::Count);
             query.channel_ids = Some(
                 super::system_channels::filter_channel_scope(
                     filter,

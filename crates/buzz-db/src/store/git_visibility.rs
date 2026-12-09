@@ -12,6 +12,7 @@ use crate::{CommunityTx, Db, Result};
 
 #[path = "git_visibility_trace.rs"]
 pub(crate) mod trace;
+pub use trace::TraceSeam;
 
 /// The persisted NIP-34 kinds that can expose repository metadata.
 const NIP34_KINDS: [i32; 10] = {
@@ -360,7 +361,7 @@ impl Db {
         if recipients.is_empty() {
             return Ok(Vec::new());
         }
-        let pass = trace::enabled().then(|| trace::Pass::start("live"));
+        let pass = trace::enabled().then(|| trace::Pass::start(community, TraceSeam::Fanout));
         let recipients: Vec<_> = recipients
             .iter()
             .map(|recipient| {

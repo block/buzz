@@ -2,6 +2,10 @@
 
 use std::sync::OnceLock;
 
+use buzz_conformance::{
+    discussion::{DeliveryPath, DiscussionAction, DiscussionStep, DISCUSSION_SCHEMA_VERSION},
+    OpaqueId,
+};
 use serde_json::{json, Value};
 use sqlx::{postgres::PgRow, Postgres, QueryBuilder, Row};
 use uuid::Uuid;
@@ -20,7 +24,8 @@ pub(crate) fn enabled() -> bool {
 }
 
 pub(crate) fn emit(record: &Value) {
-    let step = json!({"schema_version": 1, "origin": "relay", "action": record});
+    let step =
+        json!({"schema_version": DISCUSSION_SCHEMA_VERSION, "origin": "relay", "action": record});
     tracing::trace!(target: TRACE_TARGET, record = %step);
 }
 
@@ -88,21 +93,29 @@ pub(crate) fn stage_member(tx: &mut CommunityTx, reader: &[u8], channel: Uuid, p
 }
 
 pub(crate) fn stage_binding(tx: &mut CommunityTx, repo: &str, channel: Option<Uuid>) {
-    tx.stage_repo_trace(
-        json!({ "type": "bind", "repo": opaque(repo.as_bytes()), "channel": channel }),
-    );
+    let community = tx.community();
+    tx.stage_repo_trace(json!({
+        "type": "bind", "community": community.as_uuid(),
+        "repo": opaque(repo.as_bytes()), "channel": channel,
+    }));
 }
 
 pub(crate) fn stage_visibility(tx: &mut CommunityTx, channel: Uuid, private: bool) {
     if enabled() {
-        tx.stage_repo_trace(json!({"type": "visibility", "channel": channel, "private": private}));
+        let community = tx.community();
+        tx.stage_repo_trace(json!({
+            "type": "visibility", "community": community.as_uuid(),
+            "channel": channel, "private": private,
+        }));
     }
 }
 
 pub(crate) fn stage_ordinary_stamp(tx: &mut CommunityTx, event: &[u8]) {
     if enabled() {
+        let community = tx.community();
         tx.stage_repo_trace(json!({
-            "type": "stamp", "event": opaque(event), "root": null,
+            "type": "stamp", "community": community.as_uuid(),
+            "event": opaque(event), "root": null,
             "coord": coordinate(Some("")), "phase": "ingest",
         }));
     }
@@ -181,17 +194,52 @@ pub(crate) fn push_observation(
     q.push(" ELSE '' END AS coordinate OFFSET 0) scope)");
 }
 
+/// Runtime entry points for repository audience conformance traces.
+#[derive(Clone, Copy, Debug)]
+pub enum TraceSeam {
+    /// Local or cross-node WebSocket fan-out.
+    Fanout,
+    /// Historical events returned by a WebSocket REQ.
+    ReqHistory,
+    /// Candidate ranking and pagination in PostgreSQL search.
+    Search,
+    /// Canonical event hydration after search ranking.
+    SearchHydrate,
+    /// WebSocket COUNT.
+    Count,
+    /// Signed HTTP query.
+    HttpQuery,
+    /// Signed HTTP count.
+    HttpCount,
+}
+
+impl TraceSeam {
+    fn labels(self) -> (DeliveryPath, &'static str) {
+        match self {
+            Self::Fanout => (DeliveryPath::Live, "fanout"),
+            Self::ReqHistory => (DeliveryPath::History, "req_history"),
+            Self::Search => (DeliveryPath::Search, "search"),
+            Self::SearchHydrate => (DeliveryPath::Search, "search_hydrate"),
+            Self::Count => (DeliveryPath::Count, "count"),
+            Self::HttpQuery => (DeliveryPath::History, "http_query"),
+            Self::HttpCount => (DeliveryPath::Count, "http_count"),
+        }
+    }
+}
+
 pub(crate) struct Pass {
     id: Uuid,
-    path: &'static str,
+    community: CommunityId,
+    seam: TraceSeam,
     finished: bool,
 }
 
 impl Pass {
-    pub(crate) fn start(path: &'static str) -> Self {
+    pub(crate) fn start(community: CommunityId, seam: TraceSeam) -> Self {
         Self {
             id: Uuid::new_v4(),
-            path,
+            community,
+            seam,
             finished: false,
         }
     }
@@ -214,31 +262,59 @@ impl Pass {
     pub(crate) fn filter_page(self, rows: Vec<PgRow>) -> Result<Vec<PgRow>> {
         let candidates = rows.len();
         let mut selected = Vec::with_capacity(candidates);
+        let mut withheld = 0;
         for row in rows {
-            let allowed = row.try_get("repo_allowed")?;
-            self.observe(row.try_get("repo_observation")?, None, allowed);
-            if allowed {
+            if row.try_get("repo_allowed")? {
+                self.observe(row.try_get("repo_observation")?, None, true);
                 selected.push(row);
+            } else if withheld < PAGE_DENIAL_LIMIT {
+                self.observe(row.try_get("repo_observation")?, None, false);
+                withheld += 1;
             }
         }
-        if candidates - selected.len() <= PAGE_DENIAL_LIMIT {
-            self.finish(candidates);
-        }
+        // The extra denied row signals that the observational budget was
+        // exceeded. Replay detects the missing observation as a coverage gap.
+        self.finish(candidates);
         Ok(selected)
     }
 
-    pub(crate) fn finish(mut self, candidates: usize) {
-        self.finished = true;
-        emit(
-            &json!({"type": "pass", "pass": self.id, "path": self.path, "candidates": candidates}),
-        );
+    fn finish_step(&self, candidates: usize) -> DiscussionStep {
+        let (path, seam) = self.seam.labels();
+        DiscussionStep::new(DiscussionAction::Pass {
+            pass: OpaqueId(self.id.to_string()),
+            path,
+            seam: seam.into(),
+            candidates: u32::try_from(candidates).unwrap_or(u32::MAX),
+        })
     }
+
+    pub(crate) fn finish(mut self, candidates: usize) {
+        emit_step(self.community, self.finish_step(candidates));
+        self.finished = true;
+    }
+}
+
+fn emit_step(community: CommunityId, step: DiscussionStep) {
+    if let Ok(record) = step_record(community, step) {
+        tracing::trace!(target: TRACE_TARGET, record = %record);
+    }
+}
+
+fn step_record(community: CommunityId, step: DiscussionStep) -> serde_json::Result<Value> {
+    let mut record = serde_json::to_value(step)?;
+    record["action"]["community"] = json!(community.as_uuid());
+    Ok(record)
 }
 
 impl Drop for Pass {
     fn drop(&mut self) {
         if !self.finished {
-            emit(&json!({"type": "impl_bug", "pass": self.id, "seam": self.path}));
+            emit_step(
+                self.community,
+                DiscussionStep::new(DiscussionAction::ImplBug {
+                    seam: self.seam.labels().1.into(),
+                }),
+            );
         }
     }
 }
@@ -275,4 +351,42 @@ pub(crate) fn finish_page(
         ) AS withheld_rows ORDER BY {order}",
         PAGE_DENIAL_LIMIT + 1
     ));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_pass_emitter_round_trips_through_the_checker_schema() {
+        for (seam, path, name) in [
+            (TraceSeam::Fanout, DeliveryPath::Live, "fanout"),
+            (TraceSeam::ReqHistory, DeliveryPath::History, "req_history"),
+            (TraceSeam::Search, DeliveryPath::Search, "search"),
+            (
+                TraceSeam::SearchHydrate,
+                DeliveryPath::Search,
+                "search_hydrate",
+            ),
+            (TraceSeam::Count, DeliveryPath::Count, "count"),
+            (TraceSeam::HttpQuery, DeliveryPath::History, "http_query"),
+            (TraceSeam::HttpCount, DeliveryPath::Count, "http_count"),
+        ] {
+            let mut pass = Pass::start(CommunityId::from_uuid(Uuid::nil()), seam);
+            let encoded = step_record(pass.community, pass.finish_step(2))
+                .unwrap()
+                .to_string();
+            let decoded: DiscussionStep = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(
+                decoded.action,
+                DiscussionAction::Pass {
+                    pass: OpaqueId(pass.id.to_string()),
+                    path,
+                    seam: name.into(),
+                    candidates: 2,
+                },
+            );
+            pass.finished = true;
+        }
+    }
 }

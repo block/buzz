@@ -133,7 +133,7 @@ pub struct EventQuery {
     /// Check current repository visibility before paging or counting.
     pub git_reader: Option<crate::git_visibility::Reader>,
     /// Name of the delivery path when discussion conformance tracing is enabled.
-    pub repo_trace_path: Option<&'static str>,
+    pub repo_trace_path: Option<crate::git_visibility::TraceSeam>,
     /// The channel types whose membership notices (44100/44101) the query may
     /// return: the filter's `#t` values
     /// ([`buzz_core::filter::notice_channel_types`]). `None` means the legacy
@@ -636,8 +636,13 @@ pub(crate) async fn query_events_on(
     // that fills there; older rows are read only for what is still missing.
     // A thread-reply read is a `#e` lookup, which is never split.
     let trace = q.git_reader.is_some() && crate::git_visibility::trace::enabled();
-    let pass = trace
-        .then(|| crate::git_visibility::trace::Pass::start(q.repo_trace_path.unwrap_or("req")));
+    let pass = trace.then(|| {
+        crate::git_visibility::trace::Pass::start(
+            q.community_id,
+            q.repo_trace_path
+                .unwrap_or(crate::git_visibility::TraceSeam::ReqHistory),
+        )
+    });
     let split = (!trace).then(|| recent_pass_split(q, Utc::now())).flatten();
     let rows = match (root, split) {
         (Some(root), _) => {
@@ -1711,8 +1716,13 @@ async fn count_events_with_probe(
     }
 
     let trace = q.git_reader.is_some() && crate::git_visibility::trace::enabled();
-    let pass = trace
-        .then(|| crate::git_visibility::trace::Pass::start(q.repo_trace_path.unwrap_or("count")));
+    let pass = trace.then(|| {
+        crate::git_visibility::trace::Pass::start(
+            q.community_id,
+            q.repo_trace_path
+                .unwrap_or(crate::git_visibility::TraceSeam::Count),
+        )
+    });
     let mut qb = count_events_sql(q, probe_git);
     // Same transaction-local deadline as `query_events_on`, so a COUNT cannot
     // stall indefinitely either.

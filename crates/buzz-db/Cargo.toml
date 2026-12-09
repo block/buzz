@@ -15,6 +15,7 @@ test-support = []
 
 [dependencies]
 buzz-core = { workspace = true }
+buzz-conformance = { workspace = true }
 buzz-datastore-tracing = { workspace = true }
 sqlx        = { workspace = true }
 tokio       = { workspace = true }

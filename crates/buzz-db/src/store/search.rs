@@ -619,7 +619,12 @@ pub(crate) async fn search(
     let trace_reader = git_reader
         .as_ref()
         .filter(|_| rank_window.is_none() && crate::git_visibility::trace::enabled());
-    let pass = trace_reader.map(|_| crate::git_visibility::trace::Pass::start("search"));
+    let pass = trace_reader.map(|_| {
+        crate::git_visibility::trace::Pass::start(
+            query.community,
+            crate::git_visibility::TraceSeam::Search,
+        )
+    });
     // scope-lint: manual: events WHERE community_id bound; artifact_heads/users join on it
     let mut qb: QueryBuilder<sqlx::Postgres> = QueryBuilder::new(if trace_reader.is_some() {
         "WITH search_candidates AS MATERIALIZED ("

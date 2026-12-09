@@ -75,7 +75,12 @@ async fn lookup_on(
     let trace_reader = reader
         .as_ref()
         .filter(|_| crate::git_visibility::trace::enabled());
-    let pass = trace_reader.map(|_| crate::git_visibility::trace::Pass::start("search_hydrate"));
+    let pass = trace_reader.map(|_| {
+        crate::git_visibility::trace::Pass::start(
+            community,
+            crate::git_visibility::TraceSeam::SearchHydrate,
+        )
+    });
     let mut query = lookup_sql(community, keys, trace_reader);
     if trace_reader.is_some() {
         crate::git_visibility::trace::finish_page(
