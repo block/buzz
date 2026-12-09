@@ -289,6 +289,7 @@ macro_rules! purge_retention_free_sql {
 // partition (and its indexes) during plan validation, before runtime pruning.
 // An unnamed statement is always planned with its bound parameters, so only the
 // partition selected by `created_at` is locked.
+// scope-lint: manual: SELECT events WHERE community_id = $1; the macro tests the row only
 const SELECT_KNOWN_EVENT_SQL: &str = concat!(
     "SELECT kind, channel_id, created_at, ",
     agent_audience_predicate!(),
@@ -452,6 +453,7 @@ pub(crate) async fn soft_delete_event_and_update_thread_in_tx(
                 .await?
         }
         None => {
+            // scope-lint: manual: SELECT events WHERE community_id = $1; the macro tests the row only
             sqlx::query_as(concat!(
                 "SELECT kind, channel_id, created_at, ",
                 agent_audience_predicate!(),
