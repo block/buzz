@@ -112,12 +112,15 @@ pub struct Cmd {
     /// The people who ever brought to any ref of the repo a commit this
     /// change brings (an agent's work is its owner's).
     pub authors: Vec<u64>,
+    /// Every commit this change brings was walked and its signature read.
+    /// Without that, `signers` may miss someone, so no approval counts.
+    pub complete: bool,
     /// The people whose NIP-GS signature on a commit this change brings
     /// verifies (an agent's is its owner's). Only a verified signature
     /// names a signer, so a forged name disqualifies no one.
     pub signers: Vec<u64>,
     /// Every commit this change brings carries a verified NIP-GS
-    /// signature; false whenever the caller could not tell.
+    /// signature. Meaningful only when `complete`.
     pub signed: bool,
     /// Code owners named by the owners file at `old`.
     pub owners: Vec<u64>,
@@ -185,6 +188,7 @@ pub open spec fn work_of(i: Input, c: Cmd, h: u64) -> bool {
 pub open spec fn reviews(i: Input, c: Cmd, a: Approval) -> bool {
     a.repo == i.repo && a.git_ref == c.git_ref && a.head == c.new
     && (fresh_target(i, c) ==> a.base == c.old)
+    && c.complete
     && a.by.who is Person && !a.by.check_key
     && may_act(a.by, Role::Member)
     && !work_of(i, c, a.by.key)
@@ -257,7 +261,7 @@ pub open spec fn satisfied(i: Input, c: Cmd, x: Rule) -> bool {
         Req::CodeOwners => c.owners.len() == 0
             || exists|j: int| 0 <= j < i.approvals.len() && reviews(i, c, i.approvals[j])
                    && (exists|k: int| 0 <= k < c.owners.len() && c.owners[k] == i.approvals[j].by.key),
-        Req::SignedCommits => c.signed,
+        Req::SignedCommits => c.complete && c.signed,
         Req::Unknown => false,
     }
 }
@@ -395,6 +399,7 @@ fn counts(i: &Input, c: &Cmd, a: Approval, fresh: bool) -> (out: bool)
 {
     if a.repo != i.repo || a.git_ref != c.git_ref || a.head != c.new { return false; }
     if fresh && a.base != c.old { return false; }
+    if !c.complete { return false; }
     let is_person = matches!(a.by.who, Who::Person);
     if !is_person || a.by.check_key { return false; }
     if !holds(a.by, Role::Member) { return false; }
@@ -529,7 +534,7 @@ fn meets(i: &Input, c: &Cmd, x: Rule, fresh: bool) -> (out: bool)
         Req::FreshTarget => true,
         Req::Check => check_passes(i, x.check, c.new),
         Req::CodeOwners => c.owners.is_empty() || owner_reviewed(i, c, fresh),
-        Req::SignedCommits => c.signed,
+        Req::SignedCommits => c.complete && c.signed,
         Req::Unknown => false,
     }
 }
