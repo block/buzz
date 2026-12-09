@@ -34,6 +34,14 @@ pub struct AppState {
     pub draining: CancellationToken,
     /// Scheme used when reporting an integration's `delivery_url`.
     pub public_scheme: RelayScheme,
+    /// Configured public intake hostname.
+    pub public_host: Option<Arc<str>>,
+}
+
+impl AppState {
+    pub(crate) fn delivery_host<'a>(&'a self, community_host: &'a str) -> &'a str {
+        self.public_host.as_deref().unwrap_or(community_host)
+    }
 }
 
 /// Intake bounds that shape the public router.
@@ -144,6 +152,7 @@ mod tests {
             now: Utc::now,
             draining: CancellationToken::new(),
             public_scheme: RelayScheme::Https,
+            public_host: None,
         };
         let public = router(state.clone());
         let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
@@ -196,6 +205,7 @@ mod tests {
             now: Utc::now,
             draining,
             public_scheme: RelayScheme::Https,
+            public_host: None,
         };
         let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
         let private = private_router(state, recorder.handle());

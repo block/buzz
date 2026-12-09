@@ -289,7 +289,7 @@ async fn list_current(
                     "id": entry.id,
                     "source_agent": entry.source_agent,
                     "provider": entry.provider,
-                    "delivery_url": delivery_url(state.public_scheme, request.community, entry.id),
+                    "delivery_url": delivery_url(state, request.community, entry.id),
                 })
             })
             .collect();
