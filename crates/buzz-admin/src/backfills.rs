@@ -11,6 +11,9 @@ use uuid::Uuid;
 use crate::nip_fi_policy::{endpoint, read_bounded, signed_exchange};
 
 const PATH: &str = "/operator/backfills";
+/// Response cap. The list has one row per backfill ID that ever shipped, so
+/// it stays far below this.
+const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
 /// Explicit operator destination and signing key.
 #[derive(Debug, ClapArgs)]
@@ -92,19 +95,22 @@ pub async fn run(args: Args) -> Result<i32> {
         Some(id) => format!("--request-id {id}"),
         None => "read (reads are safe to retry)".to_owned(),
     };
-    let (status, bytes) = signed_exchange(&keys, url, body, &correlation).await?;
+    let (status, bytes) = signed_exchange(&keys, url, body, &correlation, MAX_RESPONSE_BYTES).await?;
     let value: Value = serde_json::from_slice(&bytes).with_context(|| {
         format!(
             "unconfirmed: invalid JSON response (HTTP {})",
             status.as_u16()
         )
     })?;
+    let code = conclude(status, &value, request_id)?;
+    println!("{}", serde_json::to_string_pretty(&value)?);
+    Ok(code)
+}
+
+/// The exit code for a relay answer, or an error when the answer is not one
+/// this command can report.
+fn conclude(status: reqwest::StatusCode, value: &Value, request_id: Option<Uuid>) -> Result<i32> {
     if let Some(request_id) = request_id {
-        if value["code"].as_str() == Some("request_id_reused") {
-            anyhow::bail!(
-                "request_id {request_id} already settled a different action or backfill; use a new --request-id"
-            );
-        }
         // A control answer always carries its typed outcome; anything else
         // leaves the result unknown.
         let typed = value["request_id"].as_str() == Some(request_id.to_string().as_str())
@@ -113,26 +119,30 @@ pub async fn run(args: Args) -> Result<i32> {
             anyhow::bail!(
                 "unconfirmed: HTTP {} ({}); retry with --request-id {request_id}",
                 status.as_u16(),
-                known_code(&value)
+                known_code(value)
             );
         }
-    } else if !status.is_success() {
+        if value["outcome"].as_str() == Some("reused") {
+            eprintln!(
+                "request_id {request_id} belongs to another actor, action or backfill; use a new --request-id"
+            );
+        }
+    } else if !status.is_success() && value["code"].as_str() != Some("backfill_not_found") {
         anyhow::bail!(
             "operator API returned HTTP {} ({})",
             status.as_u16(),
-            known_code(&value)
+            known_code(value)
         );
     }
-    println!("{}", serde_json::to_string_pretty(&value)?);
-    Ok(exit_code(&value))
+    Ok(exit_code(value))
 }
 
-/// 0 when a read succeeded, or a control applied, converged or validated
-/// cleanly; 1 for every other typed outcome.
+/// 0 when a read found its rows, or a control applied, converged or
+/// validated cleanly; 1 for a missing backfill and every other typed outcome.
 fn exit_code(value: &Value) -> i32 {
-    match value["outcome"].as_str() {
-        None | Some("applied" | "unchanged" | "success") => 0,
-        Some(_) => 1,
+    match (value["outcome"].as_str(), value["code"].as_str()) {
+        (None, None) | (Some("applied" | "unchanged" | "success"), _) => 0,
+        _ => 1,
     }
 }
 
@@ -176,10 +186,35 @@ mod tests {
             ("failed", 1),
             ("failure", 1),
             ("current_state", 1),
+            ("reused", 1),
         ] {
             assert_eq!(exit_code(&serde_json::json!({ "outcome": outcome })), code);
         }
         assert_eq!(exit_code(&serde_json::json!({ "backfills": [] })), 0);
+
+    }
+
+    #[test]
+    fn a_missing_backfill_read_exits_one_and_other_read_errors_fail() {
+        use reqwest::StatusCode;
+        let not_found = serde_json::json!({ "code": "backfill_not_found", "error": "backfill not found" });
+        assert_eq!(conclude(StatusCode::NOT_FOUND, &not_found, None).unwrap(), 1);
+        let unavailable = serde_json::json!({ "code": "backfills_unavailable" });
+        assert!(conclude(StatusCode::SERVICE_UNAVAILABLE, &unavailable, None).is_err());
+        let list = serde_json::json!({ "backfills": [] });
+        assert_eq!(conclude(StatusCode::OK, &list, None).unwrap(), 0);
+    }
+
+    #[test]
+    fn a_control_answer_must_be_typed_for_its_request() {
+        use reqwest::StatusCode;
+        let id = Uuid::new_v4();
+        let reused = serde_json::json!({ "request_id": id, "outcome": "reused", "code": "request_id_reused" });
+        assert_eq!(conclude(StatusCode::CONFLICT, &reused, Some(id)).unwrap(), 1);
+        let other = serde_json::json!({ "request_id": Uuid::new_v4(), "outcome": "applied" });
+        assert!(conclude(StatusCode::OK, &other, Some(id)).is_err());
+        let untyped = serde_json::json!({ "code": "backfills_unavailable" });
+        assert!(conclude(StatusCode::SERVICE_UNAVAILABLE, &untyped, Some(id)).is_err());
     }
 
     #[tokio::test]

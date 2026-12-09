@@ -131,8 +131,8 @@ const CAPTURE_GRACE: Duration = Duration::from_secs(1);
 // Declared after the SQL macros, which it uses.
 mod operator;
 
-use operator::{read_row, replay, settle, settled, try_validation_lock};
-pub use operator::{Audited, Checked, OperatorAction, OperatorRequest};
+use operator::{read_row, try_validation_lock, validate_read_only, Admission};
+pub use operator::{Audited, Checked, LatestCheck, OperatorAction, OperatorRequest, Outcome};
 
 impl Db {
     /// The durable backfill store.
@@ -307,8 +307,10 @@ impl BackfillStore {
 
     /// `start`: from `pending`, capture the bound and enter `running` (or
     /// `validating` when the source set is empty) in one transaction, audited
-    /// for `request`. Any other state is already started and returns
-    /// [`Control::Unchanged`].
+    /// for `request`. A row that is `running`, `validating` or `completed` has
+    /// started and returns [`Control::Unchanged`]; a `paused`, `blocked` or
+    /// `failed` one needs `resume` or `retry` and returns
+    /// [`Control::Conflict`].
     ///
     /// Capture runs under the row lock, in a savepoint, within
     /// `batch_timeout`. A failed capture is recorded like a failed batch: a
@@ -369,15 +371,15 @@ impl BackfillStore {
         request: Option<&OperatorRequest>,
     ) -> Result<Audited<Control>> {
         let id = definition.id();
-        let mut tx = BackfillTx {
-            tx: self.pool.begin().await?,
-        };
-        set_batch_timeouts(&mut tx.tx, limits).await?;
-        match request {
+        let action = OperatorAction::Start;
+        let mut tx = self.pool.begin().await?;
+        set_batch_timeouts(&mut tx, limits).await?;
+        let tx = match request {
             Some(request) => {
-                lock_row(&mut tx.tx, id).await?;
-                if let Some(settled) = settled(&mut tx.tx, request).await? {
-                    return replay(&mut tx.tx, settled, OperatorAction::Start, id).await;
+                lock_row(&mut tx, id).await?;
+                match self.admit(tx, request, action, id).await? {
+                    Admission::Proceed(tx) => tx,
+                    Admission::Done(done) => return Ok(done),
                 }
             }
             None => {
@@ -385,7 +387,7 @@ impl BackfillStore {
                 let locked =
                     sqlx::query("SELECT 1 FROM backfills WHERE id = $1 FOR UPDATE SKIP LOCKED")
                         .bind(id.as_str())
-                        .fetch_optional(&mut *tx.tx)
+                        .fetch_optional(&mut *tx)
                         .await?
                         .is_some();
                 if !locked {
@@ -395,8 +397,10 @@ impl BackfillStore {
                         None => Control::Missing,
                     }));
                 }
+                tx
             }
-        }
+        };
+        let mut tx = BackfillTx { tx };
         // scope-lint: manual: operator-global backfills table; macros add only columns and predicates
         let row = sqlx::query(concat!(
             "SELECT ",
@@ -408,29 +412,24 @@ impl BackfillStore {
         .fetch_optional(&mut *tx.tx)
         .await?;
         let Some(row) = row else {
-            return settle(
-                tx.tx,
-                request,
-                OperatorAction::Start,
-                id,
-                None,
-                Control::Missing,
-            )
-            .await;
+            return self
+                .settle(tx.tx, request, action, id, None, Control::Missing)
+                .await;
         };
         let current = record(&row)?;
         let due: bool = row.try_get("due")?;
         if current.state != BackfillState::Pending || (request.is_none() && !due) {
             let prior = Some(current.state);
-            return settle(
-                tx.tx,
-                request,
-                OperatorAction::Start,
-                id,
-                prior,
-                Control::Unchanged(current),
-            )
-            .await;
+            let needs_other_action = matches!(
+                current.state,
+                BackfillState::Paused | BackfillState::Blocked | BackfillState::Failed
+            );
+            let control = if request.is_some() && needs_other_action {
+                Control::Conflict(current)
+            } else {
+                Control::Unchanged(current)
+            };
+            return self.settle(tx.tx, request, action, id, prior, control).await;
         }
         sqlx::query("SAVEPOINT backfill_capture")
             .execute(&mut *tx.tx)
@@ -452,17 +451,13 @@ impl BackfillStore {
                 let mut fresh = self.pool.begin().await?;
                 set_batch_timeouts(&mut fresh, limits).await?;
                 lock_row(&mut fresh, id).await?;
+                // A duplicate of this request that ran meanwhile moved the
+                // fenced fields, so this records nothing more, and `settle`
+                // answers with that duplicate's outcome.
                 let failed =
                     record_start_failure(&mut fresh, &current, &error, &limits.retry).await?;
-                return settle(
-                    fresh,
-                    request,
-                    OperatorAction::Start,
-                    id,
-                    Some(current.state),
-                    failed,
-                )
-                .await;
+                let prior = Some(current.state);
+                return self.settle(fresh, request, action, id, prior, failed).await;
             }
         };
         let bound = match bound {
@@ -473,15 +468,8 @@ impl BackfillStore {
                     .await?;
                 let failed =
                     record_start_failure(&mut tx.tx, &current, &error, &limits.retry).await?;
-                return settle(
-                    tx.tx,
-                    request,
-                    OperatorAction::Start,
-                    id,
-                    Some(current.state),
-                    failed,
-                )
-                .await;
+                let prior = Some(current.state);
+                return self.settle(tx.tx, request, action, id, prior, failed).await;
             }
         };
         let state = if bound.is_some() {
@@ -502,16 +490,10 @@ impl BackfillStore {
         .bind(&bound)
         .fetch_one(&mut *tx.tx)
         .await?;
-        let started = record(&row)?;
-        settle(
-            tx.tx,
-            request,
-            OperatorAction::Start,
-            id,
-            Some(current.state),
-            Control::Applied(started),
-        )
-        .await
+        let started = Control::Applied(record(&row)?);
+        let prior = Some(current.state);
+        self.settle(tx.tx, request, action, id, prior, started)
+            .await
     }
 
     /// `pause`: from `running` or `validating`, enter `paused`, advance the
@@ -610,11 +592,14 @@ impl BackfillStore {
     ) -> Result<Audited<Control>> {
         let mut tx = self.pool.begin().await?;
         lock_row(&mut tx, id).await?;
-        if let Some(settled) = settled(&mut tx, request).await? {
-            return replay(&mut tx, settled, action, id).await;
-        }
+        let mut tx = match self.admit(tx, request, action, id).await? {
+            Admission::Proceed(tx) => tx,
+            Admission::Done(done) => return Ok(done),
+        };
         let Some(prior) = read_row(&mut tx, id).await? else {
-            return settle(tx, Some(request), action, id, None, Control::Missing).await;
+            return self
+                .settle(tx, Some(request), action, id, None, Control::Missing)
+                .await;
         };
         let control = match transition
             .bind(id.as_str())
@@ -625,7 +610,8 @@ impl BackfillStore {
             None if converged.contains(&prior.state) => Control::Unchanged(prior.clone()),
             None => Control::Conflict(prior.clone()),
         };
-        settle(tx, Some(request), action, id, Some(prior.state), control).await
+        self.settle(tx, Some(request), action, id, Some(prior.state), control)
+            .await
     }
 
     /// Claim one claimable row among `known`: `running` or `validating`, not
@@ -931,13 +917,16 @@ impl BackfillStore {
     /// postcondition holds.
     ///
     /// The claim is first extended to cover the whole validation, so nothing
-    /// renews beside it and validation needs one connection. Validation runs
-    /// in a read-only transaction. The result then commits in a second
-    /// statement that checks the row is still `validating` under this claim,
-    /// so a paused or taken-over validation cannot complete. A violated
-    /// postcondition fails the row; a step error is recorded like a batch
-    /// error. If the worker dies mid-validation, takeover waits for the
-    /// extended claim: at most `validation_timeout + lease`.
+    /// renews beside it and validation needs one connection. One transaction
+    /// takes the backfill's validation lock, runs validation in a read-only
+    /// savepoint and commits the result in a statement that checks the row is
+    /// still `validating` under this claim, so a paused or taken-over
+    /// validation cannot complete and an operator's diagnostic validation
+    /// never overlaps it. While one runs, this returns
+    /// [`ValidationOutcome::Busy`]. A violated postcondition fails the row; a
+    /// step error is recorded like a batch error. If the worker dies
+    /// mid-validation, takeover waits for the extended claim: at most
+    /// `validation_timeout + lease`.
     pub async fn validate_and_complete<B: Backfill>(
         &self,
         definition: &B,
@@ -951,14 +940,15 @@ impl BackfillStore {
         {
             return Ok(ValidationOutcome::Stale);
         }
-        let verdict = tokio::time::timeout(
+        let read = tokio::time::timeout(
             limits.validation_timeout,
             self.read_validation(definition, claim, limits),
         )
         .await;
-        let verdict = match verdict {
-            Ok(Ok(Some(verdict))) => verdict,
-            Ok(Ok(None)) => return Ok(ValidationOutcome::Stale),
+        let (mut tx, verdict) = match read {
+            Ok(Ok(ValidationRead::Verdict(tx, verdict))) => (tx, verdict),
+            Ok(Ok(ValidationRead::Stale)) => return Ok(ValidationOutcome::Stale),
+            Ok(Ok(ValidationRead::Busy)) => return Ok(ValidationOutcome::Busy),
             Ok(Err(error)) => {
                 return self
                     .record_failure(claim, BackfillState::Validating, &error, limits)
@@ -981,7 +971,6 @@ impl BackfillStore {
                 Some(bounded(why.clone())),
             ),
         };
-        let mut tx = self.pool.begin().await?;
         lock_row(&mut tx, &claim.id).await?;
         let committed = sqlx::query(
             "UPDATE backfills SET state = $4, validation_outcome = $5, validation_detail = $6, \
@@ -1008,37 +997,41 @@ impl BackfillStore {
         })
     }
 
-    /// Run the definition's validation on a read-only transaction. `None`
-    /// when the claim is not current or the row is not `validating`.
+    /// Run the definition's validation under the validation lock, in a
+    /// read-only savepoint of the transaction it returns with the verdict.
     async fn read_validation<B: Backfill>(
         &self,
         definition: &B,
         claim: &Claim,
         limits: &ExecutionLimits,
-    ) -> StepResult<Option<Validation>> {
+    ) -> StepResult<ValidationRead> {
         let mut tx = BackfillTx {
             tx: self.pool.begin().await?,
         };
-        sqlx::query("SET TRANSACTION READ ONLY")
-            .execute(&mut *tx.tx)
-            .await?;
         set_statement_timeout(&mut tx.tx, limits.validation_timeout).await?;
-        // An operator's diagnostic validation holds the lock: try again on a
-        // later claim rather than wait out its time bound.
         if !try_validation_lock(&mut tx.tx, &claim.id).await? {
-            return Ok(None);
+            return Ok(ValidationRead::Busy);
         }
         let Some(current) = self.current(&mut tx, claim).await? else {
-            return Ok(None);
+            return Ok(ValidationRead::Stale);
         };
         if current.state != BackfillState::Validating {
-            return Ok(None);
+            return Ok(ValidationRead::Stale);
         }
         let bound: Option<B::Position> = decode(current.upper_bound.as_ref(), "bound")?;
-        let verdict = definition.validate(&mut tx, bound.as_ref()).await?;
-        tx.tx.rollback().await?;
-        Ok(Some(verdict))
+        let verdict = validate_read_only(&mut tx, definition, bound.as_ref()).await??;
+        Ok(ValidationRead::Verdict(tx.tx, verdict))
     }
+}
+
+/// What the worker's validation read found.
+enum ValidationRead {
+    /// The claim is not current or the row is not `validating`.
+    Stale,
+    /// Another validation holds the lock.
+    Busy,
+    /// The verdict, with the transaction that holds the validation lock.
+    Verdict(sqlx::Transaction<'static, sqlx::Postgres>, Validation),
 }
 
 /// Refuse to run `claim` with another definition: its steps would mutate or

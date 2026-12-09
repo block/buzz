@@ -1,19 +1,23 @@
 //! Operator controls: audit, request correlation and diagnostic validation.
 //!
-//! See "Admin and client contract" in `docs/data-backfills.md`. Every
-//! operator action writes one `backfill_audit` row in the transaction that
-//! applies it, so an unaudited change never commits. A request ID settles at
+//! See "Relay admin API" in `docs/data-backfills.md`. Every operator attempt
+//! writes one `backfill_audit` row in the transaction that settles it, so an
+//! unaudited change never commits. A request ID belongs to the actor, action
+//! and backfill that settled it, or else that first used it, and settles at
 //! most once: repeating it replays the recorded outcome with the current row,
-//! and reusing it for another action or backfill is refused. Diagnostic
-//! validation reads under a per-ID validation lock in a read-only
-//! transaction and persists only its outcome and audit row.
+//! and any other use is refused and audited as `reused`. Diagnostic validation
+//! reads in a read-only savepoint under a per-ID validation lock that it holds
+//! until its audit row commits, and writes nothing else.
 
+use std::collections::HashMap;
+
+use chrono::{DateTime, Utc};
 use sqlx::{PgConnection, Postgres, Row, Transaction};
 use uuid::Uuid;
 
 use super::{
     bounded, decode, lock_row, record, set_statement_timeout, Backfill, BackfillId, BackfillRecord,
-    BackfillState, BackfillStore, BackfillTx, Control, ExecutionLimits, Validation,
+    BackfillState, BackfillStore, BackfillTx, Control, ExecutionLimits, StepResult, Validation,
 };
 use crate::{DbError, Result};
 
@@ -75,8 +79,10 @@ pub enum Audited<T> {
     /// The request ID had already settled: its recorded outcome, with the
     /// row as it is now.
     Replayed(T),
-    /// The request ID already settled a different action or backfill.
-    RequestReused,
+    /// The request ID belongs to another actor, action or backfill. The
+    /// attempt is audited and nothing else changed: the requested backfill's
+    /// row as it is now, if it exists.
+    RequestReused(Option<BackfillRecord>),
 }
 
 /// Outcome of diagnostic validation.
@@ -102,8 +108,85 @@ pub enum Checked {
     Missing,
 }
 
-impl Checked {
-    fn outcome(&self) -> &'static str {
+/// The latest diagnostic validation of one backfill that produced a result,
+/// from its audit row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LatestCheck {
+    /// `success` or `failure`.
+    pub outcome: String,
+    /// Bounded diagnostic of a failure.
+    pub detail: Option<String>,
+    /// When it was recorded.
+    pub at: DateTime<Utc>,
+    /// The request that ran it.
+    pub request_id: Uuid,
+}
+
+/// An operator outcome as the audit records it.
+pub trait Outcome {
+    /// The stable outcome name in the API and audit.
+    fn name(&self) -> &'static str;
+    /// The row it reports.
+    fn row(&self) -> Option<&BackfillRecord>;
+    /// Its bounded detail.
+    fn detail(&self) -> Option<&str>;
+}
+
+/// An outcome a replay rebuilds from its audit row.
+pub(super) trait Rebuild: Outcome + Sized {
+    /// Rebuild the settled outcome `name` over the current row.
+    fn rebuild(name: &str, detail: Option<String>, current: Option<BackfillRecord>)
+        -> Result<Self>;
+}
+
+impl Outcome for Control {
+    fn name(&self) -> &'static str {
+        self.outcome()
+    }
+
+    fn row(&self) -> Option<&BackfillRecord> {
+        self.record()
+    }
+
+    fn detail(&self) -> Option<&str> {
+        match self {
+            Self::StartFailed { diagnostic, .. } => Some(diagnostic),
+            Self::Refused { reason, .. } => Some(reason),
+            _ => None,
+        }
+    }
+}
+
+impl Rebuild for Control {
+    fn rebuild(
+        name: &str,
+        detail: Option<String>,
+        current: Option<BackfillRecord>,
+    ) -> Result<Self> {
+        let Some(current) = current else {
+            return Ok(Self::Missing);
+        };
+        Ok(match (name, detail) {
+            ("applied", _) => Self::Applied(current),
+            ("unchanged", _) => Self::Unchanged(current),
+            ("conflict", None) => Self::Conflict(current),
+            ("conflict", Some(reason)) => Self::Refused { current, reason },
+            ("failed", detail) => Self::StartFailed {
+                current,
+                diagnostic: detail.unwrap_or_default(),
+            },
+            ("missing", _) => Self::Missing,
+            (other, _) => {
+                return Err(DbError::InvalidData(format!(
+                    "backfill audit outcome {other:?} cannot settle a lifecycle control"
+                )))
+            }
+        })
+    }
+}
+
+impl Outcome for Checked {
+    fn name(&self) -> &'static str {
         match self {
             Self::Success(_) => "success",
             Self::Failure { .. } => "failure",
@@ -112,58 +195,55 @@ impl Checked {
         }
     }
 
-    fn replace_record(&mut self, record: BackfillRecord) {
+    fn row(&self) -> Option<&BackfillRecord> {
         match self {
             Self::Success(current)
             | Self::Failure { current, .. }
-            | Self::CurrentState { current, .. } => *current = record,
-            Self::Missing => {}
+            | Self::CurrentState { current, .. } => Some(current),
+            Self::Missing => None,
         }
     }
 
-    fn parts(&self) -> (Option<&BackfillRecord>, Option<&str>) {
+    fn detail(&self) -> Option<&str> {
         match self {
-            Self::Success(current) => (Some(current), None),
-            Self::Failure {
-                current,
-                diagnostic,
-            } => (Some(current), Some(diagnostic)),
-            Self::CurrentState { current, reason } => (Some(current), Some(reason)),
-            Self::Missing => (None, None),
+            Self::Failure { diagnostic, .. } => Some(diagnostic),
+            Self::CurrentState { reason, .. } => Some(reason),
+            Self::Success(_) | Self::Missing => None,
         }
     }
 }
 
-/// A request's settled audit row.
-pub(super) struct Settled {
-    action: String,
-    backfill_id: String,
-    outcome: String,
-    detail: Option<String>,
+impl Rebuild for Checked {
+    fn rebuild(
+        name: &str,
+        detail: Option<String>,
+        current: Option<BackfillRecord>,
+    ) -> Result<Self> {
+        let Some(current) = current else {
+            return Ok(Self::Missing);
+        };
+        Ok(match name {
+            "success" => Self::Success(current),
+            "failure" => Self::Failure {
+                current,
+                diagnostic: detail.unwrap_or_default(),
+            },
+            "missing" => Self::Missing,
+            other => {
+                return Err(DbError::InvalidData(format!(
+                    "backfill audit outcome {other:?} cannot settle validate"
+                )))
+            }
+        })
+    }
 }
 
-/// The settled row for `request`, if any. `current_state` rows only
-/// correlate a request; they never settle it.
-pub(super) async fn settled(
-    conn: &mut PgConnection,
-    request: &OperatorRequest,
-) -> Result<Option<Settled>> {
-    let row = sqlx::query(
-        "SELECT action, backfill_id, outcome, detail FROM backfill_audit \
-         WHERE request_id = $1 AND outcome <> 'current_state'",
-    )
-    .bind(request.request_id)
-    .fetch_optional(&mut *conn)
-    .await?;
-    row.map(|row| {
-        Ok(Settled {
-            action: row.try_get("action")?,
-            backfill_id: row.try_get("backfill_id")?,
-            outcome: row.try_get("outcome")?,
-            detail: row.try_get("detail")?,
-        })
-    })
-    .transpose()
+/// Where an operator request stands before it acts.
+pub(super) enum Admission<T> {
+    /// A new request: act on the transaction, then settle it.
+    Proceed(Transaction<'static, Postgres>),
+    /// Already answered: replayed, or refused as reused.
+    Done(Audited<T>),
 }
 
 /// The row for `id`, read on `conn`.
@@ -181,37 +261,6 @@ pub(super) async fn read_row(
     .fetch_optional(&mut *conn)
     .await?;
     row.as_ref().map(record).transpose()
-}
-
-/// Rebuild a lifecycle control's recorded outcome over the current row.
-pub(super) async fn replay(
-    conn: &mut PgConnection,
-    settled: Settled,
-    action: OperatorAction,
-    id: &BackfillId,
-) -> Result<Audited<Control>> {
-    if settled.action != action.as_str() || settled.backfill_id != id.as_str() {
-        return Ok(Audited::RequestReused);
-    }
-    let Some(current) = read_row(conn, id).await? else {
-        return Ok(Audited::Replayed(Control::Missing));
-    };
-    Ok(Audited::Replayed(match settled.outcome.as_str() {
-        "applied" => Control::Applied(current),
-        "unchanged" => Control::Unchanged(current),
-        "conflict" => Control::Conflict(current),
-        "failed" => Control::StartFailed {
-            current,
-            diagnostic: settled.detail.unwrap_or_default(),
-        },
-        "missing" => Control::Missing,
-        other => {
-            return Err(DbError::InvalidData(format!(
-                "backfill audit outcome {other:?} cannot settle {}",
-                action.as_str()
-            )))
-        }
-    }))
 }
 
 /// One audit row's content.
@@ -256,45 +305,13 @@ async fn append(
     }
 }
 
-/// Audit `control` for `request` in `tx` and commit. Without a request (an
-/// automatic start) it only commits.
-pub(super) async fn settle(
-    mut tx: Transaction<'static, Postgres>,
-    request: Option<&OperatorRequest>,
-    action: OperatorAction,
-    id: &BackfillId,
-    prior: Option<BackfillState>,
-    control: Control,
-) -> Result<Audited<Control>> {
-    if let Some(request) = request {
-        let detail = match &control {
-            Control::StartFailed { diagnostic, .. } => Some(diagnostic.as_str()),
-            _ => None,
-        };
-        let entry = Entry {
-            action,
-            id,
-            outcome: control.outcome(),
-            prior,
-            current: control.record(),
-            detail,
-        };
-        let appended = append(&mut tx, request, entry).await?;
-        if !appended {
-            return Ok(Audited::RequestReused);
-        }
-    }
-    tx.commit().await?;
-    Ok(Audited::Fresh(control))
-}
-
 /// The advisory lock key that serializes validation of one backfill.
 fn validation_lock_key(id: &BackfillId) -> String {
     format!("buzz.backfill.validation:{}", id.as_str())
 }
 
-/// Take the validation lock for `id` in the current transaction without
-/// waiting. `false` when another validation holds it.
+/// Take the validation lock for `id` until the current transaction ends,
+/// without waiting. `false` when another validation holds it.
 pub(super) async fn try_validation_lock(conn: &mut PgConnection, id: &BackfillId) -> Result<bool> {
     Ok(
         sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0))")
@@ -304,9 +321,127 @@ pub(super) async fn try_validation_lock(conn: &mut PgConnection, id: &BackfillId
     )
 }
 
+/// Run `definition`'s validation read-only in a savepoint of `tx`. The
+/// transaction keeps its locks and is writable again afterwards; a SQL error
+/// in the callback rolls back only the savepoint.
+pub(super) async fn validate_read_only<B: Backfill>(
+    tx: &mut BackfillTx,
+    definition: &B,
+    bound: Option<&B::Position>,
+) -> Result<StepResult<Validation>> {
+    sqlx::query("SAVEPOINT backfill_validation")
+        .execute(&mut *tx.tx)
+        .await?;
+    sqlx::query("SET TRANSACTION READ ONLY")
+        .execute(&mut *tx.tx)
+        .await?;
+    let verdict = definition.validate(tx, bound).await;
+    sqlx::query("ROLLBACK TO SAVEPOINT backfill_validation")
+        .execute(&mut *tx.tx)
+        .await?;
+    Ok(verdict)
+}
+
 impl BackfillStore {
+    /// Admit `request` for `action` on `id` in `tx`. A settled request
+    /// replays its outcome over the current row. A request ID that another
+    /// actor, action or backfill settled, or else first used, is refused:
+    /// the attempt is audited as `reused` and committed.
+    pub(super) async fn admit<T: Rebuild>(
+        &self,
+        mut tx: Transaction<'static, Postgres>,
+        request: &OperatorRequest,
+        action: OperatorAction,
+        id: &BackfillId,
+    ) -> Result<Admission<T>> {
+        // The settled row first, then the earliest.
+        let owner = sqlx::query(
+            "SELECT action, backfill_id, actor_pubkey, outcome, detail FROM backfill_audit \
+             WHERE request_id = $1 AND outcome <> 'reused' \
+             ORDER BY outcome = 'current_state', seq LIMIT 1",
+        )
+        .bind(request.request_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(owner) = owner else {
+            return Ok(Admission::Proceed(tx));
+        };
+        let same = owner.try_get::<String, _>("action")? == action.as_str()
+            && owner.try_get::<String, _>("backfill_id")? == id.as_str()
+            && owner.try_get::<Vec<u8>, _>("actor_pubkey")?.as_slice() == request.actor;
+        let current = read_row(&mut tx, id).await?;
+        if !same {
+            let entry = Entry {
+                action,
+                id,
+                outcome: "reused",
+                prior: current.as_ref().map(|record| record.state),
+                current: current.as_ref(),
+                detail: None,
+            };
+            append(&mut tx, request, entry).await?;
+            tx.commit().await?;
+            return Ok(Admission::Done(Audited::RequestReused(current)));
+        }
+        let outcome: String = owner.try_get("outcome")?;
+        if outcome == "current_state" {
+            return Ok(Admission::Proceed(tx));
+        }
+        let detail = owner.try_get("detail")?;
+        Ok(Admission::Done(Audited::Replayed(T::rebuild(
+            &outcome, detail, current,
+        )?)))
+    }
+
+    /// Audit `outcome` for `request` in `tx` and commit. Without a request (an
+    /// automatic start) it only commits. When the same request ID settled
+    /// concurrently, answers as that one did.
+    pub(super) async fn settle<T: Rebuild>(
+        &self,
+        mut tx: Transaction<'static, Postgres>,
+        request: Option<&OperatorRequest>,
+        action: OperatorAction,
+        id: &BackfillId,
+        prior: Option<BackfillState>,
+        outcome: T,
+    ) -> Result<Audited<T>> {
+        if let Some(request) = request {
+            let entry = Entry {
+                action,
+                id,
+                outcome: outcome.name(),
+                prior,
+                current: outcome.row(),
+                detail: outcome.detail(),
+            };
+            if !append(&mut tx, request, entry).await? {
+                drop(tx);
+                return self.answered(request, action, id).await;
+            }
+        }
+        tx.commit().await?;
+        Ok(Audited::Fresh(outcome))
+    }
+
+    /// The answer for a request ID that has settled: its replay, or a
+    /// refused reuse.
+    async fn answered<T: Rebuild>(
+        &self,
+        request: &OperatorRequest,
+        action: OperatorAction,
+        id: &BackfillId,
+    ) -> Result<Audited<T>> {
+        let tx = self.pool.begin().await?;
+        match self.admit(tx, request, action, id).await? {
+            Admission::Done(done) => Ok(done),
+            Admission::Proceed(_) => Err(DbError::InvalidData(
+                "backfill audit refused a request ID that has not settled".to_owned(),
+            )),
+        }
+    }
+
     /// Refuse `start` on `id` because this build cannot run it, auditing the
-    /// refusal with `reason`. Returns [`Control::Conflict`] with the row, or
+    /// refusal with `reason`. Returns [`Control::Refused`] with the row, or
     /// [`Control::Missing`]. A settled request replays its outcome.
     pub async fn refuse_start(
         &self,
@@ -314,28 +449,23 @@ impl BackfillStore {
         request: &OperatorRequest,
         reason: &str,
     ) -> Result<Audited<Control>> {
+        let action = OperatorAction::Start;
         let mut tx = self.pool.begin().await?;
         lock_row(&mut tx, id).await?;
-        if let Some(settled) = settled(&mut tx, request).await? {
-            return replay(&mut tx, settled, OperatorAction::Start, id).await;
-        }
+        let mut tx = match self.admit(tx, request, action, id).await? {
+            Admission::Proceed(tx) => tx,
+            Admission::Done(done) => return Ok(done),
+        };
         let control = match read_row(&mut tx, id).await? {
-            Some(current) => Control::Conflict(current),
+            Some(current) => Control::Refused {
+                current,
+                reason: bounded(reason.to_owned()),
+            },
             None => Control::Missing,
         };
-        let entry = Entry {
-            action: OperatorAction::Start,
-            id,
-            outcome: control.outcome(),
-            prior: control.record().map(|record| record.state),
-            current: control.record(),
-            detail: Some(reason),
-        };
-        if !append(&mut tx, request, entry).await? {
-            return Ok(Audited::RequestReused);
-        }
-        tx.commit().await?;
-        Ok(Audited::Fresh(control))
+        let prior = control.record().map(|record| record.state);
+        self.settle(tx, Some(request), action, id, prior, control)
+            .await
     }
 
     /// `validate` on `id` when this build cannot run its validation: audit
@@ -347,10 +477,12 @@ impl BackfillStore {
         request: &OperatorRequest,
         reason: &str,
     ) -> Result<Audited<Checked>> {
-        let mut tx = self.pool.begin().await?;
-        if let Some(settled) = settled(&mut tx, request).await? {
-            return replay_check(&mut tx, settled, id).await;
-        }
+        let action = OperatorAction::Validate;
+        let tx = self.pool.begin().await?;
+        let mut tx = match self.admit(tx, request, action, id).await? {
+            Admission::Proceed(tx) => tx,
+            Admission::Done(done) => return Ok(done),
+        };
         let checked = match read_row(&mut tx, id).await? {
             Some(current) => Checked::CurrentState {
                 current,
@@ -358,30 +490,21 @@ impl BackfillStore {
             },
             None => Checked::Missing,
         };
-        let (current, detail) = checked.parts();
-        let entry = Entry {
-            action: OperatorAction::Validate,
-            id,
-            outcome: checked.outcome(),
-            prior: current.map(|record| record.state),
-            current,
-            detail,
-        };
-        if !append(&mut tx, request, entry).await? {
-            return Ok(Audited::RequestReused);
-        }
-        tx.commit().await?;
-        Ok(Audited::Fresh(checked))
+        let prior = checked.row().map(|record| record.state);
+        self.settle(tx, Some(request), action, id, prior, checked)
+            .await
     }
 
     /// `validate`: run the definition's validation read-only against
-    /// PostgreSQL, record its bounded outcome on the row and audit it.
+    /// PostgreSQL and audit its bounded outcome.
     ///
-    /// It never claims the row and never changes the lifecycle, bound,
-    /// checkpoint, generation, completion or target data. A `pending` row,
-    /// another validation in progress, a step error or a timeout returns
-    /// [`Checked::CurrentState`] and records only the audit row. A settled
-    /// request replays its outcome.
+    /// The backfill's validation lock is held from before the callback until
+    /// the audit row commits, so no two validations of one backfill overlap,
+    /// diagnostic or the worker's. It never claims the row and writes nothing
+    /// but the audit row. A row that never started, another validation in
+    /// progress, a step error or a timeout returns [`Checked::CurrentState`],
+    /// which does not settle the request. A settled request replays its
+    /// outcome.
     pub async fn check<B: Backfill>(
         &self,
         definition: &B,
@@ -389,145 +512,109 @@ impl BackfillStore {
         request: &OperatorRequest,
     ) -> Result<Audited<Checked>> {
         let id = definition.id();
-        {
-            let mut conn = self.pool.acquire().await?;
-            if let Some(settled) = settled(&mut conn, request).await? {
-                return replay_check(&mut conn, settled, id).await;
-            }
-        }
-        let mut checked = self.run_check(definition, limits).await?;
-        // The lifecycle validation evaluated, for the audit row.
-        let evaluated = checked.parts().0.map(|record| record.state);
+        let action = OperatorAction::Validate;
         let mut tx = self.pool.begin().await?;
-        lock_row(&mut tx, id).await?;
-        let result = match &checked {
-            Checked::Success(current) => Some((current.generation, "success", None)),
-            Checked::Failure {
-                current,
-                diagnostic,
-            } => Some((current.generation, "failure", Some(diagnostic.clone()))),
-            _ => None,
+        set_statement_timeout(&mut tx, limits.validation_timeout).await?;
+        let locked = try_validation_lock(&mut tx, id).await?;
+        let mut tx = match self.admit(tx, request, action, id).await? {
+            Admission::Proceed(tx) => tx,
+            Admission::Done(done) => return Ok(done),
         };
-        if let Some((generation, result, detail)) = result {
-            // Only the generation validated: a later transition makes this
-            // result history, kept in the audit row alone.
-            sqlx::query(
-                "UPDATE backfills SET validation_outcome = $3, validation_detail = $4, \
-                     validated_at = clock_timestamp() WHERE id = $1 AND generation = $2",
-            )
-            .bind(id.as_str())
-            .bind(generation)
-            .bind(result)
-            .bind(detail)
-            .execute(&mut *tx)
-            .await?;
-            // Answer with the row as recorded, not as validation read it.
-            if let Some(recorded) = read_row(&mut tx, id).await? {
-                checked.replace_record(recorded);
-            }
-        }
-        let (current, detail) = checked.parts();
-        let entry = Entry {
-            action: OperatorAction::Validate,
-            id,
-            outcome: checked.outcome(),
-            prior: evaluated,
+        let Some(current) = read_row(&mut tx, id).await? else {
+            return self
+                .settle(tx, Some(request), action, id, None, Checked::Missing)
+                .await;
+        };
+        let prior = Some(current.state);
+        let no_result = |current: BackfillRecord, reason: &str| Checked::CurrentState {
             current,
-            detail,
-        };
-        let appended = append(&mut tx, request, entry).await?;
-        if !appended {
-            // The same request settled concurrently: report what it recorded.
-            drop(tx);
-            let mut conn = self.pool.acquire().await?;
-            return match settled(&mut conn, request).await? {
-                Some(settled) => replay_check(&mut conn, settled, id).await,
-                None => Ok(Audited::RequestReused),
-            };
-        }
-        tx.commit().await?;
-        Ok(Audited::Fresh(checked))
-    }
-
-    /// Validate `definition` in a read-only transaction under its validation
-    /// lock, within `validation_timeout`.
-    async fn run_check<B: Backfill>(
-        &self,
-        definition: &B,
-        limits: &ExecutionLimits,
-    ) -> Result<Checked> {
-        let id = definition.id();
-        let mut tx = BackfillTx {
-            tx: self.pool.begin().await?,
-        };
-        sqlx::query("SET TRANSACTION READ ONLY")
-            .execute(&mut *tx.tx)
-            .await?;
-        set_statement_timeout(&mut tx.tx, limits.validation_timeout).await?;
-        let locked = try_validation_lock(&mut tx.tx, id).await?;
-        let Some(current) = read_row(&mut tx.tx, id).await? else {
-            return Ok(Checked::Missing);
-        };
-        let reason = |reason: &str| Checked::CurrentState {
-            current: current.clone(),
             reason: bounded(reason.to_owned()),
         };
         if !locked {
-            return Ok(reason("another validation of this backfill is running"));
+            let checked = no_result(current, "another validation of this backfill is running");
+            return self
+                .settle(tx, Some(request), action, id, prior, checked)
+                .await;
         }
-        if current.state == BackfillState::Pending {
-            return Ok(reason("not started: no bound to validate"));
+        if current.started_at.is_none() {
+            let checked = no_result(current, "not started: no bound to validate");
+            return self
+                .settle(tx, Some(request), action, id, prior, checked)
+                .await;
         }
         let bound: Option<B::Position> = match decode(current.upper_bound.as_ref(), "bound") {
             Ok(bound) => bound,
             Err(error) => {
-                return Ok(reason(&format!(
-                    "validation did not finish: {}",
-                    error.diagnostic
-                )))
+                let reason = format!("validation did not finish: {}", error.diagnostic);
+                let checked = no_result(current, &reason);
+                return self
+                    .settle(tx, Some(request), action, id, prior, checked)
+                    .await;
             }
         };
+        let mut tx = BackfillTx { tx };
         let verdict = tokio::time::timeout(
             limits.validation_timeout,
-            definition.validate(&mut tx, bound.as_ref()),
+            validate_read_only(&mut tx, definition, bound.as_ref()),
         )
         .await;
-        Ok(match verdict {
-            Ok(Ok(Validation::Holds)) => Checked::Success(current),
-            Ok(Ok(Validation::Violated(why))) => Checked::Failure {
-                current,
-                diagnostic: bounded(why),
+        let checked = match verdict {
+            Ok(verdict) => match verdict? {
+                Ok(Validation::Holds) => Checked::Success(current),
+                Ok(Validation::Violated(why)) => Checked::Failure {
+                    current,
+                    diagnostic: bounded(why),
+                },
+                Err(error) => no_result(
+                    current,
+                    &format!("validation did not finish: {}", error.diagnostic),
+                ),
             },
-            Ok(Err(error)) => reason(&format!("validation did not finish: {}", error.diagnostic)),
-            Err(_) => reason("validation exceeded its time bound"),
-        })
+            Err(_) => {
+                // The interrupted transaction cannot continue. Record the
+                // timeout on a new one: it settles nothing, so it needs no
+                // validation lock.
+                drop(tx);
+                let checked = no_result(current, "validation exceeded its time bound");
+                let tx = self.pool.begin().await?;
+                return self
+                    .settle(tx, Some(request), action, id, prior, checked)
+                    .await;
+            }
+        };
+        self.settle(tx.tx, Some(request), action, id, prior, checked)
+            .await
     }
-}
 
-/// Rebuild a validation's recorded outcome over the current row.
-async fn replay_check(
-    conn: &mut PgConnection,
-    settled: Settled,
-    id: &BackfillId,
-) -> Result<Audited<Checked>> {
-    if settled.action != OperatorAction::Validate.as_str() || settled.backfill_id != id.as_str() {
-        return Ok(Audited::RequestReused);
+    /// The latest diagnostic validation with a result for each of `ids` that
+    /// has one.
+    pub async fn latest_checks(
+        &self,
+        ids: &[BackfillId],
+    ) -> Result<HashMap<BackfillId, LatestCheck>> {
+        let ids: Vec<&str> = ids.iter().map(BackfillId::as_str).collect();
+        let rows = sqlx::query(
+            "SELECT DISTINCT ON (backfill_id) backfill_id, outcome, detail, created_at, request_id \
+             FROM backfill_audit \
+             WHERE backfill_id = ANY($1) AND action = 'validate' \
+               AND outcome IN ('success', 'failure') \
+             ORDER BY backfill_id, seq DESC",
+        )
+        .bind(&ids)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|row| {
+                let id = BackfillId::new(row.try_get::<String, _>("backfill_id")?)
+                    .map_err(|error| DbError::InvalidData(error.to_string()))?;
+                let check = LatestCheck {
+                    outcome: row.try_get("outcome")?,
+                    detail: row.try_get("detail")?,
+                    at: row.try_get("created_at")?,
+                    request_id: row.try_get("request_id")?,
+                };
+                Ok((id, check))
+            })
+            .collect()
     }
-    let Some(current) = read_row(conn, id).await? else {
-        return Ok(Audited::Replayed(Checked::Missing));
-    };
-    let detail = settled.detail.unwrap_or_default();
-    Ok(Audited::Replayed(match settled.outcome.as_str() {
-        "success" => Checked::Success(current),
-        "failure" => Checked::Failure {
-            current,
-            diagnostic: detail,
-        },
-        "missing" => Checked::Missing,
-        other => {
-            return Err(DbError::InvalidData(format!(
-                "backfill audit outcome {other:?} cannot settle validate"
-            )))
-        }
-    }))
 }

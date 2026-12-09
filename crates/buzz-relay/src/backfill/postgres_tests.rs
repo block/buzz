@@ -34,7 +34,13 @@ struct Counter {
     total: i64,
     /// Fail this many bound captures before succeeding.
     capture_failures: AtomicU32,
+    /// When set, validation signals `entered`, then waits for `release`.
+    hold: Option<Hold>,
 }
+
+/// Holds a validation open: (entered, release).
+#[derive(Clone)]
+struct Hold(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
 
 impl buzz_db::backfill::Backfill for Counter {
     type Position = i64;
@@ -89,7 +95,13 @@ impl buzz_db::backfill::Backfill for Counter {
         _tx: &'a mut BackfillTx,
         _bound: Option<&'a i64>,
     ) -> BoxFuture<'a, StepResult<Validation>> {
-        Box::pin(async { Ok(Validation::Holds) })
+        Box::pin(async move {
+            if let Some(Hold(entered, release)) = &self.hold {
+                entered.notify_one();
+                release.notified().await;
+            }
+            Ok(Validation::Holds)
+        })
     }
 }
 
@@ -103,6 +115,7 @@ fn failing_counter(id: &str, total: i64, automatic: bool, capture_failures: u32)
             id: BackfillId::new(id).expect("valid id"),
             total,
             capture_failures: AtomicU32::new(capture_failures),
+            hold: None,
         }),
         automatic,
     }
@@ -407,4 +420,85 @@ async fn a_failed_automatic_start_keeps_the_relay_up_behind_a_closed_gate() {
     let completed = store.get(&id).await.expect("read").expect("row");
     assert_eq!(completed.state, BackfillState::Completed);
     assert_eq!(completed.last_error, None);
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_validation_behind_an_operator_one_is_deferred_while_other_work_runs() {
+    let db = db().await;
+    let store = db.backfill_store();
+    let hold = Hold(
+        Arc::new(tokio::sync::Notify::new()),
+        Arc::new(tokio::sync::Notify::new()),
+    );
+    // An empty source set: `held` goes straight to validation.
+    let held = Registration {
+        definition: Arc::new(Counter {
+            id: BackfillId::new("held").expect("valid id"),
+            total: 0,
+            capture_failures: AtomicU32::new(0),
+            hold: Some(hold.clone()),
+        }),
+        automatic: true,
+    };
+    let held_definition = Arc::clone(&held.definition);
+    let backfills = Backfills::prepare(
+        &db,
+        catalog(vec![held, counter("other", 25, true)], false),
+        Arc::new(AtomicBool::new(false)),
+    )
+    .await
+    .expect("prepare");
+    let limits = buzz_db::backfill::ExecutionLimits::default();
+    held_definition
+        .start(&store, &limits, &op())
+        .await
+        .expect("start held");
+    let other = backfills.catalog.definition(&BackfillId::new("other").expect("valid id"));
+    other
+        .expect("in catalog")
+        .start(&store, &limits, &op())
+        .await
+        .expect("start other");
+
+    // An operator's validation of `held` holds its validation lock.
+    let checking = {
+        let store = store.clone();
+        let definition = Arc::clone(&held_definition);
+        tokio::spawn(async move {
+            let limits = buzz_db::backfill::ExecutionLimits::default();
+            definition.check(&store, &limits, &op()).await
+        })
+    };
+    hold.0.notified().await;
+
+    let cancel = CancellationToken::new();
+    let worker = tokio::spawn(backfills.run(cancel.child_token()));
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while state(&store, "other").await != Some(BackfillState::Completed) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("other work completes while held waits");
+    // Each claim advances the generation. A worker that reclaimed the busy
+    // row at once would claim it many times a second.
+    let id = BackfillId::new("held").expect("valid id");
+    let before = store.get(&id).await.expect("read").expect("row").generation;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let after = store.get(&id).await.expect("read").expect("row");
+    assert!(
+        after.generation - before <= 1,
+        "the busy backfill is deferred, not reclaimed: {before} -> {}",
+        after.generation
+    );
+    assert_eq!(after.state, BackfillState::Validating);
+    cancel.cancel();
+    worker.await.expect("worker stops on cancel");
+
+    hold.1.notify_one();
+    assert!(matches!(
+        checking.await.expect("join").expect("check"),
+        Audited::Fresh(buzz_db::backfill::Checked::Success(_))
+    ));
 }

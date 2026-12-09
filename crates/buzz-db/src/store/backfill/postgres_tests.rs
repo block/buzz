@@ -1786,20 +1786,56 @@ async fn each_control_commits_with_one_audit_row_and_a_repeat_replays_it() {
     );
     assert_eq!(audit(&pool, &start).await.len(), 1);
 
-    // Reusing a settled request for another action or backfill is refused
-    // and changes nothing.
-    assert_eq!(
-        store.pause(&id, &start).await.expect("pause"),
-        Audited::RequestReused
+    // Reusing a settled request for another action, backfill or actor is
+    // refused with the requested row, audited, and changes nothing.
+    let reused = store.pause(&id, &start).await.expect("pause");
+    assert!(
+        matches!(&reused, Audited::RequestReused(Some(r)) if r.id == id && r.state == BackfillState::Running),
+        "{reused:?}"
     );
     let other = BackfillId::new("test.other").expect("valid id");
     store.register(&other, "test").await.expect("register");
-    assert_eq!(
-        store.retry(&other, &start).await.expect("retry"),
-        Audited::RequestReused
+    let reused = store.retry(&other, &start).await.expect("retry");
+    assert!(
+        matches!(&reused, Audited::RequestReused(Some(r)) if r.id == other),
+        "{reused:?}"
+    );
+    let stranger = OperatorRequest {
+        actor: [8; 32],
+        ..start
+    };
+    let reused = store
+        .start(&definition, &limits(), &stranger)
+        .await
+        .expect("start as another actor");
+    assert!(
+        matches!(&reused, Audited::RequestReused(Some(_))),
+        "{reused:?}"
     );
     assert_eq!(row(&store, &definition).await.state, BackfillState::Running);
-    assert_eq!(audit(&pool, &start).await.len(), 1);
+    let rows = audit(&pool, &start).await;
+    let outcomes: Vec<(&str, &str)> = rows
+        .iter()
+        .map(|r| (r.0.as_str(), r.1.as_str()))
+        .collect();
+    assert_eq!(
+        outcomes,
+        [
+            ("start", "applied"),
+            ("pause", "reused"),
+            ("retry", "reused"),
+            ("start", "reused")
+        ]
+    );
+    assert_eq!(rows[3].5, vec![8; 32], "the refused actor is recorded");
+    // The owner's repeat still replays.
+    assert!(matches!(
+        store
+            .start(&definition, &limits(), &start)
+            .await
+            .expect("start again"),
+        Audited::Replayed(Control::Applied(_))
+    ));
 
     // Converged and conflicting requests are audited too.
     let pause = op();
@@ -1813,6 +1849,16 @@ async fn each_control_commits_with_one_audit_row_and_a_repeat_replays_it() {
     assert!(matches!(
         store.retry(&id, &conflict).await.map(fresh).expect("retry"),
         Control::Conflict(_)
+    ));
+    // A paused backfill needs `resume`, not `start`.
+    let start_paused = op();
+    assert!(matches!(
+        store
+            .start(&definition, &limits(), &start_paused)
+            .await
+            .map(fresh)
+            .expect("start"),
+        Control::Conflict(r) if r.state == BackfillState::Paused
     ));
     let missing = op();
     let absent = BackfillId::new("test.missing").expect("valid id");
@@ -1828,6 +1874,7 @@ async fn each_control_commits_with_one_audit_row_and_a_repeat_replays_it() {
         (&pause, "applied", Some("running"), Some("paused")),
         (&repeat, "unchanged", Some("paused"), Some("paused")),
         (&conflict, "conflict", Some("paused"), Some("paused")),
+        (&start_paused, "conflict", Some("paused"), Some("paused")),
         (&missing, "missing", None, None),
     ] {
         let rows = audit(&pool, request).await;
@@ -1894,13 +1941,23 @@ async fn diagnostic_validation_records_only_its_outcome() {
         .await
         .expect("check");
     assert!(
-        matches!(&checked, Audited::Fresh(Checked::Success(r)) if r.validation_outcome == Some(ValidationResult::Success)),
-        "the answer carries the recorded outcome: {checked:?}"
+        matches!(&checked, Audited::Fresh(Checked::Success(_))),
+        "{checked:?}"
+    );
+    let latest = store
+        .latest_checks(std::slice::from_ref(&id))
+        .await
+        .expect("latest");
+    assert_eq!(
+        latest.get(&id).map(|c| (c.outcome.as_str(), c.request_id)),
+        Some(("success", success.request_id)),
+        "the result is read from the audit"
     );
     let after = row(&store, &definition).await;
-    assert_eq!(after.validation_outcome, Some(ValidationResult::Success));
-    assert!(after.validated_at.is_some());
-    // Nothing else moved, and no claim was taken or released.
+    // The row is not written at all: not its lifecycle validation, state,
+    // generation, bound, checkpoint or claim.
+    assert_eq!(after.validation_outcome, None);
+    assert_eq!(after.updated_at, before.updated_at);
     assert_eq!(
         (
             after.state,
@@ -1935,8 +1992,16 @@ async fn diagnostic_validation_records_only_its_outcome() {
     );
     let failed = row(&store, &definition).await;
     assert_eq!(failed.state, BackfillState::Validating);
-    assert_eq!(failed.validation_outcome, Some(ValidationResult::Failure));
-    assert_eq!(failed.validation_detail.as_deref(), Some("1 rows unfixed"));
+    assert_eq!(failed.validation_outcome, None);
+    let latest = store
+        .latest_checks(std::slice::from_ref(&id))
+        .await
+        .expect("latest");
+    assert_eq!(
+        latest.get(&id).map(|c| (c.outcome.as_str(), c.detail.as_deref())),
+        Some(("failure", Some("1 rows unfixed"))),
+        "the newest result wins"
+    );
     let rows = audit(&pool, &failure).await;
     assert_eq!(rows.len(), 1);
     assert_eq!(
@@ -1957,10 +2022,10 @@ async fn diagnostic_validation_records_only_its_outcome() {
         Audited::Replayed(Checked::Failure { .. })
     ));
     assert_eq!(audit(&pool, &failure).await.len(), 1);
-    assert_eq!(
+    assert!(matches!(
         store.pause(&id, &failure).await.expect("pause"),
-        Audited::RequestReused
-    );
+        Audited::RequestReused(Some(_))
+    ));
 }
 
 #[tokio::test]
@@ -2043,11 +2108,39 @@ async fn validation_without_a_result_reports_current_state_and_can_rerun() {
             .refuse_start(&id, &refused, "not in this build")
             .await
             .expect("refuse"),
-        Audited::Fresh(Control::Conflict(_))
+        Audited::Fresh(Control::Refused { reason, .. }) if reason == "not in this build"
     ));
+    let rows = audit(&pool, &refused).await;
     assert_eq!(
-        audit(&pool, &refused).await[0].6.as_deref(),
-        Some("not in this build")
+        (rows[0].1.as_str(), rows[0].6.as_deref()),
+        ("conflict", Some("not in this build"))
+    );
+    // A replay keeps the reason.
+    assert!(matches!(
+        store
+            .refuse_start(&id, &refused, "not in this build")
+            .await
+            .expect("refuse again"),
+        Audited::Replayed(Control::Refused { reason, .. }) if reason == "not in this build"
+    ));
+
+    // A row whose start failed has no bound either, whatever its state.
+    let never = Items::new("test.never", 10);
+    let never_id = Backfill::id(&never).clone();
+    store.register(&never_id, "test").await.expect("register");
+    never.faults().capture_fail = Some(StepError::blocked("prerequisite missing"));
+    store
+        .start(&never, &limits(), &op())
+        .await
+        .map(fresh)
+        .expect("start");
+    let checked = store
+        .check(&never, &limits(), &op())
+        .await
+        .expect("check");
+    assert!(
+        matches!(&checked, Audited::Fresh(Checked::CurrentState { current, reason }) if current.state == BackfillState::Blocked && reason.contains("not started")),
+        "{checked:?}"
     );
 }
 
@@ -2091,13 +2184,13 @@ async fn validations_of_one_backfill_are_serialized() {
         matches!(&checked, Audited::Fresh(Checked::CurrentState { reason, .. }) if reason.contains("another validation")),
         "{checked:?}"
     );
-    // The worker's own validation waits for a later claim.
+    // The worker's own validation is deferred and changes nothing.
     assert_eq!(
         store
             .validate_and_complete(&*definition, &claim, &limits())
             .await
             .expect("validate"),
-        ValidationOutcome::Stale
+        ValidationOutcome::Busy
     );
     assert_eq!(
         row(&store, &definition).await.state,
@@ -2109,11 +2202,32 @@ async fn validations_of_one_backfill_are_serialized() {
         running.await.expect("join").expect("check"),
         Audited::Fresh(Checked::Success(_))
     ));
+
+    // The worker holds the lock through its completing write: a diagnostic
+    // validation meanwhile reports current state.
+    let (entered, release) = definition.hold_next_validation();
+    let completing = {
+        let store = store.clone();
+        let definition = Arc::clone(&definition);
+        let claim = claim.clone();
+        tokio::spawn(async move {
+            store
+                .validate_and_complete(&*definition, &claim, &limits())
+                .await
+        })
+    };
+    entered.await.expect("validation entered");
+    let checked = store
+        .check(&*definition, &limits(), &op())
+        .await
+        .expect("check");
+    assert!(
+        matches!(&checked, Audited::Fresh(Checked::CurrentState { reason, .. }) if reason.contains("another validation")),
+        "{checked:?}"
+    );
+    release.send(()).expect("release");
     assert_eq!(
-        store
-            .validate_and_complete(&*definition, &claim, &limits())
-            .await
-            .expect("validate"),
+        completing.await.expect("join").expect("validate"),
         ValidationOutcome::Completed
     );
 }
@@ -2149,7 +2263,11 @@ async fn revalidating_a_completed_backfill_reports_failure_and_keeps_completion(
     ));
     let after = row(&store, &definition).await;
     assert_eq!(after.state, BackfillState::Completed);
-    assert_eq!(after.validation_outcome, Some(ValidationResult::Failure));
+    assert_eq!(
+        after.validation_outcome,
+        Some(ValidationResult::Success),
+        "the lifecycle validation stands"
+    );
     assert_eq!(
         (
             after.completed_at,

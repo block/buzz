@@ -11,7 +11,7 @@ CREATE TABLE IF NOT EXISTS backfill_audit (
     actor_pubkey BYTEA NOT NULL CHECK (length(actor_pubkey) = 32),
     outcome TEXT NOT NULL
         CHECK (outcome IN ('applied', 'unchanged', 'conflict', 'missing', 'failed',
-                           'success', 'failure', 'current_state')),
+                           'success', 'failure', 'current_state', 'reused')),
     prior_state TEXT CHECK (prior_state IN ('pending', 'running', 'paused', 'blocked', 'failed', 'validating', 'completed')),
     resulting_state TEXT CHECK (resulting_state IN ('pending', 'running', 'paused', 'blocked', 'failed', 'validating', 'completed')),
     generation BIGINT,
@@ -20,7 +20,10 @@ CREATE TABLE IF NOT EXISTS backfill_audit (
 );
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_backfill_audit_settled_request
-    ON backfill_audit (request_id) WHERE outcome <> 'current_state';
+    ON backfill_audit (request_id) WHERE outcome NOT IN ('current_state', 'reused');
+
+CREATE INDEX IF NOT EXISTS idx_backfill_audit_request
+    ON backfill_audit (request_id);
 
 CREATE INDEX IF NOT EXISTS idx_backfill_audit_backfill
     ON backfill_audit (backfill_id, seq);

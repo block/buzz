@@ -179,10 +179,22 @@ async fn backfill_routes_read_control_and_audit() {
         (&body["outcome"], &body["replayed"]),
         (&Value::from("applied"), &Value::from(true))
     );
+    // Reusing it for another action is refused with the current row.
     let (status, body) = control(&state, &operator, &id, "pause", start).await;
     assert_eq!(
-        (status, &body["code"]),
-        (StatusCode::CONFLICT, &Value::from("request_id_reused"))
+        (
+            status,
+            &body["code"],
+            &body["outcome"],
+            &body["backfill"]["state"]
+        ),
+        (
+            StatusCode::CONFLICT,
+            &Value::from("request_id_reused"),
+            &Value::from("reused"),
+            &Value::from("running")
+        ),
+        "{body}"
     );
 
     // Pause, then a conflicting retry returns the current row.
@@ -200,13 +212,29 @@ async fn backfill_routes_read_control_and_audit() {
         )
     );
 
-    // Diagnostic validation records its outcome and leaves the lifecycle.
-    let (status, body) = control(&state, &operator, &id, "validate", Uuid::new_v4()).await;
+    // Diagnostic validation is read from the audit and leaves the row.
+    let validate = Uuid::new_v4();
+    let (status, body) = control(&state, &operator, &id, "validate", validate).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["outcome"], "success");
     assert_eq!(body["backfill"]["state"], "paused");
-    assert_eq!(body["backfill"]["validation"]["outcome"], "success");
-    assert_eq!(audit_rows(&state, &id).await, 4);
+    assert_eq!(body["backfill"]["validation"], Value::Null);
+    assert_eq!(
+        (
+            &body["backfill"]["diagnostic_validation"]["outcome"],
+            &body["backfill"]["diagnostic_validation"]["request_id"]
+        ),
+        (&Value::from("success"), &Value::from(validate.to_string()))
+    );
+    let path = format!("{PATH}?id={id}");
+    let response = signed_operator_request(state.clone(), &operator, "GET", &path, None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = read_json(response).await;
+    assert_eq!(
+        body["backfill"]["diagnostic_validation"]["outcome"],
+        "success"
+    );
+    assert_eq!(audit_rows(&state, &id).await, 5, "the reused attempt too");
 
     // Unknown IDs, actions, and nil request IDs.
     let missing = BackfillId::new("test.absent").expect("valid id");

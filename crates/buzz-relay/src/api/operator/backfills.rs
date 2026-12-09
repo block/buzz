@@ -1,14 +1,13 @@
 //! Data backfill administration: list, detail and operator controls.
 //!
-//! See "Admin and client contract" in `docs/data-backfills.md`. Every read is
-//! derived from PostgreSQL. Every control is audited by the store in the
-//! transaction that applies it, and a repeated `request_id` replays the
-//! recorded outcome.
+//! See "Relay admin API" in `docs/data-backfills.md`. Every read is derived
+//! from PostgreSQL. Every control is audited by the store in the transaction
+//! that settles it, and a repeated `request_id` replays the recorded outcome.
 
 use super::*;
 use buzz_db::backfill::{
-    Audited, BackfillId, BackfillRecord, BackfillState, Checked, Control, OperatorAction,
-    OperatorRequest,
+    Audited, BackfillId, BackfillRecord, BackfillState, LatestCheck, OperatorAction,
+    OperatorRequest, Outcome,
 };
 
 const PATH: &str = "/operator/backfills";
@@ -48,8 +47,9 @@ fn unavailable(error: buzz_db::DbError) -> Error {
     )
 }
 
-/// The read model for one row: PostgreSQL state plus this relay's catalog.
-fn view(state: &AppState, record: &BackfillRecord) -> Value {
+/// The read model for one row: PostgreSQL state, its latest diagnostic
+/// validation from the audit, and this relay's catalog.
+fn view(state: &AppState, record: &BackfillRecord, check: Option<&LatestCheck>) -> Value {
     let claim = record
         .claim_owner
         .as_ref()
@@ -59,6 +59,14 @@ fn view(state: &AppState, record: &BackfillRecord) -> Value {
             "outcome": outcome,
             "detail": record.validation_detail,
             "at": record.validated_at,
+        })
+    });
+    let diagnostic = check.map(|check| {
+        serde_json::json!({
+            "outcome": check.outcome,
+            "detail": check.detail,
+            "at": check.at,
+            "request_id": check.request_id,
         })
     });
     serde_json::json!({
@@ -76,6 +84,7 @@ fn view(state: &AppState, record: &BackfillRecord) -> Value {
         "items": record.items,
         "last_error": record.last_error,
         "validation": validation,
+        "diagnostic_validation": diagnostic,
         "registered_at": record.registered_at,
         "started_at": record.started_at,
         "completed_at": record.completed_at,
@@ -83,6 +92,17 @@ fn view(state: &AppState, record: &BackfillRecord) -> Value {
         "in_build": state.backfills.definition(&record.id).is_some(),
         "gates_readiness": state.backfills.gates_readiness(&record.id),
     })
+}
+
+/// [`view`] of one row, with its latest diagnostic validation.
+async fn view_one(state: &AppState, record: &BackfillRecord) -> Result<Value, Error> {
+    let checks = state
+        .db
+        .backfill_store()
+        .latest_checks(std::slice::from_ref(&record.id))
+        .await
+        .map_err(unavailable)?;
+    Ok(view(state, record, checks.get(&record.id)))
 }
 
 /// List every backfill, or read one with `?id=`.
@@ -99,7 +119,12 @@ pub async fn read_backfills(
     match query.id {
         None => {
             let records = store.list().await.map_err(unavailable)?;
-            let backfills: Vec<Value> = records.iter().map(|r| view(&state, r)).collect();
+            let ids: Vec<BackfillId> = records.iter().map(|r| r.id.clone()).collect();
+            let checks = store.latest_checks(&ids).await.map_err(unavailable)?;
+            let backfills: Vec<Value> = records
+                .iter()
+                .map(|r| view(&state, r, checks.get(&r.id)))
+                .collect();
             Ok(Json(serde_json::json!({ "backfills": backfills })))
         }
         Some(id) => {
@@ -111,122 +136,54 @@ pub async fn read_backfills(
                     "backfill not found",
                 )
             })?;
-            Ok(Json(
-                serde_json::json!({ "backfill": view(&state, &record) }),
-            ))
+            let backfill = view_one(&state, &record).await?;
+            Ok(Json(serde_json::json!({ "backfill": backfill })))
         }
     }
 }
 
-/// The typed outcome of a control, and the HTTP status it maps to.
-struct Outcome<'a> {
-    name: &'static str,
-    record: Option<&'a BackfillRecord>,
-    detail: Option<&'a str>,
-}
-
-impl Outcome<'_> {
-    fn status(&self) -> (StatusCode, Option<&'static str>) {
-        match self.name {
-            "conflict" => (StatusCode::CONFLICT, Some("backfill_conflict")),
-            "missing" => (StatusCode::NOT_FOUND, Some("backfill_not_found")),
-            _ => (StatusCode::OK, None),
-        }
-    }
-}
-
-fn control_outcome(control: &Control) -> Outcome<'_> {
-    match control {
-        Control::Applied(record) => Outcome {
-            name: "applied",
-            record: Some(record),
-            detail: None,
-        },
-        Control::Unchanged(record) => Outcome {
-            name: "unchanged",
-            record: Some(record),
-            detail: None,
-        },
-        Control::Conflict(record) => Outcome {
-            name: "conflict",
-            record: Some(record),
-            detail: None,
-        },
-        Control::Missing => Outcome {
-            name: "missing",
-            record: None,
-            detail: None,
-        },
-        Control::StartFailed {
-            current,
-            diagnostic,
-        } => Outcome {
-            name: "failed",
-            record: Some(current),
-            detail: Some(diagnostic),
-        },
-    }
-}
-
-fn checked_outcome(checked: &Checked) -> Outcome<'_> {
-    match checked {
-        Checked::Success(record) => Outcome {
-            name: "success",
-            record: Some(record),
-            detail: None,
-        },
-        Checked::Failure {
-            current,
-            diagnostic,
-        } => Outcome {
-            name: "failure",
-            record: Some(current),
-            detail: Some(diagnostic),
-        },
-        Checked::CurrentState { current, reason } => Outcome {
-            name: "current_state",
-            record: Some(current),
-            detail: Some(reason),
-        },
-        Checked::Missing => Outcome {
-            name: "missing",
-            record: None,
-            detail: None,
-        },
-    }
-}
-
-fn respond(
+/// Answer a control with its typed outcome and the row it reports.
+async fn respond(
     state: &AppState,
     request: &ControlRequest,
     action: OperatorAction,
-    outcome: Outcome<'_>,
-    replayed: bool,
-) -> axum::response::Response {
+    outcome: Audited<impl Outcome>,
+) -> Result<axum::response::Response, Error> {
     use axum::response::IntoResponse;
-    let (status, code) = outcome.status();
+    let (name, record, detail, replayed) = match &outcome {
+        Audited::Fresh(outcome) => (outcome.name(), outcome.row(), outcome.detail(), false),
+        Audited::Replayed(outcome) => (outcome.name(), outcome.row(), outcome.detail(), true),
+        Audited::RequestReused(current) => ("reused", current.as_ref(), None, false),
+    };
+    let (status, code, error) = match name {
+        "conflict" => (StatusCode::CONFLICT, Some("backfill_conflict"), None),
+        "missing" => (StatusCode::NOT_FOUND, Some("backfill_not_found"), None),
+        "reused" => (
+            StatusCode::CONFLICT,
+            Some("request_id_reused"),
+            Some("request_id belongs to another actor, action or backfill".to_owned()),
+        ),
+        _ => (StatusCode::OK, None, None),
+    };
+    let backfill = match record {
+        Some(record) => Some(view_one(state, record).await?),
+        None => None,
+    };
     let mut body = serde_json::json!({
         "id": request.id,
         "action": action.as_str(),
         "request_id": request.request_id,
-        "outcome": outcome.name,
+        "outcome": name,
         "replayed": replayed,
-        "detail": outcome.detail,
-        "backfill": outcome.record.map(|record| view(state, record)),
+        "detail": detail,
+        "backfill": backfill,
     });
     if let Some(code) = code {
         body["code"] = Value::from(code);
-        body["error"] = Value::from(format!("backfill {}: {}", action.as_str(), outcome.name));
+        let error = error.unwrap_or_else(|| format!("backfill {}: {name}", action.as_str()));
+        body["error"] = Value::from(error);
     }
-    (status, Json(body)).into_response()
-}
-
-fn reused() -> Error {
-    coded_api_error(
-        StatusCode::CONFLICT,
-        "request_id_reused",
-        "request_id already settled a different action or backfill",
-    )
+    Ok((status, Json(body)).into_response())
 }
 
 /// Apply one lifecycle action or run diagnostic validation.
@@ -270,18 +227,7 @@ pub async fn control_backfill(
             }
         }
         .map_err(unavailable)?;
-        let (checked, replayed) = match &checked {
-            Audited::Fresh(checked) => (checked, false),
-            Audited::Replayed(checked) => (checked, true),
-            Audited::RequestReused => return Err(reused()),
-        };
-        return Ok(respond(
-            &state,
-            &request,
-            action,
-            checked_outcome(checked),
-            replayed,
-        ));
+        return respond(&state, &request, action, checked).await;
     }
     let controlled = match action {
         OperatorAction::Start => match definition {
@@ -298,14 +244,5 @@ pub async fn control_backfill(
         OperatorAction::Validate => return Err(invalid()),
     }
     .map_err(unavailable)?;
-    // A refused start conflicts with no row change; say why.
-    let refused = (action == OperatorAction::Start && definition.is_none()).then_some(NOT_IN_BUILD);
-    let (control, replayed) = match &controlled {
-        Audited::Fresh(control) => (control, false),
-        Audited::Replayed(control) => (control, true),
-        Audited::RequestReused => return Err(reused()),
-    };
-    let mut outcome = control_outcome(control);
-    outcome.detail = outcome.detail.or(refused);
-    Ok(respond(&state, &request, action, outcome, replayed))
+    respond(&state, &request, action, controlled).await
 }

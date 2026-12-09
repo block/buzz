@@ -17,7 +17,7 @@
 //!
 //! Completion is terminal, so the gate opens at most once per process.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -184,20 +184,36 @@ impl Backfills {
         if self.known.is_empty() {
             return;
         }
+        // IDs whose validation waits for an operator's, until when.
+        let mut deferred: HashMap<BackfillId, Instant> = HashMap::new();
         while !cancel.is_cancelled() {
             tokio::select! {
                 () = self.start_due() => {}
                 () = cancel.cancelled() => break,
             }
+            let now = Instant::now();
+            deferred.retain(|_, until| *until > now);
+            let claimable: Vec<BackfillId> = self
+                .known
+                .iter()
+                .filter(|id| !deferred.contains_key(*id))
+                .cloned()
+                .collect();
             let mut idle = false;
             match self
                 .store
-                .claim(&self.known, &self.owner, self.catalog.limits.lease)
+                .claim(&claimable, &self.owner, self.catalog.limits.lease)
                 .await
             {
                 Ok(Some(claim)) => {
                     tokio::select! {
-                        clean = self.drive(&claim, &cancel) => idle |= !clean,
+                        driven = self.drive(&claim, &cancel) => match driven {
+                            Driven::Done => {}
+                            Driven::Errored => idle = true,
+                            Driven::Busy => {
+                                deferred.insert(claim.id.clone(), Instant::now() + IDLE_INTERVAL);
+                            }
+                        },
                         () = cancel.cancelled() => {}
                     }
                     if let Err(error) = self.store.release(&claim).await {
@@ -244,17 +260,16 @@ impl Backfills {
     }
 
     /// Run `claim` until it ends, goes stale, uses its slice, or `cancel`
-    /// fires. Returns `false` when a step returned a store error, so the
-    /// worker backs off instead of reclaiming at once.
-    async fn drive(&self, claim: &Claim, cancel: &CancellationToken) -> bool {
+    /// fires.
+    async fn drive(&self, claim: &Claim, cancel: &CancellationToken) -> Driven {
         let Some(definition) = self.catalog.definition(&claim.id) else {
-            return true;
+            return Driven::Done;
         };
         let deadline = Instant::now() + CLAIM_SLICE;
         let mut state = claim.state;
         while state == BackfillState::Running && Instant::now() < deadline {
             if cancel.is_cancelled() {
-                return true;
+                return Driven::Done;
             }
             let outcome = definition
                 .run_batch(&self.store, claim, &self.catalog.limits)
@@ -265,8 +280,8 @@ impl Backfills {
                 Ok(BatchOutcome::ReachedBound { .. } | BatchOutcome::NeedsValidation) => {
                     BackfillState::Validating
                 }
-                Ok(BatchOutcome::Stale | BatchOutcome::Failed(_)) => return true,
-                Err(_) => return false,
+                Ok(BatchOutcome::Stale | BatchOutcome::Failed(_)) => return Driven::Done,
+                Err(_) => return Driven::Errored,
             };
         }
         if state == BackfillState::Validating && !cancel.is_cancelled() {
@@ -274,9 +289,13 @@ impl Backfills {
                 .validate_and_complete(&self.store, claim, &self.catalog.limits)
                 .await;
             record_validation(&claim.id, &outcome);
-            return outcome.is_ok();
+            return match outcome {
+                Ok(ValidationOutcome::Busy) => Driven::Busy,
+                Ok(_) => Driven::Done,
+                Err(_) => Driven::Errored,
+            };
         }
-        true
+        Driven::Done
     }
 
     /// Open the gate once no required backfill is incomplete.
@@ -291,6 +310,18 @@ impl Backfills {
         }
         Ok(())
     }
+}
+
+/// How driving one claim ended.
+#[derive(Debug, PartialEq, Eq)]
+enum Driven {
+    /// The claim ended, went stale or used its slice.
+    Done,
+    /// A step returned a store error: back off instead of reclaiming at once.
+    Errored,
+    /// An operator's validation of this backfill is running: leave it for
+    /// [`IDLE_INTERVAL`] and keep working on the others.
+    Busy,
 }
 
 /// Start `definition` if it is still due. A failed start is already
@@ -340,6 +371,7 @@ fn record_validation(id: &BackfillId, outcome: &Result<ValidationOutcome, buzz_d
             "completed"
         }
         Ok(ValidationOutcome::Stale) => "stale",
+        Ok(ValidationOutcome::Busy) => "busy",
         Ok(ValidationOutcome::Failed(disposition)) => {
             warn!(backfill = %id, ?disposition, "backfill validation failed");
             "failed"

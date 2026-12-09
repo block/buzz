@@ -382,8 +382,9 @@ The API MUST return exactly one of these typed outcomes:
 | `failure` | Validation ran and rejected the state, with a bounded diagnostic. |
 | `current_state` | Validation did not run or has no result yet; the response includes the lifecycle and reason without implying success or failure. |
 
-A `pending` row MUST return `current_state` without running validation. Any
-other row MAY be validated. When the row is `validating` and
+A row that never started, so has no captured bound, MUST return
+`current_state` without running validation. This includes a `pending` row and a
+`blocked` or `failed` row whose start failed. Any other row MAY be validated. When the row is `validating` and
 completion preconditions hold, the request MAY drive the same generation-fenced
 completion transition used by the lifecycle. In every other state, validation
 is diagnostic and MUST NOT change the lifecycle, bound, checkpoint, generation,
@@ -526,12 +527,15 @@ Workers run started work in both modes.
 ### Relay admin API
 
 The relay serves the admin contract on the NIP-98 operator surface, beside the
-other `/operator/*` endpoints. Only keys in the relay's operator list
-(`RELAY_OPERATOR_PUBKEYS`) pass; community roles never do.
+other `/operator/*` endpoints. Only relay operators pass: keys in
+`RELAY_OPERATOR_PUBKEYS` and keys granted Operator in the `relay_operators`
+roster (see `docs/admin/README.md`). Moderators and community roles never do.
 
 - `GET /operator/backfills` lists every row. `?id=<stable ID>` reads one, or
   answers `404 backfill_not_found`. Each row carries its PostgreSQL state,
-  `retry_eligible`, the latest validation, and two fields from the serving
+  `retry_eligible`, `validation` (the worker's completing validation, from
+  the row), `diagnostic_validation` (the latest diagnostic `success` or
+  `failure`, from the audit), and two fields from the serving
   relay's own build and configuration: `in_build` (the build has the
   definition) and `gates_readiness` (the definition is automatic and
   automatic mode is on). Pods in a mixed rollout can disagree on these two.
@@ -539,24 +543,32 @@ other `/operator/*` endpoints. Only keys in the relay's operator list
   `action` is `start`, `pause`, `resume`, `retry`, or `validate` and
   `request_id` is a client-generated UUID. The answer always carries
   `outcome` (`applied`, `unchanged`, `conflict`, `missing`, `failed`,
-  `success`, `failure`, or `current_state`), `replayed`, a bounded `detail`,
-  and the current row. `conflict` answers `409 backfill_conflict` and
-  `missing` answers `404 backfill_not_found`; the rest answer `200`.
+  `success`, `failure`, `current_state`, or `reused`), `replayed`, a bounded
+  `detail`, and the current row. `conflict` answers `409 backfill_conflict`,
+  `reused` answers `409 request_id_reused`, and `missing` answers
+  `404 backfill_not_found`; the rest answer `200`. `start` on a `running`,
+  `validating` or `completed` row is `unchanged`; on a `paused`, `blocked` or
+  `failed` row it is `conflict`, since those need `resume` or `retry`.
   For a row whose definition this build lacks, `start` answers `conflict`
   and `validate` answers `current_state`, each with the reason in `detail`.
 
-The store records each control in `backfill_audit`, in the transaction that
-applies it: actor, stable ID, request ID, action, prior and resulting state,
-generation, and outcome. A `request_id` that already settled replays its
-recorded outcome with `replayed: true`. The same `request_id` for another
-action or ID answers `409 request_id_reused`. A `current_state` validation does
-not settle its request, so a retry runs validation again.
+The store records each attempt in `backfill_audit`, in the transaction that
+settles it: actor, stable ID, request ID, action, prior and resulting state,
+generation, outcome, and detail. A request ID belongs to the actor, action and
+ID that settled it, or else that first used it. Repeating it replays the
+recorded outcome with `replayed: true` and writes nothing. Any other use
+answers `reused`, with the requested row, and is audited as a `reused` row. A
+`current_state` validation does not settle its request, so a retry runs
+validation again.
 
-Validation runs in a read-only transaction under a per-ID advisory lock. A
-busy lock, a `pending` row, an error, or the step timeout answers
-`current_state`. A worker whose validation finds the lock busy retries on a
-later claim. A diagnostic result writes only the row's `validation_*` columns
-and the audit row.
+Validation, diagnostic or the worker's, holds a per-ID advisory lock from
+before the definition's callback until its result commits, and runs the
+callback in a read-only savepoint. A diagnostic validation that finds the lock
+busy, a row that never started, an error, or the step timeout answers
+`current_state`. A worker whose validation finds the lock busy leaves that
+backfill for one idle interval and keeps working on the others. A diagnostic
+result writes only its audit row; the row's `validation_*` columns belong to
+the worker's completing validation.
 
 Requests that fail operator authorization are recorded by the access log, not
 in `backfill_audit`: an unauthenticated caller must not be able to write rows.

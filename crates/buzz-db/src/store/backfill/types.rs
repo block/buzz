@@ -424,6 +424,14 @@ pub enum Control {
     Unchanged(BackfillRecord),
     /// The current state does not allow the action.
     Conflict(BackfillRecord),
+    /// The relay refused the action for `reason`; nothing changed. Reported
+    /// as a conflict.
+    Refused {
+        /// The row as it is.
+        current: BackfillRecord,
+        /// Bounded reason.
+        reason: String,
+    },
     /// No backfill has this ID.
     Missing,
     /// `start` could not capture the bound. The failure is recorded on the
@@ -442,7 +450,7 @@ impl Control {
         match self {
             Self::Applied(_) => "applied",
             Self::Unchanged(_) => "unchanged",
-            Self::Conflict(_) => "conflict",
+            Self::Conflict(_) | Self::Refused { .. } => "conflict",
             Self::Missing => "missing",
             Self::StartFailed { .. } => "failed",
         }
@@ -454,7 +462,7 @@ impl Control {
             Self::Applied(record) | Self::Unchanged(record) | Self::Conflict(record) => {
                 Some(record)
             }
-            Self::StartFailed { current, .. } => Some(current),
+            Self::StartFailed { current, .. } | Self::Refused { current, .. } => Some(current),
             Self::Missing => None,
         }
     }
@@ -501,9 +509,11 @@ pub enum ValidationOutcome {
     Completed,
     /// The attempt failed; the failure is durably recorded.
     Failed(Disposition),
-    /// The claim is no longer current, or an operator's validation of the
-    /// row is running. Nothing committed.
+    /// The claim is no longer current. Nothing committed.
     Stale,
+    /// An operator's diagnostic validation of the row is running. Nothing
+    /// committed and the claim is kept: release it and try again later.
+    Busy,
 }
 
 #[cfg(test)]

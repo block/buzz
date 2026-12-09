@@ -152,7 +152,7 @@ fn authorization(keys: &Keys, method: &Method, url: &Url, body: Option<&[u8]>) -
 
 /// Bounded, signed single call shared by the operator policy commands.
 pub(crate) async fn signed_call(keys: &Keys, url: Url, body: Option<Vec<u8>>) -> Result<Value> {
-    let (status, bytes) = signed_exchange(keys, url, body, "operation_id").await?;
+    let (status, bytes) = signed_exchange(keys, url, body, "operation_id", MAX_BYTES).await?;
     if !status.is_success() {
         // Preserve known machine-readable codes, without echoing arbitrary response bodies.
         let error = serde_json::from_slice::<Value>(&bytes).ok();
@@ -189,13 +189,15 @@ pub(crate) async fn signed_call(keys: &Keys, url: Url, body: Option<Vec<u8>>) ->
     Ok(receipt)
 }
 
-/// Send one bounded, signed request and return its status and body. A
-/// transport failure is `unconfirmed`: retry with the same `correlation`.
+/// Send one signed request and return its status and a body of at most
+/// `limit` bytes. A transport failure is `unconfirmed`: retry with the same
+/// `correlation`.
 pub(crate) async fn signed_exchange(
     keys: &Keys,
     url: Url,
     body: Option<Vec<u8>>,
     correlation: &str,
+    limit: usize,
 ) -> Result<(reqwest::StatusCode, Vec<u8>)> {
     let method = if body.is_some() {
         Method::POST
@@ -221,7 +223,7 @@ pub(crate) async fn signed_exchange(
         format!("unconfirmed: response interrupted; recover the same {correlation}")
     })? {
         ensure!(
-            bytes.len() + chunk.len() <= MAX_BYTES,
+            bytes.len() + chunk.len() <= limit,
             "unconfirmed: response exceeds size limit"
         );
         bytes.extend_from_slice(&chunk);
