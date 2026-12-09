@@ -4625,20 +4625,57 @@ mod external_infra {
         let f = Fixture::new().await;
         let owner = f.owner.public_key().to_hex();
         let repo_url = format!("http://{}/git/{owner}/{}", f.tenant.host(), f.repo);
-        let post = |key: &Keys| {
+        let post = |key: &Keys, body: Vec<u8>| {
             Request::builder()
                 .method("POST")
                 .uri(format!("/git/{owner}/{}/git-receive-pack", f.repo))
                 .header("host", f.tenant.host())
                 .header("authorization", token(key, "GET", &repo_url, None))
                 .header("content-type", "application/x-git-receive-pack-request")
-                .body(Body::from("0000"))
+                .body(Body::from(body))
                 .unwrap()
         };
+        // A real ref update: a new branch `x` and the pack that brings it.
+        let source = f.scratch.path().join("source");
+        git(&source, &["checkout", "-q", "-b", "x", "main"]).await;
+        git(&source, &["commit", "-q", "--allow-empty", "-m", "x"]).await;
+        let tip = git(&source, &["rev-parse", "HEAD"])
+            .await
+            .trim()
+            .to_string();
+        let mut pack = std::process::Command::new("git");
+        pack.current_dir(&source)
+            .args(["pack-objects", "--stdout", "--revs"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped());
+        let mut pack = pack.spawn().unwrap();
+        std::io::Write::write_all(
+            pack.stdin.as_mut().unwrap(),
+            format!("{tip}\n^main\n").as_bytes(),
+        )
+        .unwrap();
+        let pack = pack.wait_with_output().unwrap();
+        assert!(pack.status.success() && pack.stdout.starts_with(b"PACK"));
+        let line = format!("{} {tip} refs/heads/x\0report-status", "0".repeat(40));
+        let mut update = format!("{:04x}{line}0000", line.len() + 4).into_bytes();
+        update.extend_from_slice(&pack.stdout);
+        let refusals = || async {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM audit_log WHERE community_id = $1 AND action = 'git_refused'",
+            )
+            .bind(f.tenant.community().as_uuid())
+            .fetch_one(&f.pool)
+            .await
+            .unwrap()
+        };
         let mut seen = Vec::new();
-        for (who, key) in [("stranger", Keys::generate()), ("owner", f.owner.clone())] {
+        for (who, key, body) in [
+            ("stranger", Keys::generate(), b"0000".to_vec()),
+            ("stranger updating a ref", Keys::generate(), update),
+            ("owner", f.owner.clone(), b"0000".to_vec()),
+        ] {
             let response = super::super::super::transport::git_router(f.state.clone())
-                .oneshot(post(&key))
+                .oneshot(post(&key, body))
                 .await
                 .unwrap();
             seen.push((who, response.status()));
@@ -4647,10 +4684,19 @@ mod external_infra {
             seen,
             vec![
                 ("stranger", StatusCode::NOT_FOUND),
+                ("stranger updating a ref", StatusCode::NOT_FOUND),
                 ("owner", StatusCode::OK)
             ],
-            "(caller, receive-pack status) for a request with no commands"
+            "(caller, receive-pack status)"
         );
+        // Refused at the door, the update never reaches the hook's receipt.
+        assert_eq!(refusals().await, 0, "no refusal receipt");
+        assert!(!f
+            .snapshot()
+            .await
+            .manifest
+            .refs
+            .contains_key("refs/heads/x"));
     }
 
     /// As above, through receive-pack itself: `git push` of a branch whose
