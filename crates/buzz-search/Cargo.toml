@@ -7,6 +7,13 @@ license.workspace = true
 repository.workspace = true
 description = "Community-scoped message search for Buzz: Postgres full-text search and OpenSearch"
 
+[features]
+# Adds a second mapping version only tests can select
+# (`opensearch::TEST_MAPPING_VERSION`), so the integration tests can run a
+# generation of one version beside a generation of another. Turn it on only
+# from `[dev-dependencies]`: production builds support one version.
+test-support = []
+
 [dependencies]
 buzz-core   = { workspace = true }
 buzz-db     = { workspace = true }
@@ -25,6 +32,7 @@ chrono      = { workspace = true }
 rand        = { workspace = true }
 
 [dev-dependencies]
+buzz-search = { path = ".", features = ["test-support"] }
 buzz-db = { workspace = true, features = ["test-support"] }
 # Tests seed and inspect rows directly. Production code reaches the database
 # only through buzz-db.
