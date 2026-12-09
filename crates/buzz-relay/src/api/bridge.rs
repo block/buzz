@@ -4,6 +4,10 @@
 //! authenticated via NIP-98 signed events.
 
 mod effective_edit;
+mod git_effective;
+mod git_grants;
+mod git_receipts;
+mod governance;
 mod membership_snapshot;
 mod read_state_snapshot;
 pub(crate) mod search_slots;
@@ -110,6 +114,8 @@ pub(crate) struct ProvenCaller {
     pub(crate) signed_at: Option<u64>,
     /// The owner named by a verified agent token (Enforce only).
     pub(crate) token_owner: Option<nostr::PublicKey>,
+    /// The class the verified assertion states (Enforce only).
+    pub(crate) issuer: Option<buzz_auth::ActorClass>,
     /// Verified NIP-FI assertion + admission timestamps moved from admission so
     /// `DeferredNipFi` is built lazily only for `kind:30360`.
     deferred_nip_fi_inputs: Option<crate::nip_fi_http::DeferredNipFiInputs>,
@@ -128,12 +134,16 @@ impl ProvenCaller {
     ) -> Self {
         slot.in_community(tenant.community());
         let (pubkey, token_owner) = (*admission.proven_pubkey(), admission.token_owner());
+        let issuer = admission
+            .assertion()
+            .map(buzz_auth::VerifiedAssertion::actor_class);
         let ((event_id_bytes, signed_at), deferred_nip_fi_inputs) = admission.into_deferred_parts();
         Self {
             pubkey,
             event_id_bytes,
             signed_at,
             token_owner,
+            issuer,
             deferred_nip_fi_inputs,
             slot: slot.clone(),
             admitted_agent: None,
@@ -1549,7 +1559,7 @@ async fn submit_event_authed(
     }
     let is_typing = kind_u32 == buzz_core::kind::KIND_TYPING_INDICATOR;
 
-    // Enforce relay membership (with NIP-OA fallback via x-auth-tag header).
+    // Enforce relay membership (with plain NIP-OA fallback via x-auth-tag header).
     let auth_tag = super::relay_members::extract_auth_tag_header(headers);
     let membership = super::relay_members::enforce_relay_membership(
         state,
@@ -1570,6 +1580,7 @@ async fn submit_event_authed(
         pubkey,
         scopes: buzz_auth::Scope::all_known(), // Pure Nostr: full scopes, channel access via membership
         auth_method: crate::handlers::ingest::HttpAuthMethod::Nip98,
+        issuer: caller.issuer,
     };
 
     // Typing indicators and observer frames are ephemeral: fanned out, never
@@ -1865,6 +1876,22 @@ async fn query_member_events(
     // depth_limit, feed_types) that nostr::Filter silently drops.
     let raw_filters: Vec<Value> = serde_json::from_slice(body)
         .map_err(|e| api_error(StatusCode::BAD_REQUEST, &format!("invalid filters: {e}")))?;
+    if git_effective::requested(&raw_filters) {
+        caller.read_artifact(&raw_filters);
+        return git_effective::query(state, tenant, &pubkey, &raw_filters).await;
+    }
+    if git_grants::requested(&raw_filters) {
+        caller.read_artifact(&raw_filters);
+        return git_grants::query(state, tenant, &pubkey, &raw_filters).await;
+    }
+    if git_receipts::requested(&raw_filters) {
+        caller.read_artifact(&raw_filters);
+        return git_receipts::query(state, tenant, &pubkey, &raw_filters).await;
+    }
+    if governance::requested(&raw_filters) {
+        caller.read_artifact(&raw_filters);
+        return governance::query(state, tenant, &pubkey, &raw_filters).await;
+    }
     if membership_snapshot::requested(&raw_filters) {
         caller.read_artifact(&raw_filters);
         return membership_snapshot::query(
@@ -2001,6 +2028,7 @@ async fn query_member_events(
                 "mixed search and non-search filters not supported",
             ));
         }
+        let search_pubkey = pubkey.to_bytes();
         let search = handle_bridge_search(
             state,
             &raw_filters,
@@ -2009,7 +2037,7 @@ async fn query_member_events(
             &named_only,
             tenant,
             &authed_pubkey_hex,
-            &pubkey_bytes,
+            &search_pubkey,
         );
         return state
             .search_slots
@@ -2316,7 +2344,8 @@ async fn query_member_events(
 
         let mut query = crate::handlers::req::build_event_query_from_filter(
             filter,
-            &pubkey_bytes,
+            &pubkey.to_bytes(),
+            None,
             state,
             tenant.community(),
         )
@@ -2712,7 +2741,8 @@ async fn count_member_events(
             // Channel is accessible — count with pushability check.
             let mut query = crate::handlers::req::build_event_query_from_filter(
                 filter,
-                &pubkey_bytes,
+                &pubkey.to_bytes(),
+                None,
                 state,
                 tenant.community(),
             )
@@ -2783,7 +2813,8 @@ async fn count_member_events(
             // only events in accessible channels (+ global events).
             let mut query = crate::handlers::req::build_event_query_from_filter(
                 filter,
-                &pubkey_bytes,
+                &pubkey.to_bytes(),
+                None,
                 state,
                 tenant.community(),
             )
@@ -2903,7 +2934,7 @@ async fn handle_bridge_search(
     named_only: &crate::handlers::system_channels::NamedOnlyChannels,
     tenant: &buzz_core::tenant::TenantContext,
     reader_pubkey_hex: &str,
-    pubkey_bytes: &[u8],
+    pubkey_bytes: &[u8; 32],
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let mut events: Vec<Value> = Vec::new();
     let mut seen_ids: std::collections::HashSet<[u8; 32]> = std::collections::HashSet::new();
@@ -2971,6 +3002,8 @@ async fn handle_bridge_search(
         let since = filter.since.map(|s| s.as_secs() as i64);
         let until = filter.until.map(|u| u.as_secs() as i64);
 
+        let git_reader =
+            crate::handlers::req::git_metadata_reader(kinds.as_deref(), pubkey_bytes, None);
         let search_query = buzz_search::SearchQuery {
             community: tenant.community(),
             q: search_text,
@@ -2993,7 +3026,7 @@ async fn handle_bridge_search(
 
         let search_result = state
             .search
-            .search(&search_query)
+            .search_with_git_reader(&search_query, git_reader.clone())
             .await
             .map_err(|e| search_read_error("search error", &e))?;
 
@@ -3010,11 +3043,14 @@ async fn handle_bridge_search(
         }
 
         let stored_events = state
-            .db
-            .get_events_by_ids_at_routed(
+            .search
+            .hydrate_hits(
+                &state.db,
                 Scope::Community(tenant.community()),
                 "bridge_search_hydrate",
                 &hit_keys,
+                git_reader,
+                &search_result,
             )
             .await
             .map_err(|e| db_read_error("search fetch error", &e))?;
@@ -3690,6 +3726,7 @@ pub(crate) mod postgres_tests {
                 event_id_bytes: fresh_nip98_event_id_bytes(),
                 signed_at: None,
                 token_owner: None,
+                issuer: None,
                 deferred_nip_fi_inputs: None,
                 slot: AccessSlot::default(),
                 admitted_agent: None,
@@ -11973,6 +12010,7 @@ pub(crate) mod postgres_tests {
                         event_id_bytes: fresh_nip98_event_id_bytes(),
                         signed_at: Some(nostr::Timestamp::now().as_secs()),
                         token_owner: None,
+                        issuer: None,
                         deferred_nip_fi_inputs: None,
                         slot: AccessSlot::default(),
                         admitted_agent: None,
@@ -12158,6 +12196,7 @@ pub(crate) mod postgres_tests {
                     event_id_bytes: fresh_nip98_event_id_bytes(),
                     signed_at: Some(nostr::Timestamp::now().as_secs()),
                     token_owner: None,
+                    issuer: None,
                     deferred_nip_fi_inputs: None,
                     slot: AccessSlot::default(),
                     admitted_agent: None,
@@ -12278,7 +12317,8 @@ pub(crate) mod postgres_tests {
         let filter: nostr::Filter = serde_json::from_value(raw[0].clone()).expect("filter");
         let mut query = crate::handlers::req::build_event_query_from_filter(
             &filter,
-            &[],
+            &[0; 32],
+            None,
             &state,
             tenant.community(),
         )
@@ -12311,6 +12351,7 @@ pub(crate) mod postgres_tests {
                         event_id_bytes: fresh_nip98_event_id_bytes(),
                         signed_at: None,
                         token_owner: None,
+                        issuer: None,
                         slot: AccessSlot::default(),
                         deferred_nip_fi_inputs: None,
                         admitted_agent: None,

@@ -8,7 +8,7 @@ Keep the relay online throughout. Configure the identity adapter base URL when u
 
 ## What changed in submit and run
 
-Previously the operator submitted a read-only request, then submitted the same user again for deletion. Each submission discovered its own inventory. Now **submit the user once**. Save the original ID as `DELETE_ID`. Each read-only run from that ID creates a preview with its own ID, stage history and row report. The preview uses the original's saved community inventory and digest.
+Each submission creates a new request ID and discovers the user’s current communities. Submit once for each inventory you intend to review. Save the original ID as `DELETE_ID`. Each read-only run from that ID creates a preview with its own ID, stage history and row report. The preview uses the original's saved community inventory and digest.
 
 | Operator action | Which ID to use | What you can inspect afterward |
 | --- | --- | --- |
@@ -82,7 +82,7 @@ start_preview() {
 start_preview || echo "Submission failed. Inspect the error before continuing."
 ```
 
-Repeating an identical submission returns the saved original. A different requester or reason for that target yields a conflict with the existing ID. Inspect that ID before proceeding. For another preview of the saved inventory, run from the original with a fresh report path.
+To capture a fresh inventory, submit again and save the new ID. Each request needs its own approval. Only one deletion can execute for the same key at a time, including while it waits to retry. Resume interrupted work with its saved ID. For another preview of the saved inventory, run from the original with a fresh report path.
 
 **Find the preview ID while it runs.** In a second shell with access to the same file, read its first line with `head -n 1 "$ROW_DIR/preview.ndjson" | jq -er .request_id`. For a pod, restore the recorded context, namespace and pod variables and use `kubectl --context "$CTX" -n "$NS" exec "$POD" -c relay -- head -n 1 "$ROW_DIR/preview.ndjson" | jq -er .request_id`. The worker writes the header before its first stage.
 
