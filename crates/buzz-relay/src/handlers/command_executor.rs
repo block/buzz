@@ -654,7 +654,7 @@ async fn handle_dm_open(
         Vec::new()
     } else {
         let named_agents: Vec<Vec<u8>> = agents.into_keys().collect();
-        grow_with_agents(tenant, state, channel.id, &self_bytes, &named_agents).await?
+        grow_with_agents(tenant, state, channel.id, &self_bytes, &named_agents, false).await?
     };
 
     // Finalize the idempotency record after the separate mutation succeeds.
@@ -707,6 +707,7 @@ async fn grow_with_agents(
     channel_id: Uuid,
     actor: &[u8],
     agents: &[Vec<u8>],
+    members_only: bool,
 ) -> Result<Vec<Vec<u8>>, IngestError> {
     let refs: Vec<&[u8]> = agents.iter().map(Vec::as_slice).collect();
     let policy = agent_add_policy(actor);
@@ -718,6 +719,7 @@ async fn grow_with_agents(
             &refs,
             &policy,
             DmGrowMode::Include,
+            members_only,
         )
         .await
         .map_err(dm_write_error)?
@@ -771,6 +773,9 @@ async fn handle_dm_add_member(
     }
     let history = history_tag(event, true)?;
     let include_history = history != History::Untagged;
+    let members_only = crate::members_only::for_tenant(state, tenant)
+        .await
+        .map_err(IngestError::Internal)?;
 
     // 2. Validate caller is member of existing DM
     let is_member = state
@@ -862,6 +867,7 @@ async fn handle_dm_add_member(
                         History::Agents => DmGrowMode::AgentsOnly,
                         _ => DmGrowMode::Include,
                     },
+                    members_only,
                 )
                 .await
                 .map_err(dm_write_error)?,
@@ -885,7 +891,8 @@ async fn handle_dm_add_member(
                 .await?
                 .into_keys()
                 .collect();
-            let added = grow_with_agents(tenant, state, other, &self_bytes, &agents).await?;
+            let added =
+                grow_with_agents(tenant, state, other, &self_bytes, &agents, members_only).await?;
             (other, false, added, true, Vec::new())
         }
         // Start a new DM of its people and the additions (no history); this
@@ -904,6 +911,7 @@ async fn handle_dm_add_member(
                     &addition_refs,
                     include_history,
                     &policy,
+                    members_only,
                 )
                 .await
                 .map_err(dm_write_error)?;
@@ -914,7 +922,15 @@ async fn handle_dm_add_member(
                     .await?
                     .into_keys()
                     .collect();
-                grow_with_agents(tenant, state, channel.id, &self_bytes, &agents).await?
+                grow_with_agents(
+                    tenant,
+                    state,
+                    channel.id,
+                    &self_bytes,
+                    &agents,
+                    members_only,
+                )
+                .await?
             };
             (channel.id, created, added, !created, participants)
         }

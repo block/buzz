@@ -2287,6 +2287,21 @@ async fn query_member_events(
     // work is issued (validation errors are deterministic client mistakes, so
     // surfacing them ahead of transient DB errors is strictly more predictable).
     let mut catchall_queries: Vec<(usize, buzz_db::EventQuery, ReadRoute)> = Vec::new();
+    let members_only = if filters
+        .iter()
+        .any(crate::handlers::req::is_people_directory)
+    {
+        crate::members_only::for_tenant(state, tenant)
+            .await
+            .map_err(|_| {
+                api_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "membership policy unavailable",
+                )
+            })?
+    } else {
+        false
+    };
     for (idx, (raw, filter)) in raw_filters.iter().zip(filters.iter()).enumerate() {
         if handled.contains(&idx) {
             continue;
@@ -2321,6 +2336,8 @@ async fn query_member_events(
             tenant.community(),
         )
         .await;
+        query.relay_member_authors_only =
+            members_only && crate::handlers::req::is_people_directory(filter);
         crate::handlers::req::apply_channel_scope_to_query(
             &mut query,
             filter,
@@ -2907,6 +2924,18 @@ async fn handle_bridge_search(
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let mut events: Vec<Value> = Vec::new();
     let mut seen_ids: std::collections::HashSet<[u8; 32]> = std::collections::HashSet::new();
+    let members_only = if filters.iter().any(crate::handlers::req::is_profile_filter) {
+        crate::members_only::for_tenant(state, tenant)
+            .await
+            .map_err(|_| {
+                api_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "membership policy unavailable",
+                )
+            })?
+    } else {
+        false
+    };
 
     for (raw, filter) in raw_filters.iter().zip(filters) {
         let search_mode = extract_search_mode(raw);
@@ -2991,11 +3020,15 @@ async fn handle_bridge_search(
                 }),
         };
 
-        let search_result = state
-            .search
-            .search(&search_query)
-            .await
-            .map_err(|e| search_read_error("search error", &e))?;
+        let result = if members_only && crate::handlers::req::is_profile_filter(filter) {
+            state
+                .search
+                .search_relay_member_profiles(&search_query)
+                .await
+        } else {
+            state.search.search(&search_query).await
+        };
+        let search_result = result.map_err(|e| search_read_error("search error", &e))?;
 
         // Fetch full events by exact hit keys. Hit ids are already raw 32-byte
         // arrays from the FTS layer — no hex decode.
@@ -7909,6 +7942,104 @@ pub(crate) mod postgres_tests {
             events[0].verify().is_ok(),
             "returned event keeps its signature"
         );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn people_discovery_excludes_departed_members_but_author_lookup_keeps_profiles() {
+        let mut state = (*nip_fi_enforce_test_state_with_verifier()
+            .await
+            .expect("test state"))
+        .clone();
+        Arc::make_mut(&mut state.config).require_relay_membership = true;
+        let state = Arc::new(state);
+        let host = format!("profile-departure-{}.local", uuid::Uuid::new_v4().simple());
+        let community = state
+            .db
+            .ensure_configured_community(Scope::Fleet, &host)
+            .await
+            .unwrap()
+            .id;
+        let (reader, departed, current) = (Keys::generate(), Keys::generate(), Keys::generate());
+        for keys in [&reader, &departed, &current] {
+            let write = state
+                .db
+                .add_relay_member(
+                    Scope::Home(community),
+                    &keys.public_key().to_hex(),
+                    "member",
+                    None,
+                    &state.relay_keypair,
+                )
+                .await
+                .unwrap();
+            assert!(write.outcome);
+        }
+        let now = nostr::Timestamp::now().as_secs();
+        for (keys, timestamp) in [(&current, now - 1), (&departed, now)] {
+            let profile =
+                nostr::EventBuilder::new(nostr::Kind::Metadata, r#"{"name":"Wes Anderson"}"#)
+                    .custom_created_at(nostr::Timestamp::from(timestamp))
+                    .sign_with_keys(keys)
+                    .unwrap();
+            state
+                .db
+                .replace_addressable_event(Scope::Home(community), &profile)
+                .await
+                .unwrap();
+        }
+        let removal = state
+            .db
+            .remove_relay_member(
+                Scope::Home(community),
+                &departed.public_key().to_hex(),
+                &state.relay_keypair,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            removal.outcome,
+            buzz_db::relay_members::RemoveResult::Removed
+        );
+        for (path, body, expected) in [
+            (
+                crate::api::profiles::SEARCH_PATH,
+                serde_json::json!({"query":"we", "limit":1}),
+                &current,
+            ),
+            (
+                "/query",
+                serde_json::json!([{"kinds":[0], "search":"we", "search_mode":"prefix", "limit":1}]),
+                &current,
+            ),
+            (
+                "/query",
+                serde_json::json!([{"kinds":[0], "page":1, "limit":1}]),
+                &current,
+            ),
+            (
+                "/query",
+                serde_json::json!([{"kinds":[0], "authors":[departed.public_key().to_hex()]}]),
+                &departed,
+            ),
+        ] {
+            let body = serde_json::to_vec(&body).unwrap();
+            let url = format!("https://{host}{path}");
+            let headers = same_key_nip98_and_assertion_headers(&reader, &url, "POST", &body);
+            let (status, _, response) =
+                oneshot_request_full(Arc::clone(&state), "POST", path, &host, headers, &body).await;
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "{}",
+                String::from_utf8_lossy(&response)
+            );
+            let events: Vec<nostr::Event> = serde_json::from_slice(&response).unwrap();
+            assert_eq!(
+                events.iter().map(|event| event.pubkey).collect::<Vec<_>>(),
+                vec![expected.public_key()]
+            );
+        }
     }
 
     // ── Profile name search — verified names, end to end ───────────────────

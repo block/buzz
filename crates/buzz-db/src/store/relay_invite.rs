@@ -321,6 +321,20 @@ pub(crate) async fn lock_admission(
     Ok(())
 }
 
+pub(crate) async fn lock_admission_shared(
+    conn: &mut sqlx::PgConnection,
+    community: CommunityId,
+) -> Result<()> {
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock_shared(\
+         hashtextextended('invite-admission:' || $1::text, 0))",
+    )
+    .bind(community.as_uuid())
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
 /// Record that `pubkey` accepted `policy_version`, on the claim's transaction.
 ///
 /// The member row is locked `FOR KEY SHARE` first (`NotFound` when it is gone),

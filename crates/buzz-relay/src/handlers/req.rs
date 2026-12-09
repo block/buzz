@@ -575,6 +575,17 @@ pub async fn handle_admitted_req(
         let mut total_sent: usize = 0;
 
         // Phase 1 — pure query construction, in filter order.
+        let members_only = if filters.iter().any(is_people_directory) {
+            match crate::members_only::for_tenant(&state, &conn.tenant).await {
+                Ok(value) => value,
+                Err(_) => {
+                    access.error("membership_policy_unavailable");
+                    return Some("error: membership policy unavailable");
+                }
+            }
+        } else {
+            false
+        };
         let filter_queries: Vec<(usize, Option<uuid::Uuid>, EventQuery)> = filters
             .iter()
             .enumerate()
@@ -603,6 +614,7 @@ pub async fn handle_admitted_req(
                     conn.tenant.community(),
                     &state.relay_keypair.public_key(),
                 );
+                params.relay_member_authors_only = members_only && is_people_directory(filter);
                 params.before_id = before_ids.get(idx).cloned().flatten();
                 apply_channel_scope_to_query(
                     &mut params,
@@ -970,6 +982,25 @@ async fn handle_search_req(
 
     let mut seen_ids: HashSet<nostr::EventId> = HashSet::new();
 
+    let members_only = if filters.iter().any(is_profile_filter) {
+        match crate::members_only::for_tenant(state, tenant).await {
+            Ok(value) => value,
+            Err(_) => {
+                super::close::close_if_owner(
+                    sub_id,
+                    owner,
+                    Some("error: membership policy unavailable"),
+                    conn,
+                    state,
+                )
+                .await;
+                access.error("membership_policy_unavailable");
+                return;
+            }
+        }
+    } else {
+        false
+    };
     for filter in filters {
         let search_text = match &filter.search {
             Some(s) if !s.is_empty() => s.clone(),
@@ -1057,7 +1088,15 @@ async fn handle_search_req(
                 from: None,
             };
 
-            let search_result = match state.search.search(&search_query).await {
+            let result = if members_only && is_profile_filter(filter) {
+                state
+                    .search
+                    .search_relay_member_profiles(&search_query)
+                    .await
+            } else {
+                state.search.search(&search_query).await
+            };
+            let search_result = match result {
                 Ok(r) => r,
                 Err(e) => {
                     // CLOSED, not EOSE: an empty EOSE would read as "no
@@ -1248,6 +1287,17 @@ pub async fn build_event_query_from_filter(
         community,
         &state.relay_keypair.public_key(),
     )
+}
+
+pub(crate) fn is_profile_filter(filter: &Filter) -> bool {
+    filter
+        .kinds
+        .as_ref()
+        .is_some_and(|kinds| kinds.len() == 1 && kinds.contains(&nostr::Kind::Metadata))
+}
+
+pub(crate) fn is_people_directory(filter: &Filter) -> bool {
+    is_profile_filter(filter) && filter.authors.is_none() && filter.ids.is_none()
 }
 
 /// Maximum SQL candidate rows a non-pushable COUNT filter may inspect before

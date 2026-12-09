@@ -43,6 +43,7 @@ use buzz_db::{
     Db, DbConfig, Scope, SessionIdentity,
 };
 use buzz_media::{BucketSnapshot, MediaConfig, MediaStorage, S3AddressingStyle, SweepError};
+use buzz_pubsub::cache_invalidation::CacheInvalidation;
 use buzz_pubsub::{EventTopic, PubSubManager};
 use clap::{Parser, Subcommand};
 use nostr::{EventBuilder, Keys, Kind, Tag};
@@ -554,7 +555,7 @@ async fn cmd_remove_member(pubkey_arg: String, role_filter: Option<String>) -> R
     let (db, pubsub, relay_keypair) = connect_member_services().await?;
 
     let tenant = resolve_admin_tenant(&db).await?;
-    use buzz_db::relay_members::RemoveResult;
+    use buzz_db::relay_members::{MembershipRemoval, RemoveResult};
     let result = if let Some(ref role) = role_filter {
         db.remove_relay_member_if_role(
             Scope::Home(tenant.community()),
@@ -568,28 +569,61 @@ async fn cmd_remove_member(pubkey_arg: String, role_filter: Option<String>) -> R
             .await
     };
 
-    match result.map(|write| (write.outcome, write.snapshot)) {
-        Ok((RemoveResult::Removed, snapshot)) => {
+    match result {
+        Ok(
+            write @ MembershipRemoval {
+                outcome: RemoveResult::Removed,
+                ..
+            },
+        ) => {
             println!("removed {pubkey_hex}");
-            fan_out_membership_list(&pubsub, &tenant, snapshot).await;
+            for (channel_id, pubkey) in write.removed_memberships {
+                let invalidation = CacheInvalidation::Membership { channel_id, pubkey };
+                if let Err(e) = pubsub
+                    .publish_cache_invalidation(&tenant, &invalidation)
+                    .await
+                {
+                    warn!("Redis publish of membership invalidation failed: {e}");
+                }
+            }
+            for snapshot in write.channel_snapshots {
+                if let Some(channel_id) = snapshot.channel_id {
+                    if let Err(e) = pubsub
+                        .publish_event(&tenant, EventTopic::Channel(channel_id), &snapshot.event)
+                        .await
+                    {
+                        warn!("Redis publish of channel {channel_id} snapshot failed: {e}");
+                    }
+                }
+            }
+            fan_out_membership_list(&pubsub, &tenant, write.snapshot).await;
             let published = publish_member_disconnects(&db, &pubsub, &tenant, &pubkey_hex).await;
             Ok(removed_exit_code(published))
         }
-        Ok((RemoveResult::NotFound, _)) => {
+        Ok(MembershipRemoval {
+            outcome: RemoveResult::NotFound,
+            ..
+        }) => {
             // Rerunning after a removal whose disconnect was not confirmed
             // lands here, so the disconnect is retried before reporting.
             publish_member_disconnects(&db, &pubsub, &tenant, &pubkey_hex).await;
             eprintln!("error: member not found: {pubkey_hex}");
             Ok(2)
         }
-        Ok((RemoveResult::IsOwner, _)) => {
+        Ok(MembershipRemoval {
+            outcome: RemoveResult::IsOwner,
+            ..
+        }) => {
             eprintln!(
                 "error: cannot remove relay owner: {pubkey_hex}\n\
                  To change the owner, update RELAY_OWNER_PUBKEY and restart."
             );
             Ok(3)
         }
-        Ok((RemoveResult::RoleMismatch, _)) => {
+        Ok(MembershipRemoval {
+            outcome: RemoveResult::RoleMismatch,
+            ..
+        }) => {
             let role_str = role_filter.as_deref().unwrap_or("(unknown)");
             eprintln!("error: role mismatch — {pubkey_hex} is not currently '{role_str}'");
             Ok(4)
