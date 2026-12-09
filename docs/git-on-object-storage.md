@@ -1145,12 +1145,13 @@ serving leases to drain, then freezes the inventory.
 | `unseededEnableOnly` | the enable leaves a row with no manifest to its first load | violates `noStrand` |
 | `seedGovernedOnly` | a governed load seeds an empty row from any cache | violates `noLateServe` |
 | `unleasedAdvanceOnly` | the load's advance of a cache at the bound writes with no lease | violates `noWriteAfterFreeze` |
+| `boundAndSeedRulesOff` | the bound and the seed rules all off, with `HOPS` = 2 | violates `noStrand` and `noLateServe` |
 | `fixedNearBound` | nothing, with `HOPS` = 2 | satisfies `safety` |
 | `current` | cache recovery and door write fencing disabled | violates `safety` |
 
 ```
 quint run docs/spec/GitCache.qnt --main fixed --invariant safety \
-  --max-steps 16 --max-samples 1000000 --seed 0x1
+  --max-samples 1000000 --seed 0x1
 ```
 
 Each fault module violates the invariant named in the table; `adoptForkOnly`

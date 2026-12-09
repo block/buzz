@@ -24,9 +24,15 @@
 // `fixed` is that code; `current` is the code before it.
 //
 //   quint run docs/spec/GitCache.qnt --main fixed --invariant safety \
-//     --max-steps 16 --max-samples 200000 --seed 0x1
+//     --max-samples 200000 --seed 0x1
 //
-// The same command with any other module reports a counterexample.
+// The same command with any other module reports a counterexample, except
+// `fixedNearBound` and `sweepStaleOnly`, which satisfy it. Keep the default
+// step depth: shorter runs miss `pastBoundOnly`. Random simulation does not
+// reach a seed or absent cache at the bound, which needs three lost cache
+// writes and then a late seed write; the relay tests
+// `a_late_seed_cache_write_cannot_strand_the_repository` and
+// `a_late_create_only_cache_write_cannot_strand_the_repository` cover it.
 module gitcache {
   // Doors write nothing; before, a door repaired a trailing cache itself,
   // with no serving lease.
@@ -560,9 +566,11 @@ module sweepStaleOnly {
     HOPS = 32, FIX_BOUND = true, FIX_SEED_BOUND = true, FIX_SWEEP_SEEDS = true, FIX_SEED_GOVERNED = true, GUARD_ADVANCE_LEASE = true).*
 }
 
-// A cache more than HOPS behind strands writes. A row without a manifest
-// can be seeded by a legacy push made after governance.
-module r9 {
+// The bound and the seed rules all off, with HOPS = 2: a cache more than
+// HOPS behind strands writes, violating noStrand, and a row without a
+// manifest can be seeded by a legacy push made after governance, violating
+// noLateServe.
+module boundAndSeedRulesOff {
   import gitcache(FIX_NO_DOOR_WRITE = true, FIX_TRAILS = true, FIX_SEED_TRAILS = true,
     FIX_EXACT_SEED = true, FIX_ADOPT_CHAIN = true, GUARD_UNGOVERNED = true, GUARD_DESCENDS = true,
     GUARD_SWEEP = true, GUARD_SWEEP_ERRORS = true, GUARD_SWEEP_FRESH = true,
@@ -586,9 +594,8 @@ module pastBoundOnly {
     HOPS = 2, FIX_BOUND = false, FIX_SEED_BOUND = false, FIX_SWEEP_SEEDS = true, FIX_SEED_GOVERNED = true, GUARD_ADVANCE_LEASE = true).*
 }
 
-// The enable leaves a row with no manifest alone: a legacy push after
-// governance is served and then seeded into the row.
-// Violates noLateServe.
+// The enable leaves a row with no manifest alone: once governed, the first
+// load refuses the legacy push the cache holds. Violates noStrand.
 module unseededEnableOnly {
   import gitcache(FIX_NO_DOOR_WRITE = true, FIX_TRAILS = true, FIX_SEED_TRAILS = true,
     FIX_EXACT_SEED = true, FIX_ADOPT_CHAIN = true, GUARD_UNGOVERNED = true, GUARD_DESCENDS = true,

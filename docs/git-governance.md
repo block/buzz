@@ -23,6 +23,12 @@ writers before serving writes from the upgraded relay. See the
 [cutover and rollback constraints](git-on-object-storage.md#axioms) and the
 [deletion executor rollout order](git-grants-rollback.md).
 
+Installing the first floor adopts every ungoverned repository's pending
+legacy pushes before the command commits, so in a community with many
+repositories `buzz gov floor set` can outlast the CLI's 30 s request
+timeout. Raise `BUZZ_TIMEOUT_SECS` for that command, and if it still times
+out, check with `buzz gov floor get` before publishing again.
+
 ### Repository inventory
 
 - **No usable channel binding.** The announcement has no valid first
@@ -316,17 +322,25 @@ one pointer, the row, and `GitPushPath.qnt` starts from a stamped manifest.
 written at announcement and the rule that only that exact seed trails,
 lost cache writes, the push's load and the read, legacy pushes and their
 adoption, and deletion's freeze. Its bounds
-are two pushers, two legacy pushes and eight manifests, so every chain it
-builds is shorter than `CHAIN_HOPS`: it shows that chains within the bound
-are followed, not that a longer one is refused. Turning governance on adopts a
-pending legacy chain first, and refuses if that check fails. Its one
+are two pushers, two legacy pushes and eight manifests. No chain within them
+reaches `CHAIN_HOPS`, so `fixedNearBound` and the bound's fault modules set
+the bound to 2: a write that finds the cache at the bound advances it, and
+`pastBoundOnly` shows that without the advance, lost cache writes strand the
+repository. Random simulation does not reach a seed or absent cache at the
+bound, which needs three lost cache writes and a late seed write in a row;
+`a_late_seed_cache_write_cannot_strand_the_repository` and
+`a_late_create_only_cache_write_cannot_strand_the_repository` cover it.
+Turning governance on adopts a pending legacy chain first, and refuses if
+that check fails. Its one
 assumption is that no legacy relay pushes while governance is being turned
 on; a push in that window gets 409 until an operator reconciles it.
 
 In `GitPushPath.qnt`, a COMMIT that returns an error has an unknown outcome,
 not a failure: it may have committed with its acknowledgement lost. The
-relay answers 503 "outcome unknown: the change may have landed; fetch to
-check" for that error alone (`land.rs`, `outcome_unknown`). A lost
+relay answers 503 for that error alone (`land.rs`, `outcome_unknown`):
+"outcome unknown: the change may have landed; fetch to check" when the
+transaction would have landed the change, and "the change did not land; its
+receipt may have been recorded" when it would have refused it. A lost
 acknowledgement can't be produced in a test, so a unit test pins the source
 instead.
 
