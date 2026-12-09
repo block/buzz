@@ -410,9 +410,8 @@ fn assemble(
             authors: principals.iter().map(|p| ids.key(p)).collect(),
             // Not resolved yet: no signer is credited, and a
             // signed-commits requirement would deny.
-            complete: true,
+            signatures: gate::Signatures::SomeUnsigned,
             signers: Vec::new(),
-            signed: false,
             // Not resolved yet: a codeowners requirement denies instead.
             owners: Vec::new(),
         })

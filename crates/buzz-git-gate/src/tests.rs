@@ -55,9 +55,8 @@ fn ff() -> Cmd {
         fast_forward: true,
         brings: true,
         authors: vec![],
-        complete: true,
+        signatures: Signatures::SomeUnsigned,
         signers: vec![],
-        signed: false,
         owners: vec![],
     }
 }
@@ -354,11 +353,10 @@ fn a_signer_is_an_author_whoever_pushes() {
 fn signed_commits_needs_every_brought_commit_verified() {
     let mut i = push(person(2, Role::Member), vec![rule(Req::SignedCommits)]);
     assert!(!decide(&i), "unsigned, or unknown, denies");
-    i.cmds[0].signed = true;
+    i.cmds[0].signatures = Signatures::AllSigned;
     assert!(decide(&i));
     // Without the rule, signing changes nothing.
-    let mut i = push(person(2, Role::Member), vec![]);
-    i.cmds[0].signed = false;
+    let i = push(person(2, Role::Member), vec![]);
     assert!(decide(&i));
 }
 
@@ -367,15 +365,14 @@ fn an_incomplete_signer_walk_counts_no_approval_and_proves_no_signing() {
     // The walk stopped short: an independent-looking reviewer may have
     // signed a commit it never read, so the approval does not count.
     let mut i = reviewed(person(2, Role::Member), person(4, Role::Member));
-    i.cmds[0].complete = false;
+    i.cmds[0].signatures = Signatures::Incomplete;
     assert!(!decide(&i));
     // Without a review rule, an incomplete walk changes nothing ...
     let mut i = push(person(2, Role::Member), vec![]);
-    i.cmds[0].complete = false;
+    i.cmds[0].signatures = Signatures::Incomplete;
     assert!(decide(&i));
-    // ... and under signed-commits it denies even if `signed` says yes.
+    // ... and under signed-commits it denies.
     let mut i = push(person(2, Role::Member), vec![rule(Req::SignedCommits)]);
-    i.cmds[0].complete = false;
-    i.cmds[0].signed = true;
+    i.cmds[0].signatures = Signatures::Incomplete;
     assert!(!decide(&i));
 }
