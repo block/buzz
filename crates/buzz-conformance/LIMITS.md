@@ -152,5 +152,10 @@ What it still does not see:
 - **Fixture preludes.** A rolling-upgrade scenario starts from state an old
   relay wrote (`origin: fixture`). That state is the test's claim, not
   something observed.
+- **Observation budget.** A history or search page records at most 1,024
+  withheld candidates, and its `pass` still counts every candidate. A page
+  over the budget therefore fails replay as a short pass. The failure is
+  deliberate: replay can't certify candidates it never saw, so a run with
+  that much withheld data proves nothing about that page.
 - **Ancestry bound.** The checker restates the relay's depth bound of 16
   links. It does not restate the 128-node budget.
