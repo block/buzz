@@ -75,12 +75,19 @@
 (*     record, and nothing leaves the record, not even when the channel    *)
 (*     is archived.                                                        *)
 (*                                                                         *)
-(* Not modeled: commit signatures (the relay verifies none, so "own work"  *)
-(* is every key that brought a commit to the repo: a commit no ref in      *)
-(* force reached when it landed; pointing a ref at a commit another ref    *)
-(* carries brings nothing), ref patterns                                   *)
-(* (rules name refs), and secrets found after a push landed (removing     *)
-(* them is an operator purge).                                            *)
+(*   - "Own work" is every key that brought a commit to the repo (a        *)
+(*     commit no ref in force reached when it landed; pointing a ref at a  *)
+(*     commit another ref carries brings nothing) and every key whose      *)
+(*     NIP-GS signature on a commit the change brings verifies.  Only a    *)
+(*     verified signature names a signer: a commit signed badly, or in     *)
+(*     someone else's name, is unsigned, so forging a reviewer's name      *)
+(*     cannot disqualify the reviewer.  A signed-commits rule needs every  *)
+(*     commit the change brings to the ref, not only those new to the      *)
+(*     repo, to carry one.  Who signed a commit is a fact about the        *)
+(*     commit (SignedBy); whose work that is, is judged at the decision.   *)
+(*                                                                         *)
+(* Not modeled: ref patterns (rules name refs), and secrets found after a  *)
+(* push landed (removing them is an operator purge).                       *)
 (*                                                                         *)
 (* Where the relay is narrower or the module is broader:                   *)
 (*   - Init sets brought = pushed: every commit's introducer is known.     *)
@@ -114,6 +121,7 @@ CONSTANTS
     Parent,        \* Parent[c]: c's parent, or NoCommit
     Secret,        \* commits whose content the door's scanner detects
     CodeOwners,    \* CodeOwners[c]: keys the code-owner file at c names ({} at NoCommit)
+    SignedBy,      \* SignedBy[c]: the key whose NIP-GS signature on c verifies, or None
     CheckNames,    \* names of checks
     Labels,        \* protected label values
     Content,       \* Content[b]: what the governance body named b says
@@ -161,7 +169,8 @@ MaxRole(a, b) == IF Rank[a] >= Rank[b] THEN a ELSE b
 (*                        land, not a document                             *)
 (* A rule is [req, ref, scope, n, check]: scope is "all", a label, or     *)
 (* "repo"; req is "admin-push", "no-force", "no-delete", "review" (n       *)
-(* approvals), "fresh-target", "check" (the check named), "codeowners", or *)
+(* approvals), "fresh-target", "check" (the check named), "codeowners",    *)
+(* "signed-commits", or                                                    *)
 (* any other value, which stands for a requirement this relay does not     *)
 (* know, an old "require-patch" included.  The relay does not resolve      *)
 (* code owners or reviewer groups: a new command naming one is refused,    *)
@@ -338,9 +347,13 @@ Brings(c) == Ancestry(c.new) \ Ancestry(c.old)
 \* another ref already carries brings nothing.
 InForce(r) == UNION {Ancestry(refs[r][f]) : f \in Refs}
 RepoNew(p) == UNION {Ancestry(c.new) : c \in p.cmds} \ InForce(p.repo)
+\* The verified signers of the commits a ref change brings.
+Signers(c) == {SignedBy[x] : x \in Brings(c)} \ {None}
 Authors(p, c) ==
     {Principal(e[1]) : e \in {e \in pushed : e[2] = p.repo /\ e[3] \in Brings(c)}}
       \cup (IF Brings(c) # {} THEN {Principal(p.by)} ELSE {})
+      \cup (IF "signer-not-author" \in Faults THEN {}
+            ELSE {IF "signer-not-principal" \in Faults THEN k ELSE Principal(k) : k \in Signers(c)})
 
 IsCheckKey(k) == \E n \in CheckNames : <<n, k>> \in Trusted
 
@@ -395,6 +408,8 @@ Meets(x, p, c) ==
       [] x.req = "fresh-target" -> TRUE   \* folded into Bound
       [] x.req = "check"        -> CheckPasses(x.check, p.repo, c.new)
       [] x.req = "codeowners"   -> OwnersFor(c) = {} \/ Counted(p, c) \cap OwnersFor(c) # {}
+      [] x.req = "signed-commits" ->
+            \A y \in Brings(c) : SignedBy[y] # None \/ "unsigned-lands-under-signed-rule" \in Faults
       [] OTHER                  -> "skip-unknown" \in Faults
 
 RefOk(p, c) ==
@@ -601,8 +616,8 @@ Post(e) ==
     /\ UNCHANGED <<govVars, refs, visible, pushed, brought, pending, reserved, approvals, receipts, audit>>
 
 \* The receipt names who acted and for whom, every ref change, the verdict,
-\* the rules in force for each ref, and the approvals and check results
-\* counted for each.  Decision is the receipt without its place in the
+\* the rules in force for each ref, the verified signers of what it brings,
+\* and the approvals and check results counted for each.  Decision is the receipt without its place in the
 \* record; Stamp gives it one.
 EvidenceFor(p, c) ==
     LET rules == EffectiveRules(p.repo, c.ref)
@@ -614,6 +629,8 @@ EvidenceFor(p, c) ==
 Decision(p, ok) ==
     [by |-> p.by, for |-> Principal(p.by), repo |-> p.repo, cmds |-> p.cmds, ok |-> ok,
      rules |-> {<<c.ref, EffectiveRules(p.repo, c.ref)>> : c \in p.cmds},
+     signers |-> IF "receipt-omits-signers" \in Faults THEN {}
+                 ELSE UNION {Signers(c) : c \in p.cmds},
      evidence |-> IF "receipt-omits-evidence" \in Faults THEN {}
                   ELSE UNION {EvidenceFor(p, c) : c \in p.cmds},
      checks   |-> IF "receipt-omits-checks" \in Faults THEN {}
@@ -626,7 +643,7 @@ Decision(p, ok) ==
 
 Stamp(x, n) ==
     [seq |-> n, by |-> x.by, for |-> x.for, repo |-> x.repo, cmds |-> x.cmds, ok |-> x.ok,
-     rules |-> x.rules, evidence |-> x.evidence, checks |-> x.checks]
+     rules |-> x.rules, signers |-> x.signers, evidence |-> x.evidence, checks |-> x.checks]
 
 Receipt(p, ok) == Stamp(Decision(p, ok), Cardinality(receipts))
 
@@ -774,11 +791,16 @@ Kind(c) ==
 \* Commits a push brings that the repo has not shown anyone.
 New(p) == UNION {Ancestry(c.new) : c \in p.cmds} \ visible[p.repo]
 
-\* The people whose work a ref change carries.  An agent's is its owner's.
+\* The keys whose verified signatures the commits a ref change brings carry.
+SignedIn(c) == {SignedBy[y] : y \in Ancestry(c.new) \ Ancestry(c.old)} \ {None}
+
+\* The people whose work a ref change carries: who brought its commits,
+\* who pushes it, and who signed its commits.  An agent's is its owner's.
 WorkOf(p, c) ==
     LET b == Ancestry(c.new) \ Ancestry(c.old) IN
     {Person(e[1]) : e \in {e \in brought : e[2] = p.repo /\ e[3] \in b}}
         \cup (IF b # {} THEN {Person(p.by)} ELSE {})
+        \cup {Person(k) : k \in SignedIn(c)}
 
 \* h may fill a human approval for this ref change now.
 Reviewer(h, p, c) ==
@@ -804,6 +826,8 @@ Satisfied(x, p, c) ==
       [] x.req = "check"        -> LatestTrustedPass(x.check, p.repo, c.new)
       [] x.req = "codeowners"   -> CodeOwners[c.old] # {} =>
                                      \E h \in CodeOwners[c.old] : Reviewer(h, p, c)
+      [] x.req = "signed-commits" ->
+            \A y \in Ancestry(c.new) \ Ancestry(c.old) : SignedBy[y] # None
       [] OTHER                  -> FALSE
 
 \* Without rules: members create refs and fast-forward branches; anything
@@ -906,11 +930,13 @@ OwnerPinned == [][\A a \in Agents : owner[a] # None => owner'[a] = owner[a]]_var
 
 \* The receipt a decision of push p must carry, judged in this state: who
 \* acted, for whom, every ref change, the verdict, the rules in force for
-\* each ref, and the approvals and check results that counted.
+\* each ref, the verified signers of what it brings, and the approvals and
+\* check results that counted.
 IsReceiptOf(x, p, ok) ==
     /\ x.by = p.by /\ x.for = Person(p.by) /\ x.repo = p.repo
     /\ x.cmds = p.cmds /\ x.ok = ok
     /\ x.rules = {<<c.ref, Governing(p.repo, c.ref)>> : c \in p.cmds}
+    /\ x.signers = UNION {SignedIn(c) : c \in p.cmds}
     /\ \A a \in x.evidence : \E c \in p.cmds : a.ref = c.ref
     /\ \A c \in p.cmds :
         LET actual == {a \in x.evidence : a.ref = c.ref}
@@ -935,7 +961,7 @@ IsReceiptOf(x, p, ok) ==
 
 Unnumbered(x) ==
     [by |-> x.by, for |-> x.for, repo |-> x.repo, cmds |-> x.cmds, ok |-> x.ok,
-     rules |-> x.rules, evidence |-> x.evidence, checks |-> x.checks]
+     rules |-> x.rules, signers |-> x.signers, evidence |-> x.evidence, checks |-> x.checks]
 
 \* Every decision is in the record exactly once, with what it was judged
 \* on: a refusal when it is refused, an acceptance when it publishes, with
@@ -990,6 +1016,9 @@ NeverLandsReviewed ==
     ~\E x \in receipts : x.ok /\ x.evidence # {} /\ \E y \in x.rules : \E z \in y[2] : z.req = "review"
 NeverLandsChecked ==
     ~\E x \in receipts : x.ok /\ x.checks # {} /\ \E y \in x.rules : \E z \in y[2] : z.req = "check"
+NeverLandsSigned ==
+    ~\E x \in receipts : x.ok /\ x.signers # {} /\ x.evidence # {}
+                        /\ \E y \in x.rules : \E z \in y[2] : z.req = "signed-commits"
 NeverLandsOwned ==
     ~\E x \in receipts : x.ok /\ x.evidence # {} /\ \E y \in x.rules : \E z \in y[2] : z.req = "codeowners"
 NeverLandsByAgent == ~\E x \in receipts : x.ok /\ x.by \in Agents

@@ -408,6 +408,10 @@ fn assemble(
             // the pusher never approves its own push.
             brings: u.new_oid != ZERO_OID,
             authors: principals.iter().map(|p| ids.key(p)).collect(),
+            // Not resolved yet: no signer is credited, and a
+            // signed-commits requirement would deny.
+            signers: Vec::new(),
+            signed: false,
             // Not resolved yet: a codeowners requirement denies instead.
             owners: Vec::new(),
         })

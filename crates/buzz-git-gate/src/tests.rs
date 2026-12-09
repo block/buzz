@@ -55,6 +55,8 @@ fn ff() -> Cmd {
         fast_forward: true,
         brings: true,
         authors: vec![],
+        signers: vec![],
+        signed: false,
         owners: vec![],
     }
 }
@@ -334,4 +336,27 @@ fn moving_a_ref_to_an_already_shown_commit_makes_the_pusher_an_author() {
     let mut i = reviewed(b, b);
     i.cmds[0].authors = vec![];
     assert!(!decide(&i));
+}
+
+#[test]
+fn a_signer_is_an_author_whoever_pushes() {
+    // A (4) signed what B (2) pushes: A's approval is not independent.
+    let mut i = reviewed(person(2, Role::Member), person(4, Role::Member));
+    i.cmds[0].signers = vec![4];
+    assert!(!decide(&i), "the signer approved their own commit");
+    // Someone else's signature leaves A independent.
+    i.cmds[0].signers = vec![6];
+    assert!(decide(&i));
+}
+
+#[test]
+fn signed_commits_needs_every_brought_commit_verified() {
+    let mut i = push(person(2, Role::Member), vec![rule(Req::SignedCommits)]);
+    assert!(!decide(&i), "unsigned, or unknown, denies");
+    i.cmds[0].signed = true;
+    assert!(decide(&i));
+    // Without the rule, signing changes nothing.
+    let mut i = push(person(2, Role::Member), vec![]);
+    i.cmds[0].signed = false;
+    assert!(decide(&i));
 }
