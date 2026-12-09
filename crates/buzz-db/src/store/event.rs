@@ -132,6 +132,8 @@ pub struct EventQuery {
     pub reader: Option<Vec<u8>>,
     /// Check current repository visibility before paging or counting.
     pub git_reader: Option<crate::git_visibility::Reader>,
+    /// Name of the delivery path when discussion conformance tracing is enabled.
+    pub repo_trace_path: Option<&'static str>,
     /// The channel types whose membership notices (44100/44101) the query may
     /// return: the filter's `#t` values
     /// ([`buzz_core::filter::notice_channel_types`]). `None` means the legacy
@@ -178,6 +180,7 @@ impl EventQuery {
             max_limit: None,
             reader: None,
             git_reader: None,
+            repo_trace_path: None,
             notice_channel_types: None,
             exact_match: false,
         }
@@ -632,7 +635,11 @@ pub(crate) async fn query_events_on(
     // Recent-first (see `recent_pass`): the newest partitions answer a page
     // that fills there; older rows are read only for what is still missing.
     // A thread-reply read is a `#e` lookup, which is never split.
-    let rows = match (root, recent_pass_split(q, Utc::now())) {
+    let trace = q.git_reader.is_some() && crate::git_visibility::trace::enabled();
+    let pass = trace
+        .then(|| crate::git_visibility::trace::Pass::start(q.repo_trace_path.unwrap_or("req")));
+    let split = (!trace).then(|| recent_pass_split(q, Utc::now())).flatten();
+    let rows = match (root, split) {
         (Some(root), _) => {
             let mut qb = build_thread_reply_sql(q, root);
             fetch_with_read_deadline(conn, qb.build().persistent(persistent), deadline).await?
@@ -655,6 +662,11 @@ pub(crate) async fn query_events_on(
         }
     };
 
+    let rows = if let Some(pass) = pass {
+        pass.filter_page(rows)?
+    } else {
+        rows
+    };
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
         if let Some(ev) = row_to_stored_event(row)? {
@@ -743,8 +755,12 @@ fn build_query_events_sql(
     // scope-lint: manual: both branches bind e.community_id; helpers add only correlated filters
     let offset_val = q.offset.unwrap_or(0);
 
-    let reference_tag_fence = reference_tag_fence(q);
-    let per_channel = per_channel_scope(q);
+    let trace_reader = q
+        .git_reader
+        .as_ref()
+        .filter(|_| crate::git_visibility::trace::enabled());
+    let reference_tag_fence = reference_tag_fence(q) || trace_reader.is_some();
+    let per_channel = per_channel_scope(q).filter(|_| trace_reader.is_none());
     let mut qb: QueryBuilder<sqlx::Postgres> = if let Some(ref p_hex) = q.p_tag_hex {
         // Join against event_mentions for #p-filtered queries (indexed).
         let mut b = QueryBuilder::new(if reference_tag_fence {
@@ -754,10 +770,12 @@ fn build_query_events_sql(
         });
         b.push(
             "SELECT e.id, e.pubkey, e.created_at, e.kind, e.tags, e.content, \
-             e.sig, e.received_at, e.channel_id \
-             FROM events e \
-             INNER JOIN event_mentions m ON ",
+             e.sig, e.received_at, e.channel_id",
         );
+        if let Some(reader) = trace_reader {
+            crate::git_visibility::trace::push_projection(&mut b, "e", reader);
+        }
+        b.push(" FROM events e INNER JOIN event_mentions m ON ");
         push_mention_join(&mut b, q, p_hex);
         b
     } else {
@@ -772,10 +790,11 @@ fn build_query_events_sql(
                 .push_bind(ids.to_vec())
                 .push("::uuid[]) AS ch) c CROSS JOIN LATERAL (");
         }
-        b.push(
-            "SELECT id, pubkey, created_at, kind, tags, content, sig, received_at, channel_id \
-             FROM events WHERE community_id = ",
-        );
+        b.push("SELECT id, pubkey, created_at, kind, tags, content, sig, received_at, channel_id");
+        if let Some(reader) = trace_reader {
+            crate::git_visibility::trace::push_projection(&mut b, "events", reader);
+        }
+        b.push(" FROM events WHERE community_id = ");
         b.push_bind(q.community_id.as_uuid());
         b.push(" AND deleted_at IS NULL");
         b
@@ -784,7 +803,7 @@ fn build_query_events_sql(
     // Use unqualified column names when no join, qualified when joined.
     let col_prefix = if q.p_tag_hex.is_some() { "e." } else { "" };
     push_event_filters(&mut qb, col_prefix, q);
-    if let Some(reader) = q.git_reader.as_ref() {
+    if let Some(reader) = q.git_reader.as_ref().filter(|_| trace_reader.is_none()) {
         let table = col_prefix.strip_suffix('.').unwrap_or("events");
         crate::git_visibility::push_filter(&mut qb, table, reader);
     }
@@ -818,6 +837,16 @@ fn build_query_events_sql(
     // same second.  No existing index covers this trailing column — Postgres
     // sorts in memory, which is fine at current scale.  If query performance
     // degrades, add a composite index like `(pubkey, kind, created_at DESC, id ASC)`.
+    if trace_reader.is_some() {
+        crate::git_visibility::trace::finish_page(
+            &mut qb,
+            "m",
+            "created_at DESC, id ASC",
+            limit_val,
+            offset_val,
+        );
+        return qb;
+    }
     if reference_tag_fence {
         qb.push(") SELECT * FROM m ORDER BY created_at DESC, id ASC LIMIT ");
     } else if per_channel.is_some() {
@@ -1681,6 +1710,9 @@ async fn count_events_with_probe(
         return Ok((0, false));
     }
 
+    let trace = q.git_reader.is_some() && crate::git_visibility::trace::enabled();
+    let pass = trace
+        .then(|| crate::git_visibility::trace::Pass::start(q.repo_trace_path.unwrap_or("count")));
     let mut qb = count_events_sql(q, probe_git);
     // Same transaction-local deadline as `query_events_on`, so a COUNT cannot
     // stall indefinitely either.
@@ -1694,6 +1726,17 @@ async fn count_events_with_probe(
     .next()
     .ok_or_else(|| DbError::InvalidData("COUNT returned no rows".to_string()))?;
     let cnt: i64 = row.try_get("cnt")?;
+    if let Some(pass) = pass {
+        let candidates: i64 = row.try_get("repo_candidates")?;
+        let observations: Vec<serde_json::Value> = row
+            .try_get::<sqlx::types::Json<_>, _>("repo_observations")?
+            .0;
+        for observation in observations {
+            let allowed = observation["repo_allowed"].as_bool().unwrap_or_default();
+            pass.observe(observation, None, allowed);
+        }
+        pass.finish(candidates as usize);
+    }
 
     let has_git = probe_git && row.try_get::<bool, _>("has_git")?;
     Ok((cnt, has_git))
@@ -1702,7 +1745,19 @@ async fn count_events_with_probe(
 /// SQL for [`count_events_on`], after its match-nothing early returns.
 fn count_events_sql(q: &EventQuery, probe_git: bool) -> QueryBuilder<sqlx::Postgres> {
     // scope-lint: manual: both FROM branches bind events.community_id; mention join binds it too
-    let mut qb = QueryBuilder::new("SELECT COUNT(*) as cnt");
+    let trace_reader = q
+        .git_reader
+        .as_ref()
+        .filter(|_| crate::git_visibility::trace::enabled());
+    let mut qb = if let Some(reader) = trace_reader {
+        // scope-lint: manual: the subsequent FROM binds the candidates to q.community_id
+        let mut qb = QueryBuilder::new("WITH candidates AS MATERIALIZED (SELECT 1");
+        let event = if q.p_tag_hex.is_some() { "e" } else { "events" };
+        crate::git_visibility::trace::push_projection(&mut qb, event, reader);
+        qb
+    } else {
+        QueryBuilder::new("SELECT COUNT(*) as cnt")
+    };
     if probe_git {
         let kind = if q.p_tag_hex.is_some() {
             "e.kind"
@@ -1835,7 +1890,12 @@ fn count_events_sql(q: &EventQuery, probe_git: bool) -> QueryBuilder<sqlx::Postg
 
     push_d_tag_filter(&mut qb, col_prefix, q);
     push_author_only_visibility(&mut qb, col_prefix, q);
-    if let Some(reader) = q.git_reader.as_ref() {
+    if trace_reader.is_some() {
+        qb.push(") SELECT COUNT(*) FILTER (WHERE repo_allowed) AS cnt, COUNT(*) AS repo_candidates, \
+            COALESCE((SELECT jsonb_agg(repo_observation || jsonb_build_object('repo_allowed', repo_allowed)) \
+                      FROM (SELECT repo_allowed, repo_observation FROM candidates LIMIT 1024) AS sample), \
+                     '[]'::jsonb) AS repo_observations FROM candidates");
+    } else if let Some(reader) = q.git_reader.as_ref() {
         let table = col_prefix.strip_suffix('.').unwrap_or("events");
         crate::git_visibility::push_filter(&mut qb, table, reader);
     }

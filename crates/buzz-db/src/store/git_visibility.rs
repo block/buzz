@@ -5,10 +5,13 @@
 
 use buzz_core::{CommunityId, StoredEvent};
 use chrono::{DateTime, Utc};
-use sqlx::{Postgres, QueryBuilder};
+use sqlx::{Postgres, QueryBuilder, Row};
 use uuid::Uuid;
 
 use crate::{CommunityTx, Db, Result};
+
+#[path = "git_visibility_trace.rs"]
+pub(crate) mod trace;
 
 /// The persisted NIP-34 kinds that can expose repository metadata.
 const NIP34_KINDS: [i32; 10] = {
@@ -114,11 +117,20 @@ pub(crate) fn push_filter(q: &mut QueryBuilder<Postgres>, event: &str, reader: &
             .push("), FALSE) OR ");
     }
     push_missing_membership(q, event, Some(&reader.pubkey));
-    q.push(format!(
-        ") FROM LATERAL (SELECT COALESCE({event}.repo_coordinate, "
-    ));
+    q.push(") FROM LATERAL (SELECT ");
+    push_effective_coordinate(q, event);
+    q.push(" AS coordinate OFFSET 0) AS scope) ELSE TRUE END)");
+}
+
+// scope-lint: manual: the stored and derived values use the caller's event row and its community_id
+fn push_effective_coordinate(q: &mut QueryBuilder<Postgres>, event: &str) {
+    q.push(format!("CASE WHEN {event}.repo_coordinate IS NULL THEN "));
     push_resolve_coordinate(q, event);
-    q.push(") AS coordinate OFFSET 0) AS scope) ELSE TRUE END)");
+    q.push(format!(
+        " WHEN {event}.repo_coordinate = ''
+             OR {event}.repo_coordinate ~ '^30617:[0-9a-f]{{64}}:[^:]+$|^30618:[^:]+$'
+           THEN {event}.repo_coordinate END"
+    ));
 }
 
 const MAX_ANCESTRY_DEPTH: i32 = 16;
@@ -127,10 +139,10 @@ const MAX_ANCESTRY_NODES: i32 = 128;
 // Resolve from signed tags only. Keep soft-deleted ancestors as evidence, and
 // walk the original links even if an ancestor already has a stamp so the
 // depth and node budgets apply to the entire chain.
+// scope-lint: manual: every ancestry lookup joins on {event}.community_id
 fn push_resolve_coordinate(q: &mut QueryBuilder<Postgres>, event: &str) {
     let probe_limit = MAX_ANCESTRY_NODES + 1;
     let depth = MAX_ANCESTRY_DEPTH;
-    // scope-lint: manual: every parent read joins on {event}.community_id
     q.push(format!(
         "(WITH RECURSIVE ancestry(id, kind, tags, d_tag, pubkey, path, depth) AS (
             SELECT {event}.id, {event}.kind, {event}.tags, {event}.d_tag, {event}.pubkey,
@@ -234,9 +246,11 @@ pub(crate) async fn stamp_coordinate(
     kind: i32,
 ) -> Result<()> {
     if !can_carry_repo_scope(kind) {
+        trace::stage_ordinary_stamp(tx, event_id);
         return Ok(());
     }
     let community = tx.community();
+    // scope-lint: manual: UPDATE constrains candidate.community_id and resolver anchors to it
     let mut q = QueryBuilder::new("UPDATE events AS candidate SET repo_coordinate = ");
     push_resolve_coordinate(&mut q, "candidate");
     q.push(" WHERE candidate.community_id = ")
@@ -245,7 +259,13 @@ pub(crate) async fn stamp_coordinate(
         .push_bind(event_id)
         .push(" AND candidate.created_at = ")
         .push_bind(created_at);
-    q.build().execute(tx.conn()).await?;
+    if trace::enabled() {
+        q.push(" RETURNING repo_coordinate, tags");
+        let row = q.build().fetch_one(tx.conn()).await?;
+        tx.stage_repo_trace(trace::stamp(community, event_id, kind, &row)?);
+    } else {
+        q.build().execute(tx.conn()).await?;
+    }
     Ok(())
 }
 
@@ -253,8 +273,15 @@ pub(crate) async fn stamp_coordinate(
 // With a released reservation, require all retained announcement bindings.
 // scope-lint: manual: every table joins on {event}.community_id
 fn push_required_channels(q: &mut QueryBuilder<Postgres>, event: &str) {
+    q.push("SELECT binding.channel_id FROM (");
+    push_bindings(q, event);
+    q.push(") binding WHERE binding.visibility IS NULL OR binding.visibility = 'private'");
+}
+
+// scope-lint: manual: every table joins on {event}.community_id
+fn push_bindings(q: &mut QueryBuilder<Postgres>, event: &str) {
     q.push(format!(
-        "SELECT ch.id AS channel_id FROM (
+        "SELECT ch.id AS channel_id, ch.visibility FROM (
             SELECT CASE WHEN scope.coordinate LIKE '30618:%' THEN substr(scope.coordinate, 7)
                         ELSE split_part(scope.coordinate, ':', 3) END AS name,
                    split_part(scope.coordinate, ':', 2) AS owner,
@@ -293,8 +320,7 @@ fn push_required_channels(q: &mut QueryBuilder<Postgres>, event: &str) {
         LEFT JOIN channels ch ON ch.community_id = {event}.community_id AND ch.deleted_at IS NULL \
           AND ch.id = COALESCE(repo.channel_id, CASE WHEN pg_input_is_valid(legacy.channel, 'uuid') \
              THEN legacy.channel::uuid END) \
-        WHERE (repo.channel_id IS NOT NULL OR legacy.has_binding) AND (
-          ch.id IS NULL OR ch.visibility = 'private')"
+        WHERE repo.channel_id IS NOT NULL OR legacy.has_binding"
     ));
 }
 
@@ -312,6 +338,17 @@ fn push_missing_membership(q: &mut QueryBuilder<Postgres>, event: &str, reader: 
     q.push(")");
 }
 
+// scope-lint: manual: required and resolved are scoped CTEs, and membership joins on resolved.community_id
+fn push_live_access(q: &mut QueryBuilder<Postgres>) {
+    q.push(concat!(
+        "resolved.coordinate IS NOT NULL AND NOT EXISTS (SELECT 1 FROM required WHERE ",
+        "(recipient.channels IS NOT NULL ",
+        "AND NOT COALESCE(required.channel_id = ANY(recipient.channels), FALSE)) OR ",
+    ));
+    push_missing_membership(q, "resolved", None);
+    q.push(")");
+}
+
 impl Db {
     /// Return the sessions in this repository event's current audience.
     pub async fn repository_event_recipients(
@@ -323,16 +360,22 @@ impl Db {
         if recipients.is_empty() {
             return Ok(Vec::new());
         }
+        let pass = trace::enabled().then(|| trace::Pass::start("live"));
         let recipients: Vec<_> = recipients
             .iter()
             .map(|recipient| {
-                serde_json::json!({
+                let mut record = serde_json::json!({
                     "id": recipient.id, "pubkey": hex::encode(recipient.pubkey), "channels": recipient.channel_ids,
-                })
+                });
+                if pass.is_some() {
+                    record["actor"] = trace::actor(&recipient.pubkey).into();
+                }
+                record
             })
             .collect();
         // Read the stamp (or a legacy row) and membership on the writer, under
         // one snapshot. A Redis payload cannot supply an audience stamp.
+        // scope-lint: manual: candidate binds community_id; subsequent reads join on it
         let mut q = QueryBuilder::new(
             "WITH candidate AS (SELECT community_id, id, kind, tags, d_tag, pubkey, repo_coordinate \
              FROM events WHERE community_id = ",
@@ -342,29 +385,48 @@ impl Db {
             .push_bind(event.event.id.to_bytes().to_vec())
             .push(" AND created_at = to_timestamp(")
             .push_bind(event.event.created_at.as_secs() as i64)
-            .push(") AND deleted_at IS NULL), resolved AS MATERIALIZED (SELECT candidate.community_id, COALESCE(candidate.repo_coordinate, ");
-        push_resolve_coordinate(&mut q, "candidate");
-        q.push(") AS coordinate FROM candidate), required AS MATERIALIZED (SELECT channels.channel_id FROM resolved scope CROSS JOIN LATERAL (");
+            .push(") AND deleted_at IS NULL), resolved AS MATERIALIZED (SELECT candidate.*, ");
+        push_effective_coordinate(&mut q, "candidate");
+        q.push(" AS coordinate FROM candidate), required AS MATERIALIZED (SELECT channels.channel_id FROM resolved scope CROSS JOIN LATERAL (");
         push_required_channels(&mut q, "scope");
-        q.push(
-            ") AS channels) SELECT recipient.id FROM resolved scope CROSS JOIN jsonb_to_recordset(",
-        );
+        q.push(") AS channels) SELECT recipient.id");
+        if pass.is_some() {
+            q.push(", (");
+            push_live_access(&mut q);
+            q.push(") AS repo_allowed, ");
+            trace::push_observation(&mut q, "resolved", None);
+            q.push(" AS repo_observation");
+        }
+        q.push(" FROM resolved CROSS JOIN jsonb_to_recordset(");
         q.push_bind(sqlx::types::Json(recipients));
-        q.push(concat!(
-            ") AS recipient(id uuid, pubkey text, channels uuid[]) ",
-            "WHERE scope.coordinate IS NOT NULL AND NOT EXISTS (SELECT 1 FROM required WHERE ",
-            "(recipient.channels IS NOT NULL ",
-            "AND NOT COALESCE(required.channel_id = ANY(recipient.channels), FALSE)) OR ",
-        ));
-        push_missing_membership(&mut q, "scope", None);
-        q.push(")");
+        q.push(") AS recipient(id uuid, pubkey text, channels uuid[], actor text)");
+        if pass.is_none() {
+            q.push(" WHERE ");
+            push_live_access(&mut q);
+        }
         let mut tx = self.pool.begin().await?;
         sqlx::query(crate::event::TIGHTEN_STATEMENT_TIMEOUT_SQL)
             .bind(crate::event::READ_STATEMENT_TIMEOUT)
             .bind(true)
             .execute(&mut *tx)
             .await?;
-        let allowed = q.build_query_scalar().fetch_all(&mut *tx).await?;
+        let allowed = if let Some(pass) = pass {
+            let rows = q.build().fetch_all(&mut *tx).await?;
+            let candidates = rows.len();
+            let mut allowed = Vec::new();
+            for row in rows {
+                let conn = row.try_get("id")?;
+                let permitted = row.try_get("repo_allowed")?;
+                pass.observe(row.try_get("repo_observation")?, Some(conn), permitted);
+                if permitted {
+                    allowed.push(conn);
+                }
+            }
+            pass.finish(candidates);
+            allowed
+        } else {
+            q.build_query_scalar().fetch_all(&mut *tx).await?
+        };
         tx.commit().await?;
         Ok(allowed)
     }

@@ -30,12 +30,22 @@ fn validate(hits: &[([u8; 32], i64)]) -> Result<Vec<Lookup>> {
     Ok(keys)
 }
 
-fn lookup_sql(community: CommunityId, keys: &[Lookup]) -> QueryBuilder<sqlx::Postgres> {
+fn lookup_sql(
+    community: CommunityId,
+    keys: &[Lookup],
+    trace_reader: Option<&crate::git_visibility::Reader>,
+) -> QueryBuilder<sqlx::Postgres> {
     // scope-lint: manual: events WHERE community_id = bound first; other predicates only AND
-    let mut query = QueryBuilder::new(
-        "SELECT id, pubkey, created_at, kind, tags, content, sig, received_at, channel_id \
-         FROM events WHERE community_id = ",
-    );
+    let mut query = QueryBuilder::new(if trace_reader.is_some() {
+        "WITH hydrate_candidates AS MATERIALIZED ("
+    } else {
+        ""
+    });
+    query.push("SELECT id, pubkey, created_at, kind, tags, content, sig, received_at, channel_id");
+    if let Some(reader) = trace_reader {
+        crate::git_visibility::trace::push_projection(&mut query, "events", reader);
+    }
+    query.push(" FROM events WHERE community_id = ");
     query.push_bind(community.as_uuid());
     query.push(" AND deleted_at IS NULL AND (");
     for (index, (id, timestamp)) in keys.iter().enumerate() {
@@ -62,11 +72,28 @@ async fn lookup_on(
     // to a generic plan, which on PG16 prunes only at executor startup, after
     // every `events` partition and index is already locked. The SQL text also
     // varies with the batch size, which would fill the statement cache.
-    let mut query = lookup_sql(community, keys);
-    if let Some(reader) = reader {
-        crate::git_visibility::push_filter(&mut query, "events", &reader);
+    let trace_reader = reader
+        .as_ref()
+        .filter(|_| crate::git_visibility::trace::enabled());
+    let pass = trace_reader.map(|_| crate::git_visibility::trace::Pass::start("search_hydrate"));
+    let mut query = lookup_sql(community, keys, trace_reader);
+    if trace_reader.is_some() {
+        crate::git_visibility::trace::finish_page(
+            &mut query,
+            "hydrate_candidates",
+            "created_at DESC, id",
+            MAX_BATCH as i64,
+            0,
+        );
+    } else if let Some(reader) = &reader {
+        crate::git_visibility::push_filter(&mut query, "events", reader);
     }
     let rows = query.build().persistent(false).fetch_all(conn).await?;
+    let rows = if let Some(pass) = pass {
+        pass.filter_page(rows)?
+    } else {
+        rows
+    };
     let mut events = Vec::with_capacity(rows.len());
     for row in rows {
         if let Some(event) = crate::event::row_to_stored_event(row)? {

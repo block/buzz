@@ -90,6 +90,7 @@ pub(crate) fn lookup_key(query: &EventQuery) -> Option<LookupKey> {
         // for every shareable kind set and readers can share one result.
         reader: _,
         git_reader,
+        repo_trace_path: _,
         notice_channel_types,
         exact_match,
     } = query;

@@ -184,6 +184,9 @@ pub async fn create_channel(
     .execute(tx.conn())
     .await?;
 
+    crate::git_visibility::trace::stage_visibility(&mut tx, id, visibility.as_str() == "private");
+    crate::git_visibility::trace::stage_member(&mut tx, created_by, id, true);
+
     let row = sqlx::query(
         r#"
         SELECT id, name, channel_type::text AS channel_type, visibility::text AS visibility,
@@ -449,6 +452,13 @@ async fn insert_channel_rows(
         .execute(tx.conn())
         .await?;
 
+        crate::git_visibility::trace::stage_visibility(
+            tx,
+            channel_id,
+            visibility.as_str() == "private",
+        );
+        crate::git_visibility::trace::stage_member(tx, created_by, channel_id, true);
+
         for member in members
             .iter()
             .filter(|member| member.as_slice() != created_by)
@@ -472,6 +482,7 @@ async fn insert_channel_rows(
             .bind(created_by)
             .execute(tx.conn())
             .await?;
+            crate::git_visibility::trace::stage_member(tx, member, channel_id, true);
         }
     }
 
@@ -1670,6 +1681,9 @@ async fn update_channel_on(
         .map_err(|e| listed_name_taken(e, updates.name.as_deref().or(current_name.as_deref())))?;
     if result.rows_affected() == 0 {
         return Err(DbError::ChannelNotFound(channel_id));
+    }
+    if let Some(visibility) = updates.visibility.as_deref() {
+        crate::git_visibility::trace::stage_visibility(tx, channel_id, visibility == "private");
     }
     if policy_changed {
         sqlx::query(

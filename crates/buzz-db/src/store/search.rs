@@ -616,14 +616,26 @@ pub(crate) async fn search(
         });
     };
 
+    let trace_reader = git_reader
+        .as_ref()
+        .filter(|_| rank_window.is_none() && crate::git_visibility::trace::enabled());
+    let pass = trace_reader.map(|_| crate::git_visibility::trace::Pass::start("search"));
     // scope-lint: manual: events WHERE community_id bound; artifact_heads/users join on it
-    let mut qb: QueryBuilder<sqlx::Postgres> = QueryBuilder::new(
+    let mut qb: QueryBuilder<sqlx::Postgres> = QueryBuilder::new(if trace_reader.is_some() {
+        "WITH search_candidates AS MATERIALIZED ("
+    } else {
+        ""
+    });
+    qb.push(
         "SELECT id, kind, pubkey, channel_id, \
-         EXTRACT(EPOCH FROM created_at)::bigint AS created_at_s, \
-         ts_rank_cd(search_tsv, ",
+        EXTRACT(EPOCH FROM created_at)::bigint AS created_at_s, ts_rank_cd(search_tsv, ",
     );
     qb.push_bind(&tsquery);
-    qb.push("::tsquery) AS rank FROM ");
+    qb.push("::tsquery) AS rank");
+    if let Some(reader) = trace_reader {
+        crate::git_visibility::trace::push_projection(&mut qb, "events", reader);
+    }
+    qb.push(" FROM ");
     if rank_window.is_some() {
         qb.push("(SELECT id, kind, pubkey, channel_id, created_at, search_tsv FROM ");
     }
@@ -713,8 +725,8 @@ pub(crate) async fn search(
         qb.push(")");
     }
 
-    if let Some(reader) = git_reader {
-        crate::git_visibility::push_filter(&mut qb, "events", &reader);
+    if let Some(reader) = git_reader.as_ref().filter(|_| trace_reader.is_none()) {
+        crate::git_visibility::push_filter(&mut qb, "events", reader);
     }
 
     if let Some(window) = rank_window {
@@ -725,23 +737,43 @@ pub(crate) async fn search(
         qb.push(") AS candidates");
     }
 
-    if query.sort == SearchSort::Newest {
-        qb.push(" ORDER BY created_at DESC, id LIMIT ");
-    } else if prioritize_exact_profile_lexeme {
-        qb.push(" ORDER BY search_tsv @@ websearch_to_tsquery('simple', ");
-        qb.push_bind(&search_text);
-        qb.push(") DESC, rank DESC, created_at DESC, id LIMIT ");
+    if trace_reader.is_some() {
+        let order = if query.sort == SearchSort::Newest {
+            "created_at_s DESC, id"
+        } else {
+            "rank DESC, created_at_s DESC, id"
+        };
+        crate::git_visibility::trace::finish_page(
+            &mut qb,
+            "search_candidates",
+            order,
+            per_page_actual as i64,
+            offset,
+        );
     } else {
-        qb.push(" ORDER BY rank DESC, created_at DESC, id LIMIT ");
+        if query.sort == SearchSort::Newest {
+            qb.push(" ORDER BY created_at DESC, id LIMIT ");
+        } else if prioritize_exact_profile_lexeme {
+            qb.push(" ORDER BY search_tsv @@ websearch_to_tsquery('simple', ");
+            qb.push_bind(&search_text);
+            qb.push(") DESC, rank DESC, created_at DESC, id LIMIT ");
+        } else {
+            qb.push(" ORDER BY rank DESC, created_at DESC, id LIMIT ");
+        }
+        qb.push_bind(per_page_actual as i64);
+        qb.push(" OFFSET ");
+        qb.push_bind(offset);
     }
-    qb.push_bind(per_page_actual as i64);
-    qb.push(" OFFSET ");
-    qb.push_bind(offset);
 
     // Not a cached prepared statement: after five runs Postgres may switch a
     // cached statement to a generic plan, which cannot see the tsquery.
     let rows = cancel::fetch_all(pool, conn, qb.build().persistent(false)).await?;
 
+    let rows = if let Some(pass) = pass {
+        pass.filter_page(rows)?
+    } else {
+        rows
+    };
     let mut hits = Vec::with_capacity(rows.len());
     for row in rows {
         let id_bytes: Vec<u8> = row.try_get("id")?;

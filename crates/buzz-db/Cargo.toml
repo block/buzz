@@ -26,6 +26,7 @@ chrono      = { workspace = true }
 hex         = { workspace = true }
 futures-util = { workspace = true }
 sha2        = { workspace = true }
+blake3      = "1.8"
 tracing     = { workspace = true }
 thiserror   = { workspace = true }
 nostr       = { workspace = true }

@@ -1104,6 +1104,7 @@ async fn put_members_on(
         .await?;
         for row in rows {
             let member = row_to_member_record(row)?;
+            crate::git_visibility::trace::stage_member(tx, &member.pubkey, channel_id, true);
             written.insert(member.pubkey.clone(), member);
         }
     }
@@ -1292,6 +1293,7 @@ async fn remove_member_on(
     }
     crate::dm::release_dm_identity(tx.conn(), community_id, channel_id, pubkey).await?;
 
+    crate::git_visibility::trace::stage_member(tx, pubkey, channel_id, false);
     Ok(())
 }
 

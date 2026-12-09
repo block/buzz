@@ -2350,6 +2350,7 @@ async fn query_member_events(
             tenant.community(),
         )
         .await;
+        query.repo_trace_path = Some("http_query");
         crate::handlers::req::apply_channel_scope_to_query(
             &mut query,
             filter,
@@ -2747,6 +2748,7 @@ async fn count_member_events(
                 tenant.community(),
             )
             .await;
+            query.repo_trace_path = Some("http_count");
             crate::handlers::req::apply_channel_scope_to_query(
                 &mut query,
                 filter,
@@ -2819,6 +2821,7 @@ async fn count_member_events(
                 tenant.community(),
             )
             .await;
+            query.repo_trace_path = Some("http_count");
             query.channel_ids = Some(accessible_channels.to_vec());
             crate::handlers::system_channels::narrow_system_discovery(
                 &mut query,
