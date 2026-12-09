@@ -47,7 +47,7 @@ pub(crate) fn decode_payload(
         crate::EventTopic::Global => Event::from_json(payload)
             .map(|event| (event, None))
             .map_err(|e| e.to_string()),
-        crate::EventTopic::Addressed(_) => AddressedEnvelope::decode(payload)
+        crate::EventTopic::Addressed => AddressedEnvelope::decode(payload)
             .map(|envelope| (envelope.event, Some(envelope.channel_id)))
             .map_err(|e| e.to_string()),
     }
@@ -56,7 +56,6 @@ pub(crate) fn decode_payload(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::topic::AddressedShard;
     use crate::EventTopic;
     use nostr::{EventBuilder, Keys, Kind};
 
@@ -76,11 +75,7 @@ mod tests {
         }
         .encode()
         .expect("encode");
-        let (decoded, channel) = decode_payload(
-            EventTopic::Addressed(AddressedShard::for_channel(channel_id)),
-            &payload,
-        )
-        .expect("decode");
+        let (decoded, channel) = decode_payload(EventTopic::Addressed, &payload).expect("decode");
         assert_eq!(decoded.id, event.id);
         assert_eq!(channel, Some(channel_id));
     }
@@ -101,8 +96,7 @@ mod tests {
             None
         );
         // A bare event is not an envelope, and an envelope is not an event.
-        let shard = EventTopic::Addressed(AddressedShard::for_channel(channel_id));
-        assert!(decode_payload(shard, &bare).is_err());
+        assert!(decode_payload(EventTopic::Addressed, &bare).is_err());
         let envelope = AddressedEnvelope { channel_id, event }
             .encode()
             .expect("encode");

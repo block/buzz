@@ -35,7 +35,7 @@ pub fn is_addressed_kind(kind: Kind) -> bool {
 /// Which of a node's subscriptions an event is routed to.
 ///
 /// A channel event reaches a node on up to two topics: its channel's topic,
-/// and an addressed partition when it mentions someone. Each topic delivers to
+/// and its community's addressed topic when it mentions someone. Each topic delivers to
 /// its own kind of scope, so a subscription gets the event once whichever
 /// topics this node retains. Local ingest has both copies at hand.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -213,7 +213,7 @@ impl SubscriptionScope {
         self.global
     }
 
-    /// Whether this routing scope retains the addressed partitions.
+    /// Whether this routing scope retains the addressed topic.
     pub fn is_addressed(&self) -> bool {
         self.addressed.is_some()
     }

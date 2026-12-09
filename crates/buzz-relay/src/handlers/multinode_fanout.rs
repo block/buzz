@@ -156,9 +156,17 @@ impl Dispatcher {
         }
     }
 
+    /// The worker for an event: by its topic, and for the addressed topic,
+    /// which carries every channel of a community, by its channel too. A
+    /// channel's events stay in order on one worker either way.
     fn worker_for(&self, channel_event: &ChannelEvent) -> usize {
         let mut hasher = DefaultHasher::new();
-        (channel_event.community_id, channel_event.topic).hash(&mut hasher);
+        (
+            channel_event.community_id,
+            channel_event.topic,
+            channel_event.channel_id,
+        )
+            .hash(&mut hasher);
         (hasher.finish() % self.queues.len() as u64) as usize
     }
 
@@ -483,13 +491,35 @@ mod tests {
     fn addressed_event(recipient: &str, channel_id: Uuid) -> ChannelEvent {
         ChannelEvent {
             community_id: community(),
-            topic: EventTopic::Addressed(buzz_pubsub::AddressedShard::for_channel(channel_id)),
+            topic: EventTopic::Addressed,
             channel_id: Some(channel_id),
             event: EventBuilder::new(Kind::Custom(9), "hi")
                 .tags([nostr::Tag::parse(["p", recipient]).expect("p tag")])
                 .sign_with_keys(&Keys::generate())
                 .expect("sign event"),
         }
+    }
+
+    /// One addressed topic carries every channel of a community, so the
+    /// worker is chosen by channel too: a channel stays on one worker, in
+    /// order, and a community's channels spread over all of them.
+    ///
+    /// Mutation: drop `channel_id` from the `worker_for` hash → every
+    /// addressed event of the community lands on one worker.
+    #[test]
+    fn addressed_events_spread_over_workers_by_channel() {
+        let (dispatcher, _queues) = Dispatcher::new(WORKERS, 1);
+        let recipient = Keys::generate().public_key().to_hex();
+        let channel = Uuid::new_v4();
+        assert_eq!(
+            dispatcher.worker_for(&addressed_event(&recipient, channel)),
+            dispatcher.worker_for(&addressed_event(&recipient, channel)),
+            "one channel, one worker"
+        );
+        let workers: std::collections::HashSet<_> = (0..256)
+            .map(|_| dispatcher.worker_for(&addressed_event(&recipient, Uuid::new_v4())))
+            .collect();
+        assert!(workers.len() > WORKERS / 2, "spread: {workers:?}");
     }
 
     fn register_addressed(state: &AppState, conn: ConnId, recipient: &str) {
@@ -520,7 +550,7 @@ mod tests {
         )
     }
 
-    /// Retain what one addressed claim retains: every addressed partition and
+    /// Retain what one addressed claim retains: the addressed topic and
     /// the global topic.
     async fn retain_like_a_claim(state: &AppState, tenant: &buzz_core::tenant::TenantContext) {
         crate::handlers::close::retain_addressed_topics(state, community()).await;
@@ -740,23 +770,21 @@ mod tests {
         assert!(frames.try_recv().is_err(), "nothing queued after it");
     }
 
-    /// Every addressed partition and the global topic are retained `count`
+    /// The addressed topic and the global topic are retained `count`
     /// times.
     async fn assert_topic_refcounts(
         state: &AppState,
         tenant: &buzz_core::tenant::TenantContext,
         count: usize,
     ) {
-        for shard in buzz_pubsub::AddressedShard::all() {
-            assert_eq!(
-                state
-                    .pubsub
-                    .topic_refcount(tenant, EventTopic::Addressed(shard))
-                    .await,
-                count,
-                "addressed partition retention"
-            );
-        }
+        assert_eq!(
+            state
+                .pubsub
+                .topic_refcount(tenant, EventTopic::Addressed)
+                .await,
+            count,
+            "addressed topic retention"
+        );
         assert_eq!(
             state
                 .pubsub

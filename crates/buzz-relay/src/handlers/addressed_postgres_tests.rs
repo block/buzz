@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use buzz_core::TenantContext;
 use buzz_db::Scope;
-use buzz_pubsub::{AddressedShard, EventTopic};
+use buzz_pubsub::EventTopic;
 use nostr::Keys;
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
@@ -515,17 +515,15 @@ async fn two_relays_deliver_posts_before_the_req_and_after_eose_once_per_sub_id(
 
     // Same-ID replacement moves the interest; the old recipient is gone.
     remote.req(&receiver, "m", vec![mentions(&carol)]).await;
-    for shard in AddressedShard::all() {
-        assert_eq!(
-            receiver
-                .state
-                .pubsub
-                .topic_refcount(&receiver.tenant, EventTopic::Addressed(shard))
-                .await,
-            1,
-            "a replacement is one holder"
-        );
-    }
+    assert_eq!(
+        receiver
+            .state
+            .pubsub
+            .topic_refcount(&receiver.tenant, EventTopic::Addressed)
+            .await,
+        1,
+        "a replacement is one holder"
+    );
     let bobs = mention(&origin, &alice, channel, &bob, "bob after replacement").await;
     let carols = mention(&origin, &alice, channel, &carol, "carol").await;
     let delivered = remote.events_within(Duration::from_secs(2)).await;
@@ -540,17 +538,15 @@ async fn two_relays_deliver_posts_before_the_req_and_after_eose_once_per_sub_id(
 
     // CLOSE releases it.
     remote.close(&receiver, "m").await;
-    for shard in AddressedShard::all() {
-        assert_eq!(
-            receiver
-                .state
-                .pubsub
-                .topic_refcount(&receiver.tenant, EventTopic::Addressed(shard))
-                .await,
-            0,
-            "CLOSE released every partition"
-        );
-    }
+    assert_eq!(
+        receiver
+            .state
+            .pubsub
+            .topic_refcount(&receiver.tenant, EventTopic::Addressed)
+            .await,
+        0,
+        "CLOSE released the addressed topic"
+    );
     assert!(receiver
         .state
         .sub_registry
@@ -859,15 +855,13 @@ async fn a_confirmation_after_the_last_release_is_not_live() {
     );
 
     reader.close(&f, "m").await;
-    for shard in AddressedShard::all() {
-        assert_eq!(
-            f.state
-                .pubsub
-                .topic_refcount(&f.tenant, EventTopic::Addressed(shard))
-                .await,
-            0
-        );
-    }
+    assert_eq!(
+        f.state
+            .pubsub
+            .topic_refcount(&f.tenant, EventTopic::Addressed)
+            .await,
+        0
+    );
     assert!(
         !super::req::confirm_addressed_live(link, &reader.conn, &f.state).await,
         "a confirmation after the last release is not live"
@@ -907,15 +901,13 @@ async fn refused_addressed_reqs_end_in_closed_and_register_nothing() {
         "{over:?}"
     );
     assert!(f.state.sub_registry.addressed_subscriptions().is_empty());
-    for shard in AddressedShard::all() {
-        assert_eq!(
-            f.state
-                .pubsub
-                .topic_refcount(&f.tenant, EventTopic::Addressed(shard))
-                .await,
-            0
-        );
-    }
+    assert_eq!(
+        f.state
+            .pubsub
+            .topic_refcount(&f.tenant, EventTopic::Addressed)
+            .await,
+        0
+    );
 }
 
 /// NIP-11 advertises the capability only while the relay serves it.

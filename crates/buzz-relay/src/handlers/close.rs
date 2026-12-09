@@ -390,22 +390,19 @@ pub(crate) async fn close_addressed_subscriptions_before(
     }
 }
 
-/// Retain every addressed partition of `community_id`. A subscription that
-/// reads mentions from any channel needs all of them, because the partition
-/// an event lands on is its channel's.
+/// Retain the addressed topic of `community_id`, which carries the mentions
+/// of every channel in it.
 pub(crate) async fn retain_addressed_topics(
     state: &AppState,
     community_id: buzz_core::CommunityId,
 ) {
-    for shard in buzz_pubsub::AddressedShard::all() {
-        state
-            .pubsub
-            .retain_topic_key(buzz_pubsub::EventTopicKey {
-                community_id,
-                topic: EventTopic::Addressed(shard),
-            })
-            .await;
-    }
+    state
+        .pubsub
+        .retain_topic_key(buzz_pubsub::EventTopicKey {
+            community_id,
+            topic: EventTopic::Addressed,
+        })
+        .await;
 }
 
 /// Release what [`retain_addressed_topics`] retained.
@@ -413,15 +410,13 @@ pub(crate) async fn release_addressed_topics(
     state: &AppState,
     community_id: buzz_core::CommunityId,
 ) {
-    for shard in buzz_pubsub::AddressedShard::all() {
-        state
-            .pubsub
-            .release_topic_key(buzz_pubsub::EventTopicKey {
-                community_id,
-                topic: EventTopic::Addressed(shard),
-            })
-            .await;
-    }
+    state
+        .pubsub
+        .release_topic_key(buzz_pubsub::EventTopicKey {
+            community_id,
+            topic: EventTopic::Addressed,
+        })
+        .await;
 }
 
 /// Test-only pause points, scoped to one task so parallel tests don't

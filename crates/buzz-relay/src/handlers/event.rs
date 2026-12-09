@@ -590,7 +590,7 @@ pub(crate) fn take_local_echo(state: &AppState, channel_event: &buzz_pubsub::Cha
         channel_event.event.id.to_bytes(),
     );
     let record = match channel_event.topic {
-        buzz_pubsub::EventTopic::Addressed(_) => &state.local_addressed_event_ids,
+        buzz_pubsub::EventTopic::Addressed => &state.local_addressed_event_ids,
         buzz_pubsub::EventTopic::Channel(_) | buzz_pubsub::EventTopic::Global => {
             &state.local_event_ids
         }
@@ -616,7 +616,7 @@ pub(crate) fn pubsub_route(
     channel_event: &buzz_pubsub::ChannelEvent,
 ) -> crate::subscription::FanoutRoute {
     match channel_event.topic {
-        buzz_pubsub::EventTopic::Addressed(_) => crate::subscription::FanoutRoute::Addressed,
+        buzz_pubsub::EventTopic::Addressed => crate::subscription::FanoutRoute::Addressed,
         buzz_pubsub::EventTopic::Channel(_) | buzz_pubsub::EventTopic::Global => {
             crate::subscription::FanoutRoute::Channel
         }

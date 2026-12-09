@@ -163,7 +163,7 @@ its periodic history read until the new subscription is live.
   lagging replica could miss a mention committed before live delivery was in
   place. When replica reads are enabled (`BUZZ_REPLICA_READ_MAX_AGE_MS`) this
   stays true, so a fleet-wide reconnect puts one primary read per addressed
-  REQ on top of the 17 topic confirmations each one makes.
+  REQ on top of the 2 topic confirmations each one makes.
 
 ## Limits of this extension
 
@@ -178,7 +178,7 @@ its periodic history read until the new subscription is live.
 
 ## Deployment
 
-All relays publish each mention to the addressed topics, whether or not they
+All relays publish each mention to its community's addressed topic, whether or not they
 serve the extension. Roll out in two steps:
 
 1. Deploy the publishing code to every relay.

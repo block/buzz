@@ -96,7 +96,7 @@ pub fn has_marker(filter: &Filter) -> bool {
     marker_values(filter).is_some_and(|values| values.contains(MARKER))
 }
 
-/// Whether `event` is published to an addressed partition as well as its
+/// Whether `event` is published to its community's addressed topic as well as its
 /// channel's topic: a mention kind that p-tags someone. One predicate for the
 /// publisher and for the registry's addressed index keys.
 pub fn is_addressed_event(event: &nostr::Event) -> bool {

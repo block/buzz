@@ -69,10 +69,7 @@ use crate::cache_invalidation::{
 use crate::conn_control::{conn_control_channel, ConnControl, ScopedConnControl};
 pub use crate::conn_control::{decode_nip_fi_disconnect, encode_nip_fi_disconnect};
 pub use crate::conn_control::{NipFiDisconnect, NipFiSubscription};
-pub use crate::topic::{
-    addressed_key, channel_key, global_key, AddressedShard, EventTopic, EventTopicKey,
-    ADDRESSED_SHARDS,
-};
+pub use crate::topic::{addressed_key, channel_key, global_key, EventTopic, EventTopicKey};
 
 /// A Nostr event received on a scoped Redis event topic, broadcast to local subscribers.
 #[derive(Debug, Clone)]
@@ -494,8 +491,8 @@ impl PubSubManager {
         publisher::publish_event(&self.pool, ctx, topic, event).await
     }
 
-    /// Publish a channel event to the addressed partition that carries its
-    /// channel. `channel_id` is the channel the relay stored the event under;
+    /// Publish a channel event to the community's addressed topic.
+    /// `channel_id` is the channel the relay stored the event under;
     /// receivers route by it and never read it from the event's tags.
     pub async fn publish_addressed_event(
         &self,

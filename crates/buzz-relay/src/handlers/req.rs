@@ -2009,10 +2009,10 @@ pub(crate) async fn claim_admitted_live(
     Some(owner)
 }
 
-/// How long Redis may take to confirm the addressed partitions.
+/// How long Redis may take to confirm the addressed and global topics.
 const ADDRESSED_CONFIRM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Wait until Redis confirms every addressed partition, and the global topic
+/// Wait until Redis confirms the addressed topic, and the global topic
 /// that channel-less mentions arrive on, for this connection's community, on
 /// the link epoch `at_claim` was read on and never a later one. A later change
 /// of the epoch closes the subscription (see `artifact_sync::watch_link`), so
@@ -2026,9 +2026,7 @@ pub(super) async fn confirm_addressed_live(
     if !at_claim.up {
         return false;
     }
-    let topics = buzz_pubsub::AddressedShard::all()
-        .map(EventTopic::Addressed)
-        .chain(std::iter::once(EventTopic::Global));
+    let topics = [EventTopic::Addressed, EventTopic::Global];
     let confirm_all = futures_util::future::join_all(
         topics.map(|topic| state.pubsub.confirm_topic(&conn.tenant, topic)),
     );
@@ -2666,43 +2664,36 @@ mod tests {
         claim_live_subscription(sub_id, filters, conn, state).await
     }
 
-    async fn shard_refcounts(state: &AppState, conn: &ConnectionState) -> Vec<usize> {
-        let mut counts = Vec::new();
-        for shard in buzz_pubsub::AddressedShard::all() {
-            counts.push(
-                state
-                    .pubsub
-                    .topic_refcount(&conn.tenant, EventTopic::Addressed(shard))
-                    .await,
-            );
-        }
-        counts
+    async fn addressed_refcount(state: &AppState, conn: &ConnectionState) -> usize {
+        state
+            .pubsub
+            .topic_refcount(&conn.tenant, EventTopic::Addressed)
+            .await
     }
 
-    /// An addressed claim retains every addressed partition once, a same-ID
+    /// An addressed claim retains the addressed topic once, a same-ID
     /// replacement keeps them retained, and CLOSE releases them.
     ///
     /// Mutation: drop `retain_addressed_topics` from `claim_admitted_live` →
     /// the first count is 0. Drop the `is_addressed` branch from
     /// `release_scope_topics` → the last count stays 1.
     #[tokio::test]
-    async fn addressed_claim_retains_every_partition_and_releases_them_on_close() {
+    async fn addressed_claim_retains_the_topic_and_releases_it_on_close() {
         let state = crate::state::tests::test_state().await;
         let (conn, _rx) = lifecycle_conn();
-        let shards = buzz_pubsub::ADDRESSED_SHARDS as usize;
         claim_addressed("m", &conn, &state).await.expect("claim");
-        assert_eq!(shard_refcounts(&state, &conn).await, vec![1; shards]);
+        assert_eq!(addressed_refcount(&state, &conn).await, 1);
         claim_addressed("m", &conn, &state).await.expect("replace");
         assert_eq!(
-            shard_refcounts(&state, &conn).await,
-            vec![1; shards],
+            addressed_refcount(&state, &conn).await,
+            1,
             "replacement is one holder"
         );
         // A second ID holds its own interest.
         claim_addressed("n", &conn, &state).await.expect("claim n");
-        assert_eq!(shard_refcounts(&state, &conn).await, vec![2; shards]);
+        assert_eq!(addressed_refcount(&state, &conn).await, 2);
 
-        // Replacing the ID with a plain subscription releases its partitions.
+        // Replacing the ID with a plain subscription releases the topic.
         claim_live_subscription(
             "n",
             scoped(&text_filters(), Some(&[uuid::Uuid::new_v4()])),
@@ -2711,7 +2702,7 @@ mod tests {
         )
         .await
         .expect("replace with a plain subscription");
-        assert_eq!(shard_refcounts(&state, &conn).await, vec![1; shards]);
+        assert_eq!(addressed_refcount(&state, &conn).await, 1);
 
         let conn = Arc::new(conn);
         super::super::close::handle_close(
@@ -2720,7 +2711,7 @@ mod tests {
             Arc::new((*state).clone()),
         )
         .await;
-        assert_eq!(shard_refcounts(&state, &conn).await, vec![0; shards]);
+        assert_eq!(addressed_refcount(&state, &conn).await, 0);
     }
 
     /// A connection holds at most MAX_ADDRESSED_SUBSCRIPTIONS_PER_CONN
@@ -2740,12 +2731,12 @@ mod tests {
                 .await
                 .expect("within the cap");
         }
-        let before = shard_refcounts(&state, &conn).await;
+        let before = addressed_refcount(&state, &conn).await;
         assert!(claim_addressed("extra", &conn, &state).await.is_none());
         assert!(!registered(&state, &conn, "extra"));
         assert_eq!(token(&conn, "extra").await, None, "no lifecycle entry");
         assert_eq!(
-            shard_refcounts(&state, &conn).await,
+            addressed_refcount(&state, &conn).await,
             before,
             "a refused claim retains nothing"
         );
