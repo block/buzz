@@ -516,5 +516,5 @@ Inspect the index or run the full Postgres + OpenSearch search test suite:
 ```sh
 curl -s 'localhost:9200/buzz-messages/_search?pretty'
 just test-search              # runs Postgres FTS + OpenSearch tests
-just test-search -E 'binary(postgres_opensearch_search)'
+just test-search -E 'binary(/^postgres_opensearch_/)'
 ```
