@@ -16,6 +16,7 @@ mod fenced_cache;
 mod host_cache;
 mod invite_preview;
 mod rejection;
+mod root_landing;
 
 /// Shared NIP-FI assertion evaluation, denial rendering, and key pairing.
 pub(crate) mod nip_fi_core;
