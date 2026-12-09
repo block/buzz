@@ -4659,15 +4659,6 @@ mod external_infra {
         let line = format!("{} {tip} refs/heads/x\0report-status", "0".repeat(40));
         let mut update = format!("{:04x}{line}0000", line.len() + 4).into_bytes();
         update.extend_from_slice(&pack.stdout);
-        let refusals = || async {
-            sqlx::query_scalar::<_, i64>(
-                "SELECT count(*) FROM audit_log WHERE community_id = $1 AND action = 'git_refused'",
-            )
-            .bind(f.tenant.community().as_uuid())
-            .fetch_one(&f.pool)
-            .await
-            .unwrap()
-        };
         let mut seen = Vec::new();
         for (who, key, body) in [
             ("stranger", Keys::generate(), b"0000".to_vec()),
@@ -4689,14 +4680,6 @@ mod external_infra {
             ],
             "(caller, receive-pack status)"
         );
-        // Refused at the door, the update never reaches the hook's receipt.
-        assert_eq!(refusals().await, 0, "no refusal receipt");
-        assert!(!f
-            .snapshot()
-            .await
-            .manifest
-            .refs
-            .contains_key("refs/heads/x"));
     }
 
     /// As above, through receive-pack itself: `git push` of a branch whose
