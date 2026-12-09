@@ -60,21 +60,23 @@ impl UserDeletionStore {
             return Err(DbError::DeletionSafety("reason exceeds 4096 bytes".into()));
         }
         let mut tx = self.pool.begin().await?;
-        sqlx::query(
+        let inserted: Option<uuid::Uuid> = sqlx::query_scalar(
             "INSERT INTO entity_deletion_requests (target, requested_by, reason)
-             VALUES ($1, $2, $3) ON CONFLICT (entity_type, target) DO NOTHING",
+             VALUES ($1, $2, $3) ON CONFLICT DO NOTHING RETURNING id",
         )
         .bind(&target)
         .bind(requested_by)
         .bind(reason)
-        .execute(&mut *tx)
+        .fetch_optional(&mut *tx)
         .await?;
         // scope-lint: manual: only entity_deletion_requests, not a tenant table; {} is columns
         let mut request: EntityRequest = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT {REQUEST_COLUMNS}
-             FROM entity_deletion_requests WHERE entity_type = 'user' AND target = $1 FOR UPDATE",
+             FROM entity_deletion_requests WHERE entity_type = 'user' AND target = $1
+               AND ($2::uuid IS NULL OR id = $2) FOR UPDATE",
         )))
         .bind(&target)
+        .bind(inserted)
         .fetch_one(&mut *tx)
         .await?;
         if request.requested_by != requested_by
