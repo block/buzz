@@ -2409,14 +2409,18 @@ async fn query_member_events(
             async move {
                 // The route was resolved from client-carried `consistency`
                 // intent in phase 1 (`resolve_read_route`). `Writer` pins the
-                // read to the writer pool (`query_events`); `Routed` takes the
+                // read to the writer pool under the per-pod strong-read cap,
+                // one permit per filter (`query_events_strong`); `Routed` takes the
                 // replica-eligible path. Only these two directions exist — the
                 // inverse "force replica" is deliberately unrepresentable.
                 // A routed latest-state author lookup shares its rows with
                 // identical concurrent ones; phase 3 still scopes them per
                 // request.
                 let result = match read_route {
-                    ReadRoute::Writer => db.query_events(query.scope(), &query).await.map(Arc::new),
+                    ReadRoute::Writer => db
+                        .query_events_strong("bridge_query", query.scope(), &query)
+                        .await
+                        .map(Arc::new),
                     ReadRoute::Routed => match crate::shared_lookups::lookup_key(&query) {
                         Some(key) => {
                             lookups
@@ -2468,6 +2472,22 @@ async fn query_member_events(
                 }
             }
             Err(e) => {
+                // Names the caller of a shed strong read by its filter shape
+                // (no tag values) and actor type.
+                if e.is_connection_unavailable()
+                    && matches!(extract_consistency(&raw_filters[idx]), Consistency::Strong)
+                {
+                    let kinds: Vec<u16> =
+                        filter.kinds.iter().flatten().map(|k| k.as_u16()).collect();
+                    let tag_keys: String =
+                        filter.generic_tags.keys().map(|t| t.as_char()).collect();
+                    tracing::warn!(
+                        ?kinds,
+                        tag_keys,
+                        actor = crate::metrics::actor_type(caller.admitted_agent),
+                        "strong read refused: database unavailable"
+                    );
+                }
                 return Err(db_read_error("query error", &e));
             }
         }
@@ -11529,6 +11549,121 @@ pub(crate) mod postgres_tests {
         );
 
         drop(held);
+        fx.drop().await;
+    }
+
+    /// `"consistency": "strong"` filters read the writer under the per-pod
+    /// strong-read cap, one permit per filter. A two-filter strong request
+    /// holds both permits of a cap of two at once, so filter fan-out cannot
+    /// slip past the cap. With every permit taken, a strong filter answers
+    /// 503 `database unavailable` within the permit wait, even beside a
+    /// routed filter, while routed reads and other writer reads still serve.
+    /// Mutations: count the cap once per request, or call `query_events` in
+    /// the `Writer` arm → RED.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn strong_reads_are_capped_per_filter_and_shed_as_retryable() {
+        use std::time::{Duration, Instant};
+        let fx = cancel_fixture().await;
+        let gate = fx.state.db.strong_read_gate().clone();
+        let strong =
+            serde_json::json!({"kinds": [9], "#h": [&fx.channel], "consistency": "strong"});
+        let routed = serde_json::json!({"kinds": [9], "#h": [&fx.channel]});
+        let query = |filters: &[&Value]| {
+            fx.post(
+                "/query",
+                serde_json::to_vec(filters).expect("json"),
+                axum::http::HeaderMap::new(),
+            )
+        };
+
+        let (status, body) = query(&[&strong, &strong]).await;
+        assert_eq!(status, StatusCode::OK, "healthy strong read: {body}");
+        assert!(
+            body.to_string().contains("root needle"),
+            "strong hit: {body}"
+        );
+
+        // Both strong filters block on a locked `events` table; the request
+        // must hold both permits while they wait.
+        assert_eq!(gate.set_limit(2), 2);
+        let mut locker = fx.writer.begin().await.expect("begin locker");
+        sqlx::query("LOCK TABLE events IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *locker)
+            .await
+            .expect("lock writer events");
+        let probe = async {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let saturated = loop {
+                match gate.admit(Duration::ZERO).await {
+                    None => break true,
+                    Some(_) if Instant::now() >= deadline => break false,
+                    Some(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+                }
+            };
+            locker.rollback().await.expect("unlock");
+            saturated
+        };
+        let ((status, body), saturated) = tokio::join!(query(&[&strong, &strong]), probe);
+        assert!(
+            saturated,
+            "one two-filter strong request must hold both permits"
+        );
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "strong reads finish once unlocked: {body}"
+        );
+        assert_eq!(gate.set_limit(gate.ceiling()), gate.ceiling());
+
+        // Every permit taken: strong filters shed fast as retryable; routed
+        // and other writer reads keep serving.
+        let mut held = Vec::new();
+        while let Some(permit) = gate.admit(Duration::ZERO).await {
+            held.push(permit);
+        }
+        for filters in [&[&strong][..], &[&routed, &strong][..]] {
+            let started = Instant::now();
+            let (status, body) = query(filters).await;
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "shed took {:?}",
+                started.elapsed()
+            );
+            assert_eq!(
+                (status, body["error"].as_str()),
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Some(super::super::DATABASE_UNAVAILABLE)
+                ),
+                "capped strong read: {body}"
+            );
+        }
+        let (status, body) = query(&[&routed]).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "routed read under a full strong cap: {body}"
+        );
+        let mut writer_query = buzz_db::EventQuery::for_community(fx.community);
+        writer_query.channel_id = Some(fx.channel.parse().expect("channel uuid"));
+        writer_query.kinds = Some(vec![9]);
+        let rows = fx
+            .state
+            .db
+            .query_events(writer_query.scope(), &writer_query)
+            .await
+            .expect("other writer reads still serve under a full strong cap");
+        assert_eq!(rows.len(), 1, "writer read sees the root");
+
+        drop(held);
+        let (status, body) = query(&[&strong]).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "released permits admit strong reads: {body}"
+        );
+
         fx.drop().await;
     }
 

@@ -2733,6 +2733,44 @@ impl Db {
         .await
     }
 
+    /// [`Db::query_events`] for a client read pinned to the writer, such as a
+    /// relay HTTP read carrying `"consistency": "strong"`.
+    ///
+    /// Each call holds a [`Db::strong_read_gate`] permit for its query, so a
+    /// fleet-wide burst of these reads, however many filters each request
+    /// carries, cannot crowd out the authentication, membership and
+    /// moderation reads only the writer serves. A read that waits a second
+    /// without a permit is rejected with the retryable
+    /// [`sqlx::Error::PoolTimedOut`] and never runs. Recorded on
+    /// `buzz_db_route_decision{path}` as `decision="writer", reason="strong"`
+    /// or `decision="rejected", reason="strong_read_cap"`.
+    pub async fn query_events_strong(
+        &self,
+        path: &'static str,
+        scope: Scope,
+        q: &EventQuery,
+    ) -> Result<Vec<StoredEvent>> {
+        let permit = self
+            .strong_reads
+            .admit(crate::runtime::STRONG_READ_PERMIT_WAIT)
+            .await;
+        let (decision, reason) = match permit {
+            Some(_) => ("writer", "strong"),
+            None => ("rejected", "strong_read_cap"),
+        };
+        metrics::counter!(
+            "buzz_db_route_decision",
+            "path" => path,
+            "decision" => decision,
+            "reason" => reason,
+        )
+        .increment(1);
+        let Some(_permit) = permit else {
+            return Err(sqlx::Error::PoolTimedOut.into());
+        };
+        self.query_events(scope, q).await
+    }
+
     /// Query authoritative event state that directly controls a durable event
     /// mutation or its post-commit side effects.
     ///
