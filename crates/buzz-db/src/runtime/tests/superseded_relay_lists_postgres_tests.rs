@@ -201,7 +201,6 @@ fn plan_summary(db_url: &str, host: Option<&str>) -> Vec<(String, String, i64, i
 /// report check → RED; partition the plan by kind but not channel → RED;
 /// order ties by `id DESC` → RED; drop the mention delete → RED; partition
 /// the plan without the community → RED.
-#[cfg(unix)]
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn script_deletes_only_superseded_relay_lists() {
@@ -371,7 +370,6 @@ async fn script_deletes_only_superseded_relay_lists() {
 }
 
 /// A host scopes the plan and the script to that community.
-#[cfg(unix)]
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn script_with_a_host_touches_only_that_community() {
@@ -446,7 +444,6 @@ async fn finish(child: std::process::Child) -> std::process::Output {
 /// batch deletes nothing and the script skips the community.
 ///
 /// Mutation: check the community before taking the lock → RED.
-#[cfg(unix)]
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn batch_reads_the_community_after_the_deletion_lock() {
@@ -487,7 +484,6 @@ async fn batch_reads_the_community_after_the_deletion_lock() {
 /// moderation report targets by then stays, though the plan listed it.
 ///
 /// Mutation: drop the report check from the batch → RED.
-#[cfg(unix)]
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn batch_keeps_a_row_reported_after_the_plan() {
@@ -522,7 +518,6 @@ async fn batch_keeps_a_row_reported_after_the_plan() {
 /// then fails because candidates remain.
 ///
 /// Mutation: let a failed batch stop the script → RED.
-#[cfg(unix)]
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn a_failed_batch_skips_only_its_community() {
@@ -588,7 +583,6 @@ async fn seed_list(pool: &PgPool, seed: &mut Seed, mentions: &[usize]) -> (Vec<V
 /// batch would delete and leaves every row.
 ///
 /// Mutation: commit the rehearsal batches → RED.
-#[cfg(unix)]
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn rehearse_rolls_back_every_batch() {
@@ -631,7 +625,6 @@ async fn rehearse_rolls_back_every_batch() {
 /// A rehearsal fails when a batch fails, so it can prove the timeouts.
 ///
 /// Mutation: let a rehearsal succeed after a failed batch → RED.
-#[cfg(unix)]
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn a_rehearsal_with_a_failed_batch_fails() {
@@ -662,7 +655,6 @@ async fn a_rehearsal_with_a_failed_batch_fails() {
 /// limit, and a row over the limit goes alone.
 ///
 /// Mutation: ignore the mention limit → RED.
-#[cfg(unix)]
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn max_mentions_bounds_the_mention_rows_of_a_batch() {
@@ -695,7 +687,6 @@ async fn max_mentions_bounds_the_mention_rows_of_a_batch() {
 /// next run goes on.
 ///
 /// Mutation: ignore the batch limit → RED.
-#[cfg(unix)]
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn max_batches_stops_after_the_limit() {
