@@ -668,8 +668,8 @@ pub(super) async fn committed_for_read(
 /// Before governance first applies to `repo`, adopt any legacy chain built
 /// on its row, as a load would while it is still ungoverned: once governed,
 /// adoption is refused and that chain would strand every later write. A
-/// reservation without a committed manifest is initialized from the cache
-/// or the canonical empty manifest. A cache at or trailing the row, or one that is
+/// reservation without a committed manifest is initialized only if its
+/// pointer exists. A cache at or trailing the row, or one that is
 /// already stranded (a fork, a longer chain) is left as it is. Errors refuse
 /// the governance write.
 pub(crate) async fn adopt_before_governing(
@@ -682,24 +682,6 @@ pub(crate) async fn adopt_before_governing(
         .map_err(|e| hydrate_failed(repo, e))?;
     let row = row_manifest(state, tenant, repo, cache.as_ref()).await?;
     let Some(row) = row else {
-        if cache.is_none() {
-            let bytes = Manifest::seed()
-                .canonical_bytes()
-                .map_err(|e| hydrate_failed(repo, e.into()))?;
-            let key = state
-                .git_store
-                .put_manifest(&bytes)
-                .await
-                .map_err(|e| hydrate_failed(repo, e.into()))?;
-            let digest = key
-                .strip_prefix("manifests/")
-                .ok_or_else(|| hydrate_failed(repo, HydrateError::InvalidPointer))?;
-            state
-                .db
-                .git_repo_seed_manifest(tenant.community(), repo, digest)
-                .await
-                .map_err(unavailable)?;
-        }
         return Ok(());
     };
     if cache.as_ref().is_some_and(|(_, digest, _)| *digest != row) {

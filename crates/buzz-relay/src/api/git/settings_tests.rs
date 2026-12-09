@@ -7025,14 +7025,22 @@ mod external_infra {
                     .await
                     .unwrap();
                 f.floor().await;
-                let digest = f
+                assert!(
+                    super::super::super::land::committed_for_read(&f.state, &f.tenant, &empty)
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
+                let released = f
                     .state
                     .db
-                    .git_repo_manifest(f.tenant.community(), &empty)
+                    .release_repo_name(Scope::Home(f.tenant.community()), &empty.name, &empty.owner)
                     .await
-                    .unwrap()
-                    .expect("the floor pins empty reservations");
-                assert!(manifest_at(&f, &digest).await.is_seed());
+                    .unwrap();
+                assert_eq!(
+                    released, 1,
+                    "an incomplete announcement can release its name"
+                );
             } else {
                 f.govern(
                     &f.owner,
