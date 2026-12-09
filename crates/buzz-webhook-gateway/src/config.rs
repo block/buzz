@@ -58,6 +58,8 @@ pub struct Config {
     pub management_origins: HashMap<String, String>,
     /// Shared source agents and their admins, keyed by community relay host.
     pub shared_sources: HashMap<String, SharedSources>,
+    /// Hosts whose relay fleet is ready to enforce recipient-directed writes.
+    pub dm_communities: HashSet<String>,
     /// Scheme of the URL providers deliver to, reported as `delivery_url`.
     pub public_scheme: RelayScheme,
     /// Optional hostname for every integration's public delivery URL.
@@ -236,7 +238,20 @@ impl Config {
         }) {
             return Err(ConfigError::Invalid("BUZZ_WEBHOOK_SHARED_SOURCES"));
         }
+        let dm_communities: HashSet<String> = env
+            .get("BUZZ_WEBHOOK_DM_COMMUNITIES")
+            .map(|value| serde_json::from_str(value))
+            .transpose()
+            .map_err(|_| ConfigError::Invalid("BUZZ_WEBHOOK_DM_COMMUNITIES"))?
+            .unwrap_or_default();
+        if dm_communities
+            .iter()
+            .any(|host| !valid_community_host(host))
+        {
+            return Err(ConfigError::Invalid("BUZZ_WEBHOOK_DM_COMMUNITIES"));
+        }
         Ok(Self {
+            dm_communities,
             management_origins,
             shared_sources,
             listen_addr,

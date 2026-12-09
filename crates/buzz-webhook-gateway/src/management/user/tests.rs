@@ -125,6 +125,7 @@ async fn exercise(store: Arc<dyn Store>) {
     });
     let origin = "https://gateway.example.org";
     let state = AppState {
+        dm_communities: Default::default(),
         store: store.clone(),
         secrets: Arc::new(
             SecretKeyring::new(vec![SecretKey::new("test", &[5; 32]).unwrap()]).unwrap(),
@@ -691,6 +692,7 @@ async fn owner_list_pages_by_encoded_size() {
                 message_expr: expression.clone(),
                 message_data_expr: expression.clone(),
                 group_key_expr: expression.clone(),
+                ..Default::default()
             },
             ..Default::default()
         },
@@ -732,6 +734,7 @@ const ORIGIN: &str = "https://gateway.example.org";
 
 fn app(store: Arc<MemoryStore>, address: &str, shared: HashMap<String, SharedSources>) -> Router {
     crate::router(AppState {
+        dm_communities: Arc::new([address.to_owned()].into()),
         store,
         secrets: Arc::new(
             SecretKeyring::new(vec![SecretKey::new("test", &[5; 32]).unwrap()]).unwrap(),
@@ -1197,5 +1200,29 @@ async fn agents_nip_oa_owner_wins_over_a_listed_admin() {
     assert_eq!(
         h.save("POST", &format!("{path}/delete"), &none).await.0,
         StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn owner_selects_dm_by_recipient_expression() {
+    let h = Harness::new().await;
+    let mut config = h.configure("pagerduty", 1);
+    config["delivery_mode"] = "caller_selects_dm".into();
+    let (status, body) = h.save("POST", "/v1/integrations", &config).await;
+    assert_eq!(
+        (status, body["field"].as_str()),
+        (StatusCode::BAD_REQUEST, Some("recipient_pubkey_expr"))
+    );
+    config["recipient_pubkey_expr"] = "payload.user_id".into();
+    let (status, created) = h.save("POST", "/v1/integrations", &config).await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    assert_eq!(created["recipient_pubkey_expr"], "payload.user_id");
+    let path = format!("/v1/integrations/{}", created["id"].as_str().unwrap());
+    let edit = serde_json::json!({"operation_id": Uuid::new_v4(), "revision":2,
+        "channel_expr":"payload.channel","recipient_pubkey_expr":"payload.target"});
+    let (status, body) = h.save("PUT", &path, &edit).await;
+    assert_eq!(
+        (status, body["field"].as_str()),
+        (StatusCode::BAD_REQUEST, Some("channel_expr"))
     );
 }
