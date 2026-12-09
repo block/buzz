@@ -7215,6 +7215,56 @@ mod external_infra {
         .unwrap()
     }
 
+    /// A repository that had no pointer when governance applied, and then
+    /// gained one from a relay that predates the land, is not served from
+    /// that pointer: with no committed manifest, a governed door accepts only
+    /// the announcement seed.
+    #[tokio::test]
+    #[ignore = "requires isolated Postgres, Redis and MinIO"]
+    async fn governed_doors_refuse_a_late_pointer_with_no_committed_manifest() {
+        use super::super::super::land::{committed_for_read, committed_for_write, coordinate};
+        let mut f = Fixture::new().await;
+        let event = announce_fresh(&mut f, nostr::Timestamp::now());
+        assert!(store_announcement(&f, &event).await.reserved);
+        f.floor().await;
+        let source = f.scratch.path().join("late");
+        std::fs::create_dir(&source).unwrap();
+        git(&source, &["init", "--initial-branch=main"]).await;
+        git(&source, &["config", "user.name", "Git settings test"]).await;
+        git(
+            &source,
+            &["config", "user.email", "git-settings@example.invalid"],
+        )
+        .await;
+        git(&source, &["commit", "--allow-empty", "-m", "late"]).await;
+        super::super::super::cas_publish::cas_publish(
+            &f.state.git_store,
+            &f.tenant,
+            &source,
+            &f.owner.public_key().to_hex(),
+            &f.repo,
+            &super::super::super::cas_publish::ParentState::fresh(),
+            &super::super::super::cas_publish::snapshot_workspace(&source)
+                .await
+                .unwrap(),
+            limits(0),
+        )
+        .await
+        .unwrap();
+        let repo = coordinate(&f.owner.public_key().to_hex(), &f.repo);
+        let read = committed_for_read(&f.state, &f.tenant, &repo)
+            .await
+            .map(|loaded| loaded.map(|(digest, _)| digest))
+            .map_err(|response| response.status());
+        assert_eq!(read, Err(StatusCode::CONFLICT), "read");
+        let write = committed_for_write(&f.state, &f.tenant, &repo)
+            .await
+            .map(|loaded| loaded.map(|(_, digest, _)| digest))
+            .map_err(|response| response.status());
+        assert_eq!(write, Err(StatusCode::CONFLICT), "write");
+        assert_eq!(row(&f).await, None, "nothing pinned the late pointer");
+    }
+
     async fn row(f: &Fixture) -> Option<String> {
         f.state
             .db
