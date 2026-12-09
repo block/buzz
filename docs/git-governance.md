@@ -349,10 +349,22 @@ receipt may have been recorded" when it would have refused it. A lost
 acknowledgement can't be produced in a test, so a unit test pins the source
 instead.
 
-**Discussion audience is outside the models.** `GitGovernance` starts from a
-resolved repository and governs Git reads and changes. The relay resolves
-repository events and checks discussion audience in SQL
-(`buzz-db`'s `git_visibility`).
+**Discussion audience is modeled apart from `GitGovernance`.**
+`GitGovernance` still starts from a resolved repository and covers Git reads
+and changes. `GitDiscussionAudience.tla` (`MCGitDiscussionAudience.tla`,
+checked in `docs/spec/check.sh`) models NIP-34 and discussion visibility
+separately: three-state coordinate stamps (`Resolved`, `Unresolved`,
+`NotRepo`), rolling-upgrade legacy writes (`Unresolved` on disk, resolved on
+read), open-to-private channel flips, live-subscription eviction and
+re-admission, credential channel scope, and Git-only grants across `live`,
+`req`, `search`, and `count`. TLC checks five properties
+(`NeverDeliversUnresolved`, `DeliversOnlyToAudience`, `NothingAfterEvict`,
+`GitGrantGivesNoAudience`, and `ReplyWaitsForRoot`) over its small bounded
+casts (two channels, two repositories, four events, up to four readers) and
+verifies six seeded faults plus a reachability check (`NeverDelivers`). The
+model stops at one parent hop and leaves SQL ancestry traversal, the 16-hop /
+128-node walk cap, multi-owner `30618` ref-state bindings, and production
+query plumbing to `buzz-db`'s `git_visibility` and trace replay.
 
 **Conformance replay checks traces that ran.** `buzz_conformance::git_land`
 replays the land's trace against an independent checker, only in runs with a
