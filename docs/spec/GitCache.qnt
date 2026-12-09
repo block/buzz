@@ -65,6 +65,9 @@ module gitcache {
   // after the PUT), the push is refused with 503, and the cache is at most
   // advanced to the row (`advance` in land.rs). Off, nothing advances it.
   const FIX_BOUND: bool
+  // An absent or seed cache is advanced once the row is HOPS deep; without
+  // it, a delayed cache write on the seed can leave the cache past the bound.
+  const FIX_SEED_BOUND: bool
   // The advance's own lease: its acquire refuses once frozen (503) and its
   // PUT runs inside `protect`, so it can't write after the freeze. Off drops
   // both, and the advance writes the object store unleased. Model-only: no
@@ -184,10 +187,13 @@ module gitcache {
   action load(p: int): bool = {
     val r = if (row == NONE) cache else row   // seed an empty row
     val repair = not(FIX_NO_DOOR_WRITE) and r != NONE and cache != r and trails(r, cache)
-    // At the bound: exactly HOPS behind the row (FIX_BOUND). A seed cache is
-    // never at it: `trails` in land.rs counts the seed as 0 hops behind.
-    val atBound = FIX_BOUND and row != NONE and cache != NONE and not(isSeed(cache))
-      and within(manifests, row, cache, HOPS) and not(within(manifests, row, cache, HOPS - 1))
+    // At the bound: exactly HOPS behind the row (FIX_BOUND). An absent or seed
+    // cache trails at any depth, yet a land's delayed cache write conditioned
+    // on it can still win; it is at the bound once the row is HOPS deep
+    // (FIX_SEED_BOUND).
+    val atBound = FIX_BOUND and row != NONE and (
+      if (cache == NONE or isSeed(cache)) FIX_SEED_BOUND and not(within(manifests, row, NONE, HOPS))
+      else within(manifests, row, cache, HOPS) and not(within(manifests, row, cache, HOPS - 1)))
     val outcome =
       if (FIX_SEED_GOVERNED and governed and row == NONE and cache != NONE and not(isSeed(cache))) "refuse"
       else if (r == NONE or cache == r) "same"
@@ -221,7 +227,9 @@ module gitcache {
       manifests' = manifests, nextId' = nextId, seeded' = seeded,
       governed' = governed, frozen' = frozen, leases' = leases,
       legacyLeft' = legacyLeft, outOfBand' = outOfBand,
-      clobbered' = (clobbered or (advanced and not(within(manifests, r, cache, ALL_HOPS)))),
+      // As for a land's cache write, replacing nothing or the seed loses nothing.
+      clobbered' = (clobbered or (advanced and cache != NONE and not(manifests.get(cache).seed)
+        and not(within(manifests, r, cache, ALL_HOPS)))),
       enabling' = enabling, racedPush' = racedPush, governedNoRow' = governedNoRow,
     }
   }
@@ -463,21 +471,21 @@ module gitcache {
 module fixed {
   import gitcache(FIX_NO_DOOR_WRITE = true, FIX_TRAILS = true, FIX_SEED_TRAILS = true, FIX_EXACT_SEED = true,
     FIX_ADOPT_CHAIN = true, GUARD_UNGOVERNED = true, GUARD_DESCENDS = true, GUARD_SWEEP = true, GUARD_SWEEP_ERRORS = true, GUARD_SWEEP_FRESH = true,
-    HOPS = 32, FIX_BOUND = true, FIX_SWEEP_SEEDS = true, FIX_SEED_GOVERNED = true, GUARD_ADVANCE_LEASE = true).*
+    HOPS = 32, FIX_BOUND = true, FIX_SEED_BOUND = true, FIX_SWEEP_SEEDS = true, FIX_SEED_GOVERNED = true, GUARD_ADVANCE_LEASE = true).*
 }
 
 // Disabling cache fencing and recovery violates safety.
 module current {
   import gitcache(FIX_NO_DOOR_WRITE = false, FIX_TRAILS = false, FIX_SEED_TRAILS = false, FIX_EXACT_SEED = false,
     FIX_ADOPT_CHAIN = false, GUARD_UNGOVERNED = true, GUARD_DESCENDS = true, GUARD_SWEEP = true, GUARD_SWEEP_ERRORS = true, GUARD_SWEEP_FRESH = true,
-    HOPS = 32, FIX_BOUND = false, FIX_SWEEP_SEEDS = false, FIX_SEED_GOVERNED = false, GUARD_ADVANCE_LEASE = true).*
+    HOPS = 32, FIX_BOUND = false, FIX_SEED_BOUND = false, FIX_SWEEP_SEEDS = false, FIX_SEED_GOVERNED = false, GUARD_ADVANCE_LEASE = true).*
 }
 
 // A door repairs a trailing cache with no lease: violates noWriteAfterFreeze.
 module doorWriteOnly {
   import gitcache(FIX_NO_DOOR_WRITE = false, FIX_TRAILS = true, FIX_SEED_TRAILS = true, FIX_EXACT_SEED = true,
     FIX_ADOPT_CHAIN = true, GUARD_UNGOVERNED = true, GUARD_DESCENDS = true, GUARD_SWEEP = true, GUARD_SWEEP_ERRORS = true, GUARD_SWEEP_FRESH = true,
-    HOPS = 32, FIX_BOUND = true, FIX_SWEEP_SEEDS = true, FIX_SEED_GOVERNED = true, GUARD_ADVANCE_LEASE = true).*
+    HOPS = 32, FIX_BOUND = true, FIX_SEED_BOUND = true, FIX_SWEEP_SEEDS = true, FIX_SEED_GOVERNED = true, GUARD_ADVANCE_LEASE = true).*
 }
 
 // Only the row's direct parent trails: two lost cache writes violate
@@ -485,35 +493,35 @@ module doorWriteOnly {
 module oneHopTrailOnly {
   import gitcache(FIX_NO_DOOR_WRITE = true, FIX_TRAILS = false, FIX_SEED_TRAILS = true, FIX_EXACT_SEED = true,
     FIX_ADOPT_CHAIN = true, GUARD_UNGOVERNED = true, GUARD_DESCENDS = true, GUARD_SWEEP = true, GUARD_SWEEP_ERRORS = true, GUARD_SWEEP_FRESH = true,
-    HOPS = 32, FIX_BOUND = true, FIX_SWEEP_SEEDS = true, FIX_SEED_GOVERNED = true, GUARD_ADVANCE_LEASE = true).*
+    HOPS = 32, FIX_BOUND = true, FIX_SEED_BOUND = true, FIX_SWEEP_SEEDS = true, FIX_SEED_GOVERNED = true, GUARD_ADVANCE_LEASE = true).*
 }
 
 // The seed that wins after a first push does not trail: violates noStrand.
 module seedRaceOnly {
   import gitcache(FIX_NO_DOOR_WRITE = true, FIX_TRAILS = true, FIX_SEED_TRAILS = false, FIX_EXACT_SEED = false,
     FIX_ADOPT_CHAIN = true, GUARD_UNGOVERNED = true, GUARD_DESCENDS = true, GUARD_SWEEP = true, GUARD_SWEEP_ERRORS = true, GUARD_SWEEP_FRESH = true,
-    HOPS = 32, FIX_BOUND = true, FIX_SWEEP_SEEDS = true, FIX_SEED_GOVERNED = true, GUARD_ADVANCE_LEASE = true).*
+    HOPS = 32, FIX_BOUND = true, FIX_SEED_BOUND = true, FIX_SWEEP_SEEDS = true, FIX_SEED_GOVERNED = true, GUARD_ADVANCE_LEASE = true).*
 }
 
 // Only a direct legacy child is adopted: two legacy pushes violate noStrand.
 module oneHopAdoptOnly {
   import gitcache(FIX_NO_DOOR_WRITE = true, FIX_TRAILS = true, FIX_SEED_TRAILS = true, FIX_EXACT_SEED = true,
     FIX_ADOPT_CHAIN = false, GUARD_UNGOVERNED = true, GUARD_DESCENDS = true, GUARD_SWEEP = true, GUARD_SWEEP_ERRORS = true, GUARD_SWEEP_FRESH = true,
-    HOPS = 32, FIX_BOUND = true, FIX_SWEEP_SEEDS = true, FIX_SEED_GOVERNED = true, GUARD_ADVANCE_LEASE = true).*
+    HOPS = 32, FIX_BOUND = true, FIX_SEED_BOUND = true, FIX_SWEEP_SEEDS = true, FIX_SEED_GOVERNED = true, GUARD_ADVANCE_LEASE = true).*
 }
 
 // Adoption without the governance check: violates governedMovesOnlyByLand.
 module adoptGovernedOnly {
   import gitcache(FIX_NO_DOOR_WRITE = true, FIX_TRAILS = true, FIX_SEED_TRAILS = true, FIX_EXACT_SEED = true,
     FIX_ADOPT_CHAIN = true, GUARD_UNGOVERNED = false, GUARD_DESCENDS = true, GUARD_SWEEP = true, GUARD_SWEEP_ERRORS = true, GUARD_SWEEP_FRESH = true,
-    HOPS = 32, FIX_BOUND = true, FIX_SWEEP_SEEDS = true, FIX_SEED_GOVERNED = true, GUARD_ADVANCE_LEASE = true).*
+    HOPS = 32, FIX_BOUND = true, FIX_SEED_BOUND = true, FIX_SWEEP_SEEDS = true, FIX_SEED_GOVERNED = true, GUARD_ADVANCE_LEASE = true).*
 }
 
 // Adoption without the ancestry check: violates rowLinear.
 module adoptForkOnly {
   import gitcache(FIX_NO_DOOR_WRITE = true, FIX_TRAILS = true, FIX_SEED_TRAILS = true, FIX_EXACT_SEED = true,
     FIX_ADOPT_CHAIN = true, GUARD_UNGOVERNED = true, GUARD_DESCENDS = false, GUARD_SWEEP = true, GUARD_SWEEP_ERRORS = true, GUARD_SWEEP_FRESH = true,
-    HOPS = 32, FIX_BOUND = true, FIX_SWEEP_SEEDS = true, FIX_SEED_GOVERNED = true, GUARD_ADVANCE_LEASE = true).*
+    HOPS = 32, FIX_BOUND = true, FIX_SEED_BOUND = true, FIX_SWEEP_SEEDS = true, FIX_SEED_GOVERNED = true, GUARD_ADVANCE_LEASE = true).*
 }
 
 // Any empty parentless manifest counts as the seed: a land overwrites a
@@ -521,7 +529,7 @@ module adoptForkOnly {
 module looseSeedOnly {
   import gitcache(FIX_NO_DOOR_WRITE = true, FIX_TRAILS = true, FIX_SEED_TRAILS = true, FIX_EXACT_SEED = false,
     FIX_ADOPT_CHAIN = true, GUARD_UNGOVERNED = true, GUARD_DESCENDS = true, GUARD_SWEEP = true, GUARD_SWEEP_ERRORS = true, GUARD_SWEEP_FRESH = true,
-    HOPS = 32, FIX_BOUND = true, FIX_SWEEP_SEEDS = true, FIX_SEED_GOVERNED = true, GUARD_ADVANCE_LEASE = true).*
+    HOPS = 32, FIX_BOUND = true, FIX_SEED_BOUND = true, FIX_SWEEP_SEEDS = true, FIX_SEED_GOVERNED = true, GUARD_ADVANCE_LEASE = true).*
 }
 
 // The enable governs with no sweep while a legacy push waits to be adopted:
@@ -531,7 +539,7 @@ module governUnreconciled {
   import gitcache(FIX_NO_DOOR_WRITE = true, FIX_TRAILS = true, FIX_SEED_TRAILS = true, FIX_EXACT_SEED = true,
     FIX_ADOPT_CHAIN = true, GUARD_UNGOVERNED = true, GUARD_DESCENDS = true,
     GUARD_SWEEP = false, GUARD_SWEEP_ERRORS = true, GUARD_SWEEP_FRESH = true,
-    HOPS = 32, FIX_BOUND = true, FIX_SWEEP_SEEDS = true, FIX_SEED_GOVERNED = true, GUARD_ADVANCE_LEASE = true).*
+    HOPS = 32, FIX_BOUND = true, FIX_SEED_BOUND = true, FIX_SWEEP_SEEDS = true, FIX_SEED_GOVERNED = true, GUARD_ADVANCE_LEASE = true).*
 }
 
 // The enable governs after a sweep whose check failed, as reusing
@@ -540,7 +548,7 @@ module sweepSwallowsOnly {
   import gitcache(FIX_NO_DOOR_WRITE = true, FIX_TRAILS = true, FIX_SEED_TRAILS = true,
     FIX_EXACT_SEED = true, FIX_ADOPT_CHAIN = true, GUARD_UNGOVERNED = true, GUARD_DESCENDS = true,
     GUARD_SWEEP = true, GUARD_SWEEP_ERRORS = false, GUARD_SWEEP_FRESH = true,
-    HOPS = 32, FIX_BOUND = true, FIX_SWEEP_SEEDS = true, FIX_SEED_GOVERNED = true, GUARD_ADVANCE_LEASE = true).*
+    HOPS = 32, FIX_BOUND = true, FIX_SEED_BOUND = true, FIX_SWEEP_SEEDS = true, FIX_SEED_GOVERNED = true, GUARD_ADVANCE_LEASE = true).*
 }
 
 // The sweep runs on a stale check that says the repository is ungoverned
@@ -549,7 +557,7 @@ module sweepStaleOnly {
   import gitcache(FIX_NO_DOOR_WRITE = true, FIX_TRAILS = true, FIX_SEED_TRAILS = true,
     FIX_EXACT_SEED = true, FIX_ADOPT_CHAIN = true, GUARD_UNGOVERNED = true, GUARD_DESCENDS = true,
     GUARD_SWEEP = true, GUARD_SWEEP_ERRORS = true, GUARD_SWEEP_FRESH = false,
-    HOPS = 32, FIX_BOUND = true, FIX_SWEEP_SEEDS = true, FIX_SEED_GOVERNED = true, GUARD_ADVANCE_LEASE = true).*
+    HOPS = 32, FIX_BOUND = true, FIX_SEED_BOUND = true, FIX_SWEEP_SEEDS = true, FIX_SEED_GOVERNED = true, GUARD_ADVANCE_LEASE = true).*
 }
 
 // A cache more than HOPS behind strands writes. A row without a manifest
@@ -558,7 +566,7 @@ module r9 {
   import gitcache(FIX_NO_DOOR_WRITE = true, FIX_TRAILS = true, FIX_SEED_TRAILS = true,
     FIX_EXACT_SEED = true, FIX_ADOPT_CHAIN = true, GUARD_UNGOVERNED = true, GUARD_DESCENDS = true,
     GUARD_SWEEP = true, GUARD_SWEEP_ERRORS = true, GUARD_SWEEP_FRESH = true,
-    HOPS = 2, FIX_BOUND = false, FIX_SWEEP_SEEDS = false, FIX_SEED_GOVERNED = false, GUARD_ADVANCE_LEASE = true).*
+    HOPS = 2, FIX_BOUND = false, FIX_SEED_BOUND = false, FIX_SWEEP_SEEDS = false, FIX_SEED_GOVERNED = false, GUARD_ADVANCE_LEASE = true).*
 }
 
 // The bound within reach (HOPS = 2): the fixed code satisfies safety.
@@ -566,7 +574,7 @@ module fixedNearBound {
   import gitcache(FIX_NO_DOOR_WRITE = true, FIX_TRAILS = true, FIX_SEED_TRAILS = true,
     FIX_EXACT_SEED = true, FIX_ADOPT_CHAIN = true, GUARD_UNGOVERNED = true, GUARD_DESCENDS = true,
     GUARD_SWEEP = true, GUARD_SWEEP_ERRORS = true, GUARD_SWEEP_FRESH = true,
-    HOPS = 2, FIX_BOUND = true, FIX_SWEEP_SEEDS = true, FIX_SEED_GOVERNED = true, GUARD_ADVANCE_LEASE = true).*
+    HOPS = 2, FIX_BOUND = true, FIX_SEED_BOUND = true, FIX_SWEEP_SEEDS = true, FIX_SEED_GOVERNED = true, GUARD_ADVANCE_LEASE = true).*
 }
 
 // Lands that lose their cache writes leave the cache past the bound: every
@@ -575,7 +583,7 @@ module pastBoundOnly {
   import gitcache(FIX_NO_DOOR_WRITE = true, FIX_TRAILS = true, FIX_SEED_TRAILS = true,
     FIX_EXACT_SEED = true, FIX_ADOPT_CHAIN = true, GUARD_UNGOVERNED = true, GUARD_DESCENDS = true,
     GUARD_SWEEP = true, GUARD_SWEEP_ERRORS = true, GUARD_SWEEP_FRESH = true,
-    HOPS = 2, FIX_BOUND = false, FIX_SWEEP_SEEDS = true, FIX_SEED_GOVERNED = true, GUARD_ADVANCE_LEASE = true).*
+    HOPS = 2, FIX_BOUND = false, FIX_SEED_BOUND = false, FIX_SWEEP_SEEDS = true, FIX_SEED_GOVERNED = true, GUARD_ADVANCE_LEASE = true).*
 }
 
 // The enable leaves a row with no manifest alone: a legacy push after
@@ -585,7 +593,7 @@ module unseededEnableOnly {
   import gitcache(FIX_NO_DOOR_WRITE = true, FIX_TRAILS = true, FIX_SEED_TRAILS = true,
     FIX_EXACT_SEED = true, FIX_ADOPT_CHAIN = true, GUARD_UNGOVERNED = true, GUARD_DESCENDS = true,
     GUARD_SWEEP = true, GUARD_SWEEP_ERRORS = true, GUARD_SWEEP_FRESH = true,
-    HOPS = 32, FIX_BOUND = true, FIX_SWEEP_SEEDS = false, FIX_SEED_GOVERNED = true, GUARD_ADVANCE_LEASE = true).*
+    HOPS = 32, FIX_BOUND = true, FIX_SEED_BOUND = true, FIX_SWEEP_SEEDS = false, FIX_SEED_GOVERNED = true, GUARD_ADVANCE_LEASE = true).*
 }
 
 // The load seeds a governed empty row from any cache: violates noLateServe.
@@ -593,7 +601,7 @@ module seedGovernedOnly {
   import gitcache(FIX_NO_DOOR_WRITE = true, FIX_TRAILS = true, FIX_SEED_TRAILS = true,
     FIX_EXACT_SEED = true, FIX_ADOPT_CHAIN = true, GUARD_UNGOVERNED = true, GUARD_DESCENDS = true,
     GUARD_SWEEP = true, GUARD_SWEEP_ERRORS = true, GUARD_SWEEP_FRESH = true,
-    HOPS = 32, FIX_BOUND = true, FIX_SWEEP_SEEDS = true, FIX_SEED_GOVERNED = false, GUARD_ADVANCE_LEASE = true).*
+    HOPS = 32, FIX_BOUND = true, FIX_SEED_BOUND = true, FIX_SWEEP_SEEDS = true, FIX_SEED_GOVERNED = false, GUARD_ADVANCE_LEASE = true).*
 }
 
 // The advance's PUT outside its lease's `protect` can
@@ -603,5 +611,5 @@ module unleasedAdvanceOnly {
   import gitcache(FIX_NO_DOOR_WRITE = true, FIX_TRAILS = true, FIX_SEED_TRAILS = true,
     FIX_EXACT_SEED = true, FIX_ADOPT_CHAIN = true, GUARD_UNGOVERNED = true, GUARD_DESCENDS = true,
     GUARD_SWEEP = true, GUARD_SWEEP_ERRORS = true, GUARD_SWEEP_FRESH = true,
-    HOPS = 2, FIX_BOUND = true, FIX_SWEEP_SEEDS = true, FIX_SEED_GOVERNED = true, GUARD_ADVANCE_LEASE = false).*
+    HOPS = 2, FIX_BOUND = true, FIX_SEED_BOUND = true, FIX_SWEEP_SEEDS = true, FIX_SEED_GOVERNED = true, GUARD_ADVANCE_LEASE = false).*
 }
