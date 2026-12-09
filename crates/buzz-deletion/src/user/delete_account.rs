@@ -23,18 +23,14 @@ pub(super) async fn handle(
             && row.metadata_json["inputs"] == inventory.inputs(&request.target, None)?,
         "finalization differs from approved request"
     );
-    // A prior process may have sent a destructive request before losing its
-    // response or lease. The service does not deduplicate by request ID.
     if let Some(waiting) = row.metadata_json.get("waiting") {
+        // Older workers left an inspection marker before sending the POST.
         ensure!(
-            waiting["reason"] == "awaiting_verified_buzz_cleanup",
-            "inspect the previous external deletion outcome before proceeding: {}",
-            waiting["reason"]
-        );
-    } else {
-        ensure!(
-            row.status == "pending",
-            "inspect the previous account deletion attempt before proceeding"
+            matches!(
+                waiting["reason"].as_str(),
+                Some("awaiting_verified_buzz_cleanup" | "inspect_account_deletion_outcome")
+            ),
+            "unknown saved final account deletion state"
         );
     }
     let gate = inspection
@@ -67,10 +63,10 @@ pub(super) async fn handle(
     }
     if !inventory.skip_account && !options.cleanup_verified {
         store
-            .start_stage_with_waiting(
+            .save_stage_waiting(
                 lease,
                 row.id,
-                Some(json!({"reason":"awaiting_verified_buzz_cleanup"})),
+                json!({"reason":"awaiting_verified_buzz_cleanup"}),
             )
             .await?;
         return Ok(HandlerProgress::Waiting);
@@ -78,13 +74,6 @@ pub(super) async fn handle(
     let result = if let Some(identity) = identity {
         let body = json!({"request_id":request.id,"pubkey":request.target});
         let outbound = identity.prepare_delete_account(&body)?;
-        store
-            .start_stage_with_waiting(
-                lease,
-                row.id,
-                Some(json!({"reason":"inspect_account_deletion_outcome"})),
-            )
-            .await?;
         match identity.send(outbound, request.id, &request.target).await? {
             None => super::gate::account_absent(),
             Some(receipt) => {
@@ -96,13 +85,6 @@ pub(super) async fn handle(
             }
         }
     } else {
-        store
-            .start_stage_with_waiting(
-                lease,
-                row.id,
-                Some(json!({"reason":"awaiting_verified_buzz_cleanup"})),
-            )
-            .await?;
         gate_result.clone()
     };
     store.save_stage_success(lease, row.id, result).await?;
