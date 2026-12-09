@@ -4620,21 +4620,63 @@ mod external_infra {
         }
     }
 
-    /// receive-pack authorizes the caller before it loads, hydrates or runs
-    /// anything: a key that may not read the repository is refused at the
-    /// door like the advertisement refuses it, while the owner's identical
-    /// request still runs. (Will 4847166082.)
+    /// The push door rejects a guest's ref update before the policy hook.
     #[tokio::test]
     #[ignore = "requires isolated Postgres, Redis and MinIO"]
-    async fn receive_pack_refuses_a_non_reader_before_any_work() {
+    async fn receive_pack_requires_repository_write_access() {
         let f = Fixture::new().await;
+        let community = f.tenant.community();
+        let guest = Keys::generate();
+        f.state
+            .db
+            .ensure_user(Scope::Home(community), guest.public_key().as_bytes())
+            .await
+            .unwrap();
+        f.state
+            .db
+            .add_member(
+                Scope::Channel(community, f.channel),
+                guest.public_key().as_bytes(),
+                MemberRole::Guest,
+                Some(f.owner.public_key().as_bytes()),
+            )
+            .await
+            .unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        sqlx::query("UPDATE communities SET host = $1 WHERE id = $2")
+            .bind(addr.to_string())
+            .bind(community.as_uuid())
+            .execute(&f.pool)
+            .await
+            .unwrap();
+        let mut state = (*f.state).clone();
+        Arc::make_mut(&mut state.config).bind_addr = addr;
+        let state = Arc::new(state);
+        let policy = super::super::super::git_policy_router(state.clone())
+            .into_make_service_with_connect_info::<std::net::SocketAddr>();
+        let server = tokio::spawn(async move { axum::serve(listener, policy).await.unwrap() });
         let owner = f.owner.public_key().to_hex();
-        let repo_url = format!("http://{}/git/{owner}/{}", f.tenant.host(), f.repo);
+        let repo_url = format!("http://{addr}/git/{owner}/{}", f.repo);
+        assert!(
+            super::super::super::transport::authorize_git_read(
+                &state.db,
+                community,
+                &guest.public_key(),
+                &owner,
+                &f.repo,
+                true,
+            )
+            .await
+            .is_ok(),
+            "the guest has read authority",
+        );
         let post = |key: &Keys, body: Vec<u8>| {
             Request::builder()
                 .method("POST")
                 .uri(format!("/git/{owner}/{}/git-receive-pack", f.repo))
-                .header("host", f.tenant.host())
+                .header("host", addr.to_string())
                 .header("authorization", token(key, "GET", &repo_url, None))
                 .header("content-type", "application/x-git-receive-pack-request")
                 .body(Body::from(body))
@@ -4667,23 +4709,38 @@ mod external_infra {
         let mut seen = Vec::new();
         for (who, key, body) in [
             ("stranger", Keys::generate(), b"0000".to_vec()),
-            ("stranger updating a ref", Keys::generate(), update),
+            ("stranger updating a ref", Keys::generate(), update.clone()),
+            ("guest updating a ref", guest.clone(), update),
             ("owner", f.owner.clone(), b"0000".to_vec()),
         ] {
-            let response = super::super::super::transport::git_router(f.state.clone())
+            let response = super::super::super::transport::git_router(state.clone())
                 .oneshot(post(&key, body))
                 .await
                 .unwrap();
             seen.push((who, response.status()));
         }
+        server.abort();
+        let receipts: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM audit_log
+             WHERE community_id = $1 AND actor_pubkey = $2 AND action = 'git_refused'",
+        )
+        .bind(community.as_uuid())
+        .bind(guest.public_key().as_bytes())
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
         assert_eq!(
-            seen,
-            vec![
-                ("stranger", StatusCode::NOT_FOUND),
-                ("stranger updating a ref", StatusCode::NOT_FOUND),
-                ("owner", StatusCode::OK)
-            ],
-            "(caller, receive-pack status)"
+            (seen, receipts),
+            (
+                vec![
+                    ("stranger", StatusCode::NOT_FOUND),
+                    ("stranger updating a ref", StatusCode::NOT_FOUND),
+                    ("guest updating a ref", StatusCode::NOT_FOUND),
+                    ("owner", StatusCode::OK)
+                ],
+                0
+            ),
+            "(receive-pack statuses, guest refusal receipts)"
         );
     }
 

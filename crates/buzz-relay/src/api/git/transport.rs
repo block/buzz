@@ -804,6 +804,27 @@ pub(super) async fn authorize_git_read(
     repo_name: &str,
     open: bool,
 ) -> Result<nostr::Event, Response> {
+    authorize_git_access(
+        db,
+        community,
+        caller,
+        owner_hex,
+        repo_name,
+        open,
+        buzz_core::channel::MemberRole::Guest,
+    )
+    .await
+}
+
+async fn authorize_git_access(
+    db: &buzz_db::Db,
+    community: buzz_core::CommunityId,
+    caller: &nostr::PublicKey,
+    owner_hex: &str,
+    repo_name: &str,
+    open: bool,
+    minimum: buzz_core::channel::MemberRole,
+) -> Result<nostr::Event, Response> {
     fn denied() -> Response {
         (StatusCode::NOT_FOUND, "repository not found").into_response()
     }
@@ -891,8 +912,8 @@ pub(super) async fn authorize_git_read(
     )
     .await
     {
-        Ok(Ok(_)) => {}
-        Ok(Err(_)) => return Err(denied()),
+        Ok(Ok(role)) if role.has_at_least(minimum) => {}
+        Ok(Ok(_) | Err(_)) => return Err(denied()),
         Err(e) => {
             error!(repo = %repo_name, error = %e, "git read gate: role lookup failed (deny)");
             return Err(denied());
@@ -1481,10 +1502,9 @@ pub async fn upload_pack(
 ///
 /// Handles push — client sends ref updates + pack data.
 ///
-/// Authorization: NIP-98 authenticates the pusher, and the read gate
-/// ([`authorize_git_read`]) admits it before any work, so a key that may not
-/// read the repository costs no hydration and leaves no receipt. The
-/// pre-receive hook installed into the hydrated tempdir then calls back to
+/// Authorization: NIP-98 authenticates the pusher. Repository write
+/// authority is required before hydration or the hook, so a denied caller
+/// leaves no refusal receipt. The pre-receive hook then calls back to
 /// the internal policy endpoint for ref-level authorization (channel role +
 /// protection rules from kind:30617).
 ///
@@ -1515,18 +1535,17 @@ pub async fn receive_pack(
     body: Body,
 ) -> Result<Response, Response> {
     let repo_name = validate_repo_id(&params.owner, &params.repo)?;
-    // The advertisement's gate, again at this door: the reused NIP-98 token
-    // means it cannot stand in for this request, and a key that may not
-    // read the repository must not reach the load, hydration, receive-pack
-    // or the hook's receipted refusal.
+    // A client can reuse the advertisement's NIP-98 token. Check current
+    // write authority before decoding the pack, hydrating or running the hook.
     let open = community_open(&state, &auth.tenant).await?;
-    authorize_git_read(
+    authorize_git_access(
         &state.db,
         auth.tenant.community(),
         &auth.pubkey,
         &params.owner,
         repo_name,
         open,
+        buzz_core::channel::MemberRole::Member,
     )
     .await?;
     let body = decode_git_request_body(&headers, body, state.config.git_max_pack_bytes);
@@ -7379,7 +7398,7 @@ mod off_mode_precedence_tests {
 
                     // ── git-receive-pack (POST): same-key admission → 404 ─────
                     //
-                    // receive-pack gates the caller with `authorize_git_read`
+                    // receive-pack checks repository write access
                     // before the permit, hydration or the subprocess (Will
                     // 4847166082), as upload-pack does, so an admitted request
                     // for this absent repo stops there with exactly 404
@@ -7404,7 +7423,7 @@ mod off_mode_precedence_tests {
                         assert_eq!(
                             s_rp,
                             axum::http::StatusCode::NOT_FOUND,
-                            "git-receive-pack: same-key admission MUST reach authorize_git_read \
+                            "git-receive-pack: same-key admission MUST reach the repository write check \
                              → 404 (repo absent). Body: {b_rp:?}"
                         );
                         assert_eq!(
