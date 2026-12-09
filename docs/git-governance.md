@@ -346,10 +346,11 @@ documented as unsupported:
 - Imported history and history from before the upgrade have no receipts, so
   their committers are not excluded from review
   ([Receipts](#receipts)). A push that creates any ref and adds more than
-  `MAX_BROUGHT` (10,000) commits beyond the parent manifest's tips is refused before packs are stored: git
-  reports each changed ref as rejected with a reason naming the limit, or,
-  for a client that asked for no status report, the relay answers 403 with
-  the reasons. Reviewer checks walk the commits gained by each updated ref. If these
-  walks exceed the shared limit, all prior pushers are excluded from review.
+  `MAX_BROUGHT` (10,000) commits beyond the parent manifest's tips is
+  refused before packs are stored: git reports each changed ref as rejected
+  with a reason naming the limit, or, for a client that asked for no status
+  report, the relay answers 403 with the reasons. Reviewer checks walk the
+  commits gained by each updated ref. If these walks exceed the shared
+  limit, all prior pushers are excluded from review.
 - Code-owner and reviewer-group requirements have no input yet. The adapter
   maps them to `Unknown`, which denies.
