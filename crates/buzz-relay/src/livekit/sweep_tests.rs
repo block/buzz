@@ -1939,3 +1939,109 @@ async fn community_policy_changes_wake_the_sweep_here_and_on_peers() {
     mock.server.abort();
     let _ = mock.server.await;
 }
+
+/// Retrying a members-only close via the operator endpoint after a transient
+/// sweep failure must wake the LiveKit sweep even when `previous` is already
+/// `true` and this pod holds zero WebSocket connections, while periodic
+/// `disconnect_non_members` revalidation must not spam LiveKit sweeps.
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn retrying_members_only_policy_wakes_sweep_even_with_no_sockets() {
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use tower::ServiceExt;
+
+    let fixture = crate::api::bridge::postgres_tests::bridge_handler_test_state()
+        .await
+        .unwrap();
+    let mut state = (*fixture).clone();
+    let operator = Keys::generate();
+    let owner = Keys::generate();
+    let ingress = "operator.local";
+    {
+        let config = Arc::make_mut(&mut state.config);
+        config.require_relay_membership = false;
+        config.relay_operator_api_origin = Some(format!("https://{ingress}"));
+        config.relay_operator_pubkeys = vec![operator.public_key().to_hex()];
+        config.relay_private_key = Some(Keys::generate().secret_key().to_secret_hex());
+    }
+    let mock = Mock::start().await;
+    state.livekit = Arc::new(mock.control.clone().into());
+    let state = Arc::new(state);
+
+    let host = format!("retry-policy-{}.local", Uuid::new_v4().simple());
+    let community = state
+        .db
+        .ensure_configured_community(buzz_db::Scope::Fleet, &host)
+        .await
+        .unwrap()
+        .id;
+    let owner_hex = owner.public_key().to_hex();
+    sqlx::query(
+        "INSERT INTO relay_members (community_id, pubkey, role, added_by) \
+         VALUES ($1, $2, 'owner', $2)",
+    )
+    .bind(community.as_uuid())
+    .bind(&owner_hex)
+    .execute(state.db.pool())
+    .await
+    .unwrap();
+
+    let woken = || {
+        tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            mock.control.wake.notified(),
+        )
+    };
+    let path = "/operator/communities/membership-policy";
+    let body = serde_json::to_vec(&serde_json::json!({
+        "community_id": community.as_uuid(),
+        "expected_host": host,
+        "require_relay_membership": true,
+    }))
+    .unwrap();
+    let post_close = || {
+        let state = state.clone();
+        let auth = super::postgres_tests::proof(&operator, ingress, path, &body);
+        let body = body.clone();
+        async move {
+            let request = Request::builder()
+                .method("POST")
+                .uri(path)
+                .header("host", ingress)
+                .header("content-type", "application/json")
+                .header("authorization", auth)
+                .body(Body::from(body))
+                .unwrap();
+            crate::router::build_router(state)
+                .oneshot(request)
+                .await
+                .unwrap()
+                .status()
+        }
+    };
+
+    assert!(woken().await.is_err(), "control: nothing woke the sweep");
+    assert_eq!(post_close().await, StatusCode::OK);
+    assert!(
+        woken().await.is_ok(),
+        "control: initial close woke the sweep"
+    );
+    assert!(woken().await.is_err(), "control: initial wake consumed");
+
+    assert_eq!(post_close().await, StatusCode::OK);
+    assert!(
+        woken().await.is_ok(),
+        "retrying a members-only close with no sockets left LiveKit seats until the tick"
+    );
+
+    assert_eq!(state.disconnect_non_members(community).await.unwrap(), 0);
+    assert!(
+        woken().await.is_err(),
+        "periodic disconnect_non_members revalidation should not spam LiveKit sweeps"
+    );
+    mock.server.abort();
+    let _ = mock.server.await;
+}
