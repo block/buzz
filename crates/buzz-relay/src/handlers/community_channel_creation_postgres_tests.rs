@@ -11,7 +11,9 @@ use uuid::Uuid;
 use crate::handlers::community_grants_postgres_tests::{
     create, lock_membership_list, seed, set_grant, sign, strs, try_create,
 };
-use crate::handlers::group_state_postgres_tests::{community, edit_channel, http_auth, state};
+use crate::handlers::group_state_postgres_tests::{
+    community, edit_channel, http_auth, state, try_make_group,
+};
 use crate::handlers::ingest::ingest_event;
 use crate::handlers::relay_admin::handle_relay_admin_event;
 use crate::handlers::side_effects::{handle_side_effects, persist_put_user, validate_put_user};
@@ -192,6 +194,50 @@ async fn restricted_creation_allows_only_personal_channels_for_members() {
     try_create(&state, &b, &member, shared_id, &[])
         .await
         .expect("community B keeps member creation");
+}
+
+/// A group is open by default, so under `maintainers` only owners, admins
+/// and maintainers may create one; the default policy lets any member.
+/// Mutation: skip the policy for `channel_type: group` creates → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn restricted_creation_holds_group_creates() {
+    let state = state().await;
+    let tenant = community(&state, "creation-groups").await;
+    let (admin, maintainer, member, friend) = (
+        Keys::generate(),
+        Keys::generate(),
+        Keys::generate(),
+        Keys::generate(),
+    );
+    seed(&state, &tenant, &admin, "admin").await;
+    for keys in [&maintainer, &member, &friend] {
+        seed(&state, &tenant, keys, "member").await;
+    }
+    set_grant(&state, &tenant, &admin, &maintainer, "maintainer", true)
+        .await
+        .expect("appoint");
+    let name = || format!("group-{}", Uuid::new_v4().simple());
+
+    try_make_group(&state, &tenant, &member, &name(), &[&friend])
+        .await
+        .expect("default policy: members create groups");
+    set_creation(&state, &tenant, &admin, "maintainers")
+        .await
+        .expect("admin restricts");
+
+    assert!(is_refusal(
+        &try_make_group(&state, &tenant, &member, &name(), &[&friend]).await
+    ));
+    assert!(is_refusal(
+        &try_make_group(&state, &tenant, &member, &name(), &[]).await
+    ));
+    try_make_group(&state, &tenant, &maintainer, &name(), &[&friend])
+        .await
+        .expect("maintainer");
+    try_make_group(&state, &tenant, &admin, &name(), &[&friend])
+        .await
+        .expect("admin");
 }
 
 /// Under `maintainers`, a personal channel turns shared when it is opened or
