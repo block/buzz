@@ -658,6 +658,44 @@ impl Db {
             .await
     }
 
+    /// Store a home-scoped kind 10100 and its channel-add policy in one commit.
+    /// For a duplicate or stale event, confirm the requested policy is already effective.
+    /// Returns the stored event, whether it was inserted, and whether it created a user.
+    #[datastore_span(name = "replace_agent_profile", system = "postgresql")]
+    pub async fn replace_agent_profile(
+        &self,
+        scope: Scope,
+        event: &nostr::Event,
+        policy: &str,
+    ) -> Result<(StoredEvent, bool, bool)> {
+        let community = scope.home_key()?;
+        let kind = buzz_core::kind::event_kind_u32(event);
+        if kind != buzz_core::kind::KIND_AGENT_PROFILE {
+            return Err(DbError::InvalidData("expected a kind 10100 event".into()));
+        }
+        let pubkey = event.pubkey.to_bytes();
+        let mut tx = self
+            .begin_event_write_transaction(crate::WriteScope::Home(community))
+            .await?;
+        take_replacement_lock(&mut tx, kind as i32, &pubkey, None).await?;
+        let (stored, inserted) = replace_addressable_event_under_lock(&mut tx, event, None).await?;
+        if !inserted {
+            let applied =
+                crate::user::agent_channel_policy_matches(&mut tx, &pubkey, policy).await?;
+            tx.rollback().await?;
+            if !applied {
+                return Err(DbError::InvalidData(
+                    "channel add policy was superseded".into(),
+                ));
+            }
+            return Ok((stored, false, false));
+        }
+        let created_user =
+            crate::user::upsert_agent_channel_policy(&mut tx, &pubkey, policy).await?;
+        tx.commit().await?;
+        Ok((stored, true, created_user))
+    }
+
     /// Replace a relay-built replaceable event whose `created_at` depends on
     /// the live head: `build` receives the head's `created_at` (or `None`)
     /// read behind the coordinate's replacement lock, so concurrent writers
@@ -889,6 +927,84 @@ mod postgres_tests {
         )
         .await
         .expect("create channel");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn agent_profile_policy_write_rolls_back_and_retries() {
+        use nostr::{EventBuilder, Keys, Kind, Timestamp};
+
+        let (pool, _scratch) = ScratchDb::migrated(&admin_url().await, "agent_policy").await;
+        let db = Db::from_pool(pool.clone());
+        let community = CommunityId::from_uuid(make_community(&pool).await);
+        let scope = || Scope::Home(community);
+        let keys = Keys::generate();
+        let pubkey = keys.public_key().to_bytes();
+        let kind = buzz_core::kind::KIND_AGENT_PROFILE;
+        let now = Timestamp::now().as_secs();
+        let settings = |policy: &str, seconds| {
+            EventBuilder::new(
+                Kind::Custom(kind as u16),
+                serde_json::json!({ "channel_add_policy": policy }).to_string(),
+            )
+            .custom_created_at(Timestamp::from(seconds))
+            .sign_with_keys(&keys)
+            .expect("sign settings")
+        };
+        let original = settings("anyone", now - 1);
+        let restricted = settings("owner_only", now);
+
+        assert!(
+            db.replace_agent_profile(scope(), &original, "anyone")
+                .await
+                .unwrap()
+                .2
+        );
+        sqlx::query("ALTER TABLE users ADD CONSTRAINT test_reject_owner_only CHECK (channel_add_policy <> 'owner_only')")
+            .execute(&pool)
+            .await
+            .expect("reject policy updates for this test");
+        db.replace_agent_profile(scope(), &restricted, "owner_only")
+            .await
+            .expect_err("policy write failed");
+        assert_eq!(
+            db.get_latest_global_replaceable(scope(), kind as i32, &pubkey)
+                .await
+                .unwrap()
+                .unwrap()
+                .event
+                .id,
+            original.id,
+        );
+
+        sqlx::query("ALTER TABLE users DROP CONSTRAINT test_reject_owner_only")
+            .execute(&pool)
+            .await
+            .expect("restore policy updates");
+        assert!(
+            db.replace_agent_profile(scope(), &restricted, "owner_only")
+                .await
+                .unwrap()
+                .1
+        );
+        assert!(
+            !db.replace_agent_profile(scope(), &restricted, "owner_only")
+                .await
+                .unwrap()
+                .1
+        );
+        assert!(db
+            .replace_agent_profile(scope(), &original, "anyone")
+            .await
+            .is_err());
+        assert_eq!(
+            db.get_agent_channel_policy(scope(), &pubkey)
+                .await
+                .unwrap()
+                .unwrap()
+                .0,
+            "owner_only",
+        );
     }
 
     #[tokio::test]

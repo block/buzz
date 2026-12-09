@@ -597,6 +597,46 @@ pub async fn is_agent_owner(
     Ok(row.unwrap_or(false))
 }
 
+/// Insert a user with their policy already applied, or update an existing user.
+pub(crate) async fn upsert_agent_channel_policy(
+    tx: &mut crate::CommunityTx,
+    pubkey: &[u8],
+    policy: &str,
+) -> Result<bool> {
+    let community = tx.community();
+    let inserted = sqlx::query(
+        "INSERT INTO users (community_id, pubkey, channel_add_policy)
+         VALUES ($1, $2, $3::channel_add_policy) ON CONFLICT DO NOTHING",
+    )
+    .bind(community.as_uuid())
+    .bind(pubkey)
+    .bind(policy)
+    .execute(tx.conn())
+    .await?
+    .rows_affected()
+        == 1;
+    if !inserted {
+        update_channel_add_policy(tx, pubkey, policy).await?;
+    }
+    Ok(inserted)
+}
+
+pub(crate) async fn agent_channel_policy_matches(
+    tx: &mut crate::CommunityTx,
+    pubkey: &[u8],
+    policy: &str,
+) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM users WHERE community_id = $1 AND pubkey = $2
+         AND channel_add_policy = $3::channel_add_policy)",
+    )
+    .bind(tx.community().as_uuid())
+    .bind(pubkey)
+    .bind(policy)
+    .fetch_one(tx.conn())
+    .await?)
+}
+
 /// Set the channel_add_policy for a user.
 /// Returns an error if the pubkey is not found (rows_affected == 0).
 /// Returns an error if `policy` is not one of the valid ENUM values.
@@ -617,15 +657,24 @@ pub async fn set_channel_add_policy(
         crate::observability::WriterOperation::Authorization,
     )
     .await?;
+    update_channel_add_policy(&mut tx, pubkey, policy).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn update_channel_add_policy(
+    tx: &mut crate::CommunityTx,
+    pubkey: &[u8],
+    policy: &str,
+) -> Result<()> {
     let result = sqlx::query(
-        r#"UPDATE users SET channel_add_policy = $1::channel_add_policy WHERE community_id = $2 AND pubkey = $3"#,
+        "UPDATE users SET channel_add_policy = $1::channel_add_policy WHERE community_id = $2 AND pubkey = $3",
     )
     .bind(policy)
-    .bind(community_id.as_uuid())
+    .bind(tx.community().as_uuid())
     .bind(pubkey)
     .execute(tx.conn())
     .await?;
-    tx.commit().await?;
     if result.rows_affected() == 0 {
         return Err(crate::error::DbError::NotFound(
             "pubkey not found in users table".into(),

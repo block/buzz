@@ -8,11 +8,11 @@ use tracing::{error, info, warn};
 use uuid::Uuid;
 
 use buzz_core::kind::{
-    event_kind_u32, is_parameterized_replaceable, AUTHOR_ONLY_KINDS, KIND_AGENT_PROFILE,
-    KIND_DM_VISIBILITY, KIND_GIT_REPO_ANNOUNCEMENT, KIND_IA_ARCHIVED, KIND_IA_ARCHIVED_LIST,
-    KIND_IA_UNARCHIVED, KIND_MEMBER_ADDED_NOTIFICATION, KIND_MEMBER_REMOVED_NOTIFICATION,
-    KIND_NIP29_GROUP_ADMINS, KIND_NIP29_GROUP_MEMBERS, KIND_NIP29_GROUP_METADATA,
-    KIND_NIP43_MEMBERSHIP_LIST, KIND_REACTION, KIND_THREAD_SUMMARY, KIND_VERIFIED_PROFILE,
+    event_kind_u32, is_parameterized_replaceable, AUTHOR_ONLY_KINDS, KIND_DM_VISIBILITY,
+    KIND_GIT_REPO_ANNOUNCEMENT, KIND_IA_ARCHIVED, KIND_IA_ARCHIVED_LIST, KIND_IA_UNARCHIVED,
+    KIND_MEMBER_ADDED_NOTIFICATION, KIND_MEMBER_REMOVED_NOTIFICATION, KIND_NIP29_GROUP_ADMINS,
+    KIND_NIP29_GROUP_MEMBERS, KIND_NIP29_GROUP_METADATA, KIND_NIP43_MEMBERSHIP_LIST, KIND_REACTION,
+    KIND_THREAD_SUMMARY, KIND_VERIFIED_PROFILE,
 };
 use buzz_core::StoredEvent;
 use buzz_db::channel::{group_members_tags, MemberRecord, MemberRole};
@@ -35,7 +35,7 @@ pub fn is_admin_kind(kind: u32) -> bool {
 /// handled in `ingest_event()` before storage so we can short-circuit on
 /// duplicates without storing the event at all.
 pub fn is_side_effect_kind(kind: u32) -> bool {
-    matches!(kind, 0 | 5 | 9000..=9022 | KIND_GIT_REPO_ANNOUNCEMENT | KIND_AGENT_PROFILE | 41001..=41003 | 40099)
+    matches!(kind, 0 | 5 | 9000..=9022 | KIND_GIT_REPO_ANNOUNCEMENT | 41001..=41003 | 40099)
 }
 
 /// Apply the three live side effects that must follow a successful admin kick:
@@ -423,7 +423,6 @@ pub async fn handle_side_effects(
         9022 => handle_leave_request(tenant, event, state).await,
         // NIP-34: Git repo announcement → reserve name + seed manifest pointer.
         KIND_GIT_REPO_ANNOUNCEMENT => handle_git_repo_announcement(tenant, event, state).await,
-        KIND_AGENT_PROFILE => handle_agent_profile(tenant, event, state).await,
         // kind:7 (reaction) handled inline in ingest_event() before storage.
         _ => Ok(()),
     }
@@ -1841,38 +1840,48 @@ pub async fn emit_group_discovery_events(
     Ok(())
 }
 
-async fn handle_agent_profile(
+/// Persist kind 10100 together with the policy enforced by membership writes.
+pub(crate) async fn persist_agent_profile(
     tenant: &TenantContext,
     event: &Event,
     state: &Arc<AppState>,
-) -> anyhow::Result<()> {
+) -> Result<(StoredEvent, bool, bool), super::ingest::IngestError> {
+    use super::ingest::IngestError;
+
     let content: serde_json::Value = serde_json::from_str(&event.content)
-        .map_err(|e| anyhow::anyhow!("kind:10100 content parse error: {e}"))?;
-
-    let policy = content
-        .get("channel_add_policy")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| anyhow::anyhow!("kind:10100 missing channel_add_policy field"))?;
-
-    let pubkey_bytes = event.pubkey.to_bytes().to_vec();
-    if state
+        .map_err(|_| IngestError::Rejected("invalid: malformed agent settings".into()))?;
+    let scope = Scope::Home(tenant.community());
+    // Runtime profiles can carry status without requesting a policy change.
+    let Some(policy) = content.get("channel_add_policy") else {
+        let (stored, inserted) = state
+            .db
+            .replace_addressable_event(scope, event)
+            .await
+            .map_err(|e| IngestError::Internal(format!("error: {}", e.kind())))?;
+        return Ok((stored, inserted, false));
+    };
+    let policy = policy
+        .as_str()
+        .filter(|policy| matches!(*policy, "anyone" | "owner_only" | "nobody"))
+        .ok_or_else(|| IngestError::Rejected("invalid: channel_add_policy".into()))?;
+    let (stored, inserted, created_user) = state
         .db
-        .ensure_user(Scope::Home(tenant.community()), &pubkey_bytes)
-        .await?
-    {
+        .replace_agent_profile(scope, event, policy)
+        .await
+        .map_err(|e| match e {
+            buzz_db::DbError::InvalidData(reason) => {
+                IngestError::Rejected(format!("invalid: {reason}"))
+            }
+            _ => IngestError::Internal(format!("error: {}", e.kind())),
+        })?;
+    if created_user {
         metrics::counter!(
             "buzz_users_created_total",
             "community" => tenant.host().to_owned()
         )
         .increment(1);
     }
-    state
-        .db
-        .set_channel_add_policy(Scope::Home(tenant.community()), &pubkey_bytes, policy)
-        .await?;
-
-    info!(pubkey = %hex::encode(&pubkey_bytes), policy, "kind:10100 channel_add_policy updated");
-    Ok(())
+    Ok((stored, inserted, true))
 }
 
 /// Kind:0 (NIP-01 profile metadata) side effect — sync profile fields to users table.

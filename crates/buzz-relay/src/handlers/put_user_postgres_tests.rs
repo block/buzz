@@ -65,18 +65,27 @@ async fn role_of(
         .map(|member| member.role)
 }
 
-async fn refuse_third_party_adds(state: &AppState, tenant: &TenantContext, agent: &Keys) {
-    let agent_bytes = agent.public_key().to_bytes().to_vec();
-    state
-        .db
-        .ensure_user(Scope::Home(tenant.community()), &agent_bytes)
-        .await
-        .expect("agent user");
-    state
-        .db
-        .set_channel_add_policy(Scope::Home(tenant.community()), &agent_bytes, "nobody")
-        .await
-        .expect("policy");
+async fn refuse_third_party_adds(state: &Arc<AppState>, tenant: &TenantContext, agent: &Keys) {
+    let settings = EventBuilder::new(
+        Kind::Custom(buzz_core::kind::KIND_AGENT_PROFILE as u16),
+        r#"{"channel_add_policy":"nobody"}"#,
+    )
+    .sign_with_keys(agent)
+    .expect("sign settings");
+    let result = ingest_event(
+        state,
+        tenant,
+        settings,
+        crate::handlers::ingest::IngestAuth::Http {
+            pubkey: agent.public_key(),
+            scopes: vec![buzz_auth::Scope::UsersWrite],
+            auth_method: crate::handlers::ingest::HttpAuthMethod::Nip98,
+        },
+    )
+    .await
+    .expect("publish agent settings");
+    assert!(result.accepted);
+    assert_eq!(result.message, "info: channel add policy applied");
 }
 
 async fn joined_notices(
