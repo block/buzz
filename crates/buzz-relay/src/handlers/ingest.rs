@@ -3643,6 +3643,11 @@ async fn ingest_event_in_mode(
             .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
     }
 
+    if kind_u32 == KIND_GIT_REPO_ANNOUNCEMENT {
+        crate::api::git::plugin_store::check_client_announcement(&event)
+            .map_err(|e| IngestError::Rejected(e.to_owned()))?;
+    }
+
     // A kind:9007 must carry the new channel's id in its `h` tag. It creates
     // its channel when it is stored, in the same transaction (see the storage
     // dispatch below).

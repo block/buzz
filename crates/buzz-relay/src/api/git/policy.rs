@@ -7,6 +7,8 @@
 //! 2. Resolves kind:30617 → protection rules
 //! 3. Grants owner authority to the repo key or its verified managed-agent owner
 //! 4. Otherwise resolves the pusher's channel role via buzz-channel binding
+//!    (the channel-less community plugin store uses community roles instead;
+//!    see `plugin_store`)
 //! 5. Promotes Bot → Member (bots in a channel push as members)
 //! 6. Calls `buzz_core::git_perms::evaluate_push()`
 //! 7. Returns 200 (allow) or 403 (deny with reasons)
@@ -299,7 +301,12 @@ pub async fn hook_policy_check(
         .map(|t| t.as_slice().to_vec())
         .collect();
 
-    let rules = match parse_protection_tags(&tags) {
+    // The community plugin store is relay-owned and channel-less: community
+    // roles decide its pushes (see `plugin_store`).
+    let plugin_store =
+        super::plugin_store::is_plugin_store(&repo_event.event, &state.relay_keypair.public_key());
+
+    let mut rules = match parse_protection_tags(&tags) {
         Ok(parsed) => {
             // Log unknown rules as warnings (helps catch typos).
             for unknown in &parsed.unknown_rules {
@@ -326,6 +333,7 @@ pub async fn hook_policy_check(
     // NotBound cannot collapse. Only genuinely-NotBound repos proceed, and
     // only they may earn the remediation-token denial.
     let channel_id = match crate::api::git::binding::resolve_repo_binding(&repo_event.event) {
+        _ if plugin_store => None,
         crate::api::git::binding::RepoBinding::Bound(id) => Some(id),
         crate::api::git::binding::RepoBinding::NotBound => None,
         crate::api::git::binding::RepoBinding::Broken => {
@@ -359,7 +367,7 @@ pub async fn hook_policy_check(
         _ => return (StatusCode::FORBIDDEN, "invalid pusher pubkey").into_response(),
     };
     let is_repo_owner = req.pusher_pubkey == repo_owner_hex;
-    let is_managed_agent_owner = if is_repo_owner {
+    let is_managed_agent_owner = if is_repo_owner || plugin_store {
         false
     } else {
         match state
@@ -378,7 +386,18 @@ pub async fn hook_policy_check(
             }
         }
     };
-    let role = if is_repo_owner || is_managed_agent_owner {
+    let role = if plugin_store {
+        match super::plugin_store::push_role(&state, community, &req.pusher_pubkey).await {
+            Ok(Some(role)) => role,
+            Ok(None) => {
+                return (StatusCode::FORBIDDEN, "not a community member").into_response();
+            }
+            Err(e) => {
+                error!(error = %e, "hook callback: plugin store role lookup failed");
+                return (StatusCode::FORBIDDEN, "internal error").into_response();
+            }
+        }
+    } else if is_repo_owner || is_managed_agent_owner {
         MemberRole::Owner
     } else {
         match channel_id {
@@ -421,6 +440,18 @@ pub async fn hook_policy_check(
         MemberRole::Bot => MemberRole::Member,
         other => other,
     };
+
+    // The plugin store's default branch is its approved content, whichever
+    // branch the owner approved: only the owner may move it.
+    if plugin_store && git_role != MemberRole::Owner {
+        match super::plugin_store::default_branch_rule(&state, community).await {
+            Ok(rule) => rules.extend(rule),
+            Err(e) => {
+                error!(error = %e, "hook callback: plugin store default branch lookup failed");
+                return (StatusCode::FORBIDDEN, "internal error").into_response();
+            }
+        }
+    }
 
     // 9. Classify ref updates and evaluate policy.
     let updates: Vec<RefUpdate> = req

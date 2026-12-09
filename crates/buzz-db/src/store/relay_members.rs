@@ -95,6 +95,22 @@ pub async fn has_admin_or_owner(pool: &PgPool, community: CommunityId) -> Result
     Ok(row.is_some())
 }
 
+/// Pubkeys holding the `owner` role in `community`, in pubkey order.
+///
+/// Owner-changing paths converge on one owner, so this is normally zero or
+/// one row; the order keeps a caller that signs from it deterministic.
+pub async fn community_owners(pool: &PgPool, community: CommunityId) -> Result<Vec<String>> {
+    let mut connection =
+        observability::acquire_writer(pool, observability::WriterOperation::Authorization).await?;
+    Ok(sqlx::query_scalar(
+        "SELECT pubkey FROM relay_members \
+         WHERE community_id = $1 AND role = 'owner' ORDER BY pubkey",
+    )
+    .bind(community.as_uuid())
+    .fetch_all(&mut *connection)
+    .await?)
+}
+
 /// Returns the relay member record for `pubkey` in `community`, or `None`.
 pub async fn get_relay_member(
     pool: &PgPool,
@@ -1511,6 +1527,16 @@ impl Db {
     ) -> Result<Option<RelayMember>> {
         let community = scope.home_key()?;
         get_relay_member(&self.pool, community, pubkey).await
+    }
+
+    /// Pubkeys holding the `owner` role in `community`. See
+    /// [`community_owners`].
+    ///
+    /// Scope: [`Scope::Home`].
+    #[datastore_span(name = "community_owners", system = "postgresql")]
+    pub async fn community_owners(&self, scope: Scope) -> Result<Vec<String>> {
+        let community = scope.home_key()?;
+        community_owners(&self.pool, community).await
     }
 
     /// Returns a keyset page of the community's members ordered by pubkey.

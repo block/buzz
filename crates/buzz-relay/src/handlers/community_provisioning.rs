@@ -332,6 +332,12 @@ pub(crate) async fn provision_community(
         );
         state.invalidate_community_host(&TenantContext::resolved(record.id, &record.host));
         fan_out_membership_snapshot(state, record.id, &record.host, write.snapshot).await;
+        crate::api::git::plugin_store::ensure_plugin_store_logged(
+            state,
+            &TenantContext::resolved(record.id, &record.host),
+            "provision",
+        )
+        .await;
         return Ok(ProvisionCommunityResponse {
             community_id: record.id.to_string(),
             host: record.host,
@@ -393,6 +399,12 @@ pub(crate) async fn provision_community(
         }
         fan_out_membership_snapshot(state, record.id, &record.host, write.snapshot).await;
     }
+    crate::api::git::plugin_store::ensure_plugin_store_logged(
+        state,
+        &TenantContext::resolved(record.id, &record.host),
+        "provision",
+    )
+    .await;
 
     info!(
         operator = %operator_hex,

@@ -1302,18 +1302,24 @@ mod external_infra {
         }
 
         async fn snapshot(&self) -> DefaultBranchSnapshot {
-            DefaultBranchSnapshot::load(
-                &self.state.git_store,
-                &self.tenant,
-                &self.owner.public_key().to_hex(),
-                &self.repo,
-            )
-            .await
-            .unwrap()
+            self.snapshot_of(&self.owner.public_key().to_hex(), &self.repo)
+                .await
+        }
+
+        async fn snapshot_of(&self, owner_hex: &str, repo: &str) -> DefaultBranchSnapshot {
+            DefaultBranchSnapshot::load(&self.state.git_store, &self.tenant, owner_hex, repo)
+                .await
+                .unwrap()
         }
 
         async fn seed_git(&self) {
-            let source = self.scratch.path().join("source");
+            self.seed_git_at(&self.owner.public_key().to_hex(), &self.repo, "source")
+                .await;
+        }
+
+        /// Publish `legacy` (HEAD) and `main` branches to `owner_hex/repo`.
+        async fn seed_git_at(&self, owner_hex: &str, repo: &str, dir: &str) {
+            let source = self.scratch.path().join(dir);
             std::fs::create_dir(&source).unwrap();
             git(&source, &["init", "--initial-branch=legacy"]).await;
             git(&source, &["config", "user.name", "Git settings test"]).await;
@@ -1333,8 +1339,8 @@ mod external_infra {
                 &self.state.git_store,
                 &self.tenant,
                 &source,
-                &self.owner.public_key().to_hex(),
-                &self.repo,
+                owner_hex,
+                repo,
                 &super::super::super::cas_publish::ParentState::fresh(),
                 &super::super::super::cas_publish::snapshot_workspace(&source)
                     .await
@@ -1351,9 +1357,18 @@ mod external_infra {
             body: Option<Value>,
             tag: Option<&str>,
         ) -> (StatusCode, Value) {
+            self.call_path(&self.path(), key, body, tag).await
+        }
+
+        async fn call_path(
+            &self,
+            path: &str,
+            key: &Keys,
+            body: Option<Value>,
+            tag: Option<&str>,
+        ) -> (StatusCode, Value) {
             let body = body.map(|value| value.to_string());
             let method = if body.is_some() { "POST" } else { "GET" };
-            let path = self.path();
             let token = token(
                 key,
                 method,
@@ -1362,7 +1377,7 @@ mod external_infra {
             );
             let mut request = Request::builder()
                 .method(method)
-                .uri(&path)
+                .uri(path)
                 .header("host", self.tenant.host())
                 .header("authorization", token);
             if let Some(tag) = tag {
@@ -1467,6 +1482,79 @@ mod external_infra {
             serde_json::from_slice(&bytes)
                 .unwrap_or_else(|_| json!({"error": String::from_utf8_lossy(&bytes)})),
         )
+    }
+
+    /// The community plugin store has no channel: community members read its
+    /// default branch, and only the current community owner moves it. A
+    /// community admin, and the repository author's usual managers, do not.
+    #[tokio::test]
+    #[ignore = "requires isolated Postgres, Redis and MinIO"]
+    async fn plugin_store_default_branch_is_the_community_owners() {
+        use super::super::super::plugin_store::PLUGIN_STORE_REPO_ID;
+        let f = Fixture::new().await;
+        let community = f.tenant.community();
+        let relay = f.state.relay_keypair.clone();
+        let relay_hex = relay.public_key().to_hex();
+        let [owner, admin, member] = std::array::from_fn(|_| Keys::generate());
+        let _ = f
+            .state
+            .db
+            .bootstrap_owner(Scope::Home(community), &owner.public_key().to_hex(), &relay)
+            .await
+            .unwrap();
+        for (key, role) in [(&admin, "admin"), (&member, "member")] {
+            let _ = f
+                .state
+                .db
+                .add_relay_member(
+                    Scope::Home(community),
+                    &key.public_key().to_hex(),
+                    role,
+                    None,
+                    &relay,
+                )
+                .await
+                .unwrap();
+        }
+        f.seed_git_at(&relay_hex, PLUGIN_STORE_REPO_ID, "plugin-store")
+            .await;
+        let store = EventBuilder::new(Kind::Custom(30617), "")
+            .tags([Tag::parse(["d", PLUGIN_STORE_REPO_ID]).unwrap()])
+            .sign_with_keys(&relay)
+            .unwrap();
+        f.state
+            .db
+            .insert_event(Scope::Home(community), &store)
+            .await
+            .unwrap();
+        let path = format!("/git/{relay_hex}/{PLUGIN_STORE_REPO_ID}/default-branch");
+        let set = |key: Keys| {
+            let path = path.clone();
+            let relay_hex = relay_hex.clone();
+            let f = &f;
+            async move {
+                let digest = f.snapshot_of(&relay_hex, PLUGIN_STORE_REPO_ID).await.digest;
+                f.call_path(
+                    &path,
+                    &key,
+                    Some(json!({"branch": "legacy", "expected_manifest": digest})),
+                    None,
+                )
+                .await
+            }
+        };
+
+        // The store starts on `main` whatever branch the first push had
+        // checked out.
+        let (status, body) = f.call_path(&path, &member, None, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["head"], "refs/heads/main");
+        for key in [&member, &admin] {
+            assert_eq!(set(key.clone()).await.0, StatusCode::FORBIDDEN);
+        }
+        let (status, body) = set(owner.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["head"], "refs/heads/legacy");
     }
 
     #[tokio::test]

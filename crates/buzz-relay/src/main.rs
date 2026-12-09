@@ -815,6 +815,33 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         )
         .await;
     }
+    // Every community has a relay-owned plugin store. A multi-community relay
+    // sweeps every active community whose store is missing or names stale
+    // maintainers (this is how communities created before the store get one);
+    // a single-community relay ensures its own. In the background, so startup
+    // does not wait on object storage.
+    {
+        let store_state = Arc::clone(&state);
+        let store_tenant = deployment_community.clone();
+        tokio::spawn(async move {
+            use buzz_relay::api::git::plugin_store;
+            if store_state.config.multi_community_relay {
+                match plugin_store::reconcile_plugin_stores(&store_state).await {
+                    Ok(summary) if summary.repaired > 0 || summary.failed > 0 => info!(
+                        repaired = summary.repaired,
+                        failed = summary.failed,
+                        "plugin stores reconciled on startup"
+                    ),
+                    Ok(_) => {}
+                    Err(error) => {
+                        tracing::warn!(%error, "plugin store startup reconciliation failed")
+                    }
+                }
+            } else if let Some(tenant) = store_tenant {
+                plugin_store::ensure_plugin_store_logged(&store_state, &tenant, "startup").await;
+            }
+        });
+    }
     let startup_partition_attempt = startup_partition_audit
         .as_ref()
         .map(|audit| audit.awaits_catch_all_advance(partition_policy));
