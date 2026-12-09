@@ -629,32 +629,54 @@ fn layout_reports_a_listed_file_that_cannot_be_read() {
 
 #[test]
 fn utc_timestamp_and_description_validators_cover_edge_cases() {
-    let timestamp_cases = [
-        ("20260101000000", true),
-        ("20261208153000", true),
-        ("20261231235959", true),
-        ("20280229120000", true),     // 2028 is a leap year
-        ("21000229120000", false),    // 2100 is not a leap year
-        ("24000229120000", true),     // 2400 is a leap year
-        ("20260229120000", false),    // 2026 is not a leap year
-        ("20260431120000", false),    // April has 30 days
-        ("20260001000000", false),    // month 00
-        ("20261301000000", false),    // month 13
-        ("20261200000000", false),    // day 00
-        ("20261208240000", false),    // hour 24
-        ("20261208126000", false),    // minute 60
-        ("20261208120060", false),    // second 60
-        ("20251231235959", false),    // predates 2026 cutover
-        ("00000000000125", false),    // zero-padded sequential number
-        ("20261208", false),          // too short
-        ("20261208153000123", false), // too long (milliseconds)
-        ("2026-12-08T153", false),    // non-digits
+    let unix_year_cases = [
+        (0_u64, 1970_u32),     // 1970-01-01T00:00:00Z
+        (1_767_225_599, 2025), // 2025-12-31T23:59:59Z
+        (1_767_225_600, 2026), // 2026-01-01T00:00:00Z
+        (1_798_761_599, 2026), // 2026-12-31T23:59:59Z
+        (1_798_761_600, 2027), // 2027-01-01T00:00:00Z
+        (1_835_438_400, 2028), // 2028-02-29T12:00:00Z (leap day)
+        (1_861_919_999, 2028), // 2028-12-31T23:59:59Z
+        (1_861_920_000, 2029), // 2029-01-01T00:00:00Z
+        (4_070_908_800, 2099), // 2099-01-01T00:00:00Z
     ];
-    for (prefix, expected) in timestamp_cases {
+    for (secs, expected_year) in unix_year_cases {
         assert_eq!(
-            crate::is_valid_utc_timestamp(prefix),
+            crate::utc_year_from_unix_secs(secs),
+            expected_year,
+            "unexpected UTC year for unix timestamp {secs}"
+        );
+    }
+
+    let timestamp_cases = [
+        ("20260101000000", 2026, true),
+        ("20261208153000", 2026, true),
+        ("20261231235959", 2026, true),
+        ("20270101000000", 2026, false),    // future year rejected
+        ("20990101000000", 2026, false),    // far-future typo rejected
+        ("20270101000000", 2027, true),     // allowed once 2027 arrives
+        ("20280229120000", 2400, true),     // 2028 is a leap year
+        ("21000229120000", 2400, false),    // 2100 is not a leap year
+        ("24000229120000", 2400, true),     // 2400 is a leap year
+        ("20260229120000", 2026, false),    // 2026 is not a leap year
+        ("20260431120000", 2026, false),    // April has 30 days
+        ("20260001000000", 2026, false),    // month 00
+        ("20261301000000", 2026, false),    // month 13
+        ("20261200000000", 2026, false),    // day 00
+        ("20261208240000", 2026, false),    // hour 24
+        ("20261208126000", 2026, false),    // minute 60
+        ("20261208120060", 2026, false),    // second 60
+        ("20251231235959", 2026, false),    // predates 2026 cutover
+        ("00000000000125", 2026, false),    // zero-padded sequential number
+        ("20261208", 2026, false),          // too short
+        ("20261208153000123", 2026, false), // too long (milliseconds)
+        ("2026-12-08T153", 2026, false),    // non-digits
+    ];
+    for (prefix, max_year, expected) in timestamp_cases {
+        assert_eq!(
+            crate::is_valid_utc_timestamp(prefix, max_year),
             expected,
-            "unexpected result for timestamp prefix {prefix:?}"
+            "unexpected result for timestamp prefix {prefix:?} with max_year={max_year}"
         );
     }
 
@@ -689,7 +711,7 @@ fn lint_enforces_timestamp_naming_scheme_across_all_migration_dirs() {
     const GATEWAY: &str = "crates/buzz-push-gateway/migrations";
     const WEBHOOK: &str = "crates/buzz-webhook-gateway/migrations";
 
-    let cases: [(&str, Plant, Expected); 23] = [
+    let cases: [(&str, Plant, Expected); 24] = [
         (
             "valid timestamped relay migration",
             |f| f.write("migrations/20261208153000_add_widget_index.sql", LOCK),
@@ -718,24 +740,35 @@ fn lint_enforces_timestamp_naming_scheme_across_all_migration_dirs() {
             |f| f.write("migrations/0126_sequential.sql", LOCK),
             Some((
                 "migrations/0126_sequential.sql",
-                "14-digit UTC timestamp prefix",
+                "use `just new-migration <name>`",
             )),
         ),
         (
-            "new sequential push gateway migration is rejected",
+            "new sequential push gateway migration is rejected with gateway target hint",
             |f| f.write(&format!("{GATEWAY}/0010_sequential.sql"), LOCK),
             Some((
                 "crates/buzz-push-gateway/migrations/0010_sequential.sql",
-                "14-digit UTC timestamp prefix",
+                "use `just new-migration <name> push-gateway`",
             )),
         ),
         (
-            "new sequential webhook gateway migration is rejected",
+            "new sequential webhook gateway migration is rejected with webhook target hint",
             |f| f.write(&format!("{WEBHOOK}/0003_sequential.sql"), LOCK),
             Some((
                 "crates/buzz-webhook-gateway/migrations/0003_sequential.sql",
-                "14-digit UTC timestamp prefix",
+                "use `just new-migration <name> webhook-gateway`",
             )),
+        ),
+        (
+            "future-year timestamp is rejected",
+            |f| {
+                let next_year = crate::current_utc_year() + 1;
+                f.write(
+                    &format!("migrations/{next_year:04}0101000000_future_year.sql"),
+                    LOCK,
+                );
+            },
+            Some(("migrations/", "invalid UTC timestamp prefix")),
         ),
         (
             "date-only 8-digit timestamp is rejected",

@@ -461,6 +461,7 @@ migrate: _ensure-migrations
 new-migration name target="relay":
     #!/usr/bin/env bash
     set -euo pipefail
+    export LC_ALL=C
     name={{quote(name)}}
     target={{quote(target)}}
     case "$target" in

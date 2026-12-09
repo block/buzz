@@ -25,6 +25,7 @@ mod tests;
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use layout::Layout;
 use rules::{
@@ -82,23 +83,27 @@ const GATEWAY_LAST_SCHEMA_OBJECT_RETIREMENT_MIGRATION: i64 = 8;
 /// repository passes.
 pub fn lint(repo_root: &Path) -> Vec<String> {
     let mut violations = Vec::new();
+    let max_year = current_utc_year();
 
     let relay = load_migrations(
         repo_root,
         RELAY_MIGRATIONS,
         RELAY_LAST_SEQUENTIAL_MIGRATION,
+        max_year,
         &mut violations,
     );
     let gateway = load_migrations(
         repo_root,
         GATEWAY_MIGRATIONS,
         GATEWAY_LAST_SEQUENTIAL_MIGRATION,
+        max_year,
         &mut violations,
     );
     let webhook_gateway = load_migrations(
         repo_root,
         WEBHOOK_GATEWAY_MIGRATIONS,
         WEBHOOK_GATEWAY_LAST_SEQUENTIAL_MIGRATION,
+        max_year,
         &mut violations,
     );
 
@@ -188,20 +193,23 @@ fn sql_file_names(repo_root: &Path, dir: &str, violations: &mut Vec<String>) -> 
 /// Legacy sequential migrations `1..=last_sequential` stay frozen with 4-digit
 /// zero-padded prefixes and no gaps or duplicates. Every migration outside
 /// that historical range must use a unique 14-digit UTC timestamp prefix
-/// (`YYYYMMDDHHMMSS_<name>.sql`) and a lowercase `snake_case` description.
+/// (`YYYYMMDDHHMMSS_<name>.sql`, with year in `MIN_TIMESTAMP_YEAR..=max_year`)
+/// and a lowercase `snake_case` description.
 fn load_migrations(
     repo_root: &Path,
     dir: &str,
     last_sequential: i64,
+    max_year: u32,
     violations: &mut Vec<String>,
 ) -> Vec<Migration> {
+    let hint = new_migration_command(dir);
     let mut migrations = Vec::new();
     for name in sql_file_names(repo_root, dir, violations) {
         let path = format!("{dir}/{name}");
         let Some((prefix, rest)) = name.split_once('_') else {
             violations.push(format!(
                 "{path}: migration file name must be <YYYYMMDDHHMMSS>_<name>.sql \
-                 (use `just new-migration <name>`)"
+                 (use `{hint}`)"
             ));
             continue;
         };
@@ -211,7 +219,7 @@ fn load_migrations(
         if prefix.is_empty() || !prefix.bytes().all(|b| b.is_ascii_digit()) {
             violations.push(format!(
                 "{path}: migration file name must start with a 14-digit UTC timestamp \
-                 <YYYYMMDDHHMMSS>_<name>.sql (use `just new-migration <name>`)"
+                 <YYYYMMDDHHMMSS>_<name>.sql (use `{hint}`)"
             ));
             continue;
         }
@@ -231,7 +239,7 @@ fn load_migrations(
                 ));
             }
         } else {
-            validate_new_migration_name(&path, prefix, description, violations);
+            validate_new_migration_name(&path, prefix, description, max_year, hint, violations);
         }
 
         match fs::read_to_string(repo_root.join(&path)) {
@@ -264,22 +272,32 @@ fn load_migrations(
     migrations
 }
 
+fn new_migration_command(dir: &str) -> &'static str {
+    match dir {
+        GATEWAY_MIGRATIONS => "just new-migration <name> push-gateway",
+        WEBHOOK_GATEWAY_MIGRATIONS => "just new-migration <name> webhook-gateway",
+        _ => "just new-migration <name>",
+    }
+}
+
 fn validate_new_migration_name(
     path: &str,
     prefix: &str,
     description: &str,
+    max_year: u32,
+    hint: &str,
     violations: &mut Vec<String>,
 ) {
     if prefix.len() != 14 {
         violations.push(format!(
             "{path}: new migrations must use a 14-digit UTC timestamp prefix \
              <YYYYMMDDHHMMSS>_<name>.sql, not sequential numbering \
-             (use `just new-migration <name>`)"
+             (use `{hint}`)"
         ));
-    } else if !is_valid_utc_timestamp(prefix) {
+    } else if !is_valid_utc_timestamp(prefix, max_year) {
         violations.push(format!(
             "{path}: invalid UTC timestamp prefix {prefix:?}; expected a valid \
-             YYYYMMDDHHMMSS date/time with year >= {MIN_TIMESTAMP_YEAR}"
+             YYYYMMDDHHMMSS date/time with year in {MIN_TIMESTAMP_YEAR}..={max_year}"
         ));
     }
 
@@ -291,7 +309,30 @@ fn validate_new_migration_name(
     }
 }
 
-pub(crate) fn is_valid_utc_timestamp(prefix: &str) -> bool {
+pub(crate) fn current_utc_year() -> u32 {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
+    utc_year_from_unix_secs(secs)
+}
+
+/// Gregorian UTC year for `secs` seconds after `1970-01-01T00:00:00Z`
+/// (Howard Hinnant's civil-from-days algorithm).
+pub(crate) fn utc_year_from_unix_secs(secs: u64) -> u32 {
+    let days = (secs / 86_400) as i64;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    (y + i64::from(month <= 2)) as u32
+}
+
+pub(crate) fn is_valid_utc_timestamp(prefix: &str, max_year: u32) -> bool {
     if prefix.len() != 14 || !prefix.bytes().all(|b| b.is_ascii_digit()) {
         return false;
     }
@@ -315,6 +356,7 @@ pub(crate) fn is_valid_utc_timestamp(prefix: &str) -> bool {
     };
 
     year >= MIN_TIMESTAMP_YEAR
+        && year <= max_year
         && (1..=12).contains(&month)
         && (1..=days_in_month(year, month)).contains(&day)
         && hour <= 23
