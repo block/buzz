@@ -84,9 +84,19 @@ vars == <<stored, coord, bind, isPrivate, member, evicted, liveSubs,
 \* Ground truth (used by the promises at the bottom without the evaluator)
 \* ---------------------------------------------------------------------------
 
-\* Whether reader u is currently in repo r's discussion audience.
-\* GitGrant is intentionally absent: Git grants confer no discussion access.
-InAudience(u, r) ==
+\* Ground-truth audience rule, restated directly from raw state variables
+\* without calling the relay's evaluator (`InAudience` / `AllowDeliver`).
+\*
+\* Explicit audience decisions (matching `git_visibility.rs::push_bindings` /
+\* `push_required_channels`):
+\*   - bind[r] = None    : an unbound NIP-34 repository (no `buzz-channel`
+\*                         binding) is intentionally community-public.
+\*   - bind[r] = Missing : a bound repository whose channel is missing or
+\*                         deleted fails closed (nobody may read it).
+\*   - bind[r] \in Channels: open channel is readable by anyone; private
+\*                         channel requires active membership AND credential
+\*                         channel scope. Git grants are intentionally absent.
+SpecAudience(u, r) ==
     CASE bind[r] = None    -> TRUE
       [] bind[r] = Missing -> FALSE
       [] OTHER ->
@@ -115,6 +125,19 @@ TrueCoord(e) ==
 \* The relay's evaluator (with Faults enabling one seeded defect at a time)
 \* ---------------------------------------------------------------------------
 
+\* Relay's current-audience evaluator (separate from SpecAudience so mutating
+\* this predicate cannot silently relax the promises at the bottom).
+\* Matches `git_visibility.rs`: unbound repos (None) are public; bindings to
+\* missing/deleted channels (Missing) fail closed unless fault-injected.
+InAudience(u, r) ==
+    CASE bind[r] = None    -> TRUE
+      [] bind[r] = Missing -> "bind-missing-open" \in Faults
+      [] OTHER ->
+          LET ch == bind[r]
+          IN  ~isPrivate[ch]
+              \/ (u \in member[ch]
+                  /\ ("ignore-cred-scope" \in Faults \/ ch \in CredScope[u]))
+
 \* Effective coordinate computed by the relay at read / fanout time.
 \* A stamped Resolved/NotRepo row keeps its stamp; an Unresolved row
 \* (orphan reply or legacy write) resolves on read from its stored parent
@@ -122,6 +145,12 @@ TrueCoord(e) ==
 EffectiveCoord(e) ==
     IF e \notin stored THEN Unresolved
     ELSE IF coord[e] # Unresolved THEN coord[e]
+    ELSE IF "read-uses-own-a-tag" \in Faults
+            /\ EventKind[e] = "reply" /\ ClaimedRepo[e] # None THEN
+        \* Seeded fault: read-time resolution trusts a pending reply's forged `a`
+        \* tag instead of waiting for and following its stored parent (stored
+        \* coord remains Unresolved).
+        Resolved(ClaimedRepo[e])
     ELSE IF EventKind[e] = "reply" /\ Parent[e] # None /\ Parent[e] \in stored THEN
         LET p == Parent[e]
         IN  IF coord[p] # Unresolved THEN coord[p]
@@ -301,13 +330,17 @@ NeverDeliversUnresolved ==
     [][act'.kind = "deliver" => TrueCoord(act'.event) # Unresolved]_vars
 
 \* 2. A resolved event reaches a reader only if that reader is in the repo's
-\*    current audience at delivery time (ignoring Git grants).
+\*    current audience at delivery time (ignoring Git grants).  Calls
+\*    SpecAudience directly, never the relay evaluator's InAudience.
 DeliversOnlyToAudience ==
     [][(act'.kind = "deliver" /\ IsResolved(TrueCoord(act'.event)))
-        => InAudience(act'.reader, RepoOf(TrueCoord(act'.event)))]_vars
+        => SpecAudience(act'.reader, RepoOf(TrueCoord(act'.event)))]_vars
 
 \* 3. Once a reader is evicted from a private channel (and not re-admitted),
 \*    it receives nothing more bound to that channel, NIP-34 or discussion.
+\*    Note: structurally a corollary of DeliversOnlyToAudience (because an
+\*    evicted reader is absent from member[ch]), named separately so trace
+\*    replay and fault checks isolate live-eviction bugs directly.
 NothingAfterEvict ==
     [][(act'.kind = "deliver"
         /\ IsResolved(TrueCoord(act'.event))
@@ -317,6 +350,9 @@ NothingAfterEvict ==
 
 \* 4. A Git-only grantee (not a member of the repo's private channel) never
 \*    receives discussion or NIP-34 events for that repo.
+\*    Note: structurally a corollary of DeliversOnlyToAudience (because
+\*    SpecAudience ignores GitGrant), named separately so trace replay and
+\*    fault checks isolate Git-grant-to-discussion leaks directly.
 GitGrantGivesNoAudience ==
     [][(act'.kind = "deliver"
         /\ IsResolved(TrueCoord(act'.event))
@@ -339,5 +375,12 @@ ReplyWaitsForRoot ==
 \* that a reply can genuinely resolve and be delivered to an authorized reader.
 NeverDelivers ==
     [][act'.kind = "deliver" => EventKind[act'.event] # "reply"]_vars
+
+\* Positive-control reachability (must be violated by the design as specified):
+\* proves a resolved event for an unbound repository (bind[r] = None) is
+\* delivered, contrasting with bind[r] = Missing which fails closed.
+NeverDeliversUnbound ==
+    [][(act'.kind = "deliver" /\ IsResolved(TrueCoord(act'.event)))
+        => bind[RepoOf(TrueCoord(act'.event))] # None]_vars
 
 =============================================================================

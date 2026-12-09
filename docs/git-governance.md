@@ -354,15 +354,27 @@ checked in `docs/spec/check.sh`) models NIP-34 and discussion visibility
 separately: three-state coordinate stamps (`Resolved`, `Unresolved`,
 `NotRepo`), rolling-upgrade legacy writes (`Unresolved` on disk, resolved on
 read), open-to-private channel flips, live-subscription eviction and
-re-admission, credential channel scope, and Git-only grants across `live`,
-`req`, `search`, and `count`. TLC checks five properties
-(`NeverDeliversUnresolved`, `DeliversOnlyToAudience`, `NothingAfterEvict`,
-`GitGrantGivesNoAudience`, and `ReplyWaitsForRoot`) over its small bounded
-casts (two channels, two repositories, four events, up to four readers) and
-verifies six seeded faults plus a reachability check (`NeverDelivers`). The
-model stops at one parent hop and leaves SQL ancestry traversal, the 128-node
-walk cap, multi-owner `30618` ref-state bindings, and production
-query plumbing to `buzz-db`'s `git_visibility` and trace replay.
+re-admission, credential channel scope, missing-channel bindings, and Git-only
+grants across `live`, `req`, `search`, and `count`. An unbound NIP-34
+repository (`bind[r] = None`) is explicitly community-public (matching
+`git_visibility.rs::push_bindings`), whereas a bound repository whose channel
+is missing or deleted (`bind[r] = Missing`) fails closed. TLC checks five
+properties restated directly from ground truth (`SpecAudience` and `TrueCoord`,
+never calling the relay evaluator): `NeverDeliversUnresolved`,
+`DeliversOnlyToAudience`, `NothingAfterEvict`, `GitGrantGivesNoAudience`, and
+`ReplyWaitsForRoot` over its small bounded casts (two channels, two
+repositories, four events, up to four readers), plus nine seeded faults and
+two reachability checks (`NeverDelivers` for resolved replies and
+`NeverDeliversUnbound` as the unbound-repo positive control). `NothingAfterEvict` and
+`GitGrantGivesNoAudience` are structural corollaries of
+`DeliversOnlyToAudience`, so `skip-evict-on-live` and `grant-is-audience`
+violate both their named property and `DeliversOnlyToAudience`; similarly
+`orphan-uses-own-a-tag` and `read-uses-own-a-tag` violate both unresolved
+withholding and current-audience delivery (their `*-others` checks prove the
+remaining orthogonal properties still hold). The model stops at one parent hop
+and leaves SQL ancestry traversal, the 128-distinct-node recursive-`UNION` walk
+cap, multi-owner `30618` ref-state bindings, and production query plumbing to
+`buzz-db`'s `git_visibility` and trace replay.
 
 **Conformance replay checks traces that ran.** `buzz_conformance::git_land`
 replays the land's trace against an independent checker, only in runs with a

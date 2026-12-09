@@ -453,8 +453,15 @@ dcheck audience-grant-is-audience    GitGrantGivesNoAudience grant      grant-is
 dcheck audience-grant-others         pass                    grant      grant-is-audience           GitGrantGivesNoAudience DeliversOnlyToAudience
 dcheck audience-orphan-own-a-tag     ReplyWaitsForRoot       orphan     orphan-uses-own-a-tag
 dcheck audience-orphan-others        pass                    orphan     orphan-uses-own-a-tag       ReplyWaitsForRoot NeverDeliversUnresolved DeliversOnlyToAudience
+dcheck audience-read-own-a-tag       NeverDeliversUnresolved orphan     read-uses-own-a-tag
+dcheck audience-read-own-a-others    pass                    orphan     read-uses-own-a-tag         NeverDeliversUnresolved DeliversOnlyToAudience
 dcheck audience-count-search         DeliversOnlyToAudience  nonlive    count-search-skips-audience
 dcheck audience-count-search-others  pass                    nonlive    count-search-skips-audience DeliversOnlyToAudience
+dcheck audience-ignore-cred-scope    DeliversOnlyToAudience  scoped     ignore-cred-scope
+dcheck audience-ignore-cred-others   pass                    scoped     ignore-cred-scope           DeliversOnlyToAudience
+dcheck audience-bind-missing-open    DeliversOnlyToAudience  missing    bind-missing-open
+dcheck audience-bind-missing-others  pass                    missing    bind-missing-open           DeliversOnlyToAudience
+dcheck audience-unbound-delivers     NeverDeliversUnbound    missing
 dcheck audience-delivers             NeverDelivers           full
 
 echo

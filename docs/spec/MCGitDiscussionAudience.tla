@@ -19,13 +19,15 @@
 (*   "grant"      Git-only grantee beside channel member on private repo   *)
 (*   "orphan"     reply with forged `a` tag (r2) arriving before root (r1) *)
 (*   "nonlive"    req/search/count reads by member and non-grantee outsider*)
+(*   "scoped"     channel member whose credential excludes the repo channel*)
+(*   "missing"    private repo whose bound channel is missing / deleted    *)
 (***************************************************************************)
 EXTENDS GitDiscussionAudience
 
 CONSTANTS
     owner, mem, out, grantU, scoped,
     ch1, ch2, r1, r2,
-    eRoot, eReply, eAmbig, eOrd,
+    eRoot, eReply, eAmbig, eOrd, eUnbound,
     Scenario
 
 S == Scenario
@@ -36,6 +38,8 @@ MCReaders ==
       [] S = "grant"      -> {owner, grantU}
       [] S = "orphan"     -> {owner, out}
       [] S = "nonlive"    -> {owner, out}
+      [] S = "scoped"     -> {owner, scoped}
+      [] S = "missing"    -> {owner, out}
       [] OTHER            -> {mem, out, grantU, scoped}
 
 MCEvents ==
@@ -44,14 +48,17 @@ MCEvents ==
       [] S = "grant"      -> {eRoot, eReply, eAmbig, eOrd}
       [] S = "orphan"     -> {eRoot, eReply, eAmbig}
       [] S = "nonlive"    -> {eRoot, eReply, eAmbig, eOrd}
+      [] S = "scoped"     -> {eRoot, eReply}
+      [] S = "missing"    -> {eRoot, eUnbound}
       [] OTHER            -> {eRoot, eReply, eAmbig, eOrd}
 
 MCEventKind ==
     [e \in MCEvents |->
-        CASE e = eRoot  -> "nip34"
-          [] e = eReply -> "reply"
-          [] e = eAmbig -> "ambiguous"
-          [] e = eOrd   -> "ordinary"]
+        CASE e = eRoot    -> "nip34"
+          [] e = eUnbound -> "nip34"
+          [] e = eReply   -> "reply"
+          [] e = eAmbig   -> "ambiguous"
+          [] e = eOrd     -> "ordinary"]
 
 MCParent ==
     [e \in MCEvents |->
@@ -59,15 +66,18 @@ MCParent ==
 
 MCOwnRepo ==
     [e \in MCEvents |->
-        IF e = eRoot THEN r1 ELSE None]
+        CASE e = eRoot    -> r1
+          [] e = eUnbound -> r2
+          [] OTHER        -> None]
 
-\* Forged `a` tag on eReply points to open repo r2 while its real root eRoot
-\* belongs to private repo r1.
+\* Forged `a` tag on eReply points to unbound public repo r2 while its real
+\* root eRoot belongs to private repo r1.
 MCClaimedRepo ==
     [e \in MCEvents |->
-        CASE e = eReply -> r2
-          [] e = eRoot  -> r1
-          [] OTHER      -> None]
+        CASE e = eReply   -> r2
+          [] e = eRoot    -> r1
+          [] e = eUnbound -> r2
+          [] OTHER        -> None]
 
 \* `scoped` is a member of ch1, but its credential only permits ch2.
 MCCredScope ==
@@ -77,8 +87,10 @@ MCCredScope ==
 MCGitGrant ==
     IF grantU \in MCReaders THEN {<<grantU, r1>>} ELSE {}
 
+\* r1 is bound to ch1; r2 is unbound (None), exercising the deliberate
+\* community-public positive control alongside ch1 / Missing bindings.
 MCInitBind ==
-    [r \in {r1, r2} |-> IF r = r1 THEN ch1 ELSE ch2]
+    [r \in {r1, r2} |-> IF r = r1 THEN ch1 ELSE None]
 
 \* In "full" and "go-private", ch1 starts open so GoPrivate(ch1) is exercised
 \* alongside private-channel enforcement.
@@ -102,7 +114,7 @@ MCAllowLegacy    == S \in {"full", "nonlive"}
 MCAllowGoPrivate == S \in {"full", "go-private"}
 MCAllowEvict     == S \in {"full", "evict"}
 MCAllowAdmit     == S \in {"full", "evict"}
-MCAllowBindMiss  == S \in {"full"}
+MCAllowBindMiss  == S \in {"full", "missing"}
 
 MCAllowPaths ==
     CASE S = "evict"      -> {"live", "req"}
@@ -110,6 +122,8 @@ MCAllowPaths ==
       [] S = "go-private" -> {"live", "req", "search", "count"}
       [] S = "grant"      -> {"live", "req", "search", "count"}
       [] S = "orphan"     -> {"live", "req"}
+      [] S = "scoped"     -> {"live", "req"}
+      [] S = "missing"    -> {"live", "req"}
       [] OTHER            -> {"live", "req", "search", "count"}
 
 \* `act` is a write-only observation record (never read unprimed by Next or
