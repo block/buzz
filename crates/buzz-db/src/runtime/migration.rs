@@ -52,20 +52,20 @@ pub(crate) async fn run_migrations_through(pool: &PgPool, target: i64) -> Result
 /// the historical fence objects. These fixtures never migrate further.
 #[cfg(test)]
 pub(crate) async fn add_catalog_schema_after_fence_retirement(pool: &PgPool) -> Result<()> {
-    // Tenant tables (0106, 0107, 0112, 0117, 20261209170202), operator-global NIP-FI
-    // disconnect tables indexed by 0117 (0114), upload lease attribution (0111),
-    // the outbox (20261209165600), and the delivery table drop (20261209173346;
-    // the tables' fence triggers go with them).
+    // Tenant tables (0106, 0107, 0117, 20261209170202, 20261209200057),
+    // operator-global NIP-FI disconnect tables indexed by 0117 (0114), upload
+    // lease attribution (0111), the outbox (20261209165600), and the delivery
+    // table drop (20261209173346; the tables' fence triggers go with them).
     for version in [
         106,
         107,
         111,
-        112,
         114,
         117,
         20261209165600,
         20261209170202,
         20261209173346,
+        20261209200057,
     ] {
         let migration = MIGRATOR
             .iter()

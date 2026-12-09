@@ -177,7 +177,6 @@ pub const PENDING_SCOPED_TABLES: &[&str] = &[
     "identity_retirement_actions",
     "identity_retirement_holds",
     "identity_retirement_workflows",
-    "thread_agent_reply_counts",
 ];
 
 /// Control-plane tables with community provenance that the tenant purge does

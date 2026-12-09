@@ -135,12 +135,13 @@ writes. That migration queues behind ingestion, which
 `CREATE TABLE` takes no lock on `thread_metadata`. The cost is one extra upsert
 per agent-audience reply and one primary-key lookup per summary.
 
-Roots written before migration 0112 have no row and report 0 until
+Roots written before migration 20261209200057 have no row and report 0 until
 `scripts/maintenance/repair_thread_agent_descendant_counts.sh` recounts them.
 Until then such a thread shows every reply, the behavior before this field.
-Deleting an agent-audience reply stored before 0112 decrements the count while
-its insert never incremented it, so an unrepaired thread can undercount its
-agent replies (show more replies than it should) until the repair runs.
+Deleting an agent-audience reply stored before migration 20261209200057
+decrements the count while its insert never incremented it, so an unrepaired
+thread can undercount its agent replies (show more replies than it should)
+until the repair runs.
 During a rolling deploy an older relay stores and deletes replies without
 updating the table, so the count can also run high; clients clamp the visible
 count at 0, and the repair, run after the rollout, corrects both.
