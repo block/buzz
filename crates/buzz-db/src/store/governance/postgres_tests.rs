@@ -563,6 +563,59 @@ async fn governance_routes_require_the_whole_owner_chain() {
         "chain admitted"
     );
     assert!(floor().await, "chain admitted: floor read");
+    for key in [&f.owner, &f.agent] {
+        sqlx::query("INSERT INTO relay_members (community_id,pubkey,role) VALUES ($1,$2,'admin')")
+            .bind(f.community.as_uuid())
+            .bind(key.public_key().to_hex())
+            .execute(f.db.pool())
+            .await
+            .expect("community admin");
+    }
+    let community_writes = || async {
+        let mut allowed = Vec::new();
+        for (id, body) in [
+            (
+                DocumentId::Floor,
+                r#"{"version":1,"body":{"type":"floor","rules":[],"labels":{},"max_grant_seconds":3600}}"#,
+            ),
+            (
+                DocumentId::Trusted,
+                r#"{"version":1,"body":{"type":"trusted","checks":{}}}"#,
+            ),
+            (
+                DocumentId::Labels(f.repo.clone()),
+                r#"{"version":1,"body":{"type":"labels","values":{}}}"#,
+            ),
+        ] {
+            let event = buzz_core::governance::command_builder(
+                *f.community.as_uuid(),
+                &id,
+                &ExpectedHead::Absent,
+                body,
+            )
+            .expect("command")
+            .sign_with_keys(&f.agent)
+            .expect("sign");
+            let mut tx =
+                f.db.begin_event_write_transaction(crate::WriteScope::Community(f.community))
+                    .await
+                    .expect("tx");
+            fence_authority_write(&mut tx, &id).await.expect("fence");
+            let command = Command::parse(&event).expect("parse");
+            allowed.push(
+                authorize(&mut tx, &command, f.agent.public_key().as_bytes(), true)
+                    .await
+                    .is_ok(),
+            );
+            tx.rollback().await.expect("rollback");
+        }
+        allowed
+    };
+    assert_eq!(
+        community_writes().await,
+        [true; 3],
+        "chain admitted: floor, trusted and labels writes"
+    );
     sqlx::query("INSERT INTO community_bans (community_id,pubkey,banned,actor_pubkey) VALUES ($1,$2,true,$2)")
         .bind(f.community.as_uuid()).bind(top.public_key().as_bytes())
         .execute(f.db.pool()).await.expect("ban top");
@@ -572,4 +625,9 @@ async fn governance_routes_require_the_whole_owner_chain() {
         "top owner banned (read, receipts, rules, bind)"
     );
     assert!(!floor().await, "top owner banned: floor read");
+    assert_eq!(
+        community_writes().await,
+        [false; 3],
+        "top owner banned: floor, trusted and labels writes"
+    );
 }

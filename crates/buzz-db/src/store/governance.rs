@@ -331,6 +331,12 @@ pub async fn authorize(
                 if !community_admin(tx, &owner).await? {
                     return Err(denied());
                 }
+                // Every further owner must be admitted, as for repository
+                // documents and Git reads.
+                let facts = crate::git_land::key_facts(tx, Uuid::nil(), actor).await?;
+                if !facts.read_admitted(tx, actor, open, true).await? {
+                    return Err(denied());
+                }
             }
             community_admin(tx, actor).await?
         }

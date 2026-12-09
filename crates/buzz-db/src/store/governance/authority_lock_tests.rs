@@ -195,9 +195,15 @@ async fn reciprocal_owner_removal_waits_for_governance_command_commit() {
             fence_authority_write(&mut command_tx, &parsed.document)
                 .await
                 .expect("fence authority");
-            authorize(&mut command_tx, &parsed, signer.as_bytes(), true)
-                .await
-                .expect("authorize floor while both roles remain admins");
+            // Both roles remain admins, but the reciprocal link is an owner
+            // cycle, which the whole-chain check refuses once it has locked
+            // both rows.
+            assert!(
+                authorize(&mut command_tx, &parsed, signer.as_bytes(), true)
+                    .await
+                    .is_err(),
+                "an owner cycle cannot administer the floor"
+            );
         };
         tokio::pin!(authorization);
         tokio::select! {
