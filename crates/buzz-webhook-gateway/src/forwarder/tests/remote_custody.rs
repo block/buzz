@@ -2,7 +2,7 @@
 use super::*;
 use crate::remote_signer::RemoteSigner;
 use crate::store::Registration;
-use axum::{extract::State, routing::post, Json, Router};
+use axum::{extract::State, http::StatusCode, routing::post, Json, Router};
 use futures_util::{SinkExt, StreamExt};
 use nostr::{EventBuilder, JsonUtil, Kind, Tag, Timestamp};
 use serde_json::{json, Value};
@@ -211,37 +211,83 @@ async fn custody_cannot_add_or_replace_card_data() {
     server.abort();
 }
 
-#[tokio::test]
-async fn custody_refusal_never_falls_back_to_the_local_key() {
-    let keys = Keys::generate();
+/// Run the first forward attempt against an HTTP custodian with a local fallback
+/// key configured. Both refusal and an oversized signature must stop before submit.
+async fn first_unsent_attempt(
+    keys: Keys,
+    data: Option<&str>,
+    api: Router,
+) -> (Arc<MemoryStore>, MessageKey) {
     let registration = Registration {
         agent: keys.public_key(),
         owner: Keys::generate().public_key(),
         secret: Some(vec![1]),
     };
-    let (store, key) = seed_message("localhost", Some(registration), None).await;
+    let (store, key) = seed_message("localhost", Some(registration), data).await;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
-    let api = Router::new().route(
-        "/sign-message",
-        post(|| async { axum::http::StatusCode::FORBIDDEN }),
-    );
     let server = tokio::spawn(async { axum::serve(listener, api).await.unwrap() });
     let signer =
         GatewayKeySigner::configured(Some(keys), Some(RemoteSigner::new(base, true).unwrap()));
-    let local = FakeRelay::new(vec![SubmitResult::Accepted]);
+    let relay = FakeRelay::new(vec![SubmitResult::Accepted]);
     let worker = forwarder(
         store.clone(),
-        local.clone(),
+        relay.clone(),
         Arc::new(signer),
         one_second_later,
     );
     assert_eq!(worker.run_once().await.unwrap(), 1);
-    let row = store.message(&key).unwrap();
-    assert_eq!(row.state, DeliveryState::Failed);
-    assert!(row.signed_event.is_none());
-    assert!(local.seen.lock().unwrap().is_empty());
+    assert!(relay.seen.lock().unwrap().is_empty());
     server.abort();
+    (store, key)
+}
+
+#[tokio::test]
+async fn oversized_custody_signature_fails_before_journaling_or_sending() {
+    let keys = Keys::generate();
+    let signs = Arc::new(AtomicUsize::new(0));
+    let api = Router::new()
+        .route("/sign-message", post(sign))
+        .with_state(Custodian {
+            keys: keys.clone(),
+            signs: signs.clone(),
+        });
+    // This compact JSON fits the data limit, but its backslashes are escaped
+    // again in the signed event's message-data tag.
+    let data = serde_json::to_string(&"\\".repeat(128 * 1024 - 1)).unwrap();
+    let (store, key) = first_unsent_attempt(keys, Some(&data), api).await;
+    let row = store.message(&key).unwrap();
+    assert_eq!(signs.load(Ordering::SeqCst), 1);
+    assert_eq!(row.state, DeliveryState::Failed);
+    assert_eq!(
+        row.last_error.as_deref(),
+        Some("signed message exceeds 524288 bytes")
+    );
+    assert!(row.signed_event.is_none());
+}
+
+#[tokio::test]
+async fn custody_refusals_fail_or_retry_without_falling_back_to_the_local_key() {
+    for (status, state) in [
+        (StatusCode::FORBIDDEN, DeliveryState::Failed),
+        (StatusCode::PAYLOAD_TOO_LARGE, DeliveryState::Failed),
+        (StatusCode::SERVICE_UNAVAILABLE, DeliveryState::Queued),
+    ] {
+        let api = Router::new().route("/sign-message", post(move || async move { status }));
+        let (store, key) = first_unsent_attempt(Keys::generate(), None, api).await;
+        let row = store.message(&key).unwrap();
+        assert_eq!(row.attempts, 1);
+        assert_eq!(row.state, state, "{status}");
+        assert!(row
+            .last_error
+            .unwrap()
+            .contains(&format!("sign-message returned {}", status.as_u16())));
+        assert_eq!(
+            row.next_attempt_at,
+            (state == DeliveryState::Queued).then(|| next_attempt(1, one_second_later()))
+        );
+        assert!(row.signed_event.is_none());
+    }
 }
 
 #[path = "shared_socket.rs"]

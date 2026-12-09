@@ -82,10 +82,11 @@ impl RemoteSigner {
         let status = response.status();
         if !status.is_success() {
             let msg = format!("custody service {method} returned {}", status.as_u16());
-            return Err(if matches!(status.as_u16(), 400 | 401 | 403 | 404 | 422) {
-                SignerError::Unconfigured(msg)
-            } else {
-                SignerError::Unavailable(msg)
+            return Err(match (method, status.as_u16()) {
+                (_, 400 | 401 | 403 | 404 | 422) | ("sign-message", 413) => {
+                    SignerError::Unconfigured(msg)
+                }
+                _ => SignerError::Unavailable(msg),
             });
         }
         let body = bounded_body(response, MAX_RESPONSE + 1)
