@@ -143,6 +143,13 @@ For local HTTP on an unprivileged port, set `BUZZ_WEBHOOK_RELAY_PORT` in the
 gateway and use the same port in `BUZZ_BIND_ADDR`, `RELAY_URL` and
 `BUZZ_RELAY_URL`. The integration's `community_host` remains `localhost`.
 
+`BUZZ_WEBHOOK_RELAY_SCHEME` selects the transport scheme (default `https`).
+When a private network carries HTTP to a relay whose public address is HTTPS,
+set `BUZZ_WEBHOOK_RELAY_SCHEME=http` and `BUZZ_WEBHOOK_RELAY_AUTH_SCHEME=https`.
+The latter controls signed relay addresses and defaults to the transport scheme.
+An HTTPS transport with HTTP authentication, or an HTTPS authentication override
+with `BUZZ_WEBHOOK_RELAY_PORT`, is rejected.
+
 ```bash
 (set -a && . ./.env && set +a && \
  BUZZ_BIND_ADDR=0.0.0.0:80 RELAY_URL=ws://localhost BUZZ_AUTO_MIGRATE=true BUZZ_PUSH_ENABLED=false \

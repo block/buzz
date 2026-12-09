@@ -78,14 +78,20 @@ async fn lost_ack_resends_the_journaled_event_with_fresh_admission() {
     let issued = assertions.clone();
     let api = Router::new()
         .route("/sign-message", post(sign))
-        .route("/sign-relay-auth", post(auth))
+        .route(
+            "/sign-relay-auth",
+            post(move |state, Json(request): Json<Value>| async move {
+                assert_eq!(request["community_url"], format!("wss://localhost:{port}/"));
+                auth(state, Json(request)).await
+            }),
+        )
         .route(
             "/relay-assertion",
             post(move |Json(request): Json<Value>| {
                 let n = issued.fetch_add(1, Ordering::SeqCst);
                 async move {
                     assert_eq!(request["agent_pubkey"], author.to_hex());
-                    assert_eq!(request["community_url"], format!("ws://localhost:{port}/"));
+                    assert_eq!(request["community_url"], format!("wss://localhost:{port}/"));
                     Json(json!({"assertion":format!("token-{n}")}))
                 }
             }),
@@ -124,6 +130,10 @@ async fn lost_ack_resends_the_journaled_event_with_fresh_admission() {
             assert!(proof
                 .tags
                 .iter()
+                .any(|tag| tag.as_slice() == ["relay", &format!("wss://localhost:{port}/")]));
+            assert!(proof
+                .tags
+                .iter()
                 .any(|tag| tag.as_slice() == ["challenge", &challenge]));
             // An acknowledgement for a different event cannot settle this AUTH.
             ws.send(Message::text(
@@ -151,7 +161,14 @@ async fn lost_ack_resends_the_journaled_event_with_fresh_admission() {
         }
         events
     });
-    let signer = GatewayKeySigner::configured(None, Some(RemoteSigner::new(base, true).unwrap()));
+    let signer = GatewayKeySigner::configured(
+        None,
+        Some(
+            RemoteSigner::new(base, true)
+                .unwrap()
+                .with_auth_scheme(Some(RelayScheme::Https)),
+        ),
+    );
     let mut worker = forwarder(
         store.clone(),
         FakeRelay::new(vec![]),
@@ -292,3 +309,54 @@ async fn custody_refusals_fail_or_retry_without_falling_back_to_the_local_key() 
 
 #[path = "shared_socket.rs"]
 mod shared_socket;
+
+#[tokio::test]
+async fn default_custody_receives_original_origin() {
+    let keys = Keys::generate();
+    let relay = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = relay.local_addr().unwrap().port();
+    let origin = format!("ws://localhost:{port}");
+    let expected_assertion = format!("{origin}/");
+    let expected_auth = expected_assertion.clone();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let assertion_calls = calls.clone();
+    let auth_calls = calls.clone();
+    let api = Router::new()
+        .route(
+            "/relay-assertion",
+            post(move |Json(request): Json<Value>| {
+                let expected = expected_assertion.clone();
+                let calls = assertion_calls.clone();
+                async move {
+                    assert_eq!(request["community_url"], expected);
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Json(json!({"assertion": "token"}))
+                }
+            }),
+        )
+        .route(
+            "/sign-relay-auth",
+            post(move |state, Json(request): Json<Value>| {
+                let expected = expected_auth.clone();
+                let calls = auth_calls.clone();
+                async move {
+                    assert_eq!(request["community_url"], expected);
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    auth(state, Json(request)).await
+                }
+            }),
+        )
+        .with_state(Custodian {
+            keys: keys.clone(),
+            signs: Arc::default(),
+        });
+    let server = tokio::spawn(async move { axum::serve(listener, api).await.unwrap() });
+    let peer = tokio::spawn(async move { shared_socket::admit(&relay).await });
+    let remote = RemoteSigner::new(base, true).unwrap();
+    let _session = remote.session(&origin, keys.public_key()).await.unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    peer.await.unwrap();
+    server.abort();
+}
