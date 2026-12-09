@@ -511,7 +511,7 @@ pub async fn newly_governed(
     };
     let scope = match &command.document {
         DocumentId::Trusted => return Ok(Vec::new()),
-        DocumentId::Floor => crate::git_land::repos_with_manifest(tx).await?,
+        DocumentId::Floor => crate::git_land::reserved_repos(tx).await?,
         document => document.repo().into_iter().cloned().collect(),
     };
     let mut repos = Vec::new();

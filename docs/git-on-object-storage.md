@@ -308,7 +308,7 @@ rules, labels or binding, or a community's first floor, has passed the
 command's own checks, a pending legacy chain on each repository it newly
 governs is adopted before the command applies; if that check fails, the
 command is refused and can be retried. A first floor reads the pointer of
-every ungoverned repository with a committed manifest, plus the manifests
+every ungoverned reserved repository, plus the manifests
 along any chain it walks. The sweep and the commit are separate steps, and a
 legacy relay can't be fenced between them, so legacy writers must be
 quiescent for the whole enable: a legacy push in that window strands the
@@ -1151,8 +1151,8 @@ takes "after the command is authorized" as a precondition of `sweep` and
 doesn't prove that ordering; in the code, `newly_governed` runs the
 command's own `admit` first and selects only repositories nothing governs
 yet, and `r9_a_refused_or_replayed_enable_touches_no_repository` checks that
-a refused command or a replay moves no row. A repository with no row is left
-for its first load to seed. The sweep and the commit are two steps, and a
+a refused command or a replay moves no row. A reservation with no committed manifest is initialized
+from its pointer, or from the empty manifest if its pointer is absent. The sweep and the commit are two steps, and a
 legacy relay can't be fenced between them, so a legacy push while an enable
 is in flight is outside the rollout rules (it strands the repository as
 before): legacy writers must be quiescent for the whole enable. Every chain

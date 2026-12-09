@@ -431,12 +431,12 @@ pub async fn channel_closed(tx: &mut CommunityTx, channel: Uuid) -> Result<bool>
     Ok(open != Some(true))
 }
 
-/// Every repository in the transaction's community with a committed manifest.
-pub async fn repos_with_manifest(tx: &mut CommunityTx) -> Result<Vec<RepoCoordinate>> {
+/// Every reserved repository in the transaction's community.
+pub async fn reserved_repos(tx: &mut CommunityTx) -> Result<Vec<RepoCoordinate>> {
     let community = tx.community();
     let rows: Vec<(String, String)> = sqlx::query_as(
         "SELECT owner_pubkey, repo_id FROM git_repo_names \
-         WHERE community_id = $1 AND manifest IS NOT NULL",
+         WHERE community_id = $1",
     )
     .bind(community.as_uuid())
     .fetch_all(tx.conn())

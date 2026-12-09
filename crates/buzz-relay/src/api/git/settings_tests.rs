@@ -7005,13 +7005,10 @@ mod external_infra {
         assert_eq!(write, Ok(Some(d2)), "the retried enable adopted the chain");
     }
 
-    /// A repository that never landed has no row, only a legacy cache
-    /// chain. The sweep leaves it alone (nothing seeds before the first
-    /// load), the enable succeeds, and the first governed load seeds the row
-    /// from the chain's tip and builds on it. (Sami a3d979cc, Quinn 50b9193e.)
+    /// Governance pins the legacy tip even when a repository has never landed.
     #[tokio::test]
     #[ignore = "requires isolated Postgres, Redis and MinIO"]
-    async fn r9_an_enable_leaves_a_repository_with_no_row_to_its_first_load() {
+    async fn governance_enable_pins_the_existing_manifest_before_the_first_load() {
         use super::super::super::land::{committed_for_write, coordinate};
         for document in ["floor", "rules"] {
             let f = Fixture::new().await;
@@ -7021,7 +7018,21 @@ mod external_infra {
             assert_eq!(m2.parent.as_deref(), Some(d1.as_str()), "{document}");
             assert_eq!(row(&f).await, None, "{document}: nothing has landed");
             if document == "floor" {
+                let empty = coordinate(&repo.owner, "empty-reservation");
+                f.state
+                    .db
+                    .reserve_repo_name(Scope::Home(f.tenant.community()), &empty.name, &empty.owner)
+                    .await
+                    .unwrap();
                 f.floor().await;
+                let digest = f
+                    .state
+                    .db
+                    .git_repo_manifest(f.tenant.community(), &empty)
+                    .await
+                    .unwrap()
+                    .expect("the floor pins empty reservations");
+                assert!(manifest_at(&f, &digest).await.is_seed());
             } else {
                 f.govern(
                     &f.owner,
@@ -7031,7 +7042,11 @@ mod external_infra {
                 )
                 .await;
             }
-            assert_eq!(row(&f).await, None, "{document}: the sweep seeds nothing");
+            assert_eq!(
+                row(&f).await.as_ref(),
+                Some(&d2),
+                "{document}: enable pins the current manifest"
+            );
             let write = committed_for_write(&f.state, &f.tenant, &repo)
                 .await
                 .map(|loaded| loaded.map(|(_, digest, _)| digest))
