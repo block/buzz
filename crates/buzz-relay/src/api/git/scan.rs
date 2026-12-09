@@ -59,6 +59,10 @@ const EXAMPLE_KEY: &[u8] = concat!("AKIA", "IOSFODNN7EXAMPLE").as_bytes();
 /// How much of a path a refusal names.
 const PATH_LIMIT: usize = 200;
 
+/// How much of a path is read to check it for secrets: all of it up to
+/// PATH_MAX, so a secret is never cut short before it is withheld.
+const NAME_LIMIT: u64 = 4096;
+
 /// The scan's verdict, and for a push it refuses, the reason given.
 pub(super) struct Outcome {
     pub verdict: Scan,
@@ -239,7 +243,7 @@ async fn path(repo_path: &Path, revs: &str, hit: &Hit) -> Option<Vec<u8>> {
         // The first NUL-terminated name, read no further than the limit.
         let mut name = Vec::new();
         BufReader::new(out)
-            .take(PATH_LIMIT as u64 + 1)
+            .take(NAME_LIMIT)
             .read_until(0, &mut name)
             .await
             .ok()?;
@@ -254,16 +258,17 @@ async fn path(repo_path: &Path, revs: &str, hit: &Hit) -> Option<Vec<u8>> {
         .flatten()
 }
 
-/// Where a secret is, safe to send: control and non-ASCII bytes escaped,
-/// at most [`PATH_LIMIT`] bytes of the path, and anything that looks like a
-/// secret withheld, so the reason never carries one.
+/// Where a secret is, safe to send: anything in the whole path that looks
+/// like a secret withheld first, so no cut can hide one from the match, then
+/// control and non-ASCII bytes escaped and at most [`PATH_LIMIT`] bytes shown.
 fn describe(hit: &Hit, path: Option<&[u8]>) -> String {
     let object = format!("{} {}", hit.kind, hit.oid);
     let Some(path) = path else {
         return object;
     };
+    let path = SECRETS.replace_all(path, &b"[withheld]"[..]);
     let mut shown = String::new();
-    for byte in path {
+    for byte in path.iter() {
         let escaped = byte.escape_ascii().to_string();
         if shown.len() + escaped.len() > PATH_LIMIT {
             shown.push_str("...");
@@ -271,8 +276,7 @@ fn describe(hit: &Hit, path: Option<&[u8]>) -> String {
         }
         shown.push_str(&escaped);
     }
-    let shown = SECRETS.replace_all(shown.as_bytes(), &b"[withheld]"[..]);
-    format!("{} ({object})", String::from_utf8_lossy(&shown))
+    format!("{shown} ({object})")
 }
 
 fn git(repo_path: &Path, args: &[&str]) -> Command {
@@ -383,6 +387,50 @@ mod tests {
         let secret = &secrets()[3];
         let named = describe(&hit, Some(format!("keys/{secret}.txt").as_bytes()));
         assert_eq!(named, format!("keys/[withheld].txt {object}"));
+        // A secret that crosses the limit is withheld whole, not cut short
+        // of matching and shown in part.
+        let token = &secrets()[4];
+        let dir = "d".repeat(PATH_LIMIT - token.len() / 2);
+        let across = describe(&hit, Some(format!("{dir}/{token}.txt").as_bytes()));
+        assert_eq!(across, format!("{dir}/[withheld].txt {object}"));
+    }
+
+    /// A path whose token crosses the shown limit and the end of a short
+    /// read is read whole and named with the token withheld, never in part.
+    #[tokio::test]
+    async fn a_secret_in_a_long_path_is_read_whole_and_withheld() {
+        let repo = tempfile::tempdir().unwrap();
+        let token = &secrets()[4];
+        let dir = "d".repeat(PATH_LIMIT - token.len() / 2);
+        let name = format!("{dir}/{token}.txt");
+        std::fs::create_dir(repo.path().join(&dir)).unwrap();
+        std::fs::write(repo.path().join(&name), "x\n").unwrap();
+        let id = ["-c", "user.name=t", "-c", "user.email=t@t"];
+        for args in [
+            &["init", "-q"][..],
+            &["add", "."],
+            &[&id[..], &["commit", "-qm", "t"]].concat(),
+        ] {
+            assert!(git(repo.path(), args).status().await.unwrap().success());
+        }
+        let out = |args: &'static [&'static str]| {
+            let mut cmd = git(repo.path(), args);
+            async move {
+                let out = cmd.output().await.unwrap().stdout;
+                String::from_utf8(out).unwrap().trim().to_string()
+            }
+        };
+        let hit = Hit {
+            oid: out(&["ls-files", "--format=%(objectname)"]).await,
+            kind: "blob".into(),
+        };
+        let revs = format!("{}\n", out(&["rev-parse", "HEAD"]).await);
+        let found = path(repo.path(), &revs, &hit).await.unwrap();
+        assert_eq!(found, name.as_bytes());
+        assert_eq!(
+            describe(&hit, Some(&found)),
+            format!("{dir}/[withheld].txt (blob {})", hit.oid)
+        );
     }
 
     #[tokio::test]
