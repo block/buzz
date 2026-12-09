@@ -444,3 +444,64 @@ async fn only_a_sweep_carries_freshness_to_the_commit() {
         );
     }
 }
+
+/// A preflight's freshness admits only the event it was issued for: another
+/// event is judged at the commit's own clock.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_freshness_token_admits_only_its_own_event() {
+    let f = Fixture::new().await;
+    f.role(f.channel, &f.agent, Some("admin")).await;
+    let id = DocumentId::Rules(f.repo.clone());
+    let mut probe = tx(&f).await;
+    let now = clock(&mut probe).await.expect("clock");
+    probe.rollback().await.expect("roll back clock read");
+    let signed_at = now - 200;
+    let late = |at: u64| {
+        buzz_core::governance::command_builder(
+            *f.community.as_uuid(),
+            &id,
+            &ExpectedHead::Absent,
+            r#"{"version":1,"body":{"type":"rules","rules":[]}}"#,
+        )
+        .expect("build command")
+        .custom_created_at(Timestamp::from(at))
+        .sign_with_keys(&f.agent)
+        .expect("sign command")
+    };
+    let event = late(signed_at);
+    let other = late(signed_at + 1);
+    assert_ne!(event.id, other.id);
+    let fresh = Fresh {
+        event: other.id,
+        at: signed_at,
+    };
+    for (why, token) in [("another event's token", Some(&fresh)), ("no token", None)] {
+        let mut tx = tx(&f).await;
+        fence_authority_write(&mut tx, &id).await.expect("fence");
+        let result =
+            f.db.prepare_governance_command(&mut tx, &event, &f.owner, true, token)
+                .await;
+        tx.rollback().await.expect("roll back command");
+        assert!(
+            matches!(&result, Err(e) if e.to_string().contains("stale governance command")),
+            "{why}: {:?}",
+            result.as_ref().err()
+        );
+    }
+    let own = Fresh {
+        event: event.id,
+        at: signed_at,
+    };
+    let mut tx = tx(&f).await;
+    fence_authority_write(&mut tx, &id).await.expect("fence");
+    let result =
+        f.db.prepare_governance_command(&mut tx, &event, &f.owner, true, Some(&own))
+            .await;
+    tx.rollback().await.expect("roll back command");
+    assert!(
+        result.is_ok(),
+        "its own token admits it: {:?}",
+        result.err()
+    );
+}
