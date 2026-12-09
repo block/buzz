@@ -96,6 +96,11 @@
 (*   - Closing a community withdraws Git authority that depended on open   *)
 (*     admission; the relay serializes the close with those decisions, as  *)
 (*     it fences Ban.                                                      *)
+(*   - No walk here has a budget.  The relay records no brought list       *)
+(*     for a push whose repo-new walk is over budget, and the gate then    *)
+(*     treats that pusher as an introducer of every commit; it refuses     *)
+(*     such a push if it creates a ref; and past the per-ref budget the    *)
+(*     gate falls back to every prior introducer.                          *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets
 
