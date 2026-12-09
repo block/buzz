@@ -78,15 +78,18 @@ async fn exercise(store: Arc<dyn Store>) {
         retry_max_age: Duration::hours(1),
         now: one_second_later,
     };
+    let secret_id = seed_test_secret(store.as_ref(), integration_id, t0()).await;
     let delivery = |id: &str, payload: Value| NewDelivery {
         integration_id,
+        secret_id,
         delivery_id: id.into(),
         event_type: "push".into(),
         body: serde_json::to_vec(&payload).unwrap(),
         received_at: t0(),
     };
-    let payload =
-        |channel: Uuid| json!({"destination_channel_id":channel,"message":"build passed"});
+    // Exercise the same oversized-for-the-old-outbox text through both stores.
+    let message = "x".repeat(32 * 1024);
+    let payload = |channel: Uuid| json!({"destination_channel_id":channel,"message":message});
     let first = Uuid::new_v4();
     let second = Uuid::new_v4();
     let a = delivery("first", payload(first));
@@ -141,7 +144,7 @@ async fn exercise(store: Arc<dyn Store>) {
                 (*request_key, event.pubkey),
                 (agent.public_key(), agent.public_key())
             );
-            assert_eq!(event.content, "build passed");
+            assert_eq!(event.content, message);
             assert_eq!(event.kind, CHANNEL_MESSAGE_KIND);
             let h = event.tags.iter().find(|t| t.as_slice()[0] == "h").unwrap();
             assert!(expected.remove(&h.as_slice()[1]));
@@ -160,6 +163,7 @@ async fn exercise(store: Arc<dyn Store>) {
     assert!(relay.asked.lock().unwrap().is_empty());
     let mut unbound_delivery = delivery("unbound", payload(first));
     unbound_delivery.integration_id = unbound_id;
+    unbound_delivery.secret_id = seed_test_secret(store.as_ref(), unbound_id, t0()).await;
     store.insert_delivery(unbound_delivery).await.unwrap();
     assert_eq!(fanout.run_once().await.unwrap(), 1);
     assert_eq!(sender.run_once().await.unwrap(), 0);

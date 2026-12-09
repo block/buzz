@@ -388,6 +388,48 @@ fn unclassifiable_subject_marker_denies() {
 }
 
 #[test]
+fn actor_class_follows_token_class_owner_and_subject_class_only() {
+    // The class never reads profile evidence: a person with no public profile
+    // claims is a person, and a client subject is a client.
+    let dedicated = verifier_with(dedicated_policy(ISSUER));
+    let person = mint(Some("nip-fi+jwt"), TEST_KID, json!({ "sub": "u" }));
+    let owner = nostr::Keys::generate().public_key();
+    let agent = dedicated_token(AGENT_TYP, Some(json!(owner.to_hex())));
+    let oauth = verifier_with(access_token_policy_with(
+        SubjectClassContract::new(
+            "sub_type".to_owned(),
+            vec!["user".to_owned()],
+            vec!["client".to_owned()],
+            ClientSubjectPosture::AcceptNonColliding,
+        )
+        .unwrap(),
+    ));
+    let client = mint(
+        Some("at+jwt"),
+        TEST_KID,
+        json!({ "sub": "svc-1", "client_id": "app-1", "sub_type": "client" }),
+    );
+    for (verifier, token, class) in [
+        (&dedicated, person, ActorClass::Person),
+        (&dedicated, agent, ActorClass::Agent),
+        (
+            &oauth,
+            mint(Some("at+jwt"), TEST_KID, resource_owner_claims()),
+            ActorClass::Person,
+        ),
+        (&oauth, client, ActorClass::Client),
+    ] {
+        let verified = verifier.verify_for_aud(&token, AUDIENCE).unwrap();
+        assert_eq!(verified.actor_class(), class);
+        assert_eq!(
+            verified.profile_assertion().is_some(),
+            class != ActorClass::Client,
+            "{class:?}"
+        );
+    }
+}
+
+#[test]
 fn subject_class_contract_rejects_overlapping_value_sets() {
     let err = SubjectClassContract::new(
         "sub_type".to_owned(),

@@ -32,6 +32,7 @@ use uuid::Uuid;
 pub enum Provider {
     Github,
     Pagerduty,
+    Internal,
 }
 
 impl Provider {
@@ -40,6 +41,7 @@ impl Provider {
         match self {
             Provider::Github => "github",
             Provider::Pagerduty => "pagerduty",
+            Provider::Internal => "internal",
         }
     }
 
@@ -48,6 +50,7 @@ impl Provider {
         match value {
             "github" => Some(Provider::Github),
             "pagerduty" => Some(Provider::Pagerduty),
+            "internal" => Some(Provider::Internal),
             _ => None,
         }
     }
@@ -293,6 +296,8 @@ impl DeliveryState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewDelivery {
     pub integration_id: Uuid,
+    /// The stored secret that verified this delivery.
+    pub secret_id: Uuid,
     pub delivery_id: String,
     pub event_type: String,
     pub body: Vec<u8>,
@@ -305,6 +310,7 @@ pub enum InsertOutcome {
     Inserted,
     Duplicate,
     MissingIntegration,
+    InvalidSecret,
 }
 
 /// A stored delivery without its payload, for the admin timeline.
@@ -484,7 +490,7 @@ pub trait Store: OutboxStore + Send + Sync {
         id: Uuid,
         now: DateTime<Utc>,
     ) -> Result<Option<(Integration, Vec<IntegrationSecret>)>, StoreError>;
-    /// Secrets that still verify at `now`, newest first.
+    /// Secrets that still verify at `now`, current first.
     async fn verifying_secrets(
         &self,
         integration_id: Uuid,
@@ -501,7 +507,7 @@ pub trait Store: OutboxStore + Send + Sync {
         operation: Operation,
         now: DateTime<Utc>,
     ) -> Result<ApplyOutcome, StoreError>;
-    /// Record a verified delivery exactly once per `(integration, delivery_id)`.
+    /// Record a delivery exactly once if the verifying secret is still valid at admission.
     async fn insert_delivery(&self, delivery: NewDelivery) -> Result<InsertOutcome, StoreError>;
     /// Delivery summaries for one integration, newest first, payloads omitted.
     async fn list_deliveries(
@@ -518,6 +524,42 @@ pub trait Store: OutboxStore + Send + Sync {
         lease: Duration,
         limit: usize,
     ) -> Result<Vec<ClaimedDelivery>, StoreError>;
+}
+
+/// Give an outbox fixture a secret if its integration was created without one.
+#[cfg(test)]
+pub(crate) async fn seed_test_secret(
+    store: &dyn Store,
+    integration_id: Uuid,
+    now: DateTime<Utc>,
+) -> Uuid {
+    if let Some(secret) = store
+        .verifying_secrets(integration_id, now)
+        .await
+        .unwrap()
+        .first()
+    {
+        return secret.id;
+    }
+    let integration = store.integration(integration_id).await.unwrap().unwrap();
+    let outcome = store
+        .apply(
+            Operation {
+                operation_id: Uuid::new_v4(),
+                integration_id,
+                revision: integration.revision + 1,
+                mutation: Mutation::PutSecret {
+                    binding: None,
+                    ciphertext: vec![1],
+                    grace: Duration::zero(),
+                },
+            },
+            now,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(outcome, ApplyOutcome::Applied(_)));
+    store.verifying_secrets(integration_id, now).await.unwrap()[0].id
 }
 
 /// Pure in-process transition shared by the memory store and the Postgres

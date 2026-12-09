@@ -398,7 +398,7 @@ A stale version returns conflict (exit 5). Ambiguous write failures return
 `delivery_unknown` with `retryable:false` and the original digest: **read before
 retrying**, and do not blindly re-run against a newly fetched version.
 
-The signer must be a current channel member and a repository manager, directly
-or through an unrestricted, valid NIP-OA owner attestation; permission to push is
-not permission to change the default. See the
+To run `set`, the signer needs admin-level authority in the repository's bound
+channel. An agent can use a live stored `manage` grant from its recorded owner,
+whose current role in that channel must also be admin or higher. See the
 [protocol and authorization contract](../../docs/git-on-object-storage.md#default-branch-management).

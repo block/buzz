@@ -258,6 +258,25 @@ impl Fixture {
         .await
     }
 
+    /// Age the shared rows' change stamps out of the commit-skew window, so
+    /// `since` can report a row only through the person's own counter.
+    async fn quiet(&self) {
+        for sql in [
+            "UPDATE channel_heads SET updated_at = updated_at - interval '1 hour' \
+             WHERE community_id = $1",
+            "UPDATE thread_heads SET updated_at = updated_at - interval '1 hour' \
+             WHERE community_id = $1",
+            "UPDATE channel_members SET sync_modified_at = sync_modified_at - interval '1 hour' \
+             WHERE community_id = $1",
+        ] {
+            sqlx::query(sql)
+                .bind(self.community.as_uuid())
+                .execute(&self.pool)
+                .await
+                .expect("age shared rows");
+        }
+    }
+
     /// Forget shared rows, as for history older than the tables.
     async fn forget(&self) {
         for table in ["channel_heads", "thread_heads"] {
@@ -350,9 +369,10 @@ impl Fixture {
         )
         .bind(self.community.as_uuid())
         .bind(self.channel)
-        .fetch_one(&self.pool)
+        .fetch_optional(&self.pool)
         .await
         .expect("head text")
+        .flatten()
     }
 
     /// Erase messages as a user deletion does: forget the previews that show
@@ -459,6 +479,7 @@ async fn conversation_unread_follows_read_intents() {
     let mine = f.conversation().await.preview.expect("preview").id;
     let flag = ReadIntent::MarkUnread {
         target: f.target(None),
+        message_id: None,
     };
     assert_eq!(f.intent(flag).await, IntentOutcome::Applied);
     assert!(f.conversation().await.unread);
@@ -643,6 +664,7 @@ async fn activity_threads_and_mentions_follow_the_thread_position() {
     f.forget().await;
     let flag = ReadIntent::MarkUnread {
         target: f.target(Some(&theirs)),
+        message_id: None,
     };
     assert_eq!(f.intent(flag).await, IntentOutcome::Applied);
     assert!(f.row(&theirs.id.to_hex()).await.unread);
@@ -1549,16 +1571,14 @@ async fn activity_read_finds_a_lost_message_signed_in_the_heads_second() {
 
     // The rebuild clears the check: the next read finds nothing to repair.
     let mut conn = f.pool.acquire().await.expect("connection");
-    let wanting = super::fill::wanting(
-        &mut conn,
-        f.community,
-        &f.me.public_key().to_bytes(),
-        None,
-        None,
-    )
-    .await
-    .expect("wanting");
-    assert!(wanting.is_empty());
+    let me = f.me.public_key().to_bytes();
+    let channels = super::fill::wanting_channels(&mut conn, f.community, &me, None)
+        .await
+        .expect("wanting channels");
+    let threads = super::fill::wanting_threads(&mut conn, f.community, &me, None)
+        .await
+        .expect("wanting threads");
+    assert!(channels.is_empty() && threads.is_empty());
 }
 
 /// Every writer of the activity tables goes through community admission: once
@@ -2002,4 +2022,692 @@ async fn activity_late_write_applies_no_deleted_edit() {
     };
     super::writer::write_late_for_test(&f.pool, f.community, f.channel, late).await;
     assert_eq!(f.head_text().await.as_deref(), Some("kept"));
+}
+
+/// A read whose check for rows behind the log passes its statement timeout
+/// serves the rows as stored instead of failing, and still shows no deleted
+/// edit; one whose check fails as a bug would fails; either way, what the
+/// check found before it stopped is rebuilt.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_read_serves_stored_rows_when_the_freshness_check_times_out() {
+    let f = fixture().await;
+    f.list().await;
+    let kept = f.post(&f.other, "kept", 50).await;
+    let fix = f.event(
+        &f.other,
+        40003,
+        "deleted fix",
+        60,
+        vec![Tag::parse(["e", &kept.id.to_hex()]).expect("tag")],
+    );
+    f.store(&fix, f.channel, None).await;
+    assert_eq!(preview_text(&f.conversation().await), Some("deleted fix"));
+    // The edit is deleted behind the row's back: the row still holds its
+    // text, as when the deletion's upkeep has not reached it yet.
+    sqlx::query("UPDATE events SET deleted_at = now() WHERE community_id = $1 AND id = $2")
+        .bind(f.community.as_uuid())
+        .bind(fix.id.as_bytes().as_slice())
+        .execute(&f.pool)
+        .await
+        .expect("delete the edit");
+    assert_eq!(f.head_text().await.as_deref(), Some("deleted fix"));
+
+    use super::test_hooks::{set_freshness, Freshness, Query};
+    set_freshness(f.community, Some(Freshness::Stalls(Query::Channels)));
+    let row = f.conversation().await;
+    assert_eq!(row.preview, None, "a deleted edit's text was shown");
+    assert!(
+        row.unread,
+        "the message under the deleted edit still counts"
+    );
+    assert_eq!(f.head_text().await.as_deref(), Some("deleted fix"));
+    // A missing row is served as stored too: the conversation, no preview.
+    f.forget().await;
+    assert_eq!(f.conversation().await.preview, None);
+
+    // A check that stops at its second query still rebuilds the channels its
+    // first one found.
+    set_freshness(f.community, Some(Freshness::Stalls(Query::Threads)));
+    assert_eq!(preview_text(&f.conversation().await), Some("kept"));
+
+    // A check that fails as a bug would fails the read: it is not hidden
+    // behind stale rows.
+    set_freshness(f.community, Some(Freshness::Breaks(Query::Channels)));
+    let broken =
+        f.db.activity(
+            f.community,
+            &f.me.public_key(),
+            DEFAULT_RETENTION_SECONDS,
+            &all(),
+        )
+        .await;
+    assert!(
+        matches!(broken, Err(crate::DbError::InvalidData(_))),
+        "{broken:?}"
+    );
+
+    // One that fails at its second query still rebuilds what the first
+    // found before failing.
+    f.forget().await;
+    set_freshness(f.community, Some(Freshness::Breaks(Query::Threads)));
+    let broken =
+        f.db.activity(
+            f.community,
+            &f.me.public_key(),
+            DEFAULT_RETENTION_SECONDS,
+            &all(),
+        )
+        .await;
+    assert!(
+        matches!(broken, Err(crate::DbError::InvalidData(_))),
+        "{broken:?}"
+    );
+    assert_eq!(f.head_text().await.as_deref(), Some("kept"));
+
+    set_freshness(f.community, None);
+    assert_eq!(preview_text(&f.conversation().await), Some("kept"));
+}
+
+/// Reading one message on one device holds on every device: a mention read
+/// on its own stops being unread without reading the rest of its timeline.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_one_mention_reads_on_its_own() {
+    let f = fixture().await;
+    f.list().await;
+    let shout = f.event(&f.other, 9, "hey you", 20, vec![f.tag_me()]);
+    f.store(&shout, f.channel, None).await;
+    let later = f.post(&f.other, "later", 30).await;
+    assert!(f.conversation().await.unread);
+    assert_eq!(f.list().await.totals.expect("totals").mention, 1);
+
+    f.quiet().await;
+    let marker = f.list().await.marker.expect("marker");
+
+    let mark_read = |root: Option<&Event>, message: &Event| ReadIntent::MarkRead {
+        target: f.target(root),
+        message_id: message.id.to_hex(),
+    };
+    // Reading the mention by itself leaves the rest of the channel unread.
+    assert_eq!(
+        f.intent(mark_read(None, &shout)).await,
+        IntentOutcome::Applied
+    );
+    assert!(f.mention_ids(true).await.is_empty());
+    assert_eq!(f.mention_ids(false).await, [(shout.id.to_hex(), false)]);
+    assert!(f.conversation().await.unread);
+    assert_eq!(f.list().await.totals.expect("totals").mention, 0);
+    // Another device learns of it from `since`, with fresh totals, through
+    // the person's counter alone: the shared rows are quiet.
+    let changed = f
+        .read(&Query {
+            select: Select::Since(marker),
+            ..all()
+        })
+        .await;
+    assert_eq!(changed.totals.expect("totals").mention, 0);
+    assert!(changed
+        .rows
+        .iter()
+        .any(|row| row.id == f.channel.to_string()));
+    // A message that does not tag me has nothing of its own to read.
+    assert_eq!(
+        f.intent(mark_read(None, &later)).await,
+        IntentOutcome::Applied
+    );
+    assert!(f.conversation().await.unread);
+
+    // Operands are checked.
+    let bad = ReadIntent::MarkRead {
+        target: f.target(None),
+        message_id: "not hex".into(),
+    };
+    assert_eq!(f.intent(bad).await, IntentOutcome::Invalid);
+    let bad = ReadIntent::MarkUnread {
+        target: f.target(None),
+        message_id: Some("ab".repeat(32)),
+    };
+    assert_eq!(f.intent(bad).await, IntentOutcome::Blocked);
+}
+
+/// Marking a message unread brings it and everything after it back on every
+/// device, never reading what came before it.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_unread_from_here_brings_back_a_message_and_what_follows() {
+    let f = fixture().await;
+    f.list().await;
+    let shout = f.event(&f.other, 9, "hey you", 20, vec![f.tag_me()]);
+    f.store(&shout, f.channel, None).await;
+    let later = f.post(&f.other, "later", 30).await;
+    assert!(f.conversation().await.unread);
+    assert_eq!(f.list().await.totals.expect("totals").mention, 1);
+
+    let unread_from = |message: &Event| ReadIntent::MarkUnread {
+        target: f.target(None),
+        message_id: Some(message.id.to_hex()),
+    };
+    // Marking a later message unread only moves back: the earlier mention
+    // stays unread.
+    assert_eq!(f.intent(unread_from(&later)).await, IntentOutcome::Applied);
+    assert_eq!(f.mention_ids(true).await, [(shout.id.to_hex(), true)]);
+    assert_eq!(f.list().await.totals.expect("totals").mention, 1);
+
+    // The mention read on its own, then the whole channel read through.
+    let read_shout = ReadIntent::MarkRead {
+        target: f.target(None),
+        message_id: shout.id.to_hex(),
+    };
+    assert_eq!(f.intent(read_shout).await, IntentOutcome::Applied);
+    assert_eq!(f.mark_through(None, &later).await, IntentOutcome::Applied);
+    assert!(!f.conversation().await.unread);
+
+    // Mark unread from the mention: it and everything after it is unread
+    // again, though the position had passed both.
+    assert_eq!(f.intent(unread_from(&shout)).await, IntentOutcome::Applied);
+    assert!(f.conversation().await.unread);
+    assert_eq!(f.mention_ids(true).await, [(shout.id.to_hex(), true)]);
+    assert_eq!(f.list().await.totals.expect("totals").mention, 1);
+    // My own post, whose write lands after the rewind, leaves it standing.
+    f.post(&f.me, "while rewound", 35).await;
+    assert_eq!(f.mention_ids(true).await, [(shout.id.to_hex(), true)]);
+    // Reading through clears it all.
+    assert_eq!(f.mark_through(None, &later).await, IntentOutcome::Applied);
+    assert!(!f.conversation().await.unread);
+    assert!(f.mention_ids(true).await.is_empty());
+    // Mark unread from the last message flags the row even with my own
+    // post on top.
+    f.post(&f.me, "mine", 40).await;
+    assert_eq!(f.intent(unread_from(&later)).await, IntentOutcome::Applied);
+    assert!(f.conversation().await.unread);
+}
+
+/// A mention in a thread is read with the thread as its target, whether or
+/// not the thread is still on the person's list.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_a_thread_mention_is_read_with_its_thread() {
+    let f = fixture().await;
+    f.list().await;
+    let mark_read = |root: Option<&Event>, message: &Event| ReadIntent::MarkRead {
+        target: f.target(root),
+        message_id: message.id.to_hex(),
+    };
+    let root = f.post(&f.me, "my root", 50).await;
+    // A mention in a thread is read with the thread as its target; the
+    // thread's own position does not move.
+    let tagged = f.event(
+        &f.other,
+        9,
+        "reply for you",
+        60,
+        vec![
+            Tag::parse(["e", &root.id.to_hex(), "", "root"]).expect("tag"),
+            f.tag_me(),
+        ],
+    );
+    f.store(&tagged, f.channel, Some((&root, false))).await;
+    f.reply(&f.other, &root, "after it", 70).await;
+    assert_eq!(
+        f.intent(mark_read(None, &tagged)).await,
+        IntentOutcome::Blocked,
+        "a reply is not a message of the channel timeline"
+    );
+    assert_eq!(
+        f.intent(mark_read(Some(&root), &tagged)).await,
+        IntentOutcome::Applied
+    );
+    assert!(f.mention_ids(true).await.is_empty());
+    assert!(f.row(&root.id.to_hex()).await.unread);
+
+    // A mention in a thread no longer on my list (the tag pulled me in, but
+    // longer ago than the list reaches back) is read with the thread as its
+    // target too: another device learns of it through the conversation, and
+    // never sees a thread it did not list removed.
+    let theirs = f.post(&f.other, "their root", 72).await;
+    let aside = f.event(
+        &f.other,
+        9,
+        "you might like this",
+        74,
+        vec![
+            Tag::parse(["e", &theirs.id.to_hex(), "", "root"]).expect("tag"),
+            f.tag_me(),
+        ],
+    );
+    f.store(&aside, f.channel, Some((&theirs, false))).await;
+    sqlx::query(
+        "UPDATE personal_read_frontiers SET engaged_at = now() - make_interval(secs => $4) \
+         WHERE community_id = $1 AND actor = $2 AND root_id = $3",
+    )
+    .bind(f.community.as_uuid())
+    .bind(f.me.public_key().to_bytes().as_slice())
+    .bind(theirs.id.as_bytes().as_slice())
+    .bind((HORIZON_SECONDS + 60) as f64)
+    .execute(&f.pool)
+    .await
+    .expect("age my part in it");
+    f.quiet().await;
+    let marker = f.list().await.marker.expect("marker");
+    assert_eq!(
+        f.intent(mark_read(Some(&theirs), &aside)).await,
+        IntentOutcome::Applied
+    );
+    assert!(f.mention_ids(true).await.is_empty());
+    let changed = f
+        .read(&Query {
+            select: Select::Since(marker),
+            ..all()
+        })
+        .await;
+    assert!(changed.removed.is_empty(), "{:?}", changed.removed);
+    assert!(changed
+        .rows
+        .iter()
+        .any(|row| row.id == f.channel.to_string()));
+    let stamped: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM personal_read_frontiers \
+         WHERE community_id = $1 AND actor = $2 AND root_id = $3 AND seq > 0",
+    )
+    .bind(f.community.as_uuid())
+    .bind(f.me.public_key().to_bytes().as_slice())
+    .bind(theirs.id.as_bytes().as_slice())
+    .fetch_one(&f.pool)
+    .await
+    .expect("thread row");
+    assert_eq!(stamped, 0, "the thread row is not stamped");
+}
+
+/// Mark unread from here unreads every mention its context can read on its
+/// own.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_unread_from_here_unreads_the_mentions_its_context_reads() {
+    let f = fixture().await;
+    f.list().await;
+    let mark_read = |root: Option<&Event>, message: &Event| ReadIntent::MarkRead {
+        target: f.target(root),
+        message_id: message.id.to_hex(),
+    };
+    let root = f.post(&f.me, "my root", 50).await;
+    // Mark unread from here unreads every mention its context can read on
+    // its own: a broadcast reply on the channel, and a thread's own root.
+    let unread = |root: Option<&Event>, message: &Event| ReadIntent::MarkUnread {
+        target: f.target(root),
+        message_id: Some(message.id.to_hex()),
+    };
+    let echoed = f.event(
+        &f.other,
+        9,
+        "for you, and the channel",
+        80,
+        vec![
+            Tag::parse(["e", &root.id.to_hex(), "", "root"]).expect("tag"),
+            f.tag_me(),
+        ],
+    );
+    f.store(&echoed, f.channel, Some((&root, true))).await;
+    assert_eq!(
+        f.intent(mark_read(None, &echoed)).await,
+        IntentOutcome::Applied
+    );
+    assert!(f.mention_ids(true).await.is_empty());
+    assert_eq!(
+        f.intent(unread(None, &echoed)).await,
+        IntentOutcome::Applied
+    );
+    assert_eq!(f.mention_ids(true).await, [(echoed.id.to_hex(), true)]);
+    assert_eq!(
+        f.intent(mark_read(None, &echoed)).await,
+        IntentOutcome::Applied
+    );
+    let asked = f.event(&f.other, 9, "a question for you", 90, vec![f.tag_me()]);
+    f.store(&asked, f.channel, None).await;
+    f.reply(&f.me, &asked, "an answer", 100).await;
+    assert_eq!(
+        f.intent(mark_read(Some(&asked), &asked)).await,
+        IntentOutcome::Applied
+    );
+    assert!(f.mention_ids(true).await.is_empty());
+    assert_eq!(
+        f.intent(unread(Some(&asked), &asked)).await,
+        IntentOutcome::Applied
+    );
+    assert_eq!(f.mention_ids(true).await, [(asked.id.to_hex(), true)]);
+}
+
+/// When only the shared rows fail, the writer's retry leaves the people's rows
+/// it already wrote alone, so "mark unread from here" made between the two
+/// attempts stands.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_writer_retry_keeps_a_rewind_between_attempts() {
+    let f = fixture().await;
+    f.list().await;
+    let shout = f.event(&f.other, 9, "hey you", 20, vec![f.tag_me()]);
+    f.store(&shout, f.channel, None).await;
+    assert_eq!(f.mention_ids(true).await, [(shout.id.to_hex(), true)]);
+
+    // A reader's rebuild holds the shared row, so the writer's shared write
+    // times out on its lock and is retried; my own row is written first.
+    let mut holder = f.pool.begin().await.expect("begin holder");
+    sqlx::query(
+        "SELECT 1 FROM channel_heads WHERE community_id = $1 AND channel_id = $2 FOR UPDATE",
+    )
+    .bind(f.community.as_uuid())
+    .bind(f.channel)
+    .execute(&mut *holder)
+    .await
+    .expect("hold the row");
+    let mine = f.event(&f.me, 9, "mine", 30, vec![]);
+    let (_, inserted) =
+        f.db.insert_event_with_thread_metadata(
+            crate::Scope::Channel(f.community, f.channel),
+            &mine,
+            None,
+        )
+        .await
+        .expect("store event");
+    assert!(inserted);
+    // My post moved my position past the mention, before the shared write
+    // failed. Read the row directly: a list read would wait on the held row.
+    let position = || {
+        let (pool, community, channel) = (f.pool.clone(), f.community, f.channel);
+        let me = f.me.public_key().to_bytes();
+        async move {
+            sqlx::query_scalar::<_, Option<Vec<u8>>>(
+                "SELECT through_message_id FROM personal_read_frontiers \
+                 WHERE community_id = $1 AND actor = $2 AND channel_id = $3 \
+                    AND root_id = ''::bytea",
+            )
+            .bind(community.as_uuid())
+            .bind(me.as_slice())
+            .bind(channel)
+            .fetch_optional(&pool)
+            .await
+            .expect("my position")
+            .flatten()
+        }
+    };
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    while position().await.as_deref() != Some(mine.id.as_bytes().as_slice()) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "my post moved my position"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    // Between the attempts: mark unread from the mention.
+    assert_eq!(
+        f.intent(ReadIntent::MarkUnread {
+            target: f.target(None),
+            message_id: Some(shout.id.to_hex()),
+        })
+        .await,
+        IntentOutcome::Applied
+    );
+    holder.rollback().await.expect("release the row");
+    assert!(flush_pending(std::time::Duration::from_secs(10)).await);
+    // The retry ran: the shared row has my post.
+    let head: Option<Vec<u8>> = sqlx::query_scalar(
+        "SELECT head_id FROM channel_heads WHERE community_id = $1 AND channel_id = $2",
+    )
+    .bind(f.community.as_uuid())
+    .bind(f.channel)
+    .fetch_one(&f.pool)
+    .await
+    .expect("head");
+    assert_eq!(head.as_deref(), Some(mine.id.as_bytes().as_slice()));
+    // And it did not move my position past the mention again.
+    assert_eq!(f.mention_ids(true).await, [(shout.id.to_hex(), true)]);
+    assert!(f.conversation().await.unread);
+}
+
+/// The one-time carryover of NIP-RS unread state: a conversation or thread
+/// the floor made read is flagged unread, a retry changes nothing more, and
+/// once the person makes any other read-state change a late carryover is
+/// ignored.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_carry_unread_flags_once_and_never_after_the_person_acts() {
+    let f = fixture().await;
+    let root = f.post(&f.other, "old root", 10).await;
+    f.reply(&f.other, &root, "old reply", 20).await;
+    let quiet = f.channel().await;
+    let quiet_msg = f.event(&f.other, 9, "old elsewhere", 30, vec![]);
+    f.store(&quiet_msg, quiet, None).await;
+    // The account starts now: everything above is read by the floor, and
+    // the thread I was never part of is not listed.
+    let marker = f.list().await.marker.expect("marker");
+    assert!(!f.conversation().await.unread);
+    assert!(f
+        .list()
+        .await
+        .rows
+        .iter()
+        .all(|row| row.id != root.id.to_hex()));
+
+    let carry = |target: ReadTarget| ReadIntent::CarryUnread { target };
+    assert_eq!(
+        f.intent(carry(f.target(None))).await,
+        IntentOutcome::Applied
+    );
+    assert_eq!(
+        f.intent(carry(f.target(Some(&root)))).await,
+        IntentOutcome::Applied
+    );
+    // A retry is harmless.
+    assert_eq!(
+        f.intent(carry(f.target(None))).await,
+        IntentOutcome::Applied
+    );
+    assert!(f.conversation().await.unread);
+    assert!(f.row(&root.id.to_hex()).await.unread);
+    // Other devices learn of it from `since`.
+    let changed = f
+        .read(&Query {
+            select: Select::Since(marker),
+            ..all()
+        })
+        .await;
+    assert!(changed
+        .rows
+        .iter()
+        .any(|row| row.id == f.channel.to_string()));
+    assert!(changed.rows.iter().any(|row| row.id == root.id.to_hex()));
+    // A conversation I cannot see is blocked, as for any intent.
+    let unseen = ReadTarget {
+        channel_id: Uuid::new_v4(),
+        root_id: None,
+    };
+    assert_eq!(f.intent(carry(unseen)).await, IntentOutcome::Blocked);
+
+    // I read the conversation. A carryover that arrives after that, a late
+    // retry or another device's, changes nothing, here or anywhere else, and
+    // each one ignored is counted.
+    let recorder = metrics_util::debugging::DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let _recorder = metrics::set_default_local_recorder(&recorder);
+    let ignored = || {
+        snapshotter
+            .snapshot()
+            .into_vec()
+            .into_iter()
+            .find(|(key, ..)| key.key().name() == "buzz_db_activity_carry_unread_after_close_total")
+            .map(|(.., value)| match value {
+                metrics_util::debugging::DebugValue::Counter(count) => count,
+                other => panic!("not a counter: {other:?}"),
+            })
+            .unwrap_or(0)
+    };
+    assert_eq!(f.mark_through(None, &root).await, IntentOutcome::Applied);
+    assert_eq!(ignored(), 0);
+    assert!(!f.conversation().await.unread);
+    assert_eq!(
+        f.intent(carry(f.target(None))).await,
+        IntentOutcome::Applied
+    );
+    assert!(!f.conversation().await.unread);
+    let elsewhere = ReadTarget {
+        channel_id: quiet,
+        root_id: None,
+    };
+    assert_eq!(f.intent(carry(elsewhere)).await, IntentOutcome::Applied);
+    assert!(!f.row(&quiet.to_string()).await.unread);
+    assert_eq!(ignored(), 2);
+    // The thread's flag from the carryover stands until the thread is read.
+    assert!(f.row(&root.id.to_hex()).await.unread);
+}
+
+/// Moving mutes over is the client's other one-time startup step, and nothing
+/// orders it before or after the carryover: a `set_state` first leaves the
+/// carryover open, and a carried flag on a muted scope shows once unmuted.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_carry_unread_survives_moving_mutes_first() {
+    let f = fixture().await;
+    f.post(&f.other, "old here", 10).await;
+    let muted = f.channel().await;
+    let muted_msg = f.event(&f.other, 9, "old in the muted one", 20, vec![]);
+    f.store(&muted_msg, muted, None).await;
+    // The account starts now: both conversations are read by the floor.
+    f.list().await;
+    assert!(!f.conversation().await.unread);
+    let in_muted = ReadTarget {
+        channel_id: muted,
+        root_id: None,
+    };
+
+    // The client moves the mute over before it carries anything.
+    let state = |target, state| ReadIntent::SetState { target, state };
+    assert_eq!(
+        f.intent(state(in_muted.clone(), ReadState::Muted)).await,
+        IntentOutcome::Applied
+    );
+    let carry = |target: ReadTarget| ReadIntent::CarryUnread { target };
+    assert_eq!(
+        f.intent(carry(f.target(None))).await,
+        IntentOutcome::Applied
+    );
+    assert_eq!(
+        f.intent(carry(in_muted.clone())).await,
+        IntentOutcome::Applied
+    );
+    // The carryover still ran: the conversation is unread, and the muted one
+    // shows nothing while muted.
+    assert!(f.conversation().await.unread);
+    let row = f.row(&muted.to_string()).await;
+    assert_eq!((row.unread, row.state), (false, "muted"));
+    // Unmuted, its carried flag shows.
+    assert_eq!(
+        f.intent(state(in_muted, ReadState::Default)).await,
+        IntentOutcome::Applied
+    );
+    assert!(f.row(&muted.to_string()).await.unread);
+}
+
+/// Whether my NIP-RS carryover is still open, reopening it for the next step.
+async fn carry_open_then_reopen(f: &Fixture) -> bool {
+    let open: bool = sqlx::query_scalar(
+        "SELECT carry_closed_at IS NULL FROM personal_read_accounts \
+         WHERE community_id = $1 AND actor = $2",
+    )
+    .bind(f.community.as_uuid())
+    .bind(f.me.public_key().to_bytes().as_slice())
+    .fetch_one(&f.pool)
+    .await
+    .expect("account");
+    sqlx::query(
+        "UPDATE personal_read_accounts SET carry_closed_at = NULL \
+         WHERE community_id = $1 AND actor = $2",
+    )
+    .bind(f.community.as_uuid())
+    .bind(f.me.public_key().to_bytes().as_slice())
+    .execute(&f.pool)
+    .await
+    .expect("reopen");
+    open
+}
+
+/// Every applied mark or unread closes the carryover, a `mark_read` of a
+/// message that does not tag me included; a `set_state` of any kind, a
+/// carryover and a blocked intent leave it open.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_carry_closes_on_any_mark_or_unread_and_on_nothing_else() {
+    let f = fixture().await;
+    let ping = f.event(&f.other, 9, "ping", 10, vec![f.tag_me()]);
+    f.store(&ping, f.channel, None).await;
+    let plain = f.post(&f.other, "plain", 20).await;
+    f.list().await;
+    let here = || f.target(None);
+    let unseen = ReadTarget {
+        channel_id: Uuid::new_v4(),
+        root_id: None,
+    };
+
+    let leave_open = [
+        (
+            ReadIntent::SetState {
+                target: here(),
+                state: ReadState::Muted,
+            },
+            IntentOutcome::Applied,
+        ),
+        (
+            ReadIntent::SetState {
+                target: here(),
+                state: ReadState::Default,
+            },
+            IntentOutcome::Applied,
+        ),
+        (
+            ReadIntent::CarryUnread { target: here() },
+            IntentOutcome::Applied,
+        ),
+        (
+            ReadIntent::MarkThrough {
+                target: unseen,
+                message_id: plain.id.to_hex(),
+            },
+            IntentOutcome::Blocked,
+        ),
+    ];
+    for (intent, outcome) in leave_open {
+        assert_eq!(f.intent(intent.clone()).await, outcome, "{intent:?}");
+        assert!(carry_open_then_reopen(&f).await, "{intent:?} closed it");
+    }
+
+    let close = [
+        ReadIntent::MarkRead {
+            target: here(),
+            message_id: ping.id.to_hex(),
+        },
+        ReadIntent::MarkRead {
+            target: here(),
+            message_id: plain.id.to_hex(),
+        },
+        ReadIntent::MarkUnread {
+            target: here(),
+            message_id: None,
+        },
+        ReadIntent::MarkUnread {
+            target: here(),
+            message_id: Some(ping.id.to_hex()),
+        },
+        ReadIntent::MarkThrough {
+            target: here(),
+            message_id: plain.id.to_hex(),
+        },
+    ];
+    for intent in close {
+        assert_eq!(
+            f.intent(intent.clone()).await,
+            IntentOutcome::Applied,
+            "{intent:?}"
+        );
+        assert!(!carry_open_then_reopen(&f).await, "{intent:?} left it open");
+    }
 }

@@ -120,6 +120,145 @@ pub fn build_ref_state_event(
     Ok(event)
 }
 
+/// Test seams for the kind:30618 a land or reservation commits, keyed by
+/// community so tests on different communities run concurrently.
+#[cfg(test)]
+pub(crate) mod notice_hooks {
+    use buzz_core::CommunityId;
+    use std::collections::{HashMap, HashSet};
+    use std::sync::{Arc, LazyLock, Mutex};
+    use tokio::sync::{oneshot, Notify};
+
+    static FAILING: LazyLock<Mutex<HashSet<CommunityId>>> = LazyLock::new(Default::default);
+    type Gate = (oneshot::Sender<()>, Arc<Notify>);
+    static AFTER_SEED: LazyLock<Mutex<HashMap<CommunityId, Gate>>> =
+        LazyLock::new(Default::default);
+
+    /// Fail, as a database error would, every notice `community` commits
+    /// while `on`.
+    pub(crate) fn fail(community: CommunityId, on: bool) {
+        let mut failing = FAILING.lock().unwrap();
+        if on {
+            failing.insert(community);
+        } else {
+            failing.remove(&community);
+        }
+    }
+
+    pub(crate) fn failing(community: CommunityId) -> bool {
+        FAILING.lock().unwrap().contains(&community)
+    }
+
+    /// Hold `community`'s next announcement once its pointer is seeded.
+    /// Await the receiver to know it arrived; notify to let it go on.
+    pub(crate) fn hold_after_seed(community: CommunityId) -> (oneshot::Receiver<()>, Arc<Notify>) {
+        let (arrived, rx) = oneshot::channel();
+        let release = Arc::new(Notify::new());
+        AFTER_SEED
+            .lock()
+            .unwrap()
+            .insert(community, (arrived, release.clone()));
+        (rx, release)
+    }
+
+    pub(crate) async fn after_seed(community: CommunityId) {
+        let gate = AFTER_SEED.lock().unwrap().remove(&community);
+        if let Some((arrived, release)) = gate {
+            let _ = arrived.send(());
+            release.notified().await;
+        }
+    }
+
+    /// The relay's stored kind:30618s for `repo`, the effective one first
+    /// (latest `created_at`, then lowest id).
+    pub(crate) async fn ref_states(
+        state: &crate::state::AppState,
+        community: CommunityId,
+        repo: &str,
+    ) -> Vec<nostr::Event> {
+        let mut query = buzz_db::event::EventQuery::for_community(community);
+        query.kinds = Some(vec![30_618]);
+        query.d_tag = Some(repo.to_string());
+        query.authors = Some(vec![state.relay_keypair.public_key().to_bytes().to_vec()]);
+        let mut events: Vec<_> = state
+            .db
+            .query_events(query.scope(), &query)
+            .await
+            .expect("query kind:30618")
+            .into_iter()
+            .map(|stored| stored.event)
+            .collect();
+        events.sort_by(|a, b| b.created_at.cmp(&a.created_at).then(a.id.cmp(&b.id)));
+        events
+    }
+
+    /// A live session of `reader` on `state`, its credential bound to
+    /// `scope`, subscribed to `repo`'s kind:30618.
+    pub(crate) fn subscribe(
+        state: &crate::state::AppState,
+        community: CommunityId,
+        reader: &nostr::PublicKey,
+        scope: Option<Vec<uuid::Uuid>>,
+        repo: &str,
+    ) -> tokio::sync::mpsc::Receiver<axum::extract::ws::Message> {
+        let id = uuid::Uuid::new_v4();
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        let cancel = tokio_util::sync::CancellationToken::new();
+        state.conn_manager.register(
+            id,
+            tx,
+            tokio::sync::mpsc::channel(4).0,
+            tokio::sync::mpsc::channel(1).0,
+            None,
+            cancel.clone(),
+            community,
+            Arc::new(std::sync::atomic::AtomicU8::new(0)),
+            Arc::new(tokio::sync::Mutex::new(Default::default())),
+            3,
+            crate::state::CommunityConnectionControl::new(cancel),
+        );
+        state
+            .conn_manager
+            .set_authenticated_pubkey(id, reader.to_bytes().to_vec());
+        state.conn_manager.set_subscription_channel_scope(id, scope);
+        state.sub_registry.register_scoped(
+            community,
+            id,
+            "ref-state".into(),
+            vec![nostr::Filter::new()
+                .kind(nostr::Kind::Custom(30_618))
+                .identifier(repo)],
+            None,
+        );
+        rx
+    }
+
+    /// The id of the EVENT `rx` receives within a second, if any.
+    pub(crate) async fn delivered(
+        rx: &mut tokio::sync::mpsc::Receiver<axum::extract::ws::Message>,
+    ) -> Option<nostr::EventId> {
+        let message = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
+            .await
+            .ok()??;
+        let axum::extract::ws::Message::Text(text) = message else {
+            panic!("expected a text frame");
+        };
+        let frame: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(frame[0], "EVENT", "{frame}");
+        Some(nostr::EventId::from_hex(frame[2]["id"].as_str().unwrap()).unwrap())
+    }
+
+    /// The value of `event`'s first `name` tag.
+    pub(crate) fn tag(event: &nostr::Event, name: &str) -> Option<String> {
+        event
+            .tags
+            .iter()
+            .map(|tag| tag.as_slice())
+            .find(|tag| tag.first().map(String::as_str) == Some(name))
+            .and_then(|tag| tag.get(1).cloned())
+    }
+}
+
 /// NIP-34 kind:30618 only emits refs under heads/ and tags/.
 fn is_emittable_ref(name: &str) -> bool {
     if !(name.starts_with("refs/heads/") || name.starts_with("refs/tags/")) {

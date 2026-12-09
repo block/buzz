@@ -19,11 +19,11 @@ helm upgrade --install webhook oci://ghcr.io/block/buzz/charts/buzz-webhook-gate
   --set-string migration.runtimeDatabaseRole="$RUNTIME_ROLE" --wait
 ```
 
-To pin the image by digest, set `image.digest` to the multi-architecture digest in the workflow summary. For installations from source or from a `webhook-chart-vX.Y.Z` release, supply `image.digest` or a published `image.tag` for a gateway that supports `--migrate-only` and health probes on port 8080. Set `image.repository` to use a mirror. Use `extraEnv` for optional gateway settings and `serviceAccountName` to select an existing workload identity.
+To pin the image by digest, set `image.digest` to the multi-architecture digest in the workflow summary. For installations from source or from a `webhook-chart-vX.Y.Z` release, supply `image.digest` or a published `image.tag` for a gateway that supports `--migrate-only` and health probes on port 8081. Set `image.repository` to use a mirror. Use `extraEnv` for optional gateway settings and `serviceAccountName` to select an existing workload identity.
 
 ## Connect
 
-The `<release>` ClusterIP Service serves webhook intake and configured owner management routes on port 8080. Preserve the Host header when routing HTTPS requests. Kubernetes uses the same port for `/_liveness` (startup and liveness) and `/_readiness`. Prometheus can scrape `GET /metrics` on port 8080.
+The `<release>` ClusterIP Service serves webhook intake and configured owner management routes on port 8080. Preserve the Host header when routing HTTPS requests. Kubernetes probes `/_liveness` (startup and liveness) and `/_readiness` on the private container port 8081. Prometheus can scrape `GET /metrics` on that port. It is not exposed by the Service. To allow monitoring ingress, enable `networkPolicy.monitoring` and provide both `namespaceSelector` and `podSelector` match labels for the scraper.
 
 ## Tagged chart releases
 

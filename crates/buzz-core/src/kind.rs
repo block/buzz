@@ -432,6 +432,15 @@ pub const KIND_NIP29_LEAVE_REQUEST: u32 = 9022;
 /// Buzz: Conditionally change the role of an existing Solo member.
 pub const KIND_SOLO_MEMBER_ROLE: u32 = 9050;
 
+/// Signed direct governance command; never ordinary content.
+pub const KIND_GOVERNANCE_COMMAND: u32 = 9060;
+/// Signed Git review or check evidence, retained privately by the relay.
+pub const KIND_GIT_EVIDENCE: u32 = 9061;
+/// Signed Git repository grant or revocation command; never ordinary content.
+pub const KIND_GIT_GRANT: u32 = 9062;
+/// Relay-signed accepted governance document.
+pub const KIND_GOVERNANCE_STATE: u32 = 39010;
+
 // Buzz community moderation commands (mod-signed, processed like 9030-series:
 // validated + executed directly, never stored as regular events; every
 // accepted command writes a `moderation_actions` audit row).
@@ -750,6 +759,10 @@ pub const KIND_PROJECT: u32 = 30621;
 
 /// All registered kind constants — used for duplicate detection and iteration.
 pub const ALL_KINDS: &[u32] = &[
+    KIND_GOVERNANCE_COMMAND,
+    KIND_GIT_EVIDENCE,
+    KIND_GIT_GRANT,
+    KIND_GOVERNANCE_STATE,
     KIND_PROFILE,
     KIND_TEXT_NOTE,
     KIND_CONTACT_LIST,
@@ -974,10 +987,19 @@ pub const KIND_VERIFIED_PROFILE: u32 = 30382;
 
 /// Returns `true` if `kind` may only be authored by the relay.
 /// Client submission of these kinds must be rejected.
+///
+/// NIP-29 group state (39000–39003) is relay-only, so every stored
+/// group-state event carries the relay's key. The relay's group-state reads
+/// rely on this: they look rows up by that key.
 pub const fn is_relay_only_kind(kind: u32) -> bool {
     matches!(
         kind,
-        KIND_VERIFIED_PROFILE
+        KIND_GOVERNANCE_STATE
+            | KIND_VERIFIED_PROFILE
+            | KIND_NIP29_GROUP_METADATA
+            | KIND_NIP29_GROUP_ADMINS
+            | KIND_NIP29_GROUP_MEMBERS
+            | KIND_NIP29_GROUP_ROLES
             | KIND_ARTIFACT_REMOVAL
             | KIND_NIP43_MEMBERSHIP_LIST
             | KIND_IA_ARCHIVED_LIST
@@ -1089,6 +1111,13 @@ mod tests {
         assert!(is_relay_only_kind(KIND_IA_ARCHIVED_LIST));
         assert!(!is_relay_only_kind(KIND_IA_ARCHIVE_REQUEST));
         assert!(!is_relay_only_kind(KIND_IA_UNARCHIVE_REQUEST));
+    }
+
+    #[test]
+    fn nip29_group_state_is_relay_only() {
+        for kind in KIND_NIP29_GROUP_METADATA..=KIND_NIP29_GROUP_ROLES {
+            assert!(is_relay_only_kind(kind), "kind {kind}");
+        }
     }
 
     #[test]

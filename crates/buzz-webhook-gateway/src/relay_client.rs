@@ -17,7 +17,7 @@
 //!
 //! Every answer the relay can give maps onto one of three outcomes the
 //! forwarder acts on: accept the message, fail it for good, or retry later.
-use crate::signer::Identity;
+use crate::{config::RelayScheme, signer::Identity};
 use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use nostr::hashes::{sha256::Hash as Sha256Hash, Hash};
@@ -73,14 +73,16 @@ pub enum SubmitResult {
 }
 
 const RESPONSE_LIMIT_BYTES: usize = 4096;
-/// A lookup returns at most two events of at most 16 KiB of content each.
-const LOOKUP_RESPONSE_LIMIT_BYTES: usize = 256 * 1024;
+/// A lookup returns at most two events, each of which the relay accepted in a
+/// request body of at most 1 MiB.
+const LOOKUP_RESPONSE_LIMIT_BYTES: usize = 2 * 1024 * 1024 + 1024;
 const SUBMIT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// [`RelayClient`] over HTTP with NIP-98 request signing for the local key,
 /// and over an admitted WebSocket for an agent in custody.
 pub struct NetworkRelayClient {
     client: reqwest::Client,
+    auth_scheme: Option<RelayScheme>,
 }
 
 /// Why a signed POST produced no relay answer.
@@ -95,7 +97,16 @@ impl NetworkRelayClient {
         let client = buzz_core::http::client_builder()
             .timeout(SUBMIT_TIMEOUT)
             .build()?;
-        Ok(Self { client })
+        Ok(Self {
+            client,
+            auth_scheme: None,
+        })
+    }
+
+    /// Override the scheme used for signed relay addresses.
+    pub fn with_auth_scheme(mut self, scheme: Option<RelayScheme>) -> Self {
+        self.auth_scheme = scheme;
+        self
     }
 
     /// POST `body` to `url` with a NIP-98 proof from `signer`, reading at most
@@ -107,7 +118,13 @@ impl NetworkRelayClient {
         signer: &Arc<dyn NostrSigner>,
         limit: usize,
     ) -> Result<(StatusCode, String), PostError> {
-        let proof = authorization(url, &body, signer)
+        let mut auth_url = url.clone();
+        if let Some(scheme) = self.auth_scheme {
+            auth_url
+                .set_scheme(scheme.as_str())
+                .map_err(|_| PostError::Signing("invalid authentication scheme".into()))?;
+        }
+        let proof = authorization(&auth_url, &body, signer)
             .await
             .map_err(PostError::Signing)?;
         let transport = |e: reqwest::Error| PostError::Transport(transport_error(&e));
@@ -450,6 +467,10 @@ mod tests {
         };
         let app = Router::new()
             .route("/events", post(relay))
+            .route("/query", post(|State(seen): State<Seen>, headers: HeaderMap, body: axum::body::Bytes| async move {
+                seen.requests.lock().unwrap().push((headers, body.to_vec()));
+                Json(serde_json::json!([]))
+            }))
             .with_state(seen.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -459,21 +480,61 @@ mod tests {
             .sign_with_keys(&gateway)
             .unwrap();
         let url = Url::parse(&format!("http://{addr}/events")).unwrap();
-        let client = NetworkRelayClient::new().unwrap();
+        let client = NetworkRelayClient::new()
+            .unwrap()
+            .with_auth_scheme(Some(RelayScheme::Https));
         let signer = Identity::Local(Arc::new(gateway.clone()));
         assert_eq!(
             client.submit(&url, &event, &signer).await,
             SubmitResult::Accepted
         );
+        let query = Url::parse(&format!("http://{addr}/query")).unwrap();
+        assert_eq!(
+            client
+                .find(&query, &[event.id.to_hex()], Uuid::new_v4(), &signer)
+                .await,
+            LookupResult::Missing
+        );
         server.abort();
 
         let requests = seen.requests.lock().unwrap();
+        let (query_headers, query_body) = &requests[1];
+        let mut signed_query = query.clone();
+        signed_query.set_scheme("https").unwrap();
+        let query_auth = query_headers["authorization"].to_str().unwrap();
+        assert!(verify_auth_header(
+            query_auth,
+            &signed_query,
+            HttpMethod::POST,
+            Timestamp::now(),
+            Some(query_body)
+        )
+        .is_ok());
+        assert!(verify_auth_header(
+            query_auth,
+            &query,
+            HttpMethod::POST,
+            Timestamp::now(),
+            Some(query_body)
+        )
+        .is_err());
         let (headers, body) = &requests[0];
         assert_eq!(Event::from_json(body).unwrap().id, event.id);
         assert_eq!(headers["content-type"], "application/json");
         let auth = headers["authorization"].to_str().unwrap();
-        let signer =
-            verify_auth_header(auth, &url, HttpMethod::POST, Timestamp::now(), Some(body)).unwrap();
+        let mut auth_url = url.clone();
+        auth_url.set_scheme("https").unwrap();
+        let signer = verify_auth_header(
+            auth,
+            &auth_url,
+            HttpMethod::POST,
+            Timestamp::now(),
+            Some(body),
+        )
+        .unwrap();
+        assert!(
+            verify_auth_header(auth, &url, HttpMethod::POST, Timestamp::now(), Some(body)).is_err()
+        );
         assert_eq!(signer, seen.relay_pubkey);
         assert!(verify_auth_header(
             auth,

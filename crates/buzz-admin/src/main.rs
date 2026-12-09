@@ -124,6 +124,10 @@ enum Command {
         #[arg(long, default_value_t = buzz_db::partition::PARTITION_MANAGER_MONTHS_AHEAD)]
         months_ahead: u32,
     },
+    /// Verify this relay community's audit hash chain from its first entry
+    /// and print its head. Record the head elsewhere: a later run that
+    /// reports an earlier head means entries were cut from the end.
+    AuditVerify,
     /// Inspect deployment-wide Buzz product feedback.
     ProductFeedback {
         #[command(subcommand)]
@@ -174,9 +178,8 @@ enum Command {
         #[arg(long)]
         channel: Option<String>,
 
-        /// Relay private key (hex) for signing events. Falls back to
-        /// BUZZ_RELAY_PRIVATE_KEY env var. If neither is set, generates
-        /// an ephemeral key (events will be unverifiable after restart).
+        /// Relay private key (hex) for signing events. Falls back to the
+        /// BUZZ_RELAY_PRIVATE_KEY env var; one of them is required.
         #[arg(long)]
         relay_key: Option<String>,
     },
@@ -255,6 +258,7 @@ async fn run(cli: Cli) -> Result<i32> {
         }
         Command::StorageSnapshot { max_objects } => cmd_storage_snapshot(max_objects).await,
         Command::PartitionAudit { months_ahead } => cmd_partition_audit(months_ahead).await,
+        Command::AuditVerify => cmd_audit_verify().await,
         Command::AddMember { pubkey, role } => cmd_add_member(pubkey, role).await,
         Command::RemoveMember { pubkey, role } => cmd_remove_member(pubkey, role).await,
         Command::RepublishMembers => cmd_republish_members().await,
@@ -481,6 +485,32 @@ async fn cmd_partition_audit(months_ahead: u32) -> Result<i32> {
             report,
         })?
     );
+    Ok(code)
+}
+
+/// Exit 0 with the head when the chain verifies, 2 when it is broken.
+async fn cmd_audit_verify() -> Result<i32> {
+    let db = connect_db().await?;
+    let tenant = resolve_admin_tenant(&db).await?;
+    let audit =
+        buzz_audit::AuditService::new(buzz_db::AuditLog::connect(&db_config_from_env()).await?);
+    let (code, report) = match audit.verify_from_genesis(tenant.community()).await {
+        Ok(head) => (
+            0,
+            serde_json::json!({"verified": true, "head": head.map(|(seq, hash)| serde_json::json!({
+                "seq": seq, "hash": hex::encode(hash),
+            }))}),
+        ),
+        Err(
+            e @ (buzz_audit::AuditError::ChainViolation { .. }
+            | buzz_audit::AuditError::HashMismatch { .. }),
+        ) => (
+            2,
+            serde_json::json!({"verified": false, "error": e.to_string()}),
+        ),
+        Err(e) => return Err(e.into()),
+    };
+    println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(code)
 }
 
@@ -858,34 +888,17 @@ async fn reconcile_channels(
     use buzz_core::kind::KIND_NIP29_GROUP_ADMINS;
     use buzz_db::event::EventQuery;
 
+    // Reads of group state that name no author return only rows the active
+    // relay key signed, so every event this command writes must use it.
+    let key_hex = relay_key_arg
+        .or_else(|| std::env::var("BUZZ_RELAY_PRIVATE_KEY").ok())
+        .ok_or_else(|| {
+            anyhow::anyhow!("reconcile-channels requires --relay-key or BUZZ_RELAY_PRIVATE_KEY")
+        })?;
+    let relay_keys =
+        Keys::parse(&key_hex).map_err(|e| anyhow::anyhow!("invalid relay key: {e}"))?;
+
     let db = connect_db().await?;
-
-    // Resolve relay signing key: arg > env > ephemeral. Force-republish must
-    // never use an ephemeral key because it replaces an existing authoritative
-    // snapshot.
-    let configured_relay_key =
-        relay_key_arg.or_else(|| std::env::var("BUZZ_RELAY_PRIVATE_KEY").ok());
-    if channel_arg.is_some() && configured_relay_key.is_none() {
-        return Err(anyhow::anyhow!(
-            "--channel requires --relay-key or BUZZ_RELAY_PRIVATE_KEY"
-        ));
-    }
-    let relay_keys = match configured_relay_key {
-        Some(key_hex) => {
-            Keys::parse(&key_hex).map_err(|e| anyhow::anyhow!("invalid relay key: {e}"))?
-        }
-        None => {
-            let k = Keys::generate();
-            eprintln!(
-                "Warning: no relay key provided — using ephemeral key {}",
-                k.public_key().to_hex()
-            );
-            eprintln!("Events signed with this key won't be verifiable after this run.");
-            eprintln!("Pass --relay-key or set BUZZ_RELAY_PRIVATE_KEY for production use.");
-            k
-        }
-    };
-
     let tenant = resolve_admin_tenant(&db).await?;
     let target_channel = channel_arg
         .as_deref()
@@ -1121,6 +1134,12 @@ mod tests {
     fn unpublished_disconnect_after_removal_asks_for_a_rerun() {
         assert_eq!(removed_exit_code(false), 6);
         assert_eq!(removed_exit_code(true), 0);
+    }
+
+    #[test]
+    fn parses_audit_verify() {
+        let cli = Cli::try_parse_from(["buzz-admin", "audit-verify"]).expect("parse audit-verify");
+        assert!(matches!(cli.command, Command::AuditVerify));
     }
 
     #[test]

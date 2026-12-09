@@ -52,9 +52,9 @@ pub(crate) async fn run_migrations_through(pool: &PgPool, target: i64) -> Result
 /// the historical fence objects. These fixtures never migrate further.
 #[cfg(test)]
 pub(crate) async fn add_catalog_schema_after_fence_retirement(pool: &PgPool) -> Result<()> {
-    // Tenant tables (0106, 0107, 0117), operator-global NIP-FI disconnect
+    // Tenant tables (0106, 0107, 0117, 20261209170202), operator-global NIP-FI disconnect
     // tables indexed by 0117 (0114), and upload lease attribution (0111).
-    for version in [106, 107, 111, 114, 117] {
+    for version in [106, 107, 111, 114, 117, 20261209170202] {
         let migration = MIGRATOR
             .iter()
             .find(|migration| migration.version == version)
@@ -1068,6 +1068,15 @@ mod postgres_tests {
         assert!(activity.contains("ALTER COLUMN through_timestamp DROP NOT NULL"));
         assert!(activity.contains("ADD COLUMN engaged_at TIMESTAMPTZ"));
         let account_seq_column = "seq bigint not null default 0, ";
+        // 0123 closes the NIP-RS unread carryover on the first other change.
+        let account_carry_column = "carry_closed_at timestamptz, ";
+        assert!(MIGRATOR
+            .iter()
+            .find(|m| m.version == 123)
+            .expect("read actions migration")
+            .sql
+            .as_str()
+            .contains("ALTER TABLE personal_read_accounts ADD COLUMN carry_closed_at TIMESTAMPTZ"));
         let frontier_columns = "state text not null default 'default', \
             marked_unread boolean not null default false, \
             seq bigint not null default 0, engaged_at timestamptz, ";
@@ -1079,6 +1088,7 @@ mod postgres_tests {
                     schema_definition
                         .replacen(started_at_column, "", 1)
                         .replacen(account_seq_column, "", 1)
+                        .replacen(account_carry_column, "", 1)
                 } else if table == "personal_read_frontiers" {
                     assert!(schema_definition.contains(frontier_columns));
                     schema_definition
@@ -1712,11 +1722,12 @@ mod postgres_tests {
                 );
             }
         }
-        // The name indexes (0083, 0122) are compared on their own for that
-        // reason.
+        // The name indexes (0083, 0122) and the default-channel index (20261209192103)
+        // are compared on their own for that reason.
         for (index, migration) in [
             ("idx_channels_listed_name", "0083"),
             ("idx_channels_group_name", "0122"),
+            ("idx_channels_auto_join", "20261209192103"),
         ] {
             let named = |shapes: Vec<(String, String, String)>| {
                 shapes
@@ -2653,7 +2664,7 @@ mod postgres_tests {
             .to_string();
         assert!(
             drift.contains(
-                "(missing=channel_heads,scheduled_sends,search_backfill,search_outbox,thread_heads, unknown=)"
+                "(missing=channel_heads,git_grants,scheduled_sends,search_backfill,search_outbox,thread_heads, unknown=)"
             ),
             "deletion must accept the pre-retirement fences: {drift}"
         );
@@ -2714,7 +2725,7 @@ mod postgres_tests {
             .to_string();
         assert!(
             drift.contains(
-                "(missing=channel_heads,scheduled_sends,search_backfill,search_outbox,thread_heads, unknown=)"
+                "(missing=channel_heads,git_grants,scheduled_sends,search_backfill,search_outbox,thread_heads, unknown=)"
             ),
             "deletion must accept the catalog before the drop: {drift}"
         );
@@ -2777,6 +2788,40 @@ mod postgres_tests {
         run_migrations_through(&pool, 112)
             .await
             .expect("0112 applies over a verified prebuild");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn governance_audit_indexes_migration_verifies_a_prebuilt_head_index() {
+        let pool = connect_test_pool().await;
+        reset_public_schema(&pool).await;
+        run_migrations_through(&pool, 126).await.unwrap();
+        sqlx::query("CREATE INDEX idx_audit_governance_head ON audit_log (created_at)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let error = run_migrations_through(&pool, 20261209170200)
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("idx_audit_governance_head invalid or wrong definition"),
+            "{error}"
+        );
+        sqlx::query("DROP INDEX idx_audit_governance_head")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "CREATE INDEX CONCURRENTLY idx_audit_governance_head ON audit_log (community_id, (detail->>'document'), seq DESC) WHERE action = 'governance_changed'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        run_migrations_through(&pool, 20261209170200)
+            .await
+            .expect("20261209170200 applies over a verified prebuild");
     }
 
     /// Verify migration 0044 applies cleanly against a DB that has rows in

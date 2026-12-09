@@ -64,6 +64,12 @@ impl UserManagement {
         })
     }
 
+    /// Override the scheme used for signed relay addresses.
+    pub fn with_auth_scheme(mut self, scheme: Option<RelayScheme>) -> Self {
+        self.relay = self.relay.with_auth_scheme(scheme);
+        self
+    }
+
     async fn current_profile(&self, url: &Url, agent: PublicKey) -> Result<Option<Event>, ()> {
         let _permit = self.lookups.try_acquire().map_err(|_| ())?;
         let reader = self.signer.identity(Some(agent)).await.map_err(|_| ())?;
@@ -289,7 +295,7 @@ async fn list_current(
                     "id": entry.id,
                     "source_agent": entry.source_agent,
                     "provider": entry.provider,
-                    "delivery_url": delivery_url(state.public_scheme, request.community, entry.id),
+                    "delivery_url": delivery_url(state, request.community, entry.id),
                 })
             })
             .collect();

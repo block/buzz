@@ -78,3 +78,11 @@ CREATE UNIQUE INDEX idx_channels_listed_name ON channels (community_id, lower(na
 -- GroupNameTaken (GROUP_NAME_INDEX in crates/buzz-db/src/store/channel.rs).
 CREATE UNIQUE INDEX idx_channels_group_name ON channels (community_id, lower(name))
     WHERE channel_type = 'group' AND deleted_at IS NULL;
+-- Effective default channels (open, unarchived, flagged streams without
+-- admin_adds), read on every AUTH to a community that does not require relay
+-- membership. Partial, so it holds only flagged rows. Created by migration
+-- 20261209192103; must match list_auto_join_channels and
+-- list_never_joined_auto_join_channels in crates/buzz-db/src/store/channel.rs.
+CREATE INDEX idx_channels_auto_join ON channels (community_id)
+    WHERE auto_join AND NOT admin_adds AND channel_type = 'stream'
+      AND visibility = 'open' AND archived_at IS NULL AND deleted_at IS NULL;

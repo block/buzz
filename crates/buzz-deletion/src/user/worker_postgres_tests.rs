@@ -148,6 +148,40 @@ async fn executor_completes_two_communities_and_completed_rerun_is_read_only() {
             .unwrap(),
         0
     );
+    let users = Db::from_pool(f.pool.clone()).user_deletion_store();
+    let fresh = users
+        .submit(&store.get(id).await.unwrap().target, "submitter", None)
+        .await
+        .unwrap();
+    assert_ne!(fresh.id, id);
+    assert_ne!(
+        fresh.inventory_digest,
+        store.get(id).await.unwrap().inventory_digest
+    );
+    let fresh_state = store.inspect(fresh.id).await.unwrap();
+    assert!(fresh_state.approvals.is_empty());
+    assert!(fresh_state.stage_history.is_empty());
+    users
+        .approve(
+            fresh.id,
+            "approver",
+            fresh.inventory_digest.as_deref().unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        run(
+            store,
+            fresh.id,
+            "worker",
+            &f.options(),
+            &CancellationToken::new()
+        )
+        .await
+        .unwrap(),
+        0
+    );
+    assert_eq!(store.get(fresh.id).await.unwrap().status, "completed");
     assert_eq!(
         serde_json::to_value(store.inspect(id).await.unwrap()).unwrap(),
         before

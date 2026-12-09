@@ -2,7 +2,7 @@
 //!
 //! The index is a numbered generation recorded in Postgres (see
 //! [`buzz_db::search_index`]): physical index
-//! `{prefix}messages-v{MAPPING_VERSION}-g{generation}`, written through its own
+//! `{prefix}messages-v{version}-g{generation}`, written through its own
 //! alias `{index}-write`, searched by name. Neither name ever means another
 //! index, so a cluster resolving names from a stale view after an index is
 //! replaced cannot send a write or a search to the wrong one, and every bulk
@@ -13,6 +13,11 @@
 //! reads, so a relay from before generations refuses it instead of creating
 //! an index of its own.
 //!
+//! Each generation keeps the mapping version it was built at, and
+//! [`mapping`] holds the document shape of every version this build
+//! supports, so a relay writes and searches each generation in its own
+//! shape.
+//!
 //! Text analysis and ranking are in [`relevance`]. A document is one message, with
 //! id `community:event_id`. Documents are routed by id, so messages spread
 //! evenly over shards, and every search filters on the community first: that
@@ -22,7 +27,14 @@
 //! relay re-reads every hit from Postgres, so the index holds only what search
 //! needs.
 
+mod mapping;
 mod relevance;
+
+pub(crate) use mapping::supported_versions_text;
+use mapping::Mapping;
+#[cfg(feature = "test-support")]
+pub use mapping::TEST_MAPPING_VERSION;
+pub use mapping::{supports_mapping_version, SUPPORTED_MAPPING_VERSIONS};
 
 use std::collections::VecDeque;
 use std::ops::Range;
@@ -47,17 +59,16 @@ use opensearch::{BulkOperation, BulkParts, OpenSearch, SearchParts};
 use serde_json::{json, Value};
 
 use crate::aws_credentials::{default_chain, CachedCredentials};
-use crate::{
-    AuthorKind, ChannelScope, ScoreParts, ScoredHit, ScoredResult, SearchError, SearchHit,
-    SearchQuery, SearchResult, SearchSort,
-};
+use crate::{ScoreParts, ScoredHit, ScoredResult, SearchError, SearchQuery, SearchResult};
 use buzz_db::search::{normalized_search_text, page_bounds, PageBounds};
 
-/// Mapping version this code writes and searches. Bump it, with a reindex,
-/// whenever the mapping or analysis changes. Until reindexing exists, a
-/// relay refuses a recorded generation of another version, and the operator
-/// deletes that index; the relay then records and creates a generation of
-/// this version and backfills it (see `docs/opensearch-search-deployment.md`).
+/// The newest mapping version, the one new generations are built at. Bump
+/// it, adding the new shape to [`mapping`], whenever the mapping or analysis
+/// changes, and keep the previous version supported for one release so a
+/// blue/green rebuild can move to the new one while the old one serves (see
+/// [`SUPPORTED_MAPPING_VERSIONS`] and `docs/opensearch-search-deployment.md`).
+/// A relay refuses to search or write documents to a recorded generation of
+/// any other version.
 ///
 /// 2: word parts, accent folding, stems, prefixes and recency.
 /// 3: the agent owner of each message's author (`author_owner`).
@@ -69,7 +80,7 @@ pub const DEFAULT_INDEX_PREFIX: &str = "buzz-";
 
 /// Bound on every request, so a stalled cluster cannot hold an indexer batch
 /// (and its admitted transaction) or a search open.
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// Bound on a search that serves results, sent to OpenSearch too so it
 /// stops a search the relay gave up on. Below the Postgres search's 20
 /// second statement timeout and the desktop's 30 second request timeout, so
@@ -321,6 +332,11 @@ pub struct SearchIndex {
     /// Found on the cluster rather than recorded: see
     /// [`SearchIndex::at_index`].
     unrecorded: bool,
+    /// The mapping version of the index, when known: creating it, writing
+    /// documents to it and searching it need a version this build supports.
+    /// Every other request works on an index of any version (see
+    /// [`mapping`]).
+    mapping_version: Option<i32>,
 }
 
 impl std::fmt::Debug for SearchIndex {
@@ -329,6 +345,7 @@ impl std::fmt::Debug for SearchIndex {
             .field("write_alias", &self.write_alias)
             .field("index", &self.index)
             .field("is_serverless", &self.is_serverless)
+            .field("mapping_version", &self.mapping_version)
             .finish_non_exhaustive()
     }
 }
@@ -375,27 +392,52 @@ impl SearchIndex {
             index: format!("{}messages-v{MAPPING_VERSION}", config.index_prefix),
             is_serverless,
             unrecorded: false,
+            mapping_version: Some(MAPPING_VERSION as i32),
         })
     }
 
-    /// This client, aimed at `generation`'s index and write alias.
+    /// This client, aimed at `generation`'s index and write alias, in the
+    /// shape of its mapping version. Never fails: a version this build does
+    /// not support fails only the requests that need the shape (creating the
+    /// index, writing documents and searching), so community purge, deleting
+    /// by id, `count_documents`, `retire` and `abort` still work on it.
     pub fn at(&self, generation: &IndexGeneration) -> Self {
         Self {
             write_alias: generation.write_alias.clone(),
             index: generation.index_name.clone(),
             unrecorded: false,
+            mapping_version: Some(generation.mapping_version),
             ..self.clone()
         }
     }
 
-    /// This client, aimed at the index and write alias `names`.
-    pub(crate) fn at_names(&self, names: &GenerationNames) -> Self {
+    /// This client, aimed at the index and write alias `names`, of mapping
+    /// `version`.
+    pub(crate) fn at_names(&self, names: &GenerationNames, version: i32) -> Self {
         Self {
             write_alias: names.write_alias.clone(),
             index: names.index_name.clone(),
             unrecorded: false,
+            mapping_version: Some(version),
             ..self.clone()
         }
+    }
+
+    /// The shape of this client's index, if this build supports its version.
+    fn mapping(&self) -> Result<Mapping, SearchError> {
+        let version = self.mapping_version.ok_or_else(|| {
+            SearchError::Engine(format!(
+                "search index {} has no recorded mapping version",
+                self.index
+            ))
+        })?;
+        Mapping::of(version).ok_or_else(|| {
+            SearchError::Engine(format!(
+                "search index {} has mapping version {version}, this build supports {}",
+                self.index,
+                supported_versions_text()
+            ))
+        })
     }
 
     /// Fail unless `index_name` is a message index under this client's
@@ -447,6 +489,7 @@ impl SearchIndex {
             write_alias: format!("{index_name}-purge"),
             index: index_name.to_string(),
             unrecorded: true,
+            mapping_version: None,
             ..self.clone()
         }
     }
@@ -600,14 +643,12 @@ impl SearchIndex {
     /// whether this call created it: false when it existed with its write
     /// alias, as when an earlier attempt's response was lost.
     pub(crate) async fn create(&self) -> Result<bool, SearchError> {
+        let mapping = self.mapping()?;
         let response = self
             .client
             .indices()
             .create(IndicesCreateParts::Index(&self.index))
-            .body(index_definition(&[
-                &self.write_alias,
-                &stable_alias(&self.prefix),
-            ]))
+            .body(mapping.index_definition(&[&self.write_alias, &stable_alias(&self.prefix)]))
             .send()
             .await
             .map_err(transport_error)?;
@@ -712,6 +753,10 @@ impl SearchIndex {
     /// the alias, so a missing index fails the write instead of being created
     /// with a dynamic mapping.
     ///
+    /// Documents go out in the shape of the index's mapping version, so a
+    /// batch with documents fails for a version this build does not support;
+    /// deletes alone work on an index of any version.
+    ///
     /// Every item carries `version` as an external version, so the cluster
     /// keeps the newest state of each document: a request it applies after
     /// its writer gave up cannot undo a later write. An item the index
@@ -742,9 +787,21 @@ impl SearchIndex {
         budget: Duration,
     ) -> Result<BulkOutcome, SearchError> {
         let deadline = std::time::Instant::now() + budget;
-        let sizes = documents
-            .iter()
-            .map(|document| document_bytes(community, document))
+        // Deletes need no document shape, so only documents need a supported
+        // mapping. Each source is built to measure it, then dropped: requests
+        // build their own, so the batch is never held as JSON.
+        let mapping = if documents.is_empty() {
+            None
+        } else {
+            Some(self.mapping()?)
+        };
+        let sizes = mapping
+            .into_iter()
+            .flat_map(|mapping| {
+                documents.iter().map(move |document| {
+                    source_bytes(&mapping.document_source(community, document))
+                })
+            })
             .chain(removed.iter().map(|_| BULK_ITEM_OVERHEAD));
         let mut pending: VecDeque<Range<usize>> =
             request_ranges(sizes, MAX_BULK_BYTES).into_iter().collect();
@@ -770,7 +827,7 @@ impl SearchIndex {
                 continue;
             }
             let part = match self
-                .write_request(community, documents, removed, version, left)
+                .write_request(community, mapping, documents, removed, version, left)
                 .await
             {
                 Ok(RequestResult::Outcome(part)) => {
@@ -830,10 +887,12 @@ impl SearchIndex {
         Ok(outcome)
     }
 
-    /// One bulk request of [`SearchIndex::write`].
+    /// One bulk request of [`SearchIndex::write`]: `sources[i]` is the source
+    /// of `documents[i]`.
     async fn write_request(
         &self,
         community: CommunityId,
+        mapping: Option<Mapping>,
         documents: &[SearchDocument],
         removed: &[[u8; 32]],
         version: i64,
@@ -845,15 +904,18 @@ impl SearchIndex {
         let index = &self.write_alias;
         let mut operations: Vec<BulkOperation<Value>> =
             Vec::with_capacity(documents.len() + removed.len());
-        for document in documents {
-            operations.push(
-                BulkOperation::index(document_source(community, document))
-                    .id(document_id(community, &document.event_id))
-                    .index(index)
-                    .version(version)
-                    .version_type(VersionType::External)
-                    .into(),
-            );
+        if !documents.is_empty() {
+            let mapping = mapping.map_or_else(|| self.mapping(), Ok)?;
+            for document in documents {
+                operations.push(
+                    BulkOperation::index(mapping.document_source(community, document))
+                        .id(document_id(community, &document.event_id))
+                        .index(index)
+                        .version(version)
+                        .version_type(VersionType::External)
+                        .into(),
+                );
+            }
         }
         for event_id in removed {
             operations.push(
@@ -998,28 +1060,19 @@ impl SearchIndex {
                 page,
             })
         };
-        let Some(text) = normalized_search_text(&query.q).and_then(|text| {
-            relevance::text_query(&text, query.mode, query.sort == SearchSort::Relevance)
-        }) else {
+        let mapping = self.mapping()?;
+        let Some(text) = normalized_search_text(&query.q) else {
             return empty();
         };
         if offset + i64::from(per_page) > MAX_RESULT_WINDOW {
             return empty();
         }
-        let relevance = query.sort == SearchSort::Relevance;
-        // Every relevance search stops at the rescore window so all relevance
-        // queries share the same depth and rescored pages never interleave
-        // with unscored hits past the window.
-        let size = if relevance {
-            (relevance::RESCORE_WINDOW - offset).min(i64::from(per_page))
-        } else {
-            i64::from(per_page)
-        };
-        let Ok(size @ 1..) = u32::try_from(size) else {
+        let now = chrono::Utc::now().timestamp();
+        let Some(request) = mapping.search_request(query, &text, offset, per_page, now, timeout)
+        else {
             return empty();
         };
-        let now = chrono::Utc::now().timestamp();
-        let age_at = (relevance && query.since.is_none() && query.until.is_none()).then_some(now);
+        let age_at = request.age_at;
         let response = self
             .client
             // This version's index, not the alias: if the alias still points
@@ -1027,7 +1080,7 @@ impl SearchIndex {
             // instead of quietly matching less.
             .search(SearchParts::Index(&[&self.index]))
             .request_timeout(timeout)
-            .body(search_body(query, text, offset, size, age_at, timeout))
+            .body(request.body)
             .send()
             .await
             .map_err(transport_error)?;
@@ -1046,7 +1099,7 @@ impl SearchIndex {
             .into_iter()
             .flatten()
             .map(|hit| {
-                let hit = parse_hit(hit)?;
+                let hit = mapping.parse_hit(hit)?;
                 // Only undated relevance hits carry the age factor; date-filtered
                 // queries and newest sort omit the age rescore.
                 let parts = if let Some(now) = age_at {
@@ -1118,6 +1171,36 @@ impl SearchIndex {
             .collect()
     }
 
+    /// Count all indexed documents in this index. Used by the blue/green
+    /// `promote` document-count parity guard. Uses `_search` with `size: 0`
+    /// and `track_total_hits: true` so it works identically on Managed
+    /// OpenSearch and OpenSearch Serverless.
+    pub async fn count_documents(&self) -> Result<u64, SearchError> {
+        let response = self
+            .client
+            .search(SearchParts::Index(&[&self.index]))
+            .body(json!({
+                "size": 0,
+                "track_total_hits": true,
+                "query": { "match_all": {} }
+            }))
+            .send()
+            .await
+            .map_err(transport_error)?;
+        let body = checked(response).await?;
+        if body["timed_out"] == true {
+            return Err(SearchError::Engine("index document count timed out".into()));
+        }
+        if body["_shards"]["failed"].as_u64().unwrap_or(0) > 0 {
+            return Err(SearchError::Engine(
+                "index document count shards failed".into(),
+            ));
+        }
+        body["hits"]["total"]["value"]
+            .as_u64()
+            .ok_or_else(|| SearchError::Engine("missing hit total in document count".into()))
+    }
+
     /// Count indexed documents remaining for `community`. Returns `0` when
     /// neither the write alias nor the index exists.
     pub async fn count_community_documents(
@@ -1161,47 +1244,13 @@ fn stable_alias(prefix: &str) -> String {
     format!("{prefix}messages")
 }
 
-/// Settings, mapping and aliases of a new index.
-fn index_definition(aliases: &[&str]) -> Value {
-    let aliases: serde_json::Map<String, Value> = aliases
-        .iter()
-        .map(|alias| ((*alias).to_string(), json!({})))
-        .collect();
-    json!({
-        "settings": {
-            "index": { "refresh_interval": "30s" },
-            "analysis": relevance::analysis()
-        },
-        "mappings": {
-            "dynamic": "strict",
-            "_source": { "excludes": ["content"] },
-            "properties": {
-                "community": { "type": "keyword" },
-                "event_id": { "type": "keyword" },
-                "kind": { "type": "integer" },
-                "author": { "type": "keyword" },
-                "channel": { "type": "keyword" },
-                "channel_type": { "type": "keyword" },
-                "author_is_agent": { "type": "boolean" },
-                "author_owner": { "type": "keyword" },
-                "thread_root": { "type": "keyword" },
-                "mentions": { "type": "keyword" },
-                "created_at": { "type": "date", "format": "epoch_second" },
-                "content": relevance::content_mapping()
-            }
-        },
-        "aliases": aliases
-    })
-}
-
 fn document_id(community: CommunityId, event_id: &[u8; 32]) -> String {
     format!("{}:{}", community.as_uuid(), hex::encode(event_id))
 }
 
-/// The bytes `document` takes in a bulk request.
-fn document_bytes(community: CommunityId, document: &SearchDocument) -> usize {
-    BULK_ITEM_OVERHEAD
-        + serde_json::to_vec(&document_source(community, document)).map_or(0, |source| source.len())
+/// The bytes a document of stored `source` takes in a bulk request.
+fn source_bytes(source: &Value) -> usize {
+    BULK_ITEM_OVERHEAD + serde_json::to_vec(source).map_or(0, |source| source.len())
 }
 
 /// Split items of the given sizes, in order, into runs of at most `limit`
@@ -1234,132 +1283,6 @@ fn split_items<'a>(
         &documents[range.start.min(count)..range.end.min(count)],
         &removed[range.start.saturating_sub(count)..range.end.saturating_sub(count)],
     )
-}
-
-fn document_source(community: CommunityId, document: &SearchDocument) -> Value {
-    json!({
-        "community": community.as_uuid().to_string(),
-        "event_id": hex::encode(document.event_id),
-        "kind": document.kind,
-        "author": hex::encode(document.pubkey),
-        "channel": document.channel_id.map(|id| id.to_string()),
-        "channel_type": document.channel_type,
-        "author_is_agent": document.author_owner.is_some(),
-        "author_owner": document.author_owner.map(hex::encode),
-        "thread_root": document.thread_root.map(hex::encode),
-        "mentions": document.mentions,
-        "created_at": document.created_at.timestamp(),
-        "content": document.content,
-    })
-}
-
-/// The request body of a search: filters on the community first, then on
-/// scope, kinds, authors and time; `text` decides what matches and its Q.
-/// Relevance order multiplies Q by the age factor when `age_at` is `Some`
-/// (omitted when `since` or `until` is set); newest order is by time alone.
-/// `timeout` bounds the search on the cluster.
-fn search_body(
-    query: &SearchQuery,
-    text: relevance::TextQuery,
-    offset: i64,
-    per_page: u32,
-    age_at: Option<i64>,
-    timeout: Duration,
-) -> Value {
-    let mut filter =
-        vec![json!({ "term": { "community": query.community.as_uuid().to_string() } })];
-    let channels = |ids: &[uuid::Uuid]| json!({ "terms": { "channel": ids.iter().map(|id| id.to_string()).collect::<Vec<_>>() } });
-    let channel_less = json!({ "bool": { "must_not": { "exists": { "field": "channel" } } } });
-    match &query.channel_scope {
-        ChannelScope::Any => {}
-        ChannelScope::ChannelLessOnly => filter.push(channel_less),
-        ChannelScope::Channels(ids) => filter.push(channels(ids)),
-        ChannelScope::ChannelsOrChannelLess(ids) => filter.push(json!({
-            "bool": { "should": [channels(ids), channel_less], "minimum_should_match": 1 }
-        })),
-    }
-    if let Some(kinds) = query.kinds.as_ref().filter(|kinds| !kinds.is_empty()) {
-        filter.push(json!({ "terms": { "kind": kinds } }));
-    }
-    if let Some(authors) = query.authors.as_ref().filter(|authors| !authors.is_empty()) {
-        let authors: Vec<String> = authors.iter().map(hex::encode).collect();
-        filter.push(json!({ "terms": { "author": authors } }));
-    }
-    if let Some(from) = query.from {
-        let agent = [
-            json!({ "term": { "author_is_agent": true } }),
-            json!({ "term": { "author": hex::encode(from.relay) } }),
-        ];
-        filter.push(match from.kind {
-            AuthorKind::Person => json!({ "bool": { "must_not": agent } }),
-            AuthorKind::Agent => json!({ "bool": { "should": agent, "minimum_should_match": 1 } }),
-        });
-    }
-    let mut range = serde_json::Map::new();
-    if let Some(since) = query.since {
-        range.insert("gte".into(), since.into());
-    }
-    if let Some(until) = query.until {
-        range.insert("lte".into(), until.into());
-    }
-    if !range.is_empty() {
-        filter.push(json!({ "range": { "created_at": range } }));
-    }
-    let mut body = json!({
-        "from": offset,
-        "size": per_page,
-        // No hit count: counting would visit every match.
-        "track_total_hits": false,
-        "timeout": format!("{}ms", timeout.as_millis()),
-        "_source": ["event_id", "kind", "author", "channel", "created_at"],
-        "query": { "bool": { "filter": filter, "must": [text.matched.clone()] } },
-    });
-    match query.sort {
-        SearchSort::Relevance => {
-            if let Some(rescore) = relevance::rescore(&text, age_at) {
-                // A rescore cannot follow a sort, so ties keep the engine's order;
-                // without a date filter the age factor already puts the newer of
-                // two equal matches first.
-                body["rescore"] = rescore;
-            } else {
-                body["sort"] = json!([
-                    { "_score": "desc" },
-                    { "created_at": "desc" },
-                    { "event_id": "asc" }
-                ]);
-            }
-        }
-        // No scores: computing them made a common word's search six times
-        // slower on a million messages, and time alone orders the hits.
-        SearchSort::Newest => {
-            body["sort"] = json!([{ "created_at": "desc" }, { "event_id": "asc" }]);
-        }
-    }
-    body
-}
-
-fn parse_hit(hit: &Value) -> Result<SearchHit, SearchError> {
-    let invalid = || SearchError::Engine("unexpected search hit shape".into());
-    let source = &hit["_source"];
-    let bytes32 = |value: &Value| -> Result<[u8; 32], SearchError> {
-        let bytes = hex::decode(value.as_str().ok_or_else(invalid)?).map_err(|_| invalid())?;
-        bytes.try_into().map_err(|_| invalid())
-    };
-    let channel_id = match source["channel"].as_str() {
-        Some(id) => Some(id.parse().map_err(|_| invalid())?),
-        None => None,
-    };
-    Ok(SearchHit {
-        event_id: bytes32(&source["event_id"])?,
-        kind: source["kind"]
-            .as_i64()
-            .and_then(|kind| i32::try_from(kind).ok())
-            .ok_or_else(invalid)?,
-        pubkey: bytes32(&source["author"])?,
-        channel_id,
-        created_at: source["created_at"].as_i64().ok_or_else(invalid)?,
-        rank: hit["_score"].as_f64().unwrap_or(0.0) as f32,
-    })
 }
 
 /// Whether an HTTP status means OpenSearch refused the request itself: a
@@ -1692,6 +1615,113 @@ mod tests {
         assert_eq!(requests.load(Ordering::SeqCst), 2, "nothing is sent");
     }
 
+    /// Writes `documents` and `removed` to a cluster that refuses every bulk
+    /// request of more than one item with HTTP 413 and applies single-item
+    /// ones, so the batch is halved down to one item per request. Returns the
+    /// outcome and each applied item's operation and document id, in order.
+    async fn write_split_by_413(
+        documents: &[SearchDocument],
+        removed: &[[u8; 32]],
+    ) -> (BulkOutcome, Vec<(String, String)>) {
+        let applied = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let app = axum::Router::new().fallback({
+            let applied = Arc::clone(&applied);
+            move |body: String| async move {
+                let actions: Vec<(String, String)> = body
+                    .lines()
+                    .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                    .filter_map(|line| {
+                        ["index", "delete"].into_iter().find_map(|op| {
+                            let id = line.get(op)?.get("_id")?.as_str()?;
+                            Some((op.to_string(), id.to_string()))
+                        })
+                    })
+                    .collect();
+                if actions.len() > 1 {
+                    return (axum::http::StatusCode::PAYLOAD_TOO_LARGE, String::new());
+                }
+                let items: Vec<Value> = actions
+                    .iter()
+                    .map(|(op, _)| {
+                        json!({ op.as_str(): {
+                            "_index": format!("buzz-messages-v{MAPPING_VERSION}"),
+                            "status": 200
+                        } })
+                    })
+                    .collect();
+                applied.lock().expect("applied").extend(actions);
+                (
+                    axum::http::StatusCode::OK,
+                    json!({ "errors": false, "items": items }).to_string(),
+                )
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let url = format!("http://{}", listener.local_addr().expect("address"));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let index = SearchIndex::new(&OpenSearchConfig {
+            url,
+            basic_auth: None,
+            aws_sigv4: None,
+            index_prefix: DEFAULT_INDEX_PREFIX.into(),
+        })
+        .expect("client");
+        let outcome = index
+            .write(
+                CommunityId::from_uuid(uuid::Uuid::nil()),
+                documents,
+                removed,
+                1,
+            )
+            .await
+            .expect("bulk");
+        server.abort();
+        let applied = applied.lock().expect("applied").clone();
+        (outcome, applied)
+    }
+
+    fn split_test_id(byte: u8) -> String {
+        document_id(CommunityId::from_uuid(uuid::Uuid::nil()), &[byte; 32])
+    }
+
+    /// A delete-only batch halved after a 413 sends each delete once, in
+    /// order.
+    #[tokio::test]
+    async fn a_413_split_of_a_delete_only_batch_sends_every_delete() {
+        let id = split_test_id;
+        // Ranges 0..2 → 0..1, 1..2. Mutation: slice a request's deletes
+        // twice → panics on `1..2`.
+        let (outcome, applied) = write_split_by_413(&[], &[[1; 32], [2; 32]]).await;
+        assert_eq!(outcome, BulkOutcome::default());
+        assert_eq!(
+            applied,
+            [("delete".into(), id(1)), ("delete".into(), id(2))]
+        );
+    }
+
+    /// A mixed batch halved after a 413, with a request starting after the
+    /// first delete, sends each item once, in order.
+    #[tokio::test]
+    async fn a_413_split_after_the_first_delete_sends_every_item() {
+        let id = split_test_id;
+        let mut document = large_document(3);
+        document.content = "small".into();
+        // Ranges 0..3 → 0..1, 1..3 → 1..2, 2..3: the last starts after the
+        // first delete. Mutation: slice the deletes twice → panics on `2..3`.
+        let (outcome, applied) = write_split_by_413(&[document], &[[4; 32], [5; 32]]).await;
+        assert_eq!(outcome, BulkOutcome::default());
+        assert_eq!(
+            applied,
+            [
+                ("index".into(), id(3)),
+                ("delete".into(), id(4)),
+                ("delete".into(), id(5)),
+            ]
+        );
+    }
+
     /// A bulk item counts as written only in the index the client targets:
     /// a success acknowledged by another index, as Serverless does for a
     /// while after an index is replaced, or one naming no index, leaves its
@@ -1764,6 +1794,7 @@ mod tests {
             mapping_version: MAPPING_VERSION as i32,
             state: buzz_db::search_index::IndexState::Active,
             created_age: None,
+            promoted_age: None,
         });
         let mut documents = [
             large_document(1),
@@ -1842,10 +1873,13 @@ mod tests {
     #[tokio::test]
     async fn unknown_upstream_error_type_sentinel_never_reaches_error_or_bulk_reason() {
         let sentinel = "upstream_sentinel_xyz";
+        // The bulk handler reads the whole request body, as OpenSearch does:
+        // a server that answers without reading it closes the connection
+        // while the client is still sending, and the reset fails the write.
         let app = axum::Router::new()
             .route(
                 "/_bulk",
-                axum::routing::post(move || async move {
+                axum::routing::post(move |_body: axum::body::Bytes| async move {
                     axum::Json(json!({
                         "errors": true,
                         "items": [{
@@ -1864,7 +1898,8 @@ mod tests {
                         "error": { "type": sentinel, "reason": "secret query text" }
                     })),
                 )
-            });
+            })
+            .layer(axum::extract::DefaultBodyLimit::disable());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind");
@@ -1987,5 +2022,128 @@ mod tests {
             outcome.rejected_reason.as_deref(),
             Some("mapper_parsing_exception")
         );
+    }
+
+    #[test]
+    fn opensearch_config_is_optional_and_validated() {
+        let some = |value: &str| Some(value.to_string());
+        assert!(OpenSearchConfig::parse_parts(None, None, None)
+            .unwrap()
+            .is_none());
+        assert!(OpenSearchConfig::parse_parts(some(" "), None, None)
+            .unwrap()
+            .is_none());
+        assert!(OpenSearchConfig::parse_parts(None, some(""), some(""))
+            .unwrap()
+            .is_none());
+        let config =
+            OpenSearchConfig::parse_parts(some("http://localhost:9200"), some(""), some(" "))
+                .unwrap()
+                .unwrap();
+        assert!(config.basic_auth.is_none());
+
+        let config = OpenSearchConfig::parse_parts(some("http://localhost:9200"), None, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(config.url, "http://localhost:9200/");
+        assert!(config.basic_auth.is_none());
+        assert_eq!(config.index_prefix, "buzz-");
+
+        let config = OpenSearchConfig::parse_parts(
+            some("https://search.example.org"),
+            some("relay"),
+            some("secret"),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(config.basic_auth, Some(("relay".into(), "secret".into())));
+        assert!(!format!("{config:?}").contains("secret"));
+
+        for (url, username, password) in [
+            (some("ftp://search.example.org"), None, None),
+            (some("https://user:pw@search.example.org"), None, None),
+            (some("https://search.example.org?x=1"), None, None),
+            (some("not a url"), None, None),
+            (some("https://search.example.org"), some("relay"), None),
+            (None, some("relay"), some("secret")),
+        ] {
+            assert!(
+                OpenSearchConfig::parse_parts(url.clone(), username, password).is_err(),
+                "{url:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn opensearch_aws_sigv4_is_off_by_default_and_validated() {
+        let some = |value: &str| Some(value.to_string());
+        let cluster = |username: Option<String>, password: Option<String>| {
+            OpenSearchConfig::parse_parts(some("https://search.example.org"), username, password)
+                .unwrap()
+        };
+        let signing = |config: Option<OpenSearchConfig>| config.and_then(|config| config.aws_sigv4);
+
+        let unsigned = OpenSearchConfig::with_aws_sigv4(
+            cluster(None, None),
+            None,
+            some(" "),
+            some("us-east-1"),
+        );
+        assert_eq!(signing(unsigned.unwrap()), None);
+        let basic = OpenSearchConfig::with_aws_sigv4(
+            cluster(some("relay"), some("secret")),
+            None,
+            None,
+            some("us-east-1"),
+        );
+        assert!(basic.unwrap().unwrap().basic_auth.is_some());
+
+        for (service, region, aws_region, expected) in [
+            ("aoss", some("eu-west-1"), some("us-east-1"), "eu-west-1"),
+            ("es", None, some("us-east-1"), "us-east-1"),
+        ] {
+            let signed = OpenSearchConfig::with_aws_sigv4(
+                cluster(None, None),
+                some(service),
+                region,
+                aws_region,
+            );
+            let signed = signing(signed.unwrap()).unwrap();
+            assert_eq!(
+                (signed.service.as_str(), signed.region.as_str()),
+                (service, expected)
+            );
+        }
+
+        for (opensearch, service, region, aws_region, why) in [
+            (cluster(None, None), some("aoss"), None, None, "no region"),
+            (
+                cluster(None, None),
+                some("s3"),
+                some("us-east-1"),
+                None,
+                "unknown service",
+            ),
+            (
+                cluster(some("relay"), some("secret")),
+                some("aoss"),
+                some("us-east-1"),
+                None,
+                "with basic auth",
+            ),
+            (None, some("aoss"), some("us-east-1"), None, "no URL"),
+            (
+                cluster(None, None),
+                None,
+                some("us-east-1"),
+                None,
+                "region without service",
+            ),
+        ] {
+            assert!(
+                OpenSearchConfig::with_aws_sigv4(opensearch, service, region, aws_region).is_err(),
+                "{why}"
+            );
+        }
     }
 }

@@ -333,6 +333,18 @@ impl Store for MemoryStore {
         if !s.integrations.contains_key(&delivery.integration_id) {
             return Ok(InsertOutcome::MissingIntegration);
         }
+        let now = Utc::now();
+        let valid_secret = s
+            .secrets
+            .get(&delivery.integration_id)
+            .is_some_and(|secrets| {
+                secrets
+                    .iter()
+                    .any(|secret| secret.id == delivery.secret_id && secret.verifies_at(now))
+            });
+        if !valid_secret {
+            return Ok(InsertOutcome::InvalidSecret);
+        }
         let key = (delivery.integration_id, delivery.delivery_id.clone());
         if s.deliveries.contains_key(&key) {
             return Ok(InsertOutcome::Duplicate);
@@ -502,8 +514,9 @@ impl OutboxStore for MemoryStore {
                 content: content.to_owned(),
                 data: message
                     .data
-                    .clone()
-                    .filter(|_| state == DeliveryState::Queued),
+                    .as_deref()
+                    .filter(|_| state == DeliveryState::Queued)
+                    .map(str::to_owned),
                 state,
                 event_id: None,
                 attempts: 0,
