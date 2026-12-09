@@ -17,7 +17,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use buzz_conformance::git_land::{
-    check_land_trace, CasOutcome, CheckSnapshot, LandAction, LandStep, LandVerdict,
+    check_land_trace, CasOutcome, Checks, LandAction, LandStep, LandVerdict,
 };
 use buzz_conformance::transitions::TransitionError;
 use buzz_conformance::{ActorLabel, OpaqueId};
@@ -57,14 +57,13 @@ fn decide(push: &str, read_version: u64, valid_until: u64, verdict: LandVerdict)
         verdict,
         valid_until: Some(valid_until),
         evidence: ids(&["approval-d"]),
-        checks: BTreeSet::new(),
-        check_snapshot: Some(CheckSnapshot {
+        counted_checks: BTreeSet::new(),
+        checks: Checks::Read {
             community: id("community"),
-            head: id("t1"),
             base: id("t0"),
             requirements: vec![],
             statements: vec![],
-        }),
+        },
     })
 }
 

@@ -23,14 +23,13 @@ fn decide(git_ref: &str, tip: &str, read_version: u64, verdict: LandVerdict) -> 
         verdict,
         valid_until: None,
         evidence: ids(&["a1"]),
-        checks: BTreeSet::new(),
-        check_snapshot: Some(CheckSnapshot {
+        counted_checks: BTreeSet::new(),
+        checks: Checks::Read {
             community: id("community"),
-            head: id(tip),
             base: id("t0"),
             requirements: vec![],
             statements: vec![],
-        }),
+        },
     })
 }
 

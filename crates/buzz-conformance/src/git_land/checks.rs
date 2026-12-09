@@ -90,36 +90,37 @@ pub struct CheckStatement {
 pub struct CheckRequirement {
     /// Check name from the policy.
     pub check: String,
-    /// Trusted producer named by the policy, or null when it has none.
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub producer: Option<ActorLabel>,
+    /// Producers currently authorized by the policy. An empty set is unmet.
+    pub producers: BTreeSet<ActorLabel>,
     /// Binding required by the policy.
     pub context: CheckContext,
 }
 
-/// Raw check inputs read under the decision's authority fence.
+/// Check inputs read under the decision's authority fence.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CheckSnapshot {
-    /// Community of the proposed update.
-    pub community: OpaqueId,
-    /// Incoming commit, which may differ from the published merge result.
-    pub head: OpaqueId,
-    /// Observed tip before the proposed update.
-    pub base: OpaqueId,
-    /// Effective policy requirements before evaluating any results.
-    pub requirements: Vec<CheckRequirement>,
-    /// Admitted history for the decision, before selecting or filtering on run or status.
-    pub statements: Vec<CheckStatement>,
+#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Checks {
+    /// The ref was denied before its check inputs were read.
+    Unavailable,
+    /// Check inputs from the deciding snapshot.
+    Read {
+        /// Community of the proposed update.
+        community: OpaqueId,
+        /// Observed tip before the proposed update.
+        base: OpaqueId,
+        /// Effective policy requirements before evaluating any results.
+        requirements: Vec<CheckRequirement>,
+        /// All rows of each matching producer and subject's current run.
+        statements: Vec<CheckStatement>,
+    },
 }
 
-/// Canonical subject for the run relation. Community, repo, and head are
-/// shared across all contexts. Target adds ref/base, and merge adds the result.
+/// Canonical run subject. A merge's signed head is provenance.
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 struct RunSubject<'a> {
     community: &'a OpaqueId,
     repo: &'a OpaqueId,
-    head: &'a OpaqueId,
+    head: Option<&'a OpaqueId>,
     target: Option<(&'a str, &'a OpaqueId)>,
     merge_oid: Option<&'a OpaqueId>,
 }
@@ -137,7 +138,7 @@ impl CheckStatement {
         RunSubject {
             community: &subject.community,
             repo: &subject.repo,
-            head: &subject.head,
+            head: (subject.context != CheckContext::Merge).then_some(&subject.head),
             target: (subject.context != CheckContext::Commit)
                 .then_some((&subject.git_ref, &subject.base)),
             merge_oid: subject.merge_oid.as_ref(),
@@ -146,7 +147,7 @@ impl CheckStatement {
 
     fn matches(&self, requirement: &CheckRequirement, subject: &RunSubject<'_>) -> bool {
         self.check == requirement.check
-            && requirement.producer.as_ref() == Some(&self.producer)
+            && requirement.producers.contains(&self.producer)
             && self.subject.context == requirement.context
             && self.run_subject() == *subject
     }
@@ -154,12 +155,18 @@ impl CheckStatement {
 
 type RunKey<'a> = (&'a ActorLabel, &'a str, RunSubject<'a>, (bool, u64));
 
+#[derive(Default)]
+struct RunFacts {
+    pending: Option<u64>,
+    terminal: Option<(u64, CheckStatus)>,
+}
+
 type RepoAdmissions<'a> = BTreeMap<u64, &'a CheckStatement>;
 
 #[derive(Default)]
 pub(super) struct CheckReplay<'a> {
     statements: BTreeMap<(&'a OpaqueId, u64), &'a CheckStatement>,
-    terminals: BTreeMap<RunKey<'a>, CheckStatus>,
+    runs: BTreeMap<RunKey<'a>, RunFacts>,
     admissions: BTreeMap<(&'a OpaqueId, &'a OpaqueId), RepoAdmissions<'a>>,
     admitted: BTreeSet<(&'a OpaqueId, u64)>,
 }
@@ -179,6 +186,11 @@ impl<'a> CheckReplay<'a> {
         {
             return Err(illegal(step, "invalid legacy check statement".into()));
         }
+        if let CheckRun::Signed { run } = statement.run {
+            if !(1..=(1 << 53) - 1).contains(&run) {
+                return Err(illegal(step, "signed check run is out of range".into()));
+            }
+        }
         let identity = (&subject.community, statement.seq);
         if let Some(prior) = self.statements.insert(identity, statement) {
             if prior != statement {
@@ -187,18 +199,42 @@ impl<'a> CheckReplay<'a> {
                     detail: format!("check audit sequence {} changed", statement.seq),
                 });
             }
+            return Ok(());
         }
-        if statement.status != CheckStatus::Pending {
-            let run = (
+        let run = self
+            .runs
+            .entry((
                 &statement.producer,
                 statement.check.as_str(),
                 statement.run_subject(),
                 statement.run_order(),
-            );
-            if *self.terminals.entry(run).or_insert(statement.status) != statement.status {
+            ))
+            .or_default();
+        match statement.status {
+            CheckStatus::Pending => {
+                if run.pending.replace(statement.seq).is_some() {
+                    return Err(illegal(
+                        step,
+                        format!("duplicate pending check for {}", statement.check),
+                    ));
+                }
+            }
+            status => {
+                if let Some((_, prior)) = run.terminal.replace((statement.seq, status)) {
+                    let reason = if prior == status {
+                        "duplicate terminal check status"
+                    } else {
+                        "conflicting terminal check status"
+                    };
+                    return Err(illegal(step, format!("{reason} for {}", statement.check)));
+                }
+            }
+        }
+        if let (Some(pending), Some((terminal, _))) = (run.pending, run.terminal) {
+            if pending > terminal {
                 return Err(illegal(
                     step,
-                    format!("conflicting terminal check status for {}", statement.check),
+                    format!("pending admitted after terminal for {}", statement.check),
                 ));
             }
         }
@@ -211,6 +247,9 @@ impl<'a> CheckReplay<'a> {
         version: u64,
         statement: &'a CheckStatement,
     ) -> Result<(), TransitionError> {
+        if statement.run == CheckRun::Legacy {
+            return Err(illegal(step, "legacy check admitted".into()));
+        }
         self.observe(step, statement)?;
         let subject = &statement.subject;
         if !self.admitted.insert((&subject.community, statement.seq)) {
@@ -237,20 +276,22 @@ impl<'a> CheckReplay<'a> {
         step: usize,
         decision: &CheckDecision<'_>,
     ) -> Result<(), TransitionError> {
-        let snapshot = decision.snapshot;
-        let Some(repo_admissions) = self.admissions.get(&(&snapshot.community, decision.repo))
+        let Some(repo_admissions) = self.admissions.get(&(decision.community, decision.repo))
         else {
             return Ok(());
         };
-        let snapshot_seqs: BTreeSet<_> = snapshot.statements.iter().map(|s| s.seq).collect();
+        let snapshot_seqs: BTreeSet<_> = decision.statements.iter().map(|s| s.seq).collect();
         for (&version, statement) in repo_admissions {
             let is_present = snapshot_seqs.contains(&statement.seq);
-            if version <= decision.read_version {
-                let is_candidate = snapshot
-                    .requirements
-                    .iter()
-                    .any(|r| statement.matches(r, &decision.subject(r.context)));
-                if is_candidate && !is_present {
+            if version <= decision.read_version && !is_present {
+                let should_be_present = decision.requirements.iter().any(|requirement| {
+                    let subject = decision.subject(requirement.context);
+                    statement.matches(requirement, &subject)
+                        && !decision
+                            .producer_rows(requirement, &subject, &statement.producer)
+                            .any(|row| row.run_order() > statement.run_order())
+                });
+                if should_be_present {
                     return Err(TransitionError::StateMismatch {
                         step_index: step,
                         detail: format!(
@@ -259,7 +300,7 @@ impl<'a> CheckReplay<'a> {
                         ),
                     });
                 }
-            } else if is_present {
+            } else if version > decision.read_version && is_present {
                 return Err(TransitionError::StateMismatch {
                     step_index: step,
                     detail: format!("check {} admitted after decision snapshot", statement.seq),
@@ -275,19 +316,32 @@ pub(super) struct CheckDecision<'a> {
     pub(super) git_ref: &'a str,
     pub(super) new_tip: &'a OpaqueId,
     pub(super) read_version: u64,
-    pub(super) snapshot: &'a CheckSnapshot,
+    pub(super) community: &'a OpaqueId,
+    pub(super) base: &'a OpaqueId,
+    pub(super) requirements: &'a [CheckRequirement],
+    pub(super) statements: &'a [CheckStatement],
 }
 
 impl CheckDecision<'_> {
     fn subject(&self, context: CheckContext) -> RunSubject<'_> {
         RunSubject {
-            community: &self.snapshot.community,
+            community: self.community,
             repo: self.repo,
-            head: &self.snapshot.head,
-            target: (context != CheckContext::Commit)
-                .then_some((self.git_ref, &self.snapshot.base)),
+            head: (context != CheckContext::Merge).then_some(self.new_tip),
+            target: (context != CheckContext::Commit).then_some((self.git_ref, self.base)),
             merge_oid: (context == CheckContext::Merge).then_some(self.new_tip),
         }
+    }
+
+    fn producer_rows<'a>(
+        &'a self,
+        requirement: &'a CheckRequirement,
+        subject: &'a RunSubject<'_>,
+        producer: &'a ActorLabel,
+    ) -> impl Iterator<Item = &'a CheckStatement> {
+        self.statements.iter().filter(move |statement| {
+            &statement.producer == producer && statement.matches(requirement, subject)
+        })
     }
 
     pub(super) fn verify(
@@ -298,25 +352,36 @@ impl CheckDecision<'_> {
     ) -> Result<(), TransitionError> {
         let mut expected = BTreeSet::new();
         let mut missing = Vec::new();
-        for requirement in &self.snapshot.requirements {
+        for requirement in self.requirements {
             let subject = self.subject(requirement.context);
-            let candidates = self
-                .snapshot
-                .statements
-                .iter()
-                .filter(|statement| statement.matches(requirement, &subject));
-            let current = candidates.clone().map(CheckStatement::run_order).max();
-            let passing = candidates
-                .filter(|statement| {
-                    Some(statement.run_order()) == current
-                        && statement.status == CheckStatus::Passed
-                })
-                .map(|statement| statement.seq)
-                .min();
-            if let Some(seq) = passing {
-                // Later statements repeating a terminal result do not change the credited statement.
-                expected.insert(OpaqueId(seq.to_string()));
-            } else {
+            let mut passed = false;
+            let mut veto = false;
+            for producer in &requirement.producers {
+                let mut run = None;
+                let mut terminal = None;
+                for statement in self.producer_rows(requirement, &subject, producer) {
+                    let order = statement.run_order();
+                    if run.replace(order).is_some_and(|prior| prior != order) {
+                        return Err(TransitionError::StateMismatch {
+                            step_index: step,
+                            detail: format!(
+                                "{} snapshot includes more than one run for a producer",
+                                requirement.check
+                            ),
+                        });
+                    }
+                    if statement.status != CheckStatus::Pending {
+                        terminal = Some(statement);
+                    }
+                }
+                if let Some(statement) = terminal.filter(|s| s.status == CheckStatus::Passed) {
+                    passed = true;
+                    expected.insert(OpaqueId(statement.seq.to_string()));
+                } else if run.is_some() {
+                    veto = true;
+                }
+            }
+            if !passed || veto {
                 missing.push(requirement.check.as_str());
             }
         }

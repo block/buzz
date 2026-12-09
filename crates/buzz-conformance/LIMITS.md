@@ -130,10 +130,12 @@ The Git land checker compares admitted check statements, effective
 requirements, decisions and committed receipts from an instrumented run.
 For a captured admission, its fenced repo version identifies which
 decisions must see it, independent of emitter order. The checker can
-start from audit history read by a decision after tracing began, but it
-cannot independently establish whether that history is complete. A
-missing historical statement is detectable only if another captured fact
-makes the omission observable.
+start from current runs read by a decision after tracing began, but it
+cannot independently establish whether that projection is complete. A
+missing current run is detectable only if another captured fact makes
+the omission observable. Older runs stay in storage and are pruned
+from the decision read, so a bounded snapshot does not bound growth of
+the evidence log.
 
 The checker takes effective requirements and the update's original inputs
 from the deciding snapshot. It does not re-derive those requirements from

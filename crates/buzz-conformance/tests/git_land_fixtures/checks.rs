@@ -16,7 +16,7 @@ const REQUIRED: &[&str] = &["evidence_admitted", "decide", "receipt"];
 fn requirement(check: &str, context: CheckContext) -> CheckRequirement {
     CheckRequirement {
         check: check.into(),
-        producer: Some(ActorLabel("ci".into())),
+        producers: BTreeSet::from([ActorLabel("ci".into())]),
         context,
     }
 }
@@ -24,7 +24,11 @@ fn requirement(check: &str, context: CheckContext) -> CheckRequirement {
 fn statement(seq: u64, run: u64, status: CheckStatus, rule: &CheckRequirement) -> CheckStatement {
     CheckStatement {
         seq,
-        producer: rule.producer.clone().expect("statement needs a producer"),
+        producer: rule
+            .producers
+            .first()
+            .expect("statement needs a producer")
+            .clone(),
         check: rule.check.clone(),
         subject: CheckSubject {
             community: id("community"),
@@ -60,20 +64,28 @@ fn decision(
             push: id("push"),
             repo: id("r1"),
             git_ref: MAIN.into(),
-            new_tip: id("merge"),
+            new_tip: id(
+                if requirements
+                    .iter()
+                    .any(|r| r.context == CheckContext::Merge)
+                {
+                    "merge"
+                } else {
+                    "head"
+                },
+            ),
             actor: ActorLabel("alice".into()),
             read_version: version,
             verdict,
             valid_until: None,
             evidence: BTreeSet::new(),
-            checks: checks.clone(),
-            check_snapshot: Some(CheckSnapshot {
+            counted_checks: checks.clone(),
+            checks: Checks::Read {
                 community: id("community"),
-                head: id("head"),
                 base: id("base"),
                 requirements: requirements.to_vec(),
                 statements: statements.to_vec(),
-            }),
+            },
         }),
         LandStep::new(LandAction::Receipt {
             push: id("push"),
@@ -85,20 +97,14 @@ fn decision(
     ]
 }
 
-fn snapshot(trace: &mut [LandStep]) -> &mut CheckSnapshot {
-    trace
-        .iter_mut()
-        .find_map(|step| match &mut step.action {
-            LandAction::Decide { check_snapshot, .. } => check_snapshot.as_mut(),
-            _ => None,
-        })
-        .expect("test has a decision snapshot")
-}
-
 fn set_counted(trace: &mut [LandStep], counted: &[&str]) {
     for step in trace {
         match &mut step.action {
-            LandAction::Decide { checks, .. } | LandAction::Receipt { checks, .. } => {
+            LandAction::Decide {
+                counted_checks: checks,
+                ..
+            }
+            | LandAction::Receipt { checks, .. } => {
                 *checks = ids(counted);
             }
             _ => {}
@@ -141,7 +147,7 @@ fn rerun_with_late_completion_does_not_change_lint() {
         7,
         LandVerdict::Deny,
         &[integration, lint],
-        &statements,
+        &statements[..2],
         &["21"],
     ));
     fixture("late_run_control", &trace, REQUIRED).unwrap();
@@ -173,7 +179,7 @@ fn signed_run_order_is_independent_of_admission_order() {
         7,
         LandVerdict::Allow,
         &[rule],
-        &statements,
+        &statements[..1],
         &["24"],
     ));
     fixture("signed_order_control", &trace, REQUIRED).unwrap();
@@ -187,45 +193,53 @@ fn signed_run_order_is_independent_of_admission_order() {
 }
 
 #[test]
-fn terminal_is_final_and_duplicate_results_do_not_move_credit() {
+fn terminal_is_final_and_replays_must_not_be_admitted() {
     let rule = requirement("integration", CheckContext::Commit);
-    let passed = statement(24, 1, CheckStatus::Passed, &rule);
-    let pending = statement(25, 1, CheckStatus::Pending, &rule);
-    let duplicate = statement(26, 1, CheckStatus::Passed, &rule);
-    let statements = [passed.clone(), pending.clone(), duplicate.clone()];
-    let mut trace = vec![
-        admitted(5, &passed),
-        admitted(7, &pending),
-        admitted(8, &duplicate),
-    ];
+    let pending = statement(24, 1, CheckStatus::Pending, &rule);
+    let passed = statement(25, 1, CheckStatus::Passed, &rule);
+    let mut trace = vec![admitted(5, &pending), admitted(7, &passed)];
     trace.extend(decision(
-        8,
+        7,
         LandVerdict::Allow,
         &[rule],
-        &statements,
-        &["24"],
+        &[pending.clone(), passed.clone()],
+        &["25"],
     ));
     fixture("terminal_control", &trace, REQUIRED).unwrap();
 
     let mut repeated = trace.clone();
-    repeated.insert(1, admitted(6, &passed));
+    repeated.insert(1, admitted(6, &pending));
     rejects("bad_replay_admitted", &repeated, "check 24 admitted twice");
+
+    let mut duplicate = passed.clone();
+    duplicate.seq = 26;
+    let mut repeated = trace.clone();
+    repeated.push(admitted(8, &duplicate));
+    rejects(
+        "bad_duplicate_admitted",
+        &repeated,
+        "duplicate terminal check status",
+    );
 
     let mut conflicting = duplicate;
     conflicting.status = CheckStatus::Failed;
     let mut undo = trace.clone();
-    undo[2] = admitted(8, &conflicting);
+    undo.push(admitted(8, &conflicting));
     rejects(
         "bad_terminal_undone",
         &undo,
         "conflicting terminal check status",
     );
 
-    set_counted(&mut trace, &["26"]);
+    let mut late_pending = pending;
+    late_pending.seq = 26;
+    // The late pending gets emitted first, but its audit sequence gives the
+    // true order. Remove the original pending so this isolates terminal finality.
+    let late = [admitted(8, &late_pending), admitted(7, &passed)];
     rejects(
-        "bad_duplicate_moves_credit",
-        &trace,
-        "counted checks differ from current passing runs",
+        "bad_pending_after_terminal",
+        &late,
+        "pending admitted after terminal",
     );
 }
 
@@ -255,10 +269,17 @@ fn target_and_merge_bind_all_subject_fields() {
         ));
         fixture(control, &trace, REQUIRED).unwrap();
 
-        if context == CheckContext::Target {
-            snapshot(&mut trace).base = id("advanced");
-        } else if let LandAction::Decide { new_tip, .. } = &mut trace[1].action {
-            *new_tip = id("different-merge");
+        if let LandAction::Decide {
+            new_tip,
+            checks: Checks::Read { base, .. },
+            ..
+        } = &mut trace[1].action
+        {
+            if context == CheckContext::Target {
+                *base = id("advanced");
+            } else {
+                *new_tip = id("different-merge");
+            }
         }
         rejects(
             fault,
@@ -269,40 +290,35 @@ fn target_and_merge_bind_all_subject_fields() {
 }
 
 #[test]
-fn legacy_checks_use_the_newest_audit_sequence_until_signed_history_exists() {
+fn legacy_checks_are_read_from_stored_history_only() {
     let rule = requirement("integration", CheckContext::Commit);
     let mut pass = statement(24, 1, CheckStatus::Passed, &rule);
     let mut fail = statement(25, 1, CheckStatus::Failed, &rule);
     pass.run = CheckRun::Legacy;
     fail.run = CheckRun::Legacy;
-    let statements = [pass.clone(), fail.clone()];
-    let mut trace = vec![admitted(6, &pass), admitted(7, &fail)];
-    trace.extend(decision(
+    let kinds = &["decide", "receipt"];
+    let mut trace = decision(
         7,
         LandVerdict::Deny,
         std::slice::from_ref(&rule),
-        &statements,
+        &[fail],
         &[],
-    ));
-    fixture("legacy_control", &trace, REQUIRED).unwrap();
+    );
+    fixture("legacy_control", &trace, kinds).unwrap();
 
     set_counted(&mut trace, &["24"]);
-    rejects(
-        "bad_first_pass_wins",
-        &trace,
-        "counted checks differ from current passing runs",
-    );
+    assert!(matches!(
+        fixture("bad_first_pass_wins", &trace, kinds),
+        Err(TransitionError::IllegalTransition { detail, .. })
+            if detail.contains("counted checks differ from current passing runs")
+    ));
 
-    let mut history = statements.to_vec();
-    history.push(statement(1, 0, CheckStatus::Passed, &rule));
-    // This snapshot bootstraps pre-capture audit history.
-    let signed = decision(8, LandVerdict::Allow, &[rule], &history, &["1"]);
-    fixture(
-        "signed_over_legacy_control",
-        &signed,
-        &["decide", "receipt"],
-    )
-    .unwrap();
+    let signed = statement(26, 1, CheckStatus::Passed, &rule);
+    let mut trace = vec![admitted(8, &signed)];
+    trace.extend(decision(8, LandVerdict::Allow, &[rule], &[signed], &["26"]));
+    fixture("signed_over_legacy_control", &trace, REQUIRED).unwrap();
+    trace.push(admitted(9, &pass));
+    rejects("bad_legacy_admitted", &trace, "legacy check admitted");
 }
 
 #[test]
@@ -346,18 +362,20 @@ fn empty_counted_checks_cannot_hide_an_unmet_requirement() {
         "allowed with unmet checks",
     );
 
-    rule.producer = None;
+    rule.producers.clear();
     let required = &["decide", "receipt"];
     let mut trace = decision(7, LandVerdict::Deny, &[rule], &[pending], &[]);
     fixture("untrusted_requirement_control", &trace, required).unwrap();
     let mut missing_producer = serde_json::to_value(&trace[0]).unwrap();
-    let wire_rule = &mut missing_producer["action"]["check_snapshot"]["requirements"][0];
-    assert!(wire_rule
-        .as_object_mut()
-        .unwrap()
-        .remove("producer")
-        .unwrap()
-        .is_null());
+    let wire_rule = &mut missing_producer["action"]["checks"]["requirements"][0];
+    assert_eq!(
+        wire_rule
+            .as_object_mut()
+            .unwrap()
+            .remove("producers")
+            .unwrap(),
+        serde_json::json!([])
+    );
     assert!(serde_json::from_value::<LandStep>(missing_producer).is_err());
 
     if let LandAction::Decide { verdict, .. } = &mut trace[0].action {
@@ -380,7 +398,7 @@ fn admission_version_fences_snapshot_despite_emit_order() {
         7,
         LandVerdict::Deny,
         std::slice::from_ref(&rule),
-        &[pass.clone(), pending.clone()],
+        std::slice::from_ref(&pending),
         &[],
     ));
     trace.push(admitted(7, &pending));
@@ -406,6 +424,87 @@ fn admission_version_fences_snapshot_despite_emit_order() {
 }
 
 #[test]
+fn merge_reruns_ignore_the_signed_pr_head() {
+    let rule = requirement("integration", CheckContext::Merge);
+    let pass = statement(24, 1, CheckStatus::Passed, &rule);
+    let mut pending = statement(25, 2, CheckStatus::Pending, &rule);
+    pending.subject.head = id("another-pr-head");
+
+    let mut trace = vec![admitted(6, &pass), admitted(7, &pending)];
+    trace.extend(decision(
+        7,
+        LandVerdict::Deny,
+        std::slice::from_ref(&rule),
+        &[pending.clone()],
+        &[],
+    ));
+    fixture("merge_head_provenance_control", &trace, REQUIRED).unwrap();
+
+    let mut omitted = vec![admitted(6, &pass), admitted(7, &pending)];
+    omitted.extend(decision(7, LandVerdict::Allow, &[rule], &[pass], &["24"]));
+    assert!(matches!(
+        fixture("bad_merge_head_partitions_runs", &omitted, REQUIRED),
+        Err(TransitionError::StateMismatch { step_index: 2, detail })
+            if detail.contains("visible admitted check 25 missing from snapshot")
+    ));
+}
+
+#[test]
+fn only_reporting_producers_can_veto_a_required_check() {
+    let mut rule = requirement("integration", CheckContext::Commit);
+    let pass = statement(24, 1, CheckStatus::Passed, &rule);
+    let new_key = ActorLabel("rotating-ci".into());
+    rule.producers.insert(new_key.clone());
+
+    let mut rotating = vec![admitted(6, &pass)];
+    rotating.extend(decision(
+        6,
+        LandVerdict::Allow,
+        std::slice::from_ref(&rule),
+        std::slice::from_ref(&pass),
+        &["24"],
+    ));
+    fixture("rotating_producer_control", &rotating, REQUIRED).unwrap();
+
+    for (status, control, fault) in [
+        (
+            CheckStatus::Pending,
+            "producer_pending_control",
+            "bad_ignore_producer_pending",
+        ),
+        (
+            CheckStatus::Failed,
+            "producer_failed_control",
+            "bad_ignore_producer_failed",
+        ),
+    ] {
+        let mut other = statement(25, 1, status, &rule);
+        other.producer = new_key.clone();
+        let mut both_reported = vec![admitted(6, &pass), admitted(7, &other)];
+        both_reported.extend(decision(
+            7,
+            LandVerdict::Deny,
+            std::slice::from_ref(&rule),
+            &[pass.clone(), other],
+            &["24"],
+        ));
+        fixture(control, &both_reported, REQUIRED).unwrap();
+
+        if let LandAction::Decide { verdict, .. } = &mut both_reported[2].action {
+            *verdict = LandVerdict::Allow;
+        }
+        rejects(fault, &both_reported, "allowed with unmet checks");
+    }
+
+    rule.producers.remove(&new_key);
+    let mut failed = statement(25, 1, CheckStatus::Failed, &rule);
+    failed.producer = new_key;
+    let mut pinned = vec![admitted(6, &pass), admitted(7, &failed)];
+    pinned.extend(decision(7, LandVerdict::Allow, &[rule], &[pass], &["24"]));
+    fixture("pinned_producer_control", &pinned, REQUIRED).unwrap();
+}
+
+#[test]
 fn receipt_must_record_actual_counted_checks() {
     let rule = requirement("integration", CheckContext::Commit);
     let pass = statement(24, 1, CheckStatus::Passed, &rule);
@@ -424,12 +523,12 @@ fn receipt_must_record_actual_counted_checks() {
 }
 
 #[test]
-fn missing_snapshot_is_explicit_and_only_for_a_denial() {
+fn unavailable_check_inputs_are_required_on_the_wire_and_only_for_a_denial() {
     let mut trace = decision(7, LandVerdict::Deny, &[], &[], &[]);
-    let LandAction::Decide { check_snapshot, .. } = &mut trace[0].action else {
+    let LandAction::Decide { checks, .. } = &mut trace[0].action else {
         unreachable!();
     };
-    *check_snapshot = None;
+    *checks = Checks::Unavailable;
     let required = &["decide", "receipt"];
     fixture("early_deny_control", &trace, required).unwrap();
 
@@ -437,7 +536,7 @@ fn missing_snapshot_is_explicit_and_only_for_a_denial() {
     without_field["action"]
         .as_object_mut()
         .unwrap()
-        .remove("check_snapshot");
+        .remove("checks");
     assert!(serde_json::from_value::<LandStep>(without_field).is_err());
 
     if let LandAction::Decide { verdict, .. } = &mut trace[0].action {
@@ -446,7 +545,7 @@ fn missing_snapshot_is_explicit_and_only_for_a_denial() {
     assert!(matches!(
         fixture("bad_allow_without_snapshot", &trace, required),
         Err(TransitionError::IllegalTransition { step_index: 0, detail })
-            if detail.contains("has no check snapshot")
+            if detail.contains("has unavailable check inputs")
     ));
 }
 

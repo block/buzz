@@ -39,8 +39,7 @@ use crate::{ActorLabel, OpaqueId};
 mod checks;
 
 pub use checks::{
-    CheckContext, CheckRequirement, CheckRun, CheckSnapshot, CheckStatement, CheckStatus,
-    CheckSubject,
+    CheckContext, CheckRequirement, CheckRun, CheckStatement, CheckStatus, CheckSubject, Checks,
 };
 use checks::{CheckDecision, CheckReplay};
 
@@ -98,11 +97,9 @@ pub enum LandAction {
         /// The approvals the decision counted, opaque.
         evidence: BTreeSet<OpaqueId>,
         /// Audit identities of the check results that the decision counted.
-        checks: BTreeSet<OpaqueId>,
-        /// Raw history and effective check rules read for this update, or null
-        /// for a denial before check evaluation. Required on the wire.
-        #[serde(deserialize_with = "Option::deserialize")]
-        check_snapshot: Option<CheckSnapshot>,
+        counted_checks: BTreeSet<OpaqueId>,
+        /// Inputs to check evaluation, or unavailable for an early refusal.
+        checks: Checks,
     },
     /// A check statement committed to the evidence log.
     EvidenceAdmitted {
@@ -313,12 +310,18 @@ pub fn check_land_trace(trace: &[LandStep], required: &[&str]) -> Result<(), Tra
                 verdict,
                 valid_until,
                 evidence,
+                counted_checks,
                 checks,
-                check_snapshot,
                 ..
             } => {
-                if let Some(snapshot) = check_snapshot {
-                    for statement in &snapshot.statements {
+                if let Checks::Read {
+                    community,
+                    base,
+                    requirements,
+                    statements,
+                } = checks
+                {
+                    for statement in statements {
                         check_replay.observe(i, statement)?;
                     }
                     let decision = CheckDecision {
@@ -326,12 +329,18 @@ pub fn check_land_trace(trace: &[LandStep], required: &[&str]) -> Result<(), Tra
                         git_ref,
                         new_tip,
                         read_version: *read_version,
-                        snapshot,
+                        community,
+                        base,
+                        requirements,
+                        statements,
                     };
-                    decision.verify(i, *verdict, checks)?;
+                    decision.verify(i, *verdict, counted_checks)?;
                     check_decisions.push((i, decision));
-                } else if *verdict == LandVerdict::Allow || !checks.is_empty() {
-                    return Err(illegal(i, format!("{git_ref} has no check snapshot")));
+                } else if *verdict == LandVerdict::Allow || !counted_checks.is_empty() {
+                    return Err(illegal(
+                        i,
+                        format!("{git_ref} has unavailable check inputs"),
+                    ));
                 }
                 if *repo_of.entry(push).or_insert(repo) != repo {
                     return Err(illegal(
@@ -345,7 +354,7 @@ pub fn check_land_trace(trace: &[LandStep], required: &[&str]) -> Result<(), Tra
                     valid_until: *valid_until,
                     verdict: *verdict,
                     evidence,
-                    checks,
+                    checks: counted_checks,
                 };
                 if decided.insert((push, git_ref.as_str()), d).is_some() {
                     return Err(illegal(i, format!("{git_ref} decided twice in one push")));

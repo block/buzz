@@ -165,47 +165,55 @@ when you'd want it to.
 ## Git check evidence in land schema v3
 
 The Git land stream uses `LAND_SCHEMA_VERSION` independently of the tenant
-stream above. Version 3 adds the check evidence action and a required
-`check_snapshot` on `decide`.
+stream above. Version 3 adds check admissions and check inputs on `decide`.
 
 - `evidence_admitted { statement, repo_version }` records a committed check
   append. The version comes from the admission transaction's exclusive repo
-  fence. An event-id replay or refusal creates no append. Arm the admission
-  guard on the check append path so a committed append without an action
-  produces `impl_bug`. A captured scenario expecting an append also requires
-  `evidence_admitted` when it calls the checker.
+  fence. An event-id replay, a re-signed duplicate of a run's status, a
+  pending statement after a terminal, or a refusal creates no append.
+  Arm the admission guard on the check append path so a committed append
+  without an action produces `impl_bug`. A scenario expecting an append
+  also requires `evidence_admitted` when it calls the checker.
 - `statement` carries the audit sequence `seq`, producer label, check name,
   signed subject, run, and status. The subject carries community, repository,
   destination ref, head, base, context, and `merge_oid`. The latter is
   required on the wire and is null outside merge context. A run encodes as
-  `{"type":"signed","run":17}` or `{"type":"legacy"}`. Status is pending,
-  passed, or failed.
-- `decide.check_snapshot` carries the community, incoming head, observed base,
-  effective `requirements` (check name, trusted producer or explicit null,
-  and context), and raw `statements` from the decision transaction. The surrounding decision has the
-  repo, ref, proposed published tip, and `read_version`. Preserve the candidate
-  statements before filtering on run or status. A denial before evaluation
-  uses explicit null and empty `checks`. Evaluated decisions carry a snapshot
-  even when they have no required checks.
-- `decide.checks` identifies what the decision counted by audit sequence.
+  `{"type":"signed","run":17}` or `{"type":"legacy"}`. Signed runs range from
+  1 to 2^53−1. Status is pending, passed, or failed. Legacy rows are
+  available to snapshot reads and cannot be newly admitted.
+- `decide.checks` is required. Its `state` is `read` or `unavailable`.
+  The read variant carries the community, observed base, effective
+  `requirements`, and `statements` read under the decision fence. Each
+  requirement carries its check name, context, and required `producers`
+  array. The array may be empty. Preserve the pending and terminal rows of
+  each producer's current run. The surrounding decision has the repo, ref,
+  proposed published tip, and `read_version`. Unavailable is valid only
+  for a denial with empty credits. Evaluation with zero required checks
+  still records `read`.
+- `decide.counted_checks` identifies the results counted by audit sequence.
   `receipt.checks` identifies what the durable receipt stored. Read each from
   its own result. Copying either set from the other hides a receipt mismatch.
 
-For an effective requirement, replay binds the exact producer and context.
-A requirement without a trusted producer is unmet.
-A commit-bound check matches the head. Target binding also matches the ref
-and observed base. Merge binding matches those fields and the published tip.
-For the matching subject, the highest signed run takes precedence. If only
-legacy statements exist, the greatest audit sequence takes precedence.
-A pending statement cannot undo a terminal result. Repeated passes for one
-run continue to credit the first admitted pass. Replay compares the computed
-credits with the reported set on both allows and denials, and refuses an
-allow with any unmet requirement.
+A commit check binds the proposed tip. A target check also binds the
+destination ref and observed base. A merge check binds the destination
+ref, observed base, and proposed tip as the merge OID. The signed head
+is provenance in merge context. The highest signed run for each producer
+and bound subject takes precedence over older signed and legacy runs.
+For legacy history, the greatest audit sequence takes precedence.
 
-Check admissions and decisions may emit out of order. Replay compares
-`repo_version` with `read_version` for the same repo and community. A matching
-admission visible at that version must appear in the decision snapshot. An
-admission after that version cannot appear. When two actions describe the
-same audit identity, they must carry the same statement. Missing visible rows,
-future rows, and identity changes are state mismatches. Conflicting terminal
-statuses and wrong credits are illegal transitions.
+A check is met when at least one authorized producer's current run
+passed and every authorized producer whose run is present passed. A
+trusted producer with no recorded run does not block a pass. A policy
+pin narrows the authorized set before it reaches replay. A requirement
+with an empty set is unmet. Replay compares the computed credits with
+the recorded set and rejects an allow with any unmet requirement.
+
+Admission and decision actions may emit out of order. Replay compares
+`repo_version` with `read_version` for the same repo and community. A
+matching admission visible at that version must appear in the decision
+snapshot, unless the snapshot carries a higher run for that producer
+and bound subject. An admission after that version cannot appear.
+When two actions describe the same audit identity, they must carry the
+same statement. Missing current rows, future rows, and identity changes
+are state mismatches. Conflicting terminals, extra rows from idempotent
+submissions, and incorrect credits are illegal transitions.
