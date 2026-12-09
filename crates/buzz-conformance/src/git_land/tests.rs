@@ -24,6 +24,15 @@ fn decide(git_ref: &str, tip: &str, read_version: u64, verdict: LandVerdict) -> 
         valid_until: None,
         evidence: ids(&["a1"]),
         checks: ids(&["ci1"]),
+        signatures: SignatureDecision::Read {
+            introduced: BTreeSet::new(),
+            walk_complete: true,
+            requires_signed: false,
+            status: SignatureStatus::AllSigned,
+            signers: BTreeSet::new(),
+            approval_actors: BTreeMap::from([(id("a1"), ActorLabel("reviewer".into()))]),
+            owners: BTreeMap::from([(ActorLabel("reviewer".into()), RecordedOwner::Unowned)]),
+        },
     })
 }
 
@@ -44,6 +53,8 @@ fn receipt(git_ref: &str, verdict: LandVerdict) -> LandStep {
         verdict,
         evidence: ids(&["a1"]),
         checks: ids(&["ci1"]),
+        signers: BTreeSet::new(),
+        signatures_complete: true,
     })
 }
 
@@ -56,6 +67,39 @@ fn good() -> Vec<LandStep> {
         land(&[(MAIN, "t1")], 7, CasOutcome::Won),
         receipt(MAIN, LandVerdict::Allow),
     ]
+}
+
+// These cases exercise the original land transitions. Give each decision an
+// empty, complete verification record and translate failure indices back
+// to the steps the test authored.
+fn replay(trace: &[LandStep], required: &[&str]) -> Result<(), TransitionError> {
+    let mut seen = BTreeSet::new();
+    let mut projected = Vec::new();
+    let mut source_indices = Vec::new();
+    for (index, step) in trace.iter().enumerate() {
+        if let LandAction::Decide { push, git_ref, .. } = &step.action {
+            if seen.insert((push, git_ref)) {
+                projected.push(LandStep::new(LandAction::CommitsVerified {
+                    push: push.clone(),
+                    git_ref: git_ref.clone(),
+                    commits: BTreeMap::new(),
+                }));
+                source_indices.push(index);
+            }
+        }
+        projected.push(step.clone());
+        source_indices.push(index);
+    }
+    check_land_trace(&projected, required).map_err(|mut error| {
+        match &mut error {
+            TransitionError::IllegalTransition { step_index, .. }
+            | TransitionError::StateMismatch { step_index, .. } => {
+                *step_index = source_indices[*step_index];
+            }
+            _ => {}
+        }
+        error
+    })
 }
 
 fn illegal_at(r: Result<(), TransitionError>, at: usize) {
@@ -74,7 +118,7 @@ fn is_breach(r: Result<(), TransitionError>) {
 
 #[test]
 fn good_land_passes() {
-    check_land_trace(&good(), ALL).unwrap();
+    replay(&good(), ALL).unwrap();
 }
 
 #[test]
@@ -83,7 +127,7 @@ fn good_deny_with_receipt_passes() {
         decide(MAIN, "t1", 7, LandVerdict::Deny),
         receipt(MAIN, LandVerdict::Deny),
     ];
-    check_land_trace(&t, &["decide", "receipt"]).unwrap();
+    replay(&t, &["decide", "receipt"]).unwrap();
 }
 
 #[test]
@@ -94,14 +138,14 @@ fn good_lost_cas_is_not_a_land() {
         land(&[(MAIN, "t1")], 9, CasOutcome::Lost),
         receipt(MAIN, LandVerdict::Deny),
     ];
-    check_land_trace(&t, ALL).unwrap();
+    replay(&t, ALL).unwrap();
 }
 
 #[test]
 fn authority_change_between_decide_and_cas_is_a_state_mismatch() {
     let mut t = good();
     t[1] = land(&[(MAIN, "t1")], 8, CasOutcome::Won);
-    match check_land_trace(&t, ALL) {
+    match replay(&t, ALL) {
         Err(TransitionError::StateMismatch { step_index, detail }) => {
             assert_eq!(step_index, 1);
             assert!(
@@ -116,7 +160,7 @@ fn authority_change_between_decide_and_cas_is_a_state_mismatch() {
 #[test]
 fn land_without_decision_is_illegal() {
     let t = vec![land(&[(MAIN, "t1")], 7, CasOutcome::Won)];
-    illegal_at(check_land_trace(&t, ALL), 0);
+    illegal_at(replay(&t, ALL), 0);
 }
 
 #[test]
@@ -126,14 +170,14 @@ fn land_after_deny_is_illegal() {
         land(&[(MAIN, "t1")], 7, CasOutcome::Won),
         receipt(MAIN, LandVerdict::Deny),
     ];
-    illegal_at(check_land_trace(&t, ALL), 1);
+    illegal_at(replay(&t, ALL), 1);
 }
 
 #[test]
 fn landing_an_undecided_tip_is_illegal() {
     let mut t = good();
     t[1] = land(&[(MAIN, "t2")], 7, CasOutcome::Won);
-    illegal_at(check_land_trace(&t, ALL), 1);
+    illegal_at(replay(&t, ALL), 1);
 }
 
 #[test]
@@ -145,36 +189,36 @@ fn multi_ref_land_needs_every_ref_allowed() {
         receipt(MAIN, LandVerdict::Allow),
         receipt(TAG, LandVerdict::Deny),
     ];
-    illegal_at(check_land_trace(&t, ALL), 2);
+    illegal_at(replay(&t, ALL), 2);
 }
 
 #[test]
 fn empty_won_land_is_illegal() {
     let mut t = good();
     t[1] = land(&[], 7, CasOutcome::Won);
-    illegal_at(check_land_trace(&t, ALL), 1);
+    illegal_at(replay(&t, ALL), 1);
 }
 
 #[test]
 fn duplicate_decision_is_illegal() {
     let mut t = good();
     t.insert(1, decide(MAIN, "t1", 7, LandVerdict::Allow));
-    illegal_at(check_land_trace(&t, ALL), 1);
+    illegal_at(replay(&t, ALL), 1);
 }
 
 #[test]
 fn receipt_must_match_its_decision() {
     let mut t = good();
     t[2] = receipt(MAIN, LandVerdict::Deny);
-    illegal_at(check_land_trace(&t, ALL), 2);
+    illegal_at(replay(&t, ALL), 2);
 
     let mut t = good();
     t.push(receipt(MAIN, LandVerdict::Allow));
-    illegal_at(check_land_trace(&t, ALL), 3);
+    illegal_at(replay(&t, ALL), 3);
 
     let mut t = good();
     t[2] = receipt(TAG, LandVerdict::Allow);
-    illegal_at(check_land_trace(&t, ALL), 2);
+    illegal_at(replay(&t, ALL), 2);
 }
 
 /// receipt-omits-evidence, receipt-omits-checks: the record must carry
@@ -194,7 +238,7 @@ fn receipt_must_record_the_evidence_and_checks_counted() {
         } else {
             checks.clear();
         }
-        illegal_at(check_land_trace(&t, ALL), 2);
+        illegal_at(replay(&t, ALL), 2);
     }
 }
 
@@ -207,14 +251,14 @@ fn a_receipt_without_evidence_fields_does_not_parse() {
 #[test]
 fn deny_without_receipt_is_a_coverage_breach() {
     let t = vec![decide(MAIN, "t1", 7, LandVerdict::Deny)];
-    is_breach(check_land_trace(&t, &["decide"]));
+    is_breach(replay(&t, &["decide"]));
 }
 
 #[test]
 fn wrong_schema_version_is_illegal() {
     let mut t = good();
     t[0].schema_version = LAND_SCHEMA_VERSION + 1;
-    illegal_at(check_land_trace(&t, ALL), 0);
+    illegal_at(replay(&t, ALL), 0);
 }
 
 #[test]
@@ -223,8 +267,8 @@ fn missing_required_kind_and_empty_trace_are_breaches() {
         decide(MAIN, "t1", 7, LandVerdict::Deny),
         receipt(MAIN, LandVerdict::Deny),
     ];
-    is_breach(check_land_trace(&t, ALL));
-    is_breach(check_land_trace(&[], &[]));
+    is_breach(replay(&t, ALL));
+    is_breach(replay(&[], &[]));
 }
 
 #[test]
@@ -263,7 +307,7 @@ fn guard_records_impl_bug_when_the_seam_is_silent() {
             seam: "land".to_string()
         })]
     );
-    is_breach(check_land_trace(&trace, &[]));
+    is_breach(replay(&trace, &[]));
 }
 
 #[test]
@@ -277,7 +321,7 @@ fn guard_is_silent_when_the_seam_records() {
     }
     let trace = sink.0.lock().unwrap().clone();
     assert_eq!(trace, good());
-    check_land_trace(&trace, ALL).unwrap();
+    replay(&trace, ALL).unwrap();
 }
 
 #[test]

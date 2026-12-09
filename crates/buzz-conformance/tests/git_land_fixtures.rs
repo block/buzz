@@ -16,7 +16,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use buzz_conformance::git_land::{check_land_trace, CasOutcome, LandAction, LandStep, LandVerdict};
+use buzz_conformance::git_land::{
+    check_land_trace, CasOutcome, LandAction, LandStep, LandVerdict, RecordedOwner,
+    SignatureDecision, SignatureStatus,
+};
 use buzz_conformance::transitions::TransitionError;
 use buzz_conformance::{ActorLabel, OpaqueId};
 
@@ -56,6 +59,15 @@ fn decide(push: &str, read_version: u64, valid_until: u64, verdict: LandVerdict)
         valid_until: Some(valid_until),
         evidence: ids(&["approval-d"]),
         checks: ids(&["ci-pass-3"]),
+        signatures: SignatureDecision::Read {
+            introduced: BTreeSet::new(),
+            walk_complete: true,
+            requires_signed: false,
+            status: SignatureStatus::AllSigned,
+            signers: BTreeSet::new(),
+            approval_actors: BTreeMap::from([(id("approval-d"), ActorLabel("reviewer".into()))]),
+            owners: BTreeMap::from([(ActorLabel("reviewer".into()), RecordedOwner::Unowned)]),
+        },
     })
 }
 
@@ -76,6 +88,8 @@ fn receipt(push: &str, verdict: LandVerdict) -> LandStep {
         verdict,
         evidence: ids(&["approval-d"]),
         checks: ids(&["ci-pass-3"]),
+        signers: BTreeSet::new(),
+        signatures_complete: true,
     })
 }
 
@@ -163,6 +177,21 @@ fn to_jsonl(trace: &[LandStep]) -> String {
 /// The committed fixture, parsed, after checking it is byte for byte the
 /// trace built above.
 fn committed(name: &str, trace: &[LandStep]) -> Vec<LandStep> {
+    let mut projected = Vec::new();
+    for step in trace {
+        if let LandAction::Decide { push, git_ref, .. } = &step.action {
+            projected.push(LandStep::new(LandAction::CommitsVerified {
+                push: push.clone(),
+                git_ref: git_ref.clone(),
+                commits: BTreeMap::new(),
+            }));
+        }
+        projected.push(step.clone());
+    }
+    committed_exact(name, &projected)
+}
+
+fn committed_exact(name: &str, trace: &[LandStep]) -> Vec<LandStep> {
     let path = fixture_path(name);
     let expected = to_jsonl(trace);
     if std::env::var("BUZZ_CONFORMANCE_UPDATE").is_ok() {
@@ -215,7 +244,7 @@ fn a_pointer_moved_out_of_band_fails() {
     fails_with(
         "git_land_bad_pointer_out_of_band.jsonl",
         &pointer_out_of_band(),
-        Some(2),
+        Some(3),
         "pointer moved with no won land",
     );
 }
@@ -235,7 +264,7 @@ fn expiry_at_read_fails() {
     fails_with(
         "git_land_bad_expiry_at_read.jsonl",
         &expiry_at_read(),
-        Some(2),
+        Some(3),
         "lapsed at 5000",
     );
 }
@@ -245,7 +274,7 @@ fn unlocked_read_fails() {
     fails_with(
         "git_land_bad_unlocked_read.jsonl",
         &unlocked_read(),
-        Some(2),
+        Some(3),
         "authority version 7 but landed at 8",
     );
 }
@@ -267,3 +296,6 @@ fn a_decision_without_valid_until_does_not_parse() {
     v["action"].as_object_mut().unwrap().remove("swapped_at");
     assert!(serde_json::from_value::<LandStep>(v).is_err());
 }
+
+#[path = "git_land_fixtures/signatures.rs"]
+mod signatures;

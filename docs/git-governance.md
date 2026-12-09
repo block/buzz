@@ -352,14 +352,22 @@ patch chains or for ref-state notices.
 
 **Conformance replay checks traces that ran.** `buzz_conformance::git_land`
 replays the land's trace against an independent checker, only in runs with a
-tracer armed (tests; production uses `NoopLandTracer`). Three limits apply:
+tracer armed (tests use an observing tracer and production uses
+`NoopLandTracer`). It checks that each ref's gained commits have a
+verification outcome, no verified signer principal receives approval
+credit for that ref, and a ref that requires signed commits allows only
+with complete, verified signatures. It also checks signer labels and
+completeness in the receipt.
 
+- The checker trusts the reported Git walk, object verification and
+  recorded principal snapshot. It compares those inputs with what the
+  gate used, without opening Git objects, reading owner attestations or
+  looking up owners itself.
 - It compares the repository's `authority_version`. Community, membership
   and admission writes are fenced by other locks, which the trace doesn't
   record.
-- `Receipt` steps are rebuilt from the decision the land remembered
-  (`land.rs`, `Trace::receipts`), not decoded from the stored audit entry. A
-  receipt stored with the wrong content would still pass.
+- The signer receipt projection reads the serialized detail passed to the
+  audit write. Replay does not read the committed audit row.
 - The relay emits no `PointerObserved`. Only fixtures do, so replay never
   checks that the stored pointer moved only by a won land.
 
@@ -372,6 +380,10 @@ documented as unsupported:
   their committers are not excluded from review
   ([Receipts](#receipts)). Reviewer checks walk the commits gained by each
   updated ref. If these walks exceed the shared limit of 10,000 entries,
-  all prior pushers are excluded from review.
+  all prior pushers are excluded from review. Incomplete walks or unreadable
+  commit objects also withhold independent approval credit and deny when
+  signed commits are required. A newly created ref brings its whole
+  reachable history into scope, so unsigned legacy history can prevent
+  creation when the rule applies.
 - Code-owner and reviewer-group requirements have no input yet. The adapter
   maps them to `Unknown`, which denies.

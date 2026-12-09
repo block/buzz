@@ -161,3 +161,50 @@ normalized away the violation. The checker assumes you *did not*.
 Each failure mode has a unit test in
 `crates/buzz-conformance/src/checker.rs::tests` proving the gate bites
 when you'd want it to.
+
+
+## Git land seam
+
+Land steps use their own `schema_version` (**4**,
+`LAND_SCHEMA_VERSION` in `src/git_land.rs`). The signature facts cover
+each ref's gained commits (`new ^old`), including all reachable commits
+when a ref is created. The relay's per-push walk budget is 10,000 entries
+across the updated refs.
+
+- `commits_verified { push, git_ref, commits }` carries one object
+  outcome for each observed commit. Each value is tagged by `type` and
+  is `verified { signer }`, `unverified` (readable, with an absent or
+  invalid NIP-GS signature), or `unreadable`. Record even an empty map
+  for a read decision.
+- `decide.signatures` is tagged by `state`. `unavailable` is reserved
+  for denials that credit no approvals or checks and have no preceding
+  verification action for the ref. `read` carries these required fields.
+
+  | Field | Source |
+  |-------|--------|
+  | `introduced`, `walk_complete` | Observed IDs and completion from the per-ref walk, independently of verification. An incomplete walk may report zero IDs. |
+  | `requires_signed` | Whether the applicable policy snapshot requires signed commits for this ref. |
+  | `status`, `signers` | Actual gate signature status (`all_signed`, `unsigned` or `incomplete`) and signer exclusions. |
+  | `approval_actors` | Candidate approval IDs and their actor labels before the signer exclusion. |
+  | `owners` | Recorded immediate owner edges from the land snapshot, including an entry for each candidate approver and each key visited from a verified signer. Values use the `state` tag: `owned { owner }` or `unowned`. |
+
+  Match every verification record to its decision by push and ref. Use
+  the same stable labels for commit IDs, approval IDs, and keys on every
+  action that references them. Emit no commit bytes, signature armor,
+  owner attestation, conditions or credentials. A default-branch change
+  traces an empty, complete read for the metadata pseudo-ref `HEAD`.
+- `receipt.signers` carries verified signer labels before principal
+  resolution. `receipt.signatures_complete` records completeness. Project
+  both from the serialized audit detail. For an evaluated ref, absent
+  receipt fields represent an empty signer list and complete coverage.
+  For an unavailable decision the trace fields are empty and false.
+
+Replay compares the walk IDs with the verification keys. Coverage is
+complete when the walk finished and every observed object was readable.
+A complete, empty walk satisfies the signed-commits requirement. With
+incomplete coverage an approval cannot count and a ref that requires
+signed commits cannot allow. Replay computes the expected signature
+status from the walk and object facts. It follows recorded owner edges
+from each verified signer, including the signer itself and every owner
+visited, before comparing gate exclusions and judging counted approvals. Replay also checks the receipt against the raw
+verified signer labels and the computed completeness.
