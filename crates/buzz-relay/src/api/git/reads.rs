@@ -59,7 +59,7 @@ pub(crate) async fn decide(
     #[cfg(test)]
     crate::nip_fi_test_hooks::after_git_read_picked(community).await;
     if let Some(snapshot) = db
-        .git_ungoverned_read_snapshot(community, repo, reader)
+        .git_ungoverned_read_snapshot(community, repo, reader, open)
         .await?
     {
         if manifest.is_some()
@@ -69,7 +69,7 @@ pub(crate) async fn decide(
             return Ok(Decision::Moved);
         }
         let facts = snapshot.facts;
-        let allowed = facts.git_admitted(open && !snapshot.members_only)
+        let allowed = snapshot.admitted
             && super::authority::credit(
                 facts.key.channel_role.as_deref(),
                 facts
@@ -140,7 +140,7 @@ pub(crate) async fn decide_in(
     // community's setting under its fence, so a close is serialized with it.
     let open = open && !git_land::members_only(tx).await?;
     let facts = git_land::key_facts(tx, channel, reader).await?;
-    let credited = super::authority::credited(tx, &facts, repo, reader, open).await?;
+    let credited = super::authority::credited(tx, &facts, repo, reader, open, true).await?;
     Ok(match credited {
         Ok(_) => Decision::Shown,
         Err(_) => Decision::Refused,

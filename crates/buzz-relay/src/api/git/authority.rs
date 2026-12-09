@@ -58,7 +58,7 @@ pub(crate) async fn credited_role(
         .begin_event_write_transaction(buzz_db::WriteScope::Community(community))
         .await?;
     let facts = buzz_db::git_land::key_facts_for_read(&mut tx, channel, key).await?;
-    let role = credited(&mut tx, &facts, repo, key, open).await?;
+    let role = credited(&mut tx, &facts, repo, key, open, false).await?;
     tx.rollback().await?;
     Ok(role)
 }
@@ -72,8 +72,9 @@ pub(crate) async fn credited(
     repo: &RepoCoordinate,
     key: &[u8],
     open: bool,
+    lock_membership: bool,
 ) -> buzz_db::Result<Result<MemberRole, &'static str>> {
-    if !facts.git_admitted(open) {
+    if !facts.read_admitted(tx, key, open, lock_membership).await? {
         return Ok(Err(NOT_A_MEMBER));
     }
     let level = match &facts.owner {
@@ -266,6 +267,94 @@ pub(crate) mod test_grants {
 mod postgres_tests {
     use super::*;
     use nostr::Keys;
+
+    #[tokio::test]
+    #[ignore = "requires PostgreSQL"]
+    async fn git_reads_require_admission_of_nested_owners() {
+        use crate::api::git::reads::{self, Decision, Door};
+        use crate::handlers::group_state_postgres_tests::{community, create_channel, state};
+
+        let state = state().await;
+        let tenant = community(&state, "git-read-controller").await;
+        let [reader, owner, controller] = [Keys::generate(), Keys::generate(), Keys::generate()];
+        let cid = tenant.community();
+        let channel = create_channel(&state, &tenant, &reader, &[]).await;
+        for (agent, issuer) in [(&reader, &owner), (&owner, &controller)] {
+            sqlx::query("INSERT INTO users (community_id,pubkey,agent_owner_pubkey) VALUES ($1,$2,$3) ON CONFLICT (community_id,pubkey) DO UPDATE SET agent_owner_pubkey=EXCLUDED.agent_owner_pubkey")
+                .bind(cid.as_uuid())
+                .bind(agent.public_key().as_bytes())
+                .bind(issuer.public_key().as_bytes())
+                .execute(state.db.pool())
+                .await
+                .unwrap();
+        }
+        let repo = RepoCoordinate {
+            owner: reader.public_key().to_hex(),
+            name: "nested-reader".into(),
+        };
+        state
+            .db
+            .reserve_repo_name(buzz_db::Scope::Home(cid), &repo.name, &repo.owner)
+            .await
+            .unwrap();
+        assert_eq!(
+            state
+                .db
+                .git_repo_channel(cid, &repo, Some(channel))
+                .await
+                .unwrap(),
+            Some(channel),
+        );
+
+        let key = reader.public_key();
+        for banned in [false, true] {
+            if banned {
+                sqlx::query(
+                    "INSERT INTO community_bans (community_id,pubkey,banned,actor_pubkey)
+                     VALUES ($1,$2,true,$3)",
+                )
+                .bind(cid.as_uuid())
+                .bind(controller.public_key().as_bytes())
+                .bind(owner.public_key().as_bytes())
+                .execute(state.db.pool())
+                .await
+                .unwrap();
+            }
+            let preflight = credited_role(&state.db, cid, channel, &repo, key.as_bytes(), true)
+                .await
+                .unwrap();
+            let snapshot = reads::decide(
+                &state.db,
+                cid,
+                &repo,
+                key.as_bytes(),
+                true,
+                Door::Fetch,
+                None,
+            )
+            .await
+            .unwrap();
+            let mut tx = state
+                .db
+                .begin_event_write_transaction(buzz_db::WriteScope::Community(cid))
+                .await
+                .unwrap();
+            let locked = reads::decide_in(&mut tx, &repo, key.as_bytes(), true, None)
+                .await
+                .unwrap();
+            tx.rollback().await.unwrap();
+            let expected = if banned {
+                Decision::Refused
+            } else {
+                Decision::Shown
+            };
+            assert_eq!(
+                (preflight.is_ok(), snapshot, locked),
+                (!banned, expected, expected),
+                "controller banned={banned}"
+            );
+        }
+    }
 
     #[tokio::test]
     #[ignore = "requires PostgreSQL"]

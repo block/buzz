@@ -83,6 +83,41 @@ impl KeyFacts {
                 .is_none_or(|(_, owner)| owner.admitted(open))
     }
 
+    /// Check Git read admission for the reader and its complete recorded owner chain.
+    /// The caller chooses whether the read holds roster locks until its transaction ends.
+    pub async fn read_admitted(
+        &self,
+        tx: &mut CommunityTx,
+        reader: &[u8],
+        open: bool,
+        lock_membership: bool,
+    ) -> Result<bool> {
+        let community = tx.community();
+        self.read_admitted_on(tx.conn(), community, reader, open, lock_membership)
+            .await
+    }
+
+    async fn read_admitted_on(
+        &self,
+        conn: &mut sqlx::PgConnection,
+        community: CommunityId,
+        reader: &[u8],
+        open: bool,
+        lock_membership: bool,
+    ) -> Result<bool> {
+        if !self.git_admitted(open) {
+            return Ok(false);
+        }
+        if self.owner.is_none() {
+            return Ok(true);
+        }
+        Ok(
+            controlling_person_on(conn, community, Uuid::nil(), reader, open, lock_membership)
+                .await?
+                .is_ok(),
+        )
+    }
+
     /// Admitted to the community: on its own, or, for an unbanned agent,
     /// through its recorded owner's admission, as the relay admits an agent
     /// its owner vouches for. Repository authority is evaluated separately:
@@ -600,6 +635,17 @@ pub async fn controlling_person(
     open: bool,
 ) -> Result<std::result::Result<Vec<u8>, &'static str>> {
     let community = tx.community();
+    controlling_person_on(tx.conn(), community, channel, actor, open, true).await
+}
+
+async fn controlling_person_on(
+    conn: &mut sqlx::PgConnection,
+    community: CommunityId,
+    channel: Uuid,
+    actor: &[u8],
+    open: bool,
+    lock_membership: bool,
+) -> Result<std::result::Result<Vec<u8>, &'static str>> {
     let path: Vec<(Vec<u8>, Option<Vec<u8>>, i32)> = sqlx::query_as(
         "WITH RECURSIVE path(key, depth) AS (
             SELECT $2::bytea, 0
@@ -614,11 +660,11 @@ pub async fn controlling_person(
     .bind(community.as_uuid())
     .bind(actor)
     .bind(MAX_OWNER_DEPTH)
-    .fetch_all(tx.conn())
+    .fetch_all(&mut *conn)
     .await?;
     for (key, next, depth) in path {
         if depth >= 2
-            && !facts(tx.conn(), community, channel, &key, true)
+            && !facts(conn, community, channel, &key, lock_membership)
                 .await?
                 .admitted(open)
         {
@@ -668,8 +714,8 @@ pub async fn introducers(
 pub struct ReadSnapshot {
     /// The committed manifest digest, if the repository has landed.
     pub manifest: Option<String>,
-    /// Whether the community is members-only.
-    pub members_only: bool,
+    /// Whether the reader and its recorded owner chain are admitted.
+    pub admitted: bool,
     /// The reader and its recorded owner's admission and channel roles.
     pub facts: KeyFacts,
     /// The highest live grant the owner issued to the reader, if any.
@@ -689,6 +735,7 @@ impl Db {
         community: CommunityId,
         repo: &RepoCoordinate,
         reader: &[u8],
+        open: bool,
     ) -> Result<Option<ReadSnapshot>> {
         let conn = crate::observability::acquire_writer(
             &self.pool,
@@ -722,6 +769,9 @@ impl Db {
             return Ok(None);
         };
         let facts = load_key_facts(&mut tx, community, channel, reader, false).await?;
+        let admitted = facts
+            .read_admitted_on(&mut tx, community, reader, open && !members_only, false)
+            .await?;
         let grant = match &facts.owner {
             Some((owner, _)) => crate::git_grants::highest(
                 // A floor makes the repository governed, so no lifetime cap
@@ -733,7 +783,7 @@ impl Db {
         tx.commit().await?;
         Ok(Some(ReadSnapshot {
             manifest,
-            members_only,
+            admitted,
             facts,
             grant,
         }))

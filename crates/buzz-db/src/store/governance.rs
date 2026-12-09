@@ -579,17 +579,24 @@ impl Db {
         };
         // A bind moves the pin, the one binding every Git path reads, in the
         // transaction that records it, under the repository's exclusive fence.
-        if let (DocumentId::Bind(repo), Body::Bind { channel }) =
-            (&command.document, &command.body.body)
+        let channel = if let (
+            DocumentId::Bind(repo),
+            Body::Bind {
+                channel: destination,
+            },
+        ) = (&command.document, &command.body.body)
         {
             // Authorization holds the destination row for the transaction.
-            if crate::git_land::channel_closed(tx, *channel).await? {
+            if crate::git_land::channel_closed(tx, *destination).await? {
                 return Err(DbError::AccessDenied(
                     "restricted: cannot bind repository to a closed channel".into(),
                 ));
             }
-            crate::git_land::rebind(tx, repo, *channel).await?;
-        }
+            crate::git_land::rebind(tx, repo, *destination).await?;
+            Some(*destination)
+        } else {
+            channel
+        };
         let previous_time = old.as_ref().map(|e| e.created_at.as_secs()).unwrap_or(0);
         let next = now.max(
             previous_time

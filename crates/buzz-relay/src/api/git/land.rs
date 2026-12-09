@@ -138,7 +138,8 @@ pub(super) enum Verdict {
 }
 
 /// Land `change` if `decide` allows it under the authority read in the land.
-/// Every verdict commits a receipt; an error commits nothing.
+/// Every committed verdict has a receipt. A lost COMMIT acknowledgement
+/// leaves the outcome uncertain.
 /// `decide` must only read: it runs once per route until one permits the
 /// change, so the receipt names the weakest authority that sufficed.
 pub(super) async fn land(
@@ -284,7 +285,9 @@ pub(super) async fn land(
             error!(repo = %change.repo, error = %e, "git land: receipt failed; nothing landed");
             internal()
         })?;
-    tx.commit().await.map_err(outcome_unknown)?;
+    tx.commit()
+        .await
+        .map_err(|e| outcome_unknown(e, &verdict))?;
     trace.receipts();
     if let (Some(notice), Some(stored)) = (&change.notice, stored) {
         crate::handlers::event::deliver_relay_event(state, notice.tenant, &stored).await;
@@ -853,14 +856,16 @@ fn unavailable(e: buzz_db::DbError) -> Response {
 
 /// A COMMIT that returned an error may still have committed: its
 /// acknowledgement can be lost after the database made it durable. The
-/// client is told the outcome is unknown, never that nothing landed.
-fn outcome_unknown(e: buzz_db::DbError) -> Response {
-    error!(error = %e, "git land: COMMIT failed; the change may have landed");
-    (
-        StatusCode::SERVICE_UNAVAILABLE,
-        "outcome unknown: the change may have landed; fetch to check",
-    )
-        .into_response()
+/// client gets the uncertainty appropriate to the transaction's verdict.
+fn outcome_unknown(e: buzz_db::DbError, verdict: &Verdict) -> Response {
+    let detail = match verdict {
+        Verdict::Landed => "outcome unknown: the change may have landed; fetch to check",
+        Verdict::Refused(_) | Verdict::Superseded | Verdict::Expired => {
+            "the change did not land; its receipt may have been recorded"
+        }
+    };
+    error!(error = %e, ?verdict, "git land: COMMIT failed");
+    (StatusCode::SERVICE_UNAVAILABLE, detail).into_response()
 }
 
 fn internal() -> Response {
@@ -1025,19 +1030,52 @@ mod tests {
             .find("#[cfg(test)]\nmod tests")
             .expect("tests module")];
         let start = code.find("pub(super) async fn land(").expect("fn land");
-        let land = &code[start..start + code[start..].find("\n}\n").expect("end of fn land")];
+        let land: String = code
+            [start..start + code[start..].find("\n}\n").expect("end of fn land")]
+            .split_whitespace()
+            .collect();
         let commits: Vec<_> = land.match_indices(".commit().await").collect();
         assert_eq!(commits.len(), 1, "the land has one COMMIT");
-        let rest = &land[commits[0].0..];
         assert!(
-            rest.starts_with(".commit().await.map_err(outcome_unknown)?;"),
-            "the COMMIT's error is the unknown outcome"
+            land[commits[0].0..]
+                .starts_with(".commit().await.map_err(|e|outcome_unknown(e,&verdict))?;"),
+            "the COMMIT's error must reflect the decided verdict"
         );
         assert_eq!(
-            code.matches("outcome_unknown)").count(),
-            1,
+            code.matches("outcome_unknown(").count(),
+            2,
             "nothing before the COMMIT claims an unknown outcome"
         );
+    }
+
+    #[tokio::test]
+    async fn commit_error_distinguishes_a_change_from_its_receipt() {
+        for (verdict, expected) in [
+            (
+                Verdict::Landed,
+                "outcome unknown: the change may have landed; fetch to check",
+            ),
+            (
+                Verdict::Refused(Vec::new()),
+                "the change did not land; its receipt may have been recorded",
+            ),
+            (
+                Verdict::Superseded,
+                "the change did not land; its receipt may have been recorded",
+            ),
+            (
+                Verdict::Expired,
+                "the change did not land; its receipt may have been recorded",
+            ),
+        ] {
+            let response =
+                outcome_unknown(buzz_db::DbError::InvalidData("commit".into()), &verdict);
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            let body = axum::body::to_bytes(response.into_body(), 1024)
+                .await
+                .unwrap();
+            assert_eq!(body.as_ref(), expected.as_bytes(), "{verdict:?}");
+        }
     }
 
     /// A Git that never answers ends at the deadline, as a no: the update is

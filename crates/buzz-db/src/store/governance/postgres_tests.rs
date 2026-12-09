@@ -416,6 +416,25 @@ async fn bind_refuses_an_archived_destination_and_allows_leaving_one() {
 
 #[tokio::test]
 #[ignore = "requires Postgres"]
+async fn bind_state_names_the_destination_channel() {
+    let f = Fixture::new().await;
+    f.role(f.channel, &f.agent, Some("admin")).await;
+    f.role(f.next, &f.agent, Some("admin")).await;
+
+    let prepared = f.prepare(true).await.expect("bind command");
+    assert_eq!(
+        prepared
+            .state
+            .tags
+            .iter()
+            .find(|tag| tag.as_slice().first().is_some_and(|name| name == "h"))
+            .map(|tag| tag.as_slice()),
+        Some(Tag::parse(["h", &f.next.to_string()]).unwrap().as_slice()),
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
 async fn rebind_requires_direct_destination_admin_and_allows_delegated_source_admin() {
     let f = Fixture::new().await;
     f.role(f.channel, &f.agent, Some("admin")).await;
