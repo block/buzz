@@ -7799,10 +7799,10 @@ mod external_infra {
         );
     }
 
-    /// An advance that loses its CAS refuses the write with a retryable 503
-    /// and writes nothing: the cache stays where the racing writer left it,
-    /// within the bound, and the retry lands. Mutation: build on the stale
-    /// ETag when the advance fails -> the load answers Ok.
+    /// An advance that loses its CAS refuses the write with a retryable 503;
+    /// the lost CAS writes nothing: the cache stays where the racing writer
+    /// left it, within the bound, and the retry lands. Mutation: build on the
+    /// stale ETag when the advance fails -> the load answers Ok.
     #[tokio::test]
     #[ignore = "requires isolated Postgres, Redis and MinIO"]
     async fn a_lost_cache_advance_refuses_the_write_and_the_retry_lands() {
