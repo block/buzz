@@ -1,5 +1,5 @@
 //! Group ownership of agent keys (NIP-OA): binding rows and the relay-signed
-//! kind:39010 record of each one.
+//! kind:39011 record of each one.
 //!
 //! A binding and a personal owner exclude each other. Both are written under
 //! the community's admission lock, and each writer refuses when the other
@@ -146,7 +146,7 @@ pub enum BindOutcome {
     Bound {
         /// The binding row.
         binding: AgentGroupBinding,
-        /// The live kind:39010 record of it.
+        /// The live kind:39011 record of it.
         receipt: Box<StoredEvent>,
         /// False when an earlier request already made this binding.
         created: bool,
@@ -160,7 +160,7 @@ pub enum BindOutcome {
 pub struct BindingChange {
     /// The binding after the change.
     pub binding: AgentGroupBinding,
-    /// The kind:39010 record written for it.
+    /// The kind:39011 record written for it.
     pub receipt: StoredEvent,
 }
 
@@ -431,7 +431,7 @@ pub(crate) async fn is_bound(
 }
 
 /// Apply `change` to every binding of `group_channel_id`, and write each
-/// changed one's new kind:39010 in the caller's transaction. A channel that is
+/// changed one's new kind:39011 in the caller's transaction. A channel that is
 /// not a group has no bindings, so nothing changes.
 ///
 /// Channel archive, restore and delete call it after locking the channel row,
@@ -497,7 +497,7 @@ async fn live_receipt(
     }
 }
 
-/// Sign and store the binding's kind:39010, replacing the live one.
+/// Sign and store the binding's kind:39011, replacing the live one.
 /// `created_at` is at least one second past every earlier record for the key,
 /// so each state change replaces the last even within one second.
 async fn write_receipt(
@@ -525,7 +525,7 @@ async fn write_receipt(
         .tags(receipt_tags(binding, &agent_hex, relay_keys)?)
         .custom_created_at(Timestamp::from(created_at))
         .sign_with_keys(relay_keys)
-        .map_err(|e| DbError::InvalidData(format!("failed to sign kind:39010: {e}")))?;
+        .map_err(|e| DbError::InvalidData(format!("failed to sign kind:39011: {e}")))?;
     let written = crate::replaceable::replace_parameterized_event_in_transaction_impl(
         tx,
         &event,
@@ -536,7 +536,7 @@ async fn write_receipt(
     .await?;
     if written.status != ParameterizedReplaceStatus::Inserted {
         return Err(DbError::InvalidData(format!(
-            "kind:39010 for {agent_hex} was not stored: {:?}",
+            "kind:39011 for {agent_hex} was not stored: {:?}",
             written.status
         )));
     }
@@ -568,14 +568,14 @@ fn receipt_tags(
     .into_iter()
     .map(|parts| {
         Tag::parse(parts)
-            .map_err(|e| DbError::InvalidData(format!("failed to build kind:39010 tag: {e}")))
+            .map_err(|e| DbError::InvalidData(format!("failed to build kind:39011 tag: {e}")))
     })
     .collect()
 }
 
 impl crate::Db {
     /// Bind an agent key to a group under the admission lock and return the
-    /// binding with its relay-signed kind:39010.
+    /// binding with its relay-signed kind:39011.
     ///
     /// Scope: [`crate::Scope::Home`].
     #[buzz_datastore_tracing::datastore_span(name = "bind_agent_to_group", system = "postgresql")]

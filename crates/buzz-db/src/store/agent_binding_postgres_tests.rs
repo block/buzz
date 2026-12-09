@@ -134,10 +134,10 @@ impl Fixture {
         .binding_changes
     }
 
-    /// The live kind:39010 for `agent`; asserts there is exactly one.
+    /// The live kind:39011 for `agent`; asserts there is exactly one.
     async fn receipt(&self, agent: &[u8]) -> nostr::Event {
         let rows: Vec<(Vec<u8>,)> = sqlx::query_as(
-            "SELECT id FROM events WHERE community_id = $1 AND kind = 39010 \
+            "SELECT id FROM events WHERE community_id = $1 AND kind = 39011 \
              AND d_tag = $2 AND deleted_at IS NULL",
         )
         .bind(self.community.as_uuid())
@@ -145,7 +145,7 @@ impl Fixture {
         .fetch_all(&self.pool)
         .await
         .expect("read receipts");
-        assert_eq!(rows.len(), 1, "one live kind:39010 per agent");
+        assert_eq!(rows.len(), 1, "one live kind:39011 per agent");
         let stored = crate::event::get_event_by_id(&self.pool, self.community, &rows[0].0)
             .await
             .expect("read receipt")
@@ -209,7 +209,7 @@ fn refused(outcome: BindOutcome) -> BindRefusal {
     }
 }
 
-/// Asserts `receipt` is the relay-signed kind:39010 of `binding`, protected
+/// Asserts `receipt` is the relay-signed kind:39011 of `binding`, protected
 /// from republication by `-`.
 fn assert_receipt_of(f: &Fixture, receipt: &nostr::Event, binding: &AgentGroupBinding) {
     let agent_hex = hex::encode(&binding.agent_pubkey);
@@ -884,7 +884,7 @@ async fn a_personal_claim_first_refuses_a_later_bind() {
 }
 
 /// Archive suspends a group's active bindings, restore reactivates them and
-/// delete suspends them again, each with a new kind:39010 that replaces the
+/// delete suspends them again, each with a new kind:39011 that replaces the
 /// last. Another group's binding is untouched.
 /// Mutation: drop a `change_group_bindings` call, or the `rev` bump → RED.
 #[tokio::test]

@@ -542,7 +542,7 @@ pub const KIND_MEMBERSHIP_PUBLIC: u32 = 39009;
 
 /// NIP-OA group ownership: the relay's signed record of an agent key's group
 /// binding (relay-signed, parameterized replaceable, d=agent pubkey).
-pub const KIND_AGENT_OWNERSHIP: u32 = 39010;
+pub const KIND_AGENT_OWNERSHIP: u32 = 39011;
 
 /// Workflow definition (parameterized replaceable, d=workflow_uuid).
 pub const KIND_WORKFLOW_DEF: u32 = 30620;
@@ -1055,7 +1055,7 @@ const _: () = assert!(is_parameterized_replaceable(KIND_CHANNEL_PINS)); // 30623
 const _: () = assert!(is_parameterized_replaceable(KIND_PROJECT)); // 30621 ∈ 30000–39999
 const _: () = assert!(is_parameterized_replaceable(KIND_THREAD_SUMMARY)); // 39005 ∈ 30000–39999
 const _: () = assert!(is_parameterized_replaceable(KIND_WINDOW_BOUNDS)); // 39006 ∈ 30000–39999
-const _: () = assert!(is_parameterized_replaceable(KIND_AGENT_OWNERSHIP)); // 39010 ∈ 30000–39999
+const _: () = assert!(is_parameterized_replaceable(KIND_AGENT_OWNERSHIP)); // 39011 ∈ 30000–39999
 const _: () = assert!(is_ephemeral(KIND_AGENT_BINDING_REQUEST)); // 24246 ∈ 20000–29999
 
 // Compile-time: NIP-34 parameterized replaceable kinds are in the correct range.
@@ -1158,7 +1158,7 @@ mod tests {
 
     #[test]
     fn agent_ownership_is_relay_only() {
-        assert_eq!(KIND_AGENT_OWNERSHIP, 39010);
+        assert_eq!(KIND_AGENT_OWNERSHIP, 39011);
         assert!(is_relay_only_kind(KIND_AGENT_OWNERSHIP));
         assert!(!is_relay_only_kind(KIND_AGENT_BINDING_REQUEST));
     }

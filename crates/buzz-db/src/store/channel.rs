@@ -2403,7 +2403,7 @@ impl Db {
 
     /// Stores `write`'s kind:9002 event for `channel_id`, applies its edit,
     /// and stores the relay-signed system messages that announce it, all in
-    /// one transaction. `relay_keys` sign the kind:39010 of any agent binding
+    /// one transaction. `relay_keys` sign the kind:39011 of any agent binding
     /// an archive or restore moves. If any write fails, nothing is stored, so a client can
     /// resend the same event. A resend of a stored event changes nothing and
     /// returns `inserted: false`.

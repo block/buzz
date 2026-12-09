@@ -1,5 +1,5 @@
 //! Postgres-backed tests for `POST /agent-bindings` through the real router,
-//! and for the kind:39010 receipt it writes.
+//! and for the kind:39011 receipt it writes.
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
@@ -195,7 +195,7 @@ async fn a_bind_needs_the_agents_proof_and_a_members_recent_request() {
 /// A group member binds a fresh key over HTTP: 201 with the relay-signed
 /// receipt, then 200 with the same receipt on a retry. A reused proof is
 /// refused. Community members read the receipt by `#d` and by `#a`, and
-/// nobody else may publish a kind:39010.
+/// nobody else may publish a kind:39011.
 /// Mutation: drop the replay check from `authenticate` → RED.
 #[tokio::test]
 #[ignore = "requires Postgres"]
@@ -217,7 +217,7 @@ async fn a_member_binds_a_fresh_key_over_http() {
         (
             &json!("active"),
             &json!("pending-1"),
-            &json!(39010),
+            &json!(39011),
             &json!(state.relay_keypair.public_key().to_hex()),
         )
     );
@@ -231,8 +231,8 @@ async fn a_member_binds_a_fresh_key_over_http() {
 
     let receipt = created["event"]["id"].as_str().expect("receipt id");
     for filter in [
-        json!({"kinds": [39010], "#d": [agent.public_key().to_hex()]}),
-        json!({"kinds": [39010], "#a": [bindings.address()]}),
+        json!({"kinds": [39011], "#d": [agent.public_key().to_hex()]}),
+        json!({"kinds": [39011], "#a": [bindings.address()]}),
     ] {
         assert_eq!(
             req_event_ids(state, tenant, &member, filter.clone()).await,
@@ -241,14 +241,14 @@ async fn a_member_binds_a_fresh_key_over_http() {
         );
     }
 
-    let forged = EventBuilder::new(Kind::Custom(39010), "")
+    let forged = EventBuilder::new(Kind::Custom(39011), "")
         .tags([Tag::parse(["d", &agent.public_key().to_hex()]).expect("d")])
         .sign_with_keys(&agent)
         .expect("sign forged");
     let accepted = ingest_event(state, tenant, forged, http_auth(&agent))
         .await
         .is_ok_and(|result| result.accepted);
-    assert!(!accepted, "a client published a kind:39010");
+    assert!(!accepted, "a client published a kind:39011");
 }
 
 /// A kind:24246 is taken only as the `/agent-bindings` body: publishing it
