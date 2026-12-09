@@ -725,19 +725,32 @@ pub(crate) async fn restriction_state_on(
     })
 }
 
+/// One key's direct relay membership, effective restriction, and stored agent
+/// owner, read from one statement by [`membership_and_restrictions_in_transaction`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyAuthority {
+    /// Whether this key has a direct row in `relay_members`.
+    pub relay_member: bool,
+    /// Effective community ban and timeout state (including an agent's owner).
+    pub restriction: RestrictionState,
+    /// The key's stored `users.agent_owner_pubkey`, if bound as an agent.
+    pub agent_owner: Option<Vec<u8>>,
+}
+
 /// Whether the community admits only roster members, then each key's direct
-/// relay membership and effective restriction in `keys` order, all from one
-/// statement and therefore one snapshot. A permission raise must not combine
-/// one key's membership with another moment's restriction or policy. The
-/// policy is the community's own (an inactive community fails closed, a
-/// missing row stays open, as in [`crate::Db::community_requires_relay_membership`]);
-/// the caller adds any deployment floor. An agent is also restricted by its
-/// owner's row (`users.agent_owner_pubkey`).
+/// relay membership, effective restriction, and stored agent owner in `keys`
+/// order, all from one statement and therefore one snapshot. A permission
+/// raise must not combine one key's membership, owner binding, or policy with
+/// another moment's restriction. The policy is the community's own (an
+/// inactive community fails closed, a missing row stays open, as in
+/// [`crate::Db::community_requires_relay_membership`]); the caller adds any
+/// deployment floor. An agent is also restricted by its owner's row
+/// (`users.agent_owner_pubkey`).
 pub(crate) async fn membership_and_restrictions_on(
     connection: &mut sqlx::PgConnection,
     community: CommunityId,
     keys: &[&[u8]],
-) -> Result<(bool, Vec<(bool, RestrictionState)>)> {
+) -> Result<(bool, Vec<KeyAuthority>)> {
     let rows = sqlx::query(
         r#"
         SELECT
@@ -746,8 +759,11 @@ pub(crate) async fn membership_and_restrictions_on(
                       FROM communities WHERE id = $1), false) AS members_only,
             EXISTS (SELECT 1 FROM relay_members m
                     WHERE m.community_id = $1 AND m.pubkey = encode(k.key, 'hex')) AS member,
+            u.agent_owner_pubkey AS agent_owner,
             r.banned, r.own_banned, r.muted_until
         FROM unnest($2::bytea[]) WITH ORDINALITY AS k(key, ord)
+        LEFT JOIN users u
+          ON u.community_id = $1 AND u.pubkey = k.key
         CROSS JOIN LATERAL (
             SELECT
                 COALESCE(bool_or(banned AND (ban_expires_at IS NULL OR ban_expires_at > now())), false)
@@ -758,12 +774,8 @@ pub(crate) async fn membership_and_restrictions_on(
                 max(CASE WHEN muted_until > now() THEN muted_until END) AS muted_until
             FROM community_bans
             WHERE community_id = $1
-              AND pubkey IN (
-                  SELECT k.key
-                  UNION ALL
-                  SELECT agent_owner_pubkey FROM users
-                  WHERE community_id = $1 AND pubkey = k.key AND agent_owner_pubkey IS NOT NULL
-              )
+              AND (pubkey = k.key
+                   OR (u.agent_owner_pubkey IS NOT NULL AND pubkey = u.agent_owner_pubkey))
         ) r
         ORDER BY k.ord
         "#,
@@ -780,14 +792,15 @@ pub(crate) async fn membership_and_restrictions_on(
     let reads = rows
         .iter()
         .map(|row| {
-            Ok((
-                row.try_get("member")?,
-                RestrictionState {
+            Ok(KeyAuthority {
+                relay_member: row.try_get("member")?,
+                restriction: RestrictionState {
                     banned: row.try_get("banned")?,
                     own_banned: row.try_get("own_banned")?,
                     muted_until: row.try_get("muted_until")?,
                 },
-            ))
+                agent_owner: row.try_get("agent_owner")?,
+            })
         })
         .collect::<Result<_>>()?;
     Ok((members_only, reads))
@@ -797,7 +810,7 @@ pub(crate) async fn membership_and_restrictions_on(
 pub async fn membership_and_restrictions_in_transaction(
     tx: &mut crate::CommunityTx,
     keys: &[&[u8]],
-) -> Result<(bool, Vec<(bool, RestrictionState)>)> {
+) -> Result<(bool, Vec<KeyAuthority>)> {
     let community = tx.community();
     membership_and_restrictions_on(tx.conn(), community, keys).await
 }

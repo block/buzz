@@ -522,18 +522,11 @@ async fn read_huddle_channel_authority(
     // Last, so a pause after the channels shows restrictions share their snapshot.
     let (members_only, reads) =
         crate::moderation::membership_and_restrictions_on(conn, community_id, keys).await?;
-    let (relay_members, restrictions) = reads.into_iter().unzip();
-    let agent_owner = match keys.first() {
-        Some(agent) => sqlx::query_scalar(
-            "SELECT agent_owner_pubkey FROM users WHERE community_id = $1 AND pubkey = $2",
-        )
-        .bind(community_id.as_uuid())
-        .bind(*agent)
-        .fetch_optional(conn)
-        .await?
-        .flatten(),
-        None => None,
-    };
+    let agent_owner = reads.first().and_then(|read| read.agent_owner.clone());
+    let (relay_members, restrictions) = reads
+        .into_iter()
+        .map(|read| (read.relay_member, read.restriction))
+        .unzip();
     Ok(HuddleChannelAuthority {
         channels,
         linked,

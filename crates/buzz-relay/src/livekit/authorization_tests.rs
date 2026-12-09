@@ -1226,3 +1226,66 @@ async fn http_join_honors_groups_admin_adds_and_community_members_only() {
         "mint ignored the community's members-only setting: {response}"
     );
 }
+
+/// An agent key bound to an owner between the early policy check and the
+/// mint's authority snapshot must not mint a human grant without owner proof.
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn http_mint_refuses_agent_bound_before_authority_snapshot() {
+    let f = Fixture::new().await;
+    f.role(f.parent, &f.actor, Some("member")).await;
+    f.role(f.child, &f.actor, Some("member")).await;
+    let owner = Keys::generate();
+    for key in [&f.actor, &owner] {
+        f.state
+            .db
+            .ensure_user_for_authorization(
+                buzz_db::Scope::Home(f.community),
+                &key.public_key().to_bytes(),
+            )
+            .await
+            .unwrap();
+    }
+    // Control: while unbound, a direct human join succeeds.
+    let (status, response) = f.join(f.child, Some(f.parent), &f.actor, None).await;
+    assert_eq!(status, StatusCode::OK, "control: unbound actor: {response}");
+
+    let (arrived, release) = crate::nip_fi_test_hooks::huddle_mint_authority_hook::arm(f.community);
+    let joining = {
+        let (state, host, child, parent, actor) = (
+            f.state.clone(),
+            f.host.clone(),
+            f.child,
+            f.parent,
+            f.actor.clone(),
+        );
+        tokio::spawn(async move {
+            let path = format!("/huddle/{child}");
+            let body =
+                serde_json::to_vec(&json!({"op":"join", "parent_channel_id":parent})).unwrap();
+            let signed = proof(&actor, &host, &path, &body);
+            request_with_tag(state, &host, &path, &signed, &body, None).await
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(10), arrived)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(f
+        .state
+        .db
+        .set_agent_owner_for_authorization(
+            buzz_db::Scope::Home(f.community),
+            &f.actor.public_key().to_bytes(),
+            &owner.public_key().to_bytes(),
+        )
+        .await
+        .unwrap());
+    release.notify_one();
+    let (status, response) = joining.await.unwrap();
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "mint issued a human grant after agent owner bound: {response}"
+    );
+}

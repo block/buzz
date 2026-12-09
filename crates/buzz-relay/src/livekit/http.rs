@@ -210,18 +210,23 @@ pub(crate) async fn handle(
     )
     .await
     .map_err(|_| Error::unavailable())?;
-    let owner_member = reads.get(1).is_some_and(|(member, _)| *member);
-    for (i, (member, restriction)) in reads.iter().enumerate() {
+    if let Some(stored_owner) = reads.first().and_then(|read| read.agent_owner.as_deref()) {
+        if owner_bytes.as_ref().map(|bytes| bytes.as_slice()) != Some(stored_owner) {
+            return Err(denied());
+        }
+    }
+    let owner_member = reads.get(1).is_some_and(|read| read.relay_member);
+    for (i, read) in reads.iter().enumerate() {
         if (state.config.require_relay_membership || members_only)
-            && !member
+            && !read.relay_member
             && !(i == 0 && delegated && owner_member)
         {
             return Err(denied());
         }
-        if restriction.banned {
+        if read.restriction.banned {
             return Err(denied());
         }
-        party.timed_out |= restriction.active_timeout(Utc::now()).is_some();
+        party.timed_out |= read.restriction.active_timeout(Utc::now()).is_some();
     }
     recheck_fi(&state, &evidence)?;
     #[cfg(test)]
