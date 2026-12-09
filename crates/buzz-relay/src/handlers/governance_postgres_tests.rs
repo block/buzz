@@ -30,6 +30,19 @@ async fn fixture_on(
     Keys,
     Evidence,
 ) {
+    let (state, tenant, keys, subject, _) = fixture_with_channel_on(state).await;
+    (state, tenant, keys, subject)
+}
+
+async fn fixture_with_channel_on(
+    state: std::sync::Arc<crate::state::AppState>,
+) -> (
+    std::sync::Arc<crate::state::AppState>,
+    buzz_core::TenantContext,
+    Keys,
+    Evidence,
+    uuid::Uuid,
+) {
     let tenant = community(&state, "git-evidence").await;
     let keys = Keys::generate();
     let channel = create_channel(&state, &tenant, &keys, &[]).await;
@@ -68,7 +81,7 @@ async fn fixture_on(
         base: "b".repeat(40),
         body: EvidenceBody::Approval { approved: true },
     };
-    (state, tenant, keys, subject)
+    (state, tenant, keys, subject, channel)
 }
 
 async fn read_fixture_evidence(
@@ -658,28 +671,31 @@ async fn announcer_rebinds() {
 #[tokio::test]
 #[ignore = "requires PostgreSQL"]
 async fn announcement_must_name_the_pin() {
-    let (state, tenant, keys, subject) = fixture().await;
+    let (state, tenant, keys, subject, channel) = fixture_with_channel_on(state().await).await;
     let repo: RepoCoordinate = subject.repo.parse().unwrap();
-    let pinned = state
-        .db
-        .git_repo_channel(tenant.community(), &repo, None)
-        .await
-        .unwrap();
-    // The fixture's announcement seeds nothing until something resolves it.
-    assert_eq!(pinned, None);
-    let channel = create_channel(&state, &tenant, &keys, &[]).await;
+    assert_eq!(pin(&state, &tenant, &repo).await, None);
     let other = create_channel(&state, &tenant, &keys, &[]).await;
     let now = nostr::Timestamp::now().as_secs();
-    // Unpinned: any announcement is accepted, and the first valid tag pins.
-    ingest_event(
-        &state,
-        &tenant,
-        announce(&keys, &repo.name, Some(&channel.to_string()), now + 5),
-        auth(&keys),
-    )
-    .await
-    .unwrap();
-    let pinned = pin(&state, &tenant, &repo).await;
+    let binding = channel.to_string();
+
+    // The stored legacy announcement already determines the binding.
+    let conflicting = announce(&keys, &repo.name, Some(&other.to_string()), now + 4);
+    let refused = ingest_event(&state, &tenant, conflicting, auth(&keys)).await;
+    assert!(
+        matches!(refused, Err(super::ingest::IngestError::Rejected(ref m)) if m.contains(&binding)),
+        "the stored binding must win before the first pin: {:?}",
+        refused.map(|r| r.message)
+    );
+    assert_eq!(pin(&state, &tenant, &repo).await, None);
+
+    let same = announce(&keys, &repo.name, Some(&binding), now + 5);
+    assert!(
+        ingest_event(&state, &tenant, same, auth(&keys))
+            .await
+            .unwrap()
+            .accepted
+    );
+    assert_eq!(pin(&state, &tenant, &repo).await, Some(channel));
     for (tag, why) in [
         (Some(other.to_string()), "another channel"),
         (None, "no binding"),
@@ -689,21 +705,19 @@ async fn announcement_must_name_the_pin() {
         let refused = ingest_event(&state, &tenant, event, auth(&keys)).await;
         assert!(
             matches!(refused, Err(super::ingest::IngestError::Rejected(ref m))
-                if m.contains(&pinned.unwrap().to_string())),
+                if m.contains(&binding)),
             "{why}: {:?}",
             refused.map(|r| r.message)
         );
     }
-    assert_eq!(pin(&state, &tenant, &repo).await, pinned);
-    let same = announce(
-        &keys,
-        &repo.name,
-        Some(&pinned.unwrap().to_string()),
-        now + 7,
+    assert_eq!(pin(&state, &tenant, &repo).await, Some(channel));
+    let same = announce(&keys, &repo.name, Some(&binding), now + 7);
+    assert!(
+        ingest_event(&state, &tenant, same, auth(&keys))
+            .await
+            .unwrap()
+            .accepted
     );
-    ingest_event(&state, &tenant, same, auth(&keys))
-        .await
-        .unwrap();
 }
 
 #[tokio::test]
@@ -712,14 +726,14 @@ async fn concurrent_announcements_cannot_disagree_with_the_first_pin() {
     use buzz_db::replaceable::ParameterizedReplacePrecondition;
     use std::time::Duration;
 
-    let (state, tenant, keys, subject) = fixture().await;
+    let (state, tenant, keys, subject, first_channel) =
+        fixture_with_channel_on(state().await).await;
     let repo: RepoCoordinate = subject.repo.parse().unwrap();
     assert_eq!(
         pin(&state, &tenant, &repo).await,
         None,
         "legacy unpinned row"
     );
-    let first_channel = create_channel(&state, &tenant, &keys, &[]).await;
     let second_channel = create_channel(&state, &tenant, &keys, &[]).await;
     let now = nostr::Timestamp::now().as_secs();
     let first = announce(&keys, &repo.name, Some(&first_channel.to_string()), now + 5);
