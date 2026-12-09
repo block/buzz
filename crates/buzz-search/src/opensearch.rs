@@ -806,8 +806,10 @@ impl SearchIndex {
         let mut stopped = false;
         let mut any_processed = false;
         while let Some(range) = pending.pop_front() {
+            // `sources` holds one entry per document, and documents come
+            // first in the range.
+            let sources = &sources[range.start.min(sources.len())..range.end.min(sources.len())];
             let (documents, removed) = split_items(documents, removed, &range);
-            let (sources, _) = split_items(&sources, removed, &range);
             let left = deadline.saturating_duration_since(std::time::Instant::now());
             if range.start > 0 && left.is_zero() && !stopped {
                 stopped = true;
@@ -1268,11 +1270,11 @@ fn request_ranges(sizes: impl Iterator<Item = usize>, limit: usize) -> Vec<Range
 }
 
 /// The part of a batch, counted documents first, that `range` covers.
-fn split_items<'a, T>(
-    documents: &'a [T],
+fn split_items<'a>(
+    documents: &'a [SearchDocument],
     removed: &'a [[u8; 32]],
     range: &Range<usize>,
-) -> (&'a [T], &'a [[u8; 32]]) {
+) -> (&'a [SearchDocument], &'a [[u8; 32]]) {
     let count = documents.len();
     (
         &documents[range.start.min(count)..range.end.min(count)],
@@ -1608,6 +1610,113 @@ mod tests {
             "{timed_out:?}"
         );
         assert_eq!(requests.load(Ordering::SeqCst), 2, "nothing is sent");
+    }
+
+    /// Writes `documents` and `removed` to a cluster that refuses every bulk
+    /// request of more than one item with HTTP 413 and applies single-item
+    /// ones, so the batch is halved down to one item per request. Returns the
+    /// outcome and each applied item's operation and document id, in order.
+    async fn write_split_by_413(
+        documents: &[SearchDocument],
+        removed: &[[u8; 32]],
+    ) -> (BulkOutcome, Vec<(String, String)>) {
+        let applied = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let app = axum::Router::new().fallback({
+            let applied = Arc::clone(&applied);
+            move |body: String| async move {
+                let actions: Vec<(String, String)> = body
+                    .lines()
+                    .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                    .filter_map(|line| {
+                        ["index", "delete"].into_iter().find_map(|op| {
+                            let id = line.get(op)?.get("_id")?.as_str()?;
+                            Some((op.to_string(), id.to_string()))
+                        })
+                    })
+                    .collect();
+                if actions.len() > 1 {
+                    return (axum::http::StatusCode::PAYLOAD_TOO_LARGE, String::new());
+                }
+                let items: Vec<Value> = actions
+                    .iter()
+                    .map(|(op, _)| {
+                        json!({ op.as_str(): {
+                            "_index": format!("buzz-messages-v{MAPPING_VERSION}"),
+                            "status": 200
+                        } })
+                    })
+                    .collect();
+                applied.lock().expect("applied").extend(actions);
+                (
+                    axum::http::StatusCode::OK,
+                    json!({ "errors": false, "items": items }).to_string(),
+                )
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let url = format!("http://{}", listener.local_addr().expect("address"));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let index = SearchIndex::new(&OpenSearchConfig {
+            url,
+            basic_auth: None,
+            aws_sigv4: None,
+            index_prefix: DEFAULT_INDEX_PREFIX.into(),
+        })
+        .expect("client");
+        let outcome = index
+            .write(
+                CommunityId::from_uuid(uuid::Uuid::nil()),
+                documents,
+                removed,
+                1,
+            )
+            .await
+            .expect("bulk");
+        server.abort();
+        let applied = applied.lock().expect("applied").clone();
+        (outcome, applied)
+    }
+
+    fn split_test_id(byte: u8) -> String {
+        document_id(CommunityId::from_uuid(uuid::Uuid::nil()), &[byte; 32])
+    }
+
+    /// A delete-only batch halved after a 413 sends each delete once, in
+    /// order.
+    #[tokio::test]
+    async fn a_413_split_of_a_delete_only_batch_sends_every_delete() {
+        let id = split_test_id;
+        // Ranges 0..2 → 0..1, 1..2. Mutation: slice a request's deletes
+        // twice → panics on `1..2`.
+        let (outcome, applied) = write_split_by_413(&[], &[[1; 32], [2; 32]]).await;
+        assert_eq!(outcome, BulkOutcome::default());
+        assert_eq!(
+            applied,
+            [("delete".into(), id(1)), ("delete".into(), id(2))]
+        );
+    }
+
+    /// A mixed batch halved after a 413, with a request starting after the
+    /// first delete, sends each item once, in order.
+    #[tokio::test]
+    async fn a_413_split_after_the_first_delete_sends_every_item() {
+        let id = split_test_id;
+        let mut document = large_document(3);
+        document.content = "small".into();
+        // Ranges 0..3 → 0..1, 1..3 → 1..2, 2..3: the last starts after the
+        // first delete. Mutation: slice the deletes twice → panics on `2..3`.
+        let (outcome, applied) = write_split_by_413(&[document], &[[4; 32], [5; 32]]).await;
+        assert_eq!(outcome, BulkOutcome::default());
+        assert_eq!(
+            applied,
+            [
+                ("index".into(), id(3)),
+                ("delete".into(), id(4)),
+                ("delete".into(), id(5)),
+            ]
+        );
     }
 
     /// A bulk item counts as written only in the index the client targets:
