@@ -2472,8 +2472,10 @@ async fn query_member_events(
                 }
             }
             Err(e) => {
-                // Names the caller of a shed strong read by its filter shape
-                // (no tag values) and actor type.
+                // Names the caller of a strong read the writer could not serve
+                // by its filter shape (no tag values) and actor type. The cause,
+                // a full strong-read cap or a writer acquire timeout, is told
+                // apart by `buzz_db_route_decision`.
                 if e.is_connection_unavailable()
                     && matches!(extract_consistency(&raw_filters[idx]), Consistency::Strong)
                 {
@@ -2485,7 +2487,7 @@ async fn query_member_events(
                         ?kinds,
                         tag_keys,
                         actor = crate::metrics::actor_type(caller.admitted_agent),
-                        "strong read refused: database unavailable"
+                        "strong read failed: database unavailable"
                     );
                 }
                 return Err(db_read_error("query error", &e));
