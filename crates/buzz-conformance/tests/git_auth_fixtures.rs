@@ -72,7 +72,7 @@ fn guard_records_early_exit_and_completed_decision() {
         fi_ok: false,
         nip98_pubkey: None,
         fi_pubkey: None,
-        accepted: false,
+        proofs_accepted: false,
     });
     assert!(matches!(&records.borrow()[..], [
         GitAuthRecord::Begin{request_id:a}, GitAuthRecord::MissingDecision{request_id:b},

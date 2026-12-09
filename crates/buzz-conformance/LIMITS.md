@@ -132,6 +132,7 @@ It trusts the observed proof verification
 results and the two emitters. It cannot verify cryptography, FI expiry arithmetic,
 the member/grant decision, or isolation of the parent credential. CI raw-key
 authorization needs separate evidence. A provider may issue a proof that never
-reaches the relay. For accepted requests Desktop correlation is mandatory.
+reaches the relay. Every proof acceptance requires Desktop correlation. Repository authorization
+runs later and its outcome is outside this record.
 The independent ingress count detects omitted request pairs in an isolated lap.
 A count cannot identify a missing request replaced by a spurious request.

@@ -33,7 +33,7 @@ pub struct GitAuthDecision {
     /// Nostr public key from the independently verified FI assertion.
     pub fi_pubkey: Option<String>,
     /// Actual outcome of enforce-mode ingress authentication.
-    pub accepted: bool,
+    pub proofs_accepted: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -156,7 +156,7 @@ pub fn check_git_auth(
                 if !pending.remove(request_id) {
                     return Err("decision without pending begin");
                 }
-                if !decision.accepted {
+                if !decision.proofs_accepted {
                     continue;
                 }
                 if !decision.nip98_ok {
