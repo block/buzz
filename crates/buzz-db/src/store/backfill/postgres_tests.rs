@@ -34,6 +34,15 @@ struct Faults {
     gate: Option<Gate>,
     /// Fail bound capture with this error.
     capture_fail: Option<StepError>,
+    /// Await this long in bound capture without running SQL.
+    capture_stall: Option<Duration>,
+    /// Run `pg_sleep` for this long in bound capture.
+    capture_sql_stall: Option<Duration>,
+    /// Hold the next bound capture until released.
+    capture_gate: Option<Gate>,
+    /// Admit this community before each batch, and skip every row when it
+    /// is gone.
+    admit: Option<CommunityId>,
     /// Fail validation with this error.
     validate_fail: Option<StepError>,
     /// Sleep this long inside validation.
@@ -65,6 +74,13 @@ impl Items {
     fn hold_next_batch(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
         let (gate, entered, release) = gate();
         self.faults().gate = Some(gate);
+        (entered, release)
+    }
+
+    /// Hold the next bound capture. Returns (entered, release).
+    fn hold_next_capture(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (gate, entered, release) = gate();
+        self.faults().capture_gate = Some(gate);
         (entered, release)
     }
 
@@ -109,7 +125,29 @@ impl Backfill for Items {
         tx: &'a mut BackfillTx,
     ) -> BoxFuture<'a, StepResult<Option<i64>>> {
         Box::pin(async move {
-            if let Some(error) = self.faults().capture_fail.clone() {
+            let (fail, stall, sql_stall, gate) = {
+                let mut faults = self.faults();
+                (
+                    faults.capture_fail.clone(),
+                    faults.capture_stall,
+                    faults.capture_sql_stall,
+                    faults.capture_gate.take(),
+                )
+            };
+            if let Some(gate) = gate {
+                let _ = gate.entered.send(());
+                let _ = gate.release.await;
+            }
+            if let Some(stall) = stall {
+                tokio::time::sleep(stall).await;
+            }
+            if let Some(stall) = sql_stall {
+                sqlx::query("SELECT pg_sleep($1)")
+                    .bind(stall.as_secs_f64())
+                    .execute(tx.conn())
+                    .await?;
+            }
+            if let Some(error) = fail {
                 return Err(error);
             }
             Ok(sqlx::query_scalar("SELECT max(id) FROM backfill_items")
@@ -124,6 +162,15 @@ impl Backfill for Items {
         batch: Batch<'a, i64>,
     ) -> BoxFuture<'a, StepResult<BatchProgress<i64>>> {
         Box::pin(async move {
+            let admit = self.faults().admit;
+            if let Some(community) = admit {
+                if !tx.admit_community(community).await? {
+                    return Ok(BatchProgress {
+                        last: Some(*batch.through),
+                        items: 0,
+                    });
+                }
+            }
             let ids: Vec<i64> = sqlx::query_scalar(
                 "WITH picked AS (SELECT id FROM backfill_items \
                      WHERE id > $1 AND id <= $2 ORDER BY id LIMIT $3) \
@@ -275,6 +322,47 @@ async fn started(store: &BackfillStore, definition: &Items, owner: &str) -> Clai
         .await
         .expect("claim")
         .expect("claimable")
+}
+
+async fn community(pool: &PgPool, state: &str, deleted: bool) -> CommunityId {
+    let id = uuid::Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO communities (id, host, deletion_state, deleted_at) \
+         VALUES ($1, $2, $3, CASE WHEN $4 THEN now() END)",
+    )
+    .bind(id)
+    .bind(format!("backfill-{id}.example"))
+    .bind(state)
+    .bind(deleted)
+    .execute(pool)
+    .await
+    .expect("seed community");
+    CommunityId::from_uuid(id)
+}
+
+async fn set_community(pool: &PgPool, community: CommunityId, state: &str, deleted: bool) {
+    sqlx::query(
+        "UPDATE communities SET deletion_state = $2, \
+             deleted_at = CASE WHEN $3 THEN now() END WHERE id = $1",
+    )
+    .bind(community.as_uuid())
+    .bind(state)
+    .bind(deleted)
+    .execute(pool)
+    .await
+    .expect("update community");
+}
+
+/// Hold the row lock on `id` without changing the row, until the returned
+/// transaction ends.
+async fn hold_row_lock(pool: &PgPool, id: &BackfillId) -> sqlx::Transaction<'static, sqlx::Postgres> {
+    let mut tx = pool.begin().await.expect("begin");
+    sqlx::query("SELECT 1 FROM backfills WHERE id = $1 FOR UPDATE")
+        .bind(id.as_str())
+        .execute(&mut *tx)
+        .await
+        .expect("lock row");
+    tx
 }
 
 async fn expire_claim(pool: &PgPool, id: &BackfillId) {
@@ -896,12 +984,14 @@ async fn a_crossed_definition_is_refused_without_touching_the_row() {
 async fn a_commit_past_the_batch_time_bound_still_counts() {
     let (store, pool) = setup(25).await;
     let limits = ExecutionLimits {
-        batch_timeout: Duration::from_millis(300),
+        batch_timeout: Duration::from_millis(400),
         ..limits()
     };
     let definition = Items::new("test.items", 10);
     let claim = started(&store, &definition, "w1").await;
-    let store = store.with_commit_delay(Duration::from_millis(600));
+    // Work and COMMIT each fit the bound; together they exceed it.
+    definition.faults().stall = Some(Duration::from_millis(250));
+    let store = store.with_commit_delay(Duration::from_millis(250));
     assert_eq!(
         store
             .run_batch(&definition, &claim, &limits)
@@ -920,27 +1010,9 @@ async fn a_commit_past_the_batch_time_bound_still_counts() {
 #[ignore = "requires Postgres"]
 async fn community_admission_admits_active_retries_fenced_and_skips_gone() {
     let (_store, pool) = setup(0).await;
-    let community = |state: &'static str, deleted: bool| {
-        let pool = pool.clone();
-        async move {
-            let id = uuid::Uuid::new_v4();
-            sqlx::query(
-                "INSERT INTO communities (id, host, deletion_state, deleted_at) \
-                 VALUES ($1, $2, $3, CASE WHEN $4 THEN now() END)",
-            )
-            .bind(id)
-            .bind(format!("backfill-{id}.example"))
-            .bind(state)
-            .bind(deleted)
-            .execute(&pool)
-            .await
-            .expect("seed community");
-            CommunityId::from_uuid(id)
-        }
-    };
-    let active = community("active", false).await;
-    let fenced = community("fenced", false).await;
-    let deleted = community("tombstone", true).await;
+    let active = community(&pool, "active", false).await;
+    let fenced = community(&pool, "fenced", false).await;
+    let deleted = community(&pool, "tombstone", true).await;
     let missing = CommunityId::from_uuid(uuid::Uuid::new_v4());
 
     let mut tx = BackfillTx {
@@ -948,7 +1020,7 @@ async fn community_admission_admits_active_retries_fenced_and_skips_gone() {
     };
     assert!(tx.admit_community(active).await.expect("active"));
     let error = tx.admit_community(fenced).await.expect_err("fenced");
-    assert_eq!(error.kind, StepErrorKind::Retryable, "{error:?}");
+    assert_eq!(error.kind, StepErrorKind::Deferred, "{error:?}");
     assert!(!tx.admit_community(deleted).await.expect("deleted"));
     assert!(!tx.admit_community(missing).await.expect("missing"));
     drop(tx);
@@ -984,11 +1056,14 @@ async fn a_failed_start_stays_pending_with_its_diagnostic() {
         Some("capture\u{FFFD}failed"),
         "the diagnostic is kept, with NUL replaced so Postgres accepts it"
     );
+    assert_eq!(pending.attempts, 1);
+    assert!(pending.retry_at.is_some());
 
     definition.faults().capture_fail = None;
     let started = store.start(&definition, &limits()).await.expect("start");
     assert!(
-        matches!(&started, Control::Applied(r) if r.state == BackfillState::Running && r.last_error.is_none()),
+        matches!(&started, Control::Applied(r) if r.state == BackfillState::Running
+            && r.last_error.is_none() && r.attempts == 0 && r.retry_at.is_none()),
         "{started:?}"
     );
 }
@@ -1109,4 +1184,327 @@ async fn a_pause_during_validation_wins() {
     let paused = row(&store, &definition).await;
     assert_eq!(paused.state, BackfillState::Paused);
     assert_eq!(paused.validation_outcome, None);
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_commit_without_an_acknowledgement_charges_nothing() {
+    let (store, pool) = setup(25).await;
+    let limits = ExecutionLimits {
+        batch_timeout: Duration::from_millis(300),
+        ..limits()
+    };
+    let definition = Items::new("test.items", 10);
+    let claim = started(&store, &definition, "w1").await;
+    let store = store.with_commit_delay(Duration::from_millis(600));
+    let error = store
+        .run_batch(&definition, &claim, &limits)
+        .await
+        .expect_err("the COMMIT deadline fires");
+    assert!(matches!(error, DbError::Unavailable(_)), "{error:?}");
+    let after = row(&store, &definition).await;
+    assert_eq!(after.attempts, 0, "an unknown outcome is not a failure");
+    assert_eq!(after.last_error, None);
+    // Here the COMMIT was never sent, so the next batch rereads no progress.
+    assert_eq!(after.checkpoint, None);
+    assert_eq!(fixed(&pool).await, 0);
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn an_expired_claim_records_nothing_even_without_takeover() {
+    let (store, pool) = setup(25).await;
+    let definition = Items::new("test.items", 10);
+    let id = Backfill::id(&definition).clone();
+    let claim = started(&store, &definition, "w1").await;
+    expire_claim(&pool, &id).await;
+    let error = StepError::retryable("late");
+    assert_eq!(
+        store
+            .record_failure(&claim, BackfillState::Running, &error, &limits())
+            .await
+            .expect("record"),
+        Disposition::Stale
+    );
+    assert!(!store.renew(&claim, limits().lease).await.expect("renew"));
+    assert_eq!(
+        store
+            .run_batch(&definition, &claim, &limits())
+            .await
+            .expect("batch"),
+        BatchOutcome::Stale
+    );
+    let after = row(&store, &definition).await;
+    assert_eq!((after.attempts, after.last_error), (0, None));
+    assert_eq!(after.checkpoint, None);
+    assert_eq!(fixed(&pool).await, 0);
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_claim_that_expires_while_its_write_waits_on_a_lock_is_rejected() {
+    let (store, pool) = setup(25).await;
+    let lease = Duration::from_millis(800);
+    let definition = Arc::new(Items::new("test.items", 10));
+    let id = Backfill::id(definition.as_ref()).clone();
+    store.register(&id, "test").await.expect("register");
+    store
+        .start(definition.as_ref(), &limits())
+        .await
+        .expect("start");
+    for write in ["batch", "renew", "failure"] {
+        let claim = store
+            .claim(std::slice::from_ref(&id), "w1", lease)
+            .await
+            .expect("claim")
+            .expect("claimable");
+        // A lock-only holder: it never changes the row, so nothing forces a
+        // waiting write to re-check its claim.
+        let holder = hold_row_lock(&pool, &id).await;
+        let waiter = {
+            let (store, definition, claim) = (store.clone(), definition.clone(), claim.clone());
+            tokio::spawn(async move {
+                match write {
+                    "batch" => format!(
+                        "{:?}",
+                        store.run_batch(definition.as_ref(), &claim, &limits()).await
+                    ),
+                    "renew" => format!("{:?}", store.renew(&claim, lease).await),
+                    _ => format!(
+                        "{:?}",
+                        store
+                            .record_failure(
+                                &claim,
+                                BackfillState::Running,
+                                &StepError::retryable("late"),
+                                &limits(),
+                            )
+                            .await
+                    ),
+                }
+            })
+        };
+        tokio::time::sleep(lease + Duration::from_millis(400)).await;
+        holder.commit().await.expect("release lock");
+        let expected = match write {
+            "batch" => format!("{:?}", Ok::<_, DbError>(BatchOutcome::Stale)),
+            "renew" => format!("{:?}", Ok::<_, DbError>(false)),
+            _ => format!("{:?}", Ok::<_, DbError>(Disposition::Stale)),
+        };
+        assert_eq!(waiter.await.expect("join"), expected, "{write}");
+        let after = row(&store, definition.as_ref()).await;
+        assert_eq!((after.attempts, after.checkpoint), (0, None), "{write}");
+        assert_eq!(fixed(&pool).await, 0, "{write}");
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_failure_after_a_batch_timeout_still_lands_inside_the_lease() {
+    let (store, pool) = setup(25).await;
+    // The tightest limits `validated` accepts: lease = 2 * batch_timeout.
+    let limits = ExecutionLimits {
+        lease: Duration::from_secs(2),
+        batch_timeout: Duration::from_secs(1),
+        lock_timeout: Duration::from_secs(1),
+        ..limits()
+    }
+    .validated()
+    .expect("valid limits");
+    let definition = Items::new("test.items", 10);
+    let id = Backfill::id(&definition).clone();
+    store.register(&id, "test").await.expect("register");
+    store.start(&definition, &limits).await.expect("start");
+    let claim = store
+        .claim(std::slice::from_ref(&id), "w1", limits.lease)
+        .await
+        .expect("claim")
+        .expect("claimable");
+    definition.faults().stall = Some(Duration::from_millis(1200));
+    // The failure write contends for the row lock for half a second.
+    let holder = hold_row_lock(&pool, &id).await;
+    let release = async {
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        holder.commit().await.expect("release lock");
+    };
+    let (outcome, ()) = tokio::join!(store.run_batch(&definition, &claim, &limits), release);
+    assert_eq!(
+        outcome.expect("batch"),
+        BatchOutcome::Failed(Disposition::RetryScheduled)
+    );
+    let after = row(&store, &definition).await;
+    assert_eq!(after.attempts, 1, "the timed-out batch is counted");
+    assert_eq!(fixed(&pool).await, 0);
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_fenced_community_defers_without_using_up_retries() {
+    let (store, pool) = setup(25).await;
+    let definition = Items::new("test.items", 10);
+    let id = Backfill::id(&definition).clone();
+    let fenced = community(&pool, "fenced", false).await;
+    definition.faults().admit = Some(fenced);
+    let claim = started(&store, &definition, "w1").await;
+    store.release(&claim).await.expect("release");
+
+    let batch = async || {
+        let claim = store
+            .claim(std::slice::from_ref(&id), "w1", limits().lease)
+            .await
+            .expect("claim")
+            .expect("claimable");
+        let outcome = store
+            .run_batch(&definition, &claim, &limits())
+            .await
+            .expect("batch");
+        store.release(&claim).await.expect("release");
+        outcome
+    };
+    for _ in 0..=limits().retry.max_attempts {
+        assert_eq!(
+            batch().await,
+            BatchOutcome::Failed(Disposition::RetryScheduled)
+        );
+    }
+    let waiting = row(&store, &definition).await;
+    assert_eq!(waiting.state, BackfillState::Running);
+    assert_eq!(waiting.attempts, 0, "a deferral counts no attempt");
+    assert!(waiting.last_error.is_some());
+    assert_eq!(fixed(&pool).await, 0);
+
+    // The deletion aborts: the rows are repaired.
+    set_community(&pool, fenced, "active", false).await;
+    assert_eq!(batch().await, BatchOutcome::Advanced { items: 10 });
+    assert_eq!(fixed(&pool).await, 10);
+
+    // A later deletion completes: the rest are skipped.
+    set_community(&pool, fenced, "tombstone", true).await;
+    assert_eq!(batch().await, BatchOutcome::ReachedBound { items: 0 });
+    assert_eq!(fixed(&pool).await, 10);
+    let skipped = row(&store, &definition).await;
+    assert_eq!(skipped.checkpoint, skipped.upper_bound);
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_capture_past_its_deadline_is_recorded_on_a_fresh_connection() {
+    let (store, _pool) = setup(5).await;
+    let limits = ExecutionLimits {
+        batch_timeout: Duration::from_millis(300),
+        lock_timeout: Duration::from_millis(300),
+        ..limits()
+    };
+    let definition = Items::new("test.items", 10);
+    let id = Backfill::id(&definition).clone();
+    store.register(&id, "test").await.expect("register");
+
+    // A Rust await past the client deadline, with no SQL in flight.
+    definition.faults().capture_stall = Some(Duration::from_secs(3));
+    assert!(store.start(&definition, &limits).await.is_err());
+    let first = row(&store, &definition).await;
+    assert_eq!((first.state, first.attempts), (BackfillState::Pending, 1));
+    assert_eq!(
+        first.last_error.as_deref(),
+        Some("bound capture exceeded its time bound")
+    );
+
+    // A slow statement: the server cancels it inside the deadline and the
+    // attempt is recorded in the same transaction.
+    definition.faults().capture_stall = None;
+    definition.faults().capture_sql_stall = Some(Duration::from_secs(3));
+    assert!(store.start(&definition, &limits).await.is_err());
+    let second = row(&store, &definition).await;
+    assert_eq!((second.state, second.attempts), (BackfillState::Pending, 2));
+    assert_eq!(second.upper_bound, None);
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn replicas_racing_on_a_due_start_make_one_attempt() {
+    let (store, _pool) = setup(5).await;
+    let limits = ExecutionLimits {
+        retry: RetryPolicy {
+            initial_backoff: Duration::from_secs(60),
+            max_backoff: Duration::from_secs(60),
+            ..limits().retry
+        },
+        ..limits()
+    };
+    let definition = Items::new("test.items", 10);
+    let id = Backfill::id(&definition).clone();
+    store.register(&id, "test").await.expect("register");
+    definition.faults().capture_fail = Some(StepError::retryable("not yet"));
+    let (entered, release) = definition.hold_next_capture();
+
+    let first = store.start_when_due(&definition, &limits);
+    let second = async {
+        entered.await.expect("first capture is running");
+        let raced = store
+            .start_when_due(&definition, &limits)
+            .await
+            .expect("second start");
+        release.send(()).expect("release capture");
+        raced
+    };
+    let (first, raced) = tokio::join!(first, second);
+    assert!(first.is_err(), "the first capture fails");
+    assert!(
+        matches!(&raced, Control::Unchanged(r) if r.state == BackfillState::Pending),
+        "{raced:?}"
+    );
+    let after = row(&store, &definition).await;
+    assert_eq!(after.attempts, 1, "one capture, one attempt");
+    assert!(
+        matches!(
+            store.start_when_due(&definition, &limits).await.expect("start"),
+            Control::Unchanged(_)
+        ),
+        "a start in its backoff is left alone"
+    );
+    assert!(store
+        .due_starts(std::slice::from_ref(&id))
+        .await
+        .expect("due")
+        .is_empty());
+    assert_eq!(row(&store, &definition).await.attempts, 1);
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn failed_starts_stop_and_retry_returns_them_to_pending() {
+    let (store, _pool) = setup(5).await;
+    let definition = Items::new("test.items", 10);
+    let id = Backfill::id(&definition).clone();
+    store.register(&id, "test").await.expect("register");
+
+    definition.faults().capture_fail = Some(StepError::blocked("prerequisite missing"));
+    assert!(store.start(&definition, &limits()).await.is_err());
+    assert_eq!(row(&store, &definition).await.state, BackfillState::Blocked);
+    assert!(store
+        .due_starts(std::slice::from_ref(&id))
+        .await
+        .expect("due")
+        .is_empty());
+    assert!(
+        matches!(store.retry(&id).await.expect("retry"), Control::Applied(r) if r.state == BackfillState::Pending),
+        "a row that never started has no bound to resume from"
+    );
+
+    definition.faults().capture_fail = Some(StepError::retryable("not yet"));
+    for _ in 0..limits().retry.max_attempts {
+        assert!(store.start(&definition, &limits()).await.is_err());
+    }
+    let exhausted = row(&store, &definition).await;
+    assert_eq!(exhausted.state, BackfillState::Failed);
+    assert!(
+        matches!(store.retry(&id).await.expect("retry"), Control::Applied(r) if r.state == BackfillState::Pending && r.attempts == 0)
+    );
+
+    definition.faults().capture_fail = None;
+    let started = store.start(&definition, &limits()).await.expect("start");
+    assert!(
+        matches!(&started, Control::Applied(r) if r.state == BackfillState::Running && r.upper_bound == Some(serde_json::json!(5))),
+        "the bound is captured at the first successful start: {started:?}"
+    );
 }

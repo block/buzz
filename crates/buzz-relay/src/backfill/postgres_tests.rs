@@ -171,7 +171,11 @@ async fn automatic_mode_starts_required_work_and_gates_until_completed() {
         gate.load(Ordering::Acquire),
         "gate closed before the worker runs"
     );
-    assert_eq!(state(&store, "auto").await, Some(BackfillState::Running));
+    assert_eq!(
+        state(&store, "auto").await,
+        Some(BackfillState::Pending),
+        "prepare starts nothing; the worker does"
+    );
     assert_eq!(
         state(&store, "later").await,
         Some(BackfillState::Pending),
@@ -224,14 +228,20 @@ async fn restart_rebuilds_the_gate_from_postgres() {
     let store = db.backfill_store();
     let paused = BackfillId::new("paused").expect("valid id");
     let third = Arc::new(AtomicBool::new(false));
+    let registration = counter("paused", 3, true);
+    let definition = Arc::clone(&registration.definition);
     Backfills::prepare(
         &db,
-        vec![counter("paused", 3, true)],
+        vec![registration],
         true,
         Arc::new(AtomicBool::new(false)),
     )
     .await
     .expect("prepare");
+    definition
+        .start(&store, &buzz_db::backfill::ExecutionLimits::default())
+        .await
+        .expect("start");
     assert!(matches!(
         store.pause(&paused).await.expect("pause"),
         Control::Applied(_)
@@ -336,7 +346,7 @@ async fn cancel_releases_the_claim() {
 
 #[tokio::test]
 #[ignore = "requires Postgres"]
-async fn a_failed_automatic_start_keeps_the_gate_closed_until_the_worker_starts_it() {
+async fn a_failed_automatic_start_keeps_the_relay_up_behind_a_closed_gate() {
     let db = db().await;
     let store = db.backfill_store();
     let gate = Arc::new(AtomicBool::new(false));
@@ -347,26 +357,40 @@ async fn a_failed_automatic_start_keeps_the_gate_closed_until_the_worker_starts_
         Arc::clone(&gate),
     )
     .await
-    .expect("a failed start does not fail startup");
+    .expect("prepare starts nothing, so a failing definition cannot fail it");
+    assert!(gate.load(Ordering::Acquire), "required work gates");
 
-    let pending = store
-        .get(&BackfillId::new("auto").expect("valid id"))
-        .await
-        .expect("read backfill")
-        .expect("registered");
-    assert_eq!(pending.state, BackfillState::Pending);
-    assert_eq!(pending.last_error.as_deref(), Some("source not ready"));
-    assert!(
-        gate.load(Ordering::Acquire),
-        "unstarted required work gates"
-    );
+    let id = BackfillId::new("auto").expect("valid id");
+    let cancel = CancellationToken::new();
+    let worker = tokio::spawn(backfills.run(cancel.child_token()));
+    // The first start fails and is recorded with its backoff.
+    let failed = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let record = store.get(&id).await.expect("read").expect("row");
+            if record.attempts > 0 {
+                return record;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the worker attempts the start");
+    assert_eq!(failed.state, BackfillState::Pending);
+    assert_eq!(failed.last_error.as_deref(), Some("source not ready"));
+    assert!(failed.retry_at.is_some(), "the next start waits out a backoff");
+    assert!(gate.load(Ordering::Acquire), "the gate stays closed");
 
-    run_until(backfills, async || !gate.load(Ordering::Acquire)).await;
-    let completed = store
-        .get(&BackfillId::new("auto").expect("valid id"))
-        .await
-        .expect("read backfill")
-        .expect("registered");
+    // After the backoff the worker starts and completes it.
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while gate.load(Ordering::Acquire) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the gate opens");
+    cancel.cancel();
+    worker.await.expect("worker stops on cancel");
+    let completed = store.get(&id).await.expect("read").expect("row");
     assert_eq!(completed.state, BackfillState::Completed);
     assert_eq!(completed.last_error, None);
 }

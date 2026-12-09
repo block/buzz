@@ -137,11 +137,11 @@ One state machine governs automatic and manual execution:
 
 | State | Meaning | Next states |
 |---|---|---|
-| `pending` | Registered but not started; no bound exists. | `running` |
+| `pending` | Registered but not started; no bound exists. A failed start stays here during its retry backoff. | `running`, `validating`, `blocked`, `failed` |
 | `running` | Started and eligible for a worker claim, subject to retry backoff. | `paused`, `blocked`, `failed`, `validating` |
 | `paused` | Operator intent prevents claims and fences current work. | `running`, `validating` |
-| `blocked` | A prerequisite or data condition needs operator remediation. | `running`, `validating` |
-| `failed` | Execution exhausted bounded retries, or validation failed. | `running`, `validating` |
+| `blocked` | A prerequisite or data condition needs operator remediation. | `pending`, `running`, `validating` |
+| `failed` | Execution exhausted bounded retries, or validation failed. | `pending`, `running`, `validating` |
 | `validating` | Mutation reached the bound and is eligible for validation. | `paused`, `completed`, `failed`, `blocked` |
 | `completed` | Validation succeeded. This state is terminal. | none |
 
@@ -149,10 +149,10 @@ The supported operator actions are:
 
 | Action | Contract |
 |---|---|
-| `start` | From `pending`, atomically capture the upper bound and enter `running` before dispatching work. |
+| `start` | From `pending`, atomically capture the upper bound and enter `running` (or `validating` for an empty source set) before dispatching work. A failed capture is classified like an execution error: the row stays `pending` with backoff, or enters `blocked` or `failed`. |
 | `pause` | From `running` or `validating`, atomically enter `paused`, advance the generation, and invalidate the claim. |
 | `resume` | From `paused`, enter `running`, or `validating` when no admitted work remains. |
-| `retry` | From `blocked` or `failed`, enter `running`, or `validating` when no admitted work remains, at the existing bound and checkpoint. |
+| `retry` | From `blocked` or `failed`, enter `running`, or `validating` when no admitted work remains, at the existing bound and checkpoint. A row whose start failed has no bound and returns to `pending`, so its bound is captured at its first successful start. |
 | `validate` | For `pending`, return `current-state`. For any other row, use the read-only validation contract below. |
 
 Repeated `pause` and `resume` requests MUST converge on the requested state.
@@ -169,6 +169,9 @@ The engine MUST durably classify an execution error before reporting it as
 handled. Retryable errors remain `running` without a claim until bounded
 backoff permits another claim. Automatic retries MUST be bounded and
 end in a terminal `failed` or `blocked` disposition instead of a hot loop.
+A deferral is a refusal that ends on its own, such as a community whose
+deletion has write-fenced it: it waits the longest backoff and counts no
+attempt, so a slow deletion cannot fail the row.
 
 An unmet prerequisite or data invariant enters `blocked` with a bounded,
 actionable diagnostic. Exhausted execution errors enter `failed`. Validation
@@ -516,6 +519,8 @@ independent of `BUZZ_AUTO_MIGRATE`. Each definition declares whether it is
 automatic; a definition that ships with its prerequisite write path is not.
 In automatic mode the readiness probe answers `503 {"status":
 "backfills_incomplete"}` until every automatic definition is `completed`.
+Startup only registers definitions; the worker then starts automatic ones that
+are due, so a failing definition leaves a serving relay behind the closed gate.
 Workers run started work in both modes.
 
 ### Writing a definition

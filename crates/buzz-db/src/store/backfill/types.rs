@@ -238,6 +238,20 @@ pub enum StepErrorKind {
     Retryable,
     /// Stop until an operator remediates and retries.
     Blocked,
+    /// Wait for a condition that ends on its own, such as a community
+    /// deletion. Retry after `max_backoff` without counting an attempt.
+    Deferred,
+}
+
+impl StepErrorKind {
+    /// The stable name the store records failure accounting by.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Retryable => "retryable",
+            Self::Blocked => "blocked",
+            Self::Deferred => "deferred",
+        }
+    }
 }
 
 /// A failed definition step, with a bounded diagnostic.
@@ -266,6 +280,15 @@ impl StepError {
     pub fn blocked(diagnostic: impl Into<String>) -> Self {
         Self {
             kind: StepErrorKind::Blocked,
+            diagnostic: bounded(diagnostic.into()),
+        }
+    }
+
+    /// A temporary refusal that ends on its own and must not use up the
+    /// retry budget.
+    pub fn deferred(diagnostic: impl Into<String>) -> Self {
+        Self {
+            kind: StepErrorKind::Deferred,
             diagnostic: bounded(diagnostic.into()),
         }
     }
@@ -344,6 +367,12 @@ pub struct InvalidLimits(&'static str);
 impl ExecutionLimits {
     /// Check that a batch always ends while its claim is still valid, so a
     /// healthy worker never loses its claim mid-batch.
+    ///
+    /// `lease >= 2 * batch_timeout` is what keeps every worker result inside
+    /// its claim: a batch's work and its `COMMIT` each get `batch_timeout`
+    /// after the last renewal, and a failed batch sends no `COMMIT`, so its
+    /// failure write gets that second window. Weakening it would let failures
+    /// land after expiry, unrecorded and uncounted.
     pub fn validated(self) -> Result<Self, InvalidLimits> {
         if self.batch_timeout.is_zero() || self.validation_timeout.is_zero() {
             return Err(InvalidLimits("timeouts must be positive"));
@@ -461,8 +490,14 @@ mod tests {
     #[test]
     fn limits_reject_a_lease_a_batch_can_outlive() {
         assert!(ExecutionLimits::default().validated().is_ok());
+        let batch_timeout = ExecutionLimits::default().batch_timeout;
+        let exact = ExecutionLimits {
+            lease: batch_timeout * 2,
+            ..ExecutionLimits::default()
+        };
+        assert!(exact.validated().is_ok());
         let tight = ExecutionLimits {
-            lease: Duration::from_secs(15),
+            lease: batch_timeout * 2 - Duration::from_millis(1),
             ..ExecutionLimits::default()
         };
         assert!(tight.validated().is_err());

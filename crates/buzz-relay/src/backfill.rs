@@ -5,9 +5,11 @@
 //! [`buzz_db::backfill`]. This module composes them with relay startup:
 //!
 //! 1. [`Backfills::prepare`] registers every definition this build knows. In
-//!    automatic mode it also starts the automatic ones and closes the serving
-//!    gate until PostgreSQL shows they are all `completed`.
-//! 2. [`Backfills::run`] is one worker per process. It claims one runnable
+//!    automatic mode it also closes the serving gate until PostgreSQL shows
+//!    every automatic definition `completed`. It starts nothing, so a slow or
+//!    failing definition cannot hold up startup.
+//! 2. [`Backfills::run`] is one worker per process. In automatic mode it
+//!    starts automatic definitions that are due, then claims one runnable
 //!    backfill at a time, runs fenced batches, validates, and gives the claim
 //!    back. It also runs work an operator started, in either mode.
 //!
@@ -65,22 +67,18 @@ pub struct Backfills {
     limits: ExecutionLimits,
     owner: String,
     incomplete: Arc<AtomicBool>,
-    /// Automatic definitions whose `start` failed. The worker retries them.
-    unstarted: Vec<Arc<dyn AnyBackfill>>,
 }
 
 impl Backfills {
-    /// Register every definition and, in automatic mode, start the automatic
-    /// ones and evaluate the serving gate from PostgreSQL.
+    /// Register every definition and, in automatic mode, evaluate the serving
+    /// gate from PostgreSQL.
     ///
     /// `incomplete` is the serving gate the readiness probe reads. It is set
     /// before this returns, so the probe never sees a ready interval while a
     /// required backfill is unfinished. Duplicate stable IDs are a build
     /// defect, and a registration failure is a schema-compatibility failure;
-    /// both fail startup. A definition whose automatic `start` fails does not:
-    /// its row stays `pending` with the diagnostic, the gate stays closed, and
-    /// the worker retries the start, so operators can recover a serving
-    /// relay.
+    /// both fail startup. Starting is the worker's job, so a definition whose
+    /// start fails leaves a serving relay behind a closed gate.
     pub async fn prepare(
         db: &Db,
         registrations: Vec<Registration>,
@@ -105,16 +103,15 @@ impl Backfills {
                 .await
                 .with_context(|| format!("register backfill {}", definition.id()))?;
         }
-        let mut required = Vec::new();
-        let mut unstarted = Vec::new();
-        if automatic_mode {
-            for registration in registrations.iter().filter(|r| r.automatic) {
-                required.push(registration.definition.id().clone());
-                if !start(&store, &limits, registration.definition.as_ref()).await {
-                    unstarted.push(Arc::clone(&registration.definition));
-                }
-            }
-        }
+        let required = if automatic_mode {
+            registrations
+                .iter()
+                .filter(|r| r.automatic)
+                .map(|r| r.definition.id().clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
         let backfills = Self {
             store,
             known: registrations
@@ -126,7 +123,6 @@ impl Backfills {
             limits,
             owner: format!("relay-{}", uuid::Uuid::new_v4()),
             incomplete,
-            unstarted,
         };
         if !backfills.required.is_empty() {
             backfills.incomplete.store(true, Ordering::Release);
@@ -140,12 +136,16 @@ impl Backfills {
 
     /// Run until `cancel` fires. Store errors are logged and retried after
     /// the idle wait; every durable outcome is already recorded by the store.
-    pub async fn run(mut self, cancel: CancellationToken) {
+    pub async fn run(self, cancel: CancellationToken) {
         if self.known.is_empty() {
             return;
         }
         while !cancel.is_cancelled() {
-            let mut idle = self.retry_starts().await;
+            tokio::select! {
+                () = self.start_due() => {}
+                () = cancel.cancelled() => break,
+            }
+            let mut idle = false;
             match self
                 .store
                 .claim(&self.known, &self.owner, self.limits.lease)
@@ -157,17 +157,17 @@ impl Backfills {
                         () = cancel.cancelled() => {}
                     }
                     if let Err(error) = self.store.release(&claim).await {
-                        warn!(backfill = %claim.id, %error, "backfill release failed");
+                        warn!(backfill = %claim.id, error = %error.kind(), "backfill release failed");
                     }
                 }
                 Ok(None) => idle = true,
                 Err(error) => {
-                    warn!(%error, "backfill claim failed");
+                    warn!(error = %error.kind(), "backfill claim failed");
                     idle = true;
                 }
             }
             if let Err(error) = self.refresh_gate().await {
-                warn!(%error, "backfill readiness refresh failed");
+                warn!(error = %error.kind(), "backfill readiness refresh failed");
             }
             if idle {
                 let wait = IDLE_INTERVAL.mul_f64(0.5 + rand::random::<f64>());
@@ -179,17 +179,24 @@ impl Backfills {
         }
     }
 
-    /// Retry the automatic starts that failed. Returns `true` when one still
-    /// fails, so the worker waits before trying again.
-    async fn retry_starts(&mut self) -> bool {
-        let mut still = Vec::new();
-        for definition in std::mem::take(&mut self.unstarted) {
-            if !start(&self.store, &self.limits, definition.as_ref()).await {
-                still.push(definition);
+    /// Start every required definition that is `pending` and past any failed
+    /// start's backoff. PostgreSQL holds that backoff, so replicas share it.
+    async fn start_due(&self) {
+        if self.required.is_empty() {
+            return;
+        }
+        let due = match self.store.due_starts(&self.required).await {
+            Ok(due) => due,
+            Err(error) => {
+                warn!(error = %error.kind(), "backfill start check failed");
+                return;
+            }
+        };
+        for id in due {
+            if let Some(definition) = self.definitions.iter().find(|d| d.id() == &id) {
+                start(&self.store, &self.limits, definition.as_ref()).await;
             }
         }
-        self.unstarted = still;
-        !self.unstarted.is_empty()
     }
 
     /// Run `claim` until it ends, goes stale, uses its slice, or `cancel`
@@ -227,7 +234,7 @@ impl Backfills {
     }
 
     /// Open the gate once no required backfill is incomplete.
-    async fn refresh_gate(&self) -> Result<()> {
+    async fn refresh_gate(&self) -> buzz_db::Result<()> {
         if !self.incomplete.load(Ordering::Acquire) {
             return Ok(());
         }
@@ -240,23 +247,16 @@ impl Backfills {
     }
 }
 
-/// Start `definition` if it is still `pending`. Returns `false` when the
-/// start failed; the store keeps the diagnostic on the row.
-async fn start(
-    store: &BackfillStore,
-    limits: &ExecutionLimits,
-    definition: &dyn AnyBackfill,
-) -> bool {
-    match definition.start(store, limits).await {
-        Ok(control) => {
-            if matches!(control, Control::Applied(_)) {
-                info!(backfill = %definition.id(), "backfill started automatically");
-            }
-            true
+/// Start `definition` if it is still due. A failed start is already
+/// recorded on its row, with its backoff.
+async fn start(store: &BackfillStore, limits: &ExecutionLimits, definition: &dyn AnyBackfill) {
+    match definition.start_when_due(store, limits).await {
+        Ok(Control::Applied(_)) => {
+            info!(backfill = %definition.id(), "backfill started automatically");
         }
+        Ok(_) => {}
         Err(error) => {
-            warn!(backfill = %definition.id(), %error, "automatic backfill start failed");
-            false
+            warn!(backfill = %definition.id(), error = %error.kind(), "automatic backfill start failed");
         }
     }
 }
@@ -272,7 +272,7 @@ fn record_batch(id: &BackfillId, outcome: &Result<BatchOutcome, buzz_db::DbError
             "failed"
         }
         Err(error) => {
-            warn!(backfill = %id, %error, "backfill batch could not be recorded");
+            warn!(backfill = %id, error = %error.kind(), "backfill batch could not be recorded");
             "error"
         }
     };
@@ -296,7 +296,7 @@ fn record_validation(id: &BackfillId, outcome: &Result<ValidationOutcome, buzz_d
             "failed"
         }
         Err(error) => {
-            warn!(backfill = %id, %error, "backfill validation could not be recorded");
+            warn!(backfill = %id, error = %error.kind(), "backfill validation could not be recorded");
             "error"
         }
     };

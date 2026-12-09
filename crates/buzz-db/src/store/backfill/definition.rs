@@ -92,15 +92,16 @@ impl BackfillTx {
     /// - `Ok(true)`: the community is active; write its rows.
     /// - `Ok(false)`: the community is missing or tombstoned, which is final;
     ///   skip its rows.
-    /// - A retryable error: a deletion has write-fenced the community and may
+    /// - A deferred error: a deletion has write-fenced the community and may
     ///   still be aborted. Return it, so the batch rolls back and retries
-    ///   later without moving the checkpoint past those rows.
+    ///   later without moving the checkpoint past those rows. A deferral does
+    ///   not use up the retry budget.
     pub async fn admit_community(&mut self, community: CommunityId) -> StepResult<bool> {
         use crate::store::deletion::{community_write_admission, CommunityAdmission};
         match community_write_admission(&mut self.tx, community).await {
             Ok(CommunityAdmission::Active) => Ok(true),
             Ok(CommunityAdmission::Gone) => Ok(false),
-            Ok(CommunityAdmission::Fenced(state)) => Err(StepError::retryable(format!(
+            Ok(CommunityAdmission::Fenced(state)) => Err(StepError::deferred(format!(
                 "community {community} is write-fenced ({state})"
             ))),
             // Admission refuses a transaction it cannot read safely, such as
@@ -140,6 +141,13 @@ pub trait AnyBackfill: Send + Sync + 'static {
         limits: &'a ExecutionLimits,
     ) -> BoxFuture<'a, Result<Control>>;
 
+    /// Start if due. See [`BackfillStore::start_when_due`].
+    fn start_when_due<'a>(
+        &'a self,
+        store: &'a BackfillStore,
+        limits: &'a ExecutionLimits,
+    ) -> BoxFuture<'a, Result<Control>>;
+
     /// Run one fenced batch under `claim`. See [`BackfillStore::run_batch`].
     fn run_batch<'a>(
         &'a self,
@@ -173,6 +181,14 @@ impl<B: Backfill> AnyBackfill for B {
         limits: &'a ExecutionLimits,
     ) -> BoxFuture<'a, Result<Control>> {
         Box::pin(store.start(self, limits))
+    }
+
+    fn start_when_due<'a>(
+        &'a self,
+        store: &'a BackfillStore,
+        limits: &'a ExecutionLimits,
+    ) -> BoxFuture<'a, Result<Control>> {
+        Box::pin(store.start_when_due(self, limits))
     }
 
     fn run_batch<'a>(

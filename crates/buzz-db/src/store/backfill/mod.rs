@@ -9,14 +9,13 @@
 //! in `buzz-db`.
 //!
 //! Fencing: claiming a row and every operator transition advance its
-//! generation. Every write that can advance execution checks, in the same
-//! statement that makes it, that the lifecycle allows it, that the generation
-//! is the caller's and, for workers, that the caller still holds an unexpired
-//! claim by `clock_timestamp()`. A batch's mutations and its checkpoint commit
-//! in one transaction, so a stale worker's batch rolls back whole. Writes
-//! serialize on the row lock, and every takeover or operator transition
-//! changes the row, so a write that waited on that lock re-checks the new
-//! generation and is rejected.
+//! generation. Every worker write first takes the row lock, then checks in
+//! its own statement that the lifecycle allows it, that the generation is the
+//! caller's, and that the caller still holds an unexpired claim by
+//! `clock_timestamp()`. Locking first means the time is read after any lock
+//! wait, so a claim that expired while the write waited is rejected. A batch's
+//! mutations and its checkpoint commit in one transaction, so a stale
+//! worker's batch rolls back whole.
 
 mod definition;
 mod types;
@@ -29,7 +28,7 @@ use std::time::Duration;
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::Value;
 use sqlx::postgres::PgRow;
-use sqlx::{PgPool, Row};
+use sqlx::{PgConnection, PgPool, Row};
 
 pub use definition::{AnyBackfill, Backfill, BackfillTx, BoxFuture, StepResult};
 pub use types::{
@@ -79,6 +78,33 @@ macro_rules! claimable {
         )
     };
 }
+
+/// The `SET` list that classifies a failed step, from `$kind` (a
+/// [`StepErrorKind`] name), `$max` (`max_attempts`) and the backoff seconds
+/// `$initial` and `$cap`. A retryable error counts an attempt and backs off
+/// exponentially, or fails the row at `$max`. A blocking error blocks it. A
+/// deferral waits `$cap` and counts nothing.
+macro_rules! failure_accounting {
+    ($kind:literal, $max:literal, $initial:literal, $cap:literal) => {
+        concat!(
+            "attempts = CASE WHEN ", $kind, " = 'retryable' THEN attempts + 1 ELSE attempts END, \
+             state = CASE WHEN ", $kind, " = 'blocked' THEN 'blocked' \
+                 WHEN ", $kind, " = 'retryable' AND attempts + 1 >= ", $max, " THEN 'failed' \
+                 ELSE state END, \
+             retry_at = CASE WHEN ", $kind, " = 'blocked' \
+                     OR (", $kind, " = 'retryable' AND attempts + 1 >= ", $max, ") THEN NULL \
+                 WHEN ", $kind, " = 'deferred' \
+                     THEN clock_timestamp() + make_interval(secs => ", $cap, "::float8) \
+                 ELSE clock_timestamp() + make_interval(secs => \
+                     LEAST(", $cap, "::float8, ", $initial, "::float8 * power(2::float8, attempts))) END"
+        )
+    };
+}
+
+/// Extra client-side time a bound capture gets past its `statement_timeout`,
+/// so the server cancels a slow statement first and the failure is recorded
+/// on the same connection.
+const CAPTURE_GRACE: Duration = Duration::from_secs(1);
 
 impl Db {
     /// The durable backfill store.
@@ -193,6 +219,7 @@ impl BackfillStore {
     /// lifecycle, bound, checkpoint or claim.
     pub async fn register(&self, id: &BackfillId, description: &str) -> Result<BackfillRecord> {
         let description = bounded_description(description);
+        // scope-lint: manual: operator-global backfills table; macros add only columns and predicates
         let row = sqlx::query(concat!(
             "INSERT INTO backfills (id, description) VALUES ($1, $2) \
              ON CONFLICT (id) DO UPDATE SET description = EXCLUDED.description RETURNING ",
@@ -207,6 +234,7 @@ impl BackfillStore {
 
     /// The row for `id`, read fresh.
     pub async fn get(&self, id: &BackfillId) -> Result<Option<BackfillRecord>> {
+        // scope-lint: manual: operator-global backfills table; macros add only columns and predicates
         let row = sqlx::query(concat!(
             "SELECT ",
             columns!(),
@@ -222,6 +250,7 @@ impl BackfillStore {
     pub async fn list(&self) -> Result<Vec<BackfillRecord>> {
         // The table holds one row per definition ever shipped: application
         // code bounds it.
+        // scope-lint: manual: operator-global backfills table; macros add only columns and predicates
         let rows = sqlx::query(concat!(
             "SELECT ",
             columns!(),
@@ -251,39 +280,128 @@ impl BackfillStore {
     /// `start`: from `pending`, capture the bound and enter `running` (or
     /// `validating` when the source set is empty) in one transaction. Any
     /// other state is already started and returns [`Control::Unchanged`].
+    ///
+    /// Capture runs under the row lock, in a savepoint, within
+    /// `batch_timeout`. A failed capture is recorded like a failed batch: a
+    /// retryable error counts an attempt and sets `retry_at`, and the row
+    /// stays `pending` until `max_attempts` fails it; a blocking error blocks
+    /// it. The step error is then returned. `retry` returns a row that never
+    /// started to `pending`, so its bound is still captured at its first
+    /// successful start.
     pub async fn start<B: Backfill>(
         &self,
         definition: &B,
         limits: &ExecutionLimits,
     ) -> Result<Control> {
+        self.start_inner(definition, limits, false).await
+    }
+
+    /// `start` for automatic startup: a `pending` row still waiting out a
+    /// failed start's backoff is left alone and returns [`Control::Unchanged`].
+    /// A row another replica is starting is skipped, and the backoff is
+    /// rechecked under the row lock, so replicas that race on one due row
+    /// make one attempt.
+    pub async fn start_when_due<B: Backfill>(
+        &self,
+        definition: &B,
+        limits: &ExecutionLimits,
+    ) -> Result<Control> {
+        self.start_inner(definition, limits, true).await
+    }
+
+    /// The IDs in `ids` that are `pending` and past any start backoff.
+    pub async fn due_starts(&self, ids: &[BackfillId]) -> Result<Vec<BackfillId>> {
+        let ids: Vec<&str> = ids.iter().map(BackfillId::as_str).collect();
+        let rows: Vec<String> = sqlx::query_scalar(
+            "SELECT id FROM backfills WHERE id = ANY($1) AND state = 'pending' \
+               AND (retry_at IS NULL OR retry_at <= clock_timestamp()) ORDER BY id",
+        )
+        .bind(&ids)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(|id| BackfillId::new(id).map_err(|error| DbError::InvalidData(error.to_string())))
+            .collect()
+    }
+
+    async fn start_inner<B: Backfill>(
+        &self,
+        definition: &B,
+        limits: &ExecutionLimits,
+        when_due: bool,
+    ) -> Result<Control> {
+        let id = definition.id();
         let mut tx = BackfillTx {
             tx: self.pool.begin().await?,
         };
-        set_batch_timeouts(&mut tx, limits).await?;
+        set_batch_timeouts(&mut tx.tx, limits).await?;
+        if when_due {
+            // Another replica holding the lock is already starting it.
+            let locked = sqlx::query("SELECT 1 FROM backfills WHERE id = $1 FOR UPDATE SKIP LOCKED")
+                .bind(id.as_str())
+                .fetch_optional(&mut *tx.tx)
+                .await?
+                .is_some();
+            if !locked {
+                drop(tx);
+                return Ok(match self.get(id).await? {
+                    Some(current) => Control::Unchanged(current),
+                    None => Control::Missing,
+                });
+            }
+        } else {
+            lock_row(&mut tx.tx, id).await?;
+        }
+        // scope-lint: manual: operator-global backfills table; macros add only columns and predicates
         let row = sqlx::query(concat!(
             "SELECT ",
             columns!(),
-            " FROM backfills WHERE id = $1 FOR UPDATE"
+            ", (retry_at IS NULL OR retry_at <= clock_timestamp()) AS due \
+             FROM backfills WHERE id = $1"
         ))
-        .bind(definition.id().as_str())
+        .bind(id.as_str())
         .fetch_optional(&mut *tx.tx)
         .await?;
         let Some(row) = row else {
             return Ok(Control::Missing);
         };
         let current = record(&row)?;
-        if current.state != BackfillState::Pending {
+        let due: bool = row.try_get("due")?;
+        if current.state != BackfillState::Pending || (when_due && !due) {
             return Ok(Control::Unchanged(current));
         }
-        let bound = match definition
-            .capture_bound(&mut tx)
-            .await
-            .and_then(|bound| bound.as_ref().map(encode).transpose())
-        {
+        sqlx::query("SAVEPOINT backfill_capture")
+            .execute(&mut *tx.tx)
+            .await?;
+        let captured = tokio::time::timeout(
+            limits.batch_timeout + CAPTURE_GRACE,
+            definition.capture_bound(&mut tx),
+        )
+        .await;
+        let bound = match captured {
+            Ok(Ok(bound)) => bound.as_ref().map(encode).transpose(),
+            Ok(Err(error)) => Err(error),
+            Err(_) => {
+                // The connection may be mid-statement: discard it and record
+                // the attempt on a fresh one, fenced to the row as read.
+                drop(tx);
+                let error = StepError::retryable("bound capture exceeded its time bound");
+                let mut fresh = self.pool.begin().await?;
+                set_batch_timeouts(&mut fresh, limits).await?;
+                lock_row(&mut fresh, id).await?;
+                record_start_failure(&mut fresh, &current, &error, &limits.retry).await?;
+                fresh.commit().await?;
+                return Err(step_error_to_db(error));
+            }
+        };
+        let bound = match bound {
             Ok(bound) => bound,
             Err(error) => {
-                drop(tx);
-                self.note_start_failure(definition.id(), &error).await?;
+                sqlx::query("ROLLBACK TO SAVEPOINT backfill_capture")
+                    .execute(&mut *tx.tx)
+                    .await?;
+                record_start_failure(&mut tx.tx, &current, &error, &limits.retry).await?;
+                tx.tx.commit().await?;
                 return Err(step_error_to_db(error));
             }
         };
@@ -292,14 +410,15 @@ impl BackfillStore {
         } else {
             BackfillState::Validating
         };
+        // scope-lint: manual: operator-global backfills table; macros add only columns and predicates
         let row = sqlx::query(concat!(
-            "UPDATE backfills SET state = $2, upper_bound = $3, last_error = NULL, \
-                 started_at = clock_timestamp(), generation = generation + 1, \
+            "UPDATE backfills SET state = $2, upper_bound = $3, attempts = 0, retry_at = NULL, \
+                 last_error = NULL, started_at = clock_timestamp(), generation = generation + 1, \
                  updated_at = clock_timestamp() \
              WHERE id = $1 AND state = 'pending' RETURNING ",
             columns!()
         ))
-        .bind(definition.id().as_str())
+        .bind(id.as_str())
         .bind(state.as_str())
         .bind(&bound)
         .fetch_one(&mut *tx.tx)
@@ -309,23 +428,10 @@ impl BackfillStore {
         Ok(Control::Applied(started))
     }
 
-    /// Keep a failed `start`'s diagnostic on the still-`pending` row, so an
-    /// operator can see why it has not started.
-    async fn note_start_failure(&self, id: &BackfillId, error: &StepError) -> Result<()> {
-        sqlx::query(
-            "UPDATE backfills SET last_error = $2, updated_at = clock_timestamp() \
-             WHERE id = $1 AND state = 'pending'",
-        )
-        .bind(id.as_str())
-        .bind(bounded(error.diagnostic.clone()))
-        .execute(&self.pool)
-        .await?;
-        Ok(())
-    }
-
     /// `pause`: from `running` or `validating`, enter `paused`, advance the
     /// generation and drop the claim, so in-flight work fails its fence.
     pub async fn pause(&self, id: &BackfillId) -> Result<Control> {
+        // scope-lint: manual: operator-global backfills table; macros add only columns and predicates
         let query = sqlx::query(concat!(
             "UPDATE backfills SET state = 'paused', claim_owner = NULL, claim_until = NULL, \
                  generation = generation + 1, updated_at = clock_timestamp() \
@@ -338,6 +444,7 @@ impl BackfillStore {
     /// `resume`: from `paused`, enter `running`, or `validating` when no
     /// admitted work remains.
     pub async fn resume(&self, id: &BackfillId) -> Result<Control> {
+        // scope-lint: manual: operator-global backfills table; macros add only columns and predicates
         let query = sqlx::query(concat!(
             "UPDATE backfills SET state = ",
             resume_state!(),
@@ -355,12 +462,14 @@ impl BackfillStore {
 
     /// `retry`: from `blocked` or `failed`, return to `running` (or
     /// `validating`) at the existing bound and checkpoint, with fresh attempt
-    /// accounting.
+    /// accounting. A row whose start failed has no bound yet and returns to
+    /// `pending`.
     pub async fn retry(&self, id: &BackfillId) -> Result<Control> {
+        // scope-lint: manual: operator-global backfills table; macros add only columns and predicates
         let query = sqlx::query(concat!(
-            "UPDATE backfills SET state = ",
+            "UPDATE backfills SET state = CASE WHEN started_at IS NULL THEN 'pending' ELSE ",
             resume_state!(),
-            ", attempts = 0, retry_at = NULL, last_error = NULL, \
+            " END, attempts = 0, retry_at = NULL, last_error = NULL, \
                  generation = generation + 1, updated_at = clock_timestamp() \
              WHERE id = $1 AND state IN ('blocked', 'failed') RETURNING ",
             columns!()
@@ -368,7 +477,11 @@ impl BackfillStore {
         self.control(
             id,
             query,
-            &[BackfillState::Running, BackfillState::Validating],
+            &[
+                BackfillState::Pending,
+                BackfillState::Running,
+                BackfillState::Validating,
+            ],
         )
         .await
     }
@@ -407,6 +520,7 @@ impl BackfillStore {
         lease: Duration,
     ) -> Result<Option<Claim>> {
         let known: Vec<&str> = known.iter().map(BackfillId::as_str).collect();
+        // scope-lint: manual: operator-global backfills table; macros add only columns and predicates
         let row = sqlx::query(concat!(
             "UPDATE backfills b SET generation = b.generation + 1, claim_owner = $2, \
                  claim_until = clock_timestamp() + make_interval(secs => $3), \
@@ -439,6 +553,8 @@ impl BackfillStore {
     /// Extend `claim` by `lease`. Returns `false` when the claim is no longer
     /// current; the caller must stop.
     pub async fn renew(&self, claim: &Claim, lease: Duration) -> Result<bool> {
+        let mut tx = self.pool.begin().await?;
+        lock_row(&mut tx, &claim.id).await?;
         let renewed = sqlx::query(
             "UPDATE backfills SET claim_until = clock_timestamp() + make_interval(secs => $4) \
              WHERE id = $1 AND generation = $2 AND claim_owner = $3 \
@@ -448,9 +564,10 @@ impl BackfillStore {
         .bind(claim.generation)
         .bind(&claim.owner)
         .bind(seconds(lease))
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?
         .rows_affected();
+        tx.commit().await?;
         Ok(renewed == 1)
     }
 
@@ -477,9 +594,10 @@ impl BackfillStore {
     /// fence rolls everything back. Errors are then durably recorded with
     /// [`BackfillStore::record_failure`].
     ///
-    /// The time bound covers the work, not the `COMMIT`. A failed `COMMIT`
-    /// may still have committed, so it returns an error without recording a
-    /// failure; the next batch resumes from whatever checkpoint committed.
+    /// The work and the `COMMIT` each get `batch_timeout`. A `COMMIT` that
+    /// fails or times out may still have committed, so it returns an error
+    /// without recording a failure; the next batch rereads whatever
+    /// checkpoint committed.
     pub async fn run_batch<B: Backfill>(
         &self,
         definition: &B,
@@ -495,14 +613,16 @@ impl BackfillStore {
         let error = match attempt {
             Ok(Ok(Prepared::Done(outcome))) => return Ok(outcome),
             Ok(Ok(Prepared::Commit(tx, outcome))) => {
-                self.commit_batch(tx).await?;
+                tokio::time::timeout(limits.batch_timeout, self.commit_batch(tx))
+                    .await
+                    .map_err(|_| commit_timed_out())??;
                 return Ok(outcome);
             }
             Ok(Err(error)) => error,
             Err(_) => StepError::retryable("batch exceeded its time bound"),
         };
         let disposition = self
-            .record_failure(claim, BackfillState::Running, &error, &limits.retry)
+            .record_failure(claim, BackfillState::Running, &error, limits)
             .await?;
         Ok(BatchOutcome::Failed(disposition))
     }
@@ -525,7 +645,7 @@ impl BackfillStore {
         let mut tx = BackfillTx {
             tx: self.pool.begin().await?,
         };
-        set_batch_timeouts(&mut tx, limits).await?;
+        set_batch_timeouts(&mut tx.tx, limits).await?;
         let Some(current) = self.current(&mut tx, claim).await? else {
             return Ok(Prepared::Done(BatchOutcome::Stale));
         };
@@ -582,6 +702,7 @@ impl BackfillStore {
             (None, Some(bound)) => Some(encode(bound)?),
             (None, None) => None,
         };
+        lock_row(&mut tx.tx, &claim.id).await?;
         let committed = sqlx::query(
             "UPDATE backfills SET checkpoint = COALESCE($5, checkpoint), state = $6, \
                  batches = batches + 1, items = items + $7, attempts = 0, retry_at = NULL, \
@@ -618,6 +739,7 @@ impl BackfillStore {
 
     /// The row, when `claim` is still current on it.
     async fn current(&self, tx: &mut BackfillTx, claim: &Claim) -> Result<Option<BackfillRecord>> {
+        // scope-lint: manual: operator-global backfills table; macros add only columns and predicates
         let row = sqlx::query(concat!(
             "SELECT ",
             columns!(),
@@ -635,39 +757,44 @@ impl BackfillStore {
     /// Durably classify a failed step under `claim`, which held the row in
     /// `state`, and drop the claim. A retryable error counts an attempt and
     /// schedules a retry with exponential backoff, or fails the row once
-    /// `policy.max_attempts` is reached. A blocking error blocks the row.
+    /// `max_attempts` is reached. A blocking error blocks the row. A
+    /// deferral waits `max_backoff` and counts nothing. A claim that expired
+    /// records nothing and returns [`Disposition::Stale`].
     pub async fn record_failure(
         &self,
         claim: &Claim,
         state: BackfillState,
         error: &StepError,
-        policy: &RetryPolicy,
+        limits: &ExecutionLimits,
     ) -> Result<Disposition> {
-        let blocked = error.kind == StepErrorKind::Blocked;
-        let row = sqlx::query(
-            "UPDATE backfills SET \
-                 attempts = CASE WHEN $5 THEN attempts ELSE attempts + 1 END, \
-                 state = CASE WHEN $5 THEN 'blocked' \
-                              WHEN attempts + 1 >= $6 THEN 'failed' ELSE state END, \
-                 retry_at = CASE WHEN $5 OR attempts + 1 >= $6 THEN NULL \
-                     ELSE clock_timestamp() + make_interval(secs => \
-                         LEAST($8::float8, $7::float8 * power(2::float8, attempts))) END, \
-                 last_error = $9, claim_owner = NULL, claim_until = NULL, \
+        let policy = &limits.retry;
+        let mut tx = self.pool.begin().await?;
+        // Bounded like a batch: with `lease >= 2 * batch_timeout` (see
+        // [`ExecutionLimits::validated`]) the write ends inside the claim.
+        set_batch_timeouts(&mut tx, limits).await?;
+        lock_row(&mut tx, &claim.id).await?;
+        // scope-lint: manual: operator-global backfills table; macros add only columns and predicates
+        let row = sqlx::query(concat!(
+            "UPDATE backfills SET ",
+            failure_accounting!("$5::text", "$6", "$7", "$8"),
+            ", last_error = $9, claim_owner = NULL, claim_until = NULL, \
                  updated_at = clock_timestamp() \
              WHERE id = $1 AND generation = $2 AND claim_owner = $3 AND state = $4 \
-             RETURNING state",
-        )
+               AND claim_until > clock_timestamp() \
+             RETURNING state"
+        ))
         .bind(claim.id.as_str())
         .bind(claim.generation)
         .bind(&claim.owner)
         .bind(state.as_str())
-        .bind(blocked)
+        .bind(error.kind.as_str())
         .bind(i32::try_from(policy.max_attempts).unwrap_or(i32::MAX))
         .bind(seconds(policy.initial_backoff))
         .bind(seconds(policy.max_backoff))
         .bind(bounded(error.diagnostic.clone()))
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *tx)
         .await?;
+        tx.commit().await?;
         let Some(row) = row else {
             return Ok(Disposition::Stale);
         };
@@ -713,14 +840,14 @@ impl BackfillStore {
             Ok(Ok(None)) => return Ok(ValidationOutcome::Stale),
             Ok(Err(error)) => {
                 return self
-                    .record_failure(claim, BackfillState::Validating, &error, &limits.retry)
+                    .record_failure(claim, BackfillState::Validating, &error, limits)
                     .await
                     .map(ValidationOutcome::Failed);
             }
             Err(_) => {
                 let error = StepError::retryable("validation exceeded its time bound");
                 return self
-                    .record_failure(claim, BackfillState::Validating, &error, &limits.retry)
+                    .record_failure(claim, BackfillState::Validating, &error, limits)
                     .await
                     .map(ValidationOutcome::Failed);
             }
@@ -733,6 +860,8 @@ impl BackfillStore {
                 Some(bounded(why.clone())),
             ),
         };
+        let mut tx = self.pool.begin().await?;
+        lock_row(&mut tx, &claim.id).await?;
         let committed = sqlx::query(
             "UPDATE backfills SET state = $4, validation_outcome = $5, validation_detail = $6, \
                  validated_at = clock_timestamp(), \
@@ -747,9 +876,10 @@ impl BackfillStore {
         .bind(state.as_str())
         .bind(outcome.as_str())
         .bind(&detail)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?
         .rows_affected();
+        tx.commit().await?;
         Ok(match (committed, verdict) {
             (1, Validation::Holds) => ValidationOutcome::Completed,
             (1, Validation::Violated(_)) => ValidationOutcome::Failed(Disposition::Failed),
@@ -771,7 +901,7 @@ impl BackfillStore {
         sqlx::query("SET TRANSACTION READ ONLY")
             .execute(&mut *tx.tx)
             .await?;
-        set_statement_timeout(&mut tx, limits.validation_timeout).await?;
+        set_statement_timeout(&mut tx.tx, limits.validation_timeout).await?;
         let Some(current) = self.current(&mut tx, claim).await? else {
             return Ok(None);
         };
@@ -798,21 +928,71 @@ fn check_definition(id: &BackfillId, claim: &Claim) -> Result<()> {
     }
 }
 
-async fn set_batch_timeouts(tx: &mut BackfillTx, limits: &ExecutionLimits) -> Result<()> {
-    set_statement_timeout(tx, limits.batch_timeout).await?;
+async fn set_batch_timeouts(conn: &mut PgConnection, limits: &ExecutionLimits) -> Result<()> {
+    set_statement_timeout(conn, limits.batch_timeout).await?;
     sqlx::query("SELECT set_config('lock_timeout', $1, true)")
         .bind(millis(limits.lock_timeout).to_string())
-        .execute(&mut *tx.tx)
+        .execute(&mut *conn)
         .await?;
     Ok(())
 }
 
-async fn set_statement_timeout(tx: &mut BackfillTx, timeout: Duration) -> Result<()> {
+async fn set_statement_timeout(conn: &mut PgConnection, timeout: Duration) -> Result<()> {
     sqlx::query("SELECT set_config('statement_timeout', $1, true)")
         .bind(millis(timeout).to_string())
-        .execute(&mut *tx.tx)
+        .execute(&mut *conn)
         .await?;
     Ok(())
+}
+
+/// Take the row lock for `id` (a no-op when the row is missing). Every
+/// worker write takes it before its guarded statement, so that statement
+/// reads `clock_timestamp()` after any lock wait.
+async fn lock_row(conn: &mut PgConnection, id: &BackfillId) -> Result<()> {
+    sqlx::query("SELECT 1 FROM backfills WHERE id = $1 FOR UPDATE")
+        .bind(id.as_str())
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
+/// Record a failed start on `current`, a `pending` row read under the lock
+/// `conn` holds. The write is fenced to the attempt and backoff as read, so
+/// a racing start that already recorded this window counts nothing more.
+async fn record_start_failure(
+    conn: &mut PgConnection,
+    current: &BackfillRecord,
+    error: &StepError,
+    policy: &RetryPolicy,
+) -> Result<()> {
+    // scope-lint: manual: operator-global backfills table; macros add only columns and predicates
+    sqlx::query(concat!(
+        "UPDATE backfills SET ",
+        failure_accounting!("$4::text", "$5", "$6", "$7"),
+        ", last_error = $8, updated_at = clock_timestamp() \
+         WHERE id = $1 AND state = 'pending' AND attempts = $2 \
+           AND retry_at IS NOT DISTINCT FROM $3"
+    ))
+    .bind(current.id.as_str())
+    .bind(current.attempts)
+    .bind(current.retry_at)
+    .bind(error.kind.as_str())
+    .bind(i32::try_from(policy.max_attempts).unwrap_or(i32::MAX))
+    .bind(seconds(policy.initial_backoff))
+    .bind(seconds(policy.max_backoff))
+    .bind(bounded(error.diagnostic.clone()))
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// A batch `COMMIT` whose acknowledgement did not arrive in time. The
+/// outcome is unknown, so nothing is recorded against the attempt.
+fn commit_timed_out() -> DbError {
+    DbError::Unavailable(crate::error::DriverError(sqlx::Error::Io(std::io::Error::new(
+        std::io::ErrorKind::TimedOut,
+        "backfill batch COMMIT acknowledgement timed out",
+    ))))
 }
 
 fn bounded_description(description: &str) -> String {
