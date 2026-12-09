@@ -664,8 +664,9 @@ pub(super) async fn committed_for_read(
 /// on its row, as a load would while it is still ungoverned: once governed,
 /// adoption is refused and that chain would strand every later write. A
 /// reservation without a committed manifest is initialized only if its
-/// pointer exists. A cache at or trailing the row, or one that is
-/// already stranded (a fork, a longer chain) is left as it is. Errors refuse
+/// pointer exists. The pin commits during the sweep and survives a later
+/// refusal of the governance command. A cache at or trailing the row, or
+/// already stranded (a fork, a longer chain), is left as it is. Errors refuse
 /// the governance write.
 pub(crate) async fn adopt_before_governing(
     state: &AppState,

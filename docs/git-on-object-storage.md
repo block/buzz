@@ -334,8 +334,12 @@ proof. Checks, receipts and their audit scope are described in
    content-addressing lets the reader verify each, given A1).
 4. Hydrate a bare repository from the packs; serve refs from `m.refs`.
 
-Read takes no locks and never writes. It observes a single committed manifest
-`d` and is therefore a consistent snapshot by construction, even under concurrent
+The object-store read uses only GETs. When a reservation has a pointer but
+no committed manifest, the relay also opens a database write transaction,
+takes the shared community fence and locks the reservation row to check
+which digest it may serve. The read leaves the digest unpinned.
+
+The reader observes a single committed manifest `d`, even under concurrent
 writers, because: (i) `manifest(d)` and the packs it names are immutable
 [A1 + content-addressing], so a writer that advances the pointer past `d` cannot
 alter what `d` resolves to; and (ii) **no pack `d` names is ever deleted**
