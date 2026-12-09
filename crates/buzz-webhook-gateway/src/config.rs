@@ -36,6 +36,8 @@ pub struct Config {
     pub secret_keyring: Vec<KeyConfig>,
     /// `https` in production; `http` only for local development.
     pub relay_scheme: RelayScheme,
+    /// Optional scheme for relay authentication, independent of transport.
+    pub relay_auth_scheme: Option<RelayScheme>,
     /// External management HTTPS origins mapped to trusted community relay hosts.
     pub management_origins: HashMap<String, String>,
     /// Scheme of the URL providers deliver to, reported as `delivery_url`.
@@ -150,6 +152,19 @@ impl Config {
             (_, Some(_)) => return Err(ConfigError::Invalid("BUZZ_WEBHOOK_RELAY_PORT")),
             (_, None) => relay_scheme,
         };
+        let relay_auth_scheme = env
+            .get("BUZZ_WEBHOOK_RELAY_AUTH_SCHEME")
+            .map(|_| scheme(env, "BUZZ_WEBHOOK_RELAY_AUTH_SCHEME"))
+            .transpose()?;
+        if matches!(
+            (relay_scheme, relay_auth_scheme),
+            (RelayScheme::Https, Some(RelayScheme::Http))
+                | (RelayScheme::HttpOnPort(_), Some(RelayScheme::Https))
+        ) {
+            return Err(ConfigError::Invalid("BUZZ_WEBHOOK_RELAY_AUTH_SCHEME"));
+        }
+        let relay_auth_scheme =
+            relay_auth_scheme.filter(|auth| auth.as_str() != relay_scheme.as_str());
         let public_scheme = scheme(env, "BUZZ_WEBHOOK_PUBLIC_SCHEME")?;
         let public_host = match env.get("BUZZ_WEBHOOK_PUBLIC_HOST") {
             Some(host) if valid_community_host(host) => Some(host.clone()),
@@ -182,6 +197,7 @@ impl Config {
             signer_assertions,
             secret_keyring,
             relay_scheme,
+            relay_auth_scheme,
             public_scheme,
             public_host,
             max_body_bytes: bounded_positive(env, "BUZZ_WEBHOOK_MAX_BODY_BYTES", 1 << 20, 16 << 20)?
@@ -330,6 +346,35 @@ mod tests {
         assert_eq!(c.retention_days, 14);
         assert_eq!(c.rate_limit_per_minute, 600);
         assert_eq!(c.secret_keyring.len(), 1);
+    }
+
+    #[test]
+    fn relay_auth_scheme_defaults_and_validates() {
+        let mut env = base();
+        env.insert("BUZZ_WEBHOOK_RELAY_SCHEME".into(), "http".into());
+        assert_eq!(Config::from_map(&env).unwrap().relay_auth_scheme, None);
+        env.insert("BUZZ_WEBHOOK_RELAY_AUTH_SCHEME".into(), "https".into());
+        assert_eq!(
+            Config::from_map(&env).unwrap().relay_auth_scheme,
+            Some(RelayScheme::Https)
+        );
+        env.insert("BUZZ_WEBHOOK_RELAY_PORT".into(), "8088".into());
+        assert_eq!(
+            Config::from_map(&env).unwrap_err(),
+            ConfigError::Invalid("BUZZ_WEBHOOK_RELAY_AUTH_SCHEME")
+        );
+        env.remove("BUZZ_WEBHOOK_RELAY_PORT");
+        env.insert("BUZZ_WEBHOOK_RELAY_SCHEME".into(), "https".into());
+        env.insert("BUZZ_WEBHOOK_RELAY_AUTH_SCHEME".into(), "http".into());
+        assert_eq!(
+            Config::from_map(&env).unwrap_err(),
+            ConfigError::Invalid("BUZZ_WEBHOOK_RELAY_AUTH_SCHEME")
+        );
+        env.insert("BUZZ_WEBHOOK_RELAY_AUTH_SCHEME".into(), "ftp".into());
+        assert_eq!(
+            Config::from_map(&env).unwrap_err(),
+            ConfigError::Invalid("BUZZ_WEBHOOK_RELAY_AUTH_SCHEME")
+        );
     }
 
     #[test]
