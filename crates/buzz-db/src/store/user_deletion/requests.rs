@@ -6,12 +6,7 @@ use crate::store::entity_deletion::requests::{
 };
 use crate::{DbError, Result};
 impl UserDeletionStore {
-    /// Save a request or return an identical previous submission.
-    ///
-    /// A conflicting operator or reason returns an error without changing the
-    /// existing request. Concurrent identical submissions converge on one row.
-    /// Legacy submitted rows acquire their inventory on matching resubmission.
-    /// Hex and npub inputs normalize to the same target; saved inventories are not refreshed.
+    /// Submit a new deletion with a fresh inventory of the subject.
     pub async fn submit(
         &self,
         target: &str,
@@ -22,7 +17,7 @@ impl UserDeletionStore {
             .await
     }
 
-    /// Freeze one inventory per subject and mode. Separate progress prevents a
+    /// Freeze one inventory per submission. Separate progress prevents a
     /// read-only stage from satisfying a later deletion of the same subject.
     pub async fn submit_for_mode(
         &self,
@@ -60,60 +55,36 @@ impl UserDeletionStore {
             return Err(DbError::DeletionSafety("reason exceeds 4096 bytes".into()));
         }
         let mut tx = self.pool.begin().await?;
-        let inserted: Option<uuid::Uuid> = sqlx::query_scalar(
+        // Insert before discovery so media backfill, which takes a SHARE lock on
+        // the request table, cannot interleave its import with intake.
+        let id: uuid::Uuid = sqlx::query_scalar(
             "INSERT INTO entity_deletion_requests (target, requested_by, reason)
-             VALUES ($1, $2, $3) ON CONFLICT DO NOTHING RETURNING id",
+             VALUES ($1, $2, $3) RETURNING id",
         )
         .bind(&target)
         .bind(requested_by)
         .bind(reason)
-        .fetch_optional(&mut *tx)
-        .await?;
-        // scope-lint: manual: only entity_deletion_requests, not a tenant table; {} is columns
-        let mut request: EntityRequest = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "SELECT {REQUEST_COLUMNS}
-             FROM entity_deletion_requests WHERE entity_type = 'user' AND target = $1
-               AND ($2::uuid IS NULL OR id = $2) FOR UPDATE",
-        )))
-        .bind(&target)
-        .bind(inserted)
         .fetch_one(&mut *tx)
         .await?;
-        if request.requested_by != requested_by
-            || request.reason.as_deref() != reason
-            || (request.status != "submitted"
-                && super::UserDeletionInventory::read(&request)?.skip_account != skip_account)
-        {
-            return Err(DbError::DeletionSafety(format!(
-                "target already has request {}; inspect it before resubmission",
-                request.id
-            )));
+        let mut inventory = super::discovery::generate_inventory_on(&mut tx, &subject).await?;
+        if skip_account {
+            inventory["workflow_version"] = 3.into();
+            inventory["skip_account"] = true.into();
         }
-        if request.status == "submitted" {
-            let mut inventory = super::discovery::generate_inventory_on(&mut tx, &subject).await?;
-            if skip_account {
-                // Older workers must reject an inventory that excludes external account operations.
-                inventory["workflow_version"] = 3.into();
-                inventory["skip_account"] = true.into();
-            }
-            let digest = inventory_digest(&inventory)?;
-            // scope-lint: manual: updates entity_deletion_requests by id, which is not a tenant table; {} is columns
-            request = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-                "UPDATE entity_deletion_requests
-                 SET status = 'inventoried', inventory_manifest = $2, inventory_digest = $3,
-                     updated_at = now()
-                 WHERE id = $1
-                 RETURNING {REQUEST_COLUMNS}",
-            )))
-            .bind(request.id)
-            .bind(inventory)
-            .bind(digest)
-            .fetch_one(&mut *tx)
-            .await?;
-            // Validate shape and supported scope before committing either the
-            // inventory or request. Unsupported execution fails, never filters.
-            super::UserDeletionInventory::read(&request)?;
-        }
+        let digest = inventory_digest(&inventory)?;
+        // scope-lint: manual: updates operator-global entity_deletion_requests by ID.
+        let request = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "UPDATE entity_deletion_requests
+             SET status = 'inventoried', inventory_manifest = $2, inventory_digest = $3,
+                 updated_at = now()
+             WHERE id = $1 RETURNING {REQUEST_COLUMNS}",
+        )))
+        .bind(id)
+        .bind(inventory)
+        .bind(digest)
+        .fetch_one(&mut *tx)
+        .await?;
+        super::UserDeletionInventory::read(&request)?;
         tx.commit().await?;
         Ok(request)
     }
@@ -121,8 +92,7 @@ impl UserDeletionStore {
     /// Start an independent preview from the original request's frozen inventory.
     pub async fn create_preview(&self, original_id: uuid::Uuid) -> Result<EntityRequest> {
         let id = uuid::Uuid::new_v4();
-        // Targets are unique per entity type. Include both request IDs in the
-        // preview target so repeated previews retain their own stage history.
+        // Keep the original request and preview IDs in the existing preview target format.
         let mut tx = self.pool.begin().await?;
         // scope-lint: manual: only entity_deletion_requests, not a tenant table; {} is columns
         let preview: EntityRequest = sqlx::query_as(sqlx::AssertSqlSafe(format!(
