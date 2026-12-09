@@ -300,7 +300,9 @@ module gitcache {
   // ungoverned, which is `not(governed)` here; the sweep is
   // `adopt_before_governing` (relay handlers/governance.rs, api/git/land.rs).
   // That authorization precedes it is assumed, not modeled; the test
-  // r9_a_refused_or_replayed_enable_touches_no_repository checks it.
+  // r9_a_refused_or_replayed_enable_touches_no_repository checks it, and
+  // r9_an_enable_leaves_a_repository_with_no_row_to_its_first_load checks
+  // that the sweep seeds no missing row.
   action sweep = all {
     not(governed),
     enabling == "idle",
