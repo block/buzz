@@ -121,6 +121,78 @@ async fn members(state: &AppState, tenant: &TenantContext, dm: Uuid) -> Vec<Stri
     members
 }
 
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn community_leave_removes_dm_membership_and_releases_identity() {
+    let state = state().await;
+    let tenant = community(&state, "dm-community-departure").await;
+    let (owner, departing, remaining) = (Keys::generate(), Keys::generate(), Keys::generate());
+    for (keys, role) in [
+        (&owner, "owner"),
+        (&departing, "member"),
+        (&remaining, "member"),
+    ] {
+        let write = state
+            .db
+            .add_relay_member(
+                Scope::Home(tenant.community()),
+                &hex(keys),
+                role,
+                None,
+                &state.relay_keypair,
+            )
+            .await
+            .unwrap();
+        assert!(write.outcome);
+    }
+    let dm = open(&state, &tenant, &departing, &[&owner, &remaining])
+        .await
+        .unwrap();
+    let mut members_only = (*state).clone();
+    Arc::make_mut(&mut members_only.config).require_relay_membership = true;
+    let state = Arc::new(members_only);
+    submit(&state, &tenant, &departing, 28936, vec![vec!["-".into()]])
+        .await
+        .unwrap();
+    let members = members(&state, &tenant, dm).await;
+    assert_eq!(members.len(), 2);
+    assert!(!members.contains(&hex(&departing)));
+    for kind in [39000, 39001, 39002] {
+        let tags =
+            super::group_state_postgres_tests::group_state_tags(&state, &tenant, dm, kind).await;
+        assert!(!tags
+            .iter()
+            .any(|tag| tag[0] == "p" && tag[1] == hex(&departing)));
+    }
+    let row = state
+        .db
+        .get_channel_for_event_write(Scope::Channel(tenant.community(), dm))
+        .await;
+    assert!(row.is_ok(), "remaining participants keep their DM");
+    for history in [true, false] {
+        let result = add(&state, &tenant, &remaining, dm, &[&departing], history).await;
+        assert!(
+            matches!(result, Err(IngestError::Rejected(message)) if message.contains("not a relay member"))
+        );
+    }
+    let write = state
+        .db
+        .add_relay_member(
+            Scope::Home(tenant.community()),
+            &hex(&departing),
+            "member",
+            None,
+            &state.relay_keypair,
+        )
+        .await
+        .unwrap();
+    assert!(write.outcome);
+    let reopened = open(&state, &tenant, &departing, &[&owner, &remaining])
+        .await
+        .unwrap();
+    assert_ne!(reopened, dm);
+}
+
 fn set_of(keys: &[&Keys]) -> Vec<String> {
     let mut set: Vec<String> = keys.iter().map(|k| hex(k)).collect();
     set.sort();
@@ -519,6 +591,7 @@ async fn growing_does_not_reveal_a_dm_the_actor_is_not_in() {
             &[c_bytes.as_slice()],
             &|_: &str, _: &[u8]| Ok(()),
             buzz_db::dm::DmGrowMode::Include,
+            false,
         )
         .await;
 
@@ -1663,6 +1736,7 @@ async fn a_new_dm_cannot_start_from_an_archived_dm() {
             &[c_pk.as_slice()],
             true,
             &|_: &str, _: &[u8]| Ok(()),
+            false,
         )
         .await;
     assert!(

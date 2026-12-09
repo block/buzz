@@ -2281,6 +2281,9 @@ pub(crate) async fn persist_put_user(
             requested: target.role,
         })
         .collect();
+    let members_only = crate::members_only::for_tenant(state, tenant)
+        .await
+        .map_err(anyhow::Error::msg)?;
     let (stored, results) = match state
         .db
         .put_members_with_event(
@@ -2288,6 +2291,7 @@ pub(crate) async fn persist_put_user(
             event,
             &puts,
             thread_meta,
+            members_only,
         )
         .await?
     {

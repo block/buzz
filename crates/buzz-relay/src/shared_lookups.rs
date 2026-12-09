@@ -66,6 +66,7 @@ pub(crate) fn lookup_key(query: &EventQuery) -> Option<LookupKey> {
         channel_id,
         kinds,
         pubkey,
+        relay_member_authors_only,
         since,
         until,
         limit,
@@ -94,7 +95,8 @@ pub(crate) fn lookup_key(query: &EventQuery) -> Option<LookupKey> {
         notice_channel_types,
         exact_match,
     } = query;
-    let unshareable = channel_id.is_some()
+    let unshareable = *relay_member_authors_only
+        || channel_id.is_some()
         || since.is_some()
         || until.is_some()
         || offset.is_some()
