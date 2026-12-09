@@ -436,6 +436,93 @@ async fn validate_against_floor(tx: &mut CommunityTx, command: &Command) -> Resu
     Ok(())
 }
 
+/// What a command's own checks decide: it is an accepted command's exact
+/// retry, or it may replace `old`, the current head.
+enum Admission {
+    Replay(Event),
+    Fresh {
+        channel: Option<Uuid>,
+        old: Option<Event>,
+        now: u64,
+    },
+}
+
+/// Authorize `command`, then classify it: a replay, or a fresh command whose
+/// expected head, freshness and labels check. Changes nothing.
+async fn admit(
+    tx: &mut CommunityTx,
+    event: &Event,
+    command: &Command,
+    open: bool,
+) -> Result<Admission> {
+    let channel = authorize(tx, command, event.pubkey.as_bytes(), open).await?;
+    let community = tx.community();
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 39010))")
+        .bind(format!("{}:{}", community, command.document))
+        .execute(tx.conn())
+        .await?;
+    let replay:Option<serde_json::Value>=sqlx::query_scalar("SELECT detail->'state' FROM audit_log WHERE community_id=$1 AND action='governance_changed' AND object_id=$2 ORDER BY seq LIMIT 1")
+        .bind(community.as_uuid()).bind(event.id.to_hex()).fetch_optional(tx.conn()).await?;
+    if let Some(state) = replay {
+        let state = Event::from_json(state.to_string())
+            .map_err(|_| invalid("invalid recorded governance outcome"))?;
+        return Ok(Admission::Replay(state));
+    }
+    let now = clock(tx).await?;
+    if now.abs_diff(event.created_at.as_secs()) > 120 {
+        return Err(invalid("invalid: stale governance command"));
+    }
+    let old = head(tx, &command.document).await?;
+    let matches = match (&command.expected, &old) {
+        (ExpectedHead::Absent, None) => true,
+        (ExpectedHead::Event(expected), Some(old)) => expected == &old.id.to_hex(),
+        _ => false,
+    };
+    if !matches {
+        return Err(invalid("conflict: governance head changed"));
+    }
+    if old.is_none() {
+        let initialized:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM audit_log WHERE community_id=$1 AND action='governance_changed' AND detail->>'document'=$2)")
+            .bind(community.as_uuid()).bind(command.document.to_string()).fetch_one(tx.conn()).await?;
+        if initialized {
+            return Err(invalid(
+                "unavailable: initialized governance head is missing",
+            ));
+        }
+    }
+    validate_against_floor(tx, command).await?;
+    Ok(Admission::Fresh { channel, old, now })
+}
+
+/// The repositories `event` would bring under governance if it applied now,
+/// by the command's own checks: none for a replay or a later version, else
+/// those in its scope that nothing governs yet. Any refusal the command
+/// would get is returned. Changes nothing; the command checks again.
+pub async fn newly_governed(
+    tx: &mut CommunityTx,
+    event: &Event,
+    open: bool,
+) -> Result<Vec<RepoCoordinate>> {
+    let command = Command::parse(event).map_err(invalid)?;
+    // The command's own lock order, shared: community, then repository.
+    fence_authority_read(tx, &command.document).await?;
+    let Admission::Fresh { old: None, .. } = admit(tx, event, &command, open).await? else {
+        return Ok(Vec::new());
+    };
+    let scope = match &command.document {
+        DocumentId::Trusted => return Ok(Vec::new()),
+        DocumentId::Floor => crate::git_land::repos_with_manifest(tx).await?,
+        document => document.repo().into_iter().cloned().collect(),
+    };
+    let mut repos = Vec::new();
+    for repo in scope {
+        if !governed(tx, &repo).await? {
+            repos.push(repo);
+        }
+    }
+    Ok(repos)
+}
+
 impl Db {
     /// Prepare a command under an already-admitted and authority-fenced tx.
     /// No state is published until the caller appends the private audit entry with `command`, `previous`
@@ -448,47 +535,18 @@ impl Db {
         open: bool,
     ) -> Result<Prepared> {
         let command = Command::parse(event).map_err(invalid)?;
-        let channel = authorize(tx, &command, event.pubkey.as_bytes(), open).await?;
-        let community = tx.community();
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 39010))")
-            .bind(format!("{}:{}", community, command.document))
-            .execute(tx.conn())
-            .await?;
-        let replay:Option<serde_json::Value>=sqlx::query_scalar("SELECT detail->'state' FROM audit_log WHERE community_id=$1 AND action='governance_changed' AND object_id=$2 ORDER BY seq LIMIT 1")
-            .bind(community.as_uuid()).bind(event.id.to_hex()).fetch_optional(tx.conn()).await?;
-        if let Some(state) = replay {
-            let state = Event::from_json(state.to_string())
-                .map_err(|_| invalid("invalid recorded governance outcome"))?;
-            return Ok(Prepared {
-                state,
-                previous: None,
-                replay: true,
-                valid_until: None,
-            });
-        }
-        let now = clock(tx).await?;
-        if now.abs_diff(event.created_at.as_secs()) > 120 {
-            return Err(invalid("invalid: stale governance command"));
-        }
-        let old = head(tx, &command.document).await?;
-        let matches = match (&command.expected, &old) {
-            (ExpectedHead::Absent, None) => true,
-            (ExpectedHead::Event(expected), Some(old)) => expected == &old.id.to_hex(),
-            _ => false,
-        };
-        if !matches {
-            return Err(invalid("conflict: governance head changed"));
-        }
-        if old.is_none() {
-            let initialized:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM audit_log WHERE community_id=$1 AND action='governance_changed' AND detail->>'document'=$2)")
-                .bind(community.as_uuid()).bind(command.document.to_string()).fetch_one(tx.conn()).await?;
-            if initialized {
-                return Err(invalid(
-                    "unavailable: initialized governance head is missing",
-                ));
+        let (channel, old, now) = match admit(tx, event, &command, open).await? {
+            Admission::Replay(state) => {
+                return Ok(Prepared {
+                    state,
+                    previous: None,
+                    replay: true,
+                    valid_until: None,
+                })
             }
-        }
-        validate_against_floor(tx, &command).await?;
+            Admission::Fresh { channel, old, now } => (channel, old, now),
+        };
+        let community = tx.community();
         // Only a command that needs delegated authority depends on when the
         // grants lapse. A member's own admin role survives an expired grant.
         // Rebinding needs authority in both the old and the new channel.

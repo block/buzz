@@ -6545,6 +6545,172 @@ mod external_infra {
         }
     }
 
+    /// Sign `body` for `document` as `signer` and ingest it as `govern`
+    /// does, returning the command and the outcome.
+    async fn try_govern(
+        f: &Fixture,
+        signer: &Keys,
+        document: &str,
+        body: &str,
+    ) -> (
+        nostr::Event,
+        Result<(), crate::handlers::ingest::IngestError>,
+    ) {
+        let event = buzz_core::governance::command_builder(
+            *f.tenant.community().as_uuid(),
+            &document.parse().unwrap(),
+            &buzz_core::governance::ExpectedHead::Absent,
+            body,
+        )
+        .unwrap()
+        .sign_with_keys(signer)
+        .unwrap();
+        (event.clone(), ingest_command(f, signer, event).await)
+    }
+
+    async fn ingest_command(
+        f: &Fixture,
+        signer: &Keys,
+        event: nostr::Event,
+    ) -> Result<(), crate::handlers::ingest::IngestError> {
+        let auth = crate::handlers::ingest::IngestAuth::Http {
+            pubkey: signer.public_key(),
+            scopes: vec![buzz_auth::Scope::ReposWrite],
+            auth_method: crate::handlers::ingest::HttpAuthMethod::Nip98,
+            issuer: None,
+        };
+        crate::handlers::ingest::ingest_event(&f.state, &f.tenant, event, auth)
+            .await
+            .map(|_| ())
+    }
+
+    const EMPTY_FLOOR: &str =
+        r#"{"version":1,"body":{"type":"floor","rules":[],"labels":{},"max_grant_seconds":3600}}"#;
+    const EMPTY_RULES: &str = r#"{"version":1,"body":{"type":"rules","rules":[]}}"#;
+
+    /// The enable's sweep follows the command's own checks: a command that
+    /// will be refused moves no row, and an accepted command's replay reads
+    /// no object, so it succeeds with the store down. (Wren on e08a2bd23.)
+    #[tokio::test]
+    #[ignore = "requires isolated Postgres, Redis and MinIO"]
+    async fn r9_a_refused_or_replayed_enable_touches_no_repository() {
+        use super::super::super::land::coordinate;
+        let mut f = Fixture::new().await;
+        let repo = coordinate(&f.owner.public_key().to_hex(), &f.repo);
+        let m0 = f.snapshot().await.digest;
+        let (_, d1) = legacy_publish(&f, "legacy-push").await;
+        assert_eq!(row(&f).await.as_deref(), Some(m0.as_str()));
+        // An agent on the roster as a relay admin whose owner is not one:
+        // the roster says admin, `authorize` says no.
+        let agent = Keys::generate();
+        sqlx::query("INSERT INTO relay_members (community_id,pubkey,role) VALUES ($1,$2,'admin')")
+            .bind(f.tenant.community().as_uuid())
+            .bind(agent.public_key().to_hex())
+            .execute(&f.pool)
+            .await
+            .unwrap();
+        f.state
+            .db
+            .ensure_user(
+                Scope::Home(f.tenant.community()),
+                agent.public_key().as_bytes(),
+            )
+            .await
+            .unwrap();
+        sqlx::query("UPDATE users SET agent_owner_pubkey=$3 WHERE community_id=$1 AND pubkey=$2")
+            .bind(f.tenant.community().as_uuid())
+            .bind(agent.public_key().to_bytes().to_vec())
+            .bind(f.maintainer.public_key().to_bytes().to_vec())
+            .execute(&f.pool)
+            .await
+            .unwrap();
+        let stranger = Keys::generate();
+        let rules = format!("rules:{repo}");
+        for (who, signer, document, body) in [
+            ("an admin agent's floor", &agent, "floor", EMPTY_FLOOR),
+            ("a stranger's rules", &stranger, rules.as_str(), EMPTY_RULES),
+        ] {
+            let (_, outcome) = try_govern(&f, signer, document, body).await;
+            assert!(outcome.is_err(), "{who} is refused");
+            assert_eq!(
+                row(&f).await.as_deref(),
+                Some(m0.as_str()),
+                "{who}: a refused command moves no row"
+            );
+        }
+        let (accepted, outcome) = try_govern(&f, &f.owner, &rules, EMPTY_RULES).await;
+        outcome.unwrap();
+        assert_eq!(row(&f).await.as_deref(), Some(d1.as_str()));
+        let mut down = (*f.state).clone();
+        down.git_store = super::super::super::store::GitStore::new(
+            "http://127.0.0.1:9",
+            "buzz_dev",
+            "buzz_dev_secret",
+            "buzz-git",
+            "us-east-1",
+            buzz_media::config::S3AddressingStyle::Path,
+        )
+        .unwrap();
+        f.state = Arc::new(down);
+        let owner = f.owner.clone();
+        assert!(
+            ingest_command(&f, &owner, accepted).await.is_ok(),
+            "an accepted command's replay reads no object"
+        );
+    }
+
+    /// A sweep that cannot finish its check refuses the command and changes
+    /// nothing, and the same enable succeeds once the check can finish.
+    #[tokio::test]
+    #[ignore = "requires isolated Postgres, Redis and MinIO"]
+    async fn r9_an_enable_whose_sweep_fails_is_refused_until_it_can_check() {
+        use super::super::super::land::{committed_for_write, coordinate};
+        let f = Fixture::new().await;
+        let repo = coordinate(&f.owner.public_key().to_hex(), &f.repo);
+        let m0 = f.snapshot().await.digest;
+        let (_, d1) = legacy_publish(&f, "legacy-one").await;
+        let (_, d2) = legacy_publish(&f, "legacy-two").await;
+        // The chain m0 <- d1 <- d2 can't be walked without d1's manifest.
+        let key = format!("manifests/{d1}");
+        let bytes = f.state.git_store.get(&key).await.unwrap();
+        let bucket = s3::Bucket::new(
+            &std::env::var("BUZZ_TEST_S3_BUCKET").unwrap_or_else(|_| "buzz-git".into()),
+            s3::Region::Custom {
+                region: "us-east-1".into(),
+                endpoint: std::env::var("BUZZ_TEST_S3_ENDPOINT").unwrap(),
+            },
+            s3::creds::Credentials::new(
+                Some("buzz_dev"),
+                Some("buzz_dev_secret"),
+                None,
+                None,
+                None,
+            )
+            .unwrap(),
+        )
+        .unwrap()
+        .with_path_style();
+        bucket.delete_object(&key).await.unwrap();
+        let admin = f.owner.public_key().to_hex();
+        sqlx::query("INSERT INTO relay_members (community_id,pubkey,role) VALUES ($1,$2,'admin') ON CONFLICT (community_id,pubkey) DO UPDATE SET role='admin'")
+            .bind(f.tenant.community().as_uuid()).bind(&admin).execute(&f.pool).await.unwrap();
+        let (_, refused) = try_govern(&f, &f.owner, "floor", EMPTY_FLOOR).await;
+        let reason = format!("{refused:?}");
+        assert!(
+            refused.is_err() && reason.contains(&repo.to_string()),
+            "a failed check refuses the enable and names the repository: {reason}"
+        );
+        assert_eq!(row(&f).await.as_deref(), Some(m0.as_str()));
+        f.state.git_store.put_manifest(&bytes).await.unwrap();
+        let (_, retried) = try_govern(&f, &f.owner, "floor", EMPTY_FLOOR).await;
+        retried.unwrap();
+        let write = committed_for_write(&f.state, &f.tenant, &repo)
+            .await
+            .map(|loaded| loaded.map(|(_, digest, _)| digest))
+            .map_err(|refused| refused.status());
+        assert_eq!(write, Ok(Some(d2)), "the retried enable adopted the chain");
+    }
+
     // ---- PR 9873 r9 lane A: stranded repositories ----------------------
 
     /// Hydrate `loaded` as receive-pack does into a fresh scratch dir named

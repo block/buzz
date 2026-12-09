@@ -396,6 +396,22 @@ pub async fn channel_closed(tx: &mut CommunityTx, channel: Uuid) -> Result<bool>
     Ok(open != Some(true))
 }
 
+/// Every repository in the transaction's community with a committed manifest.
+pub async fn repos_with_manifest(tx: &mut CommunityTx) -> Result<Vec<RepoCoordinate>> {
+    let community = tx.community();
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT owner_pubkey, repo_id FROM git_repo_names \
+         WHERE community_id = $1 AND manifest IS NOT NULL",
+    )
+    .bind(community.as_uuid())
+    .fetch_all(tx.conn())
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(owner, name)| RepoCoordinate { owner, name })
+        .collect())
+}
+
 /// Whether the community admits only roster members, read in the caller's
 /// transaction so a Git decision applies the setting it read with its other
 /// authority ([`Db::community_requires_relay_membership`]). An inactive
@@ -693,30 +709,6 @@ impl Db {
         .fetch_optional(&mut *connection)
         .await?;
         Ok(manifest.flatten())
-    }
-
-    /// Every repository in `community` with a committed manifest.
-    #[datastore_span(name = "git_repos_with_manifest", system = "postgresql")]
-    pub async fn git_repos_with_manifest(
-        &self,
-        community: CommunityId,
-    ) -> Result<Vec<RepoCoordinate>> {
-        let mut connection = crate::observability::acquire_writer(
-            &self.pool,
-            crate::observability::WriterOperation::Authorization,
-        )
-        .await?;
-        let rows: Vec<(String, String)> = sqlx::query_as(
-            "SELECT owner_pubkey, repo_id FROM git_repo_names \
-             WHERE community_id = $1 AND manifest IS NOT NULL",
-        )
-        .bind(community.as_uuid())
-        .fetch_all(&mut *connection)
-        .await?;
-        Ok(rows
-            .into_iter()
-            .map(|(owner, name)| RepoCoordinate { owner, name })
-            .collect())
     }
 
     /// [`bind_channel`] in its own transaction, for paths outside a land.

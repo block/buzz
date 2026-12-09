@@ -45,48 +45,38 @@ async fn link_nip_oa_owner(
     Ok(())
 }
 
-/// A document's first version can bring a repository under governance: the
-/// floor every repository, the others their own. Adopt each one's pending
-/// legacy pushes first, which governance would otherwise strand
-/// (`docs/git-on-object-storage.md`, rollout).
+/// A document's first version brings the repositories in its scope that
+/// nothing governs yet under governance. Adopt each one's pending legacy
+/// pushes first, which governance would otherwise strand
+/// (`docs/git-on-object-storage.md`, rollout). The command's own checks run
+/// first, in a transaction that changes nothing, so a command that will be
+/// refused, or is a replay, touches no repository and no object; the
+/// governance transaction checks everything again.
 async fn adopt_before_governing(
     tenant: &TenantContext,
     state: &AppState,
     event: &Event,
-    command: &Command,
 ) -> Result<(), IngestError> {
-    use buzz_core::governance::{DocumentId, ExpectedHead};
-    if command.expected != ExpectedHead::Absent {
-        return Ok(());
-    }
-    let repos = match &command.document {
-        DocumentId::Trusted => return Ok(()),
-        // Only a community admin's floor can apply (`authorize` decides),
-        // so nobody else's command costs a sweep.
-        DocumentId::Floor => {
-            let signer = state
-                .db
-                .get_relay_member(
-                    buzz_db::Scope::Home(tenant.community()),
-                    &event.pubkey.to_hex(),
-                )
-                .await
-                .map_err(db_error)?;
-            if !signer.is_some_and(|m| matches!(m.role.as_str(), "owner" | "admin")) {
-                return Ok(());
-            }
-            state
-                .db
-                .git_repos_with_manifest(tenant.community())
-                .await
-                .map_err(db_error)?
-        }
-        document => document.repo().into_iter().cloned().collect(),
-    };
+    let mut tx = state
+        .db
+        .begin_event_write_transaction(buzz_db::WriteScope::Community(tenant.community()))
+        .await
+        .map_err(db_error)?;
+    let open = !crate::members_only::in_tx(state, &mut tx)
+        .await
+        .map_err(db_error)?;
+    let repos = buzz_db::governance::newly_governed(&mut tx, event, open)
+        .await
+        .map_err(db_error)?;
+    tx.rollback().await.map_err(db_error)?;
     for repo in &repos {
         crate::api::git::land::adopt_before_governing(state, tenant, repo)
             .await
-            .map_err(|_| IngestError::Internal("error: governance unavailable".into()))?;
+            .map_err(|_| {
+                IngestError::Internal(format!(
+                    "error: governance unavailable: could not check {repo} for a pending push"
+                ))
+            })?;
     }
     Ok(())
 }
@@ -103,7 +93,7 @@ pub(super) async fn apply(
         ));
     }
     link_nip_oa_owner(tenant, state, event).await?;
-    adopt_before_governing(tenant, state, event, &command).await?;
+    adopt_before_governing(tenant, state, event).await?;
     let mut tx = state
         .db
         .begin_event_write_transaction(buzz_db::WriteScope::Community(tenant.community()))
