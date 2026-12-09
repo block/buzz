@@ -161,3 +161,22 @@ normalized away the violation. The checker assumes you *did not*.
 Each failure mode has a unit test in
 `crates/buzz-conformance/src/checker.rs::tests` proving the gate bites
 when you'd want it to.
+
+### Desktop Git authentication in enforce mode
+
+The live harness isolates one lap, records its upstream HTTP request count before
+authentication (including refusals), and captures two JSONL files. Run
+`cargo run -p buzz-conformance --bin git-auth-replay -- PROVIDER_JSONL RELAY_JSONL EXPECTED_REQUESTS`.
+The package test runner exercises the same executable with committed fixtures.
+
+- Desktop emits `issued {event_id, scope_repo, scope_op}` before returning a
+  proof. The canonical absolute repo root and Git service come from the stored
+  handle used in the signing decision.
+- Relay emits `begin {request_id}` at ingress and
+  `decision {request_id, event_id, repo, service, nip98_ok, fi_ok, accepted}`
+  from the decision. Repo and service describe the routed request. A refusal
+  may have null repo, service or event ID. A guard dropped before recording
+  the outcome emits `missing_decision {request_id}`.
+- Each object has an `action` discriminator. Services are `git-upload-pack`
+  or `git-receive-pack`. The public NIP-98 event ID joins the two files.
+  Headers, signatures, tokens and pack data stay out of both.
