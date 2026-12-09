@@ -12,8 +12,8 @@ use uuid::Uuid;
 
 use crate::client::{extract_d_tag, extract_p_tags, print_create_response, BuzzClient};
 use crate::commands::channels::{
-    cmd_add_channel_member, cmd_remove_channel_member, cmd_update_channel, relay_supports,
-    ChannelSummary,
+    add_channel_members, cmd_remove_channel_member, cmd_update_channel, read_member_pubkeys,
+    relay_supports, ChannelSummary,
 };
 use crate::error::CliError;
 use crate::validate::{parse_uuid, validate_hex64};
@@ -288,6 +288,9 @@ pub async fn cmd_update_group(
             "give --name or --description to change".into(),
         ));
     }
+    if let Some(error) = name.and_then(buzz_core::channel::channel_name_error) {
+        return Err(CliError::Usage(error.replacen("channel", "group", 1)));
+    }
     let group_id = parse_uuid(group_id)?;
     require_groups_support(client).await?;
     require_group(client, group_id).await?;
@@ -317,16 +320,14 @@ pub async fn cmd_add_group_members(
     role: Option<crate::GroupRoleArg>,
 ) -> Result<(), CliError> {
     let group_id = parse_uuid(group_id)?;
-    for pubkey in pubkeys {
-        validate_hex64(pubkey)?;
-    }
+    let (pubkeys, single_add) = read_member_pubkeys(pubkeys, pubkeys_file)?;
     require_groups_support(client).await?;
     require_group(client, group_id).await?;
-    cmd_add_channel_member(
+    add_channel_members(
         client,
         &group_id.to_string(),
-        pubkeys,
-        pubkeys_file,
+        &pubkeys,
+        single_add,
         role.map(|role| role.as_str()),
     )
     .await
@@ -547,6 +548,10 @@ mod tests {
                 .await
                 .unwrap_err();
             assert!(matches!(error, CliError::NotFound(_)), "{id}: {error:?}");
+            let error = cmd_update_group(&client, id, Some("renamed"), None)
+                .await
+                .unwrap_err();
+            assert!(matches!(error, CliError::NotFound(_)), "{id}: {error:?}");
         }
         assert!(relay.submitted.lock().unwrap().is_empty());
 
@@ -566,6 +571,30 @@ mod tests {
         assert_eq!(tag_values(&submitted[0], "h"), vec![GROUP]);
         assert_eq!(tag_values(&submitted[0], "p"), vec![person]);
         assert_eq!(tag_values(&submitted[0], "role"), vec!["owner"]);
+    }
+
+    /// A bad name or pubkeys file is a usage error before any relay call.
+    /// Mutation: move the `update` name check or the `add` file read after
+    /// `require_group` → RED.
+    #[tokio::test]
+    async fn bad_input_fails_before_any_relay_call() {
+        let (client, relay) = relay(vec![GROUPS_EXTENSION]).await;
+        for name in ["", "###"] {
+            let error = cmd_update_group(&client, GROUP, Some(name), None)
+                .await
+                .unwrap_err();
+            let CliError::Usage(message) = error else {
+                panic!("{name:?}: {error:?}");
+            };
+            assert_eq!(message, "group name is required");
+        }
+        let missing = std::env::temp_dir().join(format!("buzz-no-such-file-{}", Uuid::new_v4()));
+        let error = cmd_add_group_members(&client, GROUP, &[], missing.to_str(), None)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, CliError::Usage(_)), "{error:?}");
+        assert!(relay.filters.lock().unwrap().is_empty());
+        assert!(relay.submitted.lock().unwrap().is_empty());
     }
 
     /// The lookup that gates a write reads from the writer, and names the

@@ -1898,10 +1898,33 @@ pub async fn cmd_add_channel_member(
     pubkeys_file: Option<&str>,
     role: Option<&str>,
 ) -> Result<(), CliError> {
-    // A lone `--pubkey` keeps the single-add output and errors unchanged.
+    let (pubkeys, single_add) = read_member_pubkeys(pubkeys, pubkeys_file)?;
+    add_channel_members(client, channel_id, &pubkeys, single_add, role).await
+}
+
+/// The people a `--pubkey`/`--pubkeys-file` add names, checked and without
+/// repeats, and whether it is a single add: a lone `--pubkey`, which keeps
+/// the single-add output and errors unchanged.
+pub(crate) fn read_member_pubkeys(
+    pubkeys: &[String],
+    pubkeys_file: Option<&str>,
+) -> Result<(Vec<String>, bool), CliError> {
     let single_add = pubkeys.len() == 1 && pubkeys_file.is_none();
     let file_text = pubkeys_file.map(read_file_or_stdin).transpose()?;
-    let pubkeys = collect_member_pubkeys(pubkeys, file_text.as_deref())?;
+    Ok((
+        collect_member_pubkeys(pubkeys, file_text.as_deref())?,
+        single_add,
+    ))
+}
+
+/// Add `pubkeys`, from [`read_member_pubkeys`], to a channel.
+pub(crate) async fn add_channel_members(
+    client: &BuzzClient,
+    channel_id: &str,
+    pubkeys: &[String],
+    single_add: bool,
+    role: Option<&str>,
+) -> Result<(), CliError> {
     let channel_uuid = parse_uuid(channel_id)?;
 
     let typed_role = match role {
@@ -1917,7 +1940,7 @@ pub async fn cmd_add_channel_member(
             )))
         }
     };
-    if let (true, [pubkey]) = (single_add, pubkeys.as_slice()) {
+    if let (true, [pubkey]) = (single_add, pubkeys) {
         let resp = send_add_members(
             client,
             channel_uuid,

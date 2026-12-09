@@ -19,6 +19,7 @@
 use super::{DeliveryState, ForwardOutcome, StoreError};
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
+use std::sync::Arc;
 use uuid::Uuid;
 
 /// The group a message joins, and what it does to the group's first message.
@@ -47,10 +48,10 @@ pub struct NewMessage {
     /// The rendered message text, or why the filter or message expression
     /// failed.
     /// A failed message is stored terminal so the failure stays visible.
-    pub content: Result<String, String>,
+    pub content: Result<Arc<str>, String>,
     /// The rendered `message_data_expr` as compact JSON, when the integration
     /// sets one and the message did not fail.
-    pub data: Option<String>,
+    pub data: Option<Arc<str>>,
 }
 
 /// Result of fanning out one claimed delivery.
@@ -150,7 +151,7 @@ pub trait OutboxStore: Send + Sync {
 /// The stored state of a new message.
 pub(crate) fn initial_state(message: &NewMessage) -> (DeliveryState, &str, Option<String>) {
     match &message.content {
-        Ok(content) => (DeliveryState::Queued, content.as_str(), None),
+        Ok(content) => (DeliveryState::Queued, content, None),
         Err(error) => (DeliveryState::Failed, "", Some(storable(error))),
     }
 }

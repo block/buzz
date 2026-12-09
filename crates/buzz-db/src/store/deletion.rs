@@ -10787,6 +10787,17 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
                 .into_iter()
                 .map(CommunityId::from_uuid)
                 .collect();
+        crate::search_index::register_first(
+            &db.pool,
+            crate::search_index::GenerationNames {
+                index_name: "test-messages-v1-g1".into(),
+                write_alias: "test-messages-write".into(),
+            },
+            1,
+            true,
+        )
+        .await
+        .expect("register first generation");
         let step = crate::search_backfill::step(
             &db.pool,
             1,
