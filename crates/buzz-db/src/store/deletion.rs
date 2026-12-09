@@ -12811,7 +12811,10 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         let (request, inventory) = inventoried_request(&db, &store).await;
         let community = *request.community_id.as_uuid();
         let bystander = *db
-            .ensure_configured_community(&format!("bystander-{}.example", Uuid::new_v4().simple()))
+            .ensure_configured_community(
+                crate::Scope::Fleet,
+                &format!("bystander-{}.example", Uuid::new_v4().simple()),
+            )
             .await
             .expect("create bystander community")
             .id
@@ -12853,7 +12856,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         assert!(
             crate::begin_community_event_write_transaction(
                 &db.pool,
-                request.community_id,
+                crate::WriteScope::Community(request.community_id),
                 crate::observability::WriterOperation::EventWrite,
             )
             .await
