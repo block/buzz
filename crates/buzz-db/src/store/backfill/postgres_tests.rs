@@ -355,7 +355,10 @@ async fn set_community(pool: &PgPool, community: CommunityId, state: &str, delet
 
 /// Hold the row lock on `id` without changing the row, until the returned
 /// transaction ends.
-async fn hold_row_lock(pool: &PgPool, id: &BackfillId) -> sqlx::Transaction<'static, sqlx::Postgres> {
+async fn hold_row_lock(
+    pool: &PgPool,
+    id: &BackfillId,
+) -> sqlx::Transaction<'static, sqlx::Postgres> {
     let mut tx = pool.begin().await.expect("begin");
     sqlx::query("SELECT 1 FROM backfills WHERE id = $1 FOR UPDATE")
         .bind(id.as_str())
@@ -910,9 +913,10 @@ async fn controls_converge_and_report_conflicts() {
     assert!(
         matches!(store.pause(&id).await.expect("pause"), Control::Conflict(r) if r.state == BackfillState::Pending)
     );
+    // `retry` of a failed start lands in `pending`, so a repeat converges.
     assert!(matches!(
         store.retry(&id).await.expect("retry"),
-        Control::Conflict(_)
+        Control::Unchanged(r) if r.state == BackfillState::Pending
     ));
     store.start(&definition, &limits()).await.expect("start");
     let generation = row(&store, &definition).await.generation;
@@ -1267,7 +1271,9 @@ async fn a_claim_that_expires_while_its_write_waits_on_a_lock_is_rejected() {
                 match write {
                     "batch" => format!(
                         "{:?}",
-                        store.run_batch(definition.as_ref(), &claim, &limits()).await
+                        store
+                            .run_batch(definition.as_ref(), &claim, &limits())
+                            .await
                     ),
                     "renew" => format!("{:?}", store.renew(&claim, lease).await),
                     _ => format!(
@@ -1457,7 +1463,10 @@ async fn replicas_racing_on_a_due_start_make_one_attempt() {
     assert_eq!(after.attempts, 1, "one capture, one attempt");
     assert!(
         matches!(
-            store.start_when_due(&definition, &limits).await.expect("start"),
+            store
+                .start_when_due(&definition, &limits)
+                .await
+                .expect("start"),
             Control::Unchanged(_)
         ),
         "a start in its backoff is left alone"

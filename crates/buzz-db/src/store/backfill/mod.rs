@@ -87,16 +87,38 @@ macro_rules! claimable {
 macro_rules! failure_accounting {
     ($kind:literal, $max:literal, $initial:literal, $cap:literal) => {
         concat!(
-            "attempts = CASE WHEN ", $kind, " = 'retryable' THEN attempts + 1 ELSE attempts END, \
-             state = CASE WHEN ", $kind, " = 'blocked' THEN 'blocked' \
-                 WHEN ", $kind, " = 'retryable' AND attempts + 1 >= ", $max, " THEN 'failed' \
+            "attempts = CASE WHEN ",
+            $kind,
+            " = 'retryable' THEN attempts + 1 ELSE attempts END, \
+             state = CASE WHEN ",
+            $kind,
+            " = 'blocked' THEN 'blocked' \
+                 WHEN ",
+            $kind,
+            " = 'retryable' AND attempts + 1 >= ",
+            $max,
+            " THEN 'failed' \
                  ELSE state END, \
-             retry_at = CASE WHEN ", $kind, " = 'blocked' \
-                     OR (", $kind, " = 'retryable' AND attempts + 1 >= ", $max, ") THEN NULL \
-                 WHEN ", $kind, " = 'deferred' \
-                     THEN clock_timestamp() + make_interval(secs => ", $cap, "::float8) \
+             retry_at = CASE WHEN ",
+            $kind,
+            " = 'blocked' \
+                     OR (",
+            $kind,
+            " = 'retryable' AND attempts + 1 >= ",
+            $max,
+            ") THEN NULL \
+                 WHEN ",
+            $kind,
+            " = 'deferred' \
+                     THEN clock_timestamp() + make_interval(secs => ",
+            $cap,
+            "::float8) \
                  ELSE clock_timestamp() + make_interval(secs => \
-                     LEAST(", $cap, "::float8, ", $initial, "::float8 * power(2::float8, attempts))) END"
+                     LEAST(",
+            $cap,
+            "::float8, ",
+            $initial,
+            "::float8 * power(2::float8, attempts))) END"
         )
     };
 }
@@ -337,11 +359,12 @@ impl BackfillStore {
         set_batch_timeouts(&mut tx.tx, limits).await?;
         if when_due {
             // Another replica holding the lock is already starting it.
-            let locked = sqlx::query("SELECT 1 FROM backfills WHERE id = $1 FOR UPDATE SKIP LOCKED")
-                .bind(id.as_str())
-                .fetch_optional(&mut *tx.tx)
-                .await?
-                .is_some();
+            let locked =
+                sqlx::query("SELECT 1 FROM backfills WHERE id = $1 FOR UPDATE SKIP LOCKED")
+                    .bind(id.as_str())
+                    .fetch_optional(&mut *tx.tx)
+                    .await?
+                    .is_some();
             if !locked {
                 drop(tx);
                 return Ok(match self.get(id).await? {
@@ -989,10 +1012,12 @@ async fn record_start_failure(
 /// A batch `COMMIT` whose acknowledgement did not arrive in time. The
 /// outcome is unknown, so nothing is recorded against the attempt.
 fn commit_timed_out() -> DbError {
-    DbError::Unavailable(crate::error::DriverError(sqlx::Error::Io(std::io::Error::new(
-        std::io::ErrorKind::TimedOut,
-        "backfill batch COMMIT acknowledgement timed out",
-    ))))
+    DbError::Unavailable(crate::error::DriverError(sqlx::Error::Io(
+        std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "backfill batch COMMIT acknowledgement timed out",
+        ),
+    )))
 }
 
 fn bounded_description(description: &str) -> String {

@@ -377,7 +377,10 @@ async fn a_failed_automatic_start_keeps_the_relay_up_behind_a_closed_gate() {
     .expect("the worker attempts the start");
     assert_eq!(failed.state, BackfillState::Pending);
     assert_eq!(failed.last_error.as_deref(), Some("source not ready"));
-    assert!(failed.retry_at.is_some(), "the next start waits out a backoff");
+    assert!(
+        failed.retry_at.is_some(),
+        "the next start waits out a backoff"
+    );
     assert!(gate.load(Ordering::Acquire), "the gate stays closed");
 
     // After the backoff the worker starts and completes it.
