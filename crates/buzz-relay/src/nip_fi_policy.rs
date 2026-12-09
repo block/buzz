@@ -29,7 +29,9 @@ impl PolicySource for buzz_db::Db {
         async move {
             self.community_auth_policy_lease_for_host(Scope::Fleet, host)
                 .await
-                .map_err(|_| ())
+                .map_err(|error| {
+                    tracing::warn!(error_kind = %error.kind(), "host policy lease fill failed");
+                })
         }
         .boxed()
     }

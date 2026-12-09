@@ -835,7 +835,8 @@ pub struct DbConfig {
 impl Default for DbConfig {
     /// Sized for a single relay pod against PG max_connections=100.
     /// Staging measured 51 idle + 1 active out of 50 — most connections sat unused.
-    /// At 20 main + 5 audit = 25/pod, four relay pods fit within the PG limit.
+    /// Per pod: 20 main + 5 audit + 1 fence probe + 1 push enqueue + 4 host
+    /// policy = 31, so three relay pods fit within the PG limit.
     fn default() -> Self {
         Self {
             push_enabled: false,
