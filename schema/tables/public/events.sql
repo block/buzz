@@ -39,6 +39,11 @@ CREATE TABLE events (
     delivered_at BIGINT,
     -- NULL is unresolved. An empty string marks a confirmed non-repo event.
     repo_coordinate TEXT,
+    CONSTRAINT events_repo_coordinate_shape CHECK (
+        repo_coordinate IS NULL
+        OR repo_coordinate = ''
+        OR repo_coordinate ~ '^(30617:[0-9a-f]{64}:|30618:)[^:]+$'
+    ),
     PRIMARY KEY (community_id, created_at, id)
 ) PARTITION BY RANGE (created_at);
 
