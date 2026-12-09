@@ -869,6 +869,7 @@ impl Db {
     /// A governed repository accepts only the exact announcement seed. A
     /// read observes the digest; a write or enable pins it. None means the
     /// cache was refused.
+    #[datastore_span(name = "git_repo_bootstrap_manifest", system = "postgresql")]
     pub async fn git_repo_bootstrap_manifest(
         &self,
         community: CommunityId,
@@ -885,7 +886,8 @@ impl Db {
         .await?;
         crate::governance::fence_community_shared(&mut tx, community).await?;
         let existing: Option<Option<String>> = sqlx::query_scalar(
-            "SELECT manifest FROM git_repo_names WHERE community_id = $1 AND repo_id = $2 AND owner_pubkey = $3 FOR UPDATE",
+            "SELECT manifest FROM git_repo_names \
+             WHERE community_id = $1 AND repo_id = $2 AND owner_pubkey = $3 FOR UPDATE",
         )
         .bind(community.as_uuid())
         .bind(&repo.name)
@@ -901,9 +903,16 @@ impl Db {
             return Ok(None);
         }
         if pin && existing.is_some() {
-            sqlx::query("UPDATE git_repo_names SET manifest = $4 WHERE community_id = $1 AND repo_id = $2 AND owner_pubkey = $3")
-                .bind(community.as_uuid()).bind(&repo.name).bind(&repo.owner).bind(digest)
-                .execute(tx.conn()).await?;
+            sqlx::query(
+                "UPDATE git_repo_names SET manifest = $4 \
+                 WHERE community_id = $1 AND repo_id = $2 AND owner_pubkey = $3",
+            )
+            .bind(community.as_uuid())
+            .bind(&repo.name)
+            .bind(&repo.owner)
+            .bind(digest)
+            .execute(tx.conn())
+            .await?;
         }
         tx.commit().await?;
         Ok(Some(digest.to_owned()))

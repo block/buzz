@@ -7076,6 +7076,39 @@ mod external_infra {
         }
     }
 
+    #[tokio::test]
+    #[ignore = "requires isolated Postgres, Redis and MinIO"]
+    async fn governed_first_load_accepts_the_announcement_seed() {
+        use super::super::super::land::{committed_for_read, committed_for_write, coordinate};
+        let mut f = Fixture::new().await;
+        let event = announce_fresh(&mut f, nostr::Timestamp::now());
+        let announced = store_announcement(&f, &event).await;
+        assert!(announced.reserved);
+        f.floor().await;
+        crate::handlers::side_effects::seed_repo_announcement(
+            &f.tenant,
+            &event,
+            &f.state,
+            (&announced).into(),
+            &Default::default(),
+        )
+        .await
+        .unwrap();
+        let repo = coordinate(&f.owner.public_key().to_hex(), &f.repo);
+        let (digest, manifest) = committed_for_read(&f.state, &f.tenant, &repo)
+            .await
+            .unwrap()
+            .expect("read the announcement");
+        assert!(manifest.is_seed());
+        assert_eq!(row(&f).await, None);
+        let (_, written, _) = committed_for_write(&f.state, &f.tenant, &repo)
+            .await
+            .unwrap()
+            .expect("pin the announcement");
+        assert_eq!(written, digest);
+        assert_eq!(row(&f).await, Some(digest));
+    }
+
     // ---- PR 9873 r9 lane A: stranded repositories ----------------------
 
     /// Hydrate `loaded` as receive-pack does into a fresh scratch dir named
