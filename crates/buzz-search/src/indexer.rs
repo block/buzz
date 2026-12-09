@@ -1485,11 +1485,11 @@ impl Indexer {
                     "search index generation is no longer writable after index creation; deleting orphan index"
                 );
                 if let Err(err) = self.index.at(&generation).delete().await {
-                    warn!(
+                    error!(
                         index = %generation.index_name,
                         generation = generation.generation,
                         error = %err,
-                        "failed to delete orphan search index"
+                        "failed to delete orphan search index; delete it manually"
                     );
                 }
                 return Ok(Ok(None));

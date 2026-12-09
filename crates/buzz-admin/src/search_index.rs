@@ -26,9 +26,10 @@ pub enum SearchIndexCommand {
     /// complete, its mapping version matches, and no `building` generation
     /// exists.
     Start,
-    /// Abort a `building` generation: delete its index, mark it `retired`, and
+    /// Abort a `building` generation: fence it (`building` -> `retiring`) and
     /// restore `search_backfill` rows to the `active` generation as complete
-    /// so `active` is not re-backfilled.
+    /// in one transaction so `active` is not re-backfilled, then delete its
+    /// index and mark it `retired`.
     Abort {
         /// The `building` generation to abort.
         #[arg(long)]

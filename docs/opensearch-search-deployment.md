@@ -150,10 +150,14 @@ tagged rows into `active` instead of `building`.
    generation's backfill while one exists) until `"created": true` and
    `"backfill_remaining": 0`.
 4. **To cancel instead of promoting**, run
-   `buzz-admin search-index abort --generation <B>`. It deletes the `building`
-   index, marks it `retired`, and in the same transaction restores
-   `search_backfill` rows to the `active` generation as complete so `active` is
-   not re-backfilled. Leftover rows tagged for `<B>` are dropped at claim time.
+   `buzz-admin search-index abort --generation <B>`. In one serialized
+   transaction it fences `<B>` (`building` → `retiring`, preventing a concurrent
+   `promote`) and restores `search_backfill` rows to the `active` generation as
+   complete so `active` is not re-backfilled; then it deletes the `<B>` index,
+   verifies it is gone, and marks `<B>` `retired`. Leftover rows tagged for
+   `<B>` are dropped at claim time. (If the OpenSearch delete fails, `<B>` stays
+   `retiring` and can be cleaned up with
+   `buzz-admin search-index retire --generation <B>`.)
 5. **To cut over**, run `buzz-admin search-index promote --generation <B>`.
    Before switching, `promote` checks four guards (each with an explicit CLI
    override):

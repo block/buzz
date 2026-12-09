@@ -87,15 +87,20 @@ pub(crate) async fn enable(pool: &PgPool) -> Result<()> {
                       AND column_name = 'generation' \
                 ) \
                 AND to_regclass('public.search_index_version') IS NOT NULL \
-                AND to_regclass('public.search_index_generations') IS NOT NULL",
+                AND EXISTS ( \
+                    SELECT 1 FROM information_schema.columns \
+                    WHERE table_schema = 'public' \
+                      AND table_name = 'search_index_generations' \
+                      AND column_name = 'promoted_at' \
+                )",
     )
     .fetch_one(pool)
     .await?;
     if !exists {
         return Err(crate::DbError::InvalidData(
             "the search_outbox table (with parked_at and generation), search_index_version \
-             sequence or search_index_generations table is missing; run migrations before \
-             enabling search indexing"
+             sequence or search_index_generations table (with promoted_at) is missing; run \
+             migrations before enabling search indexing"
                 .into(),
         ));
     }
