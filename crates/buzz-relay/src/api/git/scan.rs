@@ -110,7 +110,7 @@ pub(super) async fn push(
 
 /// `<new tips>` then `^<tips in force>`, one per line, for `--stdin`;
 /// empty when the push brings no tip.
-fn revs(before: &BTreeMap<String, String>, after: &BTreeMap<String, String>) -> String {
+pub(super) fn revs(before: &BTreeMap<String, String>, after: &BTreeMap<String, String>) -> String {
     let mut revs = String::new();
     for oid in after.values().filter(|o| *o != ZERO_OID) {
         revs.push_str(oid);

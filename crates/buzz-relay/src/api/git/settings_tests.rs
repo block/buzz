@@ -1885,9 +1885,14 @@ mod external_infra {
                 &self.owner.public_key().to_hex(),
                 &self.repo,
             );
-            let brought = super::super::super::introducers::read(push.path(), &updates)
-                .await
-                .unwrap();
+            let brought = super::super::super::introducers::read(
+                push.path(),
+                &parent.parent.refs,
+                &workspace.refs,
+                &updates,
+            )
+            .await
+            .unwrap();
             let pusher = pusher.public_key().to_bytes();
             let verdict = super::super::super::land::land(
                 &self.state,
@@ -1899,7 +1904,7 @@ mod external_infra {
                     seen: parent.parent_digest.as_deref(),
                     new: prepared.digest(),
                     updates: &updates,
-                    brought: brought.as_deref(),
+                    brought: brought.brought.as_deref(),
                     issuer_until,
                     notice: Some(super::super::super::land::Notice {
                         tenant: &self.tenant,
@@ -1913,7 +1918,7 @@ mod external_infra {
                         &repo,
                         &pusher,
                         &updates,
-                        brought.as_deref(),
+                        brought.per_ref.as_deref(),
                         scan.verdict,
                         issuer_until.is_some(),
                     )
@@ -2121,8 +2126,8 @@ mod external_infra {
     fn limits(parent_hydrated_bytes: u64) -> super::super::super::cas_publish::PublishLimits {
         super::super::super::cas_publish::PublishLimits {
             parent_hydrated_bytes,
-            max_pack_bytes: 1024 * 1024,
-            max_repo_bytes: 2 * 1024 * 1024,
+            max_pack_bytes: 4 * 1024 * 1024,
+            max_repo_bytes: 8 * 1024 * 1024,
         }
     }
 
@@ -4778,6 +4783,13 @@ mod external_infra {
                 String::new(),
             ),
             (
+                "long",
+                "long.txt",
+                "new content".to_string(),
+                false,
+                super::super::super::introducers::Error::NewRefLimit.to_string(),
+            ),
+            (
                 "example",
                 "config.txt",
                 format!("key = {example}\n"),
@@ -4803,6 +4815,19 @@ mod external_infra {
                 &[&id[..], &["commit", "-qm", "remove config"]].concat(),
             )
             .await;
+            if branch == "long" {
+                for _ in 0..3 {
+                    git(
+                        &clone,
+                        &[
+                            &id[..],
+                            &["commit", "--allow-empty", "-qm", "extend history"],
+                        ]
+                        .concat(),
+                    )
+                    .await;
+                }
+            }
             let tip = git(&clone, &["rev-parse", "HEAD"]).await.trim().to_string();
             let before = f.snapshot().await.digest;
             let packs_before = pack_keys(&bucket).await;
@@ -4812,6 +4837,14 @@ mod external_infra {
             super::super::super::transport::harden_git_env(&mut push);
             let pushed = push.output().await.unwrap();
             let said = String::from_utf8_lossy(&pushed.stdout);
+            if branch == "long" {
+                let receipt: Option<String> = sqlx::query_scalar(
+                    "SELECT detail->>'stage' FROM audit_log WHERE community_id=$1 AND action='git_refused' AND detail->'updates'->0->>'ref'='refs/heads/long'",
+                ).bind(f.tenant.community().as_uuid()).fetch_optional(&f.pool).await.unwrap();
+                let packed =
+                    stored_since(&bucket, &packs_before, &scratch.join("limit-check"), &blob).await;
+                assert_eq!((receipt.as_deref(), packed), (Some("attribution"), false));
+            }
             assert_eq!(pushed.status.success(), lands, "{branch}: {said}");
             if !lands {
                 let ng: Vec<&str> = said.lines().filter(|l| l.starts_with('!')).collect();
@@ -4829,8 +4862,12 @@ mod external_infra {
                 .unwrap();
                 assert_eq!(
                     stage.as_deref(),
-                    Some("scan"),
-                    "{branch}: receipted at the scan"
+                    Some(if branch == "long" {
+                        "attribution"
+                    } else {
+                        "scan"
+                    }),
+                    "{branch}: refusal receipt"
                 );
             }
             assert_eq!(
@@ -5513,15 +5550,26 @@ mod external_infra {
             Verdict::Landed
         );
 
+        let alias_receipt: serde_json::Value = sqlx::query_scalar(
+            "SELECT detail FROM audit_log WHERE community_id=$1 AND object_id=$2 AND action='git_landed' ORDER BY seq DESC LIMIT 1",
+        ).bind(community.as_uuid()).bind(repo.to_string()).fetch_one(&f.pool).await.unwrap();
+        assert_eq!(alias_receipt["updates"][0]["ref"], "refs/heads/staging");
+        assert_eq!(
+            alias_receipt["brought"],
+            serde_json::json!([]),
+            "an alias adds no commits to the repository"
+        );
+
         let (push, parent) = hydrate().await;
         git(push.path(), &["update-ref", "refs/heads/main", &x]).await;
-        for prior in [&f.member, &f.maintainer] {
-            approve(prior, &x, &base).await;
-            assert!(matches!(
+        approve(&f.maintainer, &x, &base).await;
+        assert!(
+            matches!(
                 f.land_push_as(&f.owner, &push, &parent).await,
                 Verdict::Refused(_)
-            ));
-        }
+            ),
+            "the original introducer cannot approve a promotion"
+        );
         let add_reviewer = || async {
             let key = Keys::generate();
             f.state
@@ -5558,32 +5606,102 @@ mod external_infra {
             f.land_push_as(&f.owner, &push, &parent).await,
             Verdict::Refused(_)
         ));
-        let reviewer = add_reviewer().await;
-        approve(&reviewer, &x, &base).await;
+        approve(&f.member, &x, &base).await;
         assert_eq!(
             f.land_push_as(&f.owner, &push, &parent).await,
+            Verdict::Landed,
+            "the alias creator can approve"
+        );
+
+        let reviewer = add_reviewer().await;
+        let (push, parent) = hydrate().await;
+        let y = commit(push.path().into(), x.clone(), "new staging work").await;
+        git(push.path(), &["update-ref", "refs/heads/staging", &y]).await;
+        assert_eq!(
+            f.land_push_as(&f.member, &push, &parent).await,
             Verdict::Landed
         );
-        // Five new commits exceed the test walk budget even on promotion.
         let (push, parent) = hydrate().await;
-        let mut tip = x.clone();
-        for _ in 0..5 {
-            tip = commit(push.path().into(), tip, "large promotion").await;
+        git(push.path(), &["update-ref", "refs/heads/main", &y]).await;
+        approve(&f.member, &y, &x).await;
+        assert!(
+            matches!(
+                f.land_push_as(&f.owner, &push, &parent).await,
+                Verdict::Refused(_)
+            ),
+            "a member who adds a commit cannot approve its promotion"
+        );
+        // Remove the only ref reaching y, then point a fresh ref back at it.
+        // Fetch from the previous workspace so the object is available to push.
+        let (remove, parent) = hydrate().await;
+        git(remove.path(), &["update-ref", "-d", "refs/heads/staging"]).await;
+        assert_eq!(
+            f.land_push_as(&f.owner, &remove, &parent).await,
+            Verdict::Landed
+        );
+        let (restore, parent) = hydrate().await;
+        git(
+            restore.path(),
+            &["fetch", push.path().to_str().unwrap(), &y],
+        )
+        .await;
+        git(restore.path(), &["update-ref", "refs/heads/restored", &y]).await;
+        assert_eq!(
+            f.land_push_as(&reviewer, &restore, &parent).await,
+            Verdict::Landed
+        );
+        let restored: serde_json::Value = sqlx::query_scalar(
+            "SELECT detail FROM audit_log WHERE community_id=$1 AND object_id=$2 AND action='git_landed' ORDER BY seq DESC LIMIT 1",
+        ).bind(community.as_uuid()).bind(repo.to_string()).fetch_one(&f.pool).await.unwrap();
+        assert_eq!(restored["updates"][0]["ref"], "refs/heads/restored");
+        assert_eq!(restored["brought"], serde_json::json!([y]));
+
+        // Build a history larger than the production limit in a single Git process.
+        let (push, parent) = hydrate().await;
+        let mut history = String::new();
+        for n in 0..10_001 {
+            use std::fmt::Write;
+            writeln!(
+                history,
+                "commit refs/heads/feat\ncommitter T <t@example.invalid> {} +0000\ndata 1\nx",
+                1_000_000_000 + n
+            )
+            .unwrap();
+            if n == 0 {
+                writeln!(history, "from {x}").unwrap();
+            }
+            history.push('\n');
         }
+        let mut import = tokio::process::Command::new("git");
+        import
+            .current_dir(push.path())
+            .args(["fast-import", "--quiet"])
+            .stdin(std::process::Stdio::piped());
+        super::super::super::transport::harden_git_env(&mut import);
+        let mut child = import.spawn().unwrap();
+        tokio::io::AsyncWriteExt::write_all(&mut child.stdin.take().unwrap(), history.as_bytes())
+            .await
+            .unwrap();
+        assert!(child.wait().await.unwrap().success());
+        let tip = tip(push.path().into(), "refs/heads/feat").await;
         let create = buzz_core::git_perms::RefUpdate {
             ref_name: "refs/heads/large".into(),
             kind: buzz_core::git_perms::UpdateKind::Create,
             old_oid: "0".repeat(40),
             new_oid: tip.clone(),
         };
-        let err = super::super::super::introducers::read(push.path(), &[create])
-            .await
-            .expect_err("over-budget new ref must be refused before land");
+        let err = super::super::super::introducers::read(
+            push.path(),
+            &parent.parent.refs,
+            &[(create.ref_name.clone(), tip.clone())].into(),
+            &[create],
+        )
+        .await
+        .expect_err("over-budget new ref must be refused before land");
         assert_eq!(
             err.to_string(),
             "push that creates a ref exceeds MAX_BROUGHT (4 commit entries per push)"
         );
-        git(push.path(), &["update-ref", "refs/heads/feat", &tip]).await;
         assert_eq!(
             f.land_push_as(&reviewer, &push, &parent).await,
             Verdict::Landed
@@ -5592,6 +5710,38 @@ mod external_infra {
             "SELECT detail ? 'brought' FROM audit_log WHERE community_id=$1 AND object_id=$2 AND action='git_landed' ORDER BY seq DESC LIMIT 1",
         ).bind(community.as_uuid()).bind(repo.to_string()).fetch_one(&f.pool).await.unwrap();
         assert!(!recorded);
+
+        let (alias, parent) = hydrate().await;
+        git(alias.path(), &["update-ref", "refs/heads/long-alias", &tip]).await;
+        let after = super::super::super::cas_publish::snapshot_workspace(alias.path())
+            .await
+            .unwrap();
+        let updates =
+            super::super::super::land::ref_updates(alias.path(), &parent.parent.refs, &after.refs)
+                .await;
+        let attribution = super::super::super::introducers::read(
+            alias.path(),
+            &parent.parent.refs,
+            &after.refs,
+            &updates,
+        )
+        .await
+        .unwrap();
+        assert_eq!(attribution.brought, Some(vec![]));
+        assert!(
+            attribution.per_ref.is_none(),
+            "a new ref also uses the conservative reviewer fallback"
+        );
+        assert_eq!(
+            f.land_push_as(&f.owner, &alias, &parent).await,
+            Verdict::Landed
+        );
+
+        let alias_receipt: serde_json::Value = sqlx::query_scalar(
+            "SELECT detail FROM audit_log WHERE community_id=$1 AND object_id=$2 AND action='git_landed' ORDER BY seq DESC LIMIT 1",
+        ).bind(community.as_uuid()).bind(repo.to_string()).fetch_one(&f.pool).await.unwrap();
+        assert_eq!(alias_receipt["updates"][0]["ref"], "refs/heads/long-alias");
+        assert_eq!(alias_receipt["brought"], serde_json::json!([]));
 
         let (push, parent) = hydrate().await;
         git(push.path(), &["update-ref", "refs/heads/main", &tip]).await;

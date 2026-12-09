@@ -107,7 +107,7 @@ pub(super) struct Change<'a> {
     pub new: &'a str,
     /// The ref changes it makes.
     pub updates: &'a [RefUpdate],
-    pub brought: Option<&'a [Vec<String>]>,
+    pub brought: Option<&'a [String]>,
     /// When the actor's NIP-FI assertion lapses, in enforce mode only.
     pub issuer_until: Option<chrono::DateTime<chrono::Utc>>,
     /// The kind:30618 to commit with the change. `None` only when the change
@@ -276,10 +276,7 @@ pub(super) async fn land(
         }),
     };
     if let Some(brought) = change.brought {
-        entry.detail["brought"] = json!(brought
-            .iter()
-            .flatten()
-            .collect::<std::collections::BTreeSet<_>>());
+        entry.detail["brought"] = json!(brought);
     }
     buzz_audit::AuditService::log_in_transaction_before(&mut tx, entry, None)
         .await
@@ -798,16 +795,15 @@ fn hydrate_failed(repo: &RepoCoordinate, e: HydrateError) -> Response {
     super::transport::hydrate_error_to_response(&repo.owner, &repo.name, e)
 }
 
-/// Record a push the secret scan refused, as the hook records its own: the
-/// scan refuses before anything is stored or any land runs, so this is the
-/// refusal's only record. The push is refused whether or not it commits.
-pub(super) async fn refused_at_scan(
+/// Record a pre-publication refusal before returning the per-ref denials.
+pub(super) async fn refused_before_publish(
     state: &AppState,
     tenant: &TenantContext,
     repo: &RepoCoordinate,
     actor: &[u8],
     updates: &[RefUpdate],
     denials: &[Denial],
+    stage: &str,
 ) {
     let entry = buzz_audit::NewAuditEntry {
         community_id: tenant.community(),
@@ -816,7 +812,7 @@ pub(super) async fn refused_at_scan(
         object_id: Some(repo.to_string()),
         detail: json!({
             "kind": "push",
-            "stage": "scan",
+            "stage": stage,
             "updates": updates.iter().map(|u| json!({
                 "ref": u.ref_name, "old": u.old_oid, "new": u.new_oid, "kind": format!("{:?}", u.kind),
             })).collect::<Vec<_>>(),
@@ -833,7 +829,7 @@ pub(super) async fn refused_at_scan(
         Ok::<_, buzz_audit::AuditError>(())
     };
     if let Err(e) = written.await {
-        error!(%repo, error = %e, "git scan: refusal receipt failed");
+        error!(%repo, error = %e, "git push: refusal receipt failed");
     }
 }
 

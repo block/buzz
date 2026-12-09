@@ -2382,17 +2382,57 @@ async fn finalize_push_inner(
             })
             .collect();
         warn!(owner = %ctx.owner, repo = %ctx.repo, ?denials, "push refused by the secret scan");
-        super::land::refused_at_scan(
+        super::land::refused_before_publish(
             state,
             &ctx.tenant,
             &repo,
             &ctx.pusher.to_bytes(),
             &updates,
             &denials,
+            "scan",
         )
         .await;
         return refused_response(&ctx.pack.stdout, &updates, &denials);
     }
+
+    let attribution = match super::introducers::read(
+        ctx.repo_handle.path(),
+        &ctx.parent_state.parent.refs,
+        &workspace.refs,
+        &updates,
+    )
+    .await
+    {
+        Ok(brought) => brought,
+        Err(e @ super::introducers::Error::NewRefLimit) => {
+            let denials: Vec<_> = updates
+                .iter()
+                .map(|update| buzz_core::git_perms::Denial {
+                    ref_name: update.ref_name.clone(),
+                    reason: e.to_string(),
+                })
+                .collect();
+            super::land::refused_before_publish(
+                state,
+                &ctx.tenant,
+                &repo,
+                &ctx.pusher.to_bytes(),
+                &updates,
+                &denials,
+                "attribution",
+            )
+            .await;
+            return refused_response(&ctx.pack.stdout, &updates, &denials);
+        }
+        Err(e) => {
+            warn!(error = %e, "could not attribute push");
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "push attribution unavailable",
+            )
+                .into_response();
+        }
+    };
 
     // An already-running receive-pack may cross the durable fence after
     // request admission. Revalidate immediately before object-store CAS;
@@ -2453,28 +2493,6 @@ async fn finalize_push_inner(
 
     // Step 7: the land. The decision that binds is taken here, in the
     // transaction that commits the change, under the authority in force now.
-    let brought = match super::introducers::read(ctx.repo_handle.path(), &updates).await {
-        Ok(brought) => brought,
-        Err(e @ super::introducers::Error::NewRefLimit) => {
-            prepared.record("refused");
-            let denials: Vec<_> = updates
-                .iter()
-                .map(|update| buzz_core::git_perms::Denial {
-                    ref_name: update.ref_name.clone(),
-                    reason: e.to_string(),
-                })
-                .collect();
-            return refused_response(&ctx.pack.stdout, &updates, &denials);
-        }
-        Err(e) => {
-            warn!(error = %e, "could not attribute push");
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                "push attribution unavailable",
-            )
-                .into_response();
-        }
-    };
     let pusher = ctx.pusher.to_bytes();
     let verdict = super::land::land(
         state,
@@ -2486,7 +2504,7 @@ async fn finalize_push_inner(
             seen: ctx.parent_state.parent_digest.as_deref(),
             new: prepared.digest(),
             updates: &updates,
-            brought: brought.as_deref(),
+            brought: attribution.brought.as_deref(),
             issuer_until: ctx.issuer_until,
             notice: Some(super::land::Notice {
                 tenant: &ctx.tenant,
@@ -2500,7 +2518,7 @@ async fn finalize_push_inner(
                 &repo,
                 &pusher,
                 &updates,
-                brought.as_deref(),
+                attribution.per_ref.as_deref(),
                 scan.verdict,
                 // A verified assertion admitted the push only in Enforce.
                 ctx.issuer_until.is_some(),
