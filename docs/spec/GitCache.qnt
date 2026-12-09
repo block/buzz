@@ -295,6 +295,12 @@ module gitcache {
   // The enable's sweep, after the command is authorized: adopt any legacy
   // chain built on the row through `adopted`. The check can fail (a
   // manifest GET or the adoption write). It never seeds a missing row.
+  // Code at 9ee6294a0: `newly_governed` (buzz-db store/governance.rs) runs
+  // the command's own `admit` and keeps only repos `governed()` says are
+  // ungoverned, which is `not(governed)` here; the sweep is
+  // `adopt_before_governing` (relay handlers/governance.rs, api/git/land.rs).
+  // That authorization precedes it is assumed, not modeled; the test
+  // r9_a_refused_or_replayed_enable_touches_no_repository checks it.
   action sweep = all {
     not(governed),
     enabling == "idle",
