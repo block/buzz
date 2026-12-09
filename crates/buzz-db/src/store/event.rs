@@ -697,6 +697,7 @@ async fn load_reaction_recipients(
         .iter()
         .map(|recipient| recipient.to_ascii_lowercase())
         .collect();
+    // scope-lint: manual: binds event_mentions.community_id from the query's community
     let mut qb =
         QueryBuilder::new("SELECT event_id, pubkey_hex FROM event_mentions WHERE community_id = ");
     qb.push_bind(q.community_id.as_uuid())
