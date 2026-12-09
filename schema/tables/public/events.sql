@@ -37,6 +37,8 @@ CREATE TABLE events (
     d_tag       TEXT,
     not_before  BIGINT,
     delivered_at BIGINT,
+    -- NULL is unresolved. An empty string marks a confirmed non-repo event.
+    repo_coordinate TEXT,
     PRIMARY KEY (community_id, created_at, id)
 ) PARTITION BY RANGE (created_at);
 

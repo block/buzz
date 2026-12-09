@@ -1,16 +1,17 @@
-//! Authorize stored NIP-34 metadata against its current repository binding.
+//! Classify repository events and authorize them against the current binding.
 //!
 //! The shared predicate reads only authoritative database state. It is used
 //! before historical/search paging and aggregation, and for live delivery.
 
 use buzz_core::{CommunityId, StoredEvent};
+use chrono::{DateTime, Utc};
 use sqlx::{Postgres, QueryBuilder};
 use uuid::Uuid;
 
-use crate::{Db, Result};
+use crate::{CommunityTx, Db, Result};
 
 /// The persisted NIP-34 kinds that can expose repository metadata.
-pub const KINDS: [i32; 10] = {
+const NIP34_KINDS: [i32; 10] = {
     use buzz_core::kind::*;
     [
         KIND_GIT_REPO_ANNOUNCEMENT as i32,
@@ -26,7 +27,56 @@ pub const KINDS: [i32; 10] = {
     ]
 };
 
-/// Credential used to determine the visibility of NIP-34 metadata on this relay.
+// Only address/ancestry tags with these protocol meanings establish a
+// discussion. Other kinds may mention a repository (e.g. project membership)
+// without being part of its discussion.
+const DISCUSSION_KINDS: [i32; 4] = {
+    use buzz_core::kind::*;
+    [
+        KIND_TEXT_NOTE as i32,
+        KIND_COMMENT as i32,
+        KIND_DELETION as i32,
+        KIND_REACTION as i32,
+    ]
+};
+
+/// Whether a kind can carry repository metadata or discussion.
+pub fn can_carry_repo_scope(kind: i32) -> bool {
+    NIP34_KINDS.contains(&kind) || DISCUSSION_KINDS.contains(&kind)
+}
+
+pub(crate) fn scope_kinds() -> Vec<i32> {
+    NIP34_KINDS.into_iter().chain(DISCUSSION_KINDS).collect()
+}
+
+/// Initial stamp for a new event. Repository candidates are classified by
+/// the post-insert hook in the same transaction.
+pub(crate) fn initial_coordinate(kind: i32) -> Option<&'static str> {
+    (!can_carry_repo_scope(kind)).then_some("")
+}
+
+/// Whether the signed event has a shape that needs an audience lookup.
+pub fn needs_audience_lookup(event: &nostr::Event) -> bool {
+    let kind = i32::from(event.kind.as_u16());
+    NIP34_KINDS.contains(&kind)
+        || (DISCUSSION_KINDS.contains(&kind)
+            && event.tags.iter().any(|tag| {
+                let parts = tag.as_slice();
+                match parts.first().map(String::as_str) {
+                    Some("e" | "E") => true,
+                    Some("k" | "K") if kind == buzz_core::kind::KIND_COMMENT as i32 => true,
+                    Some("a" | "A") => parts
+                        .get(1)
+                        .is_some_and(|value| value == "30617" || value.starts_with("30617:")),
+                    Some("t") if kind == 1 => parts.get(1).is_some_and(|value| {
+                        matches!(value.as_str(), "assignment" | "unassignment")
+                    }),
+                    _ => false,
+                }
+            }))
+}
+
+/// Credential used to determine the repository discussion audience on this relay.
 #[derive(Clone, Debug)]
 pub struct Reader {
     /// The authenticated reader.
@@ -45,17 +95,17 @@ pub struct Recipient {
     pub channel_ids: Option<Vec<Uuid>>,
 }
 
-/// Whether a query can return NIP-34 metadata.
+/// Whether a query can return repository metadata or discussion.
 pub fn can_match(kinds: Option<&[i32]>) -> bool {
-    kinds.is_none_or(|kinds| kinds.is_empty() || kinds.iter().any(|kind| KINDS.contains(kind)))
+    kinds.is_none_or(|kinds| kinds.is_empty() || kinds.iter().copied().any(can_carry_repo_scope))
 }
 
 // scope-lint: manual: correlated subqueries on the caller's {event} row, each joined on its community_id
 pub(crate) fn push_filter(q: &mut QueryBuilder<Postgres>, event: &str, reader: &Reader) {
-    q.push(format!(" AND (CASE WHEN {event}.kind = ANY("));
-    q.push_bind(KINDS.to_vec());
-    q.push(") THEN ");
-    q.push("NOT EXISTS (SELECT 1 FROM (");
+    q.push(format!(" AND (CASE WHEN {event}.kind = ANY("))
+        .push_bind(scope_kinds())
+        .push(") THEN ");
+    q.push("(SELECT scope.coordinate IS NOT NULL AND NOT EXISTS (SELECT 1 FROM (");
     push_required_channels(q, event);
     q.push(") AS required WHERE ");
     if let Some(channels) = &reader.channel_ids {
@@ -64,42 +114,39 @@ pub(crate) fn push_filter(q: &mut QueryBuilder<Postgres>, event: &str, reader: &
             .push("), FALSE) OR ");
     }
     push_missing_membership(q, event, Some(&reader.pubkey));
-    q.push(")");
-    q.push(" ELSE TRUE END)");
+    q.push(format!(
+        ") FROM LATERAL (SELECT COALESCE({event}.repo_coordinate, "
+    ));
+    push_resolve_coordinate(q, event);
+    q.push(") AS coordinate OFFSET 0) AS scope) ELSE TRUE END)");
 }
 
-// Bound both the depth and the total number of expanded nodes, including
-// repeated paths. A malformed, missing, cyclic or out-of-budget link cannot
-// establish an audience. Deleted ancestors still carry binding evidence.
-// A linear series fits 17 patches: the current patch and 16 ancestors.
 const MAX_ANCESTRY_DEPTH: i32 = 16;
 const MAX_ANCESTRY_NODES: i32 = 128;
 
-// Every supported reference must be readable. A missing local coordinate is a
-// normal foreign-repo reference. A known binding to a missing or deleted
-// channel has no audience. A pinned binding outranks the announcement tag.
-// scope-lint: manual: every table joins on {event}.community_id
-fn push_required_channels(q: &mut QueryBuilder<Postgres>, event: &str) {
+// Resolve from signed tags only. Keep soft-deleted ancestors as evidence, and
+// walk the original links even if an ancestor already has a stamp so the
+// depth and node budgets apply to the entire chain.
+fn push_resolve_coordinate(q: &mut QueryBuilder<Postgres>, event: &str) {
     let probe_limit = MAX_ANCESTRY_NODES + 1;
     let depth = MAX_ANCESTRY_DEPTH;
-    // Ref-state uses the community's registry name across signer changes.
-    // A seed failure can release the reservation while keeping the announce
-    // and notice. For such names, require all retained announcement bindings.
+    // scope-lint: manual: every parent read joins on {event}.community_id
     q.push(format!(
-        "WITH RECURSIVE ancestry(kind, tags, d_tag, pubkey, path, depth) AS (
-            SELECT {event}.kind, {event}.tags, {event}.d_tag, {event}.pubkey,
+        "(WITH RECURSIVE ancestry(id, kind, tags, d_tag, pubkey, path, depth) AS (
+            SELECT {event}.id, {event}.kind, {event}.tags, {event}.d_tag, {event}.pubkey,
                    ARRAY[{event}.id], 0
             UNION ALL
-            SELECT parent.kind, parent.tags, parent.d_tag, parent.pubkey,
+            SELECT parent.id, parent.kind, parent.tags, parent.d_tag, parent.pubkey,
                    ancestor.path || parent.id, ancestor.depth + 1
             FROM ancestry ancestor
             CROSS JOIN LATERAL (
                 SELECT DISTINCT link.tag->>1 AS id_text
                 FROM jsonb_array_elements(ancestor.tags) AS link(tag)
-                WHERE ancestor.kind IN (1617, 1618, 1619, 1621, 1630, 1631, 1632, 1633)
-                  AND ((link.tag->>0 = 'e' AND COALESCE(link.tag->>3, '') IN ('', 'root', 'reply'))
-                    OR (link.tag->>0 = 'E' AND ancestor.kind = 1619)
-                    OR (link.tag->>0 = 'q' AND ancestor.kind = 1631))
+                WHERE (ancestor.kind IN (1617, 1618, 1619, 1621, 1630, 1631, 1632, 1633, 1)
+                    AND link.tag->>0 = 'e' AND COALESCE(link.tag->>3, '') IN ('', 'root', 'reply'))
+                   OR (ancestor.kind IN (5, 7, 1111) AND link.tag->>0 = 'e')
+                   OR (ancestor.kind IN (1111, 1619) AND link.tag->>0 = 'E')
+                   OR (ancestor.kind = 1631 AND link.tag->>0 = 'q')
                 LIMIT {probe_limit}
             ) edge
             LEFT JOIN LATERAL (
@@ -110,29 +157,110 @@ fn push_required_channels(q: &mut QueryBuilder<Postgres>, event: &str) {
                     THEN decode(edge.id_text, 'hex') END
                   AND NOT parent.id = ANY(ancestor.path)
                   AND ancestor.depth < {depth}
-                  AND parent.kind = ANY("
-    ));
-    q.push_bind(KINDS.to_vec());
-    q.push(format!(
-        ")
                 ORDER BY parent.created_at DESC LIMIT 1
             ) parent ON TRUE
         ),
-        bounded_ancestry AS MATERIALIZED (SELECT * FROM ancestry LIMIT {probe_limit}),
-        coordinates AS (
-            SELECT parts[2] AS name, lower(parts[1]) AS owner, FALSE AS by_name
-            FROM bounded_ancestry source
+        nodes AS MATERIALIZED (SELECT * FROM ancestry LIMIT {probe_limit}),
+        refs AS (
+            SELECT source.id,
+                   regexp_match(ref.tag->>1, '^30617:([0-9a-fA-F]{{64}}):([^:]+)$') AS parts
+            FROM nodes source
             CROSS JOIN LATERAL jsonb_array_elements(source.tags) AS ref(tag)
-            CROSS JOIN LATERAL regexp_match(ref.tag->>1, '^30617:([0-9a-fA-F]{{64}}):([^:]+)$') part(parts)
-            WHERE source.kind NOT IN (30617, 30618) AND ref.tag->>0 = 'a'
-            UNION SELECT d_tag, encode(pubkey, 'hex'), kind = 30618 AS by_name
-            FROM bounded_ancestry WHERE kind IN (30617, 30618)
+            WHERE source.kind = ANY("
+    ));
+    q.push_bind(scope_kinds());
+    q.push(format!(
+        ") AND source.kind NOT IN (30617, 30618)
+              AND (ref.tag->>0 = 'a' OR (ref.tag->>0 = 'A' AND source.kind = 1111))
+              AND (ref.tag->>1 LIKE '30617:%' OR ref.tag->>1 = '30617')
+        ),
+        coordinates AS (
+            SELECT CASE WHEN parts IS NOT NULL THEN
+                       '30617:' || lower(parts[1]) || ':' || parts[2]
+                   END AS value FROM refs
+            UNION ALL
+            SELECT CASE WHEN d_tag <> '' AND d_tag NOT LIKE '%:%' THEN
+                       CASE kind WHEN 30617 THEN '30617:' || encode(pubkey, 'hex') || ':' || d_tag
+                                 ELSE '30618:' || d_tag END
+                   END
+            FROM nodes WHERE kind IN (30617, 30618)
+        ),
+        invalid_assignment AS (
+            SELECT 1 FROM nodes note
+            WHERE note.kind = 1
+              AND EXISTS (
+                SELECT 1 FROM jsonb_array_elements(note.tags) AS label(tag)
+                WHERE label.tag->>0 = 't' AND label.tag->>1 IN ('assignment', 'unassignment')
+              )
+              AND (
+                (SELECT count(*) FROM refs WHERE refs.id = note.id) <> 1 OR
+                (SELECT count(*) FROM jsonb_array_elements(note.tags) AS root(tag)
+                 WHERE root.tag->>0 = 'e' AND root.tag->>3 = 'root') <> 1 OR
+                NOT EXISTS (
+                    SELECT 1 FROM jsonb_array_elements(note.tags) AS root(tag)
+                    JOIN nodes issue ON encode(issue.id, 'hex') = lower(root.tag->>1)
+                    JOIN refs ON refs.id = issue.id
+                    WHERE root.tag->>0 = 'e' AND root.tag->>3 = 'root' AND issue.kind = 1621
+                )
+              )
         )
-        SELECT NULL::uuid AS channel_id
-        WHERE EXISTS (SELECT 1 FROM bounded_ancestry WHERE kind IS NULL)
-           OR (SELECT count(*) FROM bounded_ancestry) > {MAX_ANCESTRY_NODES}
-        UNION ALL
-        SELECT ch.id AS channel_id FROM coordinates coord \
+        SELECT CASE
+            WHEN EXISTS (SELECT 1 FROM nodes WHERE kind IS NULL)
+              OR (SELECT count(*) FROM nodes) > {MAX_ANCESTRY_NODES}
+              OR EXISTS (SELECT 1 FROM invalid_assignment)
+              OR count(*) <> count(value)
+              OR count(DISTINCT value) > 1 THEN NULL
+            WHEN count(value) > 0 THEN min(value)
+            WHEN EXISTS (SELECT 1 FROM nodes WHERE kind = ANY("
+    ));
+    q.push_bind(NIP34_KINDS.to_vec());
+    q.push(
+        ")) THEN NULL
+          WHEN EXISTS (
+            SELECT 1 FROM nodes source
+            CROSS JOIN LATERAL jsonb_array_elements(source.tags) AS hint(tag)
+            WHERE source.kind = 1111 AND hint.tag->>0 IN ('k', 'K') AND hint.tag->>1 = ANY(",
+    );
+    q.push_bind(NIP34_KINDS.map(|kind| kind.to_string()).to_vec());
+    q.push(")) THEN NULL ELSE '' END FROM coordinates)");
+}
+
+/// Stamp the audience scope after a repository candidate's insert, before
+/// commit. An unresolved row remains eligible for classification on reads.
+pub(crate) async fn stamp_coordinate(
+    tx: &mut CommunityTx,
+    event_id: &[u8],
+    created_at: DateTime<Utc>,
+    kind: i32,
+) -> Result<()> {
+    if !can_carry_repo_scope(kind) {
+        return Ok(());
+    }
+    let community = tx.community();
+    let mut q = QueryBuilder::new("UPDATE events AS candidate SET repo_coordinate = ");
+    push_resolve_coordinate(&mut q, "candidate");
+    q.push(" WHERE candidate.community_id = ")
+        .push_bind(*community.as_uuid())
+        .push(" AND candidate.id = ")
+        .push_bind(event_id)
+        .push(" AND candidate.created_at = ")
+        .push_bind(created_at);
+    q.build().execute(tx.conn()).await?;
+    Ok(())
+}
+
+// Ref-state uses the community's registry name across signer changes.
+// With a released reservation, require all retained announcement bindings.
+// scope-lint: manual: every table joins on {event}.community_id
+fn push_required_channels(q: &mut QueryBuilder<Postgres>, event: &str) {
+    q.push(format!(
+        "SELECT ch.id AS channel_id FROM (
+            SELECT CASE WHEN scope.coordinate LIKE '30618:%' THEN substr(scope.coordinate, 7)
+                        ELSE split_part(scope.coordinate, ':', 3) END AS name,
+                   split_part(scope.coordinate, ':', 2) AS owner,
+                   scope.coordinate LIKE '30618:%' AS by_name
+            WHERE scope.coordinate <> ''
+        ) coord \
         LEFT JOIN git_repo_names repo ON repo.community_id = {event}.community_id \
           AND repo.repo_id = coord.name AND (coord.by_name OR repo.owner_pubkey = coord.owner) \
         LEFT JOIN LATERAL (
@@ -143,7 +271,7 @@ fn push_required_channels(q: &mut QueryBuilder<Postgres>, event: &str) {
               WHERE NOT (coord.by_name AND repo.repo_id IS NULL)
                 AND announcement.community_id = {event}.community_id
                 AND announcement.kind = 30617 AND announcement.d_tag = coord.name
-                AND announcement.pubkey = decode(COALESCE(repo.owner_pubkey, coord.owner), 'hex')
+                AND announcement.pubkey = decode(COALESCE(repo.owner_pubkey, CASE WHEN NOT coord.by_name THEN coord.owner END), 'hex')
               ORDER BY (announcement.deleted_at IS NULL) DESC, announcement.created_at DESC, announcement.id
               LIMIT 1
             )
@@ -185,8 +313,8 @@ fn push_missing_membership(q: &mut QueryBuilder<Postgres>, event: &str, reader: 
 }
 
 impl Db {
-    /// Return the sessions allowed to receive this Git metadata event now.
-    pub async fn git_metadata_recipients(
+    /// Return the sessions in this repository event's current audience.
+    pub async fn repository_event_recipients(
         &self,
         community: CommunityId,
         event: &StoredEvent,
@@ -195,8 +323,6 @@ impl Db {
         if recipients.is_empty() {
             return Ok(Vec::new());
         }
-        let tags = serde_json::to_value(&event.event.tags)?;
-        let name = crate::event::extract_d_tag(&event.event);
         let recipients: Vec<_> = recipients
             .iter()
             .map(|recipient| {
@@ -205,28 +331,32 @@ impl Db {
                 })
             })
             .collect();
-        // scope-lint: manual: candidate binds community_id; helpers join on it
-        let mut q = QueryBuilder::new("WITH candidate AS (SELECT ");
-        q.push_bind(*community.as_uuid());
-        q.push(" AS community_id, ")
-            .push_bind(event.event.id.to_bytes().to_vec());
-        q.push(" AS id, ")
-            .push_bind(event.event.kind.as_u16() as i32);
-        q.push(" AS kind, ")
-            .push_bind(event.event.pubkey.to_bytes().to_vec());
-        q.push(" AS pubkey, ").push_bind(name);
-        q.push(" AS d_tag, ").push_bind(tags);
-        q.push(" AS tags), required AS MATERIALIZED (SELECT channels.channel_id FROM candidate CROSS JOIN LATERAL (");
-        push_required_channels(&mut q, "candidate");
-        q.push(") AS channels) SELECT recipient.id FROM candidate CROSS JOIN jsonb_to_recordset(");
+        // Read the stamp (or a legacy row) and membership on the writer, under
+        // one snapshot. A Redis payload cannot supply an audience stamp.
+        let mut q = QueryBuilder::new(
+            "WITH candidate AS (SELECT community_id, id, kind, tags, d_tag, pubkey, repo_coordinate \
+             FROM events WHERE community_id = ",
+        );
+        q.push_bind(*community.as_uuid())
+            .push(" AND id = ")
+            .push_bind(event.event.id.to_bytes().to_vec())
+            .push(" AND created_at = to_timestamp(")
+            .push_bind(event.event.created_at.as_secs() as i64)
+            .push(") AND deleted_at IS NULL), resolved AS MATERIALIZED (SELECT candidate.community_id, COALESCE(candidate.repo_coordinate, ");
+        push_resolve_coordinate(&mut q, "candidate");
+        q.push(") AS coordinate FROM candidate), required AS MATERIALIZED (SELECT channels.channel_id FROM resolved scope CROSS JOIN LATERAL (");
+        push_required_channels(&mut q, "scope");
+        q.push(
+            ") AS channels) SELECT recipient.id FROM resolved scope CROSS JOIN jsonb_to_recordset(",
+        );
         q.push_bind(sqlx::types::Json(recipients));
         q.push(concat!(
             ") AS recipient(id uuid, pubkey text, channels uuid[]) ",
-            "WHERE NOT EXISTS (SELECT 1 FROM required WHERE ",
+            "WHERE scope.coordinate IS NOT NULL AND NOT EXISTS (SELECT 1 FROM required WHERE ",
             "(recipient.channels IS NOT NULL ",
             "AND NOT COALESCE(required.channel_id = ANY(recipient.channels), FALSE)) OR ",
         ));
-        push_missing_membership(&mut q, "candidate", None);
+        push_missing_membership(&mut q, "scope", None);
         q.push(")");
         let mut tx = self.pool.begin().await?;
         sqlx::query(crate::event::TIGHTEN_STATEMENT_TIMEOUT_SQL)
@@ -239,6 +369,10 @@ impl Db {
         Ok(allowed)
     }
 }
+
+#[cfg(test)]
+#[path = "git_visibility_postgres_tests.rs"]
+mod postgres_tests;
 
 #[cfg(test)]
 mod tests {
@@ -261,7 +395,7 @@ mod tests {
     fn required_channels_checks_bounded_ancestry() {
         let sql = visibility_sql();
         assert!(sql.contains("WITH RECURSIVE ancestry"));
-        assert!(sql.contains("FROM bounded_ancestry WHERE kind IS NULL"));
+        assert!(sql.contains("FROM nodes WHERE kind IS NULL"));
         assert!(sql.contains(&format!("ancestor.depth < {MAX_ANCESTRY_DEPTH}")));
         assert!(sql.contains(&format!(
             "SELECT * FROM ancestry LIMIT {}",
@@ -271,6 +405,6 @@ mod tests {
 
     #[test]
     fn ref_state_uses_repository_name_without_the_current_relay_key() {
-        assert!(visibility_sql().contains("kind = 30618 AS by_name"));
+        assert!(visibility_sql().contains("scope.coordinate LIKE '30618:%' AS by_name"));
     }
 }

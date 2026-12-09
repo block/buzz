@@ -363,12 +363,12 @@ pub struct SearchResult {
 }
 
 impl SearchResult {
-    /// Whether a hit is Git metadata, which must be hydrated with fresh
+    /// Whether a hit may carry repo scope, which needs fresh
     /// authority. A hit's kind is part of its signed event ID.
     pub fn includes_git_metadata(&self) -> bool {
         self.hits
             .iter()
-            .any(|hit| crate::git_visibility::KINDS.contains(&hit.kind))
+            .any(|hit| crate::git_visibility::can_carry_repo_scope(hit.kind))
     }
 }
 

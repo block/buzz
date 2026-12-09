@@ -1268,7 +1268,7 @@ pub async fn build_event_query_from_filter(
     query
 }
 
-/// Supply the reader only when a filter can return NIP-34 rows.
+/// Supply the reader when a filter can return repository events.
 pub(crate) fn git_metadata_reader(
     kinds: Option<&[i32]>,
     pubkey: &[u8; 32],

@@ -262,24 +262,29 @@ These reads produce no `git_read` entry:
 - A refused read. It shows nothing and records nothing.
 - `governance_head` for a community document (the floor or the trusted
   checks). It is authorized by community membership, not by a repository.
-- Raw NIP-34 events (repository announcements, kind:30618 ref state,
-  patches, pull requests, issues and statuses) read through REQ, COUNT,
-  search or live delivery. They are ordinary relay events, not a governed
-  read door. For a private repository binding, the relay checks current
-  channel membership and any channel restriction on the reader's
-  credential. These reads produce no `git_read` receipt. The caveats are in
+- NIP-34 events and repository discussion read through REQ, COUNT, search
+  or live delivery. For a private repository binding, the relay checks current
+  channel membership and any channel restriction on the reader's credential.
+  These reads produce no `git_read` receipt. The caveats are in
   [VISION_GOVERNANCE.md](../VISION_GOVERNANCE.md#honest-edges).
 
 Other logging may also see these reads. The audit log is the record this
 document describes.
 
-### NIP-34 ancestry limit
+### Discussion scope and rollout
 
-The relay follows at most 16 links to resolve the audience of a NIP-34
-event. A linear series can contain 17 patches, including the patch being
-read. From the eighteenth patch onward, its unresolved ancestor withholds
-the patch from every reader, including the author and channel members.
-This applies even if the patch has its own repository tag.
+The event store records the resolved coordinate or confirms that an event has
+no repository scope. An unstamped row goes through the same classifier on read.
+This covers events written by an older relay during a rolling upgrade and
+allows a reply to become visible in history once its root arrives. The relay
+withholds an event while it cannot confirm the scope. Deploy the new readers
+everywhere before relying on private discussion in a mixed-version community.
+
+The relay follows at most 16 links and expands at most 128 ancestry nodes to
+resolve scope. A linear series can contain 17 patches, including the patch being
+read. From the eighteenth patch onward, the relay withholds the patch from
+every reader, including the author and channel members. This applies even if
+the patch has its own repository tag.
 
 ## What the proofs cover
 
@@ -344,11 +349,10 @@ receipt may have been recorded" when it would have refused it. A lost
 acknowledgement can't be produced in a test, so a unit test pins the source
 instead.
 
-**Metadata resolution is outside the models.** `GitGovernance` starts from a
-resolved repository. Raw NIP-34 reads resolve the repository from the event
-in SQL (`buzz-db`'s `git_visibility`) and write no `git_read`. No model
-covers that resolution, so none of them establishes confidentiality for
-patch chains or for ref-state notices.
+**Discussion audience is outside the models.** `GitGovernance` starts from a
+resolved repository and governs Git reads and changes. The relay resolves
+repository events and checks discussion audience in SQL
+(`buzz-db`'s `git_visibility`).
 
 **Conformance replay checks traces that ran.** `buzz_conformance::git_land`
 replays the land's trace against an independent checker, only in runs with a

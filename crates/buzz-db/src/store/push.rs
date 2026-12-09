@@ -345,7 +345,7 @@ pub async fn accept_lease_event(
     let created_at = DateTime::from_timestamp(version.source_created_at, 0)
         .ok_or(crate::DbError::InvalidTimestamp(version.source_created_at))?;
     if let Err(error) = sqlx::query(
-        "INSERT INTO events (community_id,id,pubkey,created_at,kind,tags,content,sig,received_at,channel_id,d_tag)          VALUES ($1,$2,$3,$4,30350,$5,$6,$7,now(),NULL,$8)",
+        "INSERT INTO events (community_id,id,pubkey,created_at,kind,tags,content,sig,received_at,channel_id,d_tag,repo_coordinate)          VALUES ($1,$2,$3,$4,30350,$5,$6,$7,now(),NULL,$8,'')",
     )
     .bind(community.as_uuid())
     .bind(event.id.as_bytes().as_slice())

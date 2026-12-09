@@ -1244,8 +1244,8 @@ pub(crate) async fn write_nip43_membership_snapshot(
         .execute(tx.conn())
         .await?;
     sqlx::query(
-        "INSERT INTO events (community_id, id, pubkey, created_at, kind, tags, content, sig, received_at, channel_id, d_tag) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NULL, $10)",
+        "INSERT INTO events (community_id, id, pubkey, created_at, kind, tags, content, sig, received_at, channel_id, d_tag, repo_coordinate) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NULL, $10, '')",
     )
     .bind(community_id.as_uuid())
     .bind(event.id.as_bytes().as_slice())

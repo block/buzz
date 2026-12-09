@@ -9,6 +9,9 @@
 pub const KIND_PROFILE: u32 = 0;
 /// NIP-01: Short text note.
 pub const KIND_TEXT_NOTE: u32 = 1;
+
+/// NIP-22: Comment on a root event, address or external identifier.
+pub const KIND_COMMENT: u32 = 1111;
 /// NIP-02: Contact list / follow list.
 pub const KIND_CONTACT_LIST: u32 = 3;
 /// NIP-51: Mute list (replaceable, 10000–19999 range) — pubkeys/events/threads/words a user has muted.
@@ -765,6 +768,7 @@ pub const ALL_KINDS: &[u32] = &[
     KIND_GOVERNANCE_STATE,
     KIND_PROFILE,
     KIND_TEXT_NOTE,
+    KIND_COMMENT,
     KIND_CONTACT_LIST,
     KIND_MUTE_LIST,
     KIND_PIN_LIST,

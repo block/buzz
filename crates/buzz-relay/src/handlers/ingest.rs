@@ -646,7 +646,8 @@ fn required_scope_for_kind(kind: u32, event: &Event) -> Result<Scope, &'static s
         | buzz_core::kind::KIND_GIT_EVIDENCE
         | buzz_core::kind::KIND_GIT_GRANT => Ok(Scope::ReposWrite),
         KIND_PROFILE => Ok(Scope::UsersWrite),
-        KIND_TEXT_NOTE | KIND_LONG_FORM | buzz_core::kind::KIND_ARTIFACT => Ok(Scope::MessagesWrite),
+        KIND_TEXT_NOTE | buzz_core::kind::KIND_COMMENT | KIND_LONG_FORM
+        | buzz_core::kind::KIND_ARTIFACT => Ok(Scope::MessagesWrite),
         KIND_CONTACT_LIST | KIND_READ_STATE | KIND_USER_STATUS | KIND_AGENT_ENGRAM
         | KIND_EVENT_REMINDER | KIND_PERSONA | KIND_TEAM | KIND_MANAGED_AGENT
         | KIND_PRIVATE_MANAGED_AGENT | KIND_TEAM_CATALOG | super::push_lease::KIND_PUSH_LEASE
@@ -851,6 +852,7 @@ pub(crate) fn is_global_only_kind(kind: u32) -> bool {
         kind,
         KIND_PROFILE
             | KIND_TEXT_NOTE
+            | buzz_core::kind::KIND_COMMENT
             | KIND_CONTACT_LIST
             | KIND_LONG_FORM
             | KIND_USER_STATUS

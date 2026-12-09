@@ -541,8 +541,8 @@ async fn insert_event_on(
         .await?;
     let result = sqlx::query(
         r#"
-        INSERT INTO events (community_id, id, pubkey, created_at, kind, tags, content, sig, received_at, channel_id, d_tag, not_before)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+        INSERT INTO events (community_id, id, pubkey, created_at, kind, tags, content, sig, received_at, channel_id, d_tag, not_before, repo_coordinate)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
         ON CONFLICT DO NOTHING
         "#,
     )
@@ -558,6 +558,7 @@ async fn insert_event_on(
     .bind(channel_id)
     .bind(d_tag.as_deref())
     .bind(not_before)
+    .bind(crate::git_visibility::initial_coordinate(kind_i32))
     .execute(tx.conn())
     .await?;
 
@@ -1709,7 +1710,7 @@ fn count_events_sql(q: &EventQuery, probe_git: bool) -> QueryBuilder<sqlx::Postg
             "kind"
         };
         qb.push(format!(", COALESCE(bool_or({kind} = ANY("))
-            .push_bind(crate::git_visibility::KINDS.to_vec())
+            .push_bind(crate::git_visibility::scope_kinds())
             .push(")), FALSE) AS has_git");
     }
     if let Some(ref p_hex) = q.p_tag_hex {
@@ -2209,8 +2210,8 @@ pub(crate) async fn insert_event_with_thread_metadata_tx(
 
     let result = sqlx::query(
         r#"
-        INSERT INTO events (community_id, id, pubkey, created_at, kind, tags, content, sig, received_at, channel_id, d_tag, not_before)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+        INSERT INTO events (community_id, id, pubkey, created_at, kind, tags, content, sig, received_at, channel_id, d_tag, not_before, repo_coordinate)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
         ON CONFLICT DO NOTHING
         "#,
     )
@@ -2226,6 +2227,7 @@ pub(crate) async fn insert_event_with_thread_metadata_tx(
     .bind(channel_id)
     .bind(d_tag.as_deref())
     .bind(not_before)
+    .bind(crate::git_visibility::initial_coordinate(kind_i32))
     .execute(tx.conn())
     .await?;
 
@@ -2876,8 +2878,7 @@ impl Db {
                     Ok(events)
                         if probe.is_some()
                             && events.iter().any(|event| {
-                                crate::git_visibility::KINDS
-                                    .contains(&i32::from(event.event.kind.as_u16()))
+                                crate::git_visibility::needs_audience_lookup(&event.event)
                             }) =>
                     {
                         // None of the replica's Git candidates can cross the

@@ -1750,6 +1750,17 @@ mod postgres_tests {
              desired state has drifted from the migrations; update the events_pkey block in \
              scripts/reconcile-schema-after-pgschema.sql and scripts/repair-events-pkey.sql"
         );
+        let repo_coordinate = |defs: Vec<(_, _, _, _, _, _)>| {
+            defs.into_iter()
+                .filter(|(name, ..)| name == "repo_coordinate")
+                .collect::<Vec<_>>()
+        };
+        let desired_coordinate = repo_coordinate(columns(&desired, "events").await);
+        assert_eq!(desired_coordinate.len(), 1);
+        assert_eq!(
+            desired_coordinate,
+            repo_coordinate(columns(&migrated, "events").await)
+        );
 
         for table in [
             "communities",

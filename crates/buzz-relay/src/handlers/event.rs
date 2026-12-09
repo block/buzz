@@ -242,7 +242,7 @@ async fn check_fanout_access(
         matches
     };
 
-    let matches = if buzz_db::git_visibility::KINDS.contains(&(kind as i32)) {
+    let matches = if buzz_db::git_visibility::needs_audience_lookup(&stored_event.event) {
         let ids: std::collections::HashSet<_> = matches.iter().map(|(id, _)| *id).collect();
         let recipients: Vec<_> = ids
             .into_iter()
@@ -250,12 +250,12 @@ async fn check_fanout_access(
             .collect();
         let allowed = match state
             .db
-            .git_metadata_recipients(community_id, stored_event, &recipients)
+            .repository_event_recipients(community_id, stored_event, &recipients)
             .await
         {
             Ok(ids) => ids.into_iter().collect::<std::collections::HashSet<_>>(),
             Err(error) => {
-                warn!(error_kind = %error.kind(), "Git metadata access lookup failed");
+                warn!(error_kind = %error.kind(), "Repository audience lookup failed");
                 return FanoutAccess {
                     allowed: Vec::new(),
                     unverified: matches,

@@ -53,6 +53,7 @@ pub(crate) async fn after_admitted_insert(
     kind: i32,
     channel_id: Option<Uuid>,
 ) -> Result<()> {
+    crate::git_visibility::stamp_coordinate(tx, event_id, created_at, kind).await?;
     tx.record_push_event(event_id, created_at, kind);
     crate::search_outbox::enqueue_in_transaction(tx, event_id, created_at, kind).await?;
     tx.record_channel_event(channel_id, kind);
