@@ -134,46 +134,55 @@ fn push_effective_coordinate(q: &mut QueryBuilder<Postgres>, event: &str) {
     ));
 }
 
-const MAX_ANCESTRY_DEPTH: i32 = 16;
 const MAX_ANCESTRY_NODES: i32 = 128;
 
-// Resolve from signed tags only. Keep soft-deleted ancestors as evidence, and
-// walk the original links even if an ancestor already has a stamp so the
-// depth and node budgets apply to the entire chain.
+// Resolve from signed tags and keep soft-deleted ancestors as evidence.
+// UNION deduplicates shared ancestors across paths before applying the budget.
 // scope-lint: manual: every ancestry lookup joins on {event}.community_id
 fn push_resolve_coordinate(q: &mut QueryBuilder<Postgres>, event: &str) {
     let probe_limit = MAX_ANCESTRY_NODES + 1;
-    let depth = MAX_ANCESTRY_DEPTH;
-    q.push(format!(
-        "(WITH RECURSIVE ancestry(id, kind, tags, d_tag, pubkey, path, depth) AS (
-            SELECT {event}.id, {event}.kind, {event}.tags, {event}.d_tag, {event}.pubkey,
-                   ARRAY[{event}.id], 0
-            UNION ALL
-            SELECT parent.id, parent.kind, parent.tags, parent.d_tag, parent.pubkey,
-                   ancestor.path || parent.id, ancestor.depth + 1
-            FROM ancestry ancestor
-            CROSS JOIN LATERAL (
-                SELECT DISTINCT link.tag->>1 AS id_text
-                FROM jsonb_array_elements(ancestor.tags) AS link(tag)
-                WHERE (ancestor.kind IN (1617, 1618, 1619, 1621, 1630, 1631, 1632, 1633, 1)
+    let parent_ids = |source: &str| {
+        format!(
+            "SELECT DISTINCT CASE WHEN link.tag->>1 ~ '^[0-9a-fA-F]{{64}}$'
+                        THEN decode(link.tag->>1, 'hex') END AS id
+             FROM jsonb_array_elements({source}.tags) AS link(tag)
+             WHERE ({source}.kind IN (1617, 1618, 1619, 1621, 1630, 1631, 1632, 1633, 1)
                     AND link.tag->>0 = 'e' AND COALESCE(link.tag->>3, '') IN ('', 'root', 'reply'))
-                   OR (ancestor.kind IN (5, 7, 1111) AND link.tag->>0 = 'e')
-                   OR (ancestor.kind IN (1111, 1619) AND link.tag->>0 = 'E')
-                   OR (ancestor.kind = 1631 AND link.tag->>0 = 'q')
-                LIMIT {probe_limit}
-            ) edge
+                OR ({source}.kind IN (5, 7, 1111) AND link.tag->>0 = 'e')
+                OR ({source}.kind IN (1111, 1619) AND link.tag->>0 = 'E')
+                OR ({source}.kind = 1631 AND link.tag->>0 = 'q')
+             LIMIT {probe_limit}"
+        )
+    };
+    let ancestry_parents = parent_ids("ancestor");
+    let node_parents = parent_ids("source");
+    q.push(format!(
+        "(WITH RECURSIVE ancestry(id, kind, tags, d_tag, pubkey) AS (
+            SELECT {event}.id, {event}.kind, {event}.tags, {event}.d_tag, {event}.pubkey
+            UNION
+            SELECT parent.id, parent.kind, parent.tags, parent.d_tag, parent.pubkey
+            FROM ancestry ancestor
+            CROSS JOIN LATERAL ({ancestry_parents}) edge
             LEFT JOIN LATERAL (
                 SELECT parent.id, parent.kind, parent.tags, parent.d_tag, parent.pubkey
                 FROM events parent
-                WHERE parent.community_id = {event}.community_id
-                  AND parent.id = CASE WHEN edge.id_text ~ '^[0-9a-fA-F]{{64}}$'
-                    THEN decode(edge.id_text, 'hex') END
-                  AND NOT parent.id = ANY(ancestor.path)
-                  AND ancestor.depth < {depth}
+                WHERE parent.community_id = {event}.community_id AND parent.id = edge.id
                 ORDER BY parent.created_at DESC LIMIT 1
             ) parent ON TRUE
         ),
         nodes AS MATERIALIZED (SELECT * FROM ancestry LIMIT {probe_limit}),
+        edges AS MATERIALIZED (
+            SELECT source.id AS child, edge.id AS parent
+            FROM nodes source
+            CROSS JOIN LATERAL ({node_parents}) edge
+        ),
+        -- Preserve fail-closed behavior for cycles in historical data.
+        -- Distinct pairs bound this check to the square of the node budget.
+        reach(child, parent) AS (
+            SELECT child, parent FROM edges
+            UNION
+            SELECT reach.child, edges.parent FROM reach JOIN edges ON edges.child = reach.parent
+        ),
         refs AS (
             SELECT source.id,
                    regexp_match(ref.tag->>1, '^30617:([0-9a-fA-F]{{64}}):([^:]+)$') AS parts
@@ -188,15 +197,41 @@ fn push_resolve_coordinate(q: &mut QueryBuilder<Postgres>, event: &str) {
               AND (ref.tag->>1 LIKE '30617:%' OR ref.tag->>1 = '30617')
         ),
         coordinates AS (
-            SELECT CASE WHEN parts IS NOT NULL THEN
+            SELECT id, CASE WHEN parts IS NOT NULL THEN
                        '30617:' || lower(parts[1]) || ':' || parts[2]
                    END AS value FROM refs
             UNION ALL
-            SELECT CASE WHEN d_tag <> '' AND d_tag NOT LIKE '%:%' THEN
+            SELECT id, CASE WHEN d_tag <> '' AND d_tag NOT LIKE '%:%' THEN
                        CASE kind WHEN 30617 THEN '30617:' || encode(pubkey, 'hex') || ':' || d_tag
                                  ELSE '30618:' || d_tag END
                    END
             FROM nodes WHERE kind IN (30617, 30618)
+        ),
+        conflicting_thread_roots AS (
+            SELECT 1 FROM nodes note
+            JOIN edges root ON root.child = note.id
+            JOIN edges reply ON reply.child = note.id AND reply.parent <> root.parent
+            WHERE note.kind = 1
+              AND EXISTS (
+                SELECT 1 FROM jsonb_array_elements(note.tags) AS marker(tag)
+                WHERE marker.tag->>0 = 'e' AND marker.tag->>3 = 'root'
+                  AND lower(marker.tag->>1) = encode(root.parent, 'hex')
+              )
+              AND EXISTS (
+                SELECT 1 FROM jsonb_array_elements(note.tags) AS marker(tag)
+                WHERE marker.tag->>0 = 'e' AND marker.tag->>3 = 'reply'
+                  AND lower(marker.tag->>1) = encode(reply.parent, 'hex')
+              )
+              AND EXISTS (
+                SELECT 1 FROM coordinates coord WHERE coord.id = reply.parent
+                  OR EXISTS (SELECT 1 FROM reach
+                             WHERE child = reply.parent AND parent = coord.id)
+              )
+              AND NOT EXISTS (
+                SELECT 1 FROM coordinates coord WHERE coord.id = root.parent
+                  OR EXISTS (SELECT 1 FROM reach
+                             WHERE child = root.parent AND parent = coord.id)
+              )
         ),
         invalid_assignment AS (
             SELECT 1 FROM nodes note
@@ -219,8 +254,10 @@ fn push_resolve_coordinate(q: &mut QueryBuilder<Postgres>, event: &str) {
         )
         SELECT CASE
             WHEN EXISTS (SELECT 1 FROM nodes WHERE kind IS NULL)
-              OR (SELECT count(*) FROM nodes) > {MAX_ANCESTRY_NODES}
+              OR (SELECT count(*) FROM nodes) > {MAX_ANCESTRY_NODES} THEN NULL
+            WHEN EXISTS (SELECT 1 FROM reach WHERE child = parent)
               OR EXISTS (SELECT 1 FROM invalid_assignment)
+              OR (count(value) > 0 AND EXISTS (SELECT 1 FROM conflicting_thread_roots))
               OR count(*) <> count(value)
               OR count(DISTINCT value) > 1 THEN NULL
             WHEN count(value) > 0 THEN min(value)
@@ -459,7 +496,7 @@ mod tests {
         let sql = visibility_sql();
         assert!(sql.contains("WITH RECURSIVE ancestry"));
         assert!(sql.contains("FROM nodes WHERE kind IS NULL"));
-        assert!(sql.contains(&format!("ancestor.depth < {MAX_ANCESTRY_DEPTH}")));
+        assert!(sql.contains("UNION\n            SELECT parent.id"));
         assert!(sql.contains(&format!(
             "SELECT * FROM ancestry LIMIT {}",
             MAX_ANCESTRY_NODES + 1

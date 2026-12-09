@@ -87,3 +87,84 @@ async fn repository_scope_is_stamped_and_missing_roots_can_resolve_on_read() {
     let events = db.query_events(query.scope(), &query).await.unwrap();
     assert_eq!(events[0].event.id, assignment.id);
 }
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn distinct_ancestry_budget_accepts_shared_parents_and_rejects_cycles() {
+    let (pool, _database) =
+        test_support::ScratchDb::migrated(&test_support::database_url(), "repo_ancestry").await;
+    let community = CommunityId::from_uuid(Uuid::new_v4());
+    let keys = Keys::generate();
+    let coordinate = format!("30617:{}:example", keys.public_key().to_hex());
+    let mut tx = pool.begin().await.unwrap();
+    // Exercise the resolver against synthetic historical rows, including a
+    // cycle that normal signed event IDs cannot express.
+    sqlx::query(
+        "CREATE TEMP TABLE events (
+            community_id uuid, id bytea PRIMARY KEY, kind int, tags jsonb,
+            d_tag text, pubkey bytea, created_at timestamptz
+         ) ON COMMIT DROP",
+    )
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    for marked in [false, true] {
+        let id = |n| format!("{:064x}", n + if marked { 1000 } else { 0 });
+        let root = id(1);
+        for n in 1..=129 {
+            let tags = if n == 1 {
+                serde_json::json!([["a", coordinate]])
+            } else if marked {
+                serde_json::json!([["e", root, "", "root"], ["e", id(n - 1), "", "reply"]])
+            } else {
+                serde_json::json!([["e", root], ["e", id(n - 1)]])
+            };
+            sqlx::query(
+                "INSERT INTO events VALUES ($1, decode($2, 'hex'), $3, $4, NULL, $5, now())",
+            )
+            .bind(community.as_uuid())
+            .bind(id(n))
+            .bind(if n == 1 { 1621 } else { 1 })
+            .bind(tags)
+            .bind(keys.public_key().to_bytes().to_vec())
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        }
+        for (n, expected) in [
+            (21, Some(coordinate.as_str())),
+            (128, Some(coordinate.as_str())),
+            (129, None),
+        ] {
+            let actual = resolve_ancestry(&mut tx, community, &id(n)).await;
+            assert_eq!(actual.as_deref(), expected, "marked={marked}, nodes={n}");
+        }
+        sqlx::query("UPDATE events SET tags = $1 WHERE id = decode($2, 'hex')")
+            .bind(serde_json::json!([["a", coordinate], ["e", id(2)]]))
+            .bind(&root)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        assert_eq!(resolve_ancestry(&mut tx, community, &id(2)).await, None);
+    }
+}
+
+async fn resolve_ancestry(
+    tx: &mut sqlx::Transaction<'_, Postgres>,
+    community: CommunityId,
+    event_id: &str,
+) -> Option<String> {
+    let mut query = QueryBuilder::new("SELECT ");
+    push_resolve_coordinate(&mut query, "candidate");
+    query
+        .push(" FROM events candidate WHERE candidate.community_id = ")
+        .push_bind(community.as_uuid())
+        .push(" AND candidate.id = decode(")
+        .push_bind(event_id)
+        .push(", 'hex')");
+    query
+        .build_query_scalar()
+        .fetch_one(&mut **tx)
+        .await
+        .unwrap()
+}

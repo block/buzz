@@ -289,36 +289,24 @@ pub async fn bind_channel(
         .execute(tx.conn())
         .await?;
     }
-    if crate::git_visibility::trace::enabled() {
-        let binding: Option<(Option<Uuid>, Option<Uuid>)> = sqlx::query_as(
-            "SELECT repo.channel_id, ch.id FROM git_repo_names repo
-             LEFT JOIN channels ch ON ch.community_id = repo.community_id
-               AND ch.id = repo.channel_id AND ch.deleted_at IS NULL
-             WHERE repo.community_id = $1 AND repo.repo_id = $2 AND repo.owner_pubkey = $3",
-        )
-        .bind(community.as_uuid())
-        .bind(&repo.name)
-        .bind(&repo.owner)
-        .fetch_optional(tx.conn())
-        .await?;
-        if let Some((pinned, channel)) = binding {
-            if pinned.is_some() {
-                crate::git_visibility::trace::stage_binding(tx, &repo.to_string(), channel);
-            }
-            return Ok(pinned);
-        }
-        return Ok(None);
-    }
-    let pinned: Option<Option<Uuid>> = sqlx::query_scalar(
-        "SELECT channel_id FROM git_repo_names \
-         WHERE community_id = $1 AND repo_id = $2 AND owner_pubkey = $3",
+    let binding: Option<(Option<Uuid>, Option<Uuid>)> = sqlx::query_as(
+        "SELECT repo.channel_id, ch.id FROM git_repo_names repo
+         LEFT JOIN channels ch ON ch.community_id = repo.community_id
+           AND ch.id = repo.channel_id AND ch.deleted_at IS NULL
+         WHERE repo.community_id = $1 AND repo.repo_id = $2 AND repo.owner_pubkey = $3",
     )
     .bind(community.as_uuid())
     .bind(&repo.name)
     .bind(&repo.owner)
     .fetch_optional(tx.conn())
     .await?;
-    Ok(pinned.flatten())
+    let Some((pinned, channel)) = binding else {
+        return Ok(None);
+    };
+    if pinned.is_some() && crate::git_visibility::trace::enabled() {
+        crate::git_visibility::trace::stage_binding(tx, &repo.to_string(), channel);
+    }
+    Ok(pinned)
 }
 
 /// Move the pin to `channel`: a governed bind, whose command holds the

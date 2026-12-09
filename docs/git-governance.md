@@ -280,11 +280,9 @@ allows a reply to become visible in history once its root arrives. The relay
 withholds an event while it cannot confirm the scope. Deploy the new readers
 everywhere before relying on private discussion in a mixed-version community.
 
-The relay follows at most 16 links and expands at most 128 ancestry nodes to
-resolve scope. A linear series can contain 17 patches, including the patch being
-read. From the eighteenth patch onward, the relay withholds the patch from
-every reader, including the author and channel members. This applies even if
-the patch has its own repository tag.
+The relay checks up to 128 distinct events, including the event being classified.
+A shared ancestor counts once. Missing parents, cycles, and ancestry beyond the
+budget leave scope unresolved, even when the event has a repository tag of its own.
 
 ## What the proofs cover
 
@@ -362,8 +360,8 @@ re-admission, credential channel scope, and Git-only grants across `live`,
 `GitGrantGivesNoAudience`, and `ReplyWaitsForRoot`) over its small bounded
 casts (two channels, two repositories, four events, up to four readers) and
 verifies six seeded faults plus a reachability check (`NeverDelivers`). The
-model stops at one parent hop and leaves SQL ancestry traversal, the 16-hop /
-128-node walk cap, multi-owner `30618` ref-state bindings, and production
+model stops at one parent hop and leaves SQL ancestry traversal, the 128-node
+walk cap, multi-owner `30618` ref-state bindings, and production
 query plumbing to `buzz-db`'s `git_visibility` and trace replay.
 
 **Conformance replay checks traces that ran.** `buzz_conformance::git_land`
