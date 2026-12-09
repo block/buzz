@@ -2,7 +2,7 @@
 
 A group can own an agent key ([NIP-OA, Group Ownership](nips/NIP-OA.md#group-ownership)).
 The relay stores each binding in `agent_group_bindings` (migration
-`0126_agent_group_bindings.sql`), and serves new bindings at
+`0127_agent_group_bindings.sql`), and serves new bindings at
 `POST /agent-bindings` only when `BUZZ_AGENT_BINDINGS=true`. The default is
 off, and while it is off the route answers 404.
 
