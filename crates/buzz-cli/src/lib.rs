@@ -11,6 +11,7 @@ mod desktop_provider;
 mod error;
 mod federated_identity;
 pub mod git_carrier;
+mod git_ci;
 mod help_tree;
 mod links;
 mod validate;
