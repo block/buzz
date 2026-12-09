@@ -33,6 +33,8 @@ mod event_deletion;
 /// App-owned push enqueue and channel TTL refresh for inserted events.
 pub(crate) mod event_follow_up;
 mod event_hydration;
+/// Read-time repository access for NIP-34 metadata.
+pub mod git_visibility;
 /// Per-community NIP-FI issuer bindings.
 pub mod nip_fi_binding;
 /// Operator-global NIP-FI command replay seen-set and durable disconnect store.
@@ -54,6 +56,8 @@ mod event_floor_postgres_tests;
 
 /// Home feed queries.
 pub mod feed;
+/// The governed Git land transaction.
+pub mod git_land;
 /// Git repository name registry (NIP-34 kind:30617).
 pub mod git_repo;
 /// Channels missing their relay-signed discovery events (kinds 39000–39002).
@@ -158,3 +162,18 @@ pub mod media;
 mod media_postgres_tests;
 #[cfg(test)]
 mod message_edit_state_postgres_tests;
+
+/// Transaction-bound audit-chain persistence.
+pub mod audit;
+
+/// Accepted Git governance documents.
+pub mod governance;
+
+/// Git approval and check evidence.
+pub mod git_evidence;
+
+/// Git grants an owner issues its agents, held by the community.
+pub mod git_grants;
+
+/// Authorized Git decision receipt pages.
+pub mod git_receipts;

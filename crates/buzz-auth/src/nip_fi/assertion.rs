@@ -111,6 +111,19 @@ impl fmt::Debug for RevalidationDependencies {
     }
 }
 
+/// Who the verified key acts as, decided by the verifier from the token class,
+/// the owner claim and the OAuth subject class. Never from profile evidence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActorClass {
+    /// A person acting for themselves: `nip-fi+jwt`, or `at+jwt` for a
+    /// resource owner.
+    Person,
+    /// An agent key acting for a verified owner (`nip-fi-agent+jwt`).
+    Agent,
+    /// An OAuth client acting as itself (`at+jwt` client subject).
+    Client,
+}
+
 /// The closed normalized result of a successful assertion validation.
 ///
 /// Origin-sealed: only [`super::verifier`] can construct one.
@@ -120,6 +133,7 @@ pub struct VerifiedAssertion {
     profile_assertion: Option<super::public_profile::ProfileAssertion>,
     asserted_key: Option<PublicKey>,
     owner: Option<PublicKey>,
+    actor_class: ActorClass,
     capabilities: CanonicalCapabilities,
     authority_deadlines: Vec<DateTime<Utc>>,
     issued_at: DateTime<Utc>,
@@ -137,6 +151,7 @@ impl VerifiedAssertion {
         subject: String,
         asserted_key: Option<PublicKey>,
         owner: Option<PublicKey>,
+        actor_class: ActorClass,
         capabilities: CanonicalCapabilities,
         authority_deadlines: Vec<DateTime<Utc>>,
         issued_at: DateTime<Utc>,
@@ -153,6 +168,7 @@ impl VerifiedAssertion {
             profile_assertion: None,
             asserted_key,
             owner,
+            actor_class,
             capabilities,
             authority_deadlines,
             issued_at,
@@ -190,6 +206,11 @@ impl VerifiedAssertion {
     /// key acting for itself.
     pub const fn owner(&self) -> Option<PublicKey> {
         self.owner
+    }
+
+    /// The verifier's class for the asserted key.
+    pub const fn actor_class(&self) -> ActorClass {
+        self.actor_class
     }
 
     /// The canonical closed claims/capabilities carried by the assertion.
@@ -246,6 +267,7 @@ impl VerifiedAssertion {
             "test-subject".to_owned(),
             Some(asserted_key),
             None,
+            ActorClass::Person,
             CanonicalCapabilities::from_pairs(vec![]),
             vec![Utc::now() + Duration::seconds(3600)],
             Utc::now(),
@@ -295,6 +317,7 @@ impl VerifiedAssertion {
             asserted_key,
             profile_assertion: None,
             owner: None,
+            actor_class: ActorClass::Person,
             capabilities: CanonicalCapabilities::from_pairs(vec![]),
             authority_deadlines,
             issued_at: Utc::now(),
@@ -315,6 +338,7 @@ impl VerifiedAssertion {
     #[must_use]
     pub fn with_owner_for_test(mut self, owner: PublicKey) -> Self {
         self.owner = Some(owner);
+        self.actor_class = ActorClass::Agent;
         self
     }
 

@@ -56,16 +56,17 @@ async fn lookup_on(
     conn: &mut PgConnection,
     community: CommunityId,
     keys: &[Lookup],
+    reader: Option<crate::git_visibility::Reader>,
 ) -> Result<Vec<StoredEvent>> {
     // Not a cached prepared statement: after five runs PostgreSQL may switch it
     // to a generic plan, which on PG16 prunes only at executor startup, after
     // every `events` partition and index is already locked. The SQL text also
     // varies with the batch size, which would fill the statement cache.
-    let rows = lookup_sql(community, keys)
-        .build()
-        .persistent(false)
-        .fetch_all(conn)
-        .await?;
+    let mut query = lookup_sql(community, keys);
+    if let Some(reader) = reader {
+        crate::git_visibility::push_filter(&mut query, "events", &reader);
+    }
+    let rows = query.build().persistent(false).fetch_all(conn).await?;
     let mut events = Vec::with_capacity(rows.len());
     for row in rows {
         if let Some(event) = crate::event::row_to_stored_event(row)? {
@@ -113,7 +114,7 @@ impl Db {
             .await?
         {
             RouteDecision::Replica(mut tx, _entry, reason) => {
-                match lookup_on(&mut tx, community, &keys).await {
+                match lookup_on(&mut tx, community, &keys, None).await {
                     Ok(events) => {
                         Self::record_route(path, "replica", reason);
                         return Ok(events);
@@ -138,8 +139,36 @@ impl Db {
             crate::observability::WriterOperation::SubscriptionHistory,
         )
         .await?;
-        lookup_on(&mut conn, community, &keys).await
+        lookup_on(&mut conn, community, &keys, None).await
     }
+}
+
+pub(crate) async fn hydrate_git_visible(
+    pool: &sqlx::PgPool,
+    role: crate::DbPoolRole,
+    community: CommunityId,
+    hits: &[([u8; 32], i64)],
+    reader: crate::git_visibility::Reader,
+) -> Result<Vec<StoredEvent>> {
+    let keys = validate(hits)?;
+    if keys.is_empty() {
+        return Ok(Vec::new());
+    }
+    let start = std::time::Instant::now();
+    let connection = pool.acquire().await;
+    let outcome = match &connection {
+        Ok(_) => "ok",
+        Err(sqlx::Error::PoolTimedOut) => "timeout",
+        Err(_) => "error",
+    };
+    metrics::histogram!(
+        "buzz_search_hydration_pool_acquire_seconds",
+        "pool_role" => role.as_str(),
+        "outcome" => outcome,
+    )
+    .record(start.elapsed().as_secs_f64());
+    let mut conn = connection?;
+    lookup_on(&mut conn, community, &keys, Some(reader)).await
 }
 
 #[cfg(test)]

@@ -56,6 +56,7 @@ async fn submit_with_deferred(
         pubkey: b.author.public_key(),
         scopes: buzz_auth::Scope::all_non_admin(),
         auth_method: crate::handlers::ingest::HttpAuthMethod::Nip98,
+        issuer: None,
     };
     let result = crate::handlers::ingest::ingest_event_with_deferred_admission(
         &b.f.state,

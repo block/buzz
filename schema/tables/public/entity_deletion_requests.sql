@@ -17,6 +17,12 @@ CREATE TABLE entity_deletion_requests (
     retry_count INTEGER NOT NULL DEFAULT 0,
     next_attempt_at TIMESTAMPTZ,
     last_error TEXT,
-    completed_at TIMESTAMPTZ,
-    UNIQUE (entity_type, target)
+    completed_at TIMESTAMPTZ
 );
+
+CREATE UNIQUE INDEX entity_deletion_one_active_user
+    ON entity_deletion_requests (target)
+    WHERE entity_type = 'user' AND target NOT LIKE 'read-only:%'
+      AND (status IN ('running', 'retry_wait') OR (status = 'approved' AND lease_owner IS NOT NULL));
+
+CREATE INDEX entity_deletion_requests_by_target ON entity_deletion_requests (target);

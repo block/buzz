@@ -46,6 +46,7 @@ pub fn test_pool_options() -> PgPoolOptions {
 #[derive(Debug, Clone)]
 pub struct SearchStore {
     pool: PgPool,
+    writer: Option<PgPool>,
 }
 
 impl SearchStore {
@@ -58,21 +59,39 @@ impl SearchStore {
             .read_database_url
             .as_deref()
             .unwrap_or(&config.database_url);
-        let pool = pool_options()
-            .acquire_timeout(std::time::Duration::from_secs(config.acquire_timeout_secs))
-            .connect_lazy(url)?;
-        Ok(Self { pool })
+        let connect = |options: PgPoolOptions, url: &str| {
+            options
+                .acquire_timeout(std::time::Duration::from_secs(config.acquire_timeout_secs))
+                .connect_lazy(url)
+        };
+        let pool = connect(pool_options(), url)?;
+        let writer = config
+            .read_database_url
+            .as_ref()
+            .map(|_| {
+                connect(
+                    pool_options().max_connections(config.primary_search_max_connections.max(1)),
+                    &config.database_url,
+                )
+            })
+            .transpose()?;
+        Ok(Self { pool, writer })
     }
 
     /// Create a handle over an existing pool. For tests.
     #[cfg(any(test, feature = "test-support"))]
     pub fn from_pool(pool: PgPool) -> Self {
-        Self { pool }
+        Self { pool, writer: None }
     }
 
-    /// Pool utilisation, for the relay's pool metrics.
+    /// Utilization of the ordinary search pool.
     pub fn pool_stats(&self) -> DbPoolStats {
         DbPoolStats::from_pool(&self.pool)
+    }
+
+    /// Utilization of the dedicated primary search pool, when configured.
+    pub fn primary_pool_stats(&self) -> Option<DbPoolStats> {
+        self.writer.as_ref().map(DbPoolStats::from_pool)
     }
 
     /// Execute a community-scoped FTS query.
@@ -97,7 +116,59 @@ impl SearchStore {
     /// `community_id = $ctx` is the first predicate and is non-negotiable. There
     /// is no code path through this method that omits it.
     pub async fn search(&self, query: &SearchQuery) -> Result<SearchResult> {
-        search(&self.pool, query).await
+        search(&self.pool, query, None).await
+    }
+
+    /// Check Git visibility on a dedicated primary connection before ranking
+    /// or paging. A kindless first page may come from the replica when none
+    /// of its candidates requires a Git visibility decision.
+    pub async fn search_git_visible(
+        &self,
+        query: &SearchQuery,
+        reader: crate::git_visibility::Reader,
+    ) -> Result<SearchResult> {
+        if self.writer.is_some()
+            && query.kinds.as_ref().is_none_or(Vec::is_empty)
+            && query.page <= 1
+            && !(query.mode == SearchMode::Prefix && query.sort == SearchSort::Relevance)
+        {
+            // An offset or the prefix rank window can skip a candidate that
+            // still affects the returned page. Only probe without either.
+            match self.search(query).await {
+                Ok(result) if !result.includes_git_metadata() => return Ok(result),
+                Err(error) if error.is_statement_cancelled() => return Err(error),
+                Ok(_) | Err(_) => {}
+            }
+        }
+        search(self.primary_pool(), query, Some(reader)).await
+    }
+
+    fn primary_pool(&self) -> &PgPool {
+        self.writer.as_ref().unwrap_or(&self.pool)
+    }
+
+    /// Hydrate search hits on the same dedicated primary pool as Git-visible
+    /// FTS, rechecking bindings and membership at hydration time.
+    pub async fn hydrate_git_visible(
+        &self,
+        scope: crate::Scope,
+        hits: &[([u8; 32], i64)],
+        reader: crate::git_visibility::Reader,
+    ) -> Result<Vec<buzz_core::StoredEvent>> {
+        let community = scope.community_key()?;
+        let role = if self.writer.is_some() {
+            crate::DbPoolRole::SearchPrimary
+        } else {
+            crate::DbPoolRole::Search
+        };
+        super::event_hydration::hydrate_git_visible(
+            self.primary_pool(),
+            role,
+            community,
+            hits,
+            reader,
+        )
+        .await
     }
 
     /// Find people whose current kind:0 `name` or `display_name` matches `q`,
@@ -289,6 +360,16 @@ pub struct SearchResult {
     pub hits: Vec<SearchHit>,
     /// 1-indexed page returned.
     pub page: u32,
+}
+
+impl SearchResult {
+    /// Whether a hit is Git metadata, which must be hydrated with fresh
+    /// authority. A hit's kind is part of its signed event ID.
+    pub fn includes_git_metadata(&self) -> bool {
+        self.hits
+            .iter()
+            .any(|hit| crate::git_visibility::KINDS.contains(&hit.kind))
+    }
 }
 
 /// The parts of a hit's relevance score, for tests, tuning and ranking
@@ -486,7 +567,11 @@ pub fn normalized_search_text(q: &str) -> Option<String> {
 
 /// Implements [`SearchStore::search`].
 #[datastore_span(name = "search", system = "postgresql", pool = "search")]
-pub(crate) async fn search(pool: &PgPool, query: &SearchQuery) -> Result<SearchResult> {
+pub(crate) async fn search(
+    pool: &PgPool,
+    query: &SearchQuery,
+    git_reader: Option<crate::git_visibility::Reader>,
+) -> Result<SearchResult> {
     let profile_only = query.kinds.as_deref() == Some(&[0][..]);
     let Some(search_text) = normalized_search_text(&query.q) else {
         return Ok(SearchResult {
@@ -626,6 +711,10 @@ pub(crate) async fn search(pool: &PgPool, query: &SearchQuery) -> Result<SearchR
         qb.push(" AND created_at <= to_timestamp(");
         qb.push_bind(until);
         qb.push(")");
+    }
+
+    if let Some(reader) = git_reader {
+        crate::git_visibility::push_filter(&mut qb, "events", &reader);
     }
 
     if let Some(window) = rank_window {
@@ -934,10 +1023,30 @@ mod tests {
         let store = SearchStore::connect(&config).expect("lazy construction must not dial");
         assert_eq!(store.pool.connect_options().get_host(), "192.0.2.1");
         assert_eq!(
+            store
+                .writer
+                .as_ref()
+                .unwrap()
+                .options()
+                .get_max_connections(),
+            2
+        );
+        assert_eq!(
             store.pool.options().get_acquire_timeout(),
             std::time::Duration::from_secs(config.acquire_timeout_secs),
             "a dead reader must fail a search within the writer's acquire bound"
         );
+    }
+
+    #[tokio::test]
+    async fn primary_search_pool_capacity_is_configurable() {
+        let config = DbConfig {
+            read_database_url: Some("postgres://u:p@192.0.2.1:5432/none".to_owned()), // sadscan:disable np.postgres.1
+            primary_search_max_connections: 8,
+            ..DbConfig::default()
+        };
+        let store = SearchStore::connect(&config).expect("lazy construction must not dial");
+        assert_eq!(store.primary_pool().options().get_max_connections(), 8);
     }
 
     #[test]

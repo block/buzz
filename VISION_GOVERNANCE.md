@@ -1,6 +1,6 @@
 # 🏛️ Buzz Governance: Your community, your rules for change
 
-> Dana asks her agent to fix a rounding bug in `ledger`. The agent pushes a branch, opens a pull request, and spins up `#fix-rounding` to work it. The conversation comes alive: the community's CI posts green, the secret scan posts clean. A rules card pinned at the top says what's left. One approval from someone who isn't Dana, and one from `#security`, because `ledger` carries the `payments` label. Sam approves. Ines from security approves. Dana hits **Land**. The relay checks every rule one last time and moves `main`. That evening Dana revokes the agent's grant; the job is done.
+> Dana asks her agent to fix a rounding bug in `ledger`. The agent pushes a branch, opens a pull request, and spins up `#fix-rounding` to work it. The conversation comes alive: the community's CI posts green, the secret scan posts clean. A rules card pinned at the top says what's left. One approval from someone who isn't Dana, and one from `#security`, because `ledger` carries the `payments` label. Sam approves. Ines from security approves. Dana hits **Land**. The relay checks every rule one last time and moves `main`. The grant Dana gave the agent ran out that evening; the job is done.
 >
 > Fourteen months later an auditor asks who approved the rounding change. `#fix-rounding` is long archived. Sam has moved teams. An admin pulls the receipt: the exact commit, the agent and the human it worked for, both approvals, the check runs, and the rules in force that day. She exports a signed copy the auditor can verify offline. Nobody had to remember anything.
 
@@ -8,7 +8,7 @@
 
 There is no separate enterprise version of governance capabilities. A three-person open source project and a regulated company use the same primitives. The company just turns more knobs. "Main needs one approval from someone who isn't you" is good hygiene for a hobby project too. If a governance feature only makes sense with corporate sign-in, it belongs behind the identity issuer seam, not in core.
 
-*This is the governance contract we intend to build. See [Status](#status).*
+*This is the governance contract. See [Status](#status) for current relay support.*
 
 ---
 
@@ -35,7 +35,7 @@ every repo        main: no force-push, no delete
                   any push: reject detected secrets
 label payments    main: 2 approvals, 1 from #security
                   main: check "ledger-ci" from ci-bot must pass
-agents            grants name their repos, last at most 7 days
+agents            grants last at most 7 days
 ```
 
 *(Illustrative. The wire format belongs to the companion protocol proposal.)*
@@ -46,7 +46,7 @@ agents            grants name their repos, last at most 7 days
 
 **Secret scanning** runs at the door. Detected secrets are rejected before incoming code becomes visible to anyone else.
 
-**Agent limits** cap what any member can hand to an agent or integration: which repos, which actions, how long, and whether widening a grant needs an admin.
+**Agent limits** cap what any member can hand to an agent or integration: how long a grant may last.
 
 Every change to the floor is a signed command from a named admin, checked against their role and recorded, the same way moderation actions are. The relay publishes the current rules to the people allowed to read them.
 
@@ -84,7 +84,7 @@ When the change lands, its work channel can archive. The conversation stays as t
 
 ## Agents: A Grant, Not a Key
 
-An agent reaches a repo only through its own membership in the repo channel, never through its owner's. Where the community requires it, the agent also needs a grant from you: these repos, these actions, until Friday. A grant only narrows. It never lets an agent see a channel it isn't in, and it can never exceed your own authority or the community's cap. The grant lives in the community, not in a tag the agent carries, so revoking it bites on the next request. An agent never holds more than its owner currently does. When you lose access to a repo, your agents lose it on the same schedule, grant or no grant.
+An agent reaches a repo in one of two ways, like anyone else. If it's in the repo channel, its own role there decides what it can do, the same as for a person, and it needs nothing from you. If it isn't, you can lend it your access with a grant: this repo or all of them, this level, until Friday. The grant lives in the community, not in the agent's pocket, so anyone with a stake can see it and it can be taken back. It reaches the repo, not the channel's conversation. It can never exceed your current role in the repo channel or the community's cap, so when you lose access to the repo, a grant you made stops working with it. A grant only adds a way in; it never takes away the agent's own role. With neither, the agent gets nothing. To stop an agent early, you revoke the grant, or a repo admin revokes it there, and a ban on you reaches your agents too. Removing the agent from the channel ends only its own role there; a grant you made still works until it ends, is revoked, or you lose the access it borrows. Each bites on the next request.
 
 The agent's key is still its own key, and **handing over the key doesn't hand over the agent**. Anyone holding it can sign as the agent, and anyone can write a new owner attestation. But a community records an agent's first owner and keeps it. A different owner is refused, and whoever holds the key acts on the original owner's account. To give someone an agent, give them a new key.
 
@@ -109,7 +109,7 @@ Your key is yours. The relay never sees it, and an identity assertion doesn't le
 
 In a community backed by an identity issuer ([NIP-FI](docs/nips/NIP-FI.md)), the issuer vouches for who you are and for how long. The relay checks that voucher when you connect and on every git request, and no session outlives it. Corporate identity says who you are and when that stops. The community says what you may do.
 
-A "no" from inside Buzz (a ban, a removal, a revoked grant) takes effect on the next request. A "no" from the issuer lands when the issuer stops vouching for you. Once it stops issuing, you can't get back in after your current voucher runs out, and the community sets how long a voucher can live. A disconnect from the issuer can cut that short wherever it's applied, but it isn't the bound. Whether a write already in flight can still land is a separate promise: only under authority valid at its final acceptance.
+A "no" from inside Buzz (a ban, a removal) takes effect on the next request. A "no" from the issuer lands when the issuer stops vouching for you. Once it stops issuing, you can't get back in after your current voucher runs out, and the community sets how long a voucher can live. A disconnect from the issuer can cut that short wherever it's applied, but it isn't the bound. Whether a write already in flight can still land is a separate promise: only under authority valid at its final acceptance.
 
 A governed community records which person stood behind each change. If you reuse that key on public Nostr, it's linkable to that identity. Use a separate key per governed community if that matters to you.
 
@@ -118,6 +118,22 @@ Public contributions stay portable, and your reputation on open projects travels
 ---
 
 ## Honest Edges
+
+**Private repo metadata follows the current channel.** Buzz resolves the repo
+when it serves or delivers NIP-34 events. Local private bindings require active
+channel membership. That covers NIP-34 events only. The desktop app sends pull
+request and issue comments, inline code comments, reviews and assignments as
+kind:1 notes, so they stay visible to the whole community even when the repo is
+private. Resolved foreign-repo discussions remain visible. Git discussions
+with missing or out-of-budget ancestry are withheld. Ref-state follows the
+repo's channel across relay-key rotations. If the name reservation is gone,
+retained local announcements for the name still restrict its audience.
+A foreign ref-state notice that shares a local private repository's name
+also requires membership in that repository's channel.
+Announcing a repo into a private channel restricts earlier discussions of
+that repo on this relay. Copies already delivered stay with their recipients, and name reservation
+and discussion readback can reveal that a private coordinate exists. An
+operator-enforced private-only publishing policy is a separate feature.
 
 **Signatures are not an audit.** Signatures establish who signed. Chained records make alteration detectable against a trusted checkpoint. Retention, completeness, and recovery still need operating controls, and an auditor will ask about those.
 
@@ -133,7 +149,19 @@ Public contributions stay portable, and your reputation on open projects travels
 
 ## Status
 
-This is the proposed contract, not what ships today. Git hosting, channel-bound repos, NIP-34 pull requests, NIP-FI identity, and moderation's signed commands exist. Channels created per branch are a convention today, not a feature, and governance doesn't depend on them. Today a repo is managed by its owner and named maintainers; moving that to channel admins is part of this work. Governed repos take changes as pushed branches with a NIP-34 pull request. Patch events and today's `require-patch` protection don't carry over. Community floors, labels, trusted checks, agent grants, the single landing decision, receipts, retention, and export are still to build. A companion protocol proposal will define the wire, composing NIP-29 roles and NIP-34 repo identity, so another implementation can build the same contract without our permission.
+The relay hosts channel-bound Git repositories and supports NIP-34 pull
+requests, NIP-FI identity, and signed governance commands. Repo management
+requires admin-level authority in the bound channel. Community admins can set
+a floor, set repository labels, and designate trusted check producers. Repo
+admins can add rules. Recorded owners can issue and revoke stored agent
+grants, capped by the owner's current role. Each push that reaches the land
+goes through a single policy decision. A successful land commits the ref
+state and its receipt together. See [Git governance](docs/git-governance.md) for the
+rules the relay evaluates and the records it keeps.
+
+Work channels per branch remain a convention. Code owners, reviewer groups,
+checks scoped to the target or merge result, and governance-specific retention
+and signed export remain future work.
 
 ---
 
