@@ -1154,6 +1154,8 @@ yet, and `r9_a_refused_or_replayed_enable_touches_no_repository` checks that
 a refused command or a replay moves no row. A reservation with an existing
 pointer and no committed manifest is initialized from that pointer. An
 announcement still awaiting its first pointer can complete or roll back.
+Once governed, a first load with no committed manifest accepts only the
+announcement seed. Any other pointer returns 409 on reads and writes.
 The sweep and the commit are two steps, and a
 legacy relay can't be fenced between them, so a legacy push while an enable
 is in flight is outside the rollout rules (it strands the repository as

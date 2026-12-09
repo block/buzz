@@ -664,7 +664,7 @@ async fn seed_and_pin_never_move_an_existing_value() {
     let f = fixture().await;
     let db = Db::from_pool(f.pool.clone());
     assert_eq!(
-        db.git_repo_seed_manifest(f.community, &f.repo, "other")
+        db.git_repo_bootstrap_manifest(f.community, &f.repo, "other", false, true)
             .await
             .expect("seed")
             .as_deref(),
@@ -680,7 +680,7 @@ async fn seed_and_pin_never_move_an_existing_value() {
     .await
     .expect("clear");
     assert_eq!(
-        db.git_repo_seed_manifest(f.community, &f.repo, "s3")
+        db.git_repo_bootstrap_manifest(f.community, &f.repo, "s3", false, true)
             .await
             .expect("seed")
             .as_deref(),

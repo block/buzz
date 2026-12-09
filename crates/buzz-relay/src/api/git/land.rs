@@ -610,7 +610,7 @@ pub(super) async fn committed_for_write(
     let cache = load_pointer(store, tenant, &repo.owner, &repo.name)
         .await
         .map_err(|e| hydrate_failed(repo, e))?;
-    let Some(row) = row_manifest(state, tenant, repo, cache.as_ref()).await? else {
+    let Some(row) = row_manifest(state, tenant, repo, cache.as_ref(), true).await? else {
         return Ok(cache.map(|(etag, digest, manifest)| (Some(etag), digest, manifest)));
     };
     if cache.as_ref().is_some_and(|(_, digest, _)| *digest == row) {
@@ -639,15 +639,10 @@ pub(super) async fn committed_for_read(
     repo: &RepoCoordinate,
 ) -> Result<Option<(String, Manifest)>, Response> {
     let store = &state.git_store;
-    let row = state
-        .db
-        .git_repo_manifest(tenant.community(), repo)
-        .await
-        .map_err(unavailable)?;
     let cache = load_pointer(store, tenant, &repo.owner, &repo.name)
         .await
         .map_err(|e| hydrate_failed(repo, e))?;
-    let Some(row) = row else {
+    let Some(row) = row_manifest(state, tenant, repo, cache.as_ref(), false).await? else {
         return Ok(cache.map(|(_, digest, manifest)| (digest, manifest)));
     };
     if let Some((_, digest, manifest)) = cache.as_ref().filter(|(_, digest, _)| *digest == row) {
@@ -680,7 +675,7 @@ pub(crate) async fn adopt_before_governing(
     let cache = load_pointer(&state.git_store, tenant, &repo.owner, &repo.name)
         .await
         .map_err(|e| hydrate_failed(repo, e))?;
-    let row = row_manifest(state, tenant, repo, cache.as_ref()).await?;
+    let row = row_manifest(state, tenant, repo, cache.as_ref(), true).await?;
     let Some(row) = row else {
         return Ok(());
     };
@@ -758,6 +753,7 @@ async fn row_manifest(
     tenant: &TenantContext,
     repo: &RepoCoordinate,
     cache: Option<&(ETag, String, Manifest)>,
+    pin: bool,
 ) -> Result<Option<String>, Response> {
     let community = tenant.community();
     let row = state
@@ -768,11 +764,19 @@ async fn row_manifest(
     match (row, cache) {
         (Some(row), _) => Ok(Some(row)),
         (None, None) => Ok(None),
-        (None, Some((_, digest, _))) => state
+        (None, Some((_, digest, manifest))) => state
             .db
-            .git_repo_seed_manifest(community, repo, digest)
+            .git_repo_bootstrap_manifest(community, repo, digest, manifest.is_seed(), pin)
             .await
-            .map_err(unavailable),
+            .map_err(unavailable)?
+            .map(Some)
+            .ok_or_else(|| {
+                (
+                    StatusCode::CONFLICT,
+                    "repository has no committed manifest for this pointer",
+                )
+                    .into_response()
+            }),
     }
 }
 

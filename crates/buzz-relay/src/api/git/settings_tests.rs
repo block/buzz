@@ -7031,6 +7031,15 @@ mod external_infra {
                         .unwrap()
                         .is_none()
                 );
+                for pin in [false, true] {
+                    let candidate = f
+                        .state
+                        .db
+                        .git_repo_bootstrap_manifest(f.tenant.community(), &empty, &d2, false, pin)
+                        .await
+                        .unwrap();
+                    assert_eq!(candidate, None, "only the announcement seed is eligible");
+                }
                 let released = f
                     .state
                     .db

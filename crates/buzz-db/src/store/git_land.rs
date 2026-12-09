@@ -865,15 +865,17 @@ impl Db {
         Ok(true)
     }
 
-    /// Seed a row that has no committed manifest yet with the object store's,
-    /// for a repository created before governed lands. Never moves a row that
-    /// has one. Returns the row's manifest afterwards.
-    #[datastore_span(name = "git_repo_seed_manifest", system = "postgresql")]
-    pub async fn git_repo_seed_manifest(
+    /// Resolve a cache fallback when a repository has no committed manifest.
+    /// A governed repository accepts only the exact announcement seed. A
+    /// read observes the digest; a write or enable pins it. None means the
+    /// cache was refused.
+    pub async fn git_repo_bootstrap_manifest(
         &self,
         community: CommunityId,
         repo: &RepoCoordinate,
         digest: &str,
+        announcement_seed: bool,
+        pin: bool,
     ) -> Result<Option<String>> {
         let mut tx = crate::begin_community_write_transaction(
             &self.pool,
@@ -882,18 +884,29 @@ impl Db {
         )
         .await?;
         crate::governance::fence_community_shared(&mut tx, community).await?;
-        let manifest: Option<Option<String>> = sqlx::query_scalar(
-            "UPDATE git_repo_names SET manifest = COALESCE(manifest, $4) \
-             WHERE community_id = $1 AND repo_id = $2 AND owner_pubkey = $3 RETURNING manifest",
+        let existing: Option<Option<String>> = sqlx::query_scalar(
+            "SELECT manifest FROM git_repo_names WHERE community_id = $1 AND repo_id = $2 AND owner_pubkey = $3 FOR UPDATE",
         )
         .bind(community.as_uuid())
         .bind(&repo.name)
         .bind(&repo.owner)
-        .bind(digest)
         .fetch_optional(tx.conn())
         .await?;
+        if let Some(Some(committed)) = existing {
+            tx.commit().await?;
+            return Ok(Some(committed));
+        }
+        if !announcement_seed && crate::governance::governed(&mut tx, repo).await? {
+            tx.rollback().await?;
+            return Ok(None);
+        }
+        if pin && existing.is_some() {
+            sqlx::query("UPDATE git_repo_names SET manifest = $4 WHERE community_id = $1 AND repo_id = $2 AND owner_pubkey = $3")
+                .bind(community.as_uuid()).bind(&repo.name).bind(&repo.owner).bind(digest)
+                .execute(tx.conn()).await?;
+        }
         tx.commit().await?;
-        Ok(manifest.flatten())
+        Ok(Some(digest.to_owned()))
     }
 }
 
