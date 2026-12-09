@@ -1,6 +1,7 @@
 //! Postgres-backed tests for a kind:9000 that names several people: each is
 //! checked and added on its own, and the OK message reports each result.
 
+use buzz_db::Scope;
 use std::sync::Arc;
 
 use buzz_core::TenantContext;
@@ -56,7 +57,7 @@ async fn role_of(
 ) -> Option<String> {
     state
         .db
-        .get_members(tenant.community(), channel_id)
+        .get_members(Scope::Channel(tenant.community(), channel_id))
         .await
         .expect("members")
         .into_iter()
@@ -68,12 +69,12 @@ async fn refuse_third_party_adds(state: &AppState, tenant: &TenantContext, agent
     let agent_bytes = agent.public_key().to_bytes().to_vec();
     state
         .db
-        .ensure_user(tenant.community(), &agent_bytes)
+        .ensure_user(Scope::Home(tenant.community()), &agent_bytes)
         .await
         .expect("agent user");
     state
         .db
-        .set_channel_add_policy(tenant.community(), &agent_bytes, "nobody")
+        .set_channel_add_policy(Scope::Home(tenant.community()), &agent_bytes, "nobody")
         .await
         .expect("policy");
 }
@@ -86,11 +87,14 @@ async fn joined_notices(
 ) -> usize {
     state
         .db
-        .query_events(&EventQuery {
-            kinds: Some(vec![buzz_core::kind::KIND_SYSTEM_MESSAGE as i32]),
-            channel_id: Some(channel_id),
-            ..EventQuery::for_community(tenant.community())
-        })
+        .query_events(
+            Scope::Channel(tenant.community(), channel_id),
+            &EventQuery {
+                kinds: Some(vec![buzz_core::kind::KIND_SYSTEM_MESSAGE as i32]),
+                channel_id: Some(channel_id),
+                ..EventQuery::for_community(tenant.community())
+            },
+        )
         .await
         .expect("system messages")
         .iter()
@@ -550,11 +554,14 @@ async fn put_user_decides_each_person_after_the_ones_before() {
 async fn put_user_events(state: &AppState, tenant: &TenantContext, channel_id: Uuid) -> usize {
     state
         .db
-        .query_events(&EventQuery {
-            kinds: Some(vec![buzz_core::kind::KIND_NIP29_PUT_USER as i32]),
-            channel_id: Some(channel_id),
-            ..EventQuery::for_community(tenant.community())
-        })
+        .query_events(
+            Scope::Channel(tenant.community(), channel_id),
+            &EventQuery {
+                kinds: Some(vec![buzz_core::kind::KIND_NIP29_PUT_USER as i32]),
+                channel_id: Some(channel_id),
+                ..EventQuery::for_community(tenant.community())
+            },
+        )
         .await
         .expect("put-user events")
         .len()

@@ -1,6 +1,7 @@
 use super::scrub_postgres_tests::{legacy_reference, message, options, row, setup, PauseAfterPlan};
 use super::*;
 use crate::user_deletion::ExecutionMode;
+use crate::Scope;
 use nostr::{EventBuilder, Keys, Kind, Tag};
 
 #[tokio::test]
@@ -82,11 +83,11 @@ async fn unrelated_legacy_replies_do_not_exhaust_selected_id_lookup() {
         .bind(json!([["e",unrelated.id.to_hex(),"","reply"]]))
         .execute(db.pool()).await.unwrap();
     let other = db
-        .ensure_configured_community(&format!("other-{}.example", Uuid::new_v4()))
+        .ensure_configured_community(Scope::Fleet, &format!("other-{}.example", Uuid::new_v4()))
         .await
         .unwrap()
         .id;
-    db.ensure_user(other, bob.public_key().as_bytes())
+    db.ensure_user(Scope::Home(other), bob.public_key().as_bytes())
         .await
         .unwrap();
     // An exact match in another community must not preserve the leaf here.
@@ -144,9 +145,8 @@ async fn mixed_case_reply_with_metadata_preserves_parent() {
         .sign_with_keys(&bob)
         .unwrap();
     db.insert_event_with_thread_metadata(
-        c,
+        Scope::Channel(c, ch),
         &survivor,
-        Some(ch),
         Some(ThreadMetadataParams {
             event_id: survivor.id.as_bytes(),
             event_created_at: timestamp(&survivor),
@@ -263,7 +263,7 @@ async fn plain_links_and_root_only_tags_do_not_retain_deleted_messages() {
             .tags(tags.into_iter().map(|t| Tag::parse(t).unwrap()))
             .sign_with_keys(&bob)
             .unwrap();
-        db.insert_event(c, &survivor, None).await.unwrap();
+        db.insert_event(Scope::Home(c), &survivor).await.unwrap();
     }
     let before: Vec<Value> = sqlx::query_scalar(
         "SELECT to_jsonb(e) FROM events e WHERE community_id=$1 AND pubkey=$2 ORDER BY id",
@@ -308,7 +308,7 @@ async fn missing_metadata_preserves_nested_ancestry_and_last_valid_marker() {
         ])
         .sign_with_keys(&bob)
         .unwrap();
-    db.insert_event(c, &survivor, None).await.unwrap();
+    db.insert_event(Scope::Home(c), &survivor).await.unwrap();
     let before = row(&db, c, &survivor).await;
     let summary = db
         .user_deletion_store()
@@ -378,7 +378,7 @@ async fn blocked_batch_output_does_not_hold_community_writers() {
 async fn ownership_change_after_planning_preserves_agent_content() {
     let (db, c, ch, alice, bob) = setup().await;
     let agent = Keys::generate();
-    db.ensure_user(c, agent.public_key().as_bytes())
+    db.ensure_user(Scope::Home(c), agent.public_key().as_bytes())
         .await
         .unwrap();
     sqlx::query("UPDATE users SET agent_owner_pubkey=$2 WHERE community_id=$1 AND pubkey=$3")
@@ -400,7 +400,9 @@ async fn ownership_change_after_planning_preserves_agent_content() {
         ])
         .sign_with_keys(&relay)
         .unwrap();
-    db.insert_event(c, &private_state, None).await.unwrap();
+    db.insert_event(Scope::Home(c), &private_state)
+        .await
+        .unwrap();
     let private_before = row(&db, c, &private_state).await;
     let (planned, ready) = tokio::sync::oneshot::channel();
     let (resume, receive) = std::sync::mpsc::channel();
@@ -442,14 +444,14 @@ async fn ownership_change_after_planning_preserves_agent_content() {
 async fn conflicting_community_ownership_is_reported_and_preserved() {
     let (db, c, ch, alice, bob) = setup().await;
     let other = db
-        .ensure_configured_community(&format!("other-{}.example", Uuid::new_v4()))
+        .ensure_configured_community(Scope::Fleet, &format!("other-{}.example", Uuid::new_v4()))
         .await
         .unwrap()
         .id;
     let agent = Keys::generate();
     for community in [c, other] {
         for key in [&alice, &bob, &agent] {
-            db.ensure_user(community, key.public_key().as_bytes())
+            db.ensure_user(Scope::Home(community), key.public_key().as_bytes())
                 .await
                 .unwrap();
         }

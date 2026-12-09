@@ -154,7 +154,15 @@ fn p0_pool_acquisitions_use_typed_operation_pairs_without_other() {
         .split_once("async fn reader_aurora_capability_on(")
         .expect("routed-reader checkout must precede capability probing")
         .0;
-    assert!(routed_reader.contains("acquire_reader_with_legacy_metrics(read_pool, operation)"));
+    assert!(routed_reader.contains("Self::checkout_reader(read_pool, operation)"));
+    let reader_checkout = runtime
+        .split_once("async fn checkout_reader(")
+        .expect("runtime must expose the instrumented reader checkout")
+        .1
+        .split_once("async fn proved_reader(")
+        .expect("reader checkout must precede the routed-reader checkout")
+        .0;
+    assert!(reader_checkout.contains("acquire_reader_with_legacy_metrics(read_pool, operation)"));
     let event_write_transaction = runtime
         .split_once("pub async fn begin_event_write_transaction(")
         .expect("runtime must expose the public event-write transaction seam")
@@ -204,9 +212,11 @@ fn p0_pool_acquisitions_use_typed_operation_pairs_without_other() {
         .split_once("\n}\n")
         .expect("the DM snapshot writer must end")
         .0;
-    assert!(dm_snapshot.contains("tx: &mut buzz_db::AdmittedTx"));
+    assert!(dm_snapshot.contains("tx: &mut buzz_db::CommunityTx"));
     assert!(dm_snapshot.contains("buzz_db::dm::lock_dm_visibility(tx,"));
-    assert!(side_effects.contains("query_events_for_bootstrap"));
+    let group_discovery = include_str!("../src/store/group_discovery.rs");
+    assert!(group_discovery
+        .contains("acquire_writer(pool, observability::WriterOperation::Maintenance)"));
     assert!(side_effects.contains(".list_channels_for_bootstrap("));
 
     let deletion = include_str!("../src/store/deletion.rs");
@@ -652,8 +662,8 @@ fn p0_pool_acquisitions_use_typed_operation_pairs_without_other() {
 fn pool_level_insert_mentions_opens_the_tenant_local_chokepoint() {
     let runtime = include_str!("../src/runtime/mod.rs");
     let insert_mentions = runtime
-        .split_once("pub async fn insert_mentions(\n")
-        .expect("runtime must expose pool-level insert_mentions")
+        .split_once("pub(crate) async fn insert_mentions(\n")
+        .expect("runtime must define pool-level insert_mentions")
         .1
         .split_once("pub(crate) async fn insert_mentions_in_transaction(")
         .expect("pool-level insert_mentions must precede its transaction seam")
@@ -776,7 +786,7 @@ fn legacy_compatibility_metrics_remain_pinned_to_the_preexisting_event_write_ent
     );
 
     let legacy_db_wrapper = runtime
-        .split_once("pub async fn begin_event_write_transaction(\n")
+        .split_once("pub async fn begin_event_write_transaction(")
         .expect("Db must expose the public event-write entrypoint")
         .1
         .split_once("/// Insert an event while holding and validating an admitted serving-write")
@@ -865,7 +875,7 @@ fn legacy_compatibility_metrics_remain_pinned_to_the_preexisting_event_write_ent
 ///
 /// A file can contain both a legitimate chokepoint writer and a bypass writer.
 /// Every writing function must either open the tenant-local community
-/// chokepoint itself, take a caller-owned `&mut AdmittedTx` (which only the
+/// chokepoint itself, take a caller-owned `&mut CommunityTx` (which only the
 /// chokepoint can construct, so the compiler proves provenance), use reviewed
 /// adapter-owned transaction state whose constructor is pinned to the
 /// chokepoint, or appear in a reviewed exception list below.
@@ -897,7 +907,7 @@ fn has_any_tenant_local_chokepoint(source: &str) -> bool {
         || source.contains(COMMUNITY_CHOKEPOINT_LEGACY_MARKER)
 }
 
-const ADMITTED_TX_SIGNATURE_MARKERS: [&str; 2] = ["&mut AdmittedTx", "&mut crate::AdmittedTx"];
+const COMMUNITY_TX_SIGNATURE_MARKERS: [&str; 2] = ["&mut CommunityTx", "&mut crate::CommunityTx"];
 
 const GUARDED_TX_ADAPTER_METHOD_PINS: [(&str, &str); 1] = [(
     "pub async fn replace_member_event(",
@@ -979,7 +989,7 @@ fn function_header(function_source: &str) -> &str {
 
 fn function_accepts_admitted_transaction(function_source: &str) -> bool {
     let signature = function_source.split('{').next().unwrap_or(function_source);
-    ADMITTED_TX_SIGNATURE_MARKERS
+    COMMUNITY_TX_SIGNATURE_MARKERS
         .iter()
         .any(|marker| signature.contains(marker))
 }
@@ -1106,7 +1116,7 @@ pub async fn bypass_with_pool_begin(pool: &sqlx::PgPool) {
 }
 
 #[test]
-fn serving_table_policy_requires_admitted_tx_not_raw_transactions() {
+fn serving_table_policy_requires_community_tx_not_raw_transactions() {
     let source = r#"
 pub(crate) async fn raw_transaction_writer(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>) {
     sqlx::query("INSERT INTO events (community_id, id) VALUES ($1, $2)")
@@ -1120,7 +1130,7 @@ pub(crate) async fn raw_connection_writer(conn: &mut sqlx::PgConnection) {
         .await
         .expect("write");
 }
-pub(crate) async fn admitted_writer(tx: &mut AdmittedTx) {
+pub(crate) async fn admitted_writer(tx: &mut CommunityTx) {
     sqlx::query("INSERT INTO events (community_id, id) VALUES ($1, $2)")
         .bind(tx.community().as_uuid())
         .execute(tx.conn())
@@ -1137,25 +1147,25 @@ pub(crate) async fn admitted_writer(tx: &mut AdmittedTx) {
             "pub(crate) async fn raw_connection_writer(conn: &mut sqlx::PgConnection) {",
         ],
         "a raw transaction or connection parameter carries no admission proof; only \
-         `&mut AdmittedTx` does"
+         `&mut CommunityTx` does"
     );
 }
 
-/// Every function in `source` that builds an `AdmittedTx`, paired with whether
+/// Every function in `source` that builds a `CommunityTx`, paired with whether
 /// it admits the transaction it wraps. The scan deliberately does not strip
 /// `#[cfg(test)]` items: a test-only forge would let crate tests run follow-ups
 /// on an unadmitted transaction, so it must admit like any other constructor.
-fn admitted_tx_constructors(source: &str) -> Vec<(String, bool)> {
+fn community_tx_constructors(source: &str) -> Vec<(String, bool)> {
     let production: String = source
         .lines()
         .filter(|line| !line.trim_start().starts_with("//"))
-        // `impl … for AdmittedTx {` headers open a block, not a value.
+        // `impl … for CommunityTx {` headers open a block, not a value.
         .filter(|line| !line.trim_start().starts_with("impl"))
         .map(|line| format!("{line}\n"))
         .collect();
     function_slices(&production)
         .into_iter()
-        .filter(|function| function.contains("Self {") || function.contains("AdmittedTx {"))
+        .filter(|function| function.contains("Self {") || function.contains("CommunityTx {"))
         .map(|function| {
             let admits = function.contains(".guard_transaction(&mut tx, community)")
                 || function.contains(".guard_transaction_with_serving_lease(&mut tx, lease)");
@@ -1165,28 +1175,28 @@ fn admitted_tx_constructors(source: &str) -> Vec<(String, bool)> {
 }
 
 #[test]
-fn admitted_tx_is_constructed_only_by_admitting_constructors() {
-    // The fields are private to `runtime/admitted_tx.rs`, so only that file can
+fn community_tx_is_constructed_only_by_admitting_constructors() {
+    // The fields are private to `runtime/community_tx.rs`, so only that file can
     // build the value. Pin that each function there that builds it also admits
     // the transaction it wraps, so a new unguarded constructor cannot slip in.
-    let constructors = admitted_tx_constructors(include_str!("../src/runtime/admitted_tx.rs"));
+    let constructors = community_tx_constructors(include_str!("../src/runtime/community_tx.rs"));
     assert_eq!(
         constructors.len(),
         2,
-        "AdmittedTx must have exactly the two admitting constructors"
+        "CommunityTx must have exactly the two admitting constructors"
     );
     for (constructor, admits) in constructors {
         assert!(
             admits,
-            "AdmittedTx constructor must admit the transaction it wraps: {constructor}"
+            "CommunityTx constructor must admit the transaction it wraps: {constructor}"
         );
     }
 }
 
 #[test]
-fn admitted_tx_constructor_scan_reports_test_only_forges() {
+fn community_tx_constructor_scan_reports_test_only_forges() {
     let source = r#"
-impl AdmittedTx {
+impl CommunityTx {
     pub(crate) async fn admit(mut tx: Tx, community: CommunityId) -> Result<Self> {
         guard.guard_transaction(&mut tx, community).await?;
         Ok(Self { tx, community })
@@ -1198,7 +1208,7 @@ impl AdmittedTx {
     }
 }
 "#;
-    let unadmitted: Vec<String> = admitted_tx_constructors(source)
+    let unadmitted: Vec<String> = community_tx_constructors(source)
         .into_iter()
         .filter(|(_, admits)| !admits)
         .map(|(function, _)| {
@@ -1383,7 +1393,7 @@ fn serving_table_writes_expose_syntactic_chokepoint_or_guarded_tx_routes() {
                 assert!(
                     violations.is_empty(),
                     "{crate_name}/src/{relative} has guarded-table INSERT/UPDATE/DELETE seams \
-                     that neither open the tenant-local chokepoint nor take `&mut AdmittedTx`: \
+                     that neither open the tenant-local chokepoint nor take `&mut CommunityTx`: \
                      {violations:?}"
                 );
             }
@@ -1732,16 +1742,16 @@ fn event_insert_follow_up_violations(production_source: &str) -> Vec<String> {
 #[test]
 fn event_insert_follow_up_policy_rejects_writers_without_the_hook() {
     let source = r##"
-pub(crate) async fn unhooked_writer(tx: &mut AdmittedTx) {
+pub(crate) async fn unhooked_writer(tx: &mut CommunityTx) {
     sqlx::query("INSERT INTO events (community_id, id) VALUES ($1, $2)")
         .execute(tx.conn())
         .await
         .expect("write");
 }
-pub(crate) async fn quoted_writer(tx: &mut AdmittedTx) {
+pub(crate) async fn quoted_writer(tx: &mut CommunityTx) {
     sqlx::query("INSERT INTO \"public\".\"events\" (id) VALUES ($1)");
 }
-pub(crate) async fn push_only_writer(tx: &mut AdmittedTx) {
+pub(crate) async fn push_only_writer(tx: &mut CommunityTx) {
     sqlx::query("INSERT INTO events \
                  (community_id, id) VALUES ($1, $2)")
         .execute(tx.conn())
@@ -1751,7 +1761,7 @@ pub(crate) async fn push_only_writer(tx: &mut AdmittedTx) {
         .await
         .expect("enqueue");
 }
-pub(crate) async fn hooked_writer(tx: &mut AdmittedTx) {
+pub(crate) async fn hooked_writer(tx: &mut CommunityTx) {
     sqlx::query("INSERT INTO events (community_id, id) VALUES ($1, $2)")
         .execute(tx.conn())
         .await
@@ -1760,7 +1770,7 @@ pub(crate) async fn hooked_writer(tx: &mut AdmittedTx) {
         .await
         .expect("follow up");
 }
-pub(crate) async fn unsearched_writer(tx: &mut AdmittedTx) {
+pub(crate) async fn unsearched_writer(tx: &mut CommunityTx) {
     sqlx::query("INSERT INTO events (community_id, id) VALUES ($1, $2)")
         .execute(tx.conn())
         .await
@@ -1770,7 +1780,7 @@ pub(crate) async fn unsearched_writer(tx: &mut AdmittedTx) {
         .expect("enqueue");
     tx.record_channel_event(channel, kind);
 }
-pub(crate) async fn savepoint_writer(tx: &mut AdmittedTx) {
+pub(crate) async fn savepoint_writer(tx: &mut CommunityTx) {
     sqlx::query("INSERT INTO events (community_id, id) VALUES ($1, $2)")
         .execute(tx.conn())
         .await
@@ -1783,20 +1793,20 @@ pub(crate) async fn savepoint_writer(tx: &mut AdmittedTx) {
         .expect("search");
     tx.record_channel_event(channel, kind);
 }
-pub(crate) async fn mention_writer(tx: &mut AdmittedTx) {
+pub(crate) async fn mention_writer(tx: &mut CommunityTx) {
     sqlx::query("INSERT INTO event_mentions (community_id, event_id) VALUES ($1, $2)")
         .execute(tx.conn())
         .await
         .expect("write");
 }
-pub(crate) async fn lowercase_writer(tx: &mut AdmittedTx) {
+pub(crate) async fn lowercase_writer(tx: &mut CommunityTx) {
     sqlx::query("insert into
         public.events (community_id, id) VALUES ($1, $2)")
         .execute(tx.conn())
         .await
         .expect("write");
 }
-pub(crate) async fn continued_writer(tx: &mut AdmittedTx) {
+pub(crate) async fn continued_writer(tx: &mut CommunityTx) {
     sqlx::query("INSERT INTO \
                  events (community_id, id) VALUES ($1, $2)")
         .execute(tx.conn())
@@ -1804,33 +1814,33 @@ pub(crate) async fn continued_writer(tx: &mut AdmittedTx) {
         .expect("write");
 }
 /// Kept at module scope, not `#[cfg(test)]`, because production calls it.
-pub(crate) async fn writer_under_doc_mention(tx: &mut AdmittedTx) {
+pub(crate) async fn writer_under_doc_mention(tx: &mut CommunityTx) {
     sqlx::query("INSERT INTO events (community_id, id) VALUES ($1, $2)")
         .execute(tx.conn())
         .await
         .expect("write");
 }
 // see `#[cfg(test)] mod x {`
-pub(crate) async fn writer_under_brace_mention(tx: &mut AdmittedTx) {
+pub(crate) async fn writer_under_brace_mention(tx: &mut CommunityTx) {
     sqlx::query("INSERT INTO events (community_id, id) VALUES ($1, $2)")
         .execute(tx.conn())
         .await
         .expect("write");
 }
-pub(crate) async fn writer_with_escaped_newline(tx: &mut AdmittedTx) {
+pub(crate) async fn writer_with_escaped_newline(tx: &mut CommunityTx) {
     sqlx::query("INSERT INTO\nevents (community_id, id) VALUES ($1, $2)")
         .execute(tx.conn())
         .await
         .expect("write");
 }
-pub(crate) async fn writer_with_commented_out_hook(tx: &mut AdmittedTx) {
+pub(crate) async fn writer_with_commented_out_hook(tx: &mut CommunityTx) {
     sqlx::query("INSERT INTO events (community_id, id) VALUES ($1, $2)")
         .execute(tx.conn())
         .await
         .expect("write");
     // crate::store::event_follow_up::after_admitted_insert(tx, id, created_at, kind, channel)
 }
-pub(crate) async fn writer_with_block_commented_hook(tx: &mut AdmittedTx) {
+pub(crate) async fn writer_with_block_commented_hook(tx: &mut CommunityTx) {
     sqlx::query("INSERT INTO events (community_id, id) VALUES ($1, $2)")
         .execute(tx.conn())
         .await
@@ -1838,28 +1848,28 @@ pub(crate) async fn writer_with_block_commented_hook(tx: &mut AdmittedTx) {
     /* crate::store::event_follow_up::enqueue_push_match(tx.conn(), community, id, kind)
        /* nested */ tx.record_channel_event(channel, kind); */
 }
-pub(crate) async fn writer_with_hook_in_string(tx: &mut AdmittedTx) {
+pub(crate) async fn writer_with_hook_in_string(tx: &mut CommunityTx) {
     sqlx::query("INSERT INTO events (community_id, id) VALUES ($1, $2)")
         .execute(tx.conn())
         .await
         .expect("write");
     tracing::debug!("skipped event_follow_up::after_admitted_insert(tx, ..)");
 }
-pub(crate) async fn writer_with_nested_block_commented_hook(tx: &mut AdmittedTx) {
+pub(crate) async fn writer_with_nested_block_commented_hook(tx: &mut CommunityTx) {
     sqlx::query("INSERT INTO events (community_id, id) VALUES ($1, $2)")
         .execute(tx.conn())
         .await
         .expect("write");
     /* /* inner */ crate::store::event_follow_up::after_admitted_insert(tx, id, created_at, kind, channel) */
 }
-pub(crate) async fn writer_with_hook_after_escaped_quote(tx: &mut AdmittedTx) {
+pub(crate) async fn writer_with_hook_after_escaped_quote(tx: &mut CommunityTx) {
     sqlx::query("INSERT INTO events (community_id, id) VALUES ($1, $2)")
         .execute(tx.conn())
         .await
         .expect("write");
     tracing::debug!("\"event_follow_up::after_admitted_insert(\"");
 }
-pub(crate) async fn writer_with_hook_in_raw_string(tx: &mut AdmittedTx) {
+pub(crate) async fn writer_with_hook_in_raw_string(tx: &mut CommunityTx) {
     sqlx::query("INSERT INTO events (community_id, id) VALUES ($1, $2)")
         .execute(tx.conn())
         .await
@@ -1869,13 +1879,13 @@ pub(crate) async fn writer_with_hook_in_raw_string(tx: &mut AdmittedTx) {
 /*
 #[cfg(test)]
 */
-pub(crate) async fn writer_after_block_commented_cfg_test(tx: &mut AdmittedTx) {
+pub(crate) async fn writer_after_block_commented_cfg_test(tx: &mut CommunityTx) {
     sqlx::query("INSERT INTO events (community_id, id) VALUES ($1, $2)")
         .execute(tx.conn())
         .await
         .expect("write");
 }
-pub(crate) async fn writer_after_raw_string_example(tx: &mut AdmittedTx) {
+pub(crate) async fn writer_after_raw_string_example(tx: &mut CommunityTx) {
     let _example = r#"
 fn example() {
     crate::store::event_follow_up::after_admitted_insert(tx, id, created_at, kind, channel)
@@ -1891,7 +1901,7 @@ fn test_only_helper() -> (&'static str, char, &'static str, char, &'static [u8])
     // an unbalanced { in a comment
     ("{", '{', r#"}"} {"#, '"', br#"\"#)
 }
-pub(crate) async fn writer_after_test_helper(tx: &mut AdmittedTx) {
+pub(crate) async fn writer_after_test_helper(tx: &mut CommunityTx) {
     sqlx::query("INSERT INTO events (community_id, id) VALUES ($1, $2)")
         .execute(tx.conn())
         .await
@@ -1911,24 +1921,24 @@ mod tests {
     assert_eq!(
         event_insert_follow_up_violations(&strip_cfg_test_items(source)),
         [
-            "pub(crate) async fn unhooked_writer(tx: &mut AdmittedTx) {",
-            "pub(crate) async fn quoted_writer(tx: &mut AdmittedTx) {",
-            "pub(crate) async fn push_only_writer(tx: &mut AdmittedTx) {",
-            "pub(crate) async fn unsearched_writer(tx: &mut AdmittedTx) {",
-            "pub(crate) async fn lowercase_writer(tx: &mut AdmittedTx) {",
-            "pub(crate) async fn continued_writer(tx: &mut AdmittedTx) {",
-            "pub(crate) async fn writer_under_doc_mention(tx: &mut AdmittedTx) {",
-            "pub(crate) async fn writer_under_brace_mention(tx: &mut AdmittedTx) {",
-            "pub(crate) async fn writer_with_escaped_newline(tx: &mut AdmittedTx) {",
-            "pub(crate) async fn writer_with_commented_out_hook(tx: &mut AdmittedTx) {",
-            "pub(crate) async fn writer_with_block_commented_hook(tx: &mut AdmittedTx) {",
-            "pub(crate) async fn writer_with_hook_in_string(tx: &mut AdmittedTx) {",
-            "pub(crate) async fn writer_with_nested_block_commented_hook(tx: &mut AdmittedTx) {",
-            "pub(crate) async fn writer_with_hook_after_escaped_quote(tx: &mut AdmittedTx) {",
-            "pub(crate) async fn writer_with_hook_in_raw_string(tx: &mut AdmittedTx) {",
-            "pub(crate) async fn writer_after_block_commented_cfg_test(tx: &mut AdmittedTx) {",
-            "pub(crate) async fn writer_after_raw_string_example(tx: &mut AdmittedTx) {",
-            "pub(crate) async fn writer_after_test_helper(tx: &mut AdmittedTx) {",
+            "pub(crate) async fn unhooked_writer(tx: &mut CommunityTx) {",
+            "pub(crate) async fn quoted_writer(tx: &mut CommunityTx) {",
+            "pub(crate) async fn push_only_writer(tx: &mut CommunityTx) {",
+            "pub(crate) async fn unsearched_writer(tx: &mut CommunityTx) {",
+            "pub(crate) async fn lowercase_writer(tx: &mut CommunityTx) {",
+            "pub(crate) async fn continued_writer(tx: &mut CommunityTx) {",
+            "pub(crate) async fn writer_under_doc_mention(tx: &mut CommunityTx) {",
+            "pub(crate) async fn writer_under_brace_mention(tx: &mut CommunityTx) {",
+            "pub(crate) async fn writer_with_escaped_newline(tx: &mut CommunityTx) {",
+            "pub(crate) async fn writer_with_commented_out_hook(tx: &mut CommunityTx) {",
+            "pub(crate) async fn writer_with_block_commented_hook(tx: &mut CommunityTx) {",
+            "pub(crate) async fn writer_with_hook_in_string(tx: &mut CommunityTx) {",
+            "pub(crate) async fn writer_with_nested_block_commented_hook(tx: &mut CommunityTx) {",
+            "pub(crate) async fn writer_with_hook_after_escaped_quote(tx: &mut CommunityTx) {",
+            "pub(crate) async fn writer_with_hook_in_raw_string(tx: &mut CommunityTx) {",
+            "pub(crate) async fn writer_after_block_commented_cfg_test(tx: &mut CommunityTx) {",
+            "pub(crate) async fn writer_after_raw_string_example(tx: &mut CommunityTx) {",
+            "pub(crate) async fn writer_after_test_helper(tx: &mut CommunityTx) {",
         ],
         "an events insert must run the push enqueue, queue the search row and record the TTL refresh"
     );
@@ -1942,7 +1952,13 @@ fn production_event_writer_source_files() -> Vec<std::path::PathBuf> {
         .expect("crate lives under crates/");
     let mut files = Vec::new();
     for entry in std::fs::read_dir(crates_root).expect("read crates directory") {
-        let src = entry.expect("read crates entry").path().join("src");
+        let crate_dir = entry.expect("read crates entry").path();
+        // The migration lint matches SQL keywords as text and never writes to
+        // a database: it has no SQLx dependency (`just sqlx-boundary-check`).
+        if crate_dir.ends_with("buzz-migration-lint") {
+            continue;
+        }
+        let src = crate_dir.join("src");
         if src.is_dir() {
             collect_production_rs_files(&src, &mut files);
         }
@@ -2070,33 +2086,33 @@ fn event_insert_roster_guard_violations(production_source: &str) -> Vec<String> 
 #[test]
 fn event_insert_roster_guard_policy_rejects_writers_without_the_guard() {
     let source = r#"
-pub(crate) async fn unguarded_writer(tx: &mut AdmittedTx) {
+pub(crate) async fn unguarded_writer(tx: &mut CommunityTx) {
     sqlx::query("INSERT INTO events (community_id, id) VALUES ($1, $2)");
 }
-pub(crate) async fn guarded_writer(tx: &mut AdmittedTx) {
+pub(crate) async fn guarded_writer(tx: &mut CommunityTx) {
     guard_channel_roster_event(tx, kind, channel, tags).await?;
     sqlx::query("INSERT INTO events (community_id, id) VALUES ($1, $2)");
 }
-pub(crate) async fn locked_writer(tx: &mut AdmittedTx) {
+pub(crate) async fn locked_writer(tx: &mut CommunityTx) {
     validate_channel_roster_snapshot(tx, channel, tags).await?;
     sqlx::query("insert into public.events (community_id, id) VALUES ($1, $2)");
 }
-pub(crate) async fn mention_writer(tx: &mut AdmittedTx) {
+pub(crate) async fn mention_writer(tx: &mut CommunityTx) {
     sqlx::query("INSERT INTO event_mentions (community_id, event_id) VALUES ($1, $2)");
 }
-pub(crate) async fn commented_guard_writer(tx: &mut AdmittedTx) {
+pub(crate) async fn commented_guard_writer(tx: &mut CommunityTx) {
     // guard_channel_roster_event(tx, kind, channel, tags).await?;
     /* validate_channel_roster_snapshot(tx, channel, tags).await?; */
     sqlx::query("INSERT INTO events (community_id, id) VALUES ($1, $2)");
 }
-pub(crate) async fn quoted_guard_writer(tx: &mut AdmittedTx) {
+pub(crate) async fn quoted_guard_writer(tx: &mut CommunityTx) {
     tracing::debug!("guard_channel_roster_event(");
     sqlx::query("INSERT INTO events (community_id, id) VALUES ($1, $2)");
 }
-pub(crate) async fn write_nip43_membership_snapshot(tx: &mut AdmittedTx) {
+pub(crate) async fn write_nip43_membership_snapshot(tx: &mut CommunityTx) {
     sqlx::query("INSERT INTO events (community_id, id) VALUES ($1, $2)");
 }
-pub async fn accept_lease_event(tx: &mut AdmittedTx) {
+pub async fn accept_lease_event(tx: &mut CommunityTx) {
     sqlx::query("INSERT INTO events (community_id, id) VALUES ($1, $2)");
 }
 #[cfg(test)]
@@ -2109,9 +2125,9 @@ mod tests {
     assert_eq!(
         event_insert_roster_guard_violations(&strip_cfg_test_items(source)),
         [
-            "pub(crate) async fn unguarded_writer(tx: &mut AdmittedTx) {",
-            "pub(crate) async fn commented_guard_writer(tx: &mut AdmittedTx) {",
-            "pub(crate) async fn quoted_guard_writer(tx: &mut AdmittedTx) {",
+            "pub(crate) async fn unguarded_writer(tx: &mut CommunityTx) {",
+            "pub(crate) async fn commented_guard_writer(tx: &mut CommunityTx) {",
+            "pub(crate) async fn quoted_guard_writer(tx: &mut CommunityTx) {",
         ],
         "only real roster-guard calls in production writers count"
     );
@@ -2173,30 +2189,30 @@ fn event_insert_d_tag_violations(production_source: &str) -> Vec<String> {
 #[test]
 fn event_insert_d_tag_policy_rejects_writers_without_the_column() {
     let source = r##"
-pub(crate) async fn writer_without_d_tag(tx: &mut AdmittedTx) {
+pub(crate) async fn writer_without_d_tag(tx: &mut CommunityTx) {
     sqlx::query("INSERT INTO events (community_id, id, kind) VALUES ($1, $2, $3)");
 }
-pub(crate) async fn writer_with_d_tag(tx: &mut AdmittedTx) {
+pub(crate) async fn writer_with_d_tag(tx: &mut CommunityTx) {
     sqlx::query("INSERT INTO events \
                  (community_id, id, kind, d_tag) VALUES ($1, $2, $3, $4)");
 }
-pub(crate) async fn writer_with_compact_columns(tx: &mut AdmittedTx) {
+pub(crate) async fn writer_with_compact_columns(tx: &mut CommunityTx) {
     sqlx::query("insert into public.events (community_id,id,kind,d_tag) VALUES ($1,$2,$3,$4)");
 }
-pub(crate) async fn writer_with_d_tag_only_in_values(tx: &mut AdmittedTx) {
+pub(crate) async fn writer_with_d_tag_only_in_values(tx: &mut CommunityTx) {
     sqlx::query("INSERT INTO events (community_id, id, kind) SELECT community_id, id, d_tag FROM x");
 }
-pub(crate) async fn writer_with_lookalike_column(tx: &mut AdmittedTx) {
+pub(crate) async fn writer_with_lookalike_column(tx: &mut CommunityTx) {
     sqlx::query("INSERT INTO events (community_id, id, kind, d_tag_hash) VALUES ($1, $2, $3, $4)");
 }
-pub(crate) async fn writer_without_column_list(tx: &mut AdmittedTx) {
+pub(crate) async fn writer_without_column_list(tx: &mut CommunityTx) {
     sqlx::query("INSERT INTO events SELECT * FROM staged_events");
 }
-pub(crate) async fn second_insert_without_d_tag(tx: &mut AdmittedTx) {
+pub(crate) async fn second_insert_without_d_tag(tx: &mut CommunityTx) {
     sqlx::query("INSERT INTO events (community_id, id, d_tag) VALUES ($1, $2, $3)");
     sqlx::query("INSERT INTO events (community_id, id) VALUES ($1, $2)");
 }
-pub(crate) async fn mention_writer(tx: &mut AdmittedTx) {
+pub(crate) async fn mention_writer(tx: &mut CommunityTx) {
     sqlx::query("INSERT INTO event_mentions (community_id, event_id) VALUES ($1, $2)");
 }
 #[cfg(test)]
@@ -2209,11 +2225,11 @@ mod tests {
     assert_eq!(
         event_insert_d_tag_violations(&strip_cfg_test_items(source)),
         [
-            "pub(crate) async fn writer_without_d_tag(tx: &mut AdmittedTx) {",
-            "pub(crate) async fn writer_with_d_tag_only_in_values(tx: &mut AdmittedTx) {",
-            "pub(crate) async fn writer_with_lookalike_column(tx: &mut AdmittedTx) {",
-            "pub(crate) async fn writer_without_column_list(tx: &mut AdmittedTx) {",
-            "pub(crate) async fn second_insert_without_d_tag(tx: &mut AdmittedTx) {",
+            "pub(crate) async fn writer_without_d_tag(tx: &mut CommunityTx) {",
+            "pub(crate) async fn writer_with_d_tag_only_in_values(tx: &mut CommunityTx) {",
+            "pub(crate) async fn writer_with_lookalike_column(tx: &mut CommunityTx) {",
+            "pub(crate) async fn writer_without_column_list(tx: &mut CommunityTx) {",
+            "pub(crate) async fn second_insert_without_d_tag(tx: &mut CommunityTx) {",
         ],
         "every production events insert must name `d_tag` in its column list"
     );
@@ -2265,31 +2281,115 @@ fn every_production_event_insert_names_d_tag() {
 /// This supplements the real PostgreSQL seam tests in `event_hydration`.
 #[test]
 fn every_search_hydrator_preserves_the_exact_hit_timestamp() {
-    for (source, path) in [
+    let compact_function = |source: &str, name: &str| -> String {
+        let signature = format!("fn {name}(");
+        let function = function_slices(source)
+            .into_iter()
+            .find(|function| function_header(function).contains(&signature))
+            .unwrap_or_else(|| panic!("missing {name}"));
+        let mut code = function.to_owned();
+        for span in source_spans(function).into_iter().rev() {
+            if span.kind == SpanKind::Comment {
+                code.replace_range(span.start..span.end, " ");
+            }
+        }
+        code.chars().filter(|c| !c.is_whitespace()).collect()
+    };
+    for (source, handler, path, method) in [
         (
             include_str!("../../buzz-relay/src/handlers/req.rs"),
+            "handle_search_req",
             "req_search_hydrate",
+            "hydrate_hits",
         ),
         (
             include_str!("../../buzz-relay/src/api/bridge.rs"),
+            "handle_bridge_search",
             "bridge_search_hydrate",
+            "hydrate_hits",
         ),
         (
             include_str!("../../buzz-relay/src/api/profiles.rs"),
+            "search_inner",
             "profile_search_hydrate",
+            "get_events_by_ids_at_routed",
         ),
     ] {
-        let compact: String = source.chars().filter(|c| !c.is_whitespace()).collect();
+        let handler = compact_function(source, handler);
         assert!(
-            compact.contains(&format!(".get_events_by_ids_at_routed(\"{path}\"")),
-            "{path}: must use exact-key hydration"
+            ["", "buzz_db::"]
+                .into_iter()
+                .any(|scope| {
+                    let db = if method == "hydrate_hits" { "&state.db," } else { "" };
+                    handler.contains(&format!(
+                        ".{method}({db}{scope}Scope::Community(tenant.community()),\"{path}\",&hit_keys,"
+                    ))
+                }),
+            "{path}: pass the paired hit keys to scoped hydration"
         );
+        let hit_keys = handler
+            .split_once("lethit_keys:Vec<_>=")
+            .and_then(|(_, assignment)| assignment.split_once(';'))
+            .map(|(keys, _)| keys)
+            .unwrap_or_else(|| panic!("{path}: missing hit keys"));
         assert!(
-            source.contains("(h.event_id, h.created_at)")
-                || source.contains("(hit.event_id, hit.created_at)"),
+            hit_keys.ends_with("hits.iter().map(|h|(h.event_id,h.created_at)).collect()")
+                || hit_keys
+                    .ends_with("hits.iter().map(|hit|(hit.event_id,hit.created_at)).collect()"),
             "{path}: retain timestamp"
         );
     }
+
+    let service = compact_function(include_str!("../../buzz-search/src/lib.rs"), "hydrate_hits");
+    assert!(
+        service.contains("db.get_events_by_ids_at_routed(scope.clone(),path,hits).await")
+            && service.contains("self.store.hydrate_git_visible(scope,hits,reader).await"),
+        "both search hydration paths must forward the original hit pairs"
+    );
+    let search_store = compact_function(
+        include_str!("../src/store/search.rs"),
+        "hydrate_git_visible",
+    );
+    assert!(
+        search_store.contains("hydrate_git_visible(self.primary_pool(),role,community,hits,reader"),
+        "Git hydration must use the dedicated search pool"
+    );
+    let hydration = include_str!("../src/store/event_hydration.rs");
+    let reader = compact_function(hydration, "hydrate_git_visible");
+    assert!(
+        reader.contains("letkeys=validate(hits)?;")
+            && reader.contains("lookup_on(&mutconn,community,&keys,Some(reader)).await"),
+        "Git search hydration must validate and look up the original hit pairs"
+    );
+    let routed = compact_function(hydration, "get_events_by_ids_at_routed");
+    assert!(
+        routed.contains("letkeys=validate(hits)?;")
+            && routed.contains("lookup_on(&muttx,community,&keys,None).await")
+            && routed.contains("lookup_on(&mutconn,community,&keys,None).await"),
+        "routed hydration must validate and use the paired keys on both pools"
+    );
+    let validate = compact_function(hydration, "validate");
+    assert!(
+        validate.contains("for&(id,seconds)inhits{")
+            && validate.contains("DateTime::from_timestamp(seconds,0)")
+            && validate.contains("keys.push((id,timestamp));"),
+        "validation must retain each hit's exact timestamp"
+    );
+    let lookup = compact_function(hydration, "lookup_on");
+    assert!(
+        lookup.contains("letmutquery=lookup_sql(community,keys);")
+            && lookup.contains("query.build().persistent(false).fetch_all(conn).await?"),
+        "hydration must execute the SQL built from the paired keys"
+    );
+    let sql = compact_function(hydration, "lookup_sql");
+    assert!(
+        sql.contains("for(index,(id,timestamp))inkeys.iter().enumerate(){")
+            && sql.contains(concat!(
+                "query.push(\"(created_at=\").push_bind(*timestamp);",
+                "query.push(\"ANDid=\").push_bind(id.to_vec()).push(\")\");"
+            )),
+        "hydration SQL must bind the id and timestamp together for each hit"
+    );
 }
 
 // The two serving channel-NULL writers are exempt only while their INSERT
@@ -2783,153 +2883,153 @@ fn event_floor_policy_violations(production: &str) -> Vec<String> {
 #[test]
 fn event_floor_policy_rejects_unguarded_inserts_and_floor_column_updates() {
     let source = r#"
-async fn missing_guard(tx: &mut AdmittedTx) {
+async fn missing_guard(tx: &mut CommunityTx) {
     sqlx::query("INSERT INTO events (id) VALUES ($1)");
     // replica_fence::guard_event_created_at_floor(tx, created_at, channel).await?;
 }
-async fn guarded(tx: &mut AdmittedTx) {
+async fn guarded(tx: &mut CommunityTx) {
     crate::replica_fence::guard_event_created_at_floor(tx, created_at, channel).await?;
     sqlx::query("INSERT INTO public.events (id) VALUES ($1)");
 }
-async fn rewrite_time(tx: &mut AdmittedTx) {
+async fn rewrite_time(tx: &mut CommunityTx) {
     sqlx::query("UPDATE events SET tags = $1, created_at = $2 WHERE id = $3");
 }
-async fn attach_channel(tx: &mut AdmittedTx) {
+async fn attach_channel(tx: &mut CommunityTx) {
     sqlx::query("uPdAtE public.events\nSET channel_id=$1 WHERE id=$2");
 }
-async fn alias_time(tx: &mut AdmittedTx) {
+async fn alias_time(tx: &mut CommunityTx) {
     sqlx::query("UPDATE events e SET created_at = $1 WHERE e.id = $2");
 }
-async fn as_alias_time(tx: &mut AdmittedTx) {
+async fn as_alias_time(tx: &mut CommunityTx) {
     sqlx::query("UPDATE events AS e SET created_at = $1 WHERE e.id = $2");
 }
-async fn only_channel(tx: &mut AdmittedTx) {
+async fn only_channel(tx: &mut CommunityTx) {
     sqlx::query("UPDATE ONLY events SET channel_id = $1 WHERE id = $2");
 }
-async fn only_public_alias(tx: &mut AdmittedTx) {
+async fn only_public_alias(tx: &mut CommunityTx) {
     sqlx::query("UPDATE ONLY public.events AS e SET channel_id = $1 WHERE e.id = $2");
 }
-async fn row_time(tx: &mut AdmittedTx) {
+async fn row_time(tx: &mut CommunityTx) {
     sqlx::query("UPDATE events SET (created_at, kind) = ($1, 1) WHERE id = $2");
 }
-async fn row_channel(tx: &mut AdmittedTx) {
+async fn row_channel(tx: &mut CommunityTx) {
     sqlx::query("UPDATE events SET (kind, channel_id) = (1, $1) WHERE id = $2");
 }
-async fn quoted_insert(tx: &mut AdmittedTx) {
+async fn quoted_insert(tx: &mut CommunityTx) {
     sqlx::query("INSERT INTO \"events\" (id) VALUES ($1)");
 }
-async fn quoted_schema_insert(tx: &mut AdmittedTx) {
+async fn quoted_schema_insert(tx: &mut CommunityTx) {
     sqlx::query("INSERT INTO \"public\".\"events\" (id) VALUES ($1)");
 }
-async fn quoted_update(tx: &mut AdmittedTx) {
+async fn quoted_update(tx: &mut CommunityTx) {
     sqlx::query("UPDATE \"events\" SET created_at = $1 WHERE id = $2");
 }
-async fn quoted_schema_update(tx: &mut AdmittedTx) {
+async fn quoted_schema_update(tx: &mut CommunityTx) {
     sqlx::query("UPDATE \"public\".\"events\" SET channel_id = $1 WHERE id = $2");
 }
-async fn delete_only(tx: &mut AdmittedTx) {
+async fn delete_only(tx: &mut CommunityTx) {
     sqlx::query("UPDATE events SET deleted_at=now() WHERE channel_id=$1 AND created_at<$2");
 }
-async fn row_time_no_space(tx: &mut AdmittedTx) {
+async fn row_time_no_space(tx: &mut CommunityTx) {
     sqlx::query("UPDATE events SET(created_at,kind)=($1,1) WHERE id=$2");
 }
-async fn guarded_upsert_rehome(tx: &mut AdmittedTx) {
+async fn guarded_upsert_rehome(tx: &mut CommunityTx) {
     crate::replica_fence::guard_event_created_at_floor(tx, created_at, channel).await?;
     sqlx::query("INSERT INTO events (id, channel_id) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET channel_id = EXCLUDED.channel_id");
 }
-async fn guarded_upsert_row_time(tx: &mut AdmittedTx) {
+async fn guarded_upsert_row_time(tx: &mut CommunityTx) {
     crate::replica_fence::guard_event_created_at_floor(tx, created_at, channel).await?;
     sqlx::query("INSERT INTO events (id) VALUES ($1) ON CONFLICT (id) DO UPDATE SET(kind, created_at) = (1, $2)");
 }
-async fn guarded_upsert_rehome_returning(tx: &mut AdmittedTx) {
+async fn guarded_upsert_rehome_returning(tx: &mut CommunityTx) {
     crate::replica_fence::guard_event_created_at_floor(tx, created_at, channel).await?;
     sqlx::query("INSERT INTO events (id, channel_id) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET channel_id = EXCLUDED.channel_id RETURNING id, kind");
 }
-async fn guarded_upsert_other_column(tx: &mut AdmittedTx) {
+async fn guarded_upsert_other_column(tx: &mut CommunityTx) {
     crate::replica_fence::guard_event_created_at_floor(tx, created_at, channel).await?;
     sqlx::query("INSERT INTO events (id) VALUES ($1) ON CONFLICT (id) DO UPDATE SET tags = EXCLUDED.tags");
 }
-async fn guarded_upsert_do_nothing(tx: &mut AdmittedTx) {
+async fn guarded_upsert_do_nothing(tx: &mut CommunityTx) {
     crate::replica_fence::guard_event_created_at_floor(tx, created_at, channel).await?;
     sqlx::query("INSERT INTO events (id) VALUES ($1) ON CONFLICT (id) DO NOTHING");
 }
-async fn guarded_insert_then_other_table_upsert(tx: &mut AdmittedTx) {
+async fn guarded_insert_then_other_table_upsert(tx: &mut CommunityTx) {
     crate::replica_fence::guard_event_created_at_floor(tx, created_at, channel).await?;
     sqlx::query("INSERT INTO events (id) VALUES ($1) ON CONFLICT DO NOTHING");
     sqlx::query("INSERT INTO parameterized_event_watermarks (d_tag, created_at) VALUES ($1, $2) ON CONFLICT (d_tag) DO UPDATE SET created_at = EXCLUDED.created_at");
 }
-async fn other_table_upsert_returning(tx: &mut AdmittedTx) {
+async fn other_table_upsert_returning(tx: &mut CommunityTx) {
     sqlx::query("INSERT INTO channel_members (pubkey, role) VALUES ($1, $2) ON CONFLICT (pubkey) DO UPDATE SET removed_at = NULL, role = EXCLUDED.role RETURNING pubkey, role, removed_at");
 }
-async fn subquery_where_then_channel(tx: &mut AdmittedTx) {
+async fn subquery_where_then_channel(tx: &mut CommunityTx) {
     sqlx::query("UPDATE events SET tags = (SELECT tags FROM events e2 WHERE e2.id = $1), channel_id = $2 WHERE id = $3");
 }
-async fn subquery_where_only(tx: &mut AdmittedTx) {
+async fn subquery_where_only(tx: &mut CommunityTx) {
     sqlx::query("UPDATE events SET tags = (SELECT tags FROM events e2 WHERE e2.id = $1) WHERE id = $2");
 }
-async fn guarded_upsert_subquery_then_rehome(tx: &mut AdmittedTx) {
+async fn guarded_upsert_subquery_then_rehome(tx: &mut CommunityTx) {
     crate::replica_fence::guard_event_created_at_floor(tx, created_at, channel).await?;
     sqlx::query("INSERT INTO events (id) VALUES ($1) ON CONFLICT (id) DO UPDATE SET content = (SELECT content FROM events e2 WHERE e2.id = $1), channel_id = EXCLUDED.channel_id");
 }
-async fn builder_continues_set_list(tx: &mut AdmittedTx) {
+async fn builder_continues_set_list(tx: &mut CommunityTx) {
     QueryBuilder::new("UPDATE events SET tags = ").push_bind(t).push(", created_at = ").push_bind(c).push(" WHERE id = ").push_bind(id);
 }
-async fn builder_other_table_open_set_list(tx: &mut AdmittedTx) {
+async fn builder_other_table_open_set_list(tx: &mut CommunityTx) {
     QueryBuilder::new("UPDATE channels SET name = ").push_bind(n).push(" WHERE id = ").push_bind(id);
 }
-async fn guarded_builder_upsert_continues_set_list(tx: &mut AdmittedTx) {
+async fn guarded_builder_upsert_continues_set_list(tx: &mut CommunityTx) {
     crate::replica_fence::guard_event_created_at_floor(tx, created_at, channel).await?;
     QueryBuilder::new("INSERT INTO events (id) VALUES ($1) ON CONFLICT (id) DO UPDATE SET tags = EXCLUDED.tags").push(", channel_id = EXCLUDED.channel_id");
 }
-async fn guarded_builder_upsert_continues_other_column(tx: &mut AdmittedTx) {
+async fn guarded_builder_upsert_continues_other_column(tx: &mut CommunityTx) {
     crate::replica_fence::guard_event_created_at_floor(tx, created_at, channel).await?;
     QueryBuilder::new("INSERT INTO events (id) VALUES ($1) ON CONFLICT (id) DO UPDATE SET tags = EXCLUDED.tags").push(", kind = EXCLUDED.kind");
 }
-async fn partition_update(tx: &mut AdmittedTx) {
+async fn partition_update(tx: &mut CommunityTx) {
     sqlx::query("UPDATE events_p_past SET created_at = $1 WHERE id = $2");
 }
-async fn partition_insert(tx: &mut AdmittedTx) {
+async fn partition_insert(tx: &mut CommunityTx) {
     sqlx::query("INSERT INTO events_p_past (id) VALUES ($1)");
 }
-async fn public_partition_insert(tx: &mut AdmittedTx) {
+async fn public_partition_insert(tx: &mut CommunityTx) {
     sqlx::query("INSERT INTO public.events_p2026_01 (id) VALUES ($1)");
 }
-async fn guarded_partition_upsert_rehome(tx: &mut AdmittedTx) {
+async fn guarded_partition_upsert_rehome(tx: &mut CommunityTx) {
     crate::replica_fence::guard_event_created_at_floor(tx, created_at, channel).await?;
     sqlx::query("INSERT INTO events_p_future (id, channel_id) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET channel_id = EXCLUDED.channel_id");
 }
-async fn events_prefixed_table(tx: &mut AdmittedTx) {
+async fn events_prefixed_table(tx: &mut CommunityTx) {
     sqlx::query("UPDATE events_per_domain SET created_at = $1 WHERE id = $2");
 }
 "#;
     assert_eq!(
         event_floor_policy_violations(source),
         [
-            "async fn missing_guard(tx: &mut AdmittedTx) {",
-            "async fn rewrite_time(tx: &mut AdmittedTx) {",
-            "async fn attach_channel(tx: &mut AdmittedTx) {",
-            "async fn alias_time(tx: &mut AdmittedTx) {",
-            "async fn as_alias_time(tx: &mut AdmittedTx) {",
-            "async fn only_channel(tx: &mut AdmittedTx) {",
-            "async fn only_public_alias(tx: &mut AdmittedTx) {",
-            "async fn row_time(tx: &mut AdmittedTx) {",
-            "async fn row_channel(tx: &mut AdmittedTx) {",
-            "async fn quoted_insert(tx: &mut AdmittedTx) {",
-            "async fn quoted_schema_insert(tx: &mut AdmittedTx) {",
-            "async fn quoted_update(tx: &mut AdmittedTx) {",
-            "async fn quoted_schema_update(tx: &mut AdmittedTx) {",
-            "async fn row_time_no_space(tx: &mut AdmittedTx) {",
-            "async fn guarded_upsert_rehome(tx: &mut AdmittedTx) {",
-            "async fn guarded_upsert_row_time(tx: &mut AdmittedTx) {",
-            "async fn guarded_upsert_rehome_returning(tx: &mut AdmittedTx) {",
-            "async fn subquery_where_then_channel(tx: &mut AdmittedTx) {",
-            "async fn guarded_upsert_subquery_then_rehome(tx: &mut AdmittedTx) {",
-            "async fn builder_continues_set_list(tx: &mut AdmittedTx) {",
-            "async fn guarded_builder_upsert_continues_set_list(tx: &mut AdmittedTx) {",
-            "async fn partition_update(tx: &mut AdmittedTx) {",
-            "async fn partition_insert(tx: &mut AdmittedTx) {",
-            "async fn public_partition_insert(tx: &mut AdmittedTx) {",
-            "async fn guarded_partition_upsert_rehome(tx: &mut AdmittedTx) {",
+            "async fn missing_guard(tx: &mut CommunityTx) {",
+            "async fn rewrite_time(tx: &mut CommunityTx) {",
+            "async fn attach_channel(tx: &mut CommunityTx) {",
+            "async fn alias_time(tx: &mut CommunityTx) {",
+            "async fn as_alias_time(tx: &mut CommunityTx) {",
+            "async fn only_channel(tx: &mut CommunityTx) {",
+            "async fn only_public_alias(tx: &mut CommunityTx) {",
+            "async fn row_time(tx: &mut CommunityTx) {",
+            "async fn row_channel(tx: &mut CommunityTx) {",
+            "async fn quoted_insert(tx: &mut CommunityTx) {",
+            "async fn quoted_schema_insert(tx: &mut CommunityTx) {",
+            "async fn quoted_update(tx: &mut CommunityTx) {",
+            "async fn quoted_schema_update(tx: &mut CommunityTx) {",
+            "async fn row_time_no_space(tx: &mut CommunityTx) {",
+            "async fn guarded_upsert_rehome(tx: &mut CommunityTx) {",
+            "async fn guarded_upsert_row_time(tx: &mut CommunityTx) {",
+            "async fn guarded_upsert_rehome_returning(tx: &mut CommunityTx) {",
+            "async fn subquery_where_then_channel(tx: &mut CommunityTx) {",
+            "async fn guarded_upsert_subquery_then_rehome(tx: &mut CommunityTx) {",
+            "async fn builder_continues_set_list(tx: &mut CommunityTx) {",
+            "async fn guarded_builder_upsert_continues_set_list(tx: &mut CommunityTx) {",
+            "async fn partition_update(tx: &mut CommunityTx) {",
+            "async fn partition_insert(tx: &mut CommunityTx) {",
+            "async fn public_partition_insert(tx: &mut CommunityTx) {",
+            "async fn guarded_partition_upsert_rehome(tx: &mut CommunityTx) {",
         ]
     );
 }
@@ -2937,7 +3037,7 @@ async fn events_prefixed_table(tx: &mut AdmittedTx) {
 #[test]
 fn event_floor_policy_requires_nip43_channel_null_at_its_insert_position() {
     let literal_null = r#"
-pub(crate) async fn write_nip43_membership_snapshot(tx: &mut AdmittedTx) {
+pub(crate) async fn write_nip43_membership_snapshot(tx: &mut CommunityTx) {
     sqlx::query("INSERT INTO events (community_id,id,pubkey,kind,content,tags,sig,created_at,received_at,channel_id,d_tag) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,NULL,$10)");
 }
 "#;
@@ -2968,32 +3068,32 @@ fn event_floor_policy_fails_closed_on_sql_it_cannot_attribute() {
 const LEADING_INSERT: &str = "INSERT INTO events (id) VALUES ($1)";
 const USER_AGENT: &str = concat!("buzz-agent/", env!("CARGO_PKG_VERSION"));
 static NOTES: &str = include_str!("notes.md");
-async fn joined_insert(tx: &mut AdmittedTx) {
+async fn joined_insert(tx: &mut CommunityTx) {
     sqlx::query(concat!("INSERT INTO ", "events (id) VALUES ($1)"));
 }
-async fn guarded_joined_insert(tx: &mut AdmittedTx) {
+async fn guarded_joined_insert(tx: &mut CommunityTx) {
     crate::replica_fence::guard_event_created_at_floor(tx, created_at, channel).await?;
     sqlx::query(concat!("INSERT INTO ", r#"events"#, " (id) VALUES ($1)"));
 }
 const TRAILING_REWRITE: &str = "UPDATE events SET created_at = $1 WHERE id = $2";
-async fn joined_rewrite(tx: &mut AdmittedTx) {
+async fn joined_rewrite(tx: &mut CommunityTx) {
     crate::replica_fence::guard_event_created_at_floor(tx, created_at, channel).await?;
     sqlx::query(concat!("UPDATE events ", "SET created_at = $1 WHERE id = $2"));
 }
-async fn included_insert(tx: &mut AdmittedTx) {
+async fn included_insert(tx: &mut CommunityTx) {
     sqlx::query(include_str!("insert_event.sql"));
 }
-async fn guarded_included_insert(tx: &mut AdmittedTx) {
+async fn guarded_included_insert(tx: &mut CommunityTx) {
     crate::replica_fence::guard_event_created_at_floor(tx, created_at, channel).await?;
     sqlx::query(include_str!("insert_event.sql"));
 }
-async fn opaque_include(tx: &mut AdmittedTx) {
+async fn opaque_include(tx: &mut CommunityTx) {
     sqlx::query(include_str!(concat!(env!("OUT_DIR"), "/insert.sql")));
 }
-async fn opaque_concat(tx: &mut AdmittedTx) {
+async fn opaque_concat(tx: &mut CommunityTx) {
     sqlx::query(concat!("INSERT INTO ", env!("EVENTS_TABLE")));
 }
-async fn two_phase(tx: &mut AdmittedTx) {
+async fn two_phase(tx: &mut CommunityTx) {
     sqlx::query("PREPARE TRANSACTION 'fence'");
 }
 "##;
@@ -3001,7 +3101,7 @@ async fn two_phase(tx: &mut AdmittedTx) {
 
     // One writer per shape: the SQL is split, assembled, loaded or spelled so
     // the per-literal checks cannot read it whole.
-    const WRITER: &str = "async fn writer(tx: &mut AdmittedTx) {";
+    const WRITER: &str = "async fn writer(tx: &mut CommunityTx) {";
     const OPAQUE_INSERT: &str = "INSERT target is not a literal table";
     let shapes: [(&str, &[&str]); 23] = [
         // Controls: an opaque WHERE predicate (the retention deletes), a
@@ -3124,9 +3224,9 @@ async fn two_phase(tx: &mut AdmittedTx) {
             OPAQUE_INSERT,
             "PREPARE TRANSACTION in a production writer",
             "event-write SQL outside any function body",
-            "async fn joined_insert(tx: &mut AdmittedTx) {",
-            "async fn joined_rewrite(tx: &mut AdmittedTx) {",
-            "async fn included_insert(tx: &mut AdmittedTx) {",
+            "async fn joined_insert(tx: &mut CommunityTx) {",
+            "async fn joined_rewrite(tx: &mut CommunityTx) {",
+            "async fn included_insert(tx: &mut CommunityTx) {",
         ]
     );
     for ((shape, expected), found) in shapes.iter().zip(&shape_violations) {
@@ -3572,14 +3672,18 @@ fn single_table_guard_violations(
             {
                 freezes_destructive_storage = true;
                 if !plain_guard(predicate, DESTRUCTIVE_FROZEN_OR_EQUAL) {
-                    reject("request destructive storage UPDATE requires the frozen-or-equal guard in WHERE");
+                    reject(
+                        "request destructive storage UPDATE requires the frozen-or-equal guard in WHERE",
+                    );
                 }
                 if columns
                     .iter()
                     .filter(|column| column.starts_with("destructive_storage_"))
                     .any(|column| !set.contains(&format!("{column} = coalesce({column},")))
                 {
-                    reject("request destructive storage UPDATE must preserve a frozen value with COALESCE");
+                    reject(
+                        "request destructive storage UPDATE must preserve a frozen value with COALESCE",
+                    );
                 }
             }
         }
@@ -3765,11 +3869,26 @@ fn single_table_policy_requires_destructive_freeze_predicate() {
 #[test]
 fn single_table_policy_checks_conflict_updates() {
     for (sql, reason) in [
-        ("INSERT INTO communities (host) VALUES ($1) ON CONFLICT (host) DO UPDATE SET icon = NULL", "requires an active predicate"),
-        ("INSERT INTO communities (host) VALUES ($1) ON CONFLICT (host) DO UPDATE SET deleted_at = now() WHERE communities.deletion_state = 'active'", "lifecycle UPDATE"),
-        ("INSERT INTO community_deletion_requests (id) VALUES ($1) ON CONFLICT (id) DO UPDATE SET community_id = $2", "identity/provenance UPDATE"),
-        ("INSERT INTO community_deletion_requests (id) VALUES ($1) ON CONFLICT (id) DO UPDATE SET inventory_digest = NULL", "inventory_frozen_at IS NULL"),
-        ("INSERT INTO community_deletion_requests (id) VALUES ($1) ON CONFLICT (id) DO UPDATE SET destructive_storage_manifest = NULL", "frozen-or-equal guard"),
+        (
+            "INSERT INTO communities (host) VALUES ($1) ON CONFLICT (host) DO UPDATE SET icon = NULL",
+            "requires an active predicate",
+        ),
+        (
+            "INSERT INTO communities (host) VALUES ($1) ON CONFLICT (host) DO UPDATE SET deleted_at = now() WHERE communities.deletion_state = 'active'",
+            "lifecycle UPDATE",
+        ),
+        (
+            "INSERT INTO community_deletion_requests (id) VALUES ($1) ON CONFLICT (id) DO UPDATE SET community_id = $2",
+            "identity/provenance UPDATE",
+        ),
+        (
+            "INSERT INTO community_deletion_requests (id) VALUES ($1) ON CONFLICT (id) DO UPDATE SET inventory_digest = NULL",
+            "inventory_frozen_at IS NULL",
+        ),
+        (
+            "INSERT INTO community_deletion_requests (id) VALUES ($1) ON CONFLICT (id) DO UPDATE SET destructive_storage_manifest = NULL",
+            "frozen-or-equal guard",
+        ),
     ] {
         let source = format!("async fn bypass() {{ query(\"{sql}\"); }}");
         let violations = single_table_guard_violations(DELETION_STORE_PATH, &source, &mut Default::default());
@@ -3810,12 +3929,30 @@ fn single_table_policy_rejects_implicit_community_insert_columns() {
 #[test]
 fn single_table_policy_checks_tuple_assignments() {
     for (sql, reason) in [
-        ("UPDATE channels SET (name, community_id) = ($1, $2) WHERE id = $3", "channels.community_id UPDATE"),
-        ("UPDATE channels SET(name, community_id) = ($1, $2) WHERE id = $3", "channels.community_id UPDATE"),
-        ("UPDATE communities SET (icon, deletion_state) = (NULL, 'active') WHERE id = $1 AND deletion_state = 'active'", "lifecycle UPDATE"),
-        ("UPDATE community_deletion_requests SET (stage, community_id) = ($1, $2) WHERE id = $3", "identity/provenance UPDATE"),
-        ("UPDATE community_deletion_requests SET (inventory_digest, inventory_manifest) = (NULL, NULL) WHERE id = $1", "inventory_frozen_at IS NULL"),
-        ("UPDATE community_deletion_requests SET (destructive_storage_manifest, destructive_storage_frozen_at) = (NULL, NULL) WHERE id = $1", "frozen-or-equal guard"),
+        (
+            "UPDATE channels SET (name, community_id) = ($1, $2) WHERE id = $3",
+            "channels.community_id UPDATE",
+        ),
+        (
+            "UPDATE channels SET(name, community_id) = ($1, $2) WHERE id = $3",
+            "channels.community_id UPDATE",
+        ),
+        (
+            "UPDATE communities SET (icon, deletion_state) = (NULL, 'active') WHERE id = $1 AND deletion_state = 'active'",
+            "lifecycle UPDATE",
+        ),
+        (
+            "UPDATE community_deletion_requests SET (stage, community_id) = ($1, $2) WHERE id = $3",
+            "identity/provenance UPDATE",
+        ),
+        (
+            "UPDATE community_deletion_requests SET (inventory_digest, inventory_manifest) = (NULL, NULL) WHERE id = $1",
+            "inventory_frozen_at IS NULL",
+        ),
+        (
+            "UPDATE community_deletion_requests SET (destructive_storage_manifest, destructive_storage_frozen_at) = (NULL, NULL) WHERE id = $1",
+            "frozen-or-equal guard",
+        ),
     ] {
         let source = format!("async fn bypass() {{ query(\"{sql}\"); }}");
         let violations = single_table_guard_violations(DELETION_STORE_PATH, &source, &mut Default::default());
@@ -4092,6 +4229,7 @@ fn every_production_single_table_guard_writer_preserves_its_invariants() {
             "ensure_configured_community_with_operation",
             "set_community_icon",
             "set_community_nip_fi_policy",
+            "set_community_require_relay_membership",
             "soft_delete_on",
             "unarchive_community_owned_by",
             "update_channel_on",
@@ -4145,10 +4283,18 @@ fn queues_search_outbox(function_source: &str) -> bool {
 /// kinds that are never searchable (or columns search never reads). A slice
 /// runs to the next function, so a module-level SQL constant counts toward the
 /// function above it.
-const SEARCH_OUTBOX_EXEMPT_EVENT_WRITERS: [(&str, &str); 10] = [
+const SEARCH_OUTBOX_EXEMPT_EVENT_WRITERS: [(&str, &str); 12] = [
     (
         "store/event.rs: pub async fn soft_delete_discovery_events(",
         "NIP-29 discovery kinds 39000-39002",
+    ),
+    (
+        "store/scheduled_send.rs: async fn delete_schedule_event(",
+        "NIP-SL private schedule kinds 30360 and 30361 are never searchable",
+    ),
+    (
+        "store/scheduled_send.rs: async fn delete_schedule_events_batch(",
+        "NIP-SL private schedule kinds 30360 and 30361 are never searchable",
     ),
     (
         "store/event_deletion.rs: pub(crate) async fn remove_coordinate_versions_in_tx(",
@@ -4192,21 +4338,21 @@ const SEARCH_OUTBOX_EXEMPT_EVENT_WRITERS: [(&str, &str); 10] = [
 #[test]
 fn search_outbox_policy_rejects_event_writers_without_the_hook() {
     let source = r#"
-pub(crate) async fn silent_delete(tx: &mut AdmittedTx) {
+pub(crate) async fn silent_delete(tx: &mut CommunityTx) {
     sqlx::query("UPDATE events SET deleted_at = NOW() WHERE id = $1");
 }
-pub(crate) async fn silent_purge(tx: &mut AdmittedTx) {
+pub(crate) async fn silent_purge(tx: &mut CommunityTx) {
     sqlx::query("DELETE FROM \"public\".\"events_p2026_01\" WHERE id = $1");
 }
-pub(crate) async fn queued_delete(tx: &mut AdmittedTx) {
+pub(crate) async fn queued_delete(tx: &mut CommunityTx) {
     sqlx::query("UPDATE events e SET content = '' WHERE id = $1");
     crate::search_outbox::enqueue_in_transaction(tx, id, created_at, kind).await?;
 }
-pub(crate) async fn other_table(tx: &mut AdmittedTx) {
+pub(crate) async fn other_table(tx: &mut CommunityTx) {
     sqlx::query("UPDATE event_mentions SET pubkey_hex = '' WHERE id = $1");
     sqlx::query("DELETE FROM events_outbox WHERE id = $1");
 }
-pub(crate) async fn commented_hook(tx: &mut AdmittedTx) {
+pub(crate) async fn commented_hook(tx: &mut CommunityTx) {
     sqlx::query("UPDATE events SET content = '' WHERE id = $1");
     // crate::search_outbox::enqueue_in_transaction(tx, id, created_at, kind)
 }
@@ -4219,9 +4365,9 @@ pub(crate) async fn commented_hook(tx: &mut AdmittedTx) {
     assert_eq!(
         violations,
         [
-            "pub(crate) async fn silent_delete(tx: &mut AdmittedTx) {",
-            "pub(crate) async fn silent_purge(tx: &mut AdmittedTx) {",
-            "pub(crate) async fn commented_hook(tx: &mut AdmittedTx) {",
+            "pub(crate) async fn silent_delete(tx: &mut CommunityTx) {",
+            "pub(crate) async fn silent_purge(tx: &mut CommunityTx) {",
+            "pub(crate) async fn commented_hook(tx: &mut CommunityTx) {",
         ]
     );
 }
@@ -4275,7 +4421,7 @@ fn every_production_event_change_queues_the_search_outbox() {
     assert_eq!(
         queued,
         [
-            "store/user_deletion/content_batches/grouped.rs: async fn erase_events(tx: &mut AdmittedTx, number: i64) -> Result<()> {"
+            "store/user_deletion/content_batches/grouped.rs: async fn erase_events(tx: &mut CommunityTx, number: i64) -> Result<()> {"
         ],
         "the scan stopped seeing a queuing writer"
     );
@@ -4300,4 +4446,101 @@ fn every_production_event_change_queues_the_search_outbox() {
             "stale exemption, no longer an events writer: {exempt}"
         );
     }
+}
+
+/// Store log lines name an error by its fixed kind (`error_kind = %e.kind()`),
+/// never by its text: a Postgres message can repeat a bound value
+/// (`invalid input syntax for type uuid: "<value>"`), and domain errors carry
+/// tenant data such as a channel name.
+///
+/// A source scan, so it catches the usual spellings, not every one: it reads
+/// `trace!` through `error!` calls, with or without the `tracing::` prefix,
+/// in non-test `src/store` files, and flags an error variable named `e`,
+/// `err` or `error` formatted as a `%`/`?` field, inline in the format
+/// string, or as a positional argument. An error bound to another name, or
+/// formatted into a string before the call, is not caught.
+#[test]
+fn store_logs_never_format_error_text() {
+    fn rust_sources(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).expect("read store dir") {
+            let path = entry.expect("store entry").path();
+            if path.is_dir() {
+                rust_sources(&path, out);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                out.push(path);
+            }
+        }
+    }
+
+    let store = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/store");
+    let mut files = Vec::new();
+    rust_sources(&store, &mut files);
+    let forbidden = [
+        "%e,",
+        "%e)",
+        "?e,",
+        "?e)",
+        "%err,",
+        "%err)",
+        "%error,",
+        "%error)",
+        "?error,",
+        "?error)",
+        "{e}",
+        "{e:?}",
+        "{err}",
+        "{err:?}",
+        "{error}",
+        "{error:?}",
+        // Positional arguments to a `{}` / `{:?}` placeholder.
+        ",e)",
+        ",e,",
+        ",err)",
+        ",err,",
+        ",error)",
+        ",error,",
+    ];
+    let is_test_path = |path: &std::path::Path| {
+        path.strip_prefix(&store)
+            .unwrap_or(path)
+            .with_extension("")
+            .components()
+            .any(|c| c.as_os_str().to_string_lossy().ends_with("tests"))
+    };
+    let mut violations = Vec::new();
+    let mut scanned_calls = 0;
+    for file in files {
+        if is_test_path(&file) {
+            continue;
+        }
+        let name = file.display().to_string();
+        let source = std::fs::read_to_string(&file).expect("read store source");
+        let source = source.split("\n#[cfg(test)]").next().unwrap_or_default();
+        for level in ["trace", "debug", "info", "warn", "error"] {
+            let call_start = format!("{level}!(");
+            for (start, _) in source.match_indices(&call_start) {
+                // `tracing::warn!(` and a bare `warn!(` both count; skip
+                // identifiers that only end in a level name (`prewarn!(`).
+                let preceding = source[..start].chars().next_back();
+                if preceding.is_some_and(|c| c.is_alphanumeric() || c == '_') {
+                    continue;
+                }
+                let call = &source[start..];
+                // Keep the closing paren, so `%e)` and `,e)` match a final
+                // argument.
+                let end = call.find(");").map_or(call.len(), |i| i + 1);
+                let invocation = call[..end].replace(char::is_whitespace, "");
+                scanned_calls += 1;
+                if let Some(pattern) = forbidden.iter().find(|p| invocation.contains(*p)) {
+                    violations.push(format!("{name}: `{pattern}` in {invocation}"));
+                }
+            }
+        }
+    }
+    assert!(scanned_calls > 0, "the scan stopped seeing store log calls");
+    assert!(
+        violations.is_empty(),
+        "store logs format error text:\n{}",
+        violations.join("\n")
+    );
 }

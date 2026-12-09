@@ -138,8 +138,11 @@ bounded Job lifetime/history, `concurrencyPolicy: Forbid`, `backoffLimit: 0`,
 and no relay HTTP call. Postgres deletion requests, leases, retries, and
 checkpoints remain the execution authority.
 
-The pod receives only `DATABASE_URL`, `REDIS_URL`, and required S3
-configuration/credential variables. It does not receive the relay private key,
+The pod receives only `DATABASE_URL`, `REDIS_URL`, required S3
+configuration/credential variables, and optional OpenSearch settings from the
+Secret (`BUZZ_OPENSEARCH_URL`, `BUZZ_OPENSEARCH_USERNAME`,
+`BUZZ_OPENSEARCH_PASSWORD`, `BUZZ_OPENSEARCH_AWS_SIGV4_SERVICE`,
+`BUZZ_OPENSEARCH_AWS_REGION`). It does not receive the relay private key,
 git-hook secret, relay URL, service links, or a generic environment registry.
 The chart disables the ordinary Kubernetes API service-account token mount;
 platform workload-identity admission may still inject its own projected token
@@ -412,6 +415,35 @@ The pre-existing unlabelled `buzz_db_pool_*` (writer) and `buzz_db_read_pool_*`
 (reader) gauges are still exported unchanged for dashboard compatibility. The
 reader family remains absent when no read replica is configured; use
 `buzz_db_pool_configured{pool_role="reader"}` for the explicit signal.
+
+Writer, reader, and audit connections retire before `max_lifetime`
+(`BUZZ_DB_MAX_LIFETIME_SECS`, default 300s) at a random point in the
+preceding jitter window (`BUZZ_DB_MAX_LIFETIME_JITTER_SECS`, default 60s), the
+first time they are released past that point. While traffic keeps releasing
+them, connections opened together in a burst therefore close across the
+window rather than in one cliff at `max_lifetime`. Each such close increments
+one counter:
+
+| Metric | Type | Labels |
+|--------|------|--------|
+| `buzz_db_pool_lifetime_retired_total` | counter | `pool_role`: `writer`, `reader`, `audit` |
+
+Under steady load expect roughly pool size ÷ (lifetime − jitter/2) retirements
+per pod per second. A connection above the pool's floor
+(`BUZZ_DB_READ_POOL_MIN` for the reader, `min_connections` for the writer) is
+replaced only when a later checkout finds no idle connection, and that dial
+happens on the request path whenever demand calls for it; jitter changes when
+the old connection closes, not when or whether it is dialed again. Below the
+floor, sqlx dials the replacement in the background. Connections that are never released
+(an idle pool with no traffic) are closed by sqlx's reaper instead, all in one
+pass, which is not counted here. Set the jitter to `0` to restore a fixed
+lifetime; only the relay reads that variable.
+
+Jitter spreads retirement; it does not keep capacity warm. After a lull long
+enough for the surplus above the floor to retire, the next burst dials that
+surplus again on the request path, with or without jitter. To keep a burst's
+connections warm through lulls, raise the floor (`BUZZ_DB_READ_POOL_MIN` for
+the reader), within the replica's `max_connections` budget described below.
 
 Pool sizing and the aggregate connection budget across all four roles remain
 deployment configuration concerns. The relay does not enforce a combined
@@ -749,6 +781,28 @@ Schema migrations are embedded in the relay binary via `sqlx::migrate!` and run 
 
 **Required stop before migration 0100.** Migrations 0098–0100 undo migration 0097, and 0100 drops the columns and indexes that 0097 added. No tagged relay release reads them. Only rolling images built from commit `eebf62b6` (#9650) up to, but not including, `a4061916` (#9689) do. Their channel artifact reads and writes fail once 0100 runs. If any relay pod, job or rollback target runs one of those images, move all of them to `sha-a406191` or later before you upgrade. To roll back after 0100 has run, set `migrate.autoMigrate=false` first, because an older binary with auto-migration on refuses a database that has migrations it does not know. Then roll back to `sha-a406191` or later, never to an image in that range. Migration 0098 refuses a database whose `artifact_heads` primary key is not `(community_id, artifact_id)`. Recover such a database as #9689 describes before upgrading.
 
+**Per-community members-only.** Close a community with the membership-policy route or `buzz-admin membership-policy close` only after every relay pod runs a release that has it; an older pod ignores the setting and keeps admitting non-members. Rolling the relay back to such a release reopens every closed community.
+
+**Channel discovery signed by another key.** Reads of channel discovery events (kinds 39000–39003) that name no author return only events the active relay key signed. If you changed `BUZZ_RELAY_PRIVATE_KEY`, or ran `buzz-admin reconcile-channels` without a relay key, older channels can be missing from those reads after the upgrade. To repair them, restart the relay once with `BUZZ_DISCOVERY_REPAIR_LOOKBACK_HOURS` set to cover your oldest channel. Every replica that starts with the wide value runs its own full sweep, on every restart. The startup sweep then republishes, under the active key, each of kinds 39000–39002 that the active key has not signed. The window has no upper limit, so a large value such as `1000000` covers every channel. The sweep runs in the background, so those channels come back while it runs. A channel it fails to repair is skipped until the next run, so keep the wide lookback until the sweep's completion log reports `failed=0`, then remove it. Do not use `buzz-admin reconcile-channels` for this repair: it visits only the newest 1,000 channels of one community.
+
+To check whether a deployment is affected, before or after the repair, count the live channels that lack a live event the active key signed for any of kinds 39000–39002. Replace `<relay pubkey hex>` with the active relay public key: the `pubkey` field of the relay's NIP-11 document. The query reads every channel, so run it on a replica:
+
+```sql
+SELECT count(*) FROM channels ch
+WHERE ch.deleted_at IS NULL
+  AND EXISTS (
+    SELECT 1 FROM unnest(ARRAY[39000, 39001, 39002]) AS wanted(kind)
+    WHERE NOT EXISTS (
+      SELECT 1 FROM events e
+      WHERE e.community_id = ch.community_id
+        AND e.channel_id = ch.id
+        AND e.kind = wanted.kind
+        AND e.pubkey = decode('<relay pubkey hex>', 'hex')
+        AND e.deleted_at IS NULL));
+```
+
+Zero means nothing needs repair. The sweep skips archived, deleted and mid-deletion communities, so their channels can still count. A wide sweep reads the channel table once per page of 200 repaired channels, so its run time grows with the square of the number of affected channels. With many affected channels, expect it to run for a long time after each restart until you remove the wide lookback.
+
 Apply migrations before rolling the relay; for large installations, prefer a controlled `buzz-admin migrate` job with PostgreSQL lock monitoring before the code rollout.
 
 If you prefer decoupling migrations from serving, set `migrate.autoMigrate=false`. **In that mode the chart does not run migrations for you** — you own running `buzz-admin migrate` (separate Pod / one-shot Job) against the database before every `helm install` / `helm upgrade`. Readiness probes only verify DB connectivity, not schema freshness, so a pod will appear healthy against an unmigrated schema and fail under load. A pre-upgrade Helm Job for this is on the chart roadmap; the values knob `migrate.preUpgradeJob.enabled` is reserved.
@@ -784,8 +838,8 @@ Save these. Losing any of them is data loss. See NOTES.txt printed by `helm inst
 
 The chart is published to GHCR as an OCI artifact at
 `oci://ghcr.io/block/buzz/charts/buzz` by the `helm chart` workflow
-(`.github/workflows/helm-chart.yml`), versioned independently of the desktop app
-and the relay image via its own `chart-v*` tags. Every PR/`main` push still
+(`.github/workflows/helm-chart.yml`), versioned independently of the relay
+image via its own `chart-v*` tags. Every PR/`main` push still
 lints, unit-tests, and render-checks the chart; only a `chart-v*` tag publishes,
 so an in-progress `main` can never overwrite a released version.
 

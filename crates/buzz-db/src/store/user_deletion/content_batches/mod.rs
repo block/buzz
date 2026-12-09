@@ -34,6 +34,9 @@ const KINDS: &[i32] = &[
     // NIP-PM pin and unpin commands. A recent one keeps its ID and timestamp
     // (`crate::pins::keeps_replay_record`).
     40010, 40011,
+    // Schedule instructions. The relay-signed statuses are selected through
+    // the schedule rows (`owned::plan`).
+    30360,
 ];
 const PAGE_SIZE: i64 = 100;
 use super::agent_ownership::MAX_TARGETS;
@@ -213,6 +216,7 @@ async fn plan(
     writer: &mut impl Write,
     collect: bool,
 ) -> Result<Plan> {
+    // scope-lint: manual: authored.sql has e.community_id=$1; events branch adds it too
     if !(1..=100).contains(&options.batch_size) || !(1..=1_000_000).contains(&options.max_items) {
         return Err(invalid(
             "batch size must be 1–100 and max items must be 1–1,000,000",
@@ -249,9 +253,9 @@ async fn plan(
         "excluded_agents": excluded_agents,
         "target_pubkeys": target_pubkeys, "trusted_relay_pubkey": relay, "included_event_kinds": KINDS,
         "batch_size": options.batch_size, "max_items": options.max_items,
-        "scope": "user- and owned-agent-attributed events (including persona, team, emoji and project definitions), trusted-relay private hidden-DM snapshots, reactions and notification delivery; unused owned workflows and recorded personal workflow inputs/notes",
+        "scope": "user- and owned-agent-attributed events (including persona, team, emoji and project definitions), trusted-relay private hidden-DM snapshots, reactions, notification delivery and scheduled sends; unused owned workflows and recorded personal workflow inputs/notes",
         "hidden_dm_selection": "kind 30622 requires a trusted relay signer, no channel, and exactly one matching canonical d/p viewer; ambiguous or untrusted snapshots are not selected",
-        "preserved": "other users' events and reactions; member repositories; workflow history except recorded personal trigger inputs and approval notes",
+        "preserved": "other users' events and reactions; shared canvas revisions (40100), member repositories; workflow history except recorded personal trigger inputs and approval notes",
         "relay_attribution": if relay.is_some() { "enabled" } else { "not included; supply --relay-pubkey for relay-authored history" },
         "execution": "preview only; --delete prints and commits batches after execution checks",
         "thread_repairs": "reported separately from row items; metadata mutations are not expanded",
@@ -341,6 +345,7 @@ async fn plan(
             FROM excluded GROUP BY kind ORDER BY kind",
         include_str!("authored.sql")
     );
+    // scope-lint: manual: authored.sql and the events branch both filter community_id = $1
     let excluded: Vec<Value> = sqlx::query_scalar(sqlx::AssertSqlSafe(query))
         .bind(options.community)
         .bind(&targets)
@@ -387,6 +392,11 @@ mod files_postgres_tests;
 
 #[cfg(test)]
 mod schedule_postgres_tests;
+#[cfg(test)]
+mod scheduled_send_postgres_tests;
 
 #[cfg(test)]
 mod search_postgres_tests;
+
+#[cfg(test)]
+mod activity_postgres_tests;

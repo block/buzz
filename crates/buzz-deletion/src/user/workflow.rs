@@ -31,8 +31,17 @@ const RULES: &[Rule] = &[
     Rule {
         name: "gate_user",
         community_scope: false,
+        allowed: &[Decision::Stage("wait_for_draining")],
+        decide: |_| Ok(Decision::Stage("wait_for_draining")),
+    },
+    Rule {
+        name: "wait_for_draining",
+        community_scope: false,
         allowed: &[Decision::Stage("purge_media")],
-        decide: |_| Ok(Decision::Stage("purge_media")),
+        decide: |result| match result["drained"].as_bool() {
+            Some(true) => Ok(Decision::Stage("purge_media")),
+            _ => Err(invalid("missing successful media drain observation")),
+        },
     },
     Rule {
         name: "purge_media",
@@ -45,7 +54,6 @@ const RULES: &[Rule] = &[
         community_scope: true,
         allowed: &[
             Decision::Stage("purge_account"),
-            Decision::Stage("purge_agents"),
             Decision::CommunityComplete,
         ],
         decide: after_purge_content,
@@ -53,28 +61,53 @@ const RULES: &[Rule] = &[
     Rule {
         name: "purge_account",
         community_scope: true,
-        allowed: &[Decision::Stage("purge_agents")],
-        decide: |_| Ok(Decision::Stage("purge_agents")),
+        allowed: &[
+            Decision::Stage("purge_profile"),
+            Decision::CommunityComplete,
+        ],
+        decide: |_| Ok(Decision::Stage("purge_profile")),
     },
     Rule {
-        name: "purge_agents",
+        name: "purge_profile",
         community_scope: true,
         allowed: &[Decision::CommunityComplete],
         decide: |_| Ok(Decision::CommunityComplete),
     },
+    Rule {
+        name: "delete_owned_community",
+        community_scope: true,
+        allowed: &[Decision::CommunityComplete],
+        decide: |_| Ok(Decision::CommunityComplete),
+    },
+    Rule {
+        name: "delete_account",
+        community_scope: false,
+        allowed: &[Decision::Stage("wait_for_completion")],
+        decide: |_| Ok(Decision::Stage("wait_for_completion")),
+    },
+    Rule {
+        name: "wait_for_completion",
+        community_scope: false,
+        allowed: &[Decision::RequestComplete],
+        decide: |_| Ok(Decision::RequestComplete),
+    },
+    // Older requests retain their original terminal review.
+    Rule {
+        name: "global_cleanup",
+        community_scope: false,
+        allowed: &[Decision::RequestComplete],
+        decide: |_| Ok(Decision::RequestComplete),
+    },
 ];
 
 fn after_purge_content(result: &Value) -> Result<Decision> {
-    // Real content cleanup leaves account and agent cleanup to later stages.
-    if result["account_erasure_complete"] == false {
+    if matches!(
+        result["content"]["record"].as_str(),
+        Some("preview_complete" | "delete_complete")
+    ) {
         return Ok(Decision::Stage("purge_account"));
     }
-    // Demo execution retains its saved, simulated agent-routing result.
-    match result["has_agents"].as_bool() {
-        Some(true) => Ok(Decision::Stage("purge_agents")),
-        Some(false) => Ok(Decision::CommunityComplete),
-        None => Err(invalid("purge_content result must contain has_agents")),
-    }
+    Err(invalid("missing content cleanup completion record"))
 }
 
 pub(super) fn rule(name: &str) -> Result<&'static Rule> {
@@ -84,20 +117,40 @@ pub(super) fn rule(name: &str) -> Result<&'static Rule> {
         .ok_or_else(|| invalid("unknown workflow stage"))
 }
 
-// The CLI derives stage validation from this workflow, without a second list.
-pub(super) fn parse_stage(name: &str) -> std::result::Result<String, String> {
-    rule(name)
-        .map(|rule| rule.name.to_owned())
-        .map_err(|error| error.to_string())
-}
-
 pub(super) fn decision(stage: &EntityStage) -> Result<Decision> {
     let rule = rule(&stage.stage)?;
     let result = stage
         .metadata_json
         .get("result")
         .ok_or_else(|| invalid("completed stage has no saved result"))?;
-    let next = (rule.decide)(result)?;
+    if stage.stage == INITIAL_STAGE {
+        if let Some(receipt) = result.get("identity_receipt") {
+            let target = stage.metadata_json["inputs"]["target"]
+                .as_str()
+                .ok_or_else(|| invalid("missing gate target"))?;
+            if !super::gate::confirmed(receipt, stage.request_id, target) {
+                return Err(invalid("invalid saved identity revocation receipt"));
+            }
+        }
+    }
+    if stage.stage == "delete_account" {
+        let target = stage.metadata_json["inputs"]["target"]
+            .as_str()
+            .ok_or_else(|| invalid("missing finalization target"))?;
+        let confirmed = if target.starts_with("read-only:") {
+            result["execution_mode"] == "read-only" && result["skipped"] == true
+        } else {
+            super::delete_account::confirmed(result, stage.request_id, target)
+        };
+        if !confirmed {
+            return Err(invalid("invalid saved finalization result"));
+        }
+    }
+    let next = if rule.community_scope && result["community_state"] == "tombstone" {
+        Decision::CommunityComplete
+    } else {
+        (rule.decide)(result)?
+    };
     if !rule.allowed.contains(&next) {
         return Err(invalid("stage selected a disallowed transition"));
     }
@@ -112,8 +165,9 @@ pub(super) struct Step {
 
 pub(super) struct Progress {
     pub current: Option<EntityStage>,
-    pub completed_communities: HashSet<Uuid>,
+    pub visited_communities: HashSet<Uuid>,
     pub terminal: bool,
+    legacy_cleanup: bool,
 }
 
 impl Progress {
@@ -126,8 +180,17 @@ impl Progress {
     ) -> Result<Self> {
         let mut progress = Self {
             current: None,
-            completed_communities: HashSet::new(),
+            visited_communities: HashSet::new(),
             terminal: false,
+            // A rehearsal that skipped the real gate must never gain an account deletion on resume.
+            legacy_cleanup: history.iter().any(|row| {
+                row.stage == INITIAL_STAGE
+                    && row.metadata_json.get("result").is_some_and(|result| {
+                        result.get("identity_receipt").is_none()
+                            && !super::gate::skips_account(result)
+                            && !(request.is_user_preview() && result["skipped"] == true)
+                    })
+            }),
         };
         let mut successors = HashMap::new();
         for row in history {
@@ -157,9 +220,10 @@ impl Progress {
             let step = expected
                 .take()
                 .ok_or_else(|| invalid("stage exists after terminal outcome"))?;
-            if row.stage != step.name
+            let saved_rule = rule(&row.stage)?;
+            if saved_rule.name != step.name
                 || row.target_community_id != step.community
-                || rule(&row.stage)?.community_scope != row.target_community_id.is_some()
+                || saved_rule.community_scope != row.target_community_id.is_some()
                 || row.metadata_json["inputs"]
                     != inventory.inputs(&request.target, step.community)?
             {
@@ -177,10 +241,22 @@ impl Progress {
                 progress.current = Some((*row).clone());
                 break;
             }
-            if row.status != "completed" {
+            if row.status != "completed"
+                && !(row.stage == "delete_owned_community" && row.status == "submitted")
+            {
                 return Err(invalid("non-current stage is not completed"));
             }
-            let outcome = decision(row)?;
+            // Older workers committed gate -> media directly. Replay only an
+            // already committed edge; new transitions always enter the drain stage.
+            let legacy = Decision::Stage("purge_media");
+            let outcome = if row.stage == INITIAL_STAGE
+                && row.metadata_json.get("result").is_some()
+                && row.metadata_json["transition"] == serde_json::to_value(legacy)?
+            {
+                legacy
+            } else {
+                decision(row)?
+            };
             if row.metadata_json["transition"] != serde_json::to_value(outcome)? {
                 return Err(invalid("saved transition disagrees with handler result"));
             }
@@ -214,24 +290,35 @@ impl Progress {
                     let id = row
                         .target_community_id
                         .ok_or_else(|| invalid("community outcome on request stage"))?;
-                    if !self.completed_communities.insert(id) {
-                        return Err(invalid("community completed twice"));
+                    if !self.visited_communities.insert(id) {
+                        return Err(invalid("community visited twice"));
                     }
                 }
                 match inventory
                     .communities
                     .iter()
-                    .find(|(id, _)| !self.completed_communities.contains(id))
+                    .find(|(id, _)| !self.visited_communities.contains(id))
                 {
-                    Some((id, _)) => Ok(Some(Step {
-                        name: COMMUNITY_INITIAL_STAGE,
+                    Some((id, attrs)) => Ok(Some(Step {
+                        name: if attrs["relationship"] == "owner" {
+                            "delete_owned_community"
+                        } else {
+                            COMMUNITY_INITIAL_STAGE
+                        },
                         community: Some(*id),
                     })),
-                    None => self.apply(inventory, row, Decision::RequestComplete),
+                    None => Ok(Some(Step {
+                        name: if self.legacy_cleanup {
+                            "global_cleanup"
+                        } else {
+                            "delete_account"
+                        },
+                        community: None,
+                    })),
                 }
             }
             Decision::RequestComplete => {
-                if self.completed_communities.len() != inventory.communities.len() {
+                if self.visited_communities.len() != inventory.communities.len() {
                     return Err(invalid("request cannot finish with uncovered communities"));
                 }
                 Ok(None)
@@ -245,31 +332,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn content_routes_real_cleanup_and_saved_demo_results() {
-        assert_eq!(COMMUNITY_INITIAL_STAGE, "purge_content");
+    fn content_cleanup_precedes_account_cleanup() {
         let content = rule(COMMUNITY_INITIAL_STAGE).unwrap();
-        assert!(content.community_scope);
-        for (result, expected) in [
-            (
-                serde_json::json!({"content": {}, "account_erasure_complete": false}),
-                Decision::Stage("purge_account"),
-            ),
-            (
-                serde_json::json!({"account_erasure_complete": false, "has_agents": false}),
-                Decision::Stage("purge_account"),
-            ),
-            (
-                serde_json::json!({"dummy": true, "has_agents": true}),
-                Decision::Stage("purge_agents"),
-            ),
-            (
-                serde_json::json!({"dummy": true, "has_agents": false}),
-                Decision::CommunityComplete,
-            ),
-        ] {
-            assert_eq!((content.decide)(&result).unwrap(), expected);
+        for record in ["preview_complete", "delete_complete"] {
+            let mut result = serde_json::json!({"content": {"record": record}});
+            assert_eq!(
+                (content.decide)(&result).unwrap(),
+                Decision::Stage("purge_account")
+            );
+            // Older persisted summaries have the same completion record.
+            result["account_erasure_complete"] = false.into();
+            assert_eq!(
+                (content.decide)(&result).unwrap(),
+                Decision::Stage("purge_account")
+            );
         }
-        assert!((content.decide)(&serde_json::json!({})).is_err());
+        for incomplete in [
+            serde_json::json!({"account_erasure_complete": false}),
+            serde_json::json!({"content": {"record": "delete_start"}}),
+        ] {
+            assert!((content.decide)(&incomplete).is_err());
+        }
     }
 
     #[test]
@@ -279,7 +362,7 @@ mod tests {
         assert!(!gate.community_scope);
         assert_eq!(
             (gate.decide)(&serde_json::json!({})).unwrap(),
-            Decision::Stage("purge_media")
+            Decision::Stage("wait_for_draining")
         );
         let media = rule("purge_media").unwrap();
         assert!(!media.community_scope);
@@ -287,13 +370,5 @@ mod tests {
             (media.decide)(&serde_json::json!({})).unwrap(),
             Decision::EnterCommunities
         );
-    }
-
-    #[test]
-    fn stage_options_follow_the_workflow_definition() {
-        for rule in RULES {
-            assert_eq!(parse_stage(rule.name).unwrap(), rule.name);
-        }
-        assert!(parse_stage("unregistered_stage").is_err());
     }
 }

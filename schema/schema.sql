@@ -94,12 +94,14 @@ CREATE EXTENSION IF NOT EXISTS pgcrypto;
 \i tables/public/community_nip_fi_issuers.sql
 \i tables/public/_operator_global_tables.sql
 \i tables/public/git_repo_names.sql
+\i tables/public/git_grants.sql
 \i tables/public/parameterized_event_watermarks.sql
 \i tables/public/product_feedback.sql
 \i tables/public/push_leases.sql
 \i tables/public/push_wake_outbox.sql
 \i tables/public/push_match_queue.sql
 \i tables/public/search_backfill.sql
+\i tables/public/search_index_generations.sql
 \i tables/public/search_outbox.sql
 \i tables/public/push_gateway_challenges.sql
 \i tables/public/push_gateway_installations.sql
@@ -168,6 +170,18 @@ CREATE EXTENSION IF NOT EXISTS pgcrypto;
 
 \i tables/public/community_auth_upgrades.sql
 \i seeds/community_auth_upgrades.sql
+\i seeds/search_index_generations.sql
 
 \i tables/public/media_uploaders.sql
+\i tables/public/media_backfill_requests.sql
+\i seeds/media_backfill_requests.sql
 \i tables/public/media_publications.sql
+\i tables/public/nip_fi_command_replays.sql
+\i seeds/nip_fi_command_replays.sql
+\i tables/public/nip_fi_disconnects.sql
+\i seeds/nip_fi_disconnects.sql
+
+\i tables/public/scheduled_sends.sql
+
+\i tables/public/channel_heads.sql
+\i tables/public/thread_heads.sql

@@ -282,3 +282,14 @@ BEGIN
     END IF;
 END
 $$;
+
+INSERT INTO _operator_global_tables (table_name, reason)
+VALUES ('media_backfill_requests', 'Operator progress for the upload record import')
+ON CONFLICT DO NOTHING;
+
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM _operator_global_tables WHERE table_name = 'media_backfill_requests') THEN
+        RAISE EXCEPTION 'media_backfill_requests must be registered as an operator-global table';
+    END IF;
+END $$;

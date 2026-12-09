@@ -1,4 +1,5 @@
 use super::*;
+use buzz_db::Scope;
 
 fn set_creation(state: &mut Arc<AppState>, enabled: bool) {
     Arc::make_mut(&mut Arc::get_mut(state).expect("exclusive test state").config)
@@ -68,6 +69,7 @@ mod postgres_tests {
             let _fixture = state
                 .db
                 .create_community_with_owner(
+                    Scope::Fleet,
                     host,
                     &owner.public_key().to_hex(),
                     &state.relay_keypair,
@@ -77,7 +79,7 @@ mod postgres_tests {
         }
         let extra_id = state
             .db
-            .lookup_community_by_host_for_management(&extra)
+            .lookup_community_by_host_for_management(Scope::Fleet, &extra)
             .await
             .unwrap()
             .unwrap()
@@ -146,7 +148,12 @@ mod postgres_tests {
         // never enroll the caller into the extra (host is authoritative).
         let invite = state
             .db
-            .mint_relay_invite_as_admin(extra_id, &owner.public_key().to_hex(), 3600, Some(1))
+            .mint_relay_invite_as_admin(
+                Scope::Home(extra_id),
+                &owner.public_key().to_hex(),
+                buzz_db::relay_invite::InviteExpiry::After(3600),
+                Some(1),
+            )
             .await
             .expect("invite fixture");
         let joiner = Keys::generate();
@@ -172,7 +179,7 @@ mod postgres_tests {
         assert!(!response.status().is_success());
         assert!(state
             .db
-            .get_relay_member(extra_id, &joiner.public_key().to_hex())
+            .get_relay_member(Scope::Home(extra_id), &joiner.public_key().to_hex())
             .await
             .unwrap()
             .is_none());
@@ -243,21 +250,26 @@ mod postgres_tests {
         let host = format!("policy-{}.example", Uuid::new_v4().simple());
         let _fixture = state
             .db
-            .create_community_with_owner(&host, &owner.public_key().to_hex(), &state.relay_keypair)
+            .create_community_with_owner(
+                Scope::Fleet,
+                &host,
+                &owner.public_key().to_hex(),
+                &state.relay_keypair,
+            )
             .await
             .expect("seed existing-community fixture");
         let before = owned(policy_state(&operator).await, &operator, &owner).await;
         assert_eq!(before["can_create"], true);
         let id = state
             .db
-            .lookup_community_by_host_for_management(&host)
+            .lookup_community_by_host_for_management(Scope::Fleet, &host)
             .await
             .expect("lookup")
             .expect("row")
             .id;
         state
             .db
-            .bind_nip_fi_issuers(id, &[NIP_FI_ISSUER.to_owned()])
+            .bind_nip_fi_issuers(Scope::Home(id), &[NIP_FI_ISSUER.to_owned()])
             .await
             .expect("binding");
         Arc::make_mut(&mut Arc::get_mut(&mut state).expect("exclusive").config).relay_url =
@@ -300,7 +312,12 @@ mod postgres_tests {
         let host = format!("policy-{}.example", Uuid::new_v4().simple());
         let _fixture = state
             .db
-            .create_community_with_owner(&host, &owner.public_key().to_hex(), &state.relay_keypair)
+            .create_community_with_owner(
+                Scope::Fleet,
+                &host,
+                &owner.public_key().to_hex(),
+                &state.relay_keypair,
+            )
             .await
             .expect("seed existing-community fixture");
         set_creation(&mut state, false);
@@ -372,7 +389,7 @@ mod postgres_tests {
             .is_err());
         assert!(state
             .db
-            .lookup_community_by_host_for_management(&missing)
+            .lookup_community_by_host_for_management(Scope::Fleet, &missing)
             .await
             .expect("lookup")
             .is_none());
@@ -387,12 +404,17 @@ mod postgres_tests {
         let host = format!("policy-{}.example", Uuid::new_v4().simple());
         let _fixture = state
             .db
-            .create_community_with_owner(&host, &owner.public_key().to_hex(), &state.relay_keypair)
+            .create_community_with_owner(
+                Scope::Fleet,
+                &host,
+                &owner.public_key().to_hex(),
+                &state.relay_keypair,
+            )
             .await
             .expect("seed existing-community fixture");
         let id = state
             .db
-            .lookup_community_by_host_for_management(&host)
+            .lookup_community_by_host_for_management(Scope::Fleet, &host)
             .await
             .expect("lookup")
             .expect("row")
@@ -432,7 +454,10 @@ mod postgres_tests {
                 .expect("lifecycle fixture");
             tx.commit().await.expect("commit fixture");
             assert!(matches!(
-                state.db.existing_configured_community(&host).await,
+                state
+                    .db
+                    .existing_configured_community(Scope::Fleet, &host)
+                    .await,
                 Err(buzz_db::DbError::AccessDenied(_))
             ));
             let denied = legacy_request(state.clone(), &operator, &host, None).await;
@@ -451,12 +476,17 @@ mod postgres_tests {
         let host = format!("policy-{}.example", Uuid::new_v4().simple());
         let _fixture = state
             .db
-            .create_community_with_owner(&host, &owner.public_key().to_hex(), &state.relay_keypair)
+            .create_community_with_owner(
+                Scope::Fleet,
+                &host,
+                &owner.public_key().to_hex(),
+                &state.relay_keypair,
+            )
             .await
             .expect("fixture");
         let id = state
             .db
-            .lookup_community_by_host_for_management(&host)
+            .lookup_community_by_host_for_management(Scope::Fleet, &host)
             .await
             .expect("lookup")
             .expect("row")

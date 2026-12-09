@@ -28,7 +28,7 @@ pub(crate) async fn community(state: &AppState, label: &str) -> TenantContext {
     let host = format!("{label}-{}.test", Uuid::new_v4().simple());
     let community = state
         .db
-        .ensure_configured_community(&host)
+        .ensure_configured_community(buzz_db::Scope::Fleet, &host)
         .await
         .expect("ensure community")
         .id;
@@ -45,6 +45,7 @@ pub(crate) fn http_auth(keys: &Keys) -> IngestAuth {
             Scope::ChannelsRead,
         ],
         auth_method: HttpAuthMethod::Nip98,
+        issuer: None,
     }
 }
 
@@ -74,6 +75,89 @@ pub(crate) async fn create_channel(
     channel_id
 }
 
+/// Create a group named `name` as the kind:9007 create path stores one: open,
+/// listed, `admin_adds` on, no `ttl`, `creator` as owner and `members` beside
+/// them, with the creating kind:9007 and the relay-signed group-state events.
+/// A kind:9007 for a group is refused while this relay creates no groups, so
+/// tests that need a group make it here. `Err` is the store's refusal, such as
+/// `DbError::GroupNameTaken`.
+pub(crate) async fn try_make_group(
+    state: &Arc<AppState>,
+    tenant: &TenantContext,
+    creator: &Keys,
+    name: &str,
+    members: &[&Keys],
+) -> Result<Uuid, buzz_db::DbError> {
+    use buzz_db::channel::{ChannelCreate, ChannelType, NewChannel};
+
+    let id = Uuid::new_v4();
+    let mut tags = vec![
+        Tag::parse(["h", &id.to_string()]).unwrap(),
+        Tag::parse(["name", name]).unwrap(),
+        Tag::parse(["channel_type", "group"]).unwrap(),
+    ];
+    for member in members {
+        tags.push(Tag::parse(["p", &member.public_key().to_hex()]).unwrap());
+    }
+    let event = EventBuilder::new(Kind::Custom(9007), "")
+        .tags(tags)
+        .sign_with_keys(creator)
+        .expect("sign 9007");
+    let creator_bytes = creator.public_key().to_bytes().to_vec();
+    let member_bytes: Vec<Vec<u8>> = members
+        .iter()
+        .map(|member| member.public_key().to_bytes().to_vec())
+        .collect();
+    for pubkey in std::iter::once(&creator_bytes).chain(&member_bytes) {
+        state
+            .db
+            .ensure_user(buzz_db::Scope::Home(tenant.community()), pubkey)
+            .await
+            .expect("ensure user");
+    }
+    let created = state
+        .db
+        .create_channel_with_event(
+            buzz_db::Scope::Channel(tenant.community(), id),
+            NewChannel {
+                name,
+                channel_type: ChannelType::Group,
+                visibility: ChannelType::Group.default_visibility(),
+                description: None,
+                created_by: &creator_bytes,
+                ttl_seconds: None,
+                labels: &[],
+                unlisted: false,
+                admin_adds: true,
+                members: &member_bytes,
+            },
+            &event,
+        )
+        .await?;
+    assert!(matches!(created, ChannelCreate::Created(_)), "{created:?}");
+    state.invalidate_all_accessible_channels(tenant);
+    for pubkey in std::iter::once(&creator_bytes).chain(&member_bytes) {
+        state.invalidate_membership(tenant, id, pubkey);
+    }
+    super::side_effects::emit_group_discovery_events(tenant, state, id)
+        .await
+        .expect("emit group state");
+    Ok(id)
+}
+
+/// [`try_make_group`] with a fresh name, which must succeed.
+pub(crate) async fn make_group(
+    state: &Arc<AppState>,
+    tenant: &TenantContext,
+    creator: &Keys,
+    members: &[&Keys],
+) -> Uuid {
+    let name = format!("group-{}", Uuid::new_v4().simple());
+    try_make_group(state, tenant, creator, &name, members)
+        .await
+        .expect("make group")
+}
+
 /// The current relay-signed group-state event of `kind` for `channel_id`.
 pub(crate) async fn group_state_tags(
     state: &AppState,
@@ -83,12 +167,15 @@ pub(crate) async fn group_state_tags(
 ) -> Vec<Vec<String>> {
     let events = state
         .db
-        .query_events(&EventQuery {
-            kinds: Some(vec![kind]),
-            d_tag: Some(channel_id.to_string()),
-            limit: Some(1),
-            ..EventQuery::for_community(tenant.community())
-        })
+        .query_events(
+            buzz_db::Scope::Community(tenant.community()),
+            &EventQuery {
+                kinds: Some(vec![kind]),
+                d_tag: Some(channel_id.to_string()),
+                limit: Some(1),
+                ..EventQuery::for_community(tenant.community())
+            },
+        )
         .await
         .expect("query group state");
     let event = events
@@ -120,7 +207,7 @@ async fn metadata_carries_the_channel_creation_time() {
     };
     let stored = state
         .db
-        .get_channel_for_event_write(tenant.community(), channel_id)
+        .get_channel_for_event_write(buzz_db::Scope::Channel(tenant.community(), channel_id))
         .await
         .expect("channel")
         .created_at
@@ -309,7 +396,7 @@ async fn create_publishes_labels_after_the_type() {
 
     let record = state
         .db
-        .get_channel(tenant.community(), channel_id)
+        .get_channel(buzz_db::Scope::Channel(tenant.community(), channel_id))
         .await
         .expect("channel");
     assert_eq!(record.labels, vec!["workspace", "team:core"]);
@@ -403,7 +490,7 @@ async fn invalid_labels_are_refused() {
         assert!(
             state
                 .db
-                .get_channel(tenant.community(), channel_id)
+                .get_channel(buzz_db::Scope::Channel(tenant.community(), channel_id))
                 .await
                 .is_err(),
             "no channel row for {bad:?}"
@@ -529,7 +616,7 @@ async fn racing_creates_resolve_to_the_same_oldest_channel() {
         async move {
             state
                 .db
-                .get_channel_for_event_write(tenant.community(), id)
+                .get_channel_for_event_write(buzz_db::Scope::Channel(tenant.community(), id))
                 .await
                 .expect("channel")
                 .created_at
@@ -571,12 +658,15 @@ async fn racing_creates_resolve_to_the_same_oldest_channel() {
     for id in [first, second] {
         let stored = state
             .db
-            .query_events(&EventQuery {
-                kinds: Some(vec![39000]),
-                d_tag: Some(id.to_string()),
-                limit: Some(1),
-                ..EventQuery::for_community(tenant.community())
-            })
+            .query_events(
+                buzz_db::Scope::Community(tenant.community()),
+                &EventQuery {
+                    kinds: Some(vec![39000]),
+                    d_tag: Some(id.to_string()),
+                    limit: Some(1),
+                    ..EventQuery::for_community(tenant.community())
+                },
+            )
             .await
             .expect("query 39000");
         let event = stored.into_iter().next().expect("39000").event;
@@ -691,12 +781,15 @@ pub(crate) async fn metadata_event_id(
 ) -> String {
     state
         .db
-        .query_events(&EventQuery {
-            kinds: Some(vec![39000]),
-            d_tag: Some(channel_id.to_string()),
-            limit: Some(1),
-            ..EventQuery::for_community(tenant.community())
-        })
+        .query_events(
+            buzz_db::Scope::Community(tenant.community()),
+            &EventQuery {
+                kinds: Some(vec![39000]),
+                d_tag: Some(channel_id.to_string()),
+                limit: Some(1),
+                ..EventQuery::for_community(tenant.community())
+            },
+        )
         .await
         .expect("query 39000")
         .first()
@@ -923,7 +1016,10 @@ async fn create_without_h_tag_is_refused_before_it_is_stored() {
     assert!(
         state
             .db
-            .get_event_by_id(tenant.community(), event_id.as_bytes())
+            .get_event_by_id(
+                buzz_db::Scope::Community(tenant.community()),
+                event_id.as_bytes()
+            )
             .await
             .unwrap()
             .is_none(),
@@ -958,8 +1054,7 @@ async fn removed_creator_join_racing_a_private_switch_is_refused() {
     state
         .db
         .put_member(
-            community_id,
-            channel_id,
+            buzz_db::Scope::Channel(community_id, channel_id),
             &other_bytes,
             Some(buzz_db::channel::MemberRole::Owner),
             Some(&creator_bytes),
@@ -968,7 +1063,11 @@ async fn removed_creator_join_racing_a_private_switch_is_refused() {
         .expect("add a second owner");
     state
         .db
-        .remove_member(community_id, channel_id, &creator_bytes, &other_bytes)
+        .remove_member(
+            buzz_db::Scope::Channel(community_id, channel_id),
+            &creator_bytes,
+            &other_bytes,
+        )
         .await
         .expect("remove the creator");
     state.invalidate_membership(&tenant, channel_id, &creator_bytes);
@@ -1037,7 +1136,10 @@ async fn removed_creator_join_racing_a_private_switch_is_refused() {
 
     let role = state
         .db
-        .get_member_role(community_id, channel_id, &creator_bytes)
+        .get_member_role(
+            buzz_db::Scope::Channel(community_id, channel_id),
+            &creator_bytes,
+        )
         .await
         .expect("read creator role");
     assert_eq!(
@@ -1119,7 +1221,7 @@ async fn join_publisher_held_against_an_auto_join_edit(hold: HoldPublisher) {
     state
         .db
         .add_relay_member(
-            tenant.community(),
+            buzz_db::Scope::Home(tenant.community()),
             &admin.public_key().to_hex(),
             "admin",
             None,
@@ -1152,7 +1254,10 @@ async fn join_publisher_held_against_an_auto_join_edit(hold: HoldPublisher) {
     assert!(
         state
             .db
-            .replace_addressable_event(tenant.community(), &pinned, Some(channel_id))
+            .replace_addressable_event(
+                buzz_db::Scope::Channel(tenant.community(), channel_id),
+                &pinned
+            )
             .await
             .expect("store pinned kind:39000")
             .1
@@ -1289,7 +1394,7 @@ async fn a_taken_open_name_is_refused_as_a_client_error() {
     assert!(
         state
             .db
-            .get_channel(tenant.community(), second)
+            .get_channel(buzz_db::Scope::Channel(tenant.community(), second))
             .await
             .is_err(),
         "the refused create stores no channel"
@@ -1298,7 +1403,7 @@ async fn a_taken_open_name_is_refused_as_a_client_error() {
     let other = create_channel(&state, &tenant, &owner, &[]).await;
     let before = state
         .db
-        .get_channel(tenant.community(), other)
+        .get_channel(buzz_db::Scope::Channel(tenant.community(), other))
         .await
         .expect("channel")
         .name;
@@ -1321,7 +1426,7 @@ async fn a_taken_open_name_is_refused_as_a_client_error() {
     assert_eq!(
         state
             .db
-            .get_channel(tenant.community(), other)
+            .get_channel(buzz_db::Scope::Channel(tenant.community(), other))
             .await
             .expect("channel")
             .name,
@@ -1361,6 +1466,7 @@ async fn a_relay_operator_may_only_rename_a_channel() {
         state
             .db
             .upsert_relay_operator(
+                buzz_db::Scope::Fleet,
                 &keys.public_key().to_bytes(),
                 role,
                 &owner.public_key().to_bytes(),
@@ -1384,7 +1490,7 @@ async fn a_relay_operator_may_only_rename_a_channel() {
     let name = |state: Arc<AppState>| async move {
         state
             .db
-            .get_channel(community_id, channel)
+            .get_channel(buzz_db::Scope::Channel(community_id, channel))
             .await
             .expect("channel")
             .name
@@ -1412,7 +1518,7 @@ async fn a_relay_operator_may_only_rename_a_channel() {
     // owner still may not edit it while it is archived.
     state
         .db
-        .archive_channel(community_id, channel)
+        .archive_channel(buzz_db::Scope::Channel(community_id, channel))
         .await
         .expect("archive");
     match ingest_event(
@@ -1442,7 +1548,7 @@ async fn a_relay_operator_may_only_rename_a_channel() {
     assert!(
         state
             .db
-            .get_channel(community_id, channel)
+            .get_channel(buzz_db::Scope::Channel(community_id, channel))
             .await
             .expect("channel")
             .archived_at
@@ -1461,7 +1567,7 @@ async fn a_relay_operator_may_only_rename_a_channel() {
     let owned = create_channel(&state, &tenant, &operator, &[]).await;
     state
         .db
-        .archive_channel(community_id, owned)
+        .archive_channel(buzz_db::Scope::Channel(community_id, owned))
         .await
         .expect("archive");
     let rename = EventBuilder::new(Kind::Custom(9002), "")
@@ -1477,7 +1583,7 @@ async fn a_relay_operator_may_only_rename_a_channel() {
     assert!(renamed.accepted, "{}", renamed.message);
     let owned = state
         .db
-        .get_channel(community_id, owned)
+        .get_channel(buzz_db::Scope::Channel(community_id, owned))
         .await
         .expect("channel");
     assert_eq!(owned.name, "renamed-by-owning-operator");
@@ -1488,7 +1594,7 @@ async fn a_relay_operator_may_only_rename_a_channel() {
     let hidden = create_channel(&state, &tenant, &operator, &[&["unlisted", "true"]]).await;
     state
         .db
-        .archive_channel(community_id, hidden)
+        .archive_channel(buzz_db::Scope::Channel(community_id, hidden))
         .await
         .expect("archive");
     let rename = EventBuilder::new(Kind::Custom(9002), "")
@@ -1506,7 +1612,7 @@ async fn a_relay_operator_may_only_rename_a_channel() {
     assert_ne!(
         state
             .db
-            .get_channel(community_id, hidden)
+            .get_channel(buzz_db::Scope::Channel(community_id, hidden))
             .await
             .expect("channel")
             .name,
@@ -1531,6 +1637,7 @@ async fn an_operator_rename_is_refused_when_the_channel_stops_being_listed() {
     state
         .db
         .upsert_relay_operator(
+            buzz_db::Scope::Fleet,
             &operator.public_key().to_bytes(),
             "operator",
             &owner.public_key().to_bytes(),
@@ -1552,7 +1659,7 @@ async fn an_operator_rename_is_refused_when_the_channel_stops_being_listed() {
         let channel = create_channel(&state, &tenant, &owner, &[]).await;
         let before = state
             .db
-            .get_channel(tenant.community(), channel)
+            .get_channel(buzz_db::Scope::Channel(tenant.community(), channel))
             .await
             .expect("channel")
             .name;
@@ -1581,7 +1688,7 @@ async fn an_operator_rename_is_refused_when_the_channel_stops_being_listed() {
         );
         let after = state
             .db
-            .get_channel(tenant.community(), channel)
+            .get_channel(buzz_db::Scope::Channel(tenant.community(), channel))
             .await
             .expect("channel")
             .name;
@@ -1604,6 +1711,7 @@ async fn a_relay_operator_may_not_rename_an_unlisted_channel() {
     state
         .db
         .upsert_relay_operator(
+            buzz_db::Scope::Fleet,
             &operator.public_key().to_bytes(),
             "operator",
             &owner.public_key().to_bytes(),
@@ -1616,7 +1724,7 @@ async fn a_relay_operator_may_not_rename_an_unlisted_channel() {
     let (dm, _) = state
         .db
         .open_dm(
-            tenant.community(),
+            buzz_db::Scope::Home(tenant.community()),
             &[
                 &owner.public_key().to_bytes(),
                 &other.public_key().to_bytes(),
@@ -1631,7 +1739,7 @@ async fn a_relay_operator_may_not_rename_an_unlisted_channel() {
     for (label, channel) in [("private", private), ("unlisted", unlisted), ("dm", dm.id)] {
         let before = state
             .db
-            .get_channel(tenant.community(), channel)
+            .get_channel(buzz_db::Scope::Channel(tenant.community(), channel))
             .await
             .expect("channel");
         if label == "unlisted" {
@@ -1651,7 +1759,7 @@ async fn a_relay_operator_may_not_rename_an_unlisted_channel() {
         }
         let after = state
             .db
-            .get_channel(tenant.community(), channel)
+            .get_channel(buzz_db::Scope::Channel(tenant.community(), channel))
             .await
             .expect("channel");
         assert_eq!(after.name, before.name, "{label}");

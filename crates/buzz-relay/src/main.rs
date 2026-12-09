@@ -1,17 +1,20 @@
+// Test code may use the production bans in clippy.toml.
+#![cfg_attr(test, allow(clippy::disallowed_methods, clippy::disallowed_macros))]
+
 use std::sync::Arc;
 
 use tracing::{error, info, warn};
 use tracing_subscriber::{fmt, prelude::*};
 
 fn log_filter<S>(rust_log: Option<&str>) -> telemetry::DirectiveFilter<S> {
-    telemetry::directive_filter(rust_log.unwrap_or("buzz_relay=info"))
+    telemetry::directive_filter(rust_log.unwrap_or("buzz_relay=info,buzz_search=info"))
 }
 
 use buzz_audit::AuditService;
 use buzz_auth::AuthService;
 use buzz_db::{
     partition::{PartitionAudit, PARTITION_MANAGER_MONTHS_AHEAD},
-    Db, DbConfig,
+    Db, DbConfig, Scope,
 };
 use buzz_pubsub::PubSubManager;
 use buzz_search::SearchService;
@@ -36,32 +39,25 @@ fn buzz_auto_migrate_enabled(value: Option<&str>) -> bool {
     })
 }
 
-async fn connect_audit_pool(config: &DbConfig) -> anyhow::Result<sqlx::PgPool> {
-    let audit_config = DbConfig {
-        read_database_url: None,
-        max_connections: 5,
-        min_connections: 1,
-        ..config.clone()
-    };
-    Db::connect_writer_pool(&audit_config)
-        .await
-        .map_err(Into::into)
-}
-
-/// The search pool. Search is lag-tolerant, so it prefers the read replica
-/// when one is configured. Like the main read pool it is lazy, so a reader
-/// that is down at boot fails searches, not startup, and it waits no longer
-/// than the writer pool for a connection, so a dead reader fails each search
-/// within that bound instead of sqlx's 30s default.
-fn connect_search_pool(config: &DbConfig) -> anyhow::Result<sqlx::PgPool> {
-    let url = config
-        .read_database_url
-        .as_deref()
-        .unwrap_or(&config.database_url);
-    buzz_search::pool_options()
-        .acquire_timeout(std::time::Duration::from_secs(config.acquire_timeout_secs))
-        .connect_lazy(url)
-        .map_err(|e| anyhow::anyhow!("Search DB URL is invalid: {e}"))
+/// Publish the search outbox's depth and index lag every
+/// [`buzz_search::outbox_metrics::SAMPLE_INTERVAL`], starting at a random
+/// point in the first interval so a fleet restart does not sample in step.
+/// Only while `leading`: the relay holding the indexer lease samples for
+/// the fleet.
+async fn sample_search_outbox(db: Db, leading: std::sync::Arc<std::sync::atomic::AtomicBool>) {
+    let interval = buzz_search::outbox_metrics::SAMPLE_INTERVAL;
+    tokio::time::sleep(interval.mul_f64(rand::random::<f64>())).await;
+    let mut ticks = tokio::time::interval(interval);
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        ticks.tick().await;
+        if !leading.load(std::sync::atomic::Ordering::Relaxed) {
+            continue;
+        }
+        if let Err(error) = buzz_search::outbox_metrics::record(&db).await {
+            warn!(error_kind = %error.kind(), "search outbox sample failed");
+        }
+    }
 }
 
 fn relay_keypair_from_config(relay_private_key: Option<&str>) -> anyhow::Result<nostr::Keys> {
@@ -349,6 +345,7 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     // Before the database: a provider misconfiguration fails startup at once.
     let feature_flags = Arc::new(buzz_relay::feature_flags::FeatureFlags::from_env().await?);
 
+    let db_defaults = DbConfig::default();
     let db_config = DbConfig {
         push_enabled: config.push_enabled,
         database_url: config.database_url.clone(),
@@ -357,7 +354,17 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         replica_fence_probe_interval_ms: config.replica_fence_probe_interval_ms,
         max_connections: config.db_pool_size,
         read_max_connections: config.db_read_pool_size,
-        ..DbConfig::default()
+        primary_search_max_connections: config
+            .db_primary_search_pool_size
+            .unwrap_or(db_defaults.primary_search_max_connections),
+        read_min_connections: config.db_read_pool_min,
+        max_lifetime_secs: config
+            .db_max_lifetime_secs
+            .unwrap_or(db_defaults.max_lifetime_secs),
+        max_lifetime_jitter_secs: config
+            .db_max_lifetime_jitter_secs
+            .unwrap_or(db_defaults.max_lifetime_jitter_secs),
+        ..db_defaults
     }
     .with_session_timeouts_from_env();
     let step = StepTimer::start(StartupStep::DbConnect);
@@ -366,6 +373,9 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         anyhow::anyhow!("DB connection failed: {e}")
     })?;
     step.finish();
+    // Activity rows serve only `/buzz/v1`: while it is off, messages leave
+    // them alone and the writer takes no serving-pool connections.
+    buzz_db::activity::set_writer_enabled(config.buzz_v1_enabled);
     if db.has_read_pool() {
         info!("Postgres connected (writer + lazy read replica pool)");
         // Reader-down at boot must not crash or block the relay; this warn-only
@@ -516,7 +526,7 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     let mut startup_membership_list = None;
     if let Some(tenant) = &deployment_community {
         match db
-            .backfill_from_allowlist(tenant.community(), &relay_keypair)
+            .backfill_from_allowlist(Scope::Home(tenant.community()), &relay_keypair)
             .await
             .map(|write| {
                 if write.snapshot.is_some() {
@@ -548,7 +558,11 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         (&deployment_community, config.relay_owner_pubkey.as_ref())
     {
         match db
-            .bootstrap_owner(tenant.community(), owner_pubkey, &relay_keypair)
+            .bootstrap_owner(
+                Scope::Home(tenant.community()),
+                owner_pubkey,
+                &relay_keypair,
+            )
             .await
             .map(|write| {
                 if write.snapshot.is_some() {
@@ -577,15 +591,15 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     }
     step.finish();
 
-    let (audit, audit_metrics_pool) = if config.audit_enabled {
+    let (audit, audit_metrics_log) = if config.audit_enabled {
         let step = StepTimer::start(StartupStep::AuditConnect);
-        let audit_pool = connect_audit_pool(&db_config)
+        let audit_log = buzz_db::AuditLog::connect(&db_config)
             .await
             .map_err(|e| anyhow::anyhow!("Audit DB connection failed: {e}"))?;
         step.finish();
         info!("Audit service ready");
-        let metrics_pool = audit_pool.clone();
-        (Some(AuditService::new(audit_pool)), Some(metrics_pool))
+        let metrics_log = audit_log.clone();
+        (Some(AuditService::new(audit_log)), Some(metrics_log))
     } else {
         info!("Audit logging disabled by BUZZ_AUDIT_ENABLED");
         (None, None)
@@ -650,36 +664,52 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     // Postgres FTS: the searchable row IS the persisted event row (its
     // `tsvector` column is populated by the `insert_event` write), so there is
     // no external collection to provision — the search service just queries the
-    // same Postgres over its own pool (see `connect_search_pool`).
-    let search_pool = connect_search_pool(&db_config)?;
-    let search_metrics_pool = search_pool.clone();
-    let search = SearchService::new(search_pool);
-    info!(
-        replica = config.read_database_url.is_some(),
-        "Search service ready (Postgres FTS)"
-    );
+    // same Postgres over its own pool (see `buzz_db::SearchStore::connect`).
+    let search_store = buzz_db::SearchStore::connect(&db_config)
+        .map_err(|e| anyhow::anyhow!("Search DB URL is invalid: {e}"))?;
+    let search_metrics_store = search_store.clone();
 
     // With an OpenSearch address, admission queues searchable events in the
-    // search outbox and the indexer (spawned below) drains it. Searches stay
-    // on Postgres for now.
-    let search_indexer = match &config.opensearch {
+    // search outbox, the indexer (spawned below) drains it, and the
+    // `buzz.relay.search.backend` flag chooses for the whole relay whether searches use
+    // Postgres, shadow OpenSearch, or OpenSearch. Without one, Postgres
+    // serves every search and the flag is never read.
+    let search_index = match &config.opensearch {
         Some(opensearch) => {
             let index = buzz_search::opensearch::SearchIndex::new(opensearch)
                 .map_err(|e| anyhow::anyhow!("OpenSearch client: {}", e.kind()))?;
-            buzz_db::search_outbox::enable(db.pool())
+            db.enable_search_outbox()
                 .await
                 .map_err(|e| anyhow::anyhow!("search outbox: {e}"))?;
             info!(url = %opensearch.url, "search outbox enabled");
-            Some(
-                buzz_search::indexer::Indexer::new(db.clone(), index)
-                    .with_workers(config.search_indexer_workers),
-            )
+            Some(index)
         }
         None => None,
     };
+    let search = match &search_index {
+        Some(index) => SearchService::with_opensearch_switch(
+            search_store,
+            index.clone(),
+            feature_flags.shared_evaluator(),
+        )
+        // The registry is read from the primary: deleting a replaced index
+        // waits out the search cache, not a replica's lag.
+        .with_index_registry(db.search_index_store()),
+        None => SearchService::new(search_store),
+    };
+    info!(
+        replica = config.read_database_url.is_some(),
+        opensearch = search_index.is_some(),
+        "Search service ready"
+    );
+    let search_indexer = search_index.map(|index| {
+        buzz_search::indexer::Indexer::new(db.clone(), index)
+            .with_workers(config.search_indexer_workers)
+    });
 
     let workflow_config = buzz_workflow::WorkflowConfig {
         agent_mentions: config.workflow_agent_mentions,
+        allow_http_webhooks: config.workflow_allow_http_webhooks,
         ..Default::default()
     };
     let workflow_engine = Arc::new(WorkflowEngine::new(db.clone(), workflow_config));
@@ -704,6 +734,7 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         relay_keypair,
         media_storage,
     );
+    app_state.feature_flags = Arc::clone(&feature_flags);
     // NIP-FI S4: construct deny map + command verifier from startup config,
     // before Arc::new so we can mutate app_state directly. The installer does
     // no JWKS I/O; the warm + refresh block below is the single key lifecycle
@@ -988,10 +1019,38 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     }
     step.finish();
 
-    // Emit kind:39000/39002 discovery events for channels that exist in the DB
-    // but don't have corresponding events (e.g. seeded via direct SQL inserts).
-    // Only runs when BUZZ_RECONCILE_CHANNELS=true (dev/CI environments).
-    // Production relays create channels through the event pipeline and don't need this.
+    // Republish discovery events (kinds 39000–39002) that a failed
+    // post-commit emission left missing, for channels created in the last
+    // BUZZ_DISCOVERY_REPAIR_LOOKBACK_HOURS (default 72; 0 turns it off). It
+    // runs in the background so startup does not wait on it; replicas that
+    // race on one channel are fenced by its replacement locks.
+    let discovery_lookback_hours = buzz_relay::handlers::discovery_repair::lookback_hours_from_env(
+        std::env::var("BUZZ_DISCOVERY_REPAIR_LOOKBACK_HOURS"),
+    );
+    info!(
+        lookback_hours = discovery_lookback_hours,
+        enabled = discovery_lookback_hours > 0,
+        "missing channel discovery startup repair configured"
+    );
+    if discovery_lookback_hours > 0 {
+        let repair_state = Arc::clone(&state);
+        tokio::spawn(async move {
+            let result =
+                buzz_relay::handlers::discovery_repair::reconcile_missing_channel_discovery(
+                    &repair_state,
+                    buzz_relay::handlers::discovery_repair::lookback(discovery_lookback_hours),
+                )
+                .await;
+            log_discovery_repair_result(discovery_lookback_hours, result);
+        });
+    } else {
+        log_discovery_repair_result(discovery_lookback_hours, Ok(Default::default()));
+    }
+
+    // Republish discovery events (kinds 39000–39002) for every channel in the
+    // deployment's community that lacks any of them (e.g. seeded via direct
+    // SQL inserts). Only runs when BUZZ_RECONCILE_CHANNELS is set (dev/CI);
+    // production relays use the lookback sweep above.
     if std::env::var("BUZZ_RECONCILE_CHANNELS").is_ok() {
         let reconcile_state = Arc::clone(&state);
         tokio::spawn(async move {
@@ -1064,7 +1123,11 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
             loop {
                 tokio::time::sleep(std::time::Duration::from_secs(reaper_interval_secs)).await;
 
-                let expired = match reaper_state.db.reap_expired_ephemeral_channels().await {
+                let expired = match reaper_state
+                    .db
+                    .reap_expired_ephemeral_channels(Scope::Fleet)
+                    .await
+                {
                     Ok(ids) => ids,
                     Err(e) => {
                         error!("Ephemeral reaper tick failed: {e}");
@@ -1168,8 +1231,10 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     }
 
     if let Some(indexer) = search_indexer {
+        let leading = indexer.leading();
         tokio::spawn(indexer.run());
         info!("search indexer started");
+        tokio::spawn(sample_search_outbox(state.db.clone(), leading));
     }
 
     // Admin outbox delivery worker — drives `relay_admin_outbox` rows.
@@ -1228,7 +1293,7 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
                 let now_secs = chrono::Utc::now().timestamp();
                 let due = match scheduler_state
                     .db
-                    .query_due_reminders(now_secs, scheduler_batch_limit)
+                    .query_due_reminders(Scope::Fleet, now_secs, scheduler_batch_limit)
                     .await
                 {
                     Ok(reminders) => reminders,
@@ -1264,7 +1329,7 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
                     match scheduler_state
                         .db
                         .claim_due_reminder_with_stamp(
-                            reminder.community_id,
+                            Scope::channel_or_home(reminder.community_id, reminder.channel_id),
                             &reminder.id,
                             reminder.created_at,
                             delivery_stamp,
@@ -1301,7 +1366,7 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
                         if let Err(release_err) = scheduler_state
                             .db
                             .release_due_reminder(
-                                reminder.community_id,
+                                Scope::channel_or_home(reminder.community_id, reminder.channel_id),
                                 &reminder.id,
                                 reminder.created_at,
                                 delivery_stamp,
@@ -1319,6 +1384,36 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
             }
         });
     }
+
+    // NIP-SL: release due schedules and publish cancellation statuses only when
+    // this process meets Send Later's process-level prerequisites (configured
+    // NIP-11 self key). When NIP-FI evaluates, also keep a per-process
+    // storage-clock calibration anchor refreshed every 60 s so session
+    // admission times stay frozen (<= 70 ms bias) as sessions age.
+    if state.config.nip_fi.mode.evaluates() {
+        state.refresh_storage_clock_anchor().await;
+        let cal_state = Arc::clone(&state);
+        tokio::spawn(async move {
+            let cancel = cal_state.scheduled_release_cancel.clone();
+            loop {
+                tokio::select! {
+                    () = cancel.cancelled() => break,
+                    () = tokio::time::sleep(std::time::Duration::from_secs(60)) => {
+                        cal_state.refresh_storage_clock_anchor().await;
+                    }
+                }
+            }
+        });
+    }
+    let scheduled_release_worker =
+        if buzz_relay::handlers::scheduled_release::relay_can_run_send_later(&state) {
+            Some(tokio::spawn(buzz_relay::handlers::scheduled_release::run(
+                Arc::clone(&state),
+            )))
+        } else {
+            info!("NIP-SL scheduled release loop not started (missing relay_private_key or NIP-FI deferred actions disabled)");
+            None
+        };
 
     // NIP-AR Sync: a possible loss on the Redis link resyncs every sync.
     tokio::spawn(buzz_relay::handlers::artifact_sync::watch_link(Arc::clone(
@@ -1403,13 +1498,13 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     }
 
     // NIP-FI deny restoration + cross-pod consumer.  One task owns both: it
-    // keeps admission closed until the deny map is restored from Redis for
+    // keeps admission closed until the deny map is restored from Postgres for
     // the current subscription, applies remote deny entries (same max(until)
     // rule, closing matching sessions), and restores again after any lost
     // subscription or lag.  See `run_nip_fi_disconnect_consumer`.
     {
         let sources = buzz_relay::api::nip_fi::restore_sources(
-            state.redis_pool.clone(),
+            state.db.clone(),
             state.config.nip_fi.mode,
             state.config.nip_fi.accept_shadow_disconnects,
         );
@@ -1418,6 +1513,13 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
             nip_fi_disconnect_rx,
             nip_fi_subscription,
             sources,
+        ));
+    }
+
+    if state.config.nip_fi.mode.evaluates() {
+        tokio::spawn(buzz_relay::nip_fi_store::run_nip_fi_store_pruner(
+            state.db.clone(),
+            jwks_refresh_cancel.child_token(),
         ));
     }
 
@@ -1442,10 +1544,11 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
                 relay_metrics::record_db_pool_metrics(relay_metrics::DbPoolMetricsInput {
                     writer: db_stats,
                     reader: read_stats,
-                    audit: audit_metrics_pool
+                    audit: audit_metrics_log
                         .as_ref()
-                        .map(buzz_db::DbPoolStats::from_pool),
-                    search: buzz_db::DbPoolStats::from_pool(&search_metrics_pool),
+                        .map(buzz_db::AuditLog::pool_stats),
+                    search: search_metrics_store.pool_stats(),
+                    search_primary: search_metrics_store.primary_pool_stats(),
                 });
                 pool_state.db.refresh_pool_waiter_metrics();
 
@@ -1545,6 +1648,7 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     )
     .await?;
     state.push_cancel.cancel();
+    state.scheduled_release_cancel.cancel();
     state.db.cancel_push_enqueue();
     state.db.join_push_enqueue().await;
     if let Some((matcher, delivery)) = push_workers {
@@ -1553,6 +1657,22 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
                 tracing::warn!(%error, "push worker failed during shutdown");
             }
         }
+    }
+    if let Some(handle) = scheduled_release_worker {
+        match tokio::time::timeout(std::time::Duration::from_secs(10), handle).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "scheduled release worker failed during shutdown");
+            }
+            Err(_) => {
+                tracing::warn!("scheduled release worker timed out during shutdown");
+            }
+        }
+    }
+    // Nothing is being stored any more. Write the activity rows still held
+    // in memory, so a restart does not leave them to be rebuilt on read.
+    if !buzz_db::activity::flush_pending(ACTIVITY_FLUSH_TIMEOUT).await {
+        tracing::warn!("activity rows still unwritten at shutdown");
     }
     state.community_revalidator_cancel.cancel();
     concurrency_limits_cancel.cancel();
@@ -1646,6 +1766,30 @@ async fn run_jwks_refresh_supervisor<F, Fut>(
     }
 }
 
+fn log_discovery_repair_result(
+    lookback_hours: i64,
+    result: anyhow::Result<buzz_relay::handlers::side_effects::ReconcileSummary>,
+) {
+    match result {
+        Ok(summary) => info!(
+            count = summary.repaired,
+            failed = summary.failed,
+            lookback_hours,
+            status = if lookback_hours <= 0 {
+                "disabled"
+            } else {
+                "completed"
+            },
+            "missing channel discovery startup repair finished"
+        ),
+        Err(error) => warn!(
+            %error,
+            lookback_hours,
+            "missing channel discovery startup repair failed"
+        ),
+    }
+}
+
 #[cfg(test)]
 mod env_filter_tests {
     use super::log_filter;
@@ -1679,6 +1823,68 @@ mod env_filter_tests {
         tracing::subscriber::with_default(tracing_subscriber::registry().with(layer), emit);
         let bytes = captured.0.lock().unwrap().clone();
         String::from_utf8(bytes).unwrap()
+    }
+
+    #[test]
+    fn discovery_repair_lookback_has_no_upper_bound() {
+        assert_eq!(
+            buzz_relay::handlers::discovery_repair::lookback(24 * 400),
+            chrono::Duration::days(400)
+        );
+        assert_eq!(
+            buzz_relay::handlers::discovery_repair::lookback(i64::MAX),
+            chrono::Duration::MAX
+        );
+    }
+
+    #[test]
+    fn discovery_repair_logs_invalid_settings_and_every_result() {
+        for (raw, expected, warning) in [
+            (None, 72, false),
+            (Some("336"), 336, false),
+            (Some("0"), 0, false),
+            (Some("-1"), -1, false),
+            (Some("999999"), 999_999, false),
+            (Some("9223372036854775807"), i64::MAX, false),
+            (Some("336h"), 72, true),
+            (Some(""), 72, true),
+            (Some(" 72"), 72, true),
+            (Some("9223372036854775808"), 72, true),
+        ] {
+            let logs = logged(log_filter(None), || {
+                let value = raw.map(str::to_owned).ok_or(std::env::VarError::NotPresent);
+                assert_eq!(
+                    buzz_relay::handlers::discovery_repair::lookback_hours_from_env(value),
+                    expected
+                );
+            });
+            assert_eq!(
+                logs.contains("invalid discovery repair lookback"),
+                warning,
+                "{raw:?}: {logs}"
+            );
+        }
+        for hours in [0, -1, 72, 336] {
+            let logs = logged(log_filter(None), || {
+                super::log_discovery_repair_result(hours, Ok(Default::default()));
+            });
+            assert!(
+                logs.contains("count=0") && logs.contains("failed=0"),
+                "{logs}"
+            );
+            assert!(logs.contains(&format!("lookback_hours={hours}")), "{logs}");
+            assert!(
+                logs.contains(if hours <= 0 { "disabled" } else { "completed" }),
+                "{logs}"
+            );
+        }
+        let logs = logged(log_filter(None), || {
+            super::log_discovery_repair_result(336, Err(anyhow::anyhow!("synthetic failure")));
+        });
+        assert!(
+            logs.contains("synthetic failure") && logs.contains("lookback_hours=336"),
+            "{logs}"
+        );
     }
 
     fn info_from_relay_and_datastore() {
@@ -1721,6 +1927,31 @@ mod env_filter_tests {
             });
             assert!(
                 logs.contains("withheld") && !logs.contains("workflow-noise"),
+                "{logs}"
+            );
+        }
+    }
+
+    #[test]
+    fn buzz_search_logs_info_under_default_filters() {
+        let example =
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../.env.example"))
+                .unwrap();
+        let example = example
+            .lines()
+            .find_map(|line| line.strip_prefix("RUST_LOG="))
+            .unwrap()
+            .to_owned();
+        for filter in [log_filter(None), log_filter(Some(&example))] {
+            let logs = logged(filter, || {
+                tracing::info!(target: "buzz_search::backend", "shadow-info");
+                tracing::warn!(target: "buzz_search::indexer", "indexer-warn");
+                tracing::debug!(target: "buzz_search::indexer", "indexer-debug");
+            });
+            assert!(
+                logs.contains("shadow-info")
+                    && logs.contains("indexer-warn")
+                    && !logs.contains("indexer-debug"),
                 "{logs}"
             );
         }
@@ -2057,6 +2288,12 @@ async fn run_periodic_until_cancelled<Tick, TickFuture>(
 /// teardown reaches those stages.
 const GRACEFUL_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// How long shutdown waits for the activity rows still in memory to be
+/// written, once serving has stopped. A write is retried every 25 ms, eight
+/// times, so this covers every retry with room for a slow database. It runs
+/// after the drain above, inside the grace period's headroom.
+const ACTIVITY_FLUSH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
 async fn serve(
     router: axum::Router,
     health_router: axum::Router,
@@ -2359,7 +2596,7 @@ async fn run_usage_metrics_tick(
         let invite_retention_cutoff = chrono::Utc::now() - chrono::Duration::days(30);
         match state
             .db
-            .reap_expired_relay_invites(invite_retention_cutoff)
+            .reap_expired_relay_invites(Scope::Fleet, invite_retention_cutoff)
             .await
         {
             Ok(deleted) if deleted > 0 => {
@@ -2370,7 +2607,11 @@ async fn run_usage_metrics_tick(
                 warn!(error = %error, "failed to reap expired relay invites");
             }
         }
-        match state.db.reap_expired_pin_command_records().await {
+        match state
+            .db
+            .reap_expired_pin_command_records(Scope::Fleet)
+            .await
+        {
             Ok(removed) if removed > 0 => {
                 info!(removed, "reaped expired pin command records");
             }
@@ -2403,37 +2644,19 @@ mod tests {
     use std::time::Duration;
 
     use tokio_util::sync::CancellationToken;
-    use uuid::Uuid;
 
     use super::{
-        buzz_auto_migrate_enabled, connect_audit_pool, connect_search_pool,
-        counted_partition_audit, idle_timeout_secs, jwks_next_retry_after_failed_refresh,
-        nip_fi_jwks_refresh_loop, refresh_legacy_active_gauge_recency, relay_keypair_from_config,
+        buzz_auto_migrate_enabled, counted_partition_audit, idle_timeout_secs,
+        jwks_next_retry_after_failed_refresh, nip_fi_jwks_refresh_loop,
+        refresh_legacy_active_gauge_recency, relay_keypair_from_config,
         run_jwks_refresh_supervisor, run_periodic_until_cancelled, startup_partition_audit,
         PartitionAuditSchedule,
     };
-    use buzz_db::DbConfig;
     use metrics::GaugeFn;
     use metrics_util::{
         debugging::DebugValue,
         registry::{GenerationalAtomicStorage, Registry},
     };
-
-    #[tokio::test]
-    async fn search_pool_is_lazy_prefers_the_reader_and_bounds_acquire() {
-        // Unroutable per RFC 5737 TEST-NET-1: construction must not dial it.
-        let config = DbConfig {
-            read_database_url: Some("postgres://u:p@192.0.2.1:5432/none".to_owned()), // sadscan:disable np.postgres.1
-            ..DbConfig::default()
-        };
-        let pool = connect_search_pool(&config).expect("lazy construction must not dial");
-        assert_eq!(pool.connect_options().get_host(), "192.0.2.1");
-        assert_eq!(
-            pool.options().get_acquire_timeout(),
-            Duration::from_secs(config.acquire_timeout_secs),
-            "a dead reader must fail a search within the writer's acquire bound"
-        );
-    }
 
     #[tokio::test(start_paused = true)]
     async fn periodic_loop_exits_immediately_on_cancellation() {
@@ -2458,81 +2681,6 @@ mod tests {
             .expect("loop must not wait for the next interval")
             .expect("loop task");
         assert!(tick_count.load(std::sync::atomic::Ordering::Relaxed) <= 1);
-    }
-
-    async fn audit_writer_pool_installs_timeouts_and_bounds_advisory_lock_waits() {
-        let database_url = std::env::var("DATABASE_URL").expect("DATABASE_URL");
-        let pool = connect_audit_pool(&DbConfig {
-            database_url,
-            max_connections: 2,
-            min_connections: 0,
-            lock_timeout_ms: 500,
-            idle_txn_timeout_ms: 60_000,
-            statement_timeout_ms: 0,
-            ..DbConfig::default()
-        })
-        .await
-        .expect("connect audit writer pool");
-
-        let (lock, idle, statement): (String, String, String) = sqlx::query_as(
-            "SELECT current_setting('lock_timeout'), \
-                    current_setting('idle_in_transaction_session_timeout'), \
-                    current_setting('statement_timeout')",
-        )
-        .fetch_one(&pool)
-        .await
-        .expect("read effective audit writer GUCs");
-        assert_eq!(lock, "500ms");
-        assert_eq!(idle, "1min");
-        assert_eq!(
-            statement, "5min",
-            "a disabled statement timeout installs the maximum"
-        );
-        let push: String = sqlx::query_scalar("SELECT current_setting('buzz.push_enabled')")
-            .fetch_one(&pool)
-            .await
-            .expect("audit pool push setting");
-        assert_eq!(push, "off");
-
-        let lock_key = i64::from_be_bytes(
-            Uuid::new_v4().as_bytes()[..8]
-                .try_into()
-                .expect("eight UUID bytes"),
-        );
-        let mut holder = pool.acquire().await.expect("audit lock holder");
-        sqlx::query("SELECT pg_advisory_lock($1)")
-            .bind(lock_key)
-            .execute(&mut *holder)
-            .await
-            .expect("hold audit advisory lock");
-
-        let started = std::time::Instant::now();
-        let mut waiter = pool.acquire().await.expect("audit lock waiter");
-        let error = sqlx::query("SELECT pg_advisory_lock($1)")
-            .bind(lock_key)
-            .execute(&mut *waiter)
-            .await
-            .expect_err("audit advisory-lock waiter must time out");
-        let code = match &error {
-            sqlx::Error::Database(db_error) => db_error.code().map(|code| code.to_string()),
-            other => panic!("expected database error, got {other:?}"),
-        };
-        assert_eq!(code.as_deref(), Some("55P03"));
-        assert!(started.elapsed() < Duration::from_secs(5));
-
-        sqlx::query("SELECT pg_advisory_unlock($1)")
-            .bind(lock_key)
-            .execute(&mut *holder)
-            .await
-            .expect("release audit advisory lock");
-    }
-
-    mod postgres_tests {
-        #[tokio::test]
-        #[ignore = "requires Postgres"]
-        async fn audit_writer_pool_installs_timeouts_and_bounds_advisory_lock_waits() {
-            super::audit_writer_pool_installs_timeouts_and_bounds_advisory_lock_waits().await;
-        }
     }
 
     #[tokio::test(start_paused = true)]

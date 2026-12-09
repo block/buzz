@@ -19,6 +19,9 @@
 //! - `BUZZ_TEST_CONSISTENCY_SEQUENCE_BACK=1`: the version sequence is set
 //!   back now and then, as promoting a lagging replica would.
 
+// Test code may use the production bans in clippy.toml.
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
+
 #[allow(unused_macros, unused_imports)]
 mod search_suite;
 
@@ -32,7 +35,7 @@ use buzz_db::channel::{ChannelType, ChannelVisibility};
 use buzz_db::event::ThreadMetadataParams;
 use buzz_db::user_deletion::content_batches::ContentBatchOptions;
 use buzz_db::user_deletion::ExecutionMode;
-use buzz_db::{search_outbox, Db, DbConfig, DeletionTarget};
+use buzz_db::{search_outbox, Db, DbConfig, DeletionTarget, Scope};
 use buzz_search::indexer::Indexer;
 use buzz_search::opensearch::{OpenSearchConfig, SearchIndex};
 use nostr::{Event, EventBuilder, Keys, Kind, Tag, Timestamp};
@@ -631,7 +634,7 @@ async fn write_message(
     let community_id = world.communities[community];
     match &parent {
         None => {
-            db.insert_event(community_id, &event, Some(channel))
+            db.insert_event(Scope::Channel(community_id, channel), &event)
                 .await
                 .expect("insert message");
         }
@@ -647,9 +650,8 @@ async fn write_message(
             let root = root.expect("root");
             let stored = db
                 .insert_event_with_thread_metadata(
-                    community_id,
+                    Scope::Channel(community_id, channel),
                     &event,
-                    Some(channel),
                     Some(ThreadMetadataParams {
                         event_id: event.id.as_bytes(),
                         event_created_at: signed_at(&event),
@@ -712,9 +714,8 @@ async fn delete_event(
         world.tick(),
     );
     db.insert_deletion_event(
-        world.communities[community],
+        Scope::Channel(world.communities[community], channel),
         &deletion,
-        Some(channel),
         None,
         &[DeletionTarget {
             event_id: target.id.as_bytes(),
@@ -795,9 +796,12 @@ async fn writer(db: Db, world: Arc<World>, author: usize, seed: u64, ops: usize)
                 ],
                 world.tick(),
             );
-            db.insert_event(world.communities[community], &edit, Some(message.channel))
-                .await
-                .expect("insert edit");
+            db.insert_event(
+                Scope::Channel(world.communities[community], message.channel),
+                &edit,
+            )
+            .await
+            .expect("insert edit");
             world.messages.lock().expect("model")[target]
                 .edits
                 .push(Edit {
@@ -886,9 +890,7 @@ async fn connect() -> Db {
     })
     .await
     .expect("connect database layer");
-    search_outbox::enable(db.pool())
-        .await
-        .expect("enable outbox");
+    db.enable_search_outbox().await.expect("enable outbox");
     db
 }
 
@@ -898,6 +900,11 @@ async fn reset(db: &Db) {
         .execute(db.pool())
         .await
         .expect("clear outbox");
+    // Each run indexes into an index of its own, which the indexer adopts.
+    sqlx::query("DELETE FROM search_index_generations")
+        .execute(db.pool())
+        .await
+        .expect("forget earlier indexes");
     sqlx::query(
         "INSERT INTO search_backfill (community_id, enqueued, completed_at) \
          SELECT id, 0, now() FROM communities \
@@ -923,20 +930,20 @@ async fn setup_world(db: &Db, rng: &mut StdRng, seed: u64) -> World {
         let mut community_authors = Vec::new();
         for _ in 0..author_count {
             let keys = Keys::generate();
-            db.ensure_user(community, keys.public_key().as_bytes())
+            db.ensure_user(Scope::Home(community), keys.public_key().as_bytes())
                 .await
                 .expect("ensure user");
             community_authors.push(keys);
         }
-        // One author is an agent, so author_is_agent is checked both ways.
+        // One author is an agent, so the author's owner is checked both ways.
         // Its owner never writes: deleting the owner's account deletes the
         // agent's messages too, concurrently with the agent's own writer.
         let owner = Keys::generate();
-        db.ensure_user(community, owner.public_key().as_bytes())
+        db.ensure_user(Scope::Home(community), owner.public_key().as_bytes())
             .await
             .expect("ensure owner");
         db.set_agent_owner(
-            community,
+            Scope::Home(community),
             community_authors[0].public_key().as_bytes(),
             owner.public_key().as_bytes(),
         )
@@ -946,7 +953,7 @@ async fn setup_world(db: &Db, rng: &mut StdRng, seed: u64) -> World {
         for _ in 0..rng.random_range(1..3usize) {
             community_channels.push(
                 db.create_channel(
-                    community,
+                    Scope::Home(community),
                     &format!("ch-{}", Uuid::new_v4().simple()),
                     ChannelType::Stream,
                     ChannelVisibility::Open,
@@ -1002,9 +1009,8 @@ async fn stored_history(db: &Db, world: &World, rng: &mut StdRng) {
                 world.tick(),
             );
             db.insert_event(
-                world.communities[message.community],
+                Scope::Channel(world.communities[message.community], message.channel),
                 &edit,
-                Some(message.channel),
             )
             .await
             .expect("insert edit");
@@ -1131,14 +1137,14 @@ struct Expected {
     author: String,
     channel: Option<String>,
     channel_type: Option<String>,
-    author_is_agent: bool,
+    author_owner: Option<String>,
     thread_root: Option<String>,
     mentions: Vec<String>,
     created_at: i64,
     content: String,
 }
 
-/// id, kind, pubkey, channel, created_at, channel type, agent, thread root,
+/// id, kind, pubkey, channel, created_at, channel type, agent owner, thread root,
 /// mentions, content.
 type ExpectedRow = (
     Vec<u8>,
@@ -1147,7 +1153,7 @@ type ExpectedRow = (
     Option<Uuid>,
     i64,
     Option<String>,
-    bool,
+    Option<Vec<u8>>,
     Option<Vec<u8>>,
     Vec<String>,
     String,
@@ -1160,7 +1166,7 @@ type LatestEdit = (i64, Vec<u8>, String);
 async fn expected_from_postgres(db: &Db, community: CommunityId) -> BTreeMap<String, Expected> {
     let rows: Vec<ExpectedRow> = sqlx::query_as(
         "SELECT e.id, e.kind, e.pubkey, e.channel_id, extract(epoch FROM e.created_at)::bigint, \
-                    c.channel_type::text, (u.agent_owner_pubkey IS NOT NULL), t.root_event_id, \
+                    c.channel_type::text, u.agent_owner_pubkey, t.root_event_id, \
                     ARRAY(SELECT m.pubkey_hex::text FROM event_mentions m \
                           WHERE m.community_id = e.community_id AND m.event_id = e.id \
                           ORDER BY 1), \
@@ -1228,7 +1234,7 @@ async fn expected_from_postgres(db: &Db, community: CommunityId) -> BTreeMap<Str
                         author: hex::encode(pubkey),
                         channel: channel.map(|channel| channel.to_string()),
                         channel_type,
-                        author_is_agent: agent,
+                        author_owner: agent.map(hex::encode),
                         thread_root: root.map(hex::encode),
                         mentions,
                         created_at,
@@ -1356,7 +1362,8 @@ async fn verify(db: &Db, world: &World, prefix: &str) -> Vec<String> {
                 "author": row.author,
                 "channel": row.channel,
                 "channel_type": row.channel_type,
-                "author_is_agent": row.author_is_agent,
+                "author_is_agent": row.author_owner.is_some(),
+                "author_owner": row.author_owner,
                 "thread_root": row.thread_root,
                 "mentions": row.mentions,
                 "created_at": row.created_at,
@@ -1462,9 +1469,13 @@ async fn run(db: &Db, seed: u64, ops: usize) -> Result<RunReport, Vec<String>> {
     proxy.set_faults(None);
     let mut last_error = None;
     let drained = tokio::time::timeout(Duration::from_secs(120), async {
+        let parked_retrier = first.clone().with_parked_retry_interval(Duration::ZERO);
         loop {
             let queued = first.backfill().await.expect("final backfill");
             if let Err(error) = first.drain().await {
+                last_error = Some(error.to_string());
+            }
+            if let Err(error) = parked_retrier.retry_parked().await {
                 last_error = Some(error.to_string());
             }
             let incomplete: i64 = sqlx::query_scalar(
@@ -1477,6 +1488,10 @@ async fn run(db: &Db, seed: u64, ops: usize) -> Result<RunReport, Vec<String>> {
             if queued == 0
                 && incomplete == 0
                 && search_outbox::depth(db.pool()).await.expect("depth") == 0
+                && search_outbox::parked_depth(db.pool())
+                    .await
+                    .expect("parked depth")
+                    == 0
                 && proxy.state.pending.load(Ordering::SeqCst) == 0
             {
                 break;

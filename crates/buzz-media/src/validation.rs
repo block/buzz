@@ -300,7 +300,7 @@ pub(crate) fn check_image_pixels(bytes: &[u8]) -> Result<(), MediaError> {
 /// - Container is MP4 (ftyp brand is not QuickTime `qt  `)
 /// - Exactly one video track using `avc1` (H.264 only — rejects HEVC, VP9, AV1)
 /// - At most one audio track, using `mp4a` (AAC)
-/// - Duration ≤ 600 seconds (from mvhd timescale, not edit lists)
+/// - Duration ≤ `config.max_video_duration_secs` (from mvhd timescale, not edit lists)
 /// - Resolution: short edge ≤ 2160 and long edge ≤ 3840 (portrait or landscape)
 /// - moov atom precedes mdat (fast-start / web-optimised)
 ///
@@ -361,7 +361,8 @@ pub fn validate_video_file(path: &Path, config: &MediaConfig) -> Result<VideoMet
                 }
 
                 // Duration from mvhd timescale (track duration / timescale).
-                // Reject zero/negative (malformed) and >600s (too long).
+                // Reject zero/negative (malformed) and longer than the
+                // configured maximum (`max_video_duration_secs`).
                 // Must match imeta validation which requires duration > 0.0.
                 // Guard: timescale=0 causes division-by-zero in the mp4 crate's
                 // duration() method. Fail fast before it panics.
@@ -373,8 +374,9 @@ pub fn validate_video_file(path: &Path, config: &MediaConfig) -> Result<VideoMet
                 if duration_secs <= 0.0 {
                     return Err(MediaError::InvalidVideo);
                 }
-                if duration_secs > 600.0 {
-                    return Err(MediaError::DurationTooLong);
+                let max_secs = config.max_video_duration_secs;
+                if duration_secs > f64::from(max_secs) {
+                    return Err(MediaError::DurationTooLong { max_secs });
                 }
 
                 // Resolution check. Apply the 2160×3840 envelope independent
@@ -1035,6 +1037,7 @@ mod tests {
             max_image_bytes: 50 * 1024 * 1024,
             max_gif_bytes: 10 * 1024 * 1024,
             max_video_bytes: 524_288_000,
+            max_video_duration_secs: 1800,
             max_file_bytes: 104_857_600,
             public_base_url: String::new(),
             upload_records_enabled: false,
@@ -1745,9 +1748,9 @@ mod tests {
         build_mp4_bytes(true, b"hev1", 1_000, 320, 240, false)
     }
 
-    /// Build an MP4 with duration > 600s.
-    fn build_mp4_too_long() -> Vec<u8> {
-        build_mp4_bytes(true, b"avc1", 601_000, 320, 240, false)
+    /// Build an avc1 MP4 with the given duration in milliseconds.
+    fn build_mp4_with_duration_ms(duration_ms: u32) -> Vec<u8> {
+        build_mp4_bytes(true, b"avc1", duration_ms, 320, 240, false)
     }
 
     /// Build an MP4 with resolution > 3840x2160.
@@ -2605,16 +2608,41 @@ mod tests {
         );
     }
 
+    fn validate_duration_ms(duration_ms: u32, max_secs: u32) -> Result<VideoMeta, MediaError> {
+        let mut config = test_config();
+        config.max_video_duration_secs = max_secs;
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(tmp.path(), build_mp4_with_duration_ms(duration_ms)).unwrap();
+        validate_video_file(tmp.path(), &config)
+    }
+
     #[test]
     fn test_validate_video_too_long_rejected() {
-        let config = test_config();
-        let mp4_bytes = build_mp4_too_long();
-        let tmp = tempfile::NamedTempFile::new().unwrap();
-        std::fs::write(tmp.path(), &mp4_bytes).unwrap();
-        let result = validate_video_file(tmp.path(), &config);
+        let result = validate_duration_ms(1_801_000, 1800);
         assert!(
-            matches!(result, Err(MediaError::DurationTooLong)),
+            matches!(result, Err(MediaError::DurationTooLong { max_secs: 1800 })),
             "expected DurationTooLong, got {result:?}"
+        );
+    }
+
+    #[test]
+    fn test_validate_video_duration_limit_is_configurable() {
+        // Exactly at the limit is accepted; one second over is rejected.
+        assert!(validate_duration_ms(600_000, 600).is_ok());
+        assert!(matches!(
+            validate_duration_ms(601_000, 600),
+            Err(MediaError::DurationTooLong { max_secs: 600 })
+        ));
+        // The same 601s video passes when the operator raises the limit.
+        assert!(validate_duration_ms(601_000, 1800).is_ok());
+    }
+
+    #[test]
+    fn test_duration_too_long_message_names_configured_limit() {
+        let error = validate_duration_ms(61_000, 60).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "video too long: duration exceeds 60 seconds"
         );
     }
 

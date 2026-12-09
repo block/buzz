@@ -2,6 +2,7 @@ use super::scrub_postgres_tests::{options, setup, PauseAfterPlan};
 use super::workflow_postgres_tests::definition;
 use super::*;
 use crate::user_deletion::ExecutionMode;
+use crate::Scope;
 
 #[tokio::test]
 #[ignore = "requires Postgres"]
@@ -11,7 +12,7 @@ async fn unused_definition_and_claims_commit_atomically_or_refuse_small_batch() 
     definition(&db, c, workflow, &alice).await;
     let instant = Utc::now();
     assert!(db
-        .claim_scheduled_workflow_fire(c, workflow, instant)
+        .claim_scheduled_workflow_fire(Scope::Community(c), workflow, instant)
         .await
         .unwrap()
         .is_some());
@@ -24,7 +25,7 @@ async fn unused_definition_and_claims_commit_atomically_or_refuse_small_batch() 
             .unwrap_err();
         assert!(error.to_string().contains("exceed --batch-size"), "{error}");
         assert!(
-            db.claim_scheduled_workflow_fire(c, workflow, instant)
+            db.claim_scheduled_workflow_fire(Scope::Community(c), workflow, instant)
                 .await
                 .unwrap()
                 .is_none(),
@@ -63,7 +64,7 @@ async fn unused_definition_and_claims_commit_atomically_or_refuse_small_batch() 
         assert_eq!(count, 0);
     }
     assert!(db
-        .claim_scheduled_workflow_fire(c, workflow, instant)
+        .claim_scheduled_workflow_fire(Scope::Community(c), workflow, instant)
         .await
         .unwrap()
         .is_none());
@@ -84,7 +85,7 @@ async fn late_schedule_claim_rolls_back_the_entire_unused_workflow_group() {
     let workflow = Uuid::new_v4();
     definition(&db, c, workflow, &alice).await;
     let instant = Utc::now();
-    db.claim_scheduled_workflow_fire(c, workflow, instant)
+    db.claim_scheduled_workflow_fire(Scope::Community(c), workflow, instant)
         .await
         .unwrap();
     let (planned_tx, planned_rx) = tokio::sync::oneshot::channel();
@@ -105,7 +106,7 @@ async fn late_schedule_claim_rolls_back_the_entire_unused_workflow_group() {
     });
     planned_rx.await.unwrap();
     let later = instant + chrono::Duration::seconds(1);
-    db.claim_scheduled_workflow_fire(c, workflow, later)
+    db.claim_scheduled_workflow_fire(Scope::Community(c), workflow, later)
         .await
         .unwrap();
     resume_tx.send(()).unwrap();
@@ -117,7 +118,7 @@ async fn late_schedule_claim_rolls_back_the_entire_unused_workflow_group() {
     // The planned claim deletion must roll back along with the parent.
     for scheduled in [instant, later] {
         assert!(db
-            .claim_scheduled_workflow_fire(c, workflow, scheduled)
+            .claim_scheduled_workflow_fire(Scope::Community(c), workflow, scheduled)
             .await
             .unwrap()
             .is_none());

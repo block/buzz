@@ -1,7 +1,7 @@
 use super::media::MediaAccess;
 use crate::{
     channel::{ChannelType, ChannelVisibility},
-    Db,
+    Db, Scope,
 };
 use buzz_core::CommunityId;
 use nostr::{Event, EventBuilder, Keys, Kind, Tag, Timestamp};
@@ -14,7 +14,7 @@ async fn allowed(
     keys: &Keys,
 ) -> MediaAccess {
     db.media_access(
-        community,
+        Scope::Community(community),
         hash,
         "bin",
         base,
@@ -61,16 +61,20 @@ async fn edits_deletion_legacy_profiles_and_publication_boundaries() {
         .unwrap();
     let db = Db::from_pool(pool);
     let host = format!("media-db-{}.example", uuid::Uuid::new_v4());
-    let community = db.ensure_configured_community(&host).await.unwrap().id;
+    let community = db
+        .ensure_configured_community(Scope::Fleet, &host)
+        .await
+        .unwrap()
+        .id;
     let base = format!("https://{host}/media");
     let owner = Keys::generate();
     let outsider = Keys::generate();
-    db.ensure_user(community, owner.public_key().as_bytes())
+    db.ensure_user(Scope::Home(community), owner.public_key().as_bytes())
         .await
         .unwrap();
     let channel = db
         .create_channel(
-            community,
+            Scope::Home(community),
             "media",
             ChannelType::Stream,
             ChannelVisibility::Private,
@@ -83,7 +87,7 @@ async fn edits_deletion_legacy_profiles_and_publication_boundaries() {
         .id;
     let a = "a".repeat(64);
     let b = "b".repeat(64);
-    db.record_media_upload(community, &a, owner.public_key().as_bytes())
+    db.record_media_upload(Scope::Home(community), &a, owner.public_key().as_bytes())
         .await
         .unwrap();
     assert_eq!(
@@ -96,10 +100,10 @@ async fn edits_deletion_legacy_profiles_and_publication_boundaries() {
     );
     let now = Timestamp::now().as_secs();
     let original = attachment(&owner, &a, channel, 9, None, now);
-    db.record_media_publications(community, vec![a.clone(), b.clone()])
+    db.record_media_publications(Scope::Home(community), vec![a.clone(), b.clone()])
         .await
         .unwrap();
-    db.insert_event(community, &original, Some(channel))
+    db.insert_event(Scope::Channel(community, channel), &original)
         .await
         .unwrap();
     assert_eq!(
@@ -111,7 +115,7 @@ async fn edits_deletion_legacy_profiles_and_publication_boundaries() {
         MediaAccess::Restricted
     );
     let decoy = attachment(&owner, "", channel, 9, None, now + 1);
-    db.insert_event(community, &decoy, Some(channel))
+    db.insert_event(Scope::Channel(community, channel), &decoy)
         .await
         .unwrap();
     let edit = attachment(&owner, &b, channel, 40003, Some(&original), now + 1);
@@ -121,7 +125,7 @@ async fn edits_deletion_legacy_profiles_and_publication_boundaries() {
         .custom_created_at(Timestamp::from(now + 1))
         .sign_with_keys(&owner)
         .unwrap();
-    db.insert_event(community, &edit, Some(channel))
+    db.insert_event(Scope::Channel(community, channel), &edit)
         .await
         .unwrap();
     assert_eq!(
@@ -151,7 +155,7 @@ async fn edits_deletion_legacy_profiles_and_publication_boundaries() {
         .await
         .unwrap();
     let edit2 = attachment(&owner, "", channel, 40003, Some(&original), now + 2);
-    db.insert_event(community, &edit2, Some(channel))
+    db.insert_event(Scope::Channel(community, channel), &edit2)
         .await
         .unwrap();
     assert_eq!(
@@ -180,7 +184,9 @@ async fn edits_deletion_legacy_profiles_and_publication_boundaries() {
     )
     .sign_with_keys(&owner)
     .unwrap();
-    db.insert_event(community, &profile, None).await.unwrap();
+    db.insert_event(Scope::Home(community), &profile)
+        .await
+        .unwrap();
     assert_eq!(
         allowed(&db, community, &a, &base, &outsider).await,
         MediaAccess::Allowed
@@ -221,7 +227,9 @@ async fn edits_deletion_legacy_profiles_and_publication_boundaries() {
         let current = EventBuilder::new(Kind::Metadata, content.to_string())
             .sign_with_keys(&owner)
             .unwrap();
-        db.insert_event(community, &current, None).await.unwrap();
+        db.insert_event(Scope::Home(community), &current)
+            .await
+            .unwrap();
         assert_eq!(
             allowed(&db, community, &a, &base, &outsider).await,
             expected
@@ -239,7 +247,10 @@ async fn edits_deletion_legacy_profiles_and_publication_boundaries() {
     }
     // A tenant never borrows another tenant's proof or publication.
     let other = db
-        .ensure_configured_community(&format!("other-{}.example", uuid::Uuid::new_v4()))
+        .ensure_configured_community(
+            Scope::Fleet,
+            &format!("other-{}.example", uuid::Uuid::new_v4()),
+        )
         .await
         .unwrap()
         .id;
@@ -257,16 +268,20 @@ async fn popular_media_prefers_live_readable_references_and_bounds_work() {
         .unwrap();
     let db = Db::from_pool(pool);
     let host = format!("popular-media-{}.example", uuid::Uuid::new_v4());
-    let community = db.ensure_configured_community(&host).await.unwrap().id;
+    let community = db
+        .ensure_configured_community(Scope::Fleet, &host)
+        .await
+        .unwrap()
+        .id;
     let base = format!("https://{host}/media");
     let owner = Keys::generate();
     let reader = Keys::generate();
-    db.ensure_user(community, owner.public_key().as_bytes())
+    db.ensure_user(Scope::Home(community), owner.public_key().as_bytes())
         .await
         .unwrap();
     let channel = db
         .create_channel(
-            community,
+            Scope::Home(community),
             "popular",
             ChannelType::Stream,
             ChannelVisibility::Private,
@@ -291,7 +306,9 @@ async fn popular_media_prefers_live_readable_references_and_bounds_work() {
         ])
         .sign_with_keys(&owner)
         .unwrap();
-    db.insert_event(community, &live, None).await.unwrap();
+    db.insert_event(Scope::Home(community), &live)
+        .await
+        .unwrap();
     assert_eq!(
         allowed(&db, community, &hash, &base, &reader).await,
         MediaAccess::Allowed
@@ -309,7 +326,9 @@ async fn popular_media_prefers_live_readable_references_and_bounds_work() {
         None,
         Timestamp::now().as_secs(),
     );
-    db.insert_event(community, &public, None).await.unwrap();
+    db.insert_event(Scope::Home(community), &public)
+        .await
+        .unwrap();
     assert_eq!(
         allowed(&db, community, &shared_hash, &base, &reader).await,
         MediaAccess::Allowed
@@ -318,7 +337,7 @@ async fn popular_media_prefers_live_readable_references_and_bounds_work() {
     // older partition before the real image-position reference.
     let open = db
         .create_channel(
-            community,
+            Scope::Home(community),
             "preview-decoys",
             ChannelType::Stream,
             ChannelVisibility::Open,
@@ -355,12 +374,12 @@ async fn popular_media_prefers_live_readable_references_and_bounds_work() {
         ])
         .sign_with_keys(&owner)
         .unwrap();
-    db.insert_event(community, &snapshot, Some(channel))
+    db.insert_event(Scope::Channel(community, channel), &snapshot)
         .await
         .unwrap();
     assert_eq!(
         db.media_access(
-            community,
+            Scope::Community(community),
             &snapshot_hash,
             "png",
             &base,
@@ -401,7 +420,7 @@ async fn popular_media_prefers_live_readable_references_and_bounds_work() {
         .bind(community.as_uuid()).bind(serde_json::Value::Array(profiles)).execute(db.pool()).await.unwrap();
     let private_denial = db
         .media_access(
-            community,
+            Scope::Community(community),
             &snapshot_hash,
             "png",
             &base,
@@ -412,7 +431,7 @@ async fn popular_media_prefers_live_readable_references_and_bounds_work() {
         .await;
     let absent = db
         .media_access(
-            community,
+            Scope::Community(community),
             &"1".repeat(64),
             "bin",
             &base,
@@ -439,8 +458,10 @@ async fn popular_media_prefers_live_readable_references_and_bounds_work() {
         )
         .sign_with_keys(&Keys::generate())
         .unwrap();
-        db.insert_event(community, &profile, None).await.unwrap();
-        db.record_media_publications(community, vec![canonical_hash.clone()])
+        db.insert_event(Scope::Home(community), &profile)
+            .await
+            .unwrap();
+        db.record_media_publications(Scope::Home(community), vec![canonical_hash.clone()])
             .await
             .unwrap();
         assert_eq!(
@@ -465,10 +486,12 @@ async fn popular_media_prefers_live_readable_references_and_bounds_work() {
         .unwrap()])
         .sign_with_keys(&owner)
         .unwrap();
-    db.insert_event(community, &huge, None).await.unwrap();
+    db.insert_event(Scope::Home(community), &huge)
+        .await
+        .unwrap();
     let error = db
         .media_access(
-            community,
+            Scope::Community(community),
             &huge_hash,
             "bin",
             &base,
@@ -488,7 +511,7 @@ async fn popular_media_prefers_live_readable_references_and_bounds_work() {
         .unwrap();
     let error = db
         .media_access(
-            community,
+            Scope::Community(community),
             &hash,
             "bin",
             &base,
@@ -505,7 +528,7 @@ async fn popular_media_prefers_live_readable_references_and_bounds_work() {
     // Poll until the request is queued, then release capacity without a delay.
     let reader_pubkey = reader.public_key();
     let waiting = db.media_access(
-        community,
+        Scope::Community(community),
         &hash,
         "bin",
         &base,
@@ -660,7 +683,7 @@ async fn media_reference_full_query_plans() {
     let production_started = std::time::Instant::now();
     let access = db
         .media_access(
-            community,
+            Scope::Community(community),
             &url_hash,
             "bin",
             "https://plan.example/media",

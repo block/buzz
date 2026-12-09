@@ -2,6 +2,7 @@
 
 use crate::error::Result;
 use crate::Db;
+use crate::Scope;
 use buzz_core::CommunityId;
 use buzz_datastore_tracing::datastore_span;
 use sqlx::PgPool;
@@ -144,6 +145,7 @@ pub async fn update_user_profile(
     about: Option<&str>,
     nip05_handle: Option<&str>,
 ) -> Result<()> {
+    // scope-lint: manual: UPDATE users WHERE community_id = $n; SET list is columns only
     let mut set_parts: Vec<String> = Vec::new();
     let mut param_idx = 1u32;
 
@@ -429,6 +431,8 @@ async fn set_agent_owner_with_operation(
         owner_pubkey,
     )
     .await?;
+    crate::search_outbox::enqueue_author_in_transaction(tx.conn(), community_id, agent_pubkey)
+        .await?;
     tx.commit().await?;
     Ok(true)
 }
@@ -531,6 +535,43 @@ pub async fn owned_agents_among(
     .await?)
 }
 
+/// Check whether `actor_pubkey` may remove `target_pubkey` from `channel_id`
+/// because the channel is a DM, the target is an agent, and the actor is a
+/// person: anyone in a DM may remove an agent from it. Channel type and
+/// agent ownership never change once set, so the answer needs no lock.
+pub async fn may_remove_agent_from_dm(
+    pool: &PgPool,
+    community_id: CommunityId,
+    channel_id: uuid::Uuid,
+    target_pubkey: &[u8],
+    actor_pubkey: &[u8],
+) -> Result<bool> {
+    let mut connection = crate::observability::acquire_writer(
+        pool,
+        crate::observability::WriterOperation::Authorization,
+    )
+    .await?;
+    Ok(sqlx::query_scalar::<_, bool>(
+        r#"SELECT EXISTS (
+            SELECT 1 FROM channels c
+            JOIN users t ON t.community_id = c.community_id AND t.pubkey = $3
+            WHERE c.community_id = $1 AND c.id = $2 AND c.channel_type = 'dm'
+              AND t.agent_owner_pubkey IS NOT NULL
+              AND NOT EXISTS (
+                  SELECT 1 FROM users a
+                  WHERE a.community_id = $1 AND a.pubkey = $4
+                    AND a.agent_owner_pubkey IS NOT NULL
+              )
+        )"#,
+    )
+    .bind(community_id.as_uuid())
+    .bind(channel_id)
+    .bind(target_pubkey)
+    .bind(actor_pubkey)
+    .fetch_one(&mut *connection)
+    .await?)
+}
+
 /// Check whether `actor_pubkey` is the `agent_owner_pubkey` of `target_pubkey`.
 /// Queries `agent_owner_pubkey` directly rather than going through
 /// `get_agent_channel_policy`, which would fetch unrelated fields.
@@ -599,19 +640,21 @@ impl Db {
     /// Returns `true` if a new row was inserted (first time), `false` if it
     /// already existed. Callers use the `true` return to increment
     /// `buzz_users_created_total`.
+    ///
+    /// Scope: [`Scope::Home`].
     #[datastore_span(name = "ensure_user", system = "postgresql")]
-    pub async fn ensure_user(&self, community_id: CommunityId, pubkey: &[u8]) -> Result<bool> {
+    pub async fn ensure_user(&self, scope: Scope, pubkey: &[u8]) -> Result<bool> {
+        let community_id = scope.home_key()?;
         crate::user::ensure_user(&self.pool, community_id, pubkey).await
     }
 
     /// Ensure a principal while materializing an authenticated NIP-OA
     /// authorization relationship.
+    ///
+    /// Scope: [`Scope::Home`].
     #[datastore_span(name = "ensure_user_for_authorization", system = "postgresql")]
-    pub async fn ensure_user_for_authorization(
-        &self,
-        community_id: CommunityId,
-        pubkey: &[u8],
-    ) -> Result<bool> {
+    pub async fn ensure_user_for_authorization(&self, scope: Scope, pubkey: &[u8]) -> Result<bool> {
+        let community_id = scope.home_key()?;
         ensure_user_with_operation(
             &self.pool,
             community_id,
@@ -622,26 +665,28 @@ impl Db {
     }
 
     /// Get a single user record by pubkey.
+    ///
+    /// Scope: [`Scope::Home`].
     #[datastore_span(name = "get_user", system = "postgresql")]
-    pub async fn get_user(
-        &self,
-        community_id: CommunityId,
-        pubkey: &[u8],
-    ) -> Result<Option<UserProfile>> {
+    pub async fn get_user(&self, scope: Scope, pubkey: &[u8]) -> Result<Option<UserProfile>> {
+        let community_id = scope.home_key()?;
         crate::user::get_user(&self.pool, community_id, pubkey).await
     }
 
     /// Update a user's profile fields.
+    ///
+    /// Scope: [`Scope::Home`].
     #[datastore_span(name = "update_user_profile", system = "postgresql")]
     pub async fn update_user_profile(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         pubkey: &[u8],
         display_name: Option<&str>,
         avatar_url: Option<&str>,
         about: Option<&str>,
         nip05_handle: Option<&str>,
     ) -> Result<()> {
+        let community_id = scope.home_key()?;
         crate::user::update_user_profile(
             &self.pool,
             community_id,
@@ -655,48 +700,64 @@ impl Db {
     }
 
     /// Look up a user by NIP-05 handle.
+    ///
+    /// Scope: [`Scope::Home`].
     #[datastore_span(name = "get_user_by_nip05", system = "postgresql")]
     pub async fn get_user_by_nip05(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         local_part: &str,
         domain: &str,
     ) -> Result<Option<UserProfile>> {
+        let community_id = scope.home_key()?;
         crate::user::get_user_by_nip05(&self.pool, community_id, local_part, domain).await
     }
 
     /// Search users by display name, NIP-05 handle, or pubkey prefix.
+    ///
+    /// Scope: [`Scope::Home`].
     #[datastore_span(name = "search_users", system = "postgresql")]
     pub async fn search_users(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         query: &str,
         limit: u32,
     ) -> Result<Vec<UserSearchProfile>> {
+        let community_id = scope.home_key()?;
         crate::user::search_users(&self.pool, community_id, query, limit).await
     }
 
     /// Atomically set agent owner — only if no owner is currently assigned.
     /// Returns Ok(true) if set, Ok(false) if an owner already exists.
+    ///
+    /// Scope: [`Scope::Home`]. A cross-scope write when it links an owner: it queues
+    /// every searchable event the agent has authored, in any channel, for
+    /// reindex.
     #[datastore_span(name = "set_agent_owner", system = "postgresql")]
     pub async fn set_agent_owner(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         agent_pubkey: &[u8],
         owner_pubkey: &[u8],
     ) -> Result<bool> {
+        let community_id = scope.home_key()?;
         crate::user::set_agent_owner(&self.pool, community_id, agent_pubkey, owner_pubkey).await
     }
 
     /// Materialize an authenticated NIP-OA agent-owner relationship under
     /// authorization attribution.
+    ///
+    /// Scope: [`Scope::Home`]. A cross-scope write when it links an owner: it queues
+    /// every searchable event the agent has authored, in any channel, for
+    /// reindex.
     #[datastore_span(name = "set_agent_owner_for_authorization", system = "postgresql")]
     pub async fn set_agent_owner_for_authorization(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         agent_pubkey: &[u8],
         owner_pubkey: &[u8],
     ) -> Result<bool> {
+        let community_id = scope.home_key()?;
         set_agent_owner_with_operation(
             &self.pool,
             community_id,
@@ -708,65 +769,105 @@ impl Db {
     }
 
     /// Get the channel_add_policy and agent_owner_pubkey for a user.
+    ///
+    /// Scope: [`Scope::Home`].
     #[datastore_span(name = "get_agent_channel_policy", system = "postgresql")]
     pub async fn get_agent_channel_policy(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         pubkey: &[u8],
     ) -> Result<Option<(String, Option<Vec<u8>>)>> {
+        let community_id = scope.home_key()?;
         crate::user::get_agent_channel_policy(&self.pool, community_id, pubkey).await
     }
 
     /// [`Db::get_agent_channel_policy`] for several pubkeys in one query.
+    ///
+    /// Scope: [`Scope::Home`].
     #[datastore_span(name = "get_agent_channel_policies", system = "postgresql")]
     pub async fn get_agent_channel_policies(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         pubkeys: &[Vec<u8>],
     ) -> Result<std::collections::HashMap<Vec<u8>, AgentChannelPolicy>> {
+        let community_id = scope.home_key()?;
         crate::user::get_agent_channel_policies(&self.pool, community_id, pubkeys).await
     }
 
     /// List the agents owned by `owner_pubkey` in one community.
+    ///
+    /// Scope: [`Scope::Home`].
     #[datastore_span(name = "list_agents_for_owner", system = "postgresql")]
     pub async fn list_agents_for_owner(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         owner_pubkey: &[u8],
     ) -> Result<Vec<Vec<u8>>> {
+        let community_id = scope.home_key()?;
         crate::user::list_agents_for_owner(&self.pool, community_id, owner_pubkey).await
     }
 
     /// Of `candidates`, the agents owned by `owner_pubkey` in one community.
+    ///
+    /// Scope: [`Scope::Home`].
     #[datastore_span(name = "owned_agents_among", system = "postgresql")]
     pub async fn owned_agents_among(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         owner_pubkey: &[u8],
         candidates: &[Vec<u8>],
     ) -> Result<Vec<Vec<u8>>> {
+        let community_id = scope.home_key()?;
         crate::user::owned_agents_among(&self.pool, community_id, owner_pubkey, candidates).await
     }
 
-    /// Check whether `actor_pubkey` is the agent owner of `target_pubkey`.
-    #[datastore_span(name = "is_agent_owner", system = "postgresql")]
-    pub async fn is_agent_owner(
+    /// Check whether `actor_pubkey`, a person, may remove the agent
+    /// `target_pubkey` from the DM the scope names.
+    ///
+    /// Scope: [`Scope::Channel`].
+    #[datastore_span(name = "may_remove_agent_from_dm", system = "postgresql")]
+    pub async fn may_remove_agent_from_dm(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         target_pubkey: &[u8],
         actor_pubkey: &[u8],
     ) -> Result<bool> {
+        let (community_id, channel_id) = scope.channel_key()?;
+        crate::user::may_remove_agent_from_dm(
+            &self.pool,
+            community_id,
+            channel_id,
+            target_pubkey,
+            actor_pubkey,
+        )
+        .await
+    }
+
+    /// Check whether `actor_pubkey` is the agent owner of `target_pubkey`.
+    ///
+    /// Scope: [`Scope::Home`].
+    #[datastore_span(name = "is_agent_owner", system = "postgresql")]
+    pub async fn is_agent_owner(
+        &self,
+        scope: Scope,
+        target_pubkey: &[u8],
+        actor_pubkey: &[u8],
+    ) -> Result<bool> {
+        let community_id = scope.home_key()?;
         crate::user::is_agent_owner(&self.pool, community_id, target_pubkey, actor_pubkey).await
     }
 
     /// Set the channel_add_policy for a user.
+    ///
+    /// Scope: [`Scope::Home`].
     #[datastore_span(name = "set_channel_add_policy", system = "postgresql")]
     pub async fn set_channel_add_policy(
         &self,
-        community_id: CommunityId,
+        scope: Scope,
         pubkey: &[u8],
         policy: &str,
     ) -> Result<()> {
+        let community_id = scope.home_key()?;
         crate::user::set_channel_add_policy(&self.pool, community_id, pubkey, policy).await
     }
 }

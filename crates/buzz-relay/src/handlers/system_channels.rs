@@ -15,19 +15,22 @@
 //! **system** channel when it has `#t:["system"]` (the channel type tag) or
 //! any `#P` (the creator tag). The filter then matches as usual, so
 //! `{kinds:[39000], #P:[creator], #t:[label]}` finds one creator's labeled
-//! channel, system or not. Existing clients send neither on these kinds. The
-//! opt-in never adds a channel of another named-only type: each new type needs
-//! its own opt-in.
+//! channel, system or not. Existing clients send neither on these kinds. In
+//! the same way, `#t:["group"]` opts in to every readable **group** (and `#P`
+//! does not). An opt-in never adds a channel of another named-only type: each
+//! new type needs its own opt-in.
 //!
 //! The addition is per filter. Another filter in the same request keeps the
 //! implicit set, so naming one channel cannot widen a sibling filter.
 
+use buzz_db::{EventQuery, Scope};
 use std::borrow::Cow;
 use std::collections::HashSet;
 
 use nostr::{Alphabet, Filter, SingleLetterTag};
 use uuid::Uuid;
 
+use buzz_core::channel::ChannelType;
 use buzz_core::CommunityId;
 
 use crate::state::AppState;
@@ -35,14 +38,15 @@ use crate::subscription::SubscriptionScope;
 
 /// The named-only channels a request may add to a filter's scope: the
 /// readable channels of non-legacy types, and which of them are system
-/// channels the opt-in may add. A filter reads one only by naming it; a
-/// filter that opts in also reads every such system one (see the module
-/// docs). An unlisted system channel the reader is not a member of is never
-/// one of them, so only a filter that names it reads it.
+/// channels or groups an opt-in may add. A filter reads one only by naming
+/// it; a filter that opts in also reads every such channel of its type (see
+/// the module docs). An unlisted channel the reader is not a member of is
+/// never one of them, so only a filter that names it reads it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct NamedOnlyChannels {
     ids: Vec<Uuid>,
     system: Vec<Uuid>,
+    groups: Vec<Uuid>,
 }
 
 impl NamedOnlyChannels {
@@ -86,8 +90,13 @@ impl NamedOnlyChannels {
 
     fn push(&mut self, id: Uuid, channel_type: &str, opt_in: bool) {
         self.ids.push(id);
-        if opt_in && channel_type == buzz_core::channel::ChannelType::System.as_str() {
-            self.system.push(id);
+        if !opt_in {
+            return;
+        }
+        match channel_type.parse() {
+            Ok(ChannelType::System) => self.system.push(id),
+            Ok(ChannelType::Group) => self.groups.push(id),
+            _ => {}
         }
     }
 
@@ -103,6 +112,7 @@ impl NamedOnlyChannels {
     fn retain(&mut self, allowed: &[Uuid]) {
         self.ids.retain(|id| allowed.contains(id));
         self.system.retain(|id| allowed.contains(id));
+        self.groups.retain(|id| allowed.contains(id));
     }
 }
 
@@ -186,31 +196,46 @@ pub(crate) fn channels_named_by_filters(
     (h_only, LiveNames::HOnly)
 }
 
-/// Whether `filter` opts in to every readable system channel: its kinds are
-/// all group-state kinds, and it has `#t:["system"]` or any `#P`. It opts in
-/// to system channels only, never to another named-only type.
-fn filter_opts_in(filter: &Filter) -> bool {
-    if !filter_is_group_state_only(filter) {
-        return false;
+/// Which named-only types a filter opts in to (see [`filter_opts_in`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct OptIn {
+    system: bool,
+    groups: bool,
+}
+
+impl OptIn {
+    fn any(self) -> bool {
+        self.system || self.groups
     }
-    let system_type = filter
-        .generic_tags
-        .get(&SingleLetterTag::lowercase(Alphabet::T))
-        .is_some_and(|values| {
-            values
-                .iter()
-                .any(|value| value == buzz_core::channel::ChannelType::System.as_str())
-        });
+}
+
+/// Which readable named-only channels `filter` opts in to. Only a filter
+/// whose kinds are all group-state kinds opts in: to system channels when it
+/// has `#t:["system"]` or any `#P`, and to groups when it has
+/// `#t:["group"]`. It never opts in to another named-only type.
+fn filter_opts_in(filter: &Filter) -> OptIn {
+    if !filter_is_group_state_only(filter) {
+        return OptIn::default();
+    }
+    let has_type = |channel_type: ChannelType| {
+        filter
+            .generic_tags
+            .get(&SingleLetterTag::lowercase(Alphabet::T))
+            .is_some_and(|values| values.iter().any(|value| value == channel_type.as_str()))
+    };
     let creator = filter
         .generic_tags
         .get(&SingleLetterTag::uppercase(Alphabet::P))
         .is_some_and(|values| !values.is_empty());
-    system_type || creator
+    OptIn {
+        system: has_type(ChannelType::System) || creator,
+        groups: has_type(ChannelType::Group),
+    }
 }
 
 /// Whether `filter` could need a named-only channel added to its scope.
 fn filter_needs_named_only_channels(filter: &Filter, implicit: &[Uuid]) -> bool {
-    if filter_opts_in(filter) {
+    if filter_opts_in(filter).any() {
         return true;
     }
     let implicit: HashSet<Uuid> = implicit.iter().copied().collect();
@@ -241,8 +266,12 @@ pub(crate) fn filter_channel_scope<'a>(
     }
     let readable: HashSet<Uuid> = named_only.ids.iter().copied().collect();
     let mut candidates: Vec<Uuid> = named_channels(filter).collect();
-    if filter_opts_in(filter) {
+    let opt_in = filter_opts_in(filter);
+    if opt_in.system {
         candidates.extend(&named_only.system);
+    }
+    if opt_in.groups {
+        candidates.extend(&named_only.groups);
     }
     let mut seen: HashSet<Uuid> = implicit.iter().copied().collect();
     let extra: Vec<Uuid> = candidates
@@ -255,6 +284,64 @@ pub(crate) fn filter_channel_scope<'a>(
     let mut scope = implicit.to_vec();
     scope.extend(extra);
     Cow::Owned(scope)
+}
+
+/// Most system channels a discovery read lists in SQL (see
+/// [`narrow_system_discovery`]). A reader in more keeps the general read. The
+/// cap keeps the `d_tag` list near the size where seeking each value costs
+/// about as much as the general read.
+const MAX_SYSTEM_DISCOVERY_CHANNELS: usize = 1000;
+
+/// Narrow a system-channel discovery read to the channels it can match.
+///
+/// This applies to a filter whose kinds are all group-state kinds, whose
+/// only `#t` value is `system`, and that has no `#d` or `#h`. Only a system
+/// channel's group state carries `["t","system"]`: the implicit set holds
+/// legacy types only, and no label can be a type name
+/// ([`buzz_core::channel::RESERVED_CHANNEL_LABELS`]). The filter's scope adds
+/// exactly the readable system channels (see [`filter_channel_scope`]). So
+/// the read can match only rows of `named_only`'s system channels, and each
+/// such row's `d` tag is its channel id.
+///
+/// The query then lists those channels as `d_tag` values, which the
+/// group-state index seeks with the relay key. It also matches `#p` as an
+/// exact tag instead of through `event_mentions`, so the planner starts from
+/// those channels and not from every roster that mentions the reader. An open
+/// system channel is in the list but its roster may not mention the reader,
+/// so `#p` stays in SQL and cannot leave a page short. Every other predicate
+/// still applies, so the result does not change. No readable system channel
+/// means the read matches nothing.
+pub(crate) fn narrow_system_discovery(
+    query: &mut EventQuery,
+    filter: &Filter,
+    named_only: &NamedOnlyChannels,
+) {
+    let tag = |letter| filter.generic_tags.get(&SingleLetterTag::lowercase(letter));
+    let only_system = tag(Alphabet::T).is_some_and(|values| {
+        !values.is_empty()
+            && values
+                .iter()
+                .all(|value| value == buzz_core::channel::ChannelType::System.as_str())
+    });
+    if !filter_is_group_state_only(filter)
+        || !only_system
+        || tag(Alphabet::D).is_some()
+        || tag(Alphabet::H).is_some()
+        || named_only.system.len() > MAX_SYSTEM_DISCOVERY_CHANNELS
+    {
+        return;
+    }
+    if named_only.system.is_empty() {
+        query.kinds = Some(Vec::new());
+        return;
+    }
+    query.d_tags = Some(named_only.system.iter().map(Uuid::to_string).collect());
+    if let Some(values) = tag(Alphabet::P).filter(|values| !values.is_empty()) {
+        query.p_tag_hex = None;
+        query
+            .tag_values
+            .push(("p".to_owned(), values.iter().cloned().collect()));
+    }
 }
 
 /// The live routing scope of `filter`: the channels it names (see
@@ -292,6 +379,15 @@ pub(crate) fn filter_live_scope(
     }
 }
 
+/// Whether any of `filters` could need a named-only channel added to its
+/// scope: it opts in to system channels or names a channel outside
+/// `implicit`.
+pub(crate) fn filters_need_named_only_channels(filters: &[Filter], implicit: &[Uuid]) -> bool {
+    filters
+        .iter()
+        .any(|filter| filter_needs_named_only_channels(filter, implicit))
+}
+
 /// The named-only channels the reader can read, narrowed to the token's
 /// channel scope, when at least one filter could use them. Returns an empty
 /// set when no filter opts in or names a channel outside the implicit set.
@@ -303,31 +399,24 @@ pub(crate) fn filter_live_scope(
 /// the opt-in, which needs exactly those, and every name it holds. Only a
 /// request that names a channel outside both sets, such as an unlisted open
 /// channel, reads the database, so a fleet reconnect costs no extra read per
-/// client.
-///
-/// `None` reads the database regardless, for a request that must see the
-/// caller's own just-accepted write (a strong read).
+/// client. A request that must see the reader's own just-accepted membership
+/// write refreshes the member half first
+/// ([`AppState::refresh_member_channels`]).
 pub(crate) async fn readable_named_only_channels_for_filters(
     state: &AppState,
     community: CommunityId,
     pubkey: &[u8],
     filters: &[Filter],
     implicit: &[Uuid],
-    cached: Option<&crate::state::ChannelAccess>,
+    cached: &crate::state::ChannelAccess,
     token_channel_ids: Option<&[Uuid]>,
 ) -> Result<NamedOnlyChannels, buzz_db::DbError> {
-    if !filters
-        .iter()
-        .any(|filter| filter_needs_named_only_channels(filter, implicit))
-    {
+    if !filters_need_named_only_channels(filters, implicit) {
         return Ok(NamedOnlyChannels::default());
     }
     let named = named_outside(filters, implicit);
-    let cached = cached.filter(|cached| {
-        let ids: HashSet<Uuid> = cached.named_only().map(|(id, _)| *id).collect();
-        named.iter().all(|id| ids.contains(id))
-    });
-    let mut readable = if let Some(cached) = cached {
+    let cached_ids: HashSet<Uuid> = cached.named_only().map(|(id, _)| *id).collect();
+    let mut readable = if named.iter().all(|id| cached_ids.contains(id)) {
         metrics::counter!("buzz_named_only_channel_reads_total", "source" => "cache").increment(1);
         NamedOnlyChannels::from_typed(
             cached
@@ -339,7 +428,10 @@ pub(crate) async fn readable_named_only_channels_for_filters(
         NamedOnlyChannels::from_readable(
             &state
                 .db
-                .get_readable_named_only_channels(community, pubkey, &named)
+                .get_readable_named_only_channels(
+                    crate::state::user_scope(community, pubkey)?,
+                    &named,
+                )
                 .await?,
         )
     };
@@ -376,7 +468,7 @@ pub(crate) async fn keep_repaired_named_only_channels_named(
     };
     let typed = state
         .db
-        .named_only_channels_among(community, repaired)
+        .named_only_channels_among(Scope::Channels(community, repaired.to_vec()))
         .await?;
     move_named_only_channels(implicit, repaired_from, &typed, named_only);
     Ok(())
@@ -632,6 +724,57 @@ mod tests {
         }
     }
 
+    /// `#t:["group"]` on group-state kinds adds every readable group and no
+    /// system channel; the system opt-in (`#t:["system"]`, `#P`) adds no
+    /// group; and `#t` with both adds both.
+    /// Mutation: drop `groups` from `filter_channel_scope`, or let `#P` or
+    /// `#t:["system"]` add groups → RED.
+    #[test]
+    fn group_type_on_group_state_kinds_opts_in_to_groups_only() {
+        let open = Uuid::new_v4();
+        let system = Uuid::new_v4();
+        let group = Uuid::new_v4();
+        let implicit = vec![open];
+        let mut readable = of_type("system", &[system]);
+        readable.insert(group, "group");
+        let me = Keys::generate().public_key().to_hex();
+
+        for (f, expected) in [
+            (
+                serde_json::json!({"kinds": [39000], "#t": ["group"]}),
+                vec![open, group],
+            ),
+            (
+                serde_json::json!({"kinds": [39002], "#p": [me], "#t": ["group"]}),
+                vec![open, group],
+            ),
+            (
+                serde_json::json!({"kinds": [39000], "#t": ["system"]}),
+                vec![open, system],
+            ),
+            (
+                serde_json::json!({"kinds": [39000], "#P": [me]}),
+                vec![open, system],
+            ),
+            (
+                serde_json::json!({"kinds": [39000], "#t": ["group", "system"]}),
+                vec![open, system, group],
+            ),
+            // Other kinds never opt in.
+            (
+                serde_json::json!({"kinds": [39000, 9], "#t": ["group"]}),
+                vec![open],
+            ),
+            (serde_json::json!({"#t": ["group"]}), vec![open]),
+        ] {
+            assert_eq!(
+                filter_channel_scope(&filter(f.clone()), &implicit, &readable).as_ref(),
+                expected.as_slice(),
+                "{f}"
+            );
+        }
+    }
+
     #[test]
     fn lookup_runs_only_when_a_filter_names_a_channel_outside_the_implicit_set() {
         let open = Uuid::new_v4();
@@ -698,7 +841,7 @@ mod tests {
             .expect("both halves are cached");
         assert_eq!(access.implicit, [stream]);
 
-        let read_with = |filters: Vec<Filter>, token: Option<Vec<Uuid>>, cached: bool| {
+        let read = |filters: Vec<Filter>, token: Option<Vec<Uuid>>| {
             let state = state.clone();
             let reader = reader.clone();
             let access = access.clone();
@@ -709,13 +852,12 @@ mod tests {
                     &reader,
                     &filters,
                     &access.implicit,
-                    cached.then_some(&access),
+                    &access,
                     token.as_deref(),
                 )
                 .await
             }
         };
-        let read = |filters: Vec<Filter>, token: Option<Vec<Uuid>>| read_with(filters, token, true);
         let discovery = filter(serde_json::json!({
             "kinds": [39002], "#p": [hex::encode(&reader)], "#t": ["system"]
         }));
@@ -745,12 +887,77 @@ mod tests {
 
         let outside = filter(serde_json::json!({"kinds": [9], "#h": [unknown.to_string()]}));
         assert!(
-            read(vec![discovery.clone(), outside], None).await.is_err(),
+            read(vec![discovery, outside], None).await.is_err(),
             "a name outside the cached sets reads the database"
         );
-        assert!(
-            read_with(vec![discovery], None, false).await.is_err(),
-            "without the cache, discovery reads the database"
+    }
+
+    /// System discovery lists the readable system channels by `d_tag` and
+    /// matches `#p` as an exact tag; any other shape keeps its query.
+    /// Mutation: accept a `#t` that also lists a label → RED (that label's
+    /// legacy channels would be cut). Drop the cap → RED.
+    #[test]
+    fn system_discovery_lists_system_channels_by_d_tag() {
+        let community = buzz_core::CommunityId::from_uuid(Uuid::nil());
+        let system = Uuid::new_v4();
+        let readable = of_type("system", &[system]);
+        let viewer = "ab".repeat(32);
+        let narrowed = |json: serde_json::Value, named_only: &NamedOnlyChannels| {
+            let filter = filter(json);
+            let mut query = EventQuery::for_community(community);
+            query.kinds = Some(vec![39002]);
+            query.p_tag_hex = filter
+                .generic_tags
+                .get(&SingleLetterTag::lowercase(Alphabet::P))
+                .and_then(|values| values.iter().next().cloned());
+            narrow_system_discovery(&mut query, &filter, named_only);
+            query
+        };
+
+        let q = narrowed(
+            serde_json::json!({"kinds": [39002], "#p": [viewer], "#t": ["system"]}),
+            &readable,
         );
+        assert_eq!(q.d_tags, Some(vec![system.to_string()]));
+        assert_eq!(q.p_tag_hex, None, "no mention join");
+        assert_eq!(q.tag_values, vec![("p".to_owned(), vec![viewer.clone()])]);
+
+        let q = narrowed(
+            serde_json::json!({"kinds": [39000], "#t": ["system"]}),
+            &readable,
+        );
+        assert_eq!(q.d_tags, Some(vec![system.to_string()]));
+        assert!(q.tag_values.is_empty());
+
+        // No readable system channel: nothing can match.
+        let q = narrowed(
+            serde_json::json!({"kinds": [39002], "#p": [viewer], "#t": ["system"]}),
+            &NamedOnlyChannels::default(),
+        );
+        assert_eq!(q.kinds, Some(Vec::new()));
+
+        // Every other shape keeps its query.
+        for other in [
+            serde_json::json!({"kinds": [39002], "#p": [viewer]}),
+            serde_json::json!({"kinds": [39000], "#t": ["system", "team"]}),
+            serde_json::json!({"kinds": [39000], "#P": [viewer]}),
+            serde_json::json!({"kinds": [39000, 9], "#t": ["system"]}),
+            serde_json::json!({"kinds": [39000], "#t": ["system"], "#d": [system.to_string()]}),
+            serde_json::json!({"kinds": [39000], "#t": ["system"], "#h": [system.to_string()]}),
+        ] {
+            let q = narrowed(other.clone(), &readable);
+            assert_eq!(q.d_tags, None, "{other}");
+            assert_eq!(q.kinds, Some(vec![39002]), "{other}");
+        }
+
+        // Past the cap, the general read stays.
+        let many: Vec<Uuid> = (0..=MAX_SYSTEM_DISCOVERY_CHANNELS)
+            .map(|_| Uuid::new_v4())
+            .collect();
+        let q = narrowed(
+            serde_json::json!({"kinds": [39000], "#t": ["system"]}),
+            &of_type("system", &many),
+        );
+        assert_eq!(q.d_tags, None);
     }
 }

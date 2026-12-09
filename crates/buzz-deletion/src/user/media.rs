@@ -1,5 +1,7 @@
 //! User media cleanup. Both modes use the same upload-only inventory.
+use super::row_ids::RowIds;
 use anyhow::{bail, Context, Result};
+use buzz_db::Scope;
 use buzz_db::{user_deletion::UserDeletionTargets, Db, DbConfig};
 use buzz_media::{
     classify_key, KeyClass, MediaStorage, ObjectVersionEntry, ObjectVersionKind, ObjectVersionRef,
@@ -25,7 +27,7 @@ pub struct Args {
     /// Print selected files without changing the database or storage (default).
     #[arg(long, visible_alias = "print-only", conflicts_with = "delete")]
     pub read_only: bool,
-    /// Delete selected files.
+    /// Delete selected files in an isolated test bucket. Never stop or restart a relay.
     #[arg(long)]
     pub delete: bool,
 }
@@ -54,7 +56,7 @@ pub async fn handle(db: &Db, pubkey: &str, delete: bool) -> Result<Value> {
     let pubkey = buzz_db::user_deletion::normalize_user_deletion_pubkey(pubkey)?;
     let media = configured_storage()?;
     let mut output = BufWriter::new(std::io::stdout());
-    handle_with_storage(db, &media, &pubkey, delete, &mut output).await
+    handle_with_storage(db, &media, &pubkey, delete, &mut output, None).await
 }
 
 pub(super) async fn handle_with_storage(
@@ -63,9 +65,26 @@ pub(super) async fn handle_with_storage(
     pubkey: &str,
     delete: bool,
     output: &mut impl Write,
+    ids: Option<&RowIds<'_>>,
 ) -> Result<Value> {
     let pubkey = buzz_db::user_deletion::normalize_user_deletion_pubkey(pubkey)?;
-    run_handler(db, media, &pubkey, delete, output).await
+    let full_s3_scan = match std::env::var("BUZZ_MEDIA_FULL_S3_SCAN") {
+        Ok(value) => value
+            .parse::<bool>()
+            .context("BUZZ_MEDIA_FULL_S3_SCAN must be true or false")?,
+        Err(std::env::VarError::NotPresent) => false,
+        Err(error) => return Err(error.into()),
+    };
+    run_handler_with_inventory(
+        db,
+        media,
+        &pubkey,
+        delete,
+        output,
+        Inventory::new().await?,
+        DiscoveryOptions { full_s3_scan, ids },
+    )
+    .await
 }
 
 // Fakes replace only external DB/storage boundaries; the tests run the same
@@ -83,7 +102,7 @@ trait Database {
 }
 impl Database for Db {
     async fn targets(&self, pubkey: &str) -> Result<UserDeletionTargets> {
-        Ok(self.user_media_targets(pubkey).await?)
+        Ok(self.user_media_targets(Scope::Fleet, pubkey).await?)
     }
     async fn candidates(
         &self,
@@ -91,7 +110,7 @@ impl Database for Db {
         after: &str,
     ) -> Result<Vec<(String, bool)>> {
         Ok(self
-            .user_media_candidates(pubkeys, after, PAGE_SIZE)
+            .user_media_candidates(Scope::Fleet, pubkeys, after, PAGE_SIZE)
             .await?)
     }
     async fn shared(
@@ -99,13 +118,22 @@ impl Database for Db {
         pubkeys: &UserDeletionTargets,
         hashes: &[String],
     ) -> Result<Vec<String>> {
-        Ok(self.user_media_shared_hashes(pubkeys, hashes).await?)
+        Ok(self
+            .user_media_shared_hashes(Scope::Fleet, pubkeys, hashes)
+            .await?)
     }
     async fn remove(&self, pubkeys: &UserDeletionTargets, hash: &str) -> Result<u64> {
-        Ok(self.remove_user_media_uploader(pubkeys, hash).await?)
+        Ok(self
+            .remove_user_media_uploader(Scope::Fleet, pubkeys, hash)
+            .await?)
     }
 }
 trait Storage {
+    async fn first_version_key(
+        &self,
+        prefix: &str,
+        after: Option<String>,
+    ) -> Result<Option<String>>;
     async fn list(
         &self,
         prefix: &str,
@@ -116,6 +144,19 @@ trait Storage {
     async fn delete(&self, entry: &ObjectVersionEntry) -> Result<()>;
 }
 impl Storage for MediaStorage {
+    async fn first_version_key(
+        &self,
+        prefix: &str,
+        after: Option<String>,
+    ) -> Result<Option<String>> {
+        let page = self
+            .list_prefix_versions_page(prefix, after, None, 1)
+            .await?;
+        if page.entries.len() > 1 || (page.is_truncated && page.entries.is_empty()) {
+            bail!("invalid community prefix listing");
+        }
+        Ok(page.entries.into_iter().next().map(|entry| entry.key))
+    }
     async fn list(
         &self,
         prefix: &str,
@@ -145,6 +186,7 @@ impl Storage for MediaStorage {
     }
 }
 
+#[cfg(test)]
 async fn run_handler(
     db: &impl Database,
     media: &impl Storage,
@@ -152,7 +194,25 @@ async fn run_handler(
     delete: bool,
     output: &mut impl Write,
 ) -> Result<Value> {
-    run_handler_with_inventory(db, media, pubkey, delete, output, Inventory::new().await?).await
+    run_handler_with_inventory(
+        db,
+        media,
+        pubkey,
+        delete,
+        output,
+        Inventory::new().await?,
+        DiscoveryOptions {
+            full_s3_scan: true,
+            ids: None,
+        },
+    )
+    .await
+}
+
+#[derive(Default)]
+struct DiscoveryOptions<'a> {
+    full_s3_scan: bool,
+    ids: Option<&'a RowIds<'a>>,
 }
 
 async fn run_handler_with_inventory(
@@ -162,6 +222,7 @@ async fn run_handler_with_inventory(
     delete: bool,
     output: &mut impl Write,
     mut inventory: Inventory,
+    options: DiscoveryOptions<'_>,
 ) -> Result<Value> {
     let keys = db.targets(pubkey).await?;
     let keys_set: HashSet<_> = keys.agents.iter().cloned().collect();
@@ -179,15 +240,17 @@ async fn run_handler_with_inventory(
     }
     // Finish discovery before classifying storage-only candidates. Historical
     // upload claims may precede the target's claim in the listing.
-    scan_storage(
-        media,
-        &keys.human,
-        &keys_set,
-        &mut inventory,
-        "_uploads/",
-        true,
-    )
-    .await?;
+    if options.full_s3_scan {
+        scan_storage(
+            media,
+            &keys.human,
+            &keys_set,
+            &mut inventory,
+            "_uploads/",
+            true,
+        )
+        .await?;
+    }
     after.clear();
     loop {
         let hashes = inventory.unchecked_candidates(&after).await?;
@@ -200,26 +263,22 @@ async fn run_handler_with_inventory(
             .await?;
     }
     if !inventory.candidates("").await?.is_empty() {
-        // These community-first namespaces cannot be looked up by hash alone.
-        // Keep complete historical coverage, including removed communities.
-        scan_storage(
-            media,
-            &keys.human,
-            &keys_set,
-            &mut inventory,
-            "_uploads/",
-            false,
-        )
-        .await?;
-        scan_storage(
-            media,
-            &keys.human,
-            &keys_set,
-            &mut inventory,
-            "_meta/",
-            false,
-        )
-        .await?;
+        for namespace in ["_uploads/", "_meta/"] {
+            if !options.full_s3_scan {
+                scan_candidate_prefixes(media, &keys.human, &keys_set, &mut inventory, namespace)
+                    .await?;
+            } else {
+                scan_storage(
+                    media,
+                    &keys.human,
+                    &keys_set,
+                    &mut inventory,
+                    namespace,
+                    false,
+                )
+                .await?;
+            }
+        }
     }
     after.clear();
     loop {
@@ -243,9 +302,66 @@ async fn run_handler_with_inventory(
         }
     }
     inventory.require_immutable_versions().await?;
-    let result = report::execute(db, media, &keys, delete, &mut inventory, output).await?;
+    let result = report::execute(
+        db,
+        media,
+        &keys,
+        delete,
+        &mut inventory,
+        output,
+        options.ids,
+    )
+    .await?;
     inventory.close().await?;
     Ok(result)
+}
+
+// One version key identifies the next community, even when its current
+// objects have been deleted. Seek past that directory after looking up the
+// selected hashes. S3 orders keys bytewise and '0' immediately follows '/'.
+async fn scan_candidate_prefixes(
+    media: &impl Storage,
+    human: &str,
+    keys: &HashSet<(uuid::Uuid, String)>,
+    inventory: &mut Inventory,
+    namespace: &str,
+) -> Result<()> {
+    let mut marker = None;
+    for _ in 0..MAX_STORAGE_PAGES {
+        let Some(key) = media.first_version_key(namespace, marker.clone()).await? else {
+            return Ok(());
+        };
+        let relative = key
+            .strip_prefix(namespace)
+            .context("unexpected community prefix")?;
+        if marker.as_ref().is_some_and(|previous| &key <= previous) {
+            bail!("community prefix listing did not advance");
+        }
+        let Some((community, _)) = relative.split_once('/') else {
+            marker = Some(key);
+            continue;
+        };
+        marker = Some(format!("{namespace}{community}0"));
+        if uuid::Uuid::parse_str(community).is_err() {
+            continue;
+        }
+        let mut after = String::new();
+        loop {
+            let page = inventory.candidates(&after).await?;
+            let Some((last, _)) = page.last() else { break };
+            after.clone_from(last);
+            for (hash, _) in page {
+                let suffix = if namespace == "_uploads/" {
+                    "/"
+                } else {
+                    ".json"
+                };
+                let prefix = format!("{namespace}{community}/{hash}{suffix}");
+                scan_storage(media, human, keys, inventory, &prefix, false).await?;
+            }
+        }
+    }
+    bail!("media community listing exceeded page limit")
 }
 
 async fn scan_storage(
@@ -291,21 +407,7 @@ async fn scan_storage(
             {
                 if entry.kind == ObjectVersionKind::Object {
                     let body = media.read(&entry).await?;
-                    if body.len() > 65_536 {
-                        bail!("upload record exceeds 64 KiB");
-                    }
-                    let record: UploadRecord =
-                        serde_json::from_slice(&body).context("invalid upload record")?;
-                    if record.version != UPLOAD_RECORD_VERSION
-                        || record.sha256 != *sha256
-                        || record.community_id != community.to_string()
-                        || record.event_id != *event_id
-                    {
-                        bail!("upload record does not match its storage path");
-                    }
-                    let owner = buzz_db::user_deletion::normalize_user_deletion_pubkey(
-                        &record.uploader_id,
-                    )?;
+                    let (_, owner) = validated_upload(&body, *community, sha256, event_id)?;
                     let targeted = owner == human || keys_set.contains(&(*community, owner));
                     if candidates_only && targeted {
                         candidates.push(hash.clone());
@@ -354,7 +456,30 @@ async fn scan_storage(
     bail!("media scan exceeds 100000 storage pages")
 }
 
-pub(super) fn configured_storage() -> Result<MediaStorage> {
+/// Parse a bounded upload record and bind its attribution to the listed S3 key.
+pub fn validated_upload(
+    body: &[u8],
+    community: uuid::Uuid,
+    sha256: &str,
+    event_id: &str,
+) -> Result<(UploadRecord, String)> {
+    if body.len() > 65_536 {
+        bail!("upload record exceeds 64 KiB");
+    }
+    let record: UploadRecord = serde_json::from_slice(body).context("invalid upload record")?;
+    if record.version != UPLOAD_RECORD_VERSION
+        || record.sha256 != sha256
+        || record.community_id != community.to_string()
+        || record.event_id != event_id
+    {
+        bail!("upload record does not match its storage path");
+    }
+    let owner = buzz_db::user_deletion::normalize_user_deletion_pubkey(&record.uploader_id)?;
+    Ok((record, owner))
+}
+
+/// Open the configured relay media bucket for operator maintenance.
+pub fn configured_storage() -> Result<MediaStorage> {
     let (s3_access_key, s3_secret_key) = crate::s3_key_pair_from_env();
     Ok(MediaStorage::new(&buzz_media::MediaConfig {
         s3_endpoint: crate::required_env("BUZZ_S3_ENDPOINT")?,
@@ -369,6 +494,7 @@ pub(super) fn configured_storage() -> Result<MediaStorage> {
         max_image_bytes: 1,
         max_gif_bytes: 1,
         max_video_bytes: 1,
+        max_video_duration_secs: 1800,
         max_file_bytes: 1,
         public_base_url: "https://example.org/media".into(),
         upload_records_enabled: false,
@@ -512,6 +638,22 @@ mod tests {
         }
     }
     impl Storage for FakeStorage {
+        async fn first_version_key(
+            &self,
+            prefix: &str,
+            after: Option<String>,
+        ) -> Result<Option<String>> {
+            Ok(self
+                .entries
+                .borrow()
+                .iter()
+                .map(|entry| &entry.key)
+                .filter(|key| {
+                    key.starts_with(prefix) && after.as_ref().is_none_or(|marker| *key > marker)
+                })
+                .min()
+                .cloned())
+        }
         async fn list(
             &self,
             prefix: &str,
@@ -545,6 +687,7 @@ mod tests {
             let page: Vec<_> = entries.iter().skip(start).take(2).cloned().collect();
             let truncated = start + page.len() < entries.len();
             Ok(ObjectVersionsPage {
+                null_version_etags: Default::default(),
                 next_key_marker: if truncated {
                     page.last().map(|e| e.key.clone())
                 } else {

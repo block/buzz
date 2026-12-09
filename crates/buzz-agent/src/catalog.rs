@@ -158,7 +158,13 @@ async fn discover_databricks_models_with_token_source(
     cfg: &Config,
     token_source: Arc<dyn TokenSource>,
 ) -> Result<Vec<ModelEntry>, AgentError> {
-    discover_databricks_models_with_client(cfg, token_source, &Client::new()).await
+    // Legacy v1/v2 catalog discovery preserves redirects per DATABRICKS_REUSE.md
+    // (strict DatabricksConnection passes its own Policy::none() client).
+    let http = crate::http_client_builder()
+        .redirect(reqwest::redirect::Policy::default())
+        .build()
+        .map_err(|e| AgentError::Llm(format!("http: {e}")))?;
+    discover_databricks_models_with_client(cfg, token_source, &http).await
 }
 
 pub(crate) async fn discover_databricks_models_with_client(
@@ -1002,6 +1008,40 @@ mod tests {
         assert_eq!(models[0].id, "discovered-model");
         assert_eq!(source.refreshes.load(Ordering::SeqCst), 1);
         assert_eq!(requests.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn legacy_catalog_discovery_follows_redirects() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let host = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new()
+            .route(
+                "/api/2.0/serving-endpoints",
+                get(|| async { axum::response::Redirect::temporary("/redirected-endpoints") }),
+            )
+            .route(
+                "/redirected-endpoints",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "endpoints": [
+                            {"name": "redirected-model", "task": "llm/v1/chat"},
+                        ]
+                    }))
+                }),
+            );
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let source: Arc<dyn TokenSource> =
+            Arc::new(crate::auth::StaticTokenSource::new("test-token"));
+        let cfg = Config::for_discovery(Provider::Databricks, String::new(), host, None);
+        let models = discover_databricks_models_with_token_source(&cfg, source)
+            .await
+            .unwrap();
+
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].id, "redirected-model");
     }
 
     #[tokio::test]

@@ -2,6 +2,7 @@
 //! that does not name a system channel leaves it out, and naming it reads it
 //! under the ordinary rules (member, or open channel).
 
+use buzz_db::Scope;
 use std::sync::Arc;
 
 use buzz_core::TenantContext;
@@ -14,20 +15,20 @@ use super::group_state_postgres_tests::{create_channel, edit_channel, http_auth,
 use crate::handlers::ingest::ingest_event;
 use crate::state::AppState;
 
-struct Fixture {
-    state: Arc<AppState>,
-    tenant: TenantContext,
-    host: String,
+pub(super) struct Fixture {
+    pub(super) state: Arc<AppState>,
+    pub(super) tenant: TenantContext,
+    pub(super) host: String,
 }
 
-async fn fixture() -> Fixture {
+pub(super) async fn fixture() -> Fixture {
     let state = crate::api::bridge::postgres_tests::bridge_handler_test_state()
         .await
         .expect("local Postgres and Redis");
     let host = format!("system-channels-{}.local", Uuid::new_v4().simple());
     let community = state
         .db
-        .ensure_configured_community(&host)
+        .ensure_configured_community(Scope::Fleet, &host)
         .await
         .expect("ensure community")
         .id;
@@ -40,7 +41,13 @@ async fn fixture() -> Fixture {
 }
 
 /// Ingest an event that `keys` signs and return its ID.
-async fn publish(f: &Fixture, keys: &Keys, kind: u16, content: &str, tags: &[&[&str]]) -> String {
+pub(super) async fn publish(
+    f: &Fixture,
+    keys: &Keys,
+    kind: u16,
+    content: &str,
+    tags: &[&[&str]],
+) -> String {
     let tags: Vec<Tag> = tags
         .iter()
         .map(|tag| Tag::parse(tag.iter().copied()).unwrap())
@@ -61,12 +68,15 @@ async fn publish(f: &Fixture, keys: &Keys, kind: u16, content: &str, tags: &[&[&
 async fn group_state_id(f: &Fixture, channel: Uuid, kind: i32) -> String {
     f.state
         .db
-        .query_events(&EventQuery {
-            kinds: Some(vec![kind]),
-            d_tag: Some(channel.to_string()),
-            limit: Some(1),
-            ..EventQuery::for_community(f.tenant.community())
-        })
+        .query_events(
+            Scope::Community(f.tenant.community()),
+            &EventQuery {
+                kinds: Some(vec![kind]),
+                d_tag: Some(channel.to_string()),
+                limit: Some(1),
+                ..EventQuery::for_community(f.tenant.community())
+            },
+        )
         .await
         .expect("query group state")
         .first()
@@ -78,7 +88,7 @@ async fn group_state_id(f: &Fixture, channel: Uuid, kind: i32) -> String {
 
 /// Run one historical REQ and return the event IDs sent before EOSE. A
 /// CLOSED reply counts as no events.
-async fn req(f: &Fixture, reader: &Keys, filter: Value) -> Vec<String> {
+pub(super) async fn req(f: &Fixture, reader: &Keys, filter: Value) -> Vec<String> {
     req_all(f, reader, json!([filter])).await
 }
 
@@ -135,7 +145,7 @@ async fn req_all_scoped(
 }
 
 /// Run one WebSocket COUNT and return the count. A CLOSED reply counts as 0.
-async fn count(f: &Fixture, reader: &Keys, filter: Value) -> u64 {
+pub(super) async fn count(f: &Fixture, reader: &Keys, filter: Value) -> u64 {
     count_all(f, reader, json!([filter])).await
 }
 
@@ -170,7 +180,12 @@ async fn count_all_scoped(
 
 /// POST `filters` to an HTTP bridge route as `reader`. Returns the JSON body
 /// of a 200, or `None` for a refusal.
-async fn bridge(f: &Fixture, reader: &Keys, path: &str, filters: Value) -> Option<Value> {
+pub(super) async fn bridge(
+    f: &Fixture,
+    reader: &Keys,
+    path: &str,
+    filters: Value,
+) -> Option<Value> {
     use axum::body::Body;
     use axum::http::{header, Request};
     use tower::ServiceExt;
@@ -204,7 +219,7 @@ async fn bridge(f: &Fixture, reader: &Keys, path: &str, filters: Value) -> Optio
     }
 }
 
-fn bridge_ids(body: Option<Value>) -> Vec<String> {
+pub(super) fn bridge_ids(body: Option<Value>) -> Vec<String> {
     let Some(body) = body else {
         return Vec::new();
     };
@@ -218,7 +233,7 @@ fn bridge_ids(body: Option<Value>) -> Vec<String> {
         .collect()
 }
 
-fn bridge_count(body: Option<Value>) -> u64 {
+pub(super) fn bridge_count(body: Option<Value>) -> u64 {
     body.map_or(0, |body| {
         body["count"]
             .as_u64()
@@ -226,7 +241,7 @@ fn bridge_count(body: Option<Value>) -> u64 {
     })
 }
 
-fn sorted<T: Ord>(mut ids: Vec<T>) -> Vec<T> {
+pub(super) fn sorted<T: Ord>(mut ids: Vec<T>) -> Vec<T> {
     ids.sort();
     ids
 }
@@ -411,7 +426,7 @@ async fn a_system_channel_joined_mid_request_stays_in_its_named_filter() {
     let mut implicit = f
         .state
         .db
-        .get_accessible_channel_ids(f.tenant.community(), &owner.public_key().to_bytes())
+        .get_accessible_channel_ids(Scope::User(f.tenant.community(), owner.public_key()))
         .await
         .expect("implicit channels");
     assert_eq!(implicit, [ordinary]);
@@ -475,7 +490,7 @@ impl LaterTypeFixture {
         let host = format!("later-type-{}.local", Uuid::new_v4().simple());
         let community = state
             .db
-            .ensure_configured_community(&host)
+            .ensure_configured_community(Scope::Fleet, &host)
             .await
             .expect("ensure community")
             .id;
@@ -680,7 +695,7 @@ async fn a_named_channel_of_a_later_type_stays_in_its_named_filter() {
     .expect("filters");
     let mut implicit = state
         .db
-        .get_accessible_channel_ids(community, &owner.public_key().to_bytes())
+        .get_accessible_channel_ids(Scope::User(community, owner.public_key()))
         .await
         .expect("implicit channels");
     assert_eq!(implicit, [ordinary]);
@@ -988,7 +1003,7 @@ async fn membership_notices_reach_only_filters_that_know_their_type() {
     .expect("sign");
     f.state
         .db
-        .insert_event(f.tenant.community(), &legacy, None)
+        .insert_event(Scope::Home(f.tenant.community()), &legacy)
         .await
         .expect("store legacy notice");
     let legacy_id = legacy.id.to_hex();
@@ -1097,10 +1112,13 @@ async fn the_database_returns_only_legacy_type_notices_by_default() {
         all = channels_of(
             f.state
                 .db
-                .query_events(&EventQuery {
-                    notice_channel_types: Some(vec!["stream".into(), "system".into()]),
-                    ..base.clone()
-                })
+                .query_events(
+                    Scope::Home(base.community_id),
+                    &EventQuery {
+                        notice_channel_types: Some(vec!["stream".into(), "system".into()]),
+                        ..base.clone()
+                    },
+                )
                 .await
                 .expect("query"),
         );
@@ -1119,21 +1137,44 @@ async fn the_database_returns_only_legacy_type_notices_by_default() {
         },
     ] {
         assert_eq!(
-            channels_of(f.state.db.query_events(&query).await.expect("query")),
+            channels_of(
+                f.state
+                    .db
+                    .query_events(query.scope(), &query)
+                    .await
+                    .expect("query")
+            ),
             [ordinary.to_string()]
         );
-        assert_eq!(f.state.db.count_events(&query).await.expect("count"), 1);
+        assert_eq!(
+            f.state
+                .db
+                .count_events(query.scope(), &query)
+                .await
+                .expect("count"),
+            1
+        );
     }
     let only_system = EventQuery {
         notice_channel_types: Some(vec!["system".into()]),
         ..base.clone()
     };
     assert_eq!(
-        channels_of(f.state.db.query_events(&only_system).await.expect("query")),
+        channels_of(
+            f.state
+                .db
+                .query_events(only_system.scope(), &only_system)
+                .await
+                .expect("query")
+        ),
         [system.to_string()]
     );
     assert_eq!(
-        f.state.db.count_events(&only_system).await.expect("count"),
+        f.state
+            .db
+            .count_events(only_system.scope(), &only_system)
+            .await
+            .expect("count"),
         1
     );
 }
@@ -1412,7 +1453,7 @@ async fn workflows_in_system_channels_follow_channel_access() {
     let owner_bytes = owner.public_key().to_bytes();
     f.state
         .db
-        .ensure_user(f.tenant.community(), &owner_bytes)
+        .ensure_user(Scope::Home(f.tenant.community()), &owner_bytes)
         .await
         .expect("workflow owner user");
     let workflow = |channel: Uuid| {
@@ -1422,8 +1463,7 @@ async fn workflows_in_system_channels_follow_channel_access() {
             state
                 .db
                 .create_workflow(
-                    community,
-                    Some(channel),
+                    Scope::Channel(community, channel),
                     &owner_bytes,
                     &format!("wf-{}", channel.simple()),
                     "{}",
@@ -1468,14 +1508,14 @@ async fn workflows_in_system_channels_follow_channel_access() {
 
 /// A live REQ through the production handler, on a connection that fan-out
 /// can reach. `history` holds the event IDs sent before EOSE.
-struct LiveReq {
+pub(super) struct LiveReq {
     conn: Arc<crate::connection::ConnectionState>,
     rx: tokio::sync::mpsc::Receiver<axum::extract::ws::Message>,
-    history: Vec<String>,
+    pub(super) history: Vec<String>,
 }
 
 impl LiveReq {
-    async fn open(f: &Fixture, reader: &Keys, filters: Value) -> Self {
+    pub(super) async fn open(f: &Fixture, reader: &Keys, filters: Value) -> Self {
         let (conn, rx) = test_conn(&f.tenant, reader);
         f.state.conn_manager.register(
             conn.conn_id,
@@ -1542,7 +1582,7 @@ impl LiveReq {
     }
 
     /// The next live event, as `(kind, d or h tag, id)`.
-    async fn next_event(&mut self) -> (u16, String, String) {
+    pub(super) async fn next_event(&mut self) -> (u16, String, String) {
         let (kind, frame) = self
             .frame(std::time::Duration::from_secs(5))
             .await
@@ -1558,7 +1598,7 @@ impl LiveReq {
         (event.kind.as_u16(), scope, event.id.to_hex())
     }
 
-    async fn assert_quiet(&mut self, who: &str) {
+    pub(super) async fn assert_quiet(&mut self, who: &str) {
         if let Some(frame) = self.frame(std::time::Duration::from_millis(200)).await {
             panic!("{who}: unexpected frame {frame:?}");
         }
@@ -1920,7 +1960,7 @@ async fn a_token_scope_narrows_system_channels_on_both_access_paths() {
 /// when this pod's cached member set predates the create (a peer pod that has
 /// not yet seen the membership invalidation). This is buzz-app's
 /// create-then-look-up-by-label sequence.
-/// Mutation: pass the cached access for strong reads in
+/// Mutation: skip `refresh_member_channels` for strong reads in
 /// `query_member_events` → RED.
 #[tokio::test]
 #[ignore = "requires Postgres and Redis"]
@@ -1957,6 +1997,372 @@ async fn a_strong_query_sees_a_just_created_system_channel_past_a_stale_cache() 
     assert_eq!(
         bridge_ids(bridge(&f, &owner, "/query", json!([strong])).await),
         [group_state_id(&f, channel, 39000).await],
-        "strong read takes named-only access from the database"
+        "strong read refreshes the member half"
+    );
+}
+
+/// A strong `POST /query` that needs named-only channels drops a membership
+/// this pod still caches (a peer pod's removal whose invalidation never
+/// arrived), and caches the fresh member half. A strong read that needs no
+/// named-only channel reads no member half and leaves the cache alone.
+/// Mutation: skip `refresh_member_channels` for strong reads, or call it for
+/// every strong read, in `query_member_events` → RED.
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn a_strong_query_drops_a_stale_cached_membership() {
+    let f = fixture().await;
+    let owner = Keys::generate();
+    let outsider = Keys::generate();
+    let label = "agent-config";
+    let channel = create_channel(
+        &f.state,
+        &f.tenant,
+        &owner,
+        &[&["channel_type", "system"], &["t", label]],
+    )
+    .await;
+    let key = (
+        f.tenant.community(),
+        outsider.public_key().to_bytes().to_vec(),
+    );
+    let stale = || {
+        f.state.seed_member_channels(
+            key.clone(),
+            buzz_db::channel_members::ChannelSet {
+                implicit: Vec::new(),
+                named_only: vec![(channel, "system".to_owned())],
+            },
+        );
+    };
+    let cached = || {
+        f.state
+            .member_channels_cache
+            .get(&key)
+            .map(|member| member.set.named_only.clone())
+    };
+    let owner_hex = owner.public_key().to_hex();
+    let lookup = json!({"kinds": [39000], "#P": [owner_hex], "#t": [label]});
+    let mut strong_lookup = lookup.clone();
+    strong_lookup["consistency"] = json!("strong");
+    let meta = group_state_id(&f, channel, 39000).await;
+
+    // The stale entry is in effect: a default read answers from it.
+    stale();
+    assert_eq!(
+        bridge_ids(bridge(&f, &outsider, "/query", json!([lookup.clone()])).await),
+        [meta],
+        "default read answers from the stale cache"
+    );
+
+    // A strong read that needs no named-only channel keeps the entry.
+    let plain = json!({"kinds": [9], "consistency": "strong"});
+    bridge(&f, &outsider, "/query", json!([plain])).await;
+    assert_eq!(
+        cached(),
+        Some(vec![(channel, "system".to_owned())]),
+        "a strong read without named-only needs reads no member half"
+    );
+
+    // A strong opt-in read refreshes the member half: the channel is gone
+    // from its answer and from the cache.
+    assert_eq!(
+        bridge_ids(bridge(&f, &outsider, "/query", json!([strong_lookup])).await),
+        Vec::<String>::new(),
+        "strong read drops the stale membership"
+    );
+    assert_eq!(
+        cached(),
+        Some(Vec::new()),
+        "the fresh member half is cached"
+    );
+    assert_eq!(
+        bridge_ids(bridge(&f, &outsider, "/query", json!([lookup])).await),
+        Vec::<String>::new(),
+        "later default reads use the fresh entry"
+    );
+}
+
+/// A strong read's member refresh reuses a member half its own request just
+/// read (a cache miss) and re-reads one taken from the cache. A membership
+/// written between the lookup and the refresh tells them apart: only a second
+/// read sees it. So a cold reconnect does one member read, not two.
+/// Mutation: set `member_read` to false in `get_channel_access_cached`, or
+/// never skip in `refresh_member_channels` → RED.
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn a_strong_refresh_reads_the_member_half_only_after_a_cache_hit() {
+    let f = fixture().await;
+    let owner = Keys::generate();
+    let reader = Keys::generate();
+    let community = f.tenant.community();
+    let pubkey = reader.public_key().to_bytes().to_vec();
+    let named =
+        |access: &crate::state::ChannelAccess| access.named_only().cloned().collect::<Vec<_>>();
+    let channel = create_channel(
+        &f.state,
+        &f.tenant,
+        &owner,
+        &[&["channel_type", "system"], &["t", "agent-config"]],
+    )
+    .await;
+
+    // Cold: the lookup reads the member half, so the refresh does not.
+    let mut cold = f
+        .state
+        .get_channel_access_cached(community, &pubkey)
+        .await
+        .expect("cold lookup");
+    // Straight to the database: no invalidation reaches the cache.
+    f.state
+        .db
+        .add_member(
+            Scope::Channel(community, channel),
+            &pubkey,
+            buzz_core::channel::MemberRole::Member,
+            Some(&owner.public_key().to_bytes()),
+        )
+        .await
+        .expect("add member");
+    f.state
+        .refresh_member_channels(community, &pubkey, &mut cold)
+        .await
+        .expect("cold refresh");
+    assert_eq!(
+        named(&cold),
+        Vec::new(),
+        "a cold lookup's own read answers the refresh"
+    );
+
+    // Warm: the lookup answers from the cache, so the refresh reads.
+    let mut warm = f
+        .state
+        .get_channel_access_cached(community, &pubkey)
+        .await
+        .expect("warm lookup");
+    assert_eq!(
+        named(&warm),
+        Vec::new(),
+        "the cached half predates the join"
+    );
+    f.state
+        .refresh_member_channels(community, &pubkey, &mut warm)
+        .await
+        .expect("warm refresh");
+    assert_eq!(
+        named(&warm),
+        [(channel, "system".to_owned())],
+        "a cached half is read again"
+    );
+}
+
+/// Store `event` straight into the database, past ingest, as old or
+/// hand-written data would be.
+async fn store_directly(f: &Fixture, channel: Uuid, event: &nostr::Event) {
+    f.state
+        .db
+        .replace_addressable_event(Scope::Channel(f.tenant.community(), channel), event)
+        .await
+        .expect("store group state");
+}
+
+/// Group-state reads look rows up by the relay key, and system discovery lists
+/// the reader's system channels by `d_tag`, on every read path. Results do
+/// not change: clients cannot publish group state, and only system channels
+/// carry `["t","system"]`. The rows stored here past ingest show which rows
+/// each read can reach.
+/// Mutation: drop the relay-key arm of `filter_to_query_params` → RED (the
+/// stranger-signed row is read). Drop any `narrow_system_discovery` call (REQ,
+/// `/query`, COUNT, `/count`) → RED on that path (the ordinary channel's row
+/// tagged `system` is read). Leave `#p` out of its SQL tag match, or push
+/// only a single `#p` value → RED (a newer open roster fills the page and a
+/// matching roster is cut).
+/// Remove group state from `is_relay_only_kind` → RED (a client publishes it).
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn group_state_reads_by_relay_key_and_system_ids() {
+    let f = fixture().await;
+    let reader = Keys::generate();
+    let other = Keys::generate();
+    let joiner = Keys::generate();
+    let stranger = Keys::generate();
+    let reader_hex = reader.public_key().to_hex();
+
+    let mine = create_channel(&f.state, &f.tenant, &reader, &[&["channel_type", "system"]]).await;
+    let open = create_channel(&f.state, &f.tenant, &other, &[&["channel_type", "system"]]).await;
+    edit_channel(
+        &f.state,
+        &f.tenant,
+        &other,
+        open,
+        &[&["visibility", "open"]],
+    )
+    .await
+    .expect("open the system channel");
+    // A join republishes the open roster strictly after its last one, so it
+    // is newer than the reader's roster and comes first in a page.
+    publish(&f, &joiner, 9021, "", &[&["h", &open.to_string()]]).await;
+    let ordinary = create_channel(&f.state, &f.tenant, &reader, &[]).await;
+    let mine_meta = group_state_id(&f, mine, 39000).await;
+    let open_meta = group_state_id(&f, open, 39000).await;
+    let mine_roster = group_state_id(&f, mine, 39002).await;
+
+    // Clients cannot publish group state.
+    for kind in 39000..=39003u16 {
+        let event = EventBuilder::new(Kind::Custom(kind), "")
+            .tags([Tag::parse(["d", &mine.to_string()]).unwrap()])
+            .sign_with_keys(&reader)
+            .expect("sign");
+        let refused = ingest_event(&f.state, &f.tenant, event, http_auth(&reader)).await;
+        let error = match refused {
+            Ok(_) => panic!("a client kind:{kind} was accepted"),
+            Err(error) => format!("{error:?}"),
+        };
+        assert!(
+            error.contains("relay-only"),
+            "a client kind:{kind}: {error}"
+        );
+    }
+
+    // A row another key signed, stored past ingest, is not group state.
+    let forged = EventBuilder::new(Kind::Custom(39000), "")
+        .tags([
+            Tag::parse(["d", &mine.to_string()]).unwrap(),
+            Tag::parse(["t", "system"]).unwrap(),
+        ])
+        .sign_with_keys(&stranger)
+        .expect("sign");
+    store_directly(&f, mine, &forged).await;
+    let by_id = json!({"kinds": [39000], "#d": [mine.to_string()]});
+    assert_eq!(
+        req(&f, &reader, by_id.clone()).await,
+        vec![mine_meta.clone()],
+        "REQ #d"
+    );
+    assert_eq!(count(&f, &reader, by_id.clone()).await, 1, "COUNT #d");
+    assert_eq!(
+        bridge_ids(bridge(&f, &reader, "/query", json!([by_id])).await),
+        vec![mine_meta.clone()],
+        "/query #d"
+    );
+
+    // A relay-signed row tagged `system` on an ordinary channel is outside
+    // the system channels, so discovery does not list it.
+    let tagged = EventBuilder::new(Kind::Custom(39000), "")
+        .tags([
+            Tag::parse(["d", &ordinary.to_string()]).unwrap(),
+            Tag::parse(["t", "system"]).unwrap(),
+        ])
+        .custom_created_at(nostr::Timestamp::now() + 120)
+        .sign_with_keys(&f.state.relay_keypair)
+        .expect("sign");
+    store_directly(&f, ordinary, &tagged).await;
+    let discovery = json!({"kinds": [39000], "#t": ["system"]});
+    let expected = sorted(vec![mine_meta.clone(), open_meta.clone()]);
+    assert_eq!(
+        sorted(req(&f, &reader, discovery.clone()).await),
+        expected,
+        "REQ #t"
+    );
+    assert_eq!(count(&f, &reader, discovery.clone()).await, 2, "COUNT #t");
+    assert_eq!(
+        sorted(bridge_ids(
+            bridge(&f, &reader, "/query", json!([discovery.clone()])).await
+        )),
+        expected,
+        "/query #t"
+    );
+    assert_eq!(
+        bridge_count(bridge(&f, &reader, "/count", json!([discovery])).await),
+        2,
+        "/count #t"
+    );
+
+    // The reader's own roster fills a one-row page, though the open
+    // channel's roster is newer.
+    let rosters = json!({"kinds": [39002], "#p": [reader_hex], "#t": ["system"], "limit": 1});
+    assert_eq!(
+        req(&f, &reader, rosters.clone()).await,
+        vec![mine_roster.clone()],
+        "REQ roster"
+    );
+    assert_eq!(
+        bridge_ids(bridge(&f, &reader, "/query", json!([rosters])).await),
+        vec![mine_roster.clone()],
+        "/query roster"
+    );
+
+    // A reader with no system channel finds only the open one's metadata.
+    let outsider = Keys::generate();
+    assert_eq!(
+        req(&f, &outsider, json!({"kinds": [39000], "#t": ["system"]})).await,
+        vec![open_meta],
+        "outsider #t"
+    );
+    assert!(
+        req(
+            &f,
+            &outsider,
+            json!({"kinds": [39002], "#p": [outsider.public_key().to_hex()], "#t": ["system"]})
+        )
+        .await
+        .is_empty(),
+        "outsider rosters"
+    );
+
+    // Every `#p` value is matched in SQL, before the limit. A newer open
+    // system roster that names neither value must not fill the page.
+    let third = Keys::generate();
+    let newest = create_channel(&f.state, &f.tenant, &third, &[&["channel_type", "system"]]).await;
+    edit_channel(
+        &f.state,
+        &f.tenant,
+        &third,
+        newest,
+        &[&["visibility", "open"]],
+    )
+    .await
+    .expect("open the newest system channel");
+    // The DB accepts only a roster that matches membership, so build it as
+    // the relay does and only move its timestamp.
+    let newest_scope = Scope::Channel(f.tenant.community(), newest);
+    let newest_record = f.state.db.get_channel(newest_scope).await.expect("channel");
+    let newest_members = f
+        .state
+        .db
+        .get_members(Scope::Channel(f.tenant.community(), newest))
+        .await
+        .expect("members");
+    let newest_roster = EventBuilder::new(Kind::Custom(39002), "")
+        .tags(
+            buzz_db::channel::group_members_tags(
+                &newest.to_string(),
+                Some(&newest_record.identity()),
+                &newest_members,
+            )
+            .expect("roster tags"),
+        )
+        .custom_created_at(nostr::Timestamp::now() + 180)
+        .sign_with_keys(&f.state.relay_keypair)
+        .expect("sign");
+    store_directly(&f, newest, &newest_roster).await;
+    let open_roster = group_state_id(&f, open, 39002).await;
+    let either = json!({
+        "kinds": [39002],
+        "#p": [reader_hex, other.public_key().to_hex()],
+        "#t": ["system"],
+        "limit": 2,
+    });
+    let expected = sorted(vec![mine_roster, open_roster]);
+    assert_eq!(
+        sorted(req(&f, &reader, either.clone()).await),
+        expected,
+        "REQ two #p values"
+    );
+    assert_eq!(
+        sorted(bridge_ids(
+            bridge(&f, &reader, "/query", json!([either])).await
+        )),
+        expected,
+        "/query two #p values"
     );
 }

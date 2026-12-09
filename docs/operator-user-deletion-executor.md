@@ -1,22 +1,44 @@
 # Run and recover a user-deletion workflow
 
-The workflow orders account gating, media cleanup, and per-community content
-cleanup. Real requests stop at the unimplemented account gate; they cannot
-complete through placeholder handlers. Demo requests simulate all stages and
-never delete media or content.
+**Never stop or restart a relay for user deletion, including rehearsals and production.**
 
-Direct `media-batches` and `content-batches` commands remain available for
-operator-controlled cleanup. Neither command installs or enforces the account
-gate. Protection against concurrent writes by the target or their agents remains
-unimplemented; neither command proves full account erasure. Use a disposable
-database and versioned storage bucket when testing. Owned-community workflow
-execution is unsupported.
+**Phase 2 warning.** During cleanup, relays without write enforcement can still accept writes and uploads from the user and their agents, even after the provider revokes access. After deletion, an old key can reconnect wherever relay admission rules allow it. Relay-side enforcement is planned for Phase 3.
+
+In delete mode with a configured provider, the worker blocks the login, waits for media uploads to drain,
+and runs the media and per-community cleanup stages. It then deletes the external
+login and account and checks outstanding community deletions. Read-only previews
+skip both identity stages. Global operator roles, listener registrations and
+feedback can remain after completion.
+The workflow enforces stage order. Standalone content, account, profile and media
+commands also support explicit deletion. Finish the prerequisite stages before
+calling a handler directly. Use a disposable database and versioned storage bucket for tests.
+
+For a community owned exclusively by the user and their direct agents, read-only mode records the community ID and the proposed
+`would_submit` action. Delete mode submits or reuses a child request for separate approval. Its
+`delete_owned_community` stage stays `submitted` while the child is outstanding.
+The worker continues through the approved inventory so independent cleanup and
+other submissions can finish in the same run. Communities with an outside owner at inventory time take the participation cleanup path.
+The approved inventory shows human and agent ownership plus other owner and member counts.
+The child request carries that impact in its reason and follows the ordinary community approval and execution process.
+For each approved community the worker reads its lifecycle from `communities`. A tombstone
+completes the community work. A quiescing or fenced community waits until a rerun observes its tombstone.
+A run waiting on community deletion exits with code 3 and prints the outstanding actions. A full
+run that completes exits with code 0. Reaching the per-invocation stage limit exits with code 3 and asks the operator to resume. An interrupted run exits with code 130. An explicit `--next-step` may exit 0 after its requested step.
+
+Use the [operator runbook](operator-user-deletion.md) for the preview, deletion approval, execution and verification commands.
+
+Both modes accept `--write-row-ids PATH`. If a report ends in a partial row, keep it and resume the same request with a new report path. A valid run creates a private report or appends to an existing report for the same request and mode.
+It records proposals from the stages that actually run, including compound row
+keys, file hashes and storage versions. A proposal can precede a failed batch.
+Media identifies target uploader cleanup by file hash. The file contains
+sensitive identifiers. Each invocation that acquires a worker lease writes an `attempt` record. A retry can select a row again. The regular
+`inspect` command reads the saved stage summaries. An ordinary deletion and a
+read-only run keep independent progress for the same subject.
 
 ## Content batches
 
-Run deletion offline with the relay, workflow engine and external writers stopped.
-Read-only preview does not require stopping them. This command does not install
-a lasting account fence.
+For destructive tests, point the command at a separate disposable database and
+versioned bucket that receive no other writes. Keep serving processes online.
 
 `content-batches` selects the user plus agents owned by that user **in the target
 community**. Ownership in another community does not authorize cleanup here.
@@ -24,12 +46,12 @@ The start record reports excluded agent keys with missing or conflicting local
 ownership. Every batch rechecks ownership; a change aborts the batch. Former
 membership does not prevent cleanup of historical content.
 
-With `--relay-pubkey`, content cleanup also selects private hidden-DM visibility
+With the configured relay signer, workflow content cleanup also selects private hidden-DM visibility
 snapshots (kind 30622) for the user and currently owned agents. A snapshot must be
 signed by that trusted relay, have no channel, and have exactly one canonical
 `d` tag and one `p` tag matching its stored viewer coordinate. Conflicting,
 malformed or untrusted snapshots are left outside the supported scope. Without
-the trusted relay key, these snapshots are not selected. Selected snapshots and
+the trusted relay key, a read-only result names this omission. Delete runs with outstanding work require a trusted relay key before claiming the request. Rerunning a finished request returns 0 without a key. The CLI uses `--relay-pubkey` first, then the saved signer, then the public key from `BUZZ_RELAY_PRIVATE_KEY`. Selected snapshots and
 their dependent delivery records are removed, including historical soft-deleted
 rows. DM conversations, other participants' preferences and encrypted message
 copies are not selected by this rule.
@@ -96,7 +118,7 @@ there is no additional service or database-side workflow function.
 | --- | --- |
 | `buzz-deletion/src/user.rs` | Parse command arguments, call the user/shared stores or worker, print results |
 | `buzz-deletion/src/user/worker.rs` | Claim, heartbeat, call transition, dispatch handler, repeat, release |
-| `buzz-deletion/src/user/handlers.rs` | Dispatch real media/content or synthetic demo actions; save outcomes through the shared store |
+| `buzz-deletion/src/user/handlers.rs` | Dispatch user cleanup; save outcomes through the shared store |
 | `buzz-deletion/src/user/transition.rs` | `UserDeletionTransition.get_next_stage`: recover or choose the next saved position |
 | `buzz-deletion/src/user/workflow.rs` | Allowed user stages, result-based branching, community-progress reconstruction |
 | `buzz-db/src/store/entity_deletion/mod.rs` | Shared store definition and exports; no stage policy |
@@ -109,7 +131,7 @@ there is no additional service or database-side workflow function.
 | `buzz-db/src/store/user_deletion/inventory.rs` | Validate approved inventory and construct handler inputs |
 
 The common store does not know the names `gate_user`, `purge_media`, `purge_content`, or
-`purge_agents`. `UserDeletionTransition` supplies a synchronous decision function
+`purge_profile`. `UserDeletionTransition` supplies a synchronous decision function
 to `EntityDeletionStore.transition_stage`. The store locks the parent and loads
 history, invokes that function while still holding the lock, checks the returned
 operation against the current lifecycle, applies it, and commits. The decision
@@ -124,9 +146,8 @@ ensures that the chosen destination follows the user workflow rules.
 
 User submission and inventory interpretation are deliberately separate from
 common workflow storage, even though they use the same tables. User approval
-runs its inventory validator inside the common approval transaction. Future
-real PostgreSQL deletion operations belong in the user-specific database folder;
-only the media handler currently performs real deletion. Existing community deletion
+runs its inventory validator inside the common approval transaction. Media, content,
+account and profile handlers apply their planned operations in delete mode. Existing community deletion
 continues using its existing implementation.
 
 ## The execution contract
@@ -147,10 +168,9 @@ in `user/workflow.rs`; the database transition transaction contains no
 stage-name comparisons or two-community requirement.
 
 The handler gets the whole row. `metadata_json.inputs` holds the target and
-community input. The handler marks the row running and either saves success
-under `metadata_json.result` or records a failure and retry deadline. Returning
-success from the handler means its outcome was saved, including a retryable
-failure. Failure to save propagates out of the worker.
+community input. The dispatcher starts the stage before calling its handler. It saves a successful
+result under `metadata_json.result`. On a handler error it saves the stage as
+`failed` and the request as `retry_wait`, with the error and retry deadline.
 
 ### Durable state
 
@@ -178,30 +198,43 @@ transition decisions, and builds the set of completed communities. A persisted
 `community_complete` decision covers a community even when a runtime branch
 skipped a stage. Unknown stages, disconnected history, and missing results fail
 without inventing progress. Reads are bounded to 10,000 reached stages and
-inventories to 1,000 communities; these are resource limits, not a demo shape.
+inventories to 1,000 communities.
 
 ### Starting, branching, and finishing
 
 Claiming saves ownership while preserving the lifecycle status. Thus a crash
-between claim and initialization leaves an `approved` request with no stages.
+between claim and initialization leaves an approved deletion or inventoried preview with no stages.
 The first `get_next_stage` creates the configured initial stage and sets the
 parent to `running` in one transaction. A previously started request with no
 current row and no terminal outcome is an error, not permission to create a
 second gate.
 
-The version-1 workflow rules are:
+To clean up Buzz data while keeping the external login, add `--skip-account` to `user-deletions submit` before approval. The saved inventory records this choice. Both external stages then record a successful skip, including on resume. The final account stage advances without waiting for `--cleanup-verified`. The login can remain active during cleanup. Buzz still checks the media drain and completes its local cleanup and final review.
 
-| Stage | Allowed outcome | Runtime choice |
-| --- | --- | --- |
-| `gate_user` | `purge_media` | Enter media only after saved gate success; real gate is not implemented |
-| `purge_media` | Enter communities | After saved success, select the first uncovered community |
-| `purge_content` | `purge_agents` or community complete | Real cleanup continues to agent cleanup; demos read saved `result.has_agents` |
-| `purge_agents` | Community complete | Mark this community covered |
+Without that option, a matching provider `404 account_not_found` at either stage records the external account as absent. If the account was absent at the block step, the final step requires cleanup verification and skips the delete call. Other errors require inspection.
 
-After a community completes, select the first uncovered community in inventory
-order. After all are covered, finish the request. Missing `has_agents` is an
-error, not an implicit skip. The inventory's version selects the currently
-supported rules; future versions must retain the rules needed by active requests.
+New requests run `gate_user`, `wait_for_draining`, then `purge_media` across communities.
+For each participant the order is `purge_content`, `purge_account`, then
+`purge_profile`. For an owner it is `delete_owned_community`. The worker picks
+the next uncovered community from the frozen inventory. After the last one it
+reaches `delete_account`. After independently verifying the Buzz cleanup for
+this request, rerun with `--delete --cleanup-verified`. The worker asks the provider to finish account deletion. A matching
+receipt advances the request to `wait_for_completion`. Read-only mode records a
+successful skip at both identity stages and advances without contacting the provider. In read-only mode the profile stage
+records outstanding prerequisites it observes while previous stages leave rows in place.
+
+The final stage also saves a summary. In delete mode it checks each outstanding
+community request. While a child needs approval, execution or intervention, the
+parent stays `running` and releases its lease. Inspect the final stage's
+`metadata_json.waiting.summary.remaining` for each community, child request ID,
+state and next action. Running the same user request again refreshes those
+observations. Each community reaching its tombstone completes its existing owned
+stage. Once all required stages finish, the final result contains an empty
+`summary.remaining` and lists skipped placeholders under `skipped_unimplemented`.
+Rerunning an older request that completed immediately after delegation restores
+the final review without replaying earlier cleanup.
+
+The worker validates the saved workflow version before execution.
 No full execution plan is created upfront.
 
 If the real `purge_db` keeps any of the user's messages in a channel, it must
@@ -217,7 +250,7 @@ source of truth. An old non-current stage is never transitioned twice.
 
 | Restart point | Recovery |
 | --- | --- |
-| Before the first transition | Initialize an approved request with empty history |
+| Before the first transition | Initialize an inventoried preview or approved deletion with empty history |
 | During a handler | Resume the unfinished current row after lease takeover |
 | After a saved failure | Wait for the deadline, then retry the same row |
 | After saved success, before transition | Process the completed current row's saved result; do not rerun its handler |
@@ -239,9 +272,8 @@ its result may repeat that handler.
 
 Build `buzz-admin`, configure `DATABASE_URL` and the `BUZZ_S3_*` variables, and
 apply the schema using the operator procedure in [database.md](database.md).
-Use a real test public key and versioned test bucket. Stop every writer before
-running with `--delete`; neither the dummy gate nor a database lease prevents
-new uploads. Never point these examples at a live account for a smoke test.
+Use a test public key, an isolated test database and a versioned test bucket.
+Configure the identity provider for the test environment before a delete rehearsal. Never point these examples at a live account for a smoke test.
 
 The direct command uses the same media implementation without creating a workflow:
 
@@ -259,22 +291,54 @@ REQUEST_ID=$(printf '%s\n' "$REQUEST_JSON" | jq -r '.id')
 INVENTORY_DIGEST=$(printf '%s\n' "$REQUEST_JSON" | jq -r '.inventory_digest')
 ./target/debug/buzz-admin user-deletions approve "$REQUEST_ID" \
   --approved-by operator-b --inventory-digest "$INVENTORY_DIGEST"
-./target/debug/buzz-admin user-deletions run "$REQUEST_ID" --next-step
+./target/debug/buzz-admin user-deletions run "$REQUEST_ID" --next-step --delete
 ./target/debug/buzz-admin user-deletions inspect "$REQUEST_ID"
 ./target/debug/buzz-admin user-deletions run "$REQUEST_ID" --next-step --delete
 ./target/debug/buzz-admin user-deletions inspect "$REQUEST_ID"
 ./target/debug/buzz-admin user-deletions run "$REQUEST_ID" --delete
 ```
 
-Approval creates no stages. A real run requires `--delete`, then refuses the
-unimplemented `gate_user` handler and leaves it pending. Repeating the run does
-not fabricate progress. Use `--target demo:example` instead of `--pubkey` at
-submission to exercise the full synthetic workflow without deletion.
+Set `BUZZ_USER_DELETION_IDENTITY_BASE_URL` to the adapter base URL, for example
+`https://identity.example.org/adapter`. The worker appends `/v1/identity/block-access`
+and `/v1/identity/delete-account` to that base. For local-only deletion, omit all
+`BUZZ_USER_DELETION_IDENTITY_*` settings.
+
+The HTTP deadline defaults to 30 seconds. Set `BUZZ_USER_DELETION_IDENTITY_TIMEOUT_SECS`
+to a value from 1 to 120 to override it. The worker uses its workload identity. In a
+relay pod it uses the relay service account. Configure mutual TLS and permit that
+identity to POST to both routes. The client accepts HTTPS, mesh HTTP to a
+cluster Service, and HTTP to numeric loopback. It disables redirects, proxies
+and automatic retries.
+
+Each call sends the request ID and the saved target key. The block response
+must match both and confirm that the login was blocked and access revoked.
+The final response must match the request ID and key and confirm account deletion.
+The operator's cleanup verification stays local to Buzz. If a call has an uncertain
+outcome, the worker saves an inspection marker and stops. Check the original
+account before taking further action. If a saved stage is unrecognized or the block receipt cannot be tied to the
+configured provider, the worker stops before contacting the provider again.
+A saved `delete_account` result with a matching deletion receipt advances to
+final review without another call.
+
+Approval creates no stages. The first delete step saves the verified block receipt
+for `gate_user` and advances to `wait_for_draining`. The second step checks
+current upload tickets for the user and their agents. Active matching tickets
+or tickets with an unknown uploader keep the stage current. The worker records
+counts in `metadata_json.waiting.activity`, releases its lease, and exits with
+code 3. Rerun the same request to check again. When the tickets clear, the
+worker advances to `purge_media`. Requests that already committed the older
+transition to media resume from their saved position.
 
 The routing requires saved gate success before media, and saved media success
-before community cleanup. A media failure keeps the same stage current; resume
-after the saved retry deadline using the same request ID. A saved completed
-media stage is transitioned without running media again.
+before community cleanup. For a stage with a scheduled retry, fix its reported error and rerun
+the same request after its retry deadline. An uncertain identity-provider outcome
+requires inspection of the original account and stays paused. Reuse the same report path to append the next attempt.
+
+```bash
+./target/debug/buzz-admin user-deletions run "$REQUEST_ID" --delete --write-row-ids rows.ndjson
+```
+
+The worker resumes the saved stage and skips handlers recorded as completed.
 
 `--next-step` executes one handler, transitions, and releases the lease. Without
 it, an invocation executes up to 100 handlers. The worker prints an inspection
@@ -282,9 +346,6 @@ JSON document; media's file report goes to stderr. The direct command prints the
 file report on stdout. Each file has its hash, filename when present,
 keep/delete decision, versions, and outcome counts; uploader lists are omitted.
 
-`--fail-stage purge_content`, `--stage-delay-ms`, and `--demo-no-agents-in` exercise
-placeholder failures and branching only. Demo media success is synthetic; real requests reject these controls.
-An injected community failure preserves the same retry semantics as before.
 Ctrl-C releases the worker lease; after an abrupt kill wait for lease expiry.
 
 ## Shared agent discovery
@@ -300,8 +361,7 @@ Every invocation and retry discovers again. Content, account, and profile
 handlers use the utility inside their existing batch transactions with row
 locks when rechecking ownership. Profile cleanup compares against the identities
 that remain after its own committed batches. Media discovers once per invocation
-and uses that snapshot through inventory and deletion. Writers must remain
-stopped throughout the operation.
+and uses that snapshot through inventory and deletion. Concurrent writes can invalidate this snapshot.
 
 Discovery preserves each caller's existing limits: media, content and profile
 allow 10,000 distinct identities including the human; account discovery allows
@@ -324,7 +384,16 @@ own uploads are global targets; an agent's uploads are targets only in communiti
 where that human currently owns it. A missing profile or a different owner in
 another community does not authorize cleanup there. Ownership rows must remain
 until media and other dependent handlers finish.
-Candidate hashes come from `media_uploaders`, `media_uploaded` audit entries,
+
+Preview and deletion discover candidates from the relay's `media_uploaders`
+and `media_uploaded` audit records. For each candidate the worker checks
+historical storage claims to protect shared files. An empty result means
+the relay has no known uploads for the target. If tracking or backfill is
+incomplete, an empty result cannot establish that the user never uploaded.
+Set `BUZZ_MEDIA_FULL_S3_SCAN=true` to also discover candidates from historical
+S3 upload records. This bucket-wide scan defaults to false.
+
+With historical S3 discovery, candidate hashes come from `media_uploaders`, `media_uploaded` audit entries,
 and storage upload claims. A bounded database query combines candidate discovery
 with outside-uploader classification. Storage-only candidates receive the same
 hash-restricted database check in batches. Current membership is not a safe
@@ -336,7 +405,7 @@ file, including the same agent's uploads in an unowned community. No per-file
 owner-list query is made. The report retains its deduplicated `target_pubkeys`;
 community ownership is used internally for every media decision.
 
-Storage discovery scans `_uploads/` for target claims, then reads candidate
+Historical S3 discovery scans `_uploads/` for target claims, then reads candidate
 claims in a second `_uploads/` listing to protect outside claims encountered
 before a target claim. Blob and thumbnail versions are listed by `{hash}.`
 prefix, never by an empty bucket prefix. A separate `_meta/` listing covers
@@ -363,7 +432,6 @@ Shared files retain storage claims and audit history, even after the target's
 uploader rows are removed. Those historical claims can protect a blob after
 both uploaders have left; claim retirement is not implemented here. A bare blob
 with no surviving attribution cannot be assigned to a user by this handler.
-The result always reports `account_erasure_complete: false`.
 
 ## Index rollout
 
@@ -395,3 +463,22 @@ The normal sqlx migration-version rollback constraints still apply: recover
 with a corrected binary retaining the migration history, rather than deleting
 migration records or changing checksums. Workflow requests and history are
 retained for inspection; this scaffold has no automatic retention job.
+
+### Uploads between the gate and media cleanup
+
+Apply migration 0111 before upgrading upload-serving relays. Each upgraded relay
+checks for the uploader column at startup. Once every upload server is upgraded,
+allow older tickets with unknown uploaders to finish or expire before starting
+deletions. An active ticket with an unknown uploader holds the workflow at the drain.
+
+In Phase 2 the block receipt confirms that the provider revoked access. The
+drain can see committed upload tickets. A relay without write enforcement can
+still admit a new upload after the drain checks. Phase 3 relay enforcement
+must coordinate admission with ticket creation on every serving replica so an
+upload admitted just before the block has a visible ticket or is refused
+before writing.
+
+The drain counts the user's own tickets and tickets from agents they currently
+own in the upload's community, matching media cleanup's ownership rule.
+If a blocking ticket is active, the worker exits with code 3. Keep the gate
+closed and rerun the same request later.

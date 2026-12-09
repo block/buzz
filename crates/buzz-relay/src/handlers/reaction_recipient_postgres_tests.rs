@@ -117,7 +117,7 @@ async fn store_relay_signed(
         .expect("sign relay message");
     state
         .db
-        .insert_event(tenant.community(), &event, Some(channel_id))
+        .insert_event(buzz_db::Scope::Channel(tenant.community(), channel_id), &event)
         .await
         .expect("store relay-signed message");
     event

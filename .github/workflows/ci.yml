@@ -11,7 +11,6 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   BUZZ_TEST_POSTGRES_PASSWORD: buzz_dev
-  PLAYWRIGHT_BROWSERS_PATH: ${{ github.workspace }}/.cache/ms-playwright
 
 jobs:
   changes:
@@ -25,16 +24,13 @@ jobs:
       pull-requests: read
     outputs:
       rust: ${{ steps.selection.outputs.rust }}
-      desktop: ${{ steps.selection.outputs.desktop }}
-      desktop-rust: ${{ steps.selection.outputs.desktop-rust }}
+      git-gate: ${{ steps.selection.outputs.git-gate }}
       web: ${{ steps.selection.outputs.web }}
-      mobile: ${{ steps.selection.outputs.mobile }}
-      mobile-native: ${{ steps.selection.outputs.mobile-native }}
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
           fetch-depth: 2
-      - uses: cashapp/activate-hermit@cea9af7913204a965fd488637a8d1811bba2e616 # v1
+      - uses: $/.github/actions/setup
       # The first call of each Hermit tool downloads it. A stalled Node download
       # hung the selection step until this job's cap cancelled every gate. One
       # invocation fetches both tools, so its worst case (under 6 minutes)
@@ -52,10 +48,14 @@ jobs:
           filters: |
             rust:
               - 'crates/**'
+              # Every workspace member outside crates/ (Cargo.toml `members`).
+              # scripts/ci-selection.test.mjs fails when one is missing.
+              - 'examples/countdown-bot/**'
               - 'migrations/**'
               - 'schema/**'
               - 'Cargo.toml'
               - 'Cargo.lock'
+              - 'scripts/*-sqlx-boundary.py'
               - 'rust-toolchain.toml'
               - '.config/nextest.toml'
               - 'scripts/postgres-test-*.sh'
@@ -64,12 +64,19 @@ jobs:
               - 'scripts/start-relay-for-tests.sh'
               - 'bin/pgschema'
               - 'bin/.pgschema-*.pkg'
+              - 'bin/verus'
+              - 'bin/cargo-verus'
+              - 'bin/.verus-*.pkg'
+              - 'bin/packages/verus.hcl'
+              - 'bin/hermit.hcl'
+              - 'scripts/verify-git-gate.sh'
               - 'scripts/check-postgres-test-discovery.py'
               - 'scripts/test-postgres-test-discovery.sh'
               - 'scripts/test-postgres-test-wrapper.sh'
               - 'deny.toml'
               - '.github/workflows/ci.yml'
               - '.github/workflows/_ci-*.yml'
+              - '.github/actions/**'
               - 'docker-compose.yml'
               - 'docker-compose.ci.yml'
               - 'scripts/run-tests.sh'
@@ -78,73 +85,33 @@ jobs:
               - 'scripts/ci-apt-retry.sh'
               - 'scripts/ci-hermit-retry.sh'
               - 'Justfile'
-            desktop:
-              - '.github/workflows/ci.yml'
-              - '.github/workflows/_ci-desktop.yml'
-              - 'scripts/ci-apt-retry.sh'
+            # What can change the Verus proof of buzz-git-gate. Each path also
+            # selects rust, whose Unit Tests job runs the proof.
+            git-gate:
+              - 'crates/buzz-git-gate/**'
+              - 'scripts/verify-git-gate.sh'
+              - 'bin/verus'
+              - 'bin/cargo-verus'
+              - 'bin/.verus-*.pkg'
+              - 'bin/packages/verus.hcl'
+              - 'bin/hermit.hcl'
+              - 'rust-toolchain.toml'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
               - 'Justfile'
-              - 'scripts/generate-macos-icon.py'
-              - 'scripts/macos-icon.sh'
-              - 'bin/uv'
-              - 'bin/.uv-*.pkg'
-              - 'scripts/model-capabilities.json'
-              - 'scripts/normative-corpus.json'
-              - 'desktop/**'
-              - 'pnpm-lock.yaml'
-              - 'scripts/flake-check.mjs'
-              - 'scripts/flake-check.test.mjs'
-              - '.github/workflows/_ci-flake.yml'
-            desktop-rust:
-              - 'desktop/src-tauri/**'
-            web:
-              - 'web/**'
-              - 'pnpm-lock.yaml'
-            mobile:
-              - 'mobile/**'
-              - 'bin/flutter'
-              - 'bin/dart'
-              - 'bin/.flutter-*.pkg'
-              - 'Justfile'
-              - 'scripts/test-mobile-gateway-recipes.sh'
-              - 'scripts/test-mobile-pagination.sh'
-              - 'scripts/test-mobile-pagination-accessibility.sh'
-              - 'scripts/test-mobile-carousel.sh'
-              - 'scripts/test-mobile-member-picker.sh'
-              - 'scripts/test-mobile-setting-menu.sh'
-              - 'scripts/test-mobile-create-channel-accessibility.sh'
-              - 'scripts/mobile-release.sh'
-              - 'scripts/mobile-release-source.sh'
-              - 'scripts/mobile-worktree-overrides.sh'
-              - 'scripts/mobile-worktree-clean.sh'
-              - 'scripts/release-rulesets.sh'
-              - 'scripts/test-mobile-release-contract.sh'
-              - 'scripts/test-mobile-worktree-overrides.sh'
               - 'scripts/ci-hermit-retry.sh'
+              - '.github/actions/**'
               - '.github/workflows/ci.yml'
-              - '.github/workflows/_ci-*.yml'
-            # What the Mobile Swift Native lane compiles and runs. Dart-only
-            # changes skip its simulator build; the Release lane still builds
-            # iOS for every mobile change.
-            mobile-native:
-              - 'mobile/ios/**'
-              - 'mobile/packages/**'
-              # Native code loads fonts and emoji data from the Flutter asset
-              # bundle, and the Xcode build runs a script from mobile/scripts.
-              - 'mobile/assets/**'
-              - 'mobile/scripts/**'
-              - 'mobile/pubspec.yaml'
-              - 'mobile/pubspec.lock'
-              - 'bin/flutter'
-              - 'bin/dart'
-              - 'bin/.flutter-*.pkg'
-              - 'scripts/test-mobile-pagination.sh'
-              - 'scripts/test-mobile-pagination-accessibility.sh'
-              - 'scripts/test-mobile-carousel.sh'
-              - 'scripts/test-mobile-member-picker.sh'
-              - 'scripts/test-mobile-setting-menu.sh'
-              - 'scripts/test-mobile-create-channel-accessibility.sh'
+              - '.github/workflows/_ci-rust.yml'
+            web:
               - '.github/workflows/ci.yml'
               - '.github/workflows/_ci-clients.yml'
+              - '.github/actions/**'
+              - 'scripts/ci-hermit-retry.sh'
+              - 'scripts/ci-apt-retry.sh'
+              - 'Justfile'
+              - 'web/**'
+              - 'pnpm-lock.yaml'
       - name: Select runtime suites conservatively at the PR file-list limit
         id: selection
         env:
@@ -159,18 +126,6 @@ jobs:
         run: scripts/test-release-ref-contract.sh
       - name: Relay image eligibility contract
         run: scripts/test-relay-image-eligibility-workflow.sh
-      - name: Desktop release candidate contract
-        run: scripts/test-desktop-release-candidate.sh
-      - name: OSS desktop promotion contract
-        run: |
-          scripts/test-oss-desktop-promotion.sh
-          scripts/test-oss-desktop-promotion-behavior.sh
-      - name: Mobile release contract
-        run: scripts/test-mobile-release-contract.sh
-      - name: Desktop instance environment contract
-        run: scripts/test-desktop-instance-detection.sh
-      - name: Mobile worktree identity contract
-        run: scripts/test-mobile-worktree-overrides.sh
       - name: Codex security review contract
         run: just security-review-check
       - name: Rust cache contract
@@ -185,6 +140,8 @@ jobs:
         run: scripts/test-ci-required-context-isolation.sh
       - name: CI path selection regression tests
         run: node --test scripts/ci-selection.test.mjs scripts/ci-required-gates.test.mjs scripts/ci-apt-retry.test.mjs scripts/ci-hermit-retry.test.mjs
+      - name: Flake check selection tests
+        run: node --test scripts/flake-check.test.mjs
       - name: File size policy
         run: just file-size-check
 
@@ -198,11 +155,11 @@ jobs:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
       - name: Check for dead API token references in client code
         run: |
-          # Fail if dead API token patterns reappear in desktop, mobile, docs, or config.
+          # Fail if dead API token patterns reappear in docs or config.
           # Relay crates are excluded — they still use token auth internally.
           PATTERNS='TokenScope|MintTokenResponse|hasApiToken|spr_tok_'
-          PATHS='desktop/src/ desktop/tests/ mobile/test/ mobile/lib/ .env.example'
-          EXCLUDES='--exclude-dir=node_modules --exclude-dir=.dart_tool'
+          PATHS='.env.example'
+          EXCLUDES='--exclude-dir=node_modules'
           if grep -rn $EXCLUDES -E "$PATTERNS" $PATHS 2>/dev/null; then
             echo "::error::Dead API token references found in client code. See above."
             exit 1
@@ -212,99 +169,57 @@ jobs:
   rust:
     name: Rust
     needs: [changes]
-    if: github.event_name == 'push' || needs.changes.outputs.rust == 'true' || needs.changes.outputs.desktop-rust == 'true'
-    uses: ./.github/workflows/_ci-rust.yml
+    if: github.event_name == 'push' || needs.changes.outputs.rust == 'true'
+    uses: $/.github/workflows/_ci-rust.yml
     with:
       rust: ${{ needs.changes.outputs.rust == 'true' }}
-      desktop_rust: ${{ needs.changes.outputs.desktop-rust == 'true' }}
+      git_gate: ${{ needs.changes.outputs.git-gate == 'true' }}
       lane: required
 
   rust-cross-compile-domain:
     name: Rust Cross-Compile
     needs: [changes]
     if: github.event_name == 'push' || needs.changes.outputs.rust == 'true'
-    uses: ./.github/workflows/_ci-rust.yml
+    uses: $/.github/workflows/_ci-rust.yml
     with:
       rust: ${{ needs.changes.outputs.rust == 'true' }}
-      desktop_rust: ${{ needs.changes.outputs.desktop-rust == 'true' }}
+      git_gate: ${{ needs.changes.outputs.git-gate == 'true' }}
       lane: cross-compile
-
-  desktop-domain:
-    name: Desktop Domain
-    needs: [changes]
-    if: github.event_name == 'push' || needs.changes.outputs.desktop == 'true' || needs.changes.outputs.desktop-rust == 'true' || needs.changes.outputs.rust == 'true'
-    uses: ./.github/workflows/_ci-desktop.yml
-    with:
-      rust: ${{ needs.changes.outputs.rust == 'true' }}
-      desktop: ${{ needs.changes.outputs.desktop == 'true' }}
-      desktop_rust: ${{ needs.changes.outputs.desktop-rust == 'true' }}
 
   relay-artifacts-domain:
     name: Relay Artifact Producer
     needs: [changes]
-    if: github.event_name == 'push' || needs.changes.outputs.desktop == 'true' || needs.changes.outputs.desktop-rust == 'true' || needs.changes.outputs.rust == 'true'
-    uses: ./.github/workflows/_ci-relay.yml
+    if: github.event_name == 'push' || needs.changes.outputs.rust == 'true'
+    uses: $/.github/workflows/_ci-relay.yml
     with:
       rust: ${{ needs.changes.outputs.rust == 'true' }}
-      desktop: ${{ needs.changes.outputs.desktop == 'true' }}
-      desktop_rust: ${{ needs.changes.outputs.desktop-rust == 'true' }}
       lane: artifacts
 
   postgres-domain:
     name: PostgreSQL Domain
     needs: [changes, relay-artifacts-domain]
     if: github.event_name == 'push' || needs.changes.outputs.rust == 'true'
-    uses: ./.github/workflows/_ci-relay.yml
+    uses: $/.github/workflows/_ci-relay.yml
     with:
       rust: ${{ needs.changes.outputs.rust == 'true' }}
-      desktop: ${{ needs.changes.outputs.desktop == 'true' }}
-      desktop_rust: ${{ needs.changes.outputs.desktop-rust == 'true' }}
       lane: postgres
-
-  desktop-macos-domain:
-    name: Desktop macOS Domain
-    needs: [changes]
-    if: github.event_name == 'push' || needs.changes.outputs.desktop == 'true' || needs.changes.outputs.desktop-rust == 'true' || needs.changes.outputs.rust == 'true'
-    uses: ./.github/workflows/_ci-desktop-macos.yml
-    with:
-      rust: ${{ needs.changes.outputs.rust == 'true' }}
-      desktop: ${{ needs.changes.outputs.desktop == 'true' }}
-      desktop_rust: ${{ needs.changes.outputs.desktop-rust == 'true' }}
 
   relay-domain:
     name: Relay and PostgreSQL
     needs: [changes, relay-artifacts-domain]
-    if: github.event_name == 'push' || needs.changes.outputs.desktop == 'true' || needs.changes.outputs.desktop-rust == 'true' || needs.changes.outputs.rust == 'true'
-    uses: ./.github/workflows/_ci-relay.yml
+    if: github.event_name == 'push' || needs.changes.outputs.rust == 'true'
+    uses: $/.github/workflows/_ci-relay.yml
     with:
       rust: ${{ needs.changes.outputs.rust == 'true' }}
-      desktop: ${{ needs.changes.outputs.desktop == 'true' }}
-      desktop_rust: ${{ needs.changes.outputs.desktop-rust == 'true' }}
       lane: required
 
   clients:
     name: Clients
     needs: [changes]
-    if: github.event_name == 'push' || needs.changes.outputs.web == 'true' || needs.changes.outputs.mobile == 'true'
-    uses: ./.github/workflows/_ci-clients.yml
+    if: github.event_name == 'push' || needs.changes.outputs.web == 'true'
+    uses: $/.github/workflows/_ci-clients.yml
     with:
       web: ${{ needs.changes.outputs.web == 'true' }}
-      mobile: ${{ needs.changes.outputs.mobile == 'true' }}
-      lane: required
-
-  mobile-swift-domain:
-    name: Mobile Swift Domain
-    needs: [changes]
-    if: needs.changes.outputs.mobile == 'true'
-    uses: ./.github/workflows/_ci-clients.yml
-    with:
-      web: ${{ needs.changes.outputs.web == 'true' }}
-      mobile: ${{ needs.changes.outputs.mobile == 'true' }}
-      # Pull requests skip the Native lane for changes outside its paths. A
-      # push still runs it for every mobile change, so a Dart change that
-      # breaks a native test fails on its own commit.
-      mobile_native: ${{ github.event_name == 'push' || needs.changes.outputs.mobile-native == 'true' }}
-      lane: mobile-swift
 
   # Advisory flake check: repeats the tests a pull request changes. Its lanes
   # skip when no test changed and none of the required gates below reads them;
@@ -312,19 +227,19 @@ jobs:
   flake-check:
     name: Flake Check
     if: github.event_name == 'pull_request'
-    uses: ./.github/workflows/_ci-flake.yml
+    uses: $/.github/workflows/_ci-flake.yml
 
   security-domain:
     name: Security Domain
     needs: [changes]
     if: github.event_name == 'push' || needs.changes.outputs.rust == 'true'
-    uses: ./.github/workflows/_ci-security.yml
+    uses: $/.github/workflows/_ci-security.yml
     with:
       rust: ${{ needs.changes.outputs.rust == 'true' }}
 
   rust-lint:
     name: Rust Lint
-    if: always() && (needs.changes.result != 'success' || ((github.event_name == 'push' || needs.changes.outputs.rust == 'true' || needs.changes.outputs.desktop-rust == 'true')))
+    if: always() && (needs.changes.result != 'success' || ((github.event_name == 'push' || needs.changes.outputs.rust == 'true')))
     needs: [changes, rust]
     runs-on: ubuntu-26.04
     timeout-minutes: 5
@@ -352,7 +267,7 @@ jobs:
 
   windows-rust:
     name: Windows Rust (x86_64-pc-windows-msvc)
-    if: always() && (needs.changes.result != 'success' || ((github.event_name == 'push' || needs.changes.outputs.rust == 'true' || needs.changes.outputs.desktop-rust == 'true')))
+    if: always() && (needs.changes.result != 'success' || ((github.event_name == 'push' || needs.changes.outputs.rust == 'true')))
     needs: [changes, rust]
     runs-on: ubuntu-26.04
     timeout-minutes: 5
@@ -364,37 +279,9 @@ jobs:
           RESULT: ${{ needs.rust.outputs.windows_rust_result }}
         run: test "$SELECTION_RESULT" = success && test "$RESULT" = success
 
-  desktop:
-    name: Desktop
-    if: always() && (needs.changes.result != 'success' || ((github.event_name == 'push' || needs.changes.outputs.desktop == 'true' || needs.changes.outputs.desktop-rust == 'true' || needs.changes.outputs.rust == 'true')))
-    needs: [changes, desktop-domain]
-    runs-on: ubuntu-26.04
-    timeout-minutes: 5
-    permissions: {}
-    steps:
-      - name: Check Desktop result
-        env:
-          SELECTION_RESULT: ${{ needs.changes.result }}
-          RESULT: ${{ needs.desktop-domain.outputs.desktop_result }}
-        run: test "$SELECTION_RESULT" = success && test "$RESULT" = success
-
-  desktop-build-macos:
-    name: Desktop Build (macOS)
-    if: always() && (needs.changes.result != 'success' || ((github.event_name == 'push' || needs.changes.outputs.desktop == 'true' || needs.changes.outputs.desktop-rust == 'true' || needs.changes.outputs.rust == 'true')))
-    needs: [changes, desktop-macos-domain]
-    runs-on: ubuntu-26.04
-    timeout-minutes: 5
-    permissions: {}
-    steps:
-      - name: Check Desktop Build (macOS) result
-        env:
-          SELECTION_RESULT: ${{ needs.changes.result }}
-          RESULT: ${{ needs.desktop-macos-domain.outputs.desktop_macos_result }}
-        run: test "$SELECTION_RESULT" = success && test "$RESULT" = success
-
   desktop-e2e-relay:
     name: Desktop E2E Relay
-    if: always() && (needs.changes.result != 'success' || ((github.event_name == 'push' || needs.changes.outputs.desktop == 'true' || needs.changes.outputs.desktop-rust == 'true' || needs.changes.outputs.rust == 'true')))
+    if: always() && (needs.changes.result != 'success' || ((github.event_name == 'push' || needs.changes.outputs.rust == 'true')))
     needs: [changes, relay-artifacts-domain]
     runs-on: ubuntu-26.04
     timeout-minutes: 5
@@ -404,20 +291,6 @@ jobs:
         env:
           SELECTION_RESULT: ${{ needs.changes.result }}
           RESULT: ${{ needs.relay-artifacts-domain.outputs.desktop_e2e_relay_result }}
-        run: test "$SELECTION_RESULT" = success && test "$RESULT" = success
-
-  desktop-e2e-integration:
-    name: Desktop E2E Integration
-    if: always() && (needs.changes.result != 'success' || (needs.relay-artifacts-domain.result == 'success' && (github.event_name == 'push' || needs.changes.outputs.desktop == 'true' || needs.changes.outputs.desktop-rust == 'true' || needs.changes.outputs.rust == 'true')))
-    needs: [changes, relay-artifacts-domain, relay-domain]
-    runs-on: ubuntu-26.04
-    timeout-minutes: 5
-    permissions: {}
-    steps:
-      - name: Check Desktop E2E Integration result
-        env:
-          SELECTION_RESULT: ${{ needs.changes.result }}
-          RESULT: ${{ needs.relay-domain.outputs.desktop_e2e_integration_result }}
         run: test "$SELECTION_RESULT" = success && test "$RESULT" = success
 
   backend-integration:
@@ -474,20 +347,6 @@ jobs:
         env:
           SELECTION_RESULT: ${{ needs.changes.result }}
           RESULT: ${{ needs.clients.outputs.web_result }}
-        run: test "$SELECTION_RESULT" = success && test "$RESULT" = success
-
-  mobile:
-    name: Mobile
-    if: always() && (needs.changes.result != 'success' || ((github.event_name == 'push' || needs.changes.outputs.mobile == 'true')))
-    needs: [changes, clients]
-    runs-on: ubuntu-26.04
-    timeout-minutes: 5
-    permissions: {}
-    steps:
-      - name: Check Mobile result
-        env:
-          SELECTION_RESULT: ${{ needs.changes.result }}
-          RESULT: ${{ needs.clients.outputs.mobile_result }}
         run: test "$SELECTION_RESULT" = success && test "$RESULT" = success
 
   security:

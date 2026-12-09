@@ -1,6 +1,9 @@
 //! Tombstone-aware ownership recovery through the authenticated Nostr bridge.
 //! Run against a local development relay with `--ignored`.
 
+// Test code may use the production bans in clippy.toml.
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
+
 use nostr::{Event, EventBuilder, Keys, Kind, Tag};
 use serde_json::{json, Value};
 

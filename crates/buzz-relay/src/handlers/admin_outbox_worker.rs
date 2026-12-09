@@ -12,6 +12,7 @@
 //! - `affected_user_notice`: send a moderation DM to the actioned user (the
 //!   author whose content was deleted, or the kicked/banned/timed-out user).
 
+use buzz_db::Scope;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -41,7 +42,7 @@ pub async fn run(state: Arc<AppState>) {
         let lease_until = Utc::now() + chrono::Duration::seconds(LEASE_SECS);
         let batch = match state
             .db
-            .claim_pending_admin_outbox_batch(&worker_id, lease_until, BATCH_SIZE)
+            .claim_pending_admin_outbox_batch(Scope::Fleet, &worker_id, lease_until, BATCH_SIZE)
             .await
         {
             Ok(rows) => rows,
@@ -82,7 +83,7 @@ pub(crate) async fn deliver_one(state: &Arc<AppState>, row: &OutboxRecord) {
         Ok(()) => {
             match state
                 .db
-                .mark_admin_outbox_delivered(row.id, row.claim_token)
+                .mark_admin_outbox_delivered(Scope::Fleet, row.id, row.claim_token)
                 .await
             {
                 Ok(true) => {
@@ -117,7 +118,7 @@ pub(crate) async fn deliver_one(state: &Arc<AppState>, row: &OutboxRecord) {
             );
             match state
                 .db
-                .fail_admin_outbox_row(row.id, row.claim_token, &e)
+                .fail_admin_outbox_row(Scope::Fleet, row.id, row.claim_token, &e)
                 .await
             {
                 Ok(true) => {}
@@ -142,7 +143,7 @@ async fn resolve_tenant(
 ) -> Result<buzz_core::tenant::TenantContext, String> {
     let host = state
         .db
-        .lookup_community_host(community_id)
+        .lookup_community_host(Scope::Fleet, community_id)
         .await
         .map_err(|e| format!("{task_type}: host lookup failed: {e}"))?
         .ok_or_else(|| format!("{task_type}: community not found"))?;
@@ -215,7 +216,7 @@ async fn deliver_tombstone(state: &Arc<AppState>, row: &OutboxRecord) -> Result<
     .map_err(|e| format!("tombstone: system message failed: {e}"))
 }
 
-/// Deliver a system message for a kick action.
+/// Deliver a system message for a kick action; a group gets none.
 async fn deliver_system_message(state: &Arc<AppState>, row: &OutboxRecord) -> Result<(), String> {
     let payload = &row.payload;
     let community_uuid: Uuid = payload["community_id"]
@@ -235,10 +236,16 @@ async fn deliver_system_message(state: &Arc<AppState>, row: &OutboxRecord) -> Re
     let community_id = buzz_core::CommunityId::from_uuid(community_uuid);
     let tenant = resolve_tenant(state, community_id, "system_message").await?;
 
-    crate::handlers::side_effects::emit_system_message(
+    // A group keeps no member notices (see `emit_member_notice`); a failed
+    // type read fails the row, which is retried.
+    let group = crate::handlers::side_effects::channel_is_group(&tenant, state, channel_id)
+        .await
+        .map_err(|e| format!("system_message: channel type read failed: {e}"))?;
+    crate::handlers::side_effects::emit_member_notice(
         &tenant,
         state,
         channel_id,
+        group,
         serde_json::json!({
             "type": "admin_kick",
             "target": target_hex,
@@ -268,7 +275,7 @@ async fn deliver_reporter_notice(state: &Arc<AppState>, row: &OutboxRecord) -> R
     // Load the action record to find the report_id.
     let action = state
         .db
-        .get_admin_action(action_id)
+        .get_admin_action(Scope::Fleet, action_id)
         .await
         .map_err(|e| format!("reporter_notice: action lookup failed: {e}"))?
         .ok_or_else(|| "reporter_notice: action not found".to_string())?;
@@ -281,7 +288,7 @@ async fn deliver_reporter_notice(state: &Arc<AppState>, row: &OutboxRecord) -> R
     // Load the report to find reporter_pubkey (hex string in AdminReportDetail).
     let report = state
         .db
-        .admin_get_report(report_id)
+        .admin_get_report(Scope::Fleet, report_id)
         .await
         .map_err(|e| format!("reporter_notice: report lookup failed: {e}"))?
         .ok_or_else(|| "reporter_notice: report not found".to_string())?;

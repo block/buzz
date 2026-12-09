@@ -11,8 +11,8 @@ use sqlx::{PgConnection, PgPool, QueryBuilder, Row};
 use uuid::Uuid;
 
 use crate::{
-    event::row_to_stored_event, Db, DbError, ReadSession, ReadSessionInner, Result, RouteDecision,
-    RoutePredicate,
+    event::row_to_stored_event, Db, DbError, DbPoolRole, ReadSession, ReadSessionInner, Result,
+    RouteDecision, RoutePredicate, Scope,
 };
 use buzz_datastore_tracing::datastore_span;
 
@@ -108,6 +108,7 @@ async fn select_window(
     // Order metadata before event lookups. With stale statistics a root-wide
     // sort can otherwise execute one lateral lookup for every reply first.
     // OFFSET 0 keeps this boundary without limiting candidates prematurely.
+    // scope-lint: manual: thread_metadata and events both filter community_id (bound, then join)
     let mut q = QueryBuilder::new(
         "SELECT e.id, e.pubkey, e.created_at, e.kind, e.tags, e.content, e.sig, e.received_at, e.channel_id, \
          octet_length(e.content) + octet_length(e.tags::text) AS payload_bytes \
@@ -210,13 +211,23 @@ impl Db {
     /// inherits the existing default-off budget. Writer follow-ups are pooled,
     /// not a snapshot spanning the response or subsequent history pages. The
     /// caller must share `budget` with every window and auxiliary scan in the request.
+    ///
+    /// Scope: [`Scope::Channel`] of [`Request::channel`]; any other channel is
+    /// rejected.
     #[datastore_span(name = "get_thread_window", system = "postgresql")]
     pub async fn get_thread_window_with_session(
         &self,
-        community: CommunityId,
+        scope: Scope,
         request: &Request,
         budget: &mut ScanBudget,
     ) -> Result<(ThreadWindow, ReadSession)> {
+        let (community, channel) = scope.channel_key()?;
+        if channel != request.channel {
+            return Err(DbError::InvalidData(format!(
+                "thread window is for channel {}, but its scope is {scope:?}",
+                request.channel
+            )));
+        }
         let cursor = request.cursor.as_ref().map(cursor_key).transpose()?;
         let path = if cursor.is_some() {
             "thread_window_cursor"
@@ -264,7 +275,7 @@ impl Db {
                     return Err(error);
                 }
                 Err(error) => {
-                    tracing::warn!(%error, path, "replica thread window failed; re-running on writer");
+                    tracing::warn!(error_kind = %error.kind(), path, "replica thread window failed; re-running on writer");
                     Self::record_route(path, "writer", "replica_error");
                 }
             }
@@ -357,6 +368,7 @@ async fn select_aux(
         return Err(invalid("invalid thread auxiliary target batch"));
     }
     budget.query()?;
+    // scope-lint: manual: events filtered by community_id = bound param first in the template
     let mut q = QueryBuilder::new(
         "SELECT id, pubkey, created_at, kind, tags, content, sig, received_at, channel_id, deleted_at, \
          octet_length(content) + octet_length(tags::text) AS payload_bytes \
@@ -463,21 +475,40 @@ impl ReadSession {
         budget: &mut ScanBudget,
     ) -> Result<AuxPage> {
         let writer = match &mut self.inner {
-            ReadSessionInner::Replica { tx, writer } => match select_aux(tx, query, budget).await {
-                Ok(page) => return Ok(page),
-                Err(error @ (DbError::InvalidData(_) | DbError::ThreadWindowBudgetExceeded(_))) => {
-                    return Err(error);
+            ReadSessionInner::Replica { tx, writer } => {
+                // Before the await, as in `ReadSession::query_events`, so a
+                // cancelled scan still names the replica it ran on.
+                crate::datastore_span::set_route(DbPoolRole::Reader, "replica", "session");
+                match select_aux(tx, query, budget).await {
+                    Ok(page) => return Ok(page),
+                    Err(
+                        error @ (DbError::InvalidData(_) | DbError::ThreadWindowBudgetExceeded(_)),
+                    ) => {
+                        return Err(error);
+                    }
+                    // Surface a cancel instead of re-running it on the writer (see
+                    // `DbError::is_statement_cancelled`) and keep the proved
+                    // replica session.
+                    Err(error) if error.is_statement_cancelled() => {
+                        crate::datastore_span::set_route(
+                            DbPoolRole::Reader,
+                            "replica",
+                            "statement_cancelled",
+                        );
+                        return Err(error);
+                    }
+                    Err(error) => {
+                        crate::datastore_span::set_route(
+                            DbPoolRole::Writer,
+                            "writer",
+                            "replica_error",
+                        );
+                        tracing::warn!(error_kind = %error.kind(), "thread auxiliary read failed; degrading to writer");
+                        metrics::counter!("buzz_db_read_session_degraded").increment(1);
+                        writer.clone()
+                    }
                 }
-                // Surface a cancel instead of re-running it on the writer (see
-                // `DbError::is_statement_cancelled`) and keep the proved
-                // replica session.
-                Err(error) if error.is_statement_cancelled() => return Err(error),
-                Err(error) => {
-                    tracing::warn!(%error, "thread auxiliary read failed; degrading to writer");
-                    metrics::counter!("buzz_db_read_session_degraded").increment(1);
-                    writer.clone()
-                }
-            },
+            }
             ReadSessionInner::Writer(pool) => return writer_aux(pool, query, budget).await,
         };
         self.inner = ReadSessionInner::Writer(writer.clone());

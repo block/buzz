@@ -11,6 +11,7 @@ mod direct;
 mod error;
 mod reads;
 
+use buzz_db::Scope;
 use std::sync::Arc;
 
 use auth::{
@@ -40,7 +41,7 @@ pub(crate) fn is_admin_host(state: &crate::state::AppState, headers: &HeaderMap)
 /// [`auth::admin_api_origin`]). Re-exported so the NIP-11 builder can derive
 /// the advertised origin without reaching into the private `auth` module.
 pub(crate) use auth::admin_api_origin;
-pub(crate) use auth::is_relay_operator;
+pub(crate) use auth::{is_explicit_relay_operator, is_relay_operator};
 
 /// Build the deployment-admin routes.
 ///
@@ -228,6 +229,7 @@ async fn reports(
     let items = state
         .db
         .admin_list_reports(
+            Scope::Fleet,
             query.community_id,
             effective_status,
             query.report_type.as_deref(),
@@ -252,7 +254,7 @@ async fn report_detail(
     authorize_read(&state, &slot, &headers, &method, &uri).await?;
     state
         .db
-        .admin_get_report(id)
+        .admin_get_report(Scope::Fleet, id)
         .await?
         .map(Json)
         .ok_or_else(ApiError::not_found)
@@ -284,7 +286,7 @@ async fn feedback(
     authorize_read(&state, &slot, &headers, &method, &uri).await?;
     let items = state
         .db
-        .admin_list_feedback(100)
+        .admin_list_feedback(Scope::Fleet, 100)
         .await?
         .into_iter()
         .map(|item| {
@@ -315,7 +317,7 @@ async fn feedback_detail(
     authorize_read(&state, &slot, &headers, &method, &uri).await?;
     state
         .db
-        .admin_get_feedback(id)
+        .admin_get_feedback(Scope::Fleet, id)
         .await?
         .map(Json)
         .ok_or_else(ApiError::not_found)
@@ -356,7 +358,7 @@ async fn serve_feedback_attachment_checked(
 
     let feedback = state
         .db
-        .admin_get_feedback(id)
+        .admin_get_feedback(Scope::Fleet, id)
         .await?
         .ok_or_else(ApiError::not_found)?;
 
@@ -493,7 +495,7 @@ async fn resolve_report(
     // real target author, so this read is unfiltered and never returned.
     let report_detail = state
         .db
-        .admin_get_report_for_enforcement(report_id)
+        .admin_get_report_for_enforcement(Scope::Fleet, report_id)
         .await?
         .ok_or_else(ApiError::not_found)?;
 
@@ -602,7 +604,7 @@ async fn resolve_report(
             if matches!(body.action.as_str(), "ban" | "timeout" | "kick")
                 && state
                     .db
-                    .get_action_by_request(tenant.community(), report_id, request_id)
+                    .get_action_by_request(Scope::Home(tenant.community()), report_id, request_id)
                     .await?
                     .is_none()
             {
@@ -649,7 +651,7 @@ async fn resolve_report(
             // single source of truth for the enforcement DTO.
             let detail = state
                 .db
-                .admin_get_report(report_id)
+                .admin_get_report(Scope::Fleet, report_id)
                 .await?
                 .ok_or_else(ApiError::internal)?;
 
@@ -706,7 +708,7 @@ async fn reopen_report(
     // Load report globally to derive tenant provenance.
     let report_detail = state
         .db
-        .admin_get_report(report_id)
+        .admin_get_report(Scope::Fleet, report_id)
         .await?
         .ok_or_else(ApiError::not_found)?;
 
@@ -721,7 +723,7 @@ async fn reopen_report(
     let result = state
         .db
         .reopen_report(
-            tenant.community(),
+            Scope::Home(tenant.community()),
             report_id,
             body.request_id,
             &actor_pubkey,
@@ -784,7 +786,7 @@ async fn cancel_report(
     // Load report globally to derive tenant provenance.
     let report_detail = state
         .db
-        .admin_get_report(report_id)
+        .admin_get_report(Scope::Fleet, report_id)
         .await?
         .ok_or_else(ApiError::not_found)?;
 
@@ -796,8 +798,8 @@ async fn cancel_report(
     let cancelled = state
         .db
         .cancel_admin_action(
+            Scope::Home(tenant.community()),
             body.action_id,
-            tenant.community(),
             report_id,
             &principal.pubkey,
         )
@@ -814,7 +816,7 @@ async fn cancel_report(
     // only place the cancelled record surfaces.
     let record = state
         .db
-        .get_admin_action(body.action_id)
+        .get_admin_action(Scope::Fleet, body.action_id)
         .await?
         .ok_or_else(ApiError::internal)?;
     let dto = buzz_db::admin_moderation::AdminActionDto::from_record(&record);
@@ -865,7 +867,10 @@ async fn update_feedback_status(
         ));
     }
 
-    let updated = state.db.update_feedback_status(id, &body.status).await?;
+    let updated = state
+        .db
+        .update_feedback_status(Scope::Fleet, id, &body.status)
+        .await?;
     if !updated {
         return Err(ApiError::not_found());
     }
@@ -937,7 +942,7 @@ async fn list_operators(
     //    "db" to its sources rather than creating a duplicate. Matching against
     //    the accumulated entries — not just config — is what folds an owner
     //    whose pubkey also carries a DB row into a single combined-source entry.
-    let db_rows = state.db.list_relay_operators().await?;
+    let db_rows = state.db.list_relay_operators(Scope::Fleet).await?;
     for row in db_rows {
         let hex = hex::encode(&row.pubkey);
         if let Some(e) = entries.iter_mut().find(|e| e.pubkey == hex) {
@@ -1009,6 +1014,7 @@ async fn upsert_operator(
     state
         .db
         .upsert_relay_operator(
+            Scope::Fleet,
             &target_bytes,
             &body.role,
             &principal.pubkey,
@@ -1067,6 +1073,7 @@ async fn delete_operator(
     let removed = state
         .db
         .remove_relay_operator(
+            Scope::Fleet,
             &target_bytes,
             &principal.pubkey,
             config_operator_exists(&state.config),
@@ -1250,7 +1257,7 @@ async fn list_member_restrictions(
     let community = community_for_host(&state, &query.community_host).await?;
     let records = state
         .db
-        .list_community_restrictions_page(community, page_limit, cursor)
+        .list_community_restrictions_page(Scope::Home(community), page_limit, cursor)
         .await?;
 
     let next_cursor = if records.len() as i64 == page_limit {
@@ -1296,7 +1303,7 @@ async fn unban_member(
     let lifted = state
         .db
         .unban_community_member_with_audit(
-            tenant.community(),
+            Scope::Home(tenant.community()),
             &target_bytes,
             &principal.pubkey,
             actor_authority,
@@ -1339,7 +1346,7 @@ async fn untimeout_member(
     let lifted = state
         .db
         .untimeout_community_member_with_audit(
-            tenant.community(),
+            Scope::Home(tenant.community()),
             &target_bytes,
             &principal.pubkey,
             actor_authority,
@@ -1504,6 +1511,7 @@ mod postgres_tests {
         body::Body,
         http::{Request, StatusCode},
     };
+    use buzz_db::Scope;
     use sqlx::Row as _;
     use tower::ServiceExt;
     use uuid::Uuid;
@@ -1549,9 +1557,9 @@ mod postgres_tests {
                 .await
                 .expect("pubsub manager"),
         );
-        let audit = buzz_audit::AuditService::new(pool.clone());
+        let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
         let auth = buzz_auth::AuthService::new(config.auth.clone());
-        let search = buzz_search::SearchService::new(pool.clone());
+        let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),
             buzz_workflow::WorkflowConfig::default(),
@@ -1804,7 +1812,7 @@ mod postgres_tests {
                 let host = format!("attach-{}.test", Uuid::new_v4().simple());
                 state
                     .db
-                    .ensure_configured_community(&host)
+                    .ensure_configured_community(Scope::Fleet, &host)
                     .await
                     .expect("ensure community");
                 let tenant = crate::tenant::bind_community(&state.db, &host)
@@ -2213,7 +2221,7 @@ mod postgres_tests {
         // Create an isolated community so the test doesn't clash with other rows.
         let community_uuid = Uuid::new_v4();
         let host = format!("unban-test-{}.example", community_uuid.simple());
-        db.ensure_configured_community(&host)
+        db.ensure_configured_community(Scope::Fleet, &host)
             .await
             .expect("create test community");
 
@@ -2250,7 +2258,7 @@ mod postgres_tests {
 
         let community_uuid = Uuid::new_v4();
         let host = format!("untimeout-test-{}.example", community_uuid.simple());
-        db.ensure_configured_community(&host)
+        db.ensure_configured_community(Scope::Fleet, &host)
             .await
             .expect("create test community");
 
@@ -2301,9 +2309,9 @@ mod postgres_tests {
                 .await
                 .expect("pubsub manager"),
         );
-        let audit = buzz_audit::AuditService::new(pool.clone());
+        let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
         let auth = buzz_auth::AuthService::new(config.auth.clone());
-        let search = buzz_search::SearchService::new(pool.clone());
+        let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),
             buzz_workflow::WorkflowConfig::default(),
@@ -2336,7 +2344,7 @@ mod postgres_tests {
         let community_uuid = Uuid::new_v4();
         let host = format!("list-restrictions-{}.example", community_uuid.simple());
         let community = db
-            .ensure_configured_community(&host)
+            .ensure_configured_community(Scope::Fleet, &host)
             .await
             .expect("create test community")
             .id;
@@ -2346,11 +2354,17 @@ mod postgres_tests {
         let actor_pubkey = test_operator_keys().public_key().to_bytes().to_vec();
 
         // Insert a permanent ban and a timeout in this community.
-        db.ban_community_member(community, &banned_pubkey, &actor_pubkey, None, None)
-            .await
-            .expect("insert ban fixture");
+        db.ban_community_member(
+            Scope::Home(community),
+            &banned_pubkey,
+            &actor_pubkey,
+            None,
+            None,
+        )
+        .await
+        .expect("insert ban fixture");
         db.timeout_community_member(
-            community,
+            Scope::Home(community),
             &timed_out_pubkey,
             &actor_pubkey,
             chrono::Utc::now() + chrono::Duration::hours(1),
@@ -2494,7 +2508,7 @@ mod postgres_tests {
         let community_uuid = Uuid::new_v4();
         let host = format!("list-restrict-pg-{}.example", community_uuid.simple());
         let community = db
-            .ensure_configured_community(&host)
+            .ensure_configured_community(Scope::Fleet, &host)
             .await
             .expect("create test community")
             .id;
@@ -2707,7 +2721,7 @@ mod postgres_tests {
         let community_uuid = Uuid::new_v4();
         let host = format!("unban-success-{}.example", community_uuid.simple());
         let community = db
-            .ensure_configured_community(&host)
+            .ensure_configured_community(Scope::Fleet, &host)
             .await
             .expect("create other community")
             .id;
@@ -2715,14 +2729,20 @@ mod postgres_tests {
         // Insert a permanent ban as the target member.
         let target_pubkey = vec![0xCCu8; 32];
         let actor_pubkey = test_operator_keys().public_key().to_bytes().to_vec();
-        db.ban_community_member(community, &target_pubkey, &actor_pubkey, None, None)
-            .await
-            .expect("insert ban fixture");
+        db.ban_community_member(
+            Scope::Home(community),
+            &target_pubkey,
+            &actor_pubkey,
+            None,
+            None,
+        )
+        .await
+        .expect("insert ban fixture");
 
         // Also give the same target an active timeout in the same community.
         // Restriction independence: unban must NOT clear the timeout.
         db.timeout_community_member(
-            community,
+            Scope::Home(community),
             &target_pubkey,
             &actor_pubkey,
             chrono::Utc::now() + chrono::Duration::hours(2),
@@ -2736,13 +2756,19 @@ mod postgres_tests {
         let other_community_uuid = Uuid::new_v4();
         let other_host = format!("unban-other-{}.example", other_community_uuid.simple());
         let other_community = db
-            .ensure_configured_community(&other_host)
+            .ensure_configured_community(Scope::Fleet, &other_host)
             .await
             .expect("create other community")
             .id;
-        db.ban_community_member(other_community, &target_pubkey, &actor_pubkey, None, None)
-            .await
-            .expect("insert ban fixture for other community");
+        db.ban_community_member(
+            Scope::Home(other_community),
+            &target_pubkey,
+            &actor_pubkey,
+            None,
+            None,
+        )
+        .await
+        .expect("insert ban fixture for other community");
 
         let state = nip98_state_with_real_pool(pool.clone()).await;
         // Restriction rows this pod cached before the lift.
@@ -2782,7 +2808,7 @@ mod postgres_tests {
 
         // Ban must be cleared in the target community.
         let ban = db
-            .get_community_ban(community, &target_pubkey)
+            .get_community_ban(Scope::Home(community), &target_pubkey)
             .await
             .expect("read ban after unban");
         assert!(
@@ -2802,7 +2828,7 @@ mod postgres_tests {
 
         // Audit row must exist in the target community.
         let actions = db
-            .list_moderation_actions(community, 10)
+            .list_moderation_actions(Scope::Home(community), 10)
             .await
             .expect("list moderation actions");
         let unban_action = actions.iter().find(|a| a.action == "unban");
@@ -2825,7 +2851,7 @@ mod postgres_tests {
 
         // Other community's ban must be untouched (tenant isolation).
         let other_ban = db
-            .get_community_ban(other_community, &target_pubkey)
+            .get_community_ban(Scope::Home(other_community), &target_pubkey)
             .await
             .expect("read other community ban");
         assert!(
@@ -2845,7 +2871,7 @@ mod postgres_tests {
         let community_uuid = Uuid::new_v4();
         let host = format!("untimeout-success-{}.example", community_uuid.simple());
         let community = db
-            .ensure_configured_community(&host)
+            .ensure_configured_community(Scope::Fleet, &host)
             .await
             .expect("create test community")
             .id;
@@ -2853,7 +2879,7 @@ mod postgres_tests {
         let target_pubkey = vec![0xDDu8; 32];
         let actor_pubkey = test_operator_keys().public_key().to_bytes().to_vec();
         db.timeout_community_member(
-            community,
+            Scope::Home(community),
             &target_pubkey,
             &actor_pubkey,
             chrono::Utc::now() + chrono::Duration::hours(1),
@@ -2864,21 +2890,27 @@ mod postgres_tests {
 
         // Also give the same target an active ban in the same community.
         // Restriction independence: untimeout must NOT clear the ban.
-        db.ban_community_member(community, &target_pubkey, &actor_pubkey, None, None)
-            .await
-            .expect("insert ban fixture alongside timeout");
+        db.ban_community_member(
+            Scope::Home(community),
+            &target_pubkey,
+            &actor_pubkey,
+            None,
+            None,
+        )
+        .await
+        .expect("insert ban fixture alongside timeout");
 
         // Cross-community isolation: give the same target a timeout in a second
         // community. The untimeout must NOT clear it (binds community_id = $1).
         let other_community_uuid = Uuid::new_v4();
         let other_host = format!("untimeout-other-{}.example", other_community_uuid.simple());
         let other_community = db
-            .ensure_configured_community(&other_host)
+            .ensure_configured_community(Scope::Fleet, &other_host)
             .await
             .expect("create other community")
             .id;
         db.timeout_community_member(
-            other_community,
+            Scope::Home(other_community),
             &target_pubkey,
             &actor_pubkey,
             chrono::Utc::now() + chrono::Duration::hours(1),
@@ -2925,7 +2957,7 @@ mod postgres_tests {
 
         // Timeout must be cleared in the target community.
         let restriction = db
-            .get_community_ban(community, &target_pubkey)
+            .get_community_ban(Scope::Home(community), &target_pubkey)
             .await
             .expect("read ban after untimeout");
         assert!(
@@ -2947,7 +2979,7 @@ mod postgres_tests {
         // A regression that dropped the community_id = $1 WHERE clause would
         // clear this timeout and fail this assertion.
         let other_restriction = db
-            .get_community_ban(other_community, &target_pubkey)
+            .get_community_ban(Scope::Home(other_community), &target_pubkey)
             .await
             .expect("read other community restriction");
         assert!(
@@ -2960,7 +2992,7 @@ mod postgres_tests {
 
         // Audit row must exist.
         let actions = db
-            .list_moderation_actions(community, 10)
+            .list_moderation_actions(Scope::Home(community), 10)
             .await
             .expect("list moderation actions");
         let untimeout_action = actions.iter().find(|a| a.action == "untimeout");
@@ -2996,7 +3028,7 @@ mod postgres_tests {
         let community_uuid = Uuid::new_v4();
         let host = format!("unban-expired-{}.example", community_uuid.simple());
         let community = db
-            .ensure_configured_community(&host)
+            .ensure_configured_community(Scope::Fleet, &host)
             .await
             .expect("create test community")
             .id;
@@ -3005,7 +3037,7 @@ mod postgres_tests {
         let target_pubkey = vec![0xEEu8; 32];
         let actor_pubkey = test_operator_keys().public_key().to_bytes().to_vec();
         db.ban_community_member(
-            community,
+            Scope::Home(community),
             &target_pubkey,
             &actor_pubkey,
             None,
@@ -3039,7 +3071,7 @@ mod postgres_tests {
 
         // No audit row should have been inserted (transaction rolled back).
         let actions = db
-            .list_moderation_actions(community, 10)
+            .list_moderation_actions(Scope::Home(community), 10)
             .await
             .expect("list moderation actions");
         assert!(
@@ -3135,9 +3167,9 @@ mod postgres_tests {
                 .await
                 .expect("pubsub manager"),
         );
-        let audit = buzz_audit::AuditService::new(pool.clone());
+        let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
         let auth = buzz_auth::AuthService::new(config.auth.clone());
-        let search = buzz_search::SearchService::new(pool.clone());
+        let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),
             buzz_workflow::WorkflowConfig::default(),
@@ -3627,9 +3659,9 @@ mod postgres_tests {
                 .await
                 .expect("pubsub manager"),
         );
-        let audit = buzz_audit::AuditService::new(pool.clone());
+        let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
         let auth = buzz_auth::AuthService::new(config.auth.clone());
-        let search = buzz_search::SearchService::new(pool.clone());
+        let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),
             buzz_workflow::WorkflowConfig::default(),
@@ -3703,9 +3735,9 @@ mod postgres_tests {
                 .await
                 .expect("pubsub manager"),
         );
-        let audit = buzz_audit::AuditService::new(pool.clone());
+        let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
         let auth = buzz_auth::AuthService::new(config.auth.clone());
-        let search = buzz_search::SearchService::new(pool.clone());
+        let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),
             buzz_workflow::WorkflowConfig::default(),
@@ -3735,7 +3767,7 @@ mod postgres_tests {
             .expect("clear prior operator row");
         state
             .db
-            .upsert_relay_operator(&owner_bytes, "moderator", &owner_bytes, true)
+            .upsert_relay_operator(Scope::Fleet, &owner_bytes, "moderator", &owner_bytes, true)
             .await
             .expect("insert DB operator row for owner");
 
@@ -3828,9 +3860,9 @@ mod postgres_tests {
                 .await
                 .expect("pubsub manager"),
         );
-        let audit = buzz_audit::AuditService::new(pool.clone());
+        let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
         let auth = buzz_auth::AuthService::new(config.auth.clone());
-        let search = buzz_search::SearchService::new(pool.clone());
+        let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),
             buzz_workflow::WorkflowConfig::default(),
@@ -4295,9 +4327,9 @@ mod postgres_tests {
                 .await
                 .expect("pubsub manager"),
         );
-        let audit = buzz_audit::AuditService::new(pool.clone());
+        let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
         let auth = buzz_auth::AuthService::new(config.auth.clone());
-        let search = buzz_search::SearchService::new(pool.clone());
+        let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),
             buzz_workflow::WorkflowConfig::default(),
@@ -4366,9 +4398,9 @@ mod postgres_tests {
                 .await
                 .expect("pubsub manager"),
         );
-        let audit = buzz_audit::AuditService::new(pool.clone());
+        let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
         let auth = buzz_auth::AuthService::new(config.auth.clone());
-        let search = buzz_search::SearchService::new(pool.clone());
+        let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),
             buzz_workflow::WorkflowConfig::default(),
@@ -4434,9 +4466,9 @@ mod postgres_tests {
                 .await
                 .expect("pubsub manager"),
         );
-        let audit = buzz_audit::AuditService::new(pool.clone());
+        let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
         let auth = buzz_auth::AuthService::new(config.auth.clone());
-        let search = buzz_search::SearchService::new(pool.clone());
+        let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),
             buzz_workflow::WorkflowConfig::default(),
@@ -6234,9 +6266,9 @@ mod postgres_tests {
                 .await
                 .expect("pubsub manager"),
         );
-        let audit = buzz_audit::AuditService::new(pool.clone());
+        let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
         let auth = buzz_auth::AuthService::new(config.auth.clone());
-        let search = buzz_search::SearchService::new(pool.clone());
+        let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),
             buzz_workflow::WorkflowConfig::default(),
@@ -6606,7 +6638,12 @@ mod postgres_tests {
         let outbox_lease_until = chrono::Utc::now() + chrono::Duration::seconds(30);
         let mut outbox_batch = state
             .db
-            .claim_pending_admin_outbox_batch("tombstone-delivery-worker", outbox_lease_until, 100)
+            .claim_pending_admin_outbox_batch(
+                Scope::Fleet,
+                "tombstone-delivery-worker",
+                outbox_lease_until,
+                100,
+            )
             .await
             .expect("claim tombstone outbox batch");
         let outbox_row_idx = outbox_batch
@@ -6911,7 +6948,7 @@ mod postgres_tests {
         let tenant = e2e_tenant(community_id, &host);
         let report = state
             .db
-            .admin_get_report(report_id)
+            .admin_get_report(Scope::Fleet, report_id)
             .await
             .expect("load report")
             .expect("report exists");
@@ -6950,7 +6987,12 @@ mod postgres_tests {
         let lease_until = chrono::Utc::now() + chrono::Duration::seconds(30);
         let mut batch = state
             .db
-            .claim_pending_admin_outbox_batch("timeout-notice-worker", lease_until, 100)
+            .claim_pending_admin_outbox_batch(
+                Scope::Fleet,
+                "timeout-notice-worker",
+                lease_until,
+                100,
+            )
             .await
             .expect("claim outbox batch");
         let idx = batch
@@ -7366,7 +7408,7 @@ mod postgres_tests {
         let tenant = e2e_tenant(community_id, &host);
         let report = state
             .db
-            .admin_get_report(report_id)
+            .admin_get_report(Scope::Fleet, report_id)
             .await
             .expect("load report")
             .expect("report exists");
@@ -7404,7 +7446,7 @@ mod postgres_tests {
         // Report resolved, action succeeded.
         let detail = state
             .db
-            .admin_get_report(report_id)
+            .admin_get_report(Scope::Fleet, report_id)
             .await
             .expect("reload report")
             .expect("exists");
@@ -7441,7 +7483,7 @@ mod postgres_tests {
         let tenant = e2e_tenant(community_id, &host);
         let report = state
             .db
-            .admin_get_report(report_id)
+            .admin_get_report(Scope::Fleet, report_id)
             .await
             .expect("load report")
             .expect("report exists");
@@ -7754,7 +7796,7 @@ mod postgres_tests {
         let tenant = e2e_tenant(community_id, &host);
         let report = state
             .db
-            .admin_get_report(report_id)
+            .admin_get_report(Scope::Fleet, report_id)
             .await
             .expect("load report")
             .expect("report exists");
@@ -7783,7 +7825,7 @@ mod postgres_tests {
         // The report must be untouched: still open, no action row claimed.
         let detail = state
             .db
-            .admin_get_report(report_id)
+            .admin_get_report(Scope::Fleet, report_id)
             .await
             .expect("reload report")
             .expect("exists");
@@ -7854,7 +7896,7 @@ mod postgres_tests {
         let tenant = e2e_tenant(community_id, &host);
         let report = state
             .db
-            .admin_get_report(report_id)
+            .admin_get_report(Scope::Fleet, report_id)
             .await
             .expect("load report")
             .expect("report exists");
@@ -7982,7 +8024,7 @@ mod postgres_tests {
         let state = state_from_pool(pool.clone()).await;
         let report = state
             .db
-            .admin_get_report(report_id)
+            .admin_get_report(Scope::Fleet, report_id)
             .await
             .expect("load report")
             .expect("exists");
@@ -8098,8 +8140,7 @@ mod postgres_tests {
         let workflow_id = state
             .db
             .create_workflow(
-                cid,
-                Some(channel_id),
+                Scope::Channel(cid, channel_id),
                 &author,
                 "purge-test-workflow",
                 r#"{"kind":"workflow"}"#,
@@ -8130,7 +8171,7 @@ mod postgres_tests {
         // the persisted enforcement_target_pubkey / enforcement_channel_id columns.
         let report_after = state
             .db
-            .admin_get_report(report_id)
+            .admin_get_report(Scope::Fleet, report_id)
             .await
             .expect("reload report")
             .expect("exists");
@@ -8183,7 +8224,7 @@ mod postgres_tests {
         // 3. Workflow disabled.
         let wf = state
             .db
-            .get_workflow(cid, workflow_id)
+            .get_workflow(Scope::Community(cid), workflow_id)
             .await
             .expect("get_workflow");
         assert!(
@@ -8202,7 +8243,7 @@ mod postgres_tests {
         );
         let detail = state
             .db
-            .admin_get_report(report_id)
+            .admin_get_report(Scope::Fleet, report_id)
             .await
             .expect("reload report")
             .expect("exists");
@@ -8343,7 +8384,12 @@ mod postgres_tests {
             let lease_until = chrono::Utc::now() + chrono::Duration::seconds(30);
             let mut batch = state
                 .db
-                .claim_pending_admin_outbox_batch("e2e-delivery-fail-worker", lease_until, 100)
+                .claim_pending_admin_outbox_batch(
+                    Scope::Fleet,
+                    "e2e-delivery-fail-worker",
+                    lease_until,
+                    100,
+                )
                 .await
                 .expect("claim_pending_admin_outbox_batch");
 
@@ -8471,7 +8517,7 @@ mod postgres_tests {
             .expect("exists");
         let host = state
             .db
-            .lookup_community_host(cid)
+            .lookup_community_host(Scope::Fleet, cid)
             .await
             .expect("lookup")
             .expect("host");
@@ -9088,7 +9134,7 @@ mod postgres_tests {
         let lease_until = chrono::Utc::now() + chrono::Duration::seconds(30);
         let batch_a = state
             .db
-            .claim_pending_admin_outbox_batch("race-c2-worker-a", lease_until, 100)
+            .claim_pending_admin_outbox_batch(Scope::Fleet, "race-c2-worker-a", lease_until, 100)
             .await
             .expect("claim batch A");
         let row_a = batch_a
@@ -9109,6 +9155,7 @@ mod postgres_tests {
         let batch_b = state
             .db
             .claim_pending_admin_outbox_batch(
+                Scope::Fleet,
                 "race-c2-worker-b",
                 chrono::Utc::now() + chrono::Duration::seconds(30),
                 100,
@@ -9318,7 +9365,7 @@ mod postgres_tests {
         let lease_until = chrono::Utc::now() + chrono::Duration::seconds(30);
         let mut batch = fresh_state
             .db
-            .claim_pending_admin_outbox_batch("race-c3-worker", lease_until, 100)
+            .claim_pending_admin_outbox_batch(Scope::Fleet, "race-c3-worker", lease_until, 100)
             .await
             .expect("claim outbox batch");
         let row_idx = batch
@@ -9474,7 +9521,7 @@ mod postgres_tests {
             let lease_until = chrono::Utc::now() + chrono::Duration::seconds(30);
             let warm_batch = state
                 .db
-                .claim_pending_admin_outbox_batch("notice-warmup", lease_until, 100)
+                .claim_pending_admin_outbox_batch(Scope::Fleet, "notice-warmup", lease_until, 100)
                 .await
                 .expect("warmup claim batch");
             let warm_row = warm_batch
@@ -9507,7 +9554,12 @@ mod postgres_tests {
             let state_a = state_from_pool(pool.clone()).await;
             let batch = state_a
                 .db
-                .claim_pending_admin_outbox_batch("notice-worker-a", lease_until_a, 100)
+                .claim_pending_admin_outbox_batch(
+                    Scope::Fleet,
+                    "notice-worker-a",
+                    lease_until_a,
+                    100,
+                )
                 .await
                 .expect("claim batch a");
             batch
@@ -9946,8 +9998,7 @@ mod postgres_tests {
         let workflow_id = state
             .db
             .create_workflow(
-                cid,
-                Some(channel_id),
+                Scope::Channel(cid, channel_id),
                 &target,
                 "recovery-test-workflow",
                 r#"{"kind":"workflow"}"#,
@@ -9974,7 +10025,7 @@ mod postgres_tests {
         assert!(
             state
                 .db
-                .get_workflow(cid, workflow_id)
+                .get_workflow(Scope::Community(cid), workflow_id)
                 .await
                 .expect("get workflow")
                 .enabled,
@@ -10020,7 +10071,7 @@ mod postgres_tests {
         assert!(
             !state
                 .db
-                .get_workflow(cid, workflow_id)
+                .get_workflow(Scope::Community(cid), workflow_id)
                 .await
                 .expect("get workflow")
                 .enabled,
@@ -10214,8 +10265,7 @@ mod postgres_tests {
         let workflow_id = state
             .db
             .create_workflow(
-                cid,
-                Some(channel_id),
+                Scope::Channel(cid, channel_id),
                 &target,
                 "readd-race-workflow",
                 r#"{"kind":"workflow"}"#,
@@ -10254,7 +10304,7 @@ mod postgres_tests {
         assert!(
             state
                 .db
-                .get_workflow(cid, workflow_id)
+                .get_workflow(Scope::Community(cid), workflow_id)
                 .await
                 .expect("get workflow")
                 .enabled,
@@ -10265,7 +10315,7 @@ mod postgres_tests {
         assert!(
             state
                 .db
-                .is_member(cid, channel_id, &target)
+                .is_member(Scope::Channel(cid, channel_id), &target)
                 .await
                 .expect("is_member"),
             "recovery must NOT remove the re-added membership row"
@@ -10462,8 +10512,7 @@ mod postgres_tests {
         let workflow_id = state
             .db
             .create_workflow(
-                cid,
-                Some(channel_id),
+                Scope::Channel(cid, channel_id),
                 &target,
                 "pool1-fence-workflow",
                 r#"{"kind":"workflow"}"#,
@@ -10476,7 +10525,7 @@ mod postgres_tests {
         assert!(
             state
                 .db
-                .get_workflow(cid, workflow_id)
+                .get_workflow(Scope::Community(cid), workflow_id)
                 .await
                 .expect("get workflow")
                 .enabled,
@@ -10502,7 +10551,7 @@ mod postgres_tests {
         assert!(
             !state
                 .db
-                .get_workflow(cid, workflow_id)
+                .get_workflow(Scope::Community(cid), workflow_id)
                 .await
                 .expect("get workflow after effects")
                 .enabled,
@@ -10575,8 +10624,7 @@ mod postgres_tests {
         let workflow_id = state
             .db
             .create_workflow(
-                cid,
-                Some(channel_id),
+                Scope::Channel(cid, channel_id),
                 &target,
                 "wf-tx-fail-workflow",
                 r#"{"kind":"workflow"}"#,
@@ -10589,7 +10637,7 @@ mod postgres_tests {
         assert!(
             state
                 .db
-                .get_workflow(cid, workflow_id)
+                .get_workflow(Scope::Community(cid), workflow_id)
                 .await
                 .expect("get workflow")
                 .enabled,
@@ -10735,7 +10783,7 @@ mod postgres_tests {
         assert!(
             state
                 .db
-                .get_workflow(cid, workflow_id)
+                .get_workflow(Scope::Community(cid), workflow_id)
                 .await
                 .expect("get workflow after fault")
                 .enabled,
@@ -10794,7 +10842,7 @@ mod postgres_tests {
 
         let wf_after = state
             .db
-            .get_workflow(cid, workflow_id)
+            .get_workflow(Scope::Community(cid), workflow_id)
             .await
             .expect("get workflow after recovery");
         assert!(
@@ -11082,8 +11130,7 @@ mod postgres_tests {
         let workflow_id = state
             .db
             .create_workflow(
-                cid,
-                Some(channel_id),
+                Scope::Channel(cid, channel_id),
                 &target,
                 "legacy-pre-marker-workflow",
                 r#"{"kind":"workflow"}"#,
@@ -11110,7 +11157,7 @@ mod postgres_tests {
         assert!(
             state
                 .db
-                .get_workflow(cid, workflow_id)
+                .get_workflow(Scope::Community(cid), workflow_id)
                 .await
                 .expect("get workflow")
                 .enabled,
@@ -11180,7 +11227,7 @@ mod postgres_tests {
         assert!(
             !state
                 .db
-                .get_workflow(cid, workflow_id)
+                .get_workflow(Scope::Community(cid), workflow_id)
                 .await
                 .expect("get workflow")
                 .enabled,
@@ -11346,8 +11393,7 @@ mod postgres_tests {
         let workflow_id = state
             .db
             .create_workflow(
-                cid,
-                Some(channel_id),
+                Scope::Channel(cid, channel_id),
                 &target,
                 "legacy-post-marker-workflow",
                 r#"{"kind":"workflow"}"#,
@@ -11424,7 +11470,7 @@ mod postgres_tests {
         assert!(
             !state
                 .db
-                .get_workflow(cid, workflow_id)
+                .get_workflow(Scope::Community(cid), workflow_id)
                 .await
                 .expect("get workflow")
                 .enabled,
@@ -11597,7 +11643,7 @@ mod postgres_tests {
             .expect("connect test database");
         let host = format!("direct-{}.example", Uuid::new_v4().simple());
         let community = buzz_db::Db::from_pool(pool.clone())
-            .ensure_configured_community(&host)
+            .ensure_configured_community(Scope::Fleet, &host)
             .await
             .expect("create community")
             .id;
@@ -11912,7 +11958,7 @@ mod postgres_tests {
             assert_eq!((expiry, after), (None, mute), "{prior}");
             let restriction = state
                 .db
-                .moderation_restriction_state(community, &target)
+                .moderation_restriction_state(Scope::Home(community), &target)
                 .await
                 .unwrap();
             assert!(restriction.banned, "{prior}: ban must be in effect");
@@ -11928,7 +11974,7 @@ mod postgres_tests {
         let db_staff = [0x6bu8; 32];
         state
             .db
-            .upsert_relay_operator(&db_staff, "moderator", &[1u8; 32], true)
+            .upsert_relay_operator(Scope::Fleet, &db_staff, "moderator", &[1u8; 32], true)
             .await
             .unwrap();
         let targets = [test_operator_keys().public_key().to_bytes(), db_staff];
@@ -12117,14 +12163,17 @@ mod postgres_tests {
         let target = [0x3du8; 32];
         let actor = test_operator_keys().public_key().to_bytes();
         let input = direct_input(community, Uuid::new_v4(), &actor, &target, None);
-        let buzz_db::relay_admin_actions::DirectClaim::Claimed(rec) =
-            state.db.claim_direct_action(&input).await.unwrap()
+        let buzz_db::relay_admin_actions::DirectClaim::Claimed(rec) = state
+            .db
+            .claim_direct_action(Scope::Home(input.community_id), &input)
+            .await
+            .unwrap()
         else {
             panic!("fresh request must be claimed");
         };
         state
             .db
-            .upsert_relay_operator(&target, "moderator", &actor, true)
+            .upsert_relay_operator(Scope::Fleet, &target, "moderator", &actor, true)
             .await
             .unwrap();
 
@@ -12143,7 +12192,7 @@ mod postgres_tests {
         assert_eq!(done.state, "succeeded");
         assert!(state
             .db
-            .get_community_ban(community, &target)
+            .get_community_ban(Scope::Home(community), &target)
             .await
             .unwrap()
             .is_some());
@@ -12311,7 +12360,10 @@ mod postgres_tests {
     async fn direct_delete_of_foreign_community_event_has_no_effect() {
         let (pool, community, host, state) = direct_fixture().await;
         let foreign = buzz_db::Db::from_pool(pool.clone())
-            .ensure_configured_community(&format!("foreign-{}.example", Uuid::new_v4().simple()))
+            .ensure_configured_community(
+                Scope::Fleet,
+                &format!("foreign-{}.example", Uuid::new_v4().simple()),
+            )
             .await
             .unwrap()
             .id;
@@ -12365,7 +12417,7 @@ mod postgres_tests {
         assert_eq!(status, StatusCode::OK, "{body}");
         assert!(state
             .db
-            .get_community_ban(community, &target)
+            .get_community_ban(Scope::Home(community), &target)
             .await
             .unwrap()
             .is_some());
@@ -12453,8 +12505,12 @@ mod postgres_tests {
             let a = direct_input(community, rid, &actor, &target, Some("spam"));
             let b = direct_input(community, rid, &actor, &target, loser_reason);
             let (ra, rb) = tokio::join!(
-                state.db.claim_direct_action(&a),
-                state.db.claim_direct_action(&b)
+                state
+                    .db
+                    .claim_direct_action(Scope::Home(a.community_id), &a),
+                state
+                    .db
+                    .claim_direct_action(Scope::Home(b.community_id), &b)
             );
             let ids = |c: &DirectClaim| match c {
                 DirectClaim::Claimed(r) => ("claimed", Some(r.id)),
@@ -12487,7 +12543,11 @@ mod postgres_tests {
         let (actor, target) = (test_operator_keys().public_key().to_bytes(), [0x72u8; 32]);
         let mut input = direct_input(community, Uuid::new_v4(), &actor, &target, None);
         input.actor_authority = "not_an_authority";
-        assert!(state.db.claim_direct_action(&input).await.is_err());
+        assert!(state
+            .db
+            .claim_direct_action(Scope::Home(input.community_id), &input)
+            .await
+            .is_err());
         assert_eq!(
             direct_effects(&pool, community).await.counts,
             (0, 0, 0, 0, 0)
@@ -12503,7 +12563,11 @@ mod postgres_tests {
         let (pool, community, _host, state) = direct_fixture().await;
         let (actor, target) = (test_operator_keys().public_key().to_bytes(), [0x73u8; 32]);
         let input = direct_input(community, Uuid::new_v4(), &actor, &target, Some("spam"));
-        let ra::DirectClaim::Claimed(rec) = state.db.claim_direct_action(&input).await.unwrap()
+        let ra::DirectClaim::Claimed(rec) = state
+            .db
+            .claim_direct_action(Scope::Home(input.community_id), &input)
+            .await
+            .unwrap()
         else {
             panic!("fresh request must be claimed");
         };
@@ -12690,15 +12754,26 @@ mod postgres_tests {
         let target = [0x43u8; 32];
         let actor = test_operator_keys().public_key().to_bytes();
         let input = direct_input(community, Uuid::new_v4(), &actor, &target, None);
-        let buzz_db::relay_admin_actions::DirectClaim::Claimed(rec) =
-            state.db.claim_direct_action(&input).await.unwrap()
+        let buzz_db::relay_admin_actions::DirectClaim::Claimed(rec) = state
+            .db
+            .claim_direct_action(Scope::Home(input.community_id), &input)
+            .await
+            .unwrap()
         else {
             panic!("fresh request must be claimed");
         };
-        assert!(state.db.begin_enforcing_action(rec.id).await.unwrap());
+        assert!(state
+            .db
+            .begin_enforcing_action(Scope::Fleet, rec.id)
+            .await
+            .unwrap());
         let buzz_db::relay_admin_actions::LeaseResult::Acquired(lease) = state
             .db
-            .acquire_admin_action_lease(rec.id, chrono::Utc::now() + chrono::Duration::seconds(60))
+            .acquire_admin_action_lease(
+                Scope::Fleet,
+                rec.id,
+                chrono::Utc::now() + chrono::Duration::seconds(60),
+            )
             .await
             .unwrap()
         else {
@@ -12706,7 +12781,7 @@ mod postgres_tests {
         };
         assert!(state
             .db
-            .execute_ban_with_marker(rec.id, lease, community, &target, &actor, None)
+            .execute_ban_with_marker(Scope::Home(community), rec.id, lease, &target, &actor, None)
             .await
             .unwrap());
         // The driver "crashes" here: marker committed, lease left to expire.
@@ -12748,8 +12823,11 @@ mod postgres_tests {
         let actor = test_operator_keys().public_key().to_bytes();
         let rid = Uuid::new_v4();
         let input = direct_input(community, rid, &actor, &target, None);
-        let buzz_db::relay_admin_actions::DirectClaim::Claimed(rec) =
-            state.db.claim_direct_action(&input).await.unwrap()
+        let buzz_db::relay_admin_actions::DirectClaim::Claimed(rec) = state
+            .db
+            .claim_direct_action(Scope::Home(input.community_id), &input)
+            .await
+            .unwrap()
         else {
             panic!("fresh request must be claimed");
         };
@@ -12791,15 +12869,26 @@ mod postgres_tests {
         let actor = test_operator_keys().public_key().to_bytes();
         let rid = Uuid::new_v4();
         let input = direct_input(community, rid, &actor, &target, None);
-        let buzz_db::relay_admin_actions::DirectClaim::Claimed(rec) =
-            state.db.claim_direct_action(&input).await.unwrap()
+        let buzz_db::relay_admin_actions::DirectClaim::Claimed(rec) = state
+            .db
+            .claim_direct_action(Scope::Home(input.community_id), &input)
+            .await
+            .unwrap()
         else {
             panic!("fresh request must be claimed");
         };
-        assert!(state.db.begin_enforcing_action(rec.id).await.unwrap());
+        assert!(state
+            .db
+            .begin_enforcing_action(Scope::Fleet, rec.id)
+            .await
+            .unwrap());
         let buzz_db::relay_admin_actions::LeaseResult::Acquired(lease) = state
             .db
-            .acquire_admin_action_lease(rec.id, chrono::Utc::now() + chrono::Duration::seconds(60))
+            .acquire_admin_action_lease(
+                Scope::Fleet,
+                rec.id,
+                chrono::Utc::now() + chrono::Duration::seconds(60),
+            )
             .await
             .unwrap()
         else {
@@ -12820,14 +12909,14 @@ mod postgres_tests {
         );
         assert!(state
             .db
-            .get_community_ban(community, &target)
+            .get_community_ban(Scope::Home(community), &target)
             .await
             .unwrap()
             .is_none());
 
         state
             .db
-            .release_admin_action_lease(rec.id, lease)
+            .release_admin_action_lease(Scope::Fleet, rec.id, lease)
             .await
             .unwrap();
         let (status, done) = direct_post(&state, &path, body).await;
@@ -12859,8 +12948,11 @@ mod postgres_tests {
         delete.target_event_id = Some(&event);
 
         for input in [&timeout, &delete] {
-            let buzz_db::relay_admin_actions::DirectClaim::Claimed(rec) =
-                state.db.claim_direct_action(input).await.unwrap()
+            let buzz_db::relay_admin_actions::DirectClaim::Claimed(rec) = state
+                .db
+                .claim_direct_action(Scope::Home(input.community_id), input)
+                .await
+                .unwrap()
             else {
                 panic!("fresh {} request must be claimed", input.action);
             };

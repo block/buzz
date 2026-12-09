@@ -38,7 +38,7 @@ impl UserDeletionTargets {
 /// active-profile filter: deactivated profiles remain evidence until cleanup ends.
 /// Missing profiles grant no agent authority, and agent ownership is not recursive.
 /// `lock` retains FOR SHARE locks until the caller ends its transaction; callers
-/// still own write admission and the offline/stopped-writer operating contract.
+/// must still account for writes outside that transaction.
 /// With `community: None` and `DiscoveryLimit::TargetKeys`, callers must pass
 /// `lock: false`: this query groups profiles by agent, and PostgreSQL does not
 /// allow FOR SHARE with GROUP BY. Use community-scoped discovery for row locking.
@@ -53,6 +53,7 @@ pub(super) async fn discover(
     // Media historically limits distinct identities, not community profiles.
     // Group those profiles before LIMIT so an agent's communities are never truncated.
     let grouped = community.is_none() && limit == DiscoveryLimit::TargetKeys;
+    // scope-lint: fleet: community None is deployment-wide discovery; Some adds community_id = bind
     let mut query = QueryBuilder::<Postgres>::new(if grouped {
         "SELECT array_agg(community_id ORDER BY community_id), encode(pubkey,'hex') FROM users WHERE agent_owner_pubkey=decode("
     } else {
