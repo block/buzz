@@ -98,7 +98,8 @@ async fn optional_leases_on_another_pod_expire_before_acceptance_with_or_without
         pod_a.nip_fi_policy = Arc::new(base.db.clone());
         pod_a.tenant_host_cache = Arc::new(crate::host_cache::HostCache::new());
         let mut pod_b = pod_a.clone();
-        // A single connection makes the refused-fill rollback witness real.
+        // Pod B gets its own Db, so the rollback check below inspects only
+        // its own lease pool.
         pod_b.db = buzz_db::Db::from_pool(
             sqlx::postgres::PgPoolOptions::new()
                 .max_connections(1)
@@ -233,11 +234,13 @@ async fn optional_leases_on_another_pod_expire_before_acceptance_with_or_without
             .community_auth_policy_lease_for_host(Scope::Fleet, &host.to_uppercase())
             .await
             .is_err());
-        // The refused fill rolled back: every lease connection is usable and
-        // holds no advisory lock.
+        // The refused fill rolled back: every lease connection is usable, holds
+        // no advisory lock and is outside any transaction. Take every slot the
+        // pool allows, so the check waits for the refused fill's connection
+        // instead of dialing past it while it is still being returned.
         let lease_pool = pod_b.db.host_policy_pool();
         let mut lease_connections = Vec::new();
-        for _ in 0..lease_pool.size() {
+        for _ in 0..lease_pool.options().get_max_connections() {
             lease_connections.push(lease_pool.acquire().await.unwrap());
         }
         for connection in &mut lease_connections {
@@ -247,7 +250,19 @@ async fn optional_leases_on_another_pod_expire_before_acceptance_with_or_without
             .fetch_one(&mut **connection)
             .await
             .unwrap();
-            assert_eq!(locks, 0, "a refused fill left its lease transaction open");
+            assert_eq!(locks, 0, "a lease connection still holds an advisory lock");
+            // Simple protocol: an autocommit statement starts its own
+            // transaction, so now() equals statement_timestamp() unless an
+            // earlier transaction is still open on this session.
+            let row = sqlx::raw_sql("SELECT now() = statement_timestamp()")
+                .fetch_one(&mut **connection)
+                .await
+                .unwrap();
+            let outside_transaction: bool = sqlx::Row::get(&row, 0);
+            assert!(
+                outside_transaction,
+                "a refused fill left its lease transaction open"
+            );
         }
         drop(lease_connections);
         assert!(
