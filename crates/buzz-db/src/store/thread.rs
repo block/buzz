@@ -127,8 +127,8 @@ pub struct ThreadSummary {
     /// Total number of replies at all nesting levels.
     pub descendant_count: i32,
     /// How many of `descendant_count` are signed `audience=agents`, from
-    /// `thread_agent_reply_counts`. Replies stored before migration 0112 count
-    /// 0 until repaired.
+    /// `thread_agent_reply_counts`. Replies stored before migration
+    /// 20261209200057 count 0 until repaired.
     pub agent_descendant_count: i32,
     /// Timestamp of the most recent reply in the thread.
     pub last_reply_at: Option<DateTime<Utc>>,
