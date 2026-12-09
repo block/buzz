@@ -695,6 +695,8 @@ async fn advance(
                 )
                     .into_response()
             })?;
+    #[cfg(test)]
+    crate::nip_fi_test_hooks::before_git_cache_advance(tenant.community()).await;
     let advanced = write_cache(
         &serving_write,
         &state.git_store,

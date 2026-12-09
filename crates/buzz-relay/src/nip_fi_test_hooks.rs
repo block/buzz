@@ -209,6 +209,10 @@ make_hook!(git_membership_hook, before_git_membership);
 // land's locks, immediately before the row swap. An assertion that lapses
 // here was live at the door and must still refuse the swap.
 make_hook!(git_swap_hook, before_git_swap);
+// `before_git_cache_advance`: fires when a write's load advances a cache at
+// the chain bound, under the advance's lease, before its CAS. Moving the
+// pointer here makes that CAS lose.
+make_hook!(git_cache_advance_hook, before_git_cache_advance);
 // `after_git_read_picked`: fires when a read door has picked what it shows:
 // a Git door before its decision, a state door under its decision's locks,
 // before it commits.

@@ -7718,6 +7718,61 @@ mod external_infra {
         );
     }
 
+    /// An advance that loses its CAS refuses the write with a retryable 503
+    /// and writes nothing: the cache stays where the racing writer left it,
+    /// within the bound, and the retry lands. Mutation: build on the stale
+    /// ETag when the advance fails -> the load answers Ok.
+    #[tokio::test]
+    #[ignore = "requires isolated Postgres, Redis and MinIO"]
+    async fn a_lost_cache_advance_refuses_the_write_and_the_retry_lands() {
+        use super::super::super::land::{committed_for_write, coordinate, Verdict, CHAIN_HOPS};
+        use super::super::super::store::{CasOutcome, Precond};
+        use std::time::Duration;
+        let f = Fixture::new().await;
+        let m0 = f.snapshot().await;
+        let chain = lose_cache_writes(&f, &m0, CHAIN_HOPS).await;
+        let repo = coordinate(&f.owner.public_key().to_hex(), &f.repo);
+        let key = super::super::super::manifest::pointer_key(
+            f.tenant.community(),
+            &f.owner.public_key().to_hex(),
+            &f.repo,
+        );
+        let (arrived, release) =
+            crate::nip_fi_test_hooks::git_cache_advance_hook::arm(f.tenant.community());
+        let race = async {
+            tokio::time::timeout(Duration::from_secs(30), arrived)
+                .await
+                .expect("the load reached the advance")
+                .unwrap();
+            let (etag, _) = f.state.git_store.get_pointer(&key).await.unwrap().unwrap();
+            let won = f
+                .state
+                .git_store
+                .put_pointer(&key, chain[1].as_bytes(), Precond::IfMatch(etag))
+                .await
+                .unwrap();
+            assert!(matches!(won, CasOutcome::Won(_)), "the racing cache write");
+            release.notify_one();
+        };
+        let (loaded, ()) = tokio::join!(
+            async {
+                committed_for_write(&f.state, &f.tenant, &repo)
+                    .await
+                    .map(|_| ())
+                    .map_err(|r| r.status())
+            },
+            race
+        );
+        assert_eq!(loaded, Err(StatusCode::SERVICE_UNAVAILABLE));
+        assert_eq!(
+            pointer_now(&f).await.map(|(_, digest)| digest).as_ref(),
+            Some(&chain[1]),
+            "the lost advance wrote nothing"
+        );
+        assert_eq!(row(&f).await.as_ref(), chain.last(), "nothing landed");
+        assert_eq!(next_push(&f, "retry").await, Ok(Verdict::Landed));
+    }
+
     /// A cache already past the bound (an operator must reconcile it):
     /// the default-branch GET serves the row, as every read does, while
     /// pushes and the default-branch set still refuse with 409.
