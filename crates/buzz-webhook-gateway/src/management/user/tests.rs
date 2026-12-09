@@ -88,7 +88,8 @@ async fn exercise(store: Arc<dyn Store>) {
     let reader = Keys::generate();
     let reader_pub = reader.public_key();
     let expected_agent = agent.public_key();
-    let url = Url::parse(&format!("http://{address}/query")).unwrap();
+    // The relay verifies the signed address, not the one the gateway dials.
+    let url = Url::parse(&format!("https://{address}/query")).unwrap();
     let latest = profile.clone();
     let seen = Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
     let relay = tokio::spawn(async move {
@@ -141,7 +142,8 @@ async fn exercise(store: Arc<dyn Store>) {
                 RelayScheme::Http,
                 Arc::new(GatewayKeySigner::new(reader)),
             )
-            .unwrap(),
+            .unwrap()
+            .with_auth_scheme(Some(RelayScheme::Https)),
         )),
         intake: IntakeLimits {
             max_body_bytes: 1024,

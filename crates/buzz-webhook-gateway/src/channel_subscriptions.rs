@@ -615,6 +615,48 @@ mod tests {
     use nostr::{EventBuilder, Keys, Kind, NostrSigner, Tag};
 
     #[tokio::test]
+    async fn local_session_signs_the_auth_scheme_while_dialing_the_transport() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (seen, relay_tag) = tokio::sync::oneshot::channel();
+        let relay = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+            ws.send(Message::Text(
+                json!(["AUTH", "challenge"]).to_string().into(),
+            ))
+            .await
+            .unwrap();
+            let auth: serde_json::Value =
+                serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+            let auth: Event = serde_json::from_value(auth[1].clone()).unwrap();
+            let relay = auth
+                .tags
+                .iter()
+                .find(|tag| tag.as_slice().first().is_some_and(|name| name == "relay"))
+                .unwrap();
+            seen.send(relay.as_slice()[1].clone()).unwrap();
+        });
+        let source = ChannelSubscriptions::new(
+            RelayScheme::HttpOnPort(std::num::NonZeroU16::new(port).unwrap()),
+            Arc::new(crate::signer::GatewayKeySigner::new(Keys::generate())),
+        )
+        .with_auth_scheme(Some(RelayScheme::Https));
+        let lookup =
+            tokio::spawn(async move { source.snapshot("127.0.0.1", Uuid::new_v4(), None).await });
+        let relay_tag = timeout(Duration::from_secs(5), relay_tag)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(relay_tag.trim_end_matches('/'), "wss://127.0.0.1");
+        lookup.abort();
+        relay.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn heads_replace_cached_filters_and_invalid_heads_do_not_keep_old_rules() {
         let author = Keys::generate();
         let agent = Keys::generate().public_key();
