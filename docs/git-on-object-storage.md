@@ -1127,7 +1127,8 @@ serving leases to drain, then freezes the inventory.
 | `oneHopAdoptOnly` | only a direct legacy child is adopted | violates `noStrand` |
 | `adoptGovernedOnly` | adoption without the governance check | violates `governedMovesOnlyByLand` |
 | `adoptForkOnly` | adoption without the ancestry check | violates `rowLinear` and `noStrand` |
-| `governUnreconciled` | governance turned on over a pending legacy push | violates `noStrand` |
+| `governUnreconciled` | the enable governs with no sweep over a pending legacy push | violates `noStrand` |
+| `sweepSwallowsOnly` | the enable governs after a sweep whose check failed | violates `noStrand` |
 | `current` | the code before lane A | violates `safety` |
 
 ```
@@ -1136,10 +1137,13 @@ quint run docs/spec/GitCache.qnt --main fixed --invariant safety \
 ```
 
 Each fault module violates the invariant named in the table; `adoptForkOnly`
-also violates `noStrand`, since a fork it adopts strands the next load. The model
-assumes governance is turned on only when the cache trails the row; that is
-an operating rule, not a check in the code, and `governUnreconciled` shows
-what happens without it. Every chain within the bounds is shorter than
+also violates `noStrand`, since a fork it adopts strands the next load. The
+enable adopts first: after the command is authorized it sweeps the
+repository through `adopted`, refuses the command if that check fails, and
+then commits governance. A repository with no row is left for its first
+load to seed. The sweep and the commit are two steps, and a legacy relay
+can't be fenced between them, so a legacy push while an enable is in flight
+is outside the rollout rules (it strands the repository as before). Every chain within the bounds is shorter than
 `CHAIN_HOPS`, so the model doesn't check that a longer chain is refused. The
 read is modeled as `committed_for_read` at af113b968: it adopts or serves
 the row, and never seeds or refuses. The push's load is one action that can refuse, so a
@@ -1149,8 +1153,7 @@ is not modeled. Adoption and seeding move the row in the load, not under the
 land's lease, and `noWriteAfterFreeze` counts only object-store writes, so a
 row write after the freeze is unchecked. A legacy relay knows nothing of
 deletion, and its writes after the freeze are assumed away. The model has
-no action that turns governance off, so it does not say whether doing that
-recovers a repository stranded by `governUnreconciled`.
+no action that turns governance off.
 
 ### Evidence about the implementation
 

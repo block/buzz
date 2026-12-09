@@ -46,9 +46,13 @@ module gitcache {
   // and that the cache descends from the row.
   const GUARD_UNGOVERNED: bool
   const GUARD_DESCENDS: bool
-  // Assumption, not code: governance is turned on only when no legacy push
-  // is waiting to be adopted. Nothing enforces it; see `governUnreconciled`.
-  const ASSUME_RECONCILED_GOVERN: bool
+  // The enable adopts first: before the governance commit it sweeps the
+  // repository through `adopted`, and governs only after a sweep that
+  // succeeded. GUARD_SWEEP off governs with no sweep; GUARD_SWEEP_ERRORS
+  // off governs after a sweep whose check failed (an error swallowed, as
+  // `committed_for_read` does).
+  const GUARD_SWEEP: bool
+  const GUARD_SWEEP_ERRORS: bool
 
   type M = { parent: int, empty: bool, seed: bool }
   type Push = { phase: str, base: int, seen: int }
@@ -92,6 +96,9 @@ module gitcache {
   var forked: bool            // the row moved to a non-descendant
   var governedAdopt: bool     // a governed repository's row was adopted
   var clobbered: bool         // a land's cache write replaced a choice its manifest lacks
+  var enabling: str           // "idle", or the enable's sweep: "swept" or "failed"
+  var racedPush: bool         // a legacy push landed while an enable was in flight
+  var governedNoRow: bool     // governance went on over a legacy cache with no row
 
   // ---- Door rules ----------------------------------------------------------
 
@@ -121,6 +128,7 @@ module gitcache {
     leases' = 0, push' = PUSHERS.mapBy(_ => IDLE), legacyLeft' = LEGACY_PUSHES,
     outOfBand' = false, refused' = false, frozenWrite' = false,
     forked' = false, governedAdopt' = false, clobbered' = false,
+    enabling' = "idle", racedPush' = false, governedNoRow' = false,
   }
 
   // The announcement's seed: IfNoneMatch *, after the name is reserved.
@@ -137,6 +145,7 @@ module gitcache {
     frozen' = frozen, leases' = leases, push' = push, legacyLeft' = legacyLeft,
     outOfBand' = outOfBand, refused' = refused, forked' = forked,
     governedAdopt' = governedAdopt, clobbered' = clobbered,
+      enabling' = enabling, racedPush' = racedPush, governedNoRow' = governedNoRow,
   }
 
   // A door loads the committed state. It runs under no lease; a request
@@ -168,6 +177,7 @@ module gitcache {
       manifests' = manifests, nextId' = nextId, seeded' = seeded,
       governed' = governed, frozen' = frozen, leases' = leases,
       legacyLeft' = legacyLeft, outOfBand' = outOfBand, clobbered' = clobbered,
+      enabling' = enabling, racedPush' = racedPush, governedNoRow' = governedNoRow,
     }
   }
 
@@ -184,6 +194,7 @@ module gitcache {
       leases' = leases, push' = push, legacyLeft' = legacyLeft,
       outOfBand' = outOfBand, refused' = refused, frozenWrite' = frozenWrite,
       clobbered' = clobbered,
+      enabling' = enabling, racedPush' = racedPush, governedNoRow' = governedNoRow,
     }
   }
 
@@ -196,6 +207,7 @@ module gitcache {
     leases' = leases, legacyLeft' = legacyLeft, outOfBand' = outOfBand,
     refused' = refused, frozenWrite' = frozenWrite, forked' = forked,
     governedAdopt' = governedAdopt, clobbered' = clobbered,
+      enabling' = enabling, racedPush' = racedPush, governedNoRow' = governedNoRow,
   }
 
   // The land: take the serving lease, swap the row from the loaded manifest
@@ -216,6 +228,7 @@ module gitcache {
       frozen' = frozen, legacyLeft' = legacyLeft, outOfBand' = outOfBand,
       refused' = refused, frozenWrite' = frozenWrite, forked' = forked,
       governedAdopt' = governedAdopt, clobbered' = clobbered,
+      enabling' = enabling, racedPush' = racedPush, governedNoRow' = governedNoRow,
     }
   }
 
@@ -237,6 +250,7 @@ module gitcache {
       },
       leases' = leases - 1,
       push' = push.set(p, IDLE),
+      enabling' = enabling, racedPush' = racedPush, governedNoRow' = governedNoRow,
       row' = row, manifests' = manifests, nextId' = nextId, seeded' = seeded,
       governed' = governed, frozen' = frozen, legacyLeft' = legacyLeft,
       outOfBand' = outOfBand, refused' = refused, forked' = forked,
@@ -265,26 +279,68 @@ module gitcache {
         manifests' = manifests.put(nextId,
           if (headOnly) { parent: NONE, empty: true, seed: false }
           else { parent: cache, empty: false, seed: false }),
-        outOfBand' = (outOfBand or not(allowed) or (headOnly and row != NONE)),
+        // A legacy push while an enable is in flight is unsupported: the
+        // relay can't fence it, so the sweep can't see it.
+        outOfBand' = (outOfBand or not(allowed) or (headOnly and row != NONE) or enabling != "idle"),
       },
       nextId' = nextId + 1,
       legacyLeft' = legacyLeft - 1,
       row' = row, seeded' = seeded, governed' = governed, frozen' = frozen,
       leases' = leases, push' = push, refused' = refused,
       frozenWrite' = frozenWrite, forked' = forked, governedAdopt' = governedAdopt, clobbered' = clobbered,
+      enabling' = enabling, racedPush' = (racedPush or enabling != "idle"), governedNoRow' = governedNoRow,
     }
   }
 
+  // The enable's sweep, after the command is authorized: adopt any legacy
+  // chain built on the row through `adopted`. The check can fail (a
+  // manifest GET or the adoption write). It never seeds a missing row.
+  action sweep = all {
+    not(governed),
+    enabling == "idle",
+    nondet fails = Set(true, false).oneOf()
+    val adopt = not(fails) and row != NONE and cache != row and adoptable(row, cache)
+    all {
+      enabling' = if (fails) "failed" else "swept",
+      row' = if (adopt) cache else row,
+      forked' = (forked or (adopt and not(within(manifests, cache, row, ALL_HOPS)))),
+      governedAdopt' = governedAdopt,
+    },
+    cache' = cache, cacheVer' = cacheVer, manifests' = manifests,
+    nextId' = nextId, seeded' = seeded, governed' = governed, frozen' = frozen,
+    leases' = leases, push' = push, legacyLeft' = legacyLeft,
+    outOfBand' = outOfBand, refused' = refused, frozenWrite' = frozenWrite,
+    clobbered' = clobbered, racedPush' = racedPush, governedNoRow' = governedNoRow,
+  }
+
+  // A failed sweep refuses the command; the admin can retry.
+  action enableRefused = all {
+    enabling == "failed",
+    enabling' = "idle",
+    row' = row, cache' = cache, cacheVer' = cacheVer, manifests' = manifests,
+    nextId' = nextId, seeded' = seeded, governed' = governed, frozen' = frozen,
+    leases' = leases, push' = push, legacyLeft' = legacyLeft,
+    outOfBand' = outOfBand, refused' = refused, frozenWrite' = frozenWrite,
+    forked' = forked, governedAdopt' = governedAdopt, clobbered' = clobbered,
+    racedPush' = racedPush, governedNoRow' = governedNoRow,
+  }
+
+  // The governance commit.
   action govern = all {
     not(governed),
-    not(ASSUME_RECONCILED_GOVERN) or row == NONE or cache == row or trails(row, cache),
+    if (not(GUARD_SWEEP)) true
+    else if (GUARD_SWEEP_ERRORS) enabling == "swept"
+    else enabling != "idle",
     governed' = true,
+    enabling' = "idle",
+    governedNoRow' = (governedNoRow or (row == NONE and cache != NONE and not(isSeed(cache)))),
     row' = row, cache' = cache, cacheVer' = cacheVer, manifests' = manifests,
     nextId' = nextId, seeded' = seeded, frozen' = frozen, leases' = leases,
     push' = push, legacyLeft' = legacyLeft, outOfBand' = outOfBand,
     refused' = refused, frozenWrite' = frozenWrite, forked' = forked,
-    governedAdopt' = governedAdopt, clobbered' = clobbered,
+    governedAdopt' = governedAdopt, clobbered' = clobbered, racedPush' = racedPush,
   }
+
 
   // Deletion drains the serving leases, then freezes the inventory.
   action freeze = all {
@@ -296,6 +352,7 @@ module gitcache {
     push' = push, legacyLeft' = legacyLeft, outOfBand' = outOfBand,
     refused' = refused, frozenWrite' = frozenWrite, forked' = forked,
     governedAdopt' = governedAdopt, clobbered' = clobbered,
+      enabling' = enabling, racedPush' = racedPush, governedNoRow' = governedNoRow,
   }
 
   action step = any {
@@ -304,6 +361,8 @@ module gitcache {
     seed,
     read,
     legacyPush,
+    sweep,
+    enableRefused,
     govern,
     freeze,
   }
@@ -332,66 +391,75 @@ module gitcache {
 
 module fixed {
   import gitcache(FIX_NO_DOOR_WRITE = true, FIX_TRAILS = true, FIX_SEED_TRAILS = true, FIX_EXACT_SEED = true,
-    FIX_ADOPT_CHAIN = true, GUARD_UNGOVERNED = true, GUARD_DESCENDS = true, ASSUME_RECONCILED_GOVERN = true).*
+    FIX_ADOPT_CHAIN = true, GUARD_UNGOVERNED = true, GUARD_DESCENDS = true, GUARD_SWEEP = true, GUARD_SWEEP_ERRORS = true).*
 }
 
 // The code before lane A: violates safety.
 module current {
   import gitcache(FIX_NO_DOOR_WRITE = false, FIX_TRAILS = false, FIX_SEED_TRAILS = false, FIX_EXACT_SEED = false,
-    FIX_ADOPT_CHAIN = false, GUARD_UNGOVERNED = true, GUARD_DESCENDS = true, ASSUME_RECONCILED_GOVERN = true).*
+    FIX_ADOPT_CHAIN = false, GUARD_UNGOVERNED = true, GUARD_DESCENDS = true, GUARD_SWEEP = true, GUARD_SWEEP_ERRORS = true).*
 }
 
 // A door repairs a trailing cache with no lease: violates noWriteAfterFreeze
 // (JM 6, Wes 4846921690).
 module doorWriteOnly {
   import gitcache(FIX_NO_DOOR_WRITE = false, FIX_TRAILS = true, FIX_SEED_TRAILS = true, FIX_EXACT_SEED = true,
-    FIX_ADOPT_CHAIN = true, GUARD_UNGOVERNED = true, GUARD_DESCENDS = true, ASSUME_RECONCILED_GOVERN = true).*
+    FIX_ADOPT_CHAIN = true, GUARD_UNGOVERNED = true, GUARD_DESCENDS = true, GUARD_SWEEP = true, GUARD_SWEEP_ERRORS = true).*
 }
 
 // Only the row's direct parent trails: two lost cache writes violate
 // noStrand.
 module oneHopTrailOnly {
   import gitcache(FIX_NO_DOOR_WRITE = true, FIX_TRAILS = false, FIX_SEED_TRAILS = true, FIX_EXACT_SEED = true,
-    FIX_ADOPT_CHAIN = true, GUARD_UNGOVERNED = true, GUARD_DESCENDS = true, ASSUME_RECONCILED_GOVERN = true).*
+    FIX_ADOPT_CHAIN = true, GUARD_UNGOVERNED = true, GUARD_DESCENDS = true, GUARD_SWEEP = true, GUARD_SWEEP_ERRORS = true).*
 }
 
 // The seed that wins after a first push does not trail: violates noStrand
 // (JM 5, Wes 4846921596, Will 4847165964).
 module seedRaceOnly {
   import gitcache(FIX_NO_DOOR_WRITE = true, FIX_TRAILS = true, FIX_SEED_TRAILS = false, FIX_EXACT_SEED = false,
-    FIX_ADOPT_CHAIN = true, GUARD_UNGOVERNED = true, GUARD_DESCENDS = true, ASSUME_RECONCILED_GOVERN = true).*
+    FIX_ADOPT_CHAIN = true, GUARD_UNGOVERNED = true, GUARD_DESCENDS = true, GUARD_SWEEP = true, GUARD_SWEEP_ERRORS = true).*
 }
 
 // Only a direct legacy child is adopted: two legacy pushes violate noStrand
 // (Will 4847165983).
 module oneHopAdoptOnly {
   import gitcache(FIX_NO_DOOR_WRITE = true, FIX_TRAILS = true, FIX_SEED_TRAILS = true, FIX_EXACT_SEED = true,
-    FIX_ADOPT_CHAIN = false, GUARD_UNGOVERNED = true, GUARD_DESCENDS = true, ASSUME_RECONCILED_GOVERN = true).*
+    FIX_ADOPT_CHAIN = false, GUARD_UNGOVERNED = true, GUARD_DESCENDS = true, GUARD_SWEEP = true, GUARD_SWEEP_ERRORS = true).*
 }
 
 // Adoption without the governance check: violates governedMovesOnlyByLand.
 module adoptGovernedOnly {
   import gitcache(FIX_NO_DOOR_WRITE = true, FIX_TRAILS = true, FIX_SEED_TRAILS = true, FIX_EXACT_SEED = true,
-    FIX_ADOPT_CHAIN = true, GUARD_UNGOVERNED = false, GUARD_DESCENDS = true, ASSUME_RECONCILED_GOVERN = true).*
+    FIX_ADOPT_CHAIN = true, GUARD_UNGOVERNED = false, GUARD_DESCENDS = true, GUARD_SWEEP = true, GUARD_SWEEP_ERRORS = true).*
 }
 
 // Adoption without the ancestry check: violates rowLinear.
 module adoptForkOnly {
   import gitcache(FIX_NO_DOOR_WRITE = true, FIX_TRAILS = true, FIX_SEED_TRAILS = true, FIX_EXACT_SEED = true,
-    FIX_ADOPT_CHAIN = true, GUARD_UNGOVERNED = true, GUARD_DESCENDS = false, ASSUME_RECONCILED_GOVERN = true).*
+    FIX_ADOPT_CHAIN = true, GUARD_UNGOVERNED = true, GUARD_DESCENDS = false, GUARD_SWEEP = true, GUARD_SWEEP_ERRORS = true).*
 }
 
 // Any empty parentless manifest counts as the seed (96a717442): a land
 // overwrites a legacy HEAD choice, violating noClobber (Wren).
 module looseSeedOnly {
   import gitcache(FIX_NO_DOOR_WRITE = true, FIX_TRAILS = true, FIX_SEED_TRAILS = true, FIX_EXACT_SEED = false,
-    FIX_ADOPT_CHAIN = true, GUARD_UNGOVERNED = true, GUARD_DESCENDS = true, ASSUME_RECONCILED_GOVERN = true).*
+    FIX_ADOPT_CHAIN = true, GUARD_UNGOVERNED = true, GUARD_DESCENDS = true, GUARD_SWEEP = true, GUARD_SWEEP_ERRORS = true).*
 }
 
-// Governance turned on while a legacy push waits to be adopted: the row is
-// governed, so the push is never adopted and every write gets 409.
+// The enable governs with no sweep while a legacy push waits to be adopted:
+// the row is governed, so the push is never adopted and every write gets
+// 409.
 module governUnreconciled {
   import gitcache(FIX_NO_DOOR_WRITE = true, FIX_TRAILS = true, FIX_SEED_TRAILS = true, FIX_EXACT_SEED = true,
     FIX_ADOPT_CHAIN = true, GUARD_UNGOVERNED = true, GUARD_DESCENDS = true,
-    ASSUME_RECONCILED_GOVERN = false).*
+    GUARD_SWEEP = false, GUARD_SWEEP_ERRORS = true).*
+}
+
+// The enable governs after a sweep whose check failed, as reusing
+// `committed_for_read` (which swallows the error) would: violates noStrand.
+module sweepSwallowsOnly {
+  import gitcache(FIX_NO_DOOR_WRITE = true, FIX_TRAILS = true, FIX_SEED_TRAILS = true,
+    FIX_EXACT_SEED = true, FIX_ADOPT_CHAIN = true, GUARD_UNGOVERNED = true, GUARD_DESCENDS = true,
+    GUARD_SWEEP = true, GUARD_SWEEP_ERRORS = false).*
 }

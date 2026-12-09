@@ -304,10 +304,10 @@ lost cache writes, the push's load and the read, legacy pushes and their
 adoption, and deletion's freeze. Its bounds
 are two pushers, two legacy pushes and eight manifests, so every chain it
 builds is shorter than `CHAIN_HOPS`: it shows that chains within the bound
-are followed, not that a longer one is refused. Its one assumption is that
-governance is turned on only when no legacy push is waiting to be adopted.
-Without that assumption, writes to such a repository get 409 until an
-operator reconciles it.
+are followed, not that a longer one is refused. Turning governance on adopts a
+pending legacy chain first, and refuses if that check fails. Its one
+assumption is that no legacy relay pushes while governance is being turned
+on; a push in that window gets 409 until an operator reconciles it.
 
 In `GitPushPath.qnt`, a COMMIT that returns an error has an unknown outcome,
 not a failure: it may have committed with its acknowledgement lost. The
