@@ -2401,14 +2401,13 @@ async fn finalize_push_inner(
             })
             .collect();
         warn!(owner = %ctx.owner, repo = %ctx.repo, ?denials, "push refused by the secret scan");
-        super::land::refused_before_publish(
+        super::land::record_scan_refusal(
             state,
             &ctx.tenant,
             &repo,
             &ctx.pusher.to_bytes(),
             &updates,
             &denials,
-            "scan",
         )
         .await;
         return refused_response(&ctx.pack.stdout, &updates, &denials);
@@ -2423,26 +2422,6 @@ async fn finalize_push_inner(
     .await
     {
         Ok(brought) => brought,
-        Err(e @ super::introducers::Error::NewRefLimit) => {
-            let denials: Vec<_> = updates
-                .iter()
-                .map(|update| buzz_core::git_perms::Denial {
-                    ref_name: update.ref_name.clone(),
-                    reason: e.to_string(),
-                })
-                .collect();
-            super::land::refused_before_publish(
-                state,
-                &ctx.tenant,
-                &repo,
-                &ctx.pusher.to_bytes(),
-                &updates,
-                &denials,
-                "attribution",
-            )
-            .await;
-            return refused_response(&ctx.pack.stdout, &updates, &denials);
-        }
         Err(e) => {
             warn!(error = %e, "could not attribute push");
             return (
@@ -3064,32 +3043,6 @@ mod track_c_tests {
                 case.name
             );
         }
-    }
-
-    #[tokio::test]
-    async fn new_ref_limit_is_reported_to_git() {
-        use buzz_core::git_perms::{Denial, RefUpdate, UpdateKind};
-        let name = "refs/heads/new";
-        let update = RefUpdate {
-            ref_name: name.into(),
-            kind: UpdateKind::Create,
-            old_oid: "0".repeat(40),
-            new_oid: "1".repeat(40),
-        };
-        let denial = Denial {
-            ref_name: name.into(),
-            reason: crate::api::git::introducers::Error::NewRefLimit.to_string(),
-        };
-        let mut report = Vec::new();
-        pkt_line(&mut report, b"unpack ok\n");
-        pkt_line(&mut report, b"ok refs/heads/new\n");
-        report.extend_from_slice(b"0000");
-        let response = refused_response(&report, &[update], &[denial]);
-        assert_eq!(response.status(), StatusCode::OK);
-        let body = axum::body::to_bytes(response.into_body(), 4096)
-            .await
-            .unwrap();
-        assert_eq!(parse_pkt_lines(&body)[1], b"ng refs/heads/new push that creates a ref exceeds MAX_BROUGHT (4 commit entries per push)\n");
     }
 
     /// A push the land refuses still answers in git's own report, so the

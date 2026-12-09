@@ -863,14 +863,13 @@ fn hydrate_failed(repo: &RepoCoordinate, e: HydrateError) -> Response {
 }
 
 /// Record a pre-publication refusal before returning the per-ref denials.
-pub(super) async fn refused_before_publish(
+pub(super) async fn record_scan_refusal(
     state: &AppState,
     tenant: &TenantContext,
     repo: &RepoCoordinate,
     actor: &[u8],
     updates: &[RefUpdate],
     denials: &[Denial],
-    stage: &str,
 ) {
     let entry = buzz_audit::NewAuditEntry {
         community_id: tenant.community(),
@@ -879,7 +878,7 @@ pub(super) async fn refused_before_publish(
         object_id: Some(repo.to_string()),
         detail: json!({
             "kind": "push",
-            "stage": stage,
+            "stage": "scan",
             "updates": updates.iter().map(|u| json!({
                 "ref": u.ref_name, "old": u.old_oid, "new": u.new_oid, "kind": format!("{:?}", u.kind),
             })).collect::<Vec<_>>(),

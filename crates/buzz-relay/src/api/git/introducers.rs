@@ -15,14 +15,6 @@ const MAX_BROUGHT: usize = 4;
 #[cfg(not(test))]
 const MAX_BROUGHT: usize = 10_000;
 
-#[derive(Debug, thiserror::Error)]
-pub(super) enum Error {
-    #[error("push that creates a ref exceeds MAX_BROUGHT ({MAX_BROUGHT} commit entries per push)")]
-    NewRefLimit,
-    #[error(transparent)]
-    Io(#[from] io::Error),
-}
-
 #[derive(Debug)]
 pub(super) struct Attribution {
     pub brought: Option<Vec<String>>,
@@ -34,14 +26,10 @@ pub(super) async fn read(
     before: &BTreeMap<String, String>,
     after: &BTreeMap<String, String>,
     updates: &[RefUpdate],
-) -> Result<Attribution, Error> {
+) -> io::Result<Attribution> {
     tokio::time::timeout(Duration::from_secs(300), async {
         let revisions = super::scan::revs(before, after);
         let brought = walk(repo, &revisions, MAX_BROUGHT).await?;
-        if brought.is_none() && updates.iter().any(|update| update.old_oid == ZERO_OID) {
-            return Err(Error::NewRefLimit);
-        }
-
         let mut remaining = MAX_BROUGHT;
         let mut per_ref = Vec::with_capacity(updates.len());
         for update in updates {

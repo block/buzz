@@ -98,9 +98,8 @@
 (*     it fences Ban.                                                      *)
 (*   - No walk here has a budget.  The relay records no brought list for a *)
 (*     push whose repo-new walk is over budget, and later gate lookups     *)
-(*     treat that pusher as an introducer of every commit; the gate        *)
-(*     refuses such a push if it creates a ref; and past the per-ref       *)
-(*     budget it falls back to every prior introducer.                     *)
+(*     treat that pusher as an introducer of every commit. Past the per-ref *)
+(*     budget the gate falls back to every prior introducer.                *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets
 

@@ -4844,8 +4844,8 @@ mod external_infra {
                 "long",
                 "long.txt",
                 "new content".to_string(),
-                false,
-                super::super::super::introducers::Error::NewRefLimit.to_string(),
+                true,
+                String::new(),
             ),
             (
                 "example",
@@ -4895,15 +4895,29 @@ mod external_infra {
             super::super::super::transport::harden_git_env(&mut push);
             let pushed = push.output().await.unwrap();
             let said = String::from_utf8_lossy(&pushed.stdout);
-            if branch == "long" {
-                let receipt: Option<String> = sqlx::query_scalar(
-                    "SELECT detail->>'stage' FROM audit_log WHERE community_id=$1 AND action='git_refused' AND detail->'updates'->0->>'ref'='refs/heads/long'",
-                ).bind(f.tenant.community().as_uuid()).fetch_optional(&f.pool).await.unwrap();
-                let packed =
-                    stored_since(&bucket, &packs_before, &scratch.join("limit-check"), &blob).await;
-                assert_eq!((receipt.as_deref(), packed), (Some("attribution"), false));
-            }
             assert_eq!(pushed.status.success(), lands, "{branch}: {said}");
+            if branch == "long" {
+                let repo =
+                    super::super::super::land::coordinate(&f.owner.public_key().to_hex(), &f.repo);
+                let detail: serde_json::Value = sqlx::query_scalar(
+                    "SELECT detail FROM audit_log WHERE community_id=$1 AND object_id=$2 AND action='git_landed' ORDER BY seq DESC LIMIT 1",
+                ).bind(f.tenant.community().as_uuid()).bind(repo.to_string()).fetch_one(&f.pool).await.unwrap();
+                assert_eq!(detail["updates"][0]["new"], tip);
+                assert!(detail.get("brought").is_none());
+                let mut tx = f
+                    .state
+                    .db
+                    .begin_event_write_transaction(buzz_db::WriteScope::Community(
+                        f.tenant.community(),
+                    ))
+                    .await
+                    .unwrap();
+                let excluded =
+                    buzz_db::git_land::introducers(&mut tx, &repo, Some(&["f".repeat(40)]))
+                        .await
+                        .unwrap();
+                assert!(excluded.contains(&f.owner.public_key().to_hex()));
+            }
             if !lands {
                 let ng: Vec<&str> = said.lines().filter(|l| l.starts_with('!')).collect();
                 assert_eq!(ng.len(), 1, "{branch}: one refusal line: {said}");
@@ -4918,15 +4932,7 @@ mod external_infra {
                 .fetch_optional(&f.pool)
                 .await
                 .unwrap();
-                assert_eq!(
-                    stage.as_deref(),
-                    Some(if branch == "long" {
-                        "attribution"
-                    } else {
-                        "scan"
-                    }),
-                    "{branch}: refusal receipt"
-                );
+                assert_eq!(stage.as_deref(), Some("scan"), "{branch}: refusal receipt");
             }
             assert_eq!(
                 stored_since(&bucket, &packs_before, &scratch.join(branch), &blob).await,
@@ -5742,24 +5748,6 @@ mod external_infra {
             .unwrap();
         assert!(child.wait().await.unwrap().success());
         let tip = tip(push.path().into(), "refs/heads/feat").await;
-        let create = buzz_core::git_perms::RefUpdate {
-            ref_name: "refs/heads/large".into(),
-            kind: buzz_core::git_perms::UpdateKind::Create,
-            old_oid: "0".repeat(40),
-            new_oid: tip.clone(),
-        };
-        let err = super::super::super::introducers::read(
-            push.path(),
-            &parent.parent.refs,
-            &[(create.ref_name.clone(), tip.clone())].into(),
-            &[create],
-        )
-        .await
-        .expect_err("over-budget new ref must be refused before land");
-        assert_eq!(
-            err.to_string(),
-            "push that creates a ref exceeds MAX_BROUGHT (4 commit entries per push)"
-        );
         assert_eq!(
             f.land_push_as(&reviewer, &push, &parent).await,
             Verdict::Landed

@@ -231,6 +231,9 @@ when restoring or migrating it. An alias at an existing tip brings no
 commits. If the last ref reaching a commit was deleted, a later push that
 makes it reachable again records its pusher. Older receipts can attribute
 an alias creator and still exclude that reviewer. They are kept as written.
+When a push makes more than 10,000 commits newly reachable, its receipt
+omits `brought`. Later reviews in that repository exclude the pusher and
+its owners for every commit, including commits on other refs.
 
 ### Which reads produce `git_read`
 
@@ -353,12 +356,8 @@ documented as unsupported:
   ([Check scope](#check-scope)). Target-sensitive checks are unsupported.
 - Imported history and history from before the upgrade have no receipts, so
   their committers are not excluded from review
-  ([Receipts](#receipts)). A push that creates any ref and adds more than
-  `MAX_BROUGHT` (10,000) commits beyond the parent manifest's tips is
-  refused before packs are stored: git reports each changed ref as rejected
-  with a reason naming the limit, or, for a client that asked for no status
-  report, the relay answers 403 with the reasons. Reviewer checks walk the
-  commits gained by each updated ref. If these walks exceed the shared
-  limit, all prior pushers are excluded from review.
+  ([Receipts](#receipts)). Reviewer checks walk the commits gained by each
+  updated ref. If these walks exceed the shared limit of 10,000 entries,
+  all prior pushers are excluded from review.
 - Code-owner and reviewer-group requirements have no input yet. The adapter
   maps them to `Unknown`, which denies.
