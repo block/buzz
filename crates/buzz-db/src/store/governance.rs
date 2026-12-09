@@ -447,9 +447,11 @@ enum Admission {
     },
 }
 
-/// When the preflight found a command fresh. The governance transaction after
-/// the sweep checks freshness at this time, so a long sweep doesn't make an
-/// arrived command stale; it still checks authority and the head itself.
+/// When the preflight found a command fresh, issued only when the command
+/// sweeps a repository. The governance transaction after the sweep checks
+/// freshness at this time, so the 120 seconds apply at preflight for this
+/// submission and a long sweep doesn't make it stale: the sweep has no limit
+/// of its own. The transaction still checks authority and the head itself.
 pub struct Fresh {
     event: nostr::EventId,
     at: u64,
@@ -510,7 +512,8 @@ async fn admit(
 
 /// The repositories `event` would bring under governance if it applied now,
 /// by the command's own checks: none for a replay or a later version, else
-/// those in its scope that nothing governs yet, and when it was found fresh.
+/// those in its scope that nothing governs yet, and, if there are any, when
+/// it was found fresh.
 /// Any refusal the command would get is returned. Changes nothing; the
 /// command checks again.
 pub async fn newly_governed(
@@ -521,19 +524,12 @@ pub async fn newly_governed(
     let command = Command::parse(event).map_err(invalid)?;
     // The command's own lock order, shared: community, then repository.
     fence_authority_read(tx, &command.document).await?;
-    let (old, at) = match admit(tx, event, &command, open, None).await? {
-        Admission::Replay(_) => return Ok((Vec::new(), None)),
-        Admission::Fresh { old, now, .. } => (old, now),
+    let Admission::Fresh { old: None, now, .. } = admit(tx, event, &command, open, None).await?
+    else {
+        return Ok((Vec::new(), None));
     };
-    let fresh = Some(Fresh {
-        event: event.id,
-        at,
-    });
-    if old.is_some() {
-        return Ok((Vec::new(), fresh));
-    }
     let scope = match &command.document {
-        DocumentId::Trusted => return Ok((Vec::new(), fresh)),
+        DocumentId::Trusted => return Ok((Vec::new(), None)),
         DocumentId::Floor => crate::git_land::reserved_repos(tx).await?,
         document => document.repo().into_iter().cloned().collect(),
     };
@@ -543,6 +539,12 @@ pub async fn newly_governed(
             repos.push(repo);
         }
     }
+    // Only a sweep runs between this check and the command's own; a token
+    // for anything else would stretch freshness over a wait for the fence.
+    let fresh = (!repos.is_empty()).then_some(Fresh {
+        event: event.id,
+        at: now,
+    });
     Ok((repos, fresh))
 }
 

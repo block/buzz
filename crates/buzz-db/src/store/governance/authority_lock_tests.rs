@@ -409,3 +409,38 @@ async fn multi_channel_membership_writer_takes_locks_in_uuid_order() {
         .await
         .expect("writer completes after the first channel is released");
 }
+
+/// Only a repository sweep carries the preflight's freshness to the commit:
+/// a command that sweeps nothing gets no token, so a wait for the commit
+/// fence can't stretch its 120 seconds. (Wren on 18b7a35f6.)
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn only_a_sweep_carries_freshness_to_the_commit() {
+    let f = Fixture::new().await;
+    add_community_admins(&f).await;
+    f.role(f.channel, &f.agent, Some("admin")).await;
+    let cases = [
+        (
+            DocumentId::Trusted,
+            r#"{"version":1,"body":{"type":"trusted","checks":{}}}"#,
+            false,
+        ),
+        (
+            DocumentId::Rules(f.repo.clone()),
+            r#"{"version":1,"body":{"type":"rules","rules":[]}}"#,
+            true,
+        ),
+    ];
+    for (id, body, sweeps) in cases {
+        let mut tx = tx(&f).await;
+        let (repos, fresh) = newly_governed(&mut tx, &command(&f, &id, body), true)
+            .await
+            .expect("preflight");
+        tx.rollback().await.expect("roll back preflight");
+        assert_eq!(
+            (repos.is_empty(), fresh.is_some()),
+            (!sweeps, sweeps),
+            "{id}"
+        );
+    }
+}
