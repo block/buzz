@@ -85,6 +85,11 @@ The read checker sees what the trace carries, and no more:
   from the decision the handler acted on. A handler that streams objects
   after emitting `refused` is not caught here. The live laps catch it, by
   checking what the client received.
+- **A refused filter is still a served read.** Git applies the filter
+  allowlist inside `upload-pack`, after the door decided and recorded the
+  read. A request with a disallowed filter records `served` and a
+  `git_read` row, then gets an error from Git. The trace records the
+  filter asked for, not whether Git accepted it.
 - **Delivery is out of scope.** A receipt proves an authorized read
   attempt, not that bytes reached the client (`reads.rs`). The trace does
   not see which objects upload-pack sent. Whether a filter was honoured,

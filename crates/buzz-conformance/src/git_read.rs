@@ -38,7 +38,8 @@ pub const READ_SCHEMA_VERSION: u32 = 1;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReadDoor {
-    /// `GET info/refs?service=git-upload-pack`.
+    /// `GET info/refs`, for either service: the receive-pack advertisement
+    /// shows the refs too, and is decided and recorded the same way.
     InfoRefs,
     /// `POST git-upload-pack`: protocol v2 `ls-refs` and `fetch`, and v0
     /// negotiation.
@@ -255,11 +256,15 @@ pub fn check_read_trace(trace: &[ReadStep], required: &[&str]) -> Result<(), Tra
             ReadAction::Read {
                 repo,
                 actor,
+                door,
+                filter,
                 outcome,
                 manifest,
                 record,
-                ..
             } => {
+                if *door == ReadDoor::InfoRefs && filter.is_some() {
+                    return Err(illegal(i, "an advertisement carries a filter".into()));
+                }
                 let shown = match (outcome, manifest) {
                     (ReadOutcome::Served, Some(m)) => Some(m),
                     (ReadOutcome::Refused, None) => None,

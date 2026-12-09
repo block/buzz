@@ -291,6 +291,22 @@ fn ungoverned_reads_owe_no_receipt() {
     ));
 }
 
+/// A filter belongs to the fetch request, never the advertisement.
+#[test]
+fn an_advertisement_with_a_filter_fails() {
+    let mut t = honest();
+    t[1] = served("a", ReadDoor::InfoRefs, Some("blob:none"), Some(11));
+    match check_read_trace(&t, ALL) {
+        Err(TransitionError::IllegalTransition {
+            step_index: 1,
+            detail,
+        }) => {
+            assert!(detail.contains("carries a filter"), "{detail}")
+        }
+        other => panic!("expected a filtered advertisement, got {other:?}"),
+    }
+}
+
 /// An emitter that leaves out the filter, the manifest or the record must
 /// not read as "unfiltered", "nothing shown" or "nothing recorded".
 #[test]
