@@ -315,6 +315,8 @@ pub enum IngestAuth {
         channel_ids: Option<Vec<Uuid>>,
         /// WebSocket connection identifier.
         conn_id: Uuid,
+        /// The verifier's class for `pubkey` from a live NIP-FI assertion, if any.
+        issuer: Option<buzz_auth::ActorClass>,
     },
     /// HTTP bridge authenticated request (NIP-98 or dev X-Pubkey).
     Http {
@@ -324,6 +326,8 @@ pub enum IngestAuth {
         scopes: Vec<Scope>,
         /// How the HTTP request was authenticated.
         auth_method: HttpAuthMethod,
+        /// The verifier's class for `pubkey` from a verified NIP-FI assertion, if any.
+        issuer: Option<buzz_auth::ActorClass>,
     },
     /// The relay releasing a scheduled message for its author (NIP-SL). The
     /// author's signatures on the instruction and on the message stand in
@@ -375,6 +379,14 @@ impl IngestAuth {
                 ..
             } => Some(ids),
             _ => None,
+        }
+    }
+
+    /// The class a verified NIP-FI assertion paired to `pubkey` states.
+    pub fn issuer(&self) -> Option<buzz_auth::ActorClass> {
+        match self {
+            Self::Nip42 { issuer, .. } | Self::Http { issuer, .. } => *issuer,
+            Self::Scheduled { .. } => None,
         }
     }
 
@@ -630,6 +642,9 @@ fn map_push_accept_error(error: super::push_lease::AcceptError) -> IngestError {
 /// Returns `Err` for unknown kinds — the relay rejects them.
 fn required_scope_for_kind(kind: u32, event: &Event) -> Result<Scope, &'static str> {
     match kind {
+        buzz_core::kind::KIND_GOVERNANCE_COMMAND
+        | buzz_core::kind::KIND_GIT_EVIDENCE
+        | buzz_core::kind::KIND_GIT_GRANT => Ok(Scope::ReposWrite),
         KIND_PROFILE => Ok(Scope::UsersWrite),
         KIND_TEXT_NOTE | KIND_LONG_FORM | buzz_core::kind::KIND_ARTIFACT => Ok(Scope::MessagesWrite),
         KIND_CONTACT_LIST | KIND_READ_STATE | KIND_USER_STATUS | KIND_AGENT_ENGRAM
@@ -890,6 +905,9 @@ pub(crate) fn is_global_only_kind(kind: u32) -> bool {
             // direct commands, same model as the NIP-43 9030-series. A stray
             // `h` tag must never channel-scope them (pinned contract —
             // handlers/moderation_commands.rs routing docs).
+            | buzz_core::kind::KIND_GOVERNANCE_COMMAND
+            | buzz_core::kind::KIND_GIT_EVIDENCE
+            | buzz_core::kind::KIND_GIT_GRANT
             | KIND_MODERATION_BAN
             | KIND_MODERATION_UNBAN
             | KIND_MODERATION_TIMEOUT
@@ -1119,7 +1137,7 @@ pub(crate) async fn check_channel_write(
 /// callers keep their missing-row behavior. Any other lookup error is returned
 /// as an internal error, so the write is denied instead of silently skipping
 /// the archive check.
-async fn load_channel_for_write(
+pub(crate) async fn load_channel_for_write(
     tenant: &TenantContext,
     state: &AppState,
     ch_id: Uuid,
@@ -1544,6 +1562,25 @@ fn single_edit_target(event: &Event) -> Result<Vec<u8>, String> {
         return Err(EDIT_TARGET_DENIED.to_string());
     }
     buzz_core::media::first_edit_target(event).ok_or_else(|| EDIT_TARGET_DENIED.to_string())
+}
+
+/// Whether events of `kind` skip ingest's generic membership gate.
+/// kind:9021 (join) needs no prior membership, and for kind:9007 (create)
+/// the channel does not exist yet; its creator becomes the owner. For
+/// kind:40003, 9002, 9005 and 9008 the per-kind validators are the
+/// authority: each enforces its own authorization and fails closed, so the
+/// owning human can act on a private agent channel without being a member
+/// (see `validate_edit_ownership` and `validate_admin_event`).
+fn skips_membership_gate(kind: u32) -> bool {
+    matches!(
+        kind,
+        KIND_NIP29_JOIN_REQUEST
+            | KIND_NIP29_CREATE_GROUP
+            | KIND_STREAM_MESSAGE_EDIT
+            | KIND_NIP29_EDIT_METADATA
+            | KIND_NIP29_DELETE_EVENT
+            | KIND_NIP29_DELETE_GROUP
+    )
 }
 
 /// Validate kind:40003 edit ownership — event.pubkey must match target's effective author,
@@ -2461,11 +2498,7 @@ async fn author_type_label(
             v
         }
     };
-    if is_agent {
-        "agent"
-    } else {
-        "human"
-    }
+    crate::metrics::actor_type(Some(is_agent))
 }
 
 /// Kinds a timed-out principal may still write: reports (so abuse can be
@@ -2771,6 +2804,9 @@ async fn ingest_scheduled_message(
 
 /// Maximum allowed drift between an ordinary event's `created_at` and server
 /// time, in seconds (±15 minutes). NIP-SL requires `RELEASE_WINDOW <=` this.
+/// Activity repair relies on this bound to find a message whose hand-off to
+/// its writer was lost (`LATE_ARRIVAL` in buzz-db's activity fill); keep the
+/// two in step.
 pub(crate) const MAX_TIMESTAMP_DRIFT_SECS: i64 = 900;
 
 /// Maximum seconds in the future a kind:40100 canvas event may be timestamped.
@@ -3086,6 +3122,31 @@ async fn ingest_event_in_mode(
         });
     }
 
+    if matches!(
+        kind_u32,
+        buzz_core::kind::KIND_GOVERNANCE_COMMAND
+            | buzz_core::kind::KIND_GIT_EVIDENCE
+            | buzz_core::kind::KIND_GIT_GRANT
+    ) {
+        if auth.channel_ids().is_some() {
+            return Err(IngestError::AuthFailed(
+                "restricted: governance requires an unscoped credential".into(),
+            ));
+        }
+        if kind_u32 == buzz_core::kind::KIND_GIT_EVIDENCE {
+            super::governance::evidence(tenant, state, &event, auth.issuer()).await?;
+        } else if kind_u32 == buzz_core::kind::KIND_GIT_GRANT {
+            super::governance::grant_command(tenant, state, &event).await?;
+        } else {
+            super::governance::apply(tenant, state, &event).await?;
+        }
+        return Ok(IngestResult {
+            event_id: event_id_hex,
+            accepted: true,
+            message: String::new(),
+        });
+    }
+
     // Community moderation commands (9040–9044) are direct, community-global
     // mutations. They are never stored or fanned out as ordinary events; the
     // handler writes the durable audit/enforcement rows after its own capability
@@ -3215,7 +3276,7 @@ async fn ingest_event_in_mode(
     // the event is global or the channel doesn't exist yet (kind:9007 creates
     // it later in this request); each gate keeps its existing missing-row
     // behavior.
-    let channel_row = match channel_id {
+    let mut channel_row = match channel_id {
         Some(ch_id) => load_channel_for_write(tenant, state, ch_id).await?,
         None => None,
     };
@@ -3240,20 +3301,7 @@ async fn ingest_event_in_mode(
         _ => None,
     };
     if let Some(ch_id) = channel_id {
-        // kind:9021 (join) doesn't require prior membership.
-        // kind:9007 (create) — channel doesn't exist yet; creator becomes owner in step 16.
-        // kind:40003/9002/9005/9008 — per-kind validators are the authority; they
-        // individually enforce authorization and fail closed. Bypassing the generic
-        // member/open gate here lets the owning human act on private agent channels
-        // without being a member (OQ1 decision; see validate_edit_ownership /
-        // validate_admin_event for per-kind enforcement).
-        let skip_membership = kind_u32 == KIND_NIP29_JOIN_REQUEST
-            || kind_u32 == KIND_NIP29_CREATE_GROUP
-            || kind_u32 == KIND_STREAM_MESSAGE_EDIT
-            || kind_u32 == KIND_NIP29_EDIT_METADATA
-            || kind_u32 == KIND_NIP29_DELETE_EVENT
-            || kind_u32 == KIND_NIP29_DELETE_GROUP;
-        if !skip_membership {
+        if !skips_membership_gate(kind_u32) {
             // Spec AuthCheck (line 794): emit the verdict at the actual
             // call site. claimed_community comes from the event's h tag
             // (recorded separately to bite M2 / M8 — claim or A-host
@@ -3458,7 +3506,25 @@ async fn ingest_event_in_mode(
             .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
     }
 
-    if channel_id.is_some() {
+    if let Some(ch_id) = channel_id {
+        // A channel missing at the first read may have been created since,
+        // by a kind:9007 that committed while this request ran (its creator
+        // and initial members pass the membership gate then). Read it again
+        // so the archived and group gates below see it.
+        if channel_row.is_none() && kind_u32 != KIND_NIP29_CREATE_GROUP {
+            channel_row = load_channel_for_write(tenant, state, ch_id).await?;
+            // A kind that skipped the membership gate had no read of its
+            // channel there. One still missing now would reach its
+            // validator unchecked by the gates below, and a group created
+            // in between would take it.
+            if channel_row.is_none() && skips_membership_gate(kind_u32) {
+                return Err(match target_denial {
+                    Some(reason) => target_denied(reason),
+                    None => IngestError::Rejected("invalid: channel not found".into()),
+                });
+            }
+        }
+
         // Metadata edits and Solo member role changes decide the
         // archive state under the channel row lock, after its duplicate
         // check, so a resend that races the first commit is a duplicate.
@@ -3476,6 +3542,22 @@ async fn ingest_event_in_mode(
                         None => IngestError::Rejected("invalid: channel is archived".into()),
                     });
                 }
+            }
+        }
+
+        // A group is a list, not a chat. It is open, so anything stored in
+        // it would be readable by anyone who names it.
+        if let Some(channel) = &channel_row {
+            if super::groups::is_group(&channel.channel_type)
+                && (!super::groups::takes_kind(kind_u32) || !event.content.is_empty())
+            {
+                return Err(match target_denial {
+                    Some(reason) => target_denied(reason),
+                    None => IngestError::Rejected(format!(
+                        "invalid: {}",
+                        super::groups::GROUP_TAKES_NO_POSTS
+                    )),
+                });
             }
         }
     }
@@ -3628,21 +3710,8 @@ async fn ingest_event_in_mode(
 
         // Validate visibility/channel_type for ALL kind:9007 events (with or without h-tag).
         // This runs pre-storage so invalid enums are rejected before the event is persisted.
-        let channel_type_str = event
-            .tags
-            .iter()
-            .find_map(|t| {
-                if t.kind().to_string() == "channel_type" {
-                    t.content().map(|s| s.to_string())
-                } else {
-                    None
-                }
-            })
-            .unwrap_or_else(|| "stream".to_string());
-        let channel_type: buzz_db::channel::ChannelType =
-            channel_type_str.parse().map_err(|_| {
-                IngestError::Rejected(format!("invalid channel_type: {channel_type_str}"))
-            })?;
+        let channel_type = super::side_effects::create_channel_type(&event)
+            .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
         let visibility: buzz_db::channel::ChannelVisibility =
             match event.tags.iter().find_map(|t| {
                 if t.kind().to_string() == "visibility" {
@@ -3664,6 +3733,16 @@ async fn ingest_event_in_mode(
             .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
         let admin_adds = super::side_effects::create_flag_from_tags(&event, "admin_adds")
             .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
+        let admin_adds = super::groups::create_admin_adds(channel_type, &event, admin_adds)
+            .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
+        // Checked after the shape checks above, so each of those keeps its
+        // own reason. Only creation is gated; existing groups keep every rule.
+        if channel_type == buzz_db::channel::ChannelType::Group && !state.config.groups_enabled {
+            return Err(IngestError::Rejected(format!(
+                "invalid: {}",
+                super::groups::GROUP_CREATION_OFF
+            )));
+        }
 
         if let Some(client_uuid) = channel_id {
             let members = super::side_effects::initial_members(&event)
@@ -3716,13 +3795,16 @@ async fn ingest_event_in_mode(
             }
         }
         // With `admin_adds` on, only a non-member's join is refused: an
-        // active member's join changes nothing and succeeds.
+        // active member's join changes nothing and succeeds. A group refuses
+        // every join: a member's would change nothing but still be stored in
+        // the open group, where anyone who names it reads it.
         if let (Some(ch_id), Some(ch)) = (channel_id, channel_row.as_ref()) {
             if ch.admin_adds
-                && !state
-                    .is_member_cached(tenant.community(), ch_id, &event.pubkey.to_bytes())
-                    .await
-                    .map_err(|e| IngestError::Internal(format!("error: {}", e.kind())))?
+                && (super::groups::is_group(&ch.channel_type)
+                    || !state
+                        .is_member_cached(tenant.community(), ch_id, &event.pubkey.to_bytes())
+                        .await
+                        .map_err(|e| IngestError::Internal(format!("error: {}", e.kind())))?)
             {
                 return Err(IngestError::Rejected(
                     "restricted: only owners and admins can add people to this channel".into(),
@@ -4000,6 +4082,7 @@ async fn ingest_event_in_mode(
     };
     let mut dm_snapshots = Vec::new();
     let mut message = String::new();
+    let mut repo_reservation = None;
     let (stored_event, was_inserted) = if let Some(create) = channel_create.as_ref() {
         let creator = event.pubkey.to_bytes();
         let channel = buzz_db::channel::NewChannel {
@@ -4023,7 +4106,7 @@ async fn ingest_event_in_mode(
             )
             .await
             .map_err(|e| match e {
-                buzz_db::DbError::ChannelNameTaken(_) => {
+                buzz_db::DbError::ChannelNameTaken(_) | buzz_db::DbError::GroupNameTaken(_) => {
                     IngestError::Rejected(format!("invalid: {e}"))
                 }
                 // A setting the create may not have (for example
@@ -4128,9 +4211,10 @@ async fn ingest_event_in_mode(
                 Some(buzz_db::DbError::AccessDenied(reason)) => {
                     IngestError::Rejected(format!("invalid: {reason}"))
                 }
-                Some(taken @ buzz_db::DbError::ChannelNameTaken(_)) => {
-                    IngestError::Rejected(format!("invalid: {taken}"))
-                }
+                Some(
+                    taken @ (buzz_db::DbError::ChannelNameTaken(_)
+                    | buzz_db::DbError::GroupNameTaken(_)),
+                ) => IngestError::Rejected(format!("invalid: {taken}")),
                 _ => IngestError::Internal(format!("error: channel update failed: {e}")),
             })?
     } else if buzz_core::kind::is_replaceable(kind_u32) {
@@ -4144,6 +4228,42 @@ async fn ingest_event_in_mode(
             )
             .await
             .map_err(|e| IngestError::Internal(format!("error: {}", e.kind())))?
+    } else if kind_u32 == KIND_GIT_REPO_ANNOUNCEMENT {
+        use crate::api::git::binding::{resolve_repo_binding, RepoBinding};
+
+        let repo_id = buzz_db::event::extract_d_tag(&event).unwrap_or_default();
+        if !super::side_effects::validate_repo_id(&repo_id) {
+            return Err(IngestError::Rejected(
+                "invalid: repository identifier must be 1–64 letters, digits, dots, underscores \
+                 or hyphens, with no leading dot, '..', or '.git' suffix"
+                    .into(),
+            ));
+        }
+        let announced = match resolve_repo_binding(&event) {
+            RepoBinding::Bound(channel) => Some(channel),
+            RepoBinding::NotBound | RepoBinding::Broken => None,
+        };
+        let stored_announcement = state
+            .db
+            .store_git_repo_announcement(
+                tenant.community(),
+                &event,
+                &repo_id,
+                announced,
+                i64::from(state.config.git_max_repos_per_pubkey),
+                super::side_effects::initial_ref_state(state, tenant, &event.pubkey, &repo_id),
+            )
+            .await
+            .map_err(|e| match e {
+                buzz_db::DbError::GitAnnouncementRejected(reason) => {
+                    IngestError::Rejected(format!("invalid: {reason}"))
+                }
+                _ => IngestError::Internal(format!("error: {}", e.kind())),
+            })?;
+        repo_reservation = Some(super::side_effects::RepoReservation::from(
+            &stored_announcement,
+        ));
+        (stored_announcement.event, stored_announcement.inserted)
     } else if is_parameterized_replaceable(kind_u32) {
         // NIP-33 parameterized replaceable — keyed by (kind, pubkey, d_tag).
         let d_tag = buzz_db::event::extract_d_tag(&event).unwrap_or_default();
@@ -4301,9 +4421,8 @@ async fn ingest_event_in_mode(
         || kind_u32 == KIND_NIP29_EDIT_METADATA
         || kind_u32 == KIND_SOLO_MEMBER_ROLE;
     if !persisted_atomically && crate::handlers::side_effects::is_side_effect_kind(kind_u32) {
-        if let Err(e) =
-            crate::handlers::side_effects::handle_side_effects(tenant, kind_u32, &event, state)
-                .await
+        use super::side_effects::handle_side_effects;
+        if let Err(e) = handle_side_effects(tenant, kind_u32, &event, state, repo_reservation).await
         {
             // error!, not warn!: the event was accepted but its side effects
             // (channel creation, git repo seeding, …) did not run — the relay
@@ -4422,6 +4541,7 @@ mod postgres_tests {
             scopes: vec![],
             channel_ids: None,
             conn_id: Uuid::new_v4(),
+            issuer: None,
         };
 
         let result = check_channel_write(&tenant, &state, &auth, channel_id).await;
@@ -4707,6 +4827,7 @@ mod postgres_tests {
             pubkey: keys.public_key(),
             scopes: vec![Scope::UsersWrite],
             auth_method: HttpAuthMethod::Nip98,
+            issuer: None,
         };
         ingest_event(state, tenant, event, auth).await
     }
@@ -4728,6 +4849,7 @@ mod postgres_tests {
             pubkey: keys.public_key(),
             scopes: vec![Scope::UsersWrite],
             auth_method: HttpAuthMethod::Nip98,
+            issuer: None,
         };
         ingest_event(state, tenant, event, auth).await
     }
@@ -5131,6 +5253,7 @@ mod postgres_tests {
             pubkey: keys.public_key(),
             scopes: vec![Scope::MessagesWrite],
             auth_method: HttpAuthMethod::Nip98,
+            issuer: None,
         };
         let tracer = Arc::new(VecTracer::default());
         let abstract_state = state_for_request(&tenant, auth.pubkey());
@@ -5547,6 +5670,7 @@ mod postgres_tests {
             scopes: vec![],
             channel_ids: None,
             conn_id: Uuid::new_v4(),
+            issuer: None,
         };
 
         assert_ne!(principal.public_key(), envelope_signer.public_key());
@@ -5564,6 +5688,7 @@ mod postgres_tests {
             pubkey: keys.public_key(),
             scopes: vec![],
             auth_method: HttpAuthMethod::Nip98,
+            issuer: None,
         };
         assert!(
             http_auth.is_http(),
@@ -5580,6 +5705,7 @@ mod postgres_tests {
             scopes: vec![],
             channel_ids: None,
             conn_id: uuid::Uuid::new_v4(),
+            issuer: None,
         };
         assert!(
             !ws_auth.is_http(),
@@ -7281,6 +7407,7 @@ mod postgres_tests {
             pubkey: keys.public_key(),
             scopes: vec![Scope::ChannelsWrite],
             auth_method: HttpAuthMethod::Nip98,
+            issuer: None,
         };
         let tracer: Arc<dyn buzz_conformance::Tracer> = Arc::new(VecTracer::default());
 
@@ -7658,6 +7785,7 @@ mod postgres_tests {
                 pubkey: author.public_key(),
                 scopes: vec![Scope::MessagesWrite],
                 auth_method: HttpAuthMethod::Nip98,
+                issuer: None,
             };
             let member_key = (
                 community,
@@ -7794,6 +7922,7 @@ mod postgres_tests {
                 pubkey: author.public_key(),
                 scopes: vec![Scope::MessagesWrite],
                 auth_method: HttpAuthMethod::Nip98,
+                issuer: None,
             };
             failing.membership_cache.seed_member(
                 (community, source, author.public_key().to_bytes().to_vec()),
@@ -7869,6 +7998,7 @@ mod postgres_tests {
             pubkey: keys.public_key(),
             scopes: vec![Scope::ChannelsWrite],
             auth_method: HttpAuthMethod::Nip98,
+            issuer: None,
         };
 
         // ── Step 1: first write with expected-revision=none → Inserted ────────
@@ -8002,6 +8132,7 @@ mod postgres_tests {
             pubkey: author.public_key(),
             scopes: vec![Scope::MessagesWrite],
             auth_method: HttpAuthMethod::Nip98,
+            issuer: None,
         };
         let publish = |kind: u16, tags: Vec<Tag>, keys: &Keys| {
             nostr::EventBuilder::new(Kind::Custom(kind), Uuid::new_v4().to_string())
@@ -8046,6 +8177,7 @@ mod postgres_tests {
             scopes: vec![Scope::MessagesWrite],
             channel_ids: Some(vec![channel]),
             conn_id: Uuid::new_v4(),
+            issuer: None,
         };
         // Neither a non-owner nor the author holding a token scoped to the
         // sender's channel may delete; both get the missing-target rejection.
@@ -8162,6 +8294,7 @@ mod postgres_tests {
             pubkey: f.author.public_key(),
             scopes: vec![Scope::MessagesWrite],
             auth_method: HttpAuthMethod::Nip98,
+            issuer: None,
         };
         let deletion = |tag: Tag| {
             EventBuilder::new(Kind::Custom(KIND_DELETION as u16), "")
@@ -8296,6 +8429,7 @@ mod postgres_tests {
                     pubkey: author.public_key(),
                     scopes: vec![Scope::MessagesWrite],
                     auth_method: HttpAuthMethod::Nip98,
+                    issuer: None,
                 };
                 ingest_event_inner(&state, &tracer, &tenant, event, auth)
                     .await
@@ -8321,6 +8455,7 @@ mod postgres_tests {
                 scopes: vec![Scope::MessagesWrite],
                 channel_ids: Some(vec![channel]),
                 conn_id: Uuid::new_v4(),
+                issuer: None,
             }
         }
 
@@ -8433,6 +8568,7 @@ mod postgres_tests {
                 scopes: vec![Scope::MessagesWrite],
                 channel_ids: None,
                 conn_id: Uuid::new_v4(),
+                issuer: None,
             };
             (event.id.to_hex(), f.submit(event, auth))
         };
@@ -8533,6 +8669,7 @@ mod postgres_tests {
             pubkey: a.public_key(),
             scopes: vec![Scope::MessagesWrite],
             auth_method: HttpAuthMethod::Nip98,
+            issuer: None,
         };
         ingest_event_inner(&f.state, &f.tracer, &f.tenant, hidden.clone(), auth)
             .await
@@ -8638,6 +8775,7 @@ mod postgres_tests {
             pubkey: agent.public_key(),
             scopes: vec![Scope::MessagesWrite],
             auth_method: HttpAuthMethod::Nip98,
+            issuer: None,
         };
         match ingest_event(&state, &tenant, dm_open, auth).await {
             Err(IngestError::AuthFailed(msg)) => assert!(

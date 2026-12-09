@@ -2,11 +2,14 @@
 //! (NIP-CL). The relay must leave out a channel type that it adds later, not
 //! only `system`: a client sees a channel only if it knows the channel's type.
 
+use crate::event::ThreadMetadataParams;
+use crate::store::activity::{self, Query, RowKind, Select};
 use crate::test_support::ScratchDb;
 use crate::Db;
 use crate::Scope;
 use buzz_core::CommunityId;
-use nostr::Keys;
+use chrono::DateTime;
+use nostr::{Event, EventBuilder, Keys, Kind, Tag, Timestamp};
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -96,9 +99,10 @@ async fn reads_that_name_no_channel_leave_out_a_type_added_later() {
         legacy.push(insert_channel(&pool, community, channel_type, "private", Some(&reader)).await);
     }
     let open_legacy = insert_channel(&pool, community, "stream", "open", None).await;
+    let mut unknown = Vec::new();
     for (visibility, member) in [("open", None), ("private", Some(&reader))] {
-        insert_channel(&pool, community, FUTURE_TYPE, visibility, member).await;
-        insert_channel(&pool, community, "system", visibility, member).await;
+        unknown.push(insert_channel(&pool, community, FUTURE_TYPE, visibility, member).await);
+        unknown.push(insert_channel(&pool, community, "system", visibility, member).await);
     }
     let mut expected = legacy.clone();
     expected.push(open_legacy);
@@ -133,19 +137,188 @@ async fn reads_that_name_no_channel_leave_out_a_type_added_later() {
     assert_eq!(listed, expected, "get_accessible_channels");
 
     let mut joined: Vec<Uuid> = db
-        .personal_read_sidebar(
-            Scope::User(community, reader.public_key()),
+        .activity(
+            community,
+            &reader.public_key(),
             crate::store::personal_read::DEFAULT_RETENTION_SECONDS,
-            20,
-            None,
+            &crate::store::activity::Query {
+                kinds: crate::store::activity::RowKind::LIST.to_vec(),
+                select: crate::store::activity::Select::Page {
+                    before: None,
+                    limit: crate::store::activity::MAX_LIMIT,
+                },
+            },
         )
         .await
-        .expect("sidebar")
-        .channels
+        .expect("activity")
+        .rows
         .into_iter()
-        .map(|channel| channel.channel_id)
+        .map(|row| row.channel_id)
         .collect();
     joined.sort();
     legacy.sort();
-    assert_eq!(joined, legacy, "sidebar roster");
+    assert_eq!(joined, legacy, "activity roster");
+
+    activity_lists_only_legacy_types(&db, community, &reader, &legacy, &unknown[2..]).await;
+}
+
+/// Store a message as the relay does: the event, then its mention rows.
+async fn store(
+    db: &Db,
+    community: CommunityId,
+    channel: Uuid,
+    event: &Event,
+    root: Option<&Event>,
+) {
+    let at = |event: &Event| {
+        DateTime::from_timestamp(event.created_at.as_secs() as i64, 0).expect("timestamp")
+    };
+    let meta = root.map(|root| ThreadMetadataParams {
+        event_id: event.id.as_bytes(),
+        event_created_at: at(event),
+        channel_id: channel,
+        parent_event_id: Some(root.id.as_bytes()),
+        parent_event_created_at: Some(at(root)),
+        root_event_id: Some(root.id.as_bytes()),
+        root_event_created_at: Some(at(root)),
+        depth: 1,
+        broadcast: false,
+    });
+    db.insert_event_with_thread_metadata(crate::Scope::Channel(community, channel), event, meta)
+        .await
+        .expect("store event");
+    crate::runtime::insert_mentions(&db.pool, crate::Scope::Channel(community, channel), event)
+        .await
+        .expect("store mentions");
+}
+
+/// The activity list, its totals, its mention feed, its removals and its
+/// repair leave out the reader's channels of other types (the private future
+/// and system ones), as the conversation rows always did.
+///
+/// Mutation: drop the type filter from the threads, mentions or unread
+/// mention reads, from `removed`, or from either repair query → RED.
+async fn activity_lists_only_legacy_types(
+    db: &Db,
+    community: CommunityId,
+    reader: &Keys,
+    legacy: &[Uuid],
+    hidden: &[Uuid],
+) {
+    let listed = legacy[0];
+    let other = Keys::generate();
+    let base = Timestamp::now().as_secs() - 600;
+    let event = |author: &Keys, text: &str, offset: u64, tags: Vec<Tag>| {
+        EventBuilder::new(Kind::Custom(9), text)
+            .tags(tags)
+            .custom_created_at(Timestamp::from(base + offset))
+            .sign_with_keys(author)
+            .expect("sign test event")
+    };
+    let tag = Tag::parse(["p", &reader.public_key().to_hex()]).expect("tag");
+    activity::set_writer_enabled(true);
+    let mut roots = Vec::new();
+    for (i, &channel) in std::iter::once(&listed).chain(hidden).enumerate() {
+        let offset = 10 * i as u64;
+        let root = event(reader, "question", offset, vec![]);
+        store(db, community, channel, &root, None).await;
+        let reply = event(&other, "answer", offset + 1, vec![tag.clone()]);
+        store(db, community, channel, &reply, Some(&root)).await;
+        let ping = event(&other, "ping", offset + 2, vec![tag.clone()]);
+        store(db, community, channel, &ping, None).await;
+        roots.push(root);
+    }
+    activity::flush().await;
+    let heads = |table: &'static str| async move {
+        let mut channels: Vec<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT DISTINCT channel_id FROM {table} WHERE community_id = $1"
+        )))
+        .bind(community.as_uuid())
+        .fetch_all(&db.pool)
+        .await
+        .expect("read heads");
+        channels.sort();
+        channels
+    };
+    // The writer keeps every channel's rows; the reads choose.
+    assert_eq!(heads("thread_heads").await.len(), 1 + hidden.len());
+
+    let read = |query: Query| async move {
+        db.activity(
+            community,
+            &reader.public_key(),
+            crate::store::personal_read::DEFAULT_RETENTION_SECONDS,
+            &query,
+        )
+        .await
+        .expect("read activity")
+    };
+    let all = || Query {
+        kinds: RowKind::LIST.to_vec(),
+        select: Select::Page {
+            before: None,
+            limit: activity::DEFAULT_LIMIT,
+        },
+    };
+    let mut ids: Vec<String> = read(all())
+        .await
+        .rows
+        .into_iter()
+        .map(|row| row.id)
+        .collect();
+    ids.sort();
+    let mut expected: Vec<String> = legacy.iter().map(Uuid::to_string).collect();
+    expected.push(roots[0].id.to_hex());
+    expected.sort();
+    assert_eq!(ids, expected, "activity rows");
+    let page = read(all()).await;
+    let totals = page.totals.expect("totals");
+    assert_eq!((totals.thread, totals.mention), (1, 2), "activity totals");
+    let mentions = read(Query {
+        select: Select::Mentions {
+            before: None,
+            limit: activity::DEFAULT_LIMIT,
+            unread: false,
+        },
+        ..all()
+    })
+    .await;
+    assert_eq!(mentions.rows.len(), 2, "mention feed");
+    assert!(mentions.rows.iter().all(|row| row.channel_id == listed));
+
+    // A read repairs only the rows it lists.
+    activity::set_writer_enabled(false);
+    for table in ["channel_heads", "thread_heads"] {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DELETE FROM {table} WHERE community_id = $1"
+        )))
+        .bind(community.as_uuid())
+        .execute(&db.pool)
+        .await
+        .expect("forget rows");
+    }
+    assert_eq!(read(all()).await.rows.len(), legacy.len() + 1);
+    let mut sorted = legacy.to_vec();
+    sorted.sort();
+    assert_eq!(heads("channel_heads").await, sorted, "repaired channels");
+    assert_eq!(heads("thread_heads").await, [listed], "repaired threads");
+
+    // Leaving a hidden channel reports nothing: the list never showed it.
+    let marker = page.marker.expect("marker");
+    sqlx::query(
+        "UPDATE channel_members SET removed_at = now(), sync_modified_at = clock_timestamp() \
+         WHERE community_id = $1 AND pubkey = $2 AND channel_id = ANY($3)",
+    )
+    .bind(community.as_uuid())
+    .bind(reader.public_key().to_bytes().as_slice())
+    .bind(hidden.to_vec())
+    .execute(&db.pool)
+    .await
+    .expect("leave hidden channels");
+    let since = read(Query {
+        select: Select::Since(marker),
+        ..all()
+    })
+    .await;
+    assert!(since.removed.is_empty(), "removals: {:?}", since.removed);
 }

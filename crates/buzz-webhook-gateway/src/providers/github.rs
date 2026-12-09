@@ -3,8 +3,8 @@
 //! `X-GitHub-Delivery` alone.
 use super::MAX_EVENT_TYPE_BYTES;
 use super::{
-    any_secret_signs, header_str, valid_delivery_id, ProviderAdapter, SecretPolicy, Verified,
-    VerifyError,
+    header_str, matching_secret, valid_delivery_id, ProviderAdapter, SecretPolicy,
+    VerificationSecret, Verified, VerifyError,
 };
 use crate::store::Provider;
 use axum::http::HeaderMap;
@@ -32,7 +32,7 @@ impl ProviderAdapter for GitHub {
         &self,
         headers: &HeaderMap,
         body: &[u8],
-        secrets: &[Vec<u8>],
+        secrets: &[VerificationSecret],
         _now: DateTime<Utc>,
         _tolerance: Duration,
     ) -> Result<Verified, VerifyError> {
@@ -58,9 +58,8 @@ impl ProviderAdapter for GitHub {
         {
             return Err(VerifyError::MalformedHeaders);
         }
-        if !any_secret_signs(secrets, body, &signature) {
-            return Err(VerifyError::BadSignature);
-        }
+        let secret_id =
+            matching_secret(secrets, body, &[signature]).ok_or(VerifyError::BadSignature)?;
         let payload: serde_json::Value =
             serde_json::from_slice(body).map_err(|_| VerifyError::UnsupportedEvent)?;
         let event_type = match payload.get("action").and_then(|a| a.as_str()) {
@@ -81,6 +80,7 @@ impl ProviderAdapter for GitHub {
         Ok(Verified {
             delivery_id: delivery_id.to_owned(),
             event_type,
+            secret_id,
         })
     }
 }
@@ -106,7 +106,13 @@ mod tests {
     }
 
     fn verify(h: &HeaderMap, body: &[u8], secrets: &[Vec<u8>]) -> Result<Verified, VerifyError> {
-        GitHub.verify(h, body, secrets, Utc::now(), Duration::seconds(300))
+        GitHub.verify(
+            h,
+            body,
+            &super::super::test_secrets(secrets),
+            Utc::now(),
+            Duration::seconds(300),
+        )
     }
 
     #[test]
@@ -120,6 +126,7 @@ mod tests {
             "pull_request",
         );
         let verified = verify(&h, body, &[new.clone(), old.clone()]).unwrap();
+        assert_eq!(verified.secret_id, uuid::Uuid::from_u128(2));
         assert_eq!(verified.event_type, "pull_request.opened");
         assert_eq!(verified.delivery_id, "72d3162e-cc78-11e3-81ab-4c9367dc0958");
         assert_eq!(

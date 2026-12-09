@@ -65,10 +65,15 @@ docker exec buzz-user-deletion-intake psql -X -U buzz -d buzz -c \
    FROM entity_deletion_requests ORDER BY created_at DESC;"
 ```
 
-Exactly one row is saved in `entity_deletion_requests`. Repeating the same
-target, operator, and reason returns that row without changing its timestamps.
-Reusing the target with a different operator or reason fails and preserves the
-original row.
+Each successful submission saves one new row, including a repeat for the same key,
+operator and reason. Each ID keeps its own inventory, approvals and stage history.
+Use the saved UUID to inspect or resume a request.
+
+**Upgrade order.** Deploy the compatibility writer from commit `51a758b5b` to
+all operator CLIs before applying migration `20261209182216` or its desired-state equivalent.
+Earlier submitters use the unique target constraint in their conflict clause.
+Apply the new indexes before removing that constraint. Existing rows and IDs
+carry forward without a backfill.
 
 ## Approve without starting execution
 

@@ -148,10 +148,12 @@ async fn claims_lease_due_rows_oldest_first_and_hide_them_until_the_lease_ends()
         )
         .await
         .unwrap();
+    let secret_id = crate::store::seed_test_secret(&store, integration_id, at(0)).await;
     for (id, secs) in [("late", 20), ("early", 10)] {
         store
             .insert_delivery(NewDelivery {
                 integration_id,
+                secret_id,
                 delivery_id: id.into(),
                 event_type: "ping".into(),
                 body: b"{}".to_vec(),
@@ -205,27 +207,45 @@ async fn deliveries_dedupe_per_integration_and_page_newest_first() {
     let b = Uuid::new_v4();
     store.apply(put(a, 1), at(0)).await.unwrap();
     store.apply(put(b, 1), at(0)).await.unwrap();
-    let new = |integration_id, delivery_id: &str, secs| NewDelivery {
+    let secret_a = crate::store::seed_test_secret(&store, a, at(0)).await;
+    let secret_b = crate::store::seed_test_secret(&store, b, at(0)).await;
+    let new = |integration_id, secret_id, delivery_id: &str, secs| NewDelivery {
         integration_id,
+        secret_id,
         delivery_id: delivery_id.into(),
         event_type: "ping".into(),
         body: b"{}".to_vec(),
         received_at: at(secs),
     };
     assert_eq!(
-        store.insert_delivery(new(a, "d1", 0)).await.unwrap(),
+        store
+            .insert_delivery(new(a, secret_a, "d1", 0))
+            .await
+            .unwrap(),
         InsertOutcome::Inserted
     );
     assert_eq!(
-        store.insert_delivery(new(a, "d1", 5)).await.unwrap(),
+        store
+            .insert_delivery(new(a, secret_a, "d1", 5))
+            .await
+            .unwrap(),
         InsertOutcome::Duplicate
     );
     assert_eq!(
-        store.insert_delivery(new(b, "d1", 5)).await.unwrap(),
+        store
+            .insert_delivery(new(b, secret_b, "d1", 5))
+            .await
+            .unwrap(),
         InsertOutcome::Inserted
     );
-    store.insert_delivery(new(a, "d2", 10)).await.unwrap();
-    store.insert_delivery(new(a, "d3", 20)).await.unwrap();
+    store
+        .insert_delivery(new(a, secret_a, "d2", 10))
+        .await
+        .unwrap();
+    store
+        .insert_delivery(new(a, secret_a, "d3", 20))
+        .await
+        .unwrap();
 
     let page = DeliveryPage {
         limit: 2,
@@ -314,9 +334,11 @@ async fn fanout_settles_each_delivery_once_and_leases_queued_messages() {
     let integration_id = Uuid::new_v4();
     store.apply(put(integration_id, 1), at(0)).await.unwrap();
     let (sub_a, sub_b, channel) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    let secret_id = crate::store::seed_test_secret(&store, integration_id, at(0)).await;
     store
         .insert_delivery(NewDelivery {
             integration_id,
+            secret_id,
             delivery_id: "d1".into(),
             event_type: "push".into(),
             body: b"{}".to_vec(),

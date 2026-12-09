@@ -40,6 +40,14 @@
 //! statement, not a statement of its own: the `QueryBuilder` site already
 //! needs a `manual` comment. A function that takes a `QueryBuilder` is a
 //! site of its own.
+//!
+//! Only the private `static MIGRATOR` in [`MIGRATOR_HOME`] may embed or
+//! build a SQLx migrator: `run_migrations` there holds the relay's
+//! schema/destruction lock for the whole run, so a migrator anywhere else
+//! could change the schema while a community deletion checks and drops its
+//! data. Anywhere else, that file included, a `migrate!` call, a `Migrator`
+//! path (its type, `Migrator::new`, `with_migrations` or a struct literal)
+//! or a `use` of `sqlx::migrate` or `Migrator` is an error.
 
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
@@ -175,6 +183,7 @@ pub fn scan(lib: &Path) -> Scan {
             resolved: BTreeSet::new(),
             opaque: BTreeSet::new(),
             unresolved: Vec::new(),
+            in_migrator_static: false,
         };
         walker.visit_file(&parsed);
         scan.annotations
@@ -262,6 +271,8 @@ struct Walker {
     /// Names a `sqlx` query call sends that are not bound in the function,
     /// with the dynamic site each is unless it names a resolved const.
     unresolved: Vec<(String, Site)>,
+    /// True while visiting the private `static MIGRATOR` in [`MIGRATOR_HOME`].
+    in_migrator_static: bool,
 }
 
 /// What the lint knows about the function it is in.
@@ -298,6 +309,9 @@ const UNRESOLVED: &str = "a sqlx argument the lint cannot resolve";
 
 /// The `sqlx` functions that send SQL text. The walk finds them only by
 /// their full `sqlx::` path, so importing one fails.
+/// The one file that may embed a migrator, in its private `static MIGRATOR`.
+pub const MIGRATOR_HOME: &str = "buzz-db/src/runtime/migration.rs";
+
 const SQLX_CALLS: [&str; 7] = [
     "query",
     "query_as",
@@ -309,6 +323,37 @@ const SQLX_CALLS: [&str; 7] = [
 ];
 
 impl Walker {
+    fn migrator(&mut self, span: Span, what: &str) {
+        if !self.in_migrator_static {
+            self.errors.push(format!(
+                "{}:{}: {what} outside {MIGRATOR_HOME}; run migrations only through \
+                 buzz_db::migration::run_migrations, which holds the schema/destruction lock",
+                self.file.display(),
+                span.start().line,
+            ));
+        }
+    }
+
+    /// Finds `migrate!` and `Migrator` in macro tokens the walk cannot parse.
+    fn migrator_tokens(&mut self, tokens: TokenStream) {
+        let tokens: Vec<TokenTree> = tokens.into_iter().collect();
+        for (index, token) in tokens.iter().enumerate() {
+            match token {
+                TokenTree::Group(group) => self.migrator_tokens(group.stream()),
+                TokenTree::Ident(ident) if ident == "Migrator" => {
+                    self.migrator(ident.span(), "a `Migrator`")
+                }
+                TokenTree::Ident(ident)
+                    if ident == "migrate"
+                        && matches!(tokens.get(index + 1), Some(TokenTree::Punct(punct)) if punct.as_char() == '!') =>
+                {
+                    self.migrator(ident.span(), "a `migrate!` call")
+                }
+                _ => {}
+            }
+        }
+    }
+
     fn site(&mut self, span: Span, kind: SiteKind) {
         let site = self.make_site(span, kind);
         self.sites.push(site);
@@ -655,6 +700,35 @@ fn sqlx_imports(tree: &syn::UseTree, root: bool, sqlx: bool, found: &mut Vec<(Sp
     }
 }
 
+/// The spans of `use` leaves that import the `sqlx::migrate` module (or
+/// anything from it but `MigrateError`) or a `Migrator`. `prefix` holds the
+/// path down to `tree`.
+fn migrate_imports(tree: &syn::UseTree, prefix: &mut Vec<String>, found: &mut Vec<Span>) {
+    let in_migrate = prefix.len() >= 2 && prefix[0] == "sqlx" && prefix[1] == "migrate";
+    let mut leaf = |ident: &proc_macro2::Ident| {
+        let sqlx_migrate = prefix.len() == 1 && prefix[0] == "sqlx" && ident == "migrate";
+        if sqlx_migrate || ident == "Migrator" || (in_migrate && ident != "MigrateError") {
+            found.push(ident.span());
+        }
+    };
+    match tree {
+        syn::UseTree::Path(path) => {
+            prefix.push(path.ident.to_string());
+            migrate_imports(&path.tree, prefix, found);
+            prefix.pop();
+        }
+        syn::UseTree::Name(item) => leaf(&item.ident),
+        syn::UseTree::Rename(item) => leaf(&item.ident),
+        syn::UseTree::Glob(glob) if in_migrate => found.push(glob.star_token.span),
+        syn::UseTree::Glob(_) => {}
+        syn::UseTree::Group(group) => {
+            for item in &group.items {
+                migrate_imports(item, prefix, found);
+            }
+        }
+    }
+}
+
 /// The line of an item's first token after its outer attributes (doc
 /// comments are `#[doc]` attributes).
 fn head_line(item: &impl quote::ToTokens) -> Option<usize> {
@@ -800,6 +874,15 @@ impl<'ast> Visit<'ast> for Walker {
     }
 
     fn visit_macro(&mut self, mac: &'ast Macro) {
+        if let Some(last) = mac
+            .path
+            .segments
+            .last()
+            .filter(|last| last.ident == "migrate")
+        {
+            self.migrator(last.ident.span(), "a `migrate!` call");
+        }
+        self.migrator_tokens(mac.tokens.clone());
         if mac.path.is_ident("concat") {
             let span = syn::spanned::Spanned::span(mac);
             return self.concat(span, mac.tokens.clone(), false);
@@ -867,6 +950,11 @@ impl<'ast> Visit<'ast> for Walker {
     fn visit_item_use(&mut self, item: &'ast syn::ItemUse) {
         let mut imports = Vec::new();
         sqlx_imports(&item.tree, true, false, &mut imports);
+        let mut migrators = Vec::new();
+        migrate_imports(&item.tree, &mut Vec::new(), &mut migrators);
+        for span in migrators {
+            self.migrator(span, "an import of `sqlx::migrate` or `Migrator`");
+        }
         for (span, name) in imports {
             self.errors.push(format!(
                 "{}:{}: do not import `sqlx::{name}`: call it by its full path, so the scope \
@@ -878,6 +966,17 @@ impl<'ast> Visit<'ast> for Walker {
         visit::visit_item_use(self, item);
     }
 
+    fn visit_path(&mut self, path: &'ast syn::Path) {
+        if let Some(segment) = path
+            .segments
+            .iter()
+            .find(|segment| segment.ident == "Migrator")
+        {
+            self.migrator(segment.ident.span(), "a `Migrator`");
+        }
+        visit::visit_path(self, path);
+    }
+
     fn visit_use_rename(&mut self, rename: &'ast syn::UseRename) {
         self.opaque.insert(rename.rename.to_string());
         visit::visit_use_rename(self, rename);
@@ -886,7 +985,12 @@ impl<'ast> Visit<'ast> for Walker {
     fn visit_item_static(&mut self, item: &'ast syn::ItemStatic) {
         let mutable = matches!(item.mutability, syn::StaticMutability::Mut(_));
         self.constant(&item.ident, &item.expr, mutable);
+        self.in_migrator_static = self.file.ends_with(MIGRATOR_HOME)
+            && item.ident == "MIGRATOR"
+            && matches!(item.vis, syn::Visibility::Inherited)
+            && !mutable;
         visit::visit_item_static(self, item);
+        self.in_migrator_static = false;
     }
 
     fn visit_item_const(&mut self, item: &'ast syn::ItemConst) {
@@ -1846,5 +1950,95 @@ mod tests {
         assert!(!is_sql("update failed for channel"));
         assert!(!is_sql("UPDATED rows"));
         assert!(!is_sql("SELECTED"));
+    }
+
+    fn migrator_lines(scan: &Scan) -> Vec<usize> {
+        scan.errors
+            .iter()
+            .filter(|error| error.contains(MIGRATOR_HOME))
+            .map(|error| {
+                error
+                    .split(':')
+                    .nth(1)
+                    .expect("line")
+                    .parse()
+                    .expect("number")
+            })
+            .collect()
+    }
+
+    /// A tree laid out as `crates/<name>/src/...`, scanned from that
+    /// crate's `src/lib.rs`.
+    fn crate_scan(tree: &Tree, name: &str) -> Scan {
+        scan(&tree.0.join(format!("crates/{name}/src/lib.rs")))
+    }
+
+    const HOME: &str = "static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!(\"x\");\n";
+
+    #[test]
+    fn a_migrator_outside_its_home_fails() {
+        let tree = Tree::new(
+            "migrator-outside",
+            &[
+                ("crates/buzz-relay/src/lib.rs", "mod other;\nmod runtime;\n"),
+                ("crates/buzz-relay/src/runtime/mod.rs", "mod migration;\n"),
+                // Only buzz-db's copy of this path is the home.
+                ("crates/buzz-relay/src/runtime/migration.rs", HOME),
+                (
+                    "crates/buzz-relay/src/other.rs",
+                    concat!(
+                        "use sqlx::migrate::Migrator;\n",
+                        "use sqlx::migrate as m;\n",
+                        "static A: sqlx::migrate::Migrator = sqlx::migrate!(\"./m\");\n",
+                        "fn f() { let _ = sqlx::migrate::Migrator::with_migrations(v); }\n",
+                        "fn g() { tokio::join!(migrate!(\"x\")); }\n",
+                        "#[cfg(test)]\n",
+                        "fn t() { let _ = sqlx::migrate!(\"x\"); }\n",
+                    ),
+                ),
+            ],
+        );
+        let mut lines = migrator_lines(&crate_scan(&tree, "buzz-relay"));
+        lines.sort();
+        assert_eq!(lines, [1, 1, 1, 2, 3, 3, 4, 5]);
+    }
+
+    #[test]
+    fn a_second_or_public_migrator_in_its_home_fails() {
+        let tree = Tree::new(
+            "migrator-home-extra",
+            &[
+                ("crates/buzz-db/src/lib.rs", "mod runtime;\n"),
+                ("crates/buzz-db/src/runtime/mod.rs", "mod migration;\n"),
+                (
+                    "crates/buzz-db/src/runtime/migration.rs",
+                    concat!(
+                        "pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!(\"x\");\n",
+                        "fn f() { let _ = sqlx::migrate!(\"x\").run(p); }\n",
+                    ),
+                ),
+            ],
+        );
+        let mut lines = migrator_lines(&crate_scan(&tree, "buzz-db"));
+        lines.sort();
+        assert_eq!(lines, [1, 1, 2]);
+    }
+
+    #[test]
+    fn a_migrator_in_its_home_and_migrate_errors_pass() {
+        let tree = Tree::new(
+            "migrator-home",
+            &[
+                ("crates/buzz-db/src/lib.rs", "mod runtime;\nmod error;\n"),
+                ("crates/buzz-db/src/runtime/mod.rs", "mod migration;\n"),
+                ("crates/buzz-db/src/runtime/migration.rs", HOME),
+                (
+                    "crates/buzz-db/src/error.rs",
+                    "use sqlx::migrate::MigrateError;\nfn f(_: sqlx::migrate::MigrateError) {}\n",
+                ),
+            ],
+        );
+        let scan = crate_scan(&tree, "buzz-db");
+        assert!(scan.errors.is_empty(), "{:?}", scan.errors);
     }
 }

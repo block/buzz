@@ -165,13 +165,24 @@ impl NostrWsConnection {
         signer: &S,
         auth_tag: Option<&Tag>,
     ) -> Result<(), WsClientError> {
+        let relay_url = self.relay_url.clone();
+        self.authenticate_for(&relay_url, signer, auth_tag).await
+    }
+
+    /// Authenticate using `relay_url` in the signed relay tag while retaining the connected transport.
+    pub async fn authenticate_for<S: NostrSigner>(
+        &mut self,
+        relay_url: &str,
+        signer: &S,
+        auth_tag: Option<&Tag>,
+    ) -> Result<(), WsClientError> {
         // Each network phase is capped as a whole, writes (and Pongs sent
         // while reading) included. Signing between them is the signer's to
         // bound: a remote signer may hold it for a person's decision.
         let wait = Duration::from_secs(AUTH_CHALLENGE_TIMEOUT_SECS);
         let challenge = phase(wait, self.wait_for_auth_challenge(wait)).await?;
 
-        let auth_event = build_auth_event(&challenge, &self.relay_url, signer, auth_tag).await?;
+        let auth_event = build_auth_event(&challenge, relay_url, signer, auth_tag).await?;
         let event_id = auth_event.id.to_hex();
 
         let wait = Duration::from_secs(AUTH_OK_TIMEOUT_SECS);

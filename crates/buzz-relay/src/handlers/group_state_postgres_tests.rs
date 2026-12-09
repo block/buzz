@@ -45,6 +45,7 @@ pub(crate) fn http_auth(keys: &Keys) -> IngestAuth {
             Scope::ChannelsRead,
         ],
         auth_method: HttpAuthMethod::Nip98,
+        issuer: None,
     }
 }
 
@@ -72,6 +73,49 @@ pub(crate) async fn create_channel(
         .await
         .unwrap_or_else(|error| panic!("create channel: {error:?}"));
     channel_id
+}
+
+/// Create a group named `name` by ingesting the kind:9007 that `creator`
+/// signs, with `members` as its initial `p` tags. `Err` is ingest's refusal,
+/// such as a taken group name.
+pub(crate) async fn try_make_group(
+    state: &Arc<AppState>,
+    tenant: &TenantContext,
+    creator: &Keys,
+    name: &str,
+    members: &[&Keys],
+) -> Result<Uuid, String> {
+    let id = Uuid::new_v4();
+    let mut tags = vec![
+        Tag::parse(["h", &id.to_string()]).unwrap(),
+        Tag::parse(["name", name]).unwrap(),
+        Tag::parse(["channel_type", "group"]).unwrap(),
+    ];
+    for member in members {
+        tags.push(Tag::parse(["p", &member.public_key().to_hex()]).unwrap());
+    }
+    let event = EventBuilder::new(Kind::Custom(9007), "")
+        .tags(tags)
+        .sign_with_keys(creator)
+        .expect("sign 9007");
+    match ingest_event(state, tenant, event, http_auth(creator)).await {
+        Ok(result) if result.accepted => Ok(id),
+        Ok(result) => Err(result.message),
+        Err(error) => Err(format!("{error:?}")),
+    }
+}
+
+/// [`try_make_group`] with a fresh name, which must succeed.
+pub(crate) async fn make_group(
+    state: &Arc<AppState>,
+    tenant: &TenantContext,
+    creator: &Keys,
+    members: &[&Keys],
+) -> Uuid {
+    let name = format!("group-{}", Uuid::new_v4().simple());
+    try_make_group(state, tenant, creator, &name, members)
+        .await
+        .expect("make group")
 }
 
 /// The current relay-signed group-state event of `kind` for `channel_id`.

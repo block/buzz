@@ -12,7 +12,6 @@ messages stored before it was set. Searches run on Postgres unless the
 | `BUZZ_OPENSEARCH_AWS_SIGV4_SERVICE` | Optional AWS SigV4 request signing, for Amazon OpenSearch Service: `es` for a managed domain, `aoss` for a Serverless collection. Unset turns signing off. Not combined with basic auth. |
 | `BUZZ_OPENSEARCH_AWS_REGION` | Region to sign for. Defaults to `AWS_REGION`, then `AWS_DEFAULT_REGION`. Signing needs one of them. |
 | `BUZZ_SEARCH_INDEXER_WORKERS` | Indexer workers on the relay that holds the lease: 1 to 32, default 1. Each holds one connection from `BUZZ_DB_POOL_SIZE`, in an open transaction, for the length of a bulk request, so the relay refuses to start with more workers than half the pool. |
-| `BUZZ_OPENSEARCH_PREVIEW` | Required with the URL while OpenSearch indexing is in preview (see known gaps below for late writes and Postgres failover). |
 
 ## AWS request signing
 
@@ -39,14 +38,14 @@ load that takes too long but does not stop a helper that hangs.
    which stops community deletion.
 2. Deploy the release with migrations `0106` to `0110`. Nothing is queued
    until the setting is on.
-3. Set `BUZZ_OPENSEARCH_URL` and `BUZZ_OPENSEARCH_PREVIEW=true` on every
-   relay in one deploy. A relay queues only its own writes, so one without
-   the settings leaves the index without the messages it stores and with the
-   ones it deletes. A relay with them refuses to start before the migrations
-   have run. The backfill starts with the first relay to hold the lease.
+3. Set `BUZZ_OPENSEARCH_URL` on every relay in one deploy. A relay queues
+   only its own writes, so one without the setting leaves the index without
+   the messages it stores and with the ones it deletes. A relay with it
+   refuses to start before the migrations have run. The backfill starts with
+   the first relay to hold the lease.
 
-If a relay without the settings ran after the backfill started, wait until
-every relay has them, then replace the index while searches run on
+If a relay without the setting ran after the backfill started, wait until
+every relay has it, then replace the index while searches run on
 Postgres ([Replacing the index](#replacing-the-index)). The relay creates the
 new generation, waits 30 seconds before its first write, and backfills every
 community into it. Running `DELETE FROM search_backfill` without replacing
@@ -74,9 +73,9 @@ generation backfills every community without clearing the old progress.
 The first relay with migration `0113` to hold the indexer lease records the
 index the alias `buzz-messages` points at (such as `buzz-messages-v3`, from
 before generations) as generation 1 and keeps its backfill progress. An
-adopted index of an older mapping version than the relay writes is never
-written: indexing stops until an operator replaces it, as in
-[Changing the mapping](#changing-the-mapping). With no such index it records
+adopted index of a mapping version the relay does not support is never
+written: indexing stops until an operator
+[replaces it](#replacing-the-index). With no such index it records
 and creates `buzz-messages-v4-g1-<suffix>`. It also creates a
 generation an operator recorded with `buzz-admin search-index replace`.
 Nothing else changes generations: when the active generation's index is
@@ -108,20 +107,108 @@ retiring generation 1 deletes the recreated index.
 1. Deploy the release with migration `0113` to every relay and to
    `buzz-admin deletions`. Mixed old and new relays are safe while generation
    1 is active.
-2. Before an index is replaced, make sure no relay or deletion
+2. Deploy the release with migration `0125` (adds nullable
+   `search_outbox.generation` for per-generation targeting and indexer
+   fan-out) and migration `0126` (adds nullable
+   `search_index_generations.promoted_at` for the post-promote drain window).
+   Both are expand-only migrations: older relays ignore the new columns safely
+   during rollout, and every relay must run this release before an operator
+   runs `buzz-admin search-index start`.
+3. Before an index is replaced or rebuilt, make sure no relay or deletion
    executor from before generations still runs: one that holds the indexer
    lease cannot index into a later generation, and one running a community
    deletion would retry until it is upgraded.
 
+### Blue/green rebuild (zero-downtime)
+
+Use the blue/green flow (`start` → `promote` → `retire`, or `abort` to cancel)
+to rebuild the message index from Postgres without dropping
+`buzz.relay.search.backend` to `0` or interrupting live searches. The new
+generation is always built at the newest mapping version of the release
+running `start`, so the same flow also
+[changes the mapping](#changing-the-mapping).
+
+**Prerequisite:** every running relay must be on the release that supports
+blue/green fan-out and backfill fencing (migrations `0125` and `0126`) before
+running `start`. An older relay taking the indexer lease mid-build would drain
+tagged rows into `active` instead of `building`. When the rebuild changes the
+mapping, every relay must also support both the active generation's version
+and the new one, from before `start` until after `promote`: see
+[Changing the mapping](#changing-the-mapping).
+
+1. Confirm the active generation's backfill is complete:
+   `buzz-admin search-index list` shows `"state": "active"` and
+   `"backfill_remaining": 0`.
+2. Start the build: `buzz-admin search-index start`. This records
+   `max(generation) + 1` as `building` while `active` keeps serving every
+   search. The command refuses if `active`'s backfill is incomplete, its
+   mapping version is not one the release supports, or a `building`
+   generation already exists.
+   The indexer lease holder creates the `building` index, waits the 30-second
+   settle time (without pausing live writes to `active`), backfills every
+   community into `building` with generation-tagged outbox rows, and dual-writes
+   all live inserts, edits and deletes to both `active` and `building`.
+3. Monitor progress with `buzz-admin search-index list` and
+   `buzz_search_backfill_remaining_communities` (both report the `building`
+   generation's backfill while one exists) until `"created": true` and
+   `"backfill_remaining": 0`.
+4. **To cancel instead of promoting**, run
+   `buzz-admin search-index abort --generation <B>`. In one serialized
+   transaction it fences `<B>` (`building` → `retiring`, preventing a concurrent
+   `promote`) and restores `search_backfill` rows to the `active` generation as
+   complete so `active` is not re-backfilled; then it deletes the `<B>` index,
+   verifies it is gone, and marks `<B>` `retired`. Leftover rows tagged for
+   `<B>` are dropped at claim time. (If the OpenSearch delete fails, `<B>` stays
+   `retiring` and can be cleaned up with
+   `buzz-admin search-index retire --generation <B>`.)
+5. **To cut over**, run `buzz-admin search-index promote --generation <B>`.
+   Before switching, `promote` checks four guards (each with an explicit CLI
+   override):
+   - The `building` index is created and `backfill_remaining == 0`
+     (`--skip-backfill-check`).
+   - No unparked outbox rows remain tagged for `<B>`, and the oldest unparked
+     `NULL`-generation row is within `--max-lag-secs` (default 60s)
+     (`--skip-outbox-check`).
+   - No parked outbox rows are tagged for `<B>` (`--skip-parked-check`). Parked
+     `NULL` rows from before `start` do not block promotion.
+   - One-sided document-count parity (`--skip-parity-check`): after refreshing
+     both indexes where supported, `building` must not hold fewer documents
+     than `active` by more than `max(1% of active, 10)` (and must not be empty
+     when `active` has documents). `building` holding more than `active` never
+     blocks.
+
+   When every guard passes, `promote` atomically marks `active → retiring` and
+   `building → active` with `promoted_at = now()` in one Postgres transaction.
+   Relays switch reads within `CACHE_AGE` (5s) with no failed searches.
+6. **Retire the old generation** after the drain window: wait at least 65
+   seconds (`CACHE_AGE` 5s + `REQUEST_TIMEOUT` 30s + 30s buffer) so every
+   in-flight search against the old index finishes, then run
+   `buzz-admin search-index retire --generation <old>`. By default `retire`
+   refuses until 65 seconds have elapsed since `promoted_at` on the Postgres
+   clock (pass `--skip-drain-window` only if searches are no longer reading
+   OpenSearch). Once the cluster confirms the index is gone, `<old>` is marked
+   `retired` and community deletion stops purging it.
+
+While a build is running, a missing or broken `building` index does not set
+`buzz_search_index_unavailable` or block `active` indexing — the indexer logs
+a warning and skips `building` on that pass, so watch relay logs (or `list`
+stalling on `created: false` / `backfill_remaining`) to spot a broken build.
+If the `active` index itself is lost mid-build, run
+`buzz-admin search-index abort --generation <B>` first: `replace` refuses
+while a `building` generation exists.
+
 ### Replacing the index
 
-Replace the index to recover one that is gone or was created again without
-its write alias (`buzz_search_index_unavailable` is `1`), to change the
-mapping, or to rebuild it from Postgres. It takes two `buzz-admin` commands
-run by hand, with the deployment's `DATABASE_URL` and OpenSearch settings.
-Use the `buzz-admin` of the relay release that should write the new index:
-it names the new index with its own mapping version, and a relay of another
-version refuses to write it.
+Use `replace` (instead of `start` / `promote`) to recover an `active` index
+that is gone, was created again without its write alias, or has a mapping
+version the running release does not support (`buzz_search_index_unavailable`
+is `1`). To change the mapping, use
+[Changing the mapping](#changing-the-mapping) instead: it keeps searches on
+OpenSearch throughout.
+It takes two `buzz-admin` commands run by hand, with the deployment's
+`DATABASE_URL` and OpenSearch settings. Use the `buzz-admin` of the relay
+release that should write the new index: it names the new index with its own
+mapping version, and a relay of another version refuses to write it.
 
 1. Set `buzz.relay.search.backend` to `0` (or `1`). Searches read the new index as soon
    as it is recorded, and it is empty until its backfill completes.
@@ -200,10 +287,11 @@ psql -c "SELECT setval('search_index_version', GREATEST((SELECT last_value FROM 
 | --- | --- |
 | `buzz_search_index_lag_seconds` | It keeps growing: the indexer is failing or too slow. Measures active (`parked_at IS NULL`) rows only. After an outage it stays up for up to a minute. |
 | `buzz_search_outbox_depth` | It keeps growing, as with the lag. Active (`parked_at IS NULL`) rows counted up to 100,000. |
+| `buzz_search_building_outbox_depth` | It keeps growing while a blue/green build is not progressing: unparked `search_outbox` rows tagged for the `building` generation accumulate while `building` is skipped (not created, settling, backing off, or broken). A steady non-zero value up to the 2,000-row backfill bound is normal during an active backfill because backfill rows carry the same tag. If it keeps growing while the build stalls, fix the `building` index or run `buzz-admin search-index abort --generation <B>`, which retires the generation so claims drop its rows. `0` when no build exists; only the indexer lease holder sets it. |
 | `buzz_search_outbox_parked` | Above `0` for a community: OpenSearch refused those documents for good and the indexer parked their outbox rows. |
 | `buzz_search_index_rejected_total` | It rises steadily: the cluster refuses those documents for good (including rate-limited retries of parked rows). |
 | `buzz_search_index_version_conflicts_total` | It is not zero: the version sequence handed out values again (below). |
-| `buzz_search_index_unavailable` | It is `1` for more than a few minutes: the active generation's index is gone, was created again without its write alias, or has another mapping version, so nothing is indexed and `buzz_search_outbox_depth` grows. The relay's error log names the index. [Replace the index](#replacing-the-index). Only the indexer lease holder sets it, and a relay that loses the lease sets it to `0`. |
+| `buzz_search_index_unavailable` | It is `1` for more than a few minutes: the active generation's index is gone, was created again without its write alias, or has a mapping version this relay does not support, so nothing is indexed and `buzz_search_outbox_depth` grows. The relay's error log names the index. [Replace the index](#replacing-the-index). Only the indexer lease holder sets it, and a relay that loses the lease sets it to `0`. |
 | `buzz_search_index_misrouted_total` | It is not zero: the cluster acknowledged writes in an index other than the active generation's. Their rows stay queued and are retried on every pass, so a steady rise stops indexing and grows `buzz_search_outbox_depth`. A short burst after an index is replaced is expected. If it keeps rising, check that the active generation's write alias points only at its index (`GET _alias/<index>-write`) and that the cluster's bulk responses name the physical index in `_index`. If they do not, set `buzz.relay.search.backend` to `0` and turn indexing off until that is fixed. |
 | `buzz_search_backfill_remaining_communities` | It is the number of communities with stored messages not yet queued; `0` means every stored message is queued, not yet indexed. Move searches to OpenSearch once it is `0`, active `search_outbox` rows (`parked_at IS NULL`) have emptied, and `buzz_search_outbox_parked` is `0` (or any parked rows are understood). Right after a replacement it still describes the old generation, so check the new one with `buzz-admin search-index list` instead. Only the relay that holds the indexer lease sets it, once a pass; a relay that lost the lease stops reporting it after `BUZZ_USAGE_METRICS_IDLE_TIMEOUT_SECS`, so until then two relays may report it: read the largest (`max`). A missing series is not `0`. |
 | `buzz_search_shadow_comparison_total` | In shadow mode: counts each comparison by `outcome` (`both_hits`, `both_empty`, `pg_only`, `os_only`, `pg_failed`, `os_failed`, `os_timeout`), `mode` (`fulltext`, `prefix`), and `sort` (`relevance`, `newest`). Watch `outcome="pg_only"` (Postgres found hits, OpenSearch returned none) and `os_failed` / `os_timeout`; triage anomalies via the `"search shadow comparison"` log line (`pg_only_ids` and `min_pg_only_age_secs`). |
@@ -272,14 +360,14 @@ searches with a `"quoted phrase"`, a `-word` to exclude or `or` between
 words (`unsupported_syntax`), which OpenSearch does not read yet.
 
 The backends differ on edited messages: Postgres matches the text a message
-was stored with, and the index holds its latest edit. OpenSearch
-also matches words one or two typos away, and in a multi-word relevance
-search requires every completed word while treating the last word as
-optional. So shadow overlap drops for searches that touch edited messages,
-misspell a word or leave the last word unmatched, and moving to `2` changes
-their results. Prefix searches overlap less too: Postgres completes a
-trailing word from 3 characters, whereas OpenSearch matches whole words,
-stems and typos without prefix expansion.
+was stored with, and the index holds its latest edit. In a multi-word
+`SearchMode::Prefix` relevance search, OpenSearch requires every completed word
+while treating the last word as optional (`SearchMode::FullText` requires every
+word). So shadow overlap drops for searches that touch edited messages or leave
+the last word unmatched in prefix mode, and moving to `2` changes their
+results. Prefix searches overlap less too: Postgres completes a trailing word
+from 3 characters, whereas OpenSearch matches whole words and stems without
+prefix expansion.
 
 A new message is searchable on OpenSearch only after the index refreshes:
 every 30 seconds on a self-hosted cluster, on its own schedule on
@@ -287,25 +375,58 @@ Serverless. Postgres finds it as soon as it is stored.
 
 ## Changing the mapping
 
-The index name carries its mapping version (`buzz-messages-v4-g2-<suffix>`), and a
-relay never writes into or searches an index of another version: while the
-active generation has another version, every indexing pass fails, searches
-through OpenSearch fail, and the outbox grows. To move to a new version:
+The index name carries its mapping version (`buzz-messages-v4-g2-<suffix>`),
+and each generation keeps the version it was built at. A release that
+introduces mapping version N also reads and writes version N-1, so a relay
+writes each generation in its own shape and searches whichever is active. A
+relay refuses to search or write documents to a generation of any version it
+does not support; the active one then sets `buzz_search_index_unavailable`.
 
-1. Set `buzz.relay.search.backend` to `0`.
-2. Upgrade every relay. While it holds the indexer lease, a relay still on
-   the old version refuses to write the new generation and reports it
-   unavailable.
-3. Once the rollout is steady, [replace the index](#replacing-the-index)
-   with the new release's `buzz-admin`. The relay creates the new generation
-   of the new version and backfills every community into it.
-4. Wait until `buzz-admin search-index list` shows the new generation
-   `"created": true` and `"backfill_remaining": 0` (step 4 of
-   [Replacing the index](#replacing-the-index)), active `search_outbox` rows
-   (`parked_at IS NULL`) have emptied, and `buzz_search_outbox_parked` is `0`
-   (or any parked rows are understood), then move to `1` and later `2`.
-5. Retire the old generation (step 5 of
-   [Replacing the index](#replacing-the-index)).
+To move from version N-1 to N:
+
+1. Deploy the release that adds version N to every relay and to
+   `buzz-admin deletions`, and let the rollout finish. Nothing changes yet:
+   the active generation is still N-1, and the release serves it. Check that
+   every relay runs this release before `start`: a relay still on the older
+   one fails its searches once you `promote` (see "Relays from before the
+   release" below).
+2. Run the [blue/green rebuild](#bluegreen-rebuild-zero-downtime) with that
+   release's `buzz-admin`: `start` records the `building` generation at
+   version N, the indexer backfills it and writes every live change to both
+   generations, each in its own shape, while searches keep reading the N-1
+   generation.
+3. `promote` the version N generation once its guards pass. Searches switch
+   to it within 5 seconds.
+4. `retire` the N-1 generation after the drain window.
+5. A later release drops version N-1. Ship it only once every deployment has
+   promoted and retired. Community deletion, `retire` and `abort` need no
+   document shape, so a forgotten N-1 generation can still be purged and
+   retired after that release.
+
+**Rolling back.** Before `promote`, run `abort` first, then roll back the
+release: an older release ignores a `building` generation it cannot write,
+but aborting leaves nothing half built. There is no binary rollback past
+`promote`: the active generation is then version N, which an older release
+cannot read. Fix forward instead. If the new mapping itself is the problem,
+there is one way back, and only while searches can still be served from
+Postgres: set `buzz.relay.search.backend` to `0`, roll back the release, and
+run [`replace`](#replacing-the-index) with the older release's `buzz-admin`.
+It builds a version N-1 generation, and searches run on Postgres until its
+backfill finishes.
+
+**New query features wait for `promote`.** While N-1 is active, a search
+that needs a field only version N has has no index that can answer it, and no
+Postgres fallback. The release that adds version N must not expose such a
+feature until N is active; ship it behind a setting turned on after
+`promote`, or in a later release.
+
+**Relays from before the release.** Only this runbook enforces "deploy
+everywhere first". A relay still on the release before version N skips the
+`building` generation while it holds the indexer lease, so that
+generation's rows stay queued until an upgraded relay takes the lease.
+After `promote`, such a relay fails its searches through OpenSearch and, if
+it holds the indexer lease, stops indexing and reports the index
+unavailable; rows stay queued, so no write is lost once it is upgraded.
 
 ## Known gaps
 
@@ -381,15 +502,14 @@ in the index.
 
 Start the relay with local OpenSearch in one command (auto-starts the
 `buzz-opensearch` container, waits for health, and sets
-`BUZZ_OPENSEARCH_URL=http://localhost:9200` and `BUZZ_OPENSEARCH_PREVIEW=true`):
+`BUZZ_OPENSEARCH_URL=http://localhost:9200`):
 
 ```sh
-just search=1 relay           # or `just search=1 dev` with the desktop app
+just search=1 relay
 ```
 
-Or uncomment `BUZZ_OPENSEARCH_URL=http://localhost:9200` and
-`BUZZ_OPENSEARCH_PREVIEW=true` in `.env` — `just relay` and `just dev` will
-then start `buzz-opensearch` automatically.
+Or uncomment `BUZZ_OPENSEARCH_URL=http://localhost:9200` in `.env` —
+`just relay` will then start `buzz-opensearch` automatically.
 
 Inspect the index or run the full Postgres + OpenSearch search test suite:
 

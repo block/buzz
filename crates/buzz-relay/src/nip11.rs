@@ -87,6 +87,11 @@ pub struct RelayInfo {
     /// [`crate::api::admin::admin_api_origin`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub admin_api: Option<String>,
+    /// HTTPS origin of the webhook gateway's user API, advertised only when
+    /// configured. Lets clients discover where to configure provider
+    /// integrations.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub webhook_gateway_api: Option<String>,
     /// Relay-owned GIF search integration. The descriptor is public and
     /// provider-agnostic; provider credentials remain server-side.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -110,13 +115,14 @@ pub struct BuzzV1Descriptor {
     pub version: u32,
     /// Relay-relative API prefix; callers retain the requesting origin.
     pub base_path: String,
-    /// Author-time unread horizon; does not expire messages or frontiers.
+    /// How far back mentions are listed and counted; does not expire
+    /// messages or read positions.
     pub retention_seconds: u32,
-    /// Maximum joined channels per sidebar page.
-    pub max_channels: usize,
+    /// Maximum rows per activity page.
+    pub max_rows: usize,
     /// Maximum independent write intents per request.
     pub max_intents: usize,
-    /// Message kinds that count as unread and as latest activity. Clients
+    /// Message kinds that count as activity and can be unread. Clients
     /// classify live arrivals with this set instead of keeping a copy.
     pub eligible_kinds: [i32; 4],
 }
@@ -358,6 +364,7 @@ impl RelayInfo {
             limitation: Some(relay_limitation(max_message_length, advertise_fi)),
             pairing_relay_url: pairing_relay_url.map(str::to_string),
             admin_api: admin_api.map(str::to_string),
+            webhook_gateway_api: None,
             gif,
             relay_self: relay_self.map(|s| s.to_string()),
             federated_identity,
@@ -516,6 +523,14 @@ pub(crate) async fn nip11_document(
         admin_api.as_deref(),
         state.config.klipy.as_ref().map(|_| "klipy"),
     );
+    // `channel_type = group` (NOSTR.md, Groups). A relay without it refuses
+    // the type on create; `BUZZ_GROUPS_ENABLED=false` turns creation off.
+    if state.config.groups_enabled {
+        info.supported_extensions
+            .get_or_insert_default()
+            .push("buzz-groups".to_string());
+    }
+    info.webhook_gateway_api = state.config.webhook_gateway_api.clone();
     info.requires_nip_fi = policy.required;
     info.workflow_agent_mentions = state.config.workflow_agent_mentions;
     info.artifacts["incremental"] = crate::api::artifact_sync::capability();
@@ -527,12 +542,12 @@ pub(crate) async fn nip11_document(
             }
         }
         if state.config.buzz_v1_enabled {
-            use buzz_db::personal_read::{ELIGIBLE_KINDS, MAX_CHANNELS, MAX_INTENTS};
+            use buzz_db::personal_read::{ELIGIBLE_KINDS, MAX_INTENTS};
             info.buzz_v1 = Some(BuzzV1Descriptor {
-                version: 1,
+                version: 2,
                 base_path: crate::api::buzz_v1::BASE_PATH.to_owned(),
                 retention_seconds: state.config.buzz_v1_retention_seconds,
-                max_channels: MAX_CHANNELS,
+                max_rows: buzz_db::activity::MAX_LIMIT,
                 max_intents: MAX_INTENTS,
                 eligible_kinds: ELIGIBLE_KINDS,
             });
@@ -755,6 +770,40 @@ mod tests {
             _: &buzz_feature_flags::EvaluationContext,
         ) -> i64 {
             flag.default()
+        }
+    }
+
+    // A client offers groups only where NIP-11 advertises `buzz-groups`, so
+    // the document carries it exactly when `BUZZ_GROUPS_ENABLED` is on.
+    #[tokio::test]
+    async fn buzz_groups_is_advertised_only_while_group_creation_is_on() {
+        let base = crate::state::tests::test_state_with_unreachable_database_url(
+            "postgres://127.0.0.1:1/none",
+        )
+        .await;
+        base.tenant_host_cache.insert(
+            "relay.example".into(),
+            (
+                buzz_core::CommunityId::from_uuid(uuid::Uuid::nil()),
+                std::time::Instant::now(),
+            ),
+        );
+        for groups_enabled in [true, false] {
+            let mut state = (*base).clone();
+            let mut config = (*state.config).clone();
+            config.groups_enabled = groups_enabled;
+            state.config = std::sync::Arc::new(config);
+            let document = serde_json::to_value(
+                super::nip11_document(&state, "relay.example")
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            let extensions = document["supported_extensions"].as_array().unwrap();
+            assert_eq!(
+                extensions.contains(&serde_json::json!("buzz-groups")),
+                groups_enabled
+            );
         }
     }
 
@@ -1270,5 +1319,40 @@ mod tests {
     fn admin_api_advertised_as_https_for_non_loopback_host() {
         let advertised = admin_api_advertisement(Some(&admin_config("admin.example.com")));
         assert_eq!(advertised.as_deref(), Some("https://admin.example.com"));
+    }
+
+    #[test]
+    fn webhook_gateway_api_omitted_unless_set() {
+        let info = RelayInfo::build(
+            None,
+            None,
+            RelayCapabilityFlags::default(),
+            DEFAULT_MAX_FRAME_BYTES,
+            None,
+            None,
+            None,
+        );
+        assert!(info.webhook_gateway_api.is_none());
+        let json = serde_json::to_value(&info).expect("serialize");
+        assert!(json.get("webhook_gateway_api").is_none());
+    }
+
+    #[test]
+    fn webhook_gateway_api_serialized_when_set() {
+        let mut info = RelayInfo::build(
+            None,
+            None,
+            RelayCapabilityFlags::default(),
+            DEFAULT_MAX_FRAME_BYTES,
+            None,
+            None,
+            None,
+        );
+        info.webhook_gateway_api = Some("https://gateway.example.org".to_string());
+        let json = serde_json::to_value(&info).expect("serialize");
+        assert_eq!(
+            json.get("webhook_gateway_api").and_then(|v| v.as_str()),
+            Some("https://gateway.example.org")
+        );
     }
 }

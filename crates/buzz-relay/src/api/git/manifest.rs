@@ -198,16 +198,39 @@ pub fn is_pack_key(s: &str) -> bool {
 /// The canonical pointer key for a repo: `repos/<community>/<owner>/<repo>/pointer`.
 ///
 /// Single source of truth shared by `cas_publish` (write side) and `hydrate`
-/// (read side). Strips a trailing `.git` if the caller passed it. The
+/// (read side). `repo` is the repository id, never stripped here: `repo`
+/// and `repo.git` are different keys, as they are different coordinates. The
 /// `repos/<community>/<owner>/<repo>/` namespace keeps the existing repo-local
 /// subtree intact under the server-resolved community boundary, while shared
 /// pack/manifest CAS objects remain outside that scoped pointer namespace.
 pub fn pointer_key(community: CommunityId, owner: &str, repo: &str) -> String {
-    let repo = repo.strip_suffix(".git").unwrap_or(repo);
     format!("repos/{community}/{owner}/{repo}/pointer")
 }
 
+/// The symbolic HEAD of the announce-time seed.
+pub const SEED_HEAD: &str = "refs/heads/main";
+
 impl Manifest {
+    /// The announce-time seed: no refs, no packs, no parent, unstamped. Every
+    /// repository's seed has these canonical bytes.
+    pub fn seed() -> Self {
+        Self {
+            version: MANIFEST_VERSION,
+            head: SEED_HEAD.to_string(),
+            refs: BTreeMap::new(),
+            packs: Vec::new(),
+            parent: None,
+            published_at: None,
+        }
+    }
+
+    /// Whether this is exactly the announce-time seed. Serving the row over
+    /// it hides nothing; an empty manifest with another HEAD or a publish
+    /// stamp carries a choice, so it is not the seed.
+    pub fn is_seed(&self) -> bool {
+        *self == Self::seed()
+    }
+
     /// Validate pre-commit invariants.
     ///
     /// **Writers must call this before `canonical_bytes` → `put_manifest`.**
@@ -299,6 +322,21 @@ impl Manifest {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_canonical_seed_is_the_seed() {
+        assert!(Manifest::seed().is_seed());
+        let other_head = Manifest {
+            head: "refs/heads/release".into(),
+            ..Manifest::seed()
+        };
+        let stamped = Manifest {
+            published_at: Some(1),
+            ..Manifest::seed()
+        };
+        assert!(!other_head.is_seed());
+        assert!(!stamped.is_seed());
+    }
 
     fn pack_key(ch: char) -> String {
         format!("packs/{}", ch.to_string().repeat(64))
@@ -512,15 +550,15 @@ mod tests {
     }
 
     #[test]
-    fn pointer_key_strips_dot_git() {
+    fn pointer_key_never_strips_dot_git() {
         let c = CommunityId::from_uuid(uuid::Uuid::from_u128(1));
         assert_eq!(
             pointer_key(c, "alice", "myrepo"),
             format!("repos/{c}/alice/myrepo/pointer")
         );
-        assert_eq!(
+        assert_ne!(
             pointer_key(c, "alice", "myrepo.git"),
-            format!("repos/{c}/alice/myrepo/pointer")
+            pointer_key(c, "alice", "myrepo")
         );
     }
 

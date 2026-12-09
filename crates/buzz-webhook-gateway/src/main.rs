@@ -7,8 +7,9 @@ use buzz_webhook_gateway::{
     http::IntakeLimits,
     intake::RateLimiter,
     postgres::PostgresStore,
+    private_router,
     relay_client::NetworkRelayClient,
-    router_with_metrics,
+    router,
     secrets::SecretKeyring,
     signer::{GatewayKeySigner, MessageSigner},
     store::Store,
@@ -80,16 +81,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let retry_max_age = chrono::Duration::seconds(c.retry_max_age_seconds);
     let remote = c
         .signer_url
-        .map(|url| buzz_webhook_gateway::remote_signer::RemoteSigner::new(url, c.signer_assertions))
+        .map(|url| {
+            buzz_webhook_gateway::remote_signer::RemoteSigner::new(url, c.signer_assertions)
+                .map(|signer| signer.with_auth_scheme(c.relay_auth_scheme))
+        })
         .transpose()?;
     let signer: Arc<dyn MessageSigner> = Arc::new(GatewayKeySigner::configured(
         c.signing_keys.clone(),
         remote.clone(),
     ));
-    let subscriptions = Arc::new(ChannelSubscriptions::new(
-        c.relay_scheme,
-        Arc::clone(&signer),
-    ));
+    let subscriptions = Arc::new(
+        ChannelSubscriptions::new(c.relay_scheme, Arc::clone(&signer))
+            .with_auth_scheme(c.relay_auth_scheme),
+    );
     let fanout = Fanout::new(
         Arc::clone(&store) as Arc<dyn Store>,
         subscriptions,
@@ -100,7 +104,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let forwarder = tokio::spawn(
         Forwarder {
             store: Arc::clone(&store) as Arc<dyn Store>,
-            client: Arc::new(NetworkRelayClient::new()?),
+            client: Arc::new(NetworkRelayClient::new()?.with_auth_scheme(c.relay_auth_scheme)),
             signer: Arc::clone(&signer),
             scheme: c.relay_scheme,
             concurrency: c.forward_concurrency,
@@ -114,40 +118,51 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         None
     } else {
         use buzz_webhook_gateway::management::user::UserManagement;
-        Some(Arc::new(UserManagement::new(
-            c.management_origins,
-            c.relay_scheme,
-            signer,
-        )?))
+        Some(Arc::new(
+            UserManagement::new(c.management_origins, c.relay_scheme, signer)?
+                .with_auth_scheme(c.relay_auth_scheme),
+        ))
     };
-    let public = router_with_metrics(
-        AppState {
-            store,
-            user_management,
-            secrets,
-            intake: IntakeLimits {
-                max_body_bytes: c.max_body_bytes,
-                timestamp_tolerance_seconds: c.timestamp_tolerance_seconds,
-            },
-            rate_limiter: Arc::new(RateLimiter::new(c.rate_limit_per_minute)),
-            now: chrono::Utc::now,
-            draining: draining.clone(),
-            public_scheme: c.public_scheme,
+    let state = AppState {
+        store,
+        user_management,
+        secrets,
+        intake: IntakeLimits {
+            max_body_bytes: c.max_body_bytes,
+            timestamp_tolerance_seconds: c.timestamp_tolerance_seconds,
         },
-        metrics_handle,
-    );
+        rate_limiter: Arc::new(RateLimiter::new(c.rate_limit_per_minute)),
+        now: chrono::Utc::now,
+        draining: draining.clone(),
+        public_scheme: c.public_scheme,
+        public_host: c.public_host.map(Arc::from),
+    };
+    let public = router(state.clone());
+    let private = private_router(state, metrics_handle);
     let public_listener = tokio::net::TcpListener::bind(c.listen_addr).await?;
-    let server = axum::serve(public_listener, public)
-        .with_graceful_shutdown(draining.clone().cancelled_owned())
+    let private_listener = tokio::net::TcpListener::bind(c.private_addr).await?;
+    let (public_done, wait_for_public) = tokio::sync::oneshot::channel();
+    let serve_public = async {
+        let result = axum::serve(public_listener, public)
+            .with_graceful_shutdown(draining.clone().cancelled_owned())
+            .await;
+        let _ = public_done.send(());
+        result
+    };
+    let serve_private = axum::serve(private_listener, private)
+        .with_graceful_shutdown(async {
+            let _ = wait_for_public.await;
+        })
         .into_future();
+    let server = async { tokio::try_join!(serve_public, serve_private) };
     tokio::pin!(server);
     tokio::select! {
-        result = &mut server => result?,
+        result = &mut server => { result?; },
         signal = shutdown_signal() => {
             signal?;
             draining.cancel();
             tokio::time::timeout(Duration::from_secs(30), server)
-                .await.context("timed out draining the gateway listener")??;
+                .await.context("timed out draining the gateway listeners")??;
         }
     }
     fanout.abort();

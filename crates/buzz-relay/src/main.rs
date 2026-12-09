@@ -354,6 +354,9 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         replica_fence_probe_interval_ms: config.replica_fence_probe_interval_ms,
         max_connections: config.db_pool_size,
         read_max_connections: config.db_read_pool_size,
+        primary_search_max_connections: config
+            .db_primary_search_pool_size
+            .unwrap_or(db_defaults.primary_search_max_connections),
         read_min_connections: config.db_read_pool_min,
         max_lifetime_secs: config
             .db_max_lifetime_secs
@@ -370,6 +373,9 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         anyhow::anyhow!("DB connection failed: {e}")
     })?;
     step.finish();
+    // Activity rows serve only `/buzz/v1`: while it is off, messages leave
+    // them alone and the writer takes no serving-pool connections.
+    buzz_db::activity::set_writer_enabled(config.buzz_v1_enabled);
     if db.has_read_pool() {
         info!("Postgres connected (writer + lazy read replica pool)");
         // Reader-down at boot must not crash or block the relay; this warn-only
@@ -1018,8 +1024,9 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     // BUZZ_DISCOVERY_REPAIR_LOOKBACK_HOURS (default 72; 0 turns it off). It
     // runs in the background so startup does not wait on it; replicas that
     // race on one channel are fenced by its replacement locks.
-    let discovery_lookback_hours =
-        discovery_repair_lookback_hours(std::env::var("BUZZ_DISCOVERY_REPAIR_LOOKBACK_HOURS"));
+    let discovery_lookback_hours = buzz_relay::handlers::discovery_repair::lookback_hours_from_env(
+        std::env::var("BUZZ_DISCOVERY_REPAIR_LOOKBACK_HOURS"),
+    );
     info!(
         lookback_hours = discovery_lookback_hours,
         enabled = discovery_lookback_hours > 0,
@@ -1031,7 +1038,7 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
             let result =
                 buzz_relay::handlers::discovery_repair::reconcile_missing_channel_discovery(
                     &repair_state,
-                    chrono::Duration::hours(discovery_lookback_hours),
+                    buzz_relay::handlers::discovery_repair::lookback(discovery_lookback_hours),
                 )
                 .await;
             log_discovery_repair_result(discovery_lookback_hours, result);
@@ -1541,6 +1548,7 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
                         .as_ref()
                         .map(buzz_db::AuditLog::pool_stats),
                     search: search_metrics_store.pool_stats(),
+                    search_primary: search_metrics_store.primary_pool_stats(),
                 });
                 pool_state.db.refresh_pool_waiter_metrics();
 
@@ -1661,6 +1669,11 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
             }
         }
     }
+    // Nothing is being stored any more. Write the activity rows still held
+    // in memory, so a restart does not leave them to be rebuilt on read.
+    if !buzz_db::activity::flush_pending(ACTIVITY_FLUSH_TIMEOUT).await {
+        tracing::warn!("activity rows still unwritten at shutdown");
+    }
     state.community_revalidator_cancel.cancel();
     concurrency_limits_cancel.cancel();
     state.dependency_sampler_cancel.cancel();
@@ -1753,22 +1766,6 @@ async fn run_jwks_refresh_supervisor<F, Fut>(
     }
 }
 
-fn discovery_repair_lookback_hours(value: Result<String, std::env::VarError>) -> i64 {
-    let parsed = match value {
-        Ok(value) => value.parse::<i64>().ok(),
-        Err(std::env::VarError::NotPresent) => return 72,
-        Err(std::env::VarError::NotUnicode(_)) => None,
-    };
-    if parsed.is_none() {
-        warn!(
-            setting = "BUZZ_DISCOVERY_REPAIR_LOOKBACK_HOURS",
-            fallback_hours = 72,
-            "invalid discovery repair lookback; using default"
-        );
-    }
-    parsed.unwrap_or(72).min(24 * 366)
-}
-
 fn log_discovery_repair_result(
     lookback_hours: i64,
     result: anyhow::Result<buzz_relay::handlers::side_effects::ReconcileSummary>,
@@ -1829,13 +1826,26 @@ mod env_filter_tests {
     }
 
     #[test]
+    fn discovery_repair_lookback_has_no_upper_bound() {
+        assert_eq!(
+            buzz_relay::handlers::discovery_repair::lookback(24 * 400),
+            chrono::Duration::days(400)
+        );
+        assert_eq!(
+            buzz_relay::handlers::discovery_repair::lookback(i64::MAX),
+            chrono::Duration::MAX
+        );
+    }
+
+    #[test]
     fn discovery_repair_logs_invalid_settings_and_every_result() {
         for (raw, expected, warning) in [
             (None, 72, false),
             (Some("336"), 336, false),
             (Some("0"), 0, false),
             (Some("-1"), -1, false),
-            (Some("999999"), 24 * 366, false),
+            (Some("999999"), 999_999, false),
+            (Some("9223372036854775807"), i64::MAX, false),
             (Some("336h"), 72, true),
             (Some(""), 72, true),
             (Some(" 72"), 72, true),
@@ -1843,7 +1853,10 @@ mod env_filter_tests {
         ] {
             let logs = logged(log_filter(None), || {
                 let value = raw.map(str::to_owned).ok_or(std::env::VarError::NotPresent);
-                assert_eq!(super::discovery_repair_lookback_hours(value), expected);
+                assert_eq!(
+                    buzz_relay::handlers::discovery_repair::lookback_hours_from_env(value),
+                    expected
+                );
             });
             assert_eq!(
                 logs.contains("invalid discovery repair lookback"),
@@ -2274,6 +2287,12 @@ async fn run_periodic_until_cancelled<Tick, TickFuture>(
 /// terminal-flush and peer-wait budgets then apply only to sockets whose
 /// teardown reaches those stages.
 const GRACEFUL_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// How long shutdown waits for the activity rows still in memory to be
+/// written, once serving has stopped. A write is retried every 25 ms, eight
+/// times, so this covers every retry with room for a slow database. It runs
+/// after the drain above, inside the grace period's headroom.
+const ACTIVITY_FLUSH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
 async fn serve(
     router: axum::Router,
