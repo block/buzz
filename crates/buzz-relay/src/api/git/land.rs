@@ -375,7 +375,7 @@ async fn judge(
                 RepoBinding::NotBound => {
                     return Ok(Judged::Refused(
                         buzz_core::git_perms::GIT_NO_CHANNEL_BINDING_BODY,
-                    ));
+                    ))
                 }
                 RepoBinding::Broken => return Ok(Judged::Refused("invalid channel binding")),
             };
@@ -396,7 +396,7 @@ async fn judge(
         Ok(_) => {
             return Ok(Judged::Refused(
                 "unknown protection rule: this relay does not enforce it, so it denies",
-            ));
+            ))
         }
         Err(_) => return Ok(Judged::Refused("malformed protection rules")),
     };
@@ -1028,9 +1028,11 @@ mod tests {
         let code = &source[..source
             .find("#[cfg(test)]\nmod tests")
             .expect("tests module")];
-        let commits: Vec<_> = code.match_indices(".commit().await").collect();
+        let start = code.find("pub(super) async fn land(").expect("fn land");
+        let land = &code[start..start + code[start..].find("\n}\n").expect("end of fn land")];
+        let commits: Vec<_> = land.match_indices(".commit().await").collect();
         assert_eq!(commits.len(), 1, "the land has one COMMIT");
-        let rest = &code[commits[0].0..];
+        let rest = &land[commits[0].0..];
         assert!(
             rest.starts_with(".commit().await.map_err(outcome_unknown)?;"),
             "the COMMIT's error is the unknown outcome"

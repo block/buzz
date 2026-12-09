@@ -1157,10 +1157,12 @@ async fn git_controller_bounds_depth_and_rejects_cycles() {
             .unwrap();
     }
     let mut tx = f.tx().await;
-    assert!(controlling_person(&mut tx, f.channel, &keys[0], true)
-        .await
-        .unwrap()
-        .is_err());
+    assert_eq!(
+        controlling_person(&mut tx, f.channel, &keys[0], true)
+            .await
+            .unwrap(),
+        Err("agent ownership chain is cyclic or longer than 16 edges")
+    );
     assert_eq!(
         controlling_person(&mut tx, f.channel, &keys[1], true)
             .await
@@ -1198,8 +1200,10 @@ async fn git_controller_bounds_depth_and_rejects_cycles() {
         .execute(tx.conn())
         .await
         .unwrap();
-    assert!(controlling_person(&mut tx, f.channel, &keys[0], true)
-        .await
-        .unwrap()
-        .is_err());
+    assert_eq!(
+        controlling_person(&mut tx, f.channel, &keys[0], true)
+            .await
+            .unwrap(),
+        Err("agent ownership chain is cyclic or longer than 16 edges")
+    );
 }

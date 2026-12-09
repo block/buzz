@@ -12,7 +12,7 @@ BEGIN
         CREATE INDEX idx_audit_git_evidence_event ON audit_log (community_id, object_id) WHERE action = 'git_evidence';
     END IF;
     IF to_regclass('public.idx_audit_git_receipts') IS NULL THEN
-        CREATE INDEX idx_audit_git_receipts ON audit_log (community_id, object_id, seq DESC) WHERE action IN ('git_landed','git_refused');
+        CREATE INDEX idx_audit_git_receipts ON audit_log (community_id, object_id, seq DESC) WHERE action::text IN ('git_landed','git_refused');
     END IF;
     SELECT expected.name INTO mismatch
     FROM (VALUES
@@ -21,7 +21,7 @@ BEGIN
             ('idx_audit_git_evidence_event',
              $definition$CREATE INDEX idx_audit_git_evidence_event ON public.audit_log USING btree (community_id, object_id) WHERE ((action)::text = 'git_evidence'::text)$definition$),
             ('idx_audit_git_receipts',
-             $definition$CREATE INDEX idx_audit_git_receipts ON public.audit_log USING btree (community_id, object_id, seq DESC) WHERE ((action)::text = ANY ((ARRAY['git_landed'::character varying, 'git_refused'::character varying])::text[]))$definition$)
+             $definition$CREATE INDEX idx_audit_git_receipts ON public.audit_log USING btree (community_id, object_id, seq DESC) WHERE ((action)::text = ANY (ARRAY['git_landed'::text, 'git_refused'::text]))$definition$)
     ) AS expected(name, definition)
     WHERE NOT EXISTS (
         SELECT 1 FROM pg_index i
