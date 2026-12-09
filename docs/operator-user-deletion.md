@@ -1,6 +1,6 @@
 # Preview, verify and run a user deletion
 
-**Use steps 1–3 on live data. Use steps 4–6 only with a disposable database and versioned test bucket.** Keep the relay online throughout. Configure the identity adapter base URL when testing with an external provider.
+Keep the relay online throughout. Configure the identity adapter base URL when using an external provider.
 
 **Phase 2 warning.** Even after the provider blocks login and revokes access, relays without write enforcement can still accept writes and uploads from the user and their agents during cleanup. After deletion, an old key can reconnect wherever relay admission rules allow it. Relay-side write and upload blocking is planned for Phase 3.
 
@@ -14,7 +14,7 @@ Previously the operator submitted a read-only request, then submitted the same u
 | Preview the full workflow | Pass `DELETE_ID` to `run --read-only`. Save the returned `.id` as `PREVIEW`. | `inspect PREVIEW` shows that preview's stages, results and errors. The preview needs no approval and leaves the user's data in place. |
 | Resume a stopped preview | Pass **that preview's ID** to `run --read-only` | The worker continues from its saved progress. Existing read-only IDs from the earlier submission flow also work here. |
 | Start a second preview | Pass **the original ID** to `run --read-only` with a fresh report path | The second preview gets another UUID and independent history. You can still inspect the first one. |
-| Approve and delete on disposable data | A second person approves `DELETE_ID` and its digest. The requester runs `DELETE_ID` with `--delete`. | `inspect DELETE_ID` shows the approval and actual deletion stages. A retry uses this same original ID. |
+| Approve and delete | A second person approves `DELETE_ID` and its digest. The requester runs `DELETE_ID` with `--delete`. | `inspect DELETE_ID` shows the approval and actual deletion stages. A retry uses this same original ID. |
 
 For example, suppose Alice belongs to Studio and owns Garden. Submission saves those communities and her relationship to each. If the preview selects ten Studio messages, its row file identifies those messages and its stage history records the handler result. Inspecting the original immediately afterward still shows zero deletion stages. The digest covers the saved inventory. Each run selects matching rows from the data present when its handlers run, so later writes can change which messages appear in the next report.
 
@@ -22,7 +22,7 @@ The old `submit --read-only` option remains available for existing scripts and i
 
 ## Choose where to run the CLI
 
-Start a fresh interactive Bash shell and use local `jq`. Set `USER_PUBKEY` to the verified hex key or npub and `REQUESTED_BY` to your operator identity. Create a private directory on your workstation for this run. For live data, set `CASE_DIR` to your restricted evidence location. A disposable test can use the default temporary directory. Reports contain row keys and storage identifiers.
+Start a fresh interactive Bash shell and use local `jq`. Set `USER_PUBKEY` to the verified hex key or npub and `REQUESTED_BY` to your operator identity. Create a private directory on your workstation for this run. Set `CASE_DIR` to your restricted evidence location for reports containing user data. For test fixtures, you can use the default temporary directory.
 
 ```bash
 set -o pipefail
@@ -63,6 +63,8 @@ Check that `ud run --help` includes “Original request UUID, or the preview UUI
 This command shares the serving relay container's memory limit. Pod replacement interrupts it and can remove its local files. PostgreSQL keeps the request and stage history. The community drain uses a separate [Kubernetes Job](operator-community-deletion.md). Keep the relay online. Keep this shell open. For recovery from another shell, save the context, namespace, release, pod name, `ROW_DIR` and local `OUT` in the restricted case record.
 
 ## 1. Submit once and preview the original
+
+You can submit a request even when you expect zero matching rows. A verified preview with zero proposed row changes can proceed through the same independent approval and deletion steps. The original request’s `--skip-account` setting still determines whether the workflow calls the external provider when one is configured.
 
 ```bash
 start_preview() {
@@ -143,13 +145,13 @@ verify_preview || echo "Preview verification failed. Stop here and inspect the I
 
 Check that the original request targets the user and that the preview lists the communities you expect. Review each community's label, relationship and owner counts. If only the user or their direct agents own Garden, expect `would_submit` and zero child requests from the preview. If another owner shares Studio, expect participation cleanup there. Use the [source checks for messages and shared files](operator-user-deletion-preview.md#check-ownership-and-expected-survivors) to compare the preview with examples chosen independently of the report.
 
-**Show the requester what you verified.** Before closing a live preview or seeking deletion approval, show the person who requested the operation the full output of `ud inspect "$PREVIEW"` saved in `$OUT/preview.json` and the contents of `$OUT/preview.ndjson`. For large reports, provide links the requester can open in the restricted case record. Limit raw evidence to authorized recipients.
+**Show the requester what you verified.** Before closing a preview or seeking deletion approval, show the person who requested the operation the full output of `ud inspect "$PREVIEW"` saved in `$OUT/preview.json` and the contents of `$OUT/preview.ndjson`. For large reports, provide links the requester can open in the restricted case record. Limit raw evidence to authorized recipients.
 
 For each example, state what you expected, what you found in the source, and what the preview proposed. Identify any checks you could not complete. Ask the requester whether anything is missing or unexpectedly included. Resolve discrepancies before seeking independent approval.
 
 The preview copies the original requester. Record who actually ran each preview and who received its report in the restricted case record, using your deployment’s authenticated access logs where available.
 
-For a live preview, record the environment, original and preview IDs, inventory digest, verified findings and restricted evidence location in the case. Keep raw row keys in restricted storage. Manual command output is in the captured files. Use `inspect` for durable progress and errors. A community drain job has its own pod logs and request history. Remove temporary pod copies after verifying the transfer and follow your deployment’s evidence retention policy. Stop here for live data.
+Record the environment, original and preview IDs, inventory digest, verified findings and restricted evidence location in the case. Keep raw row keys in restricted storage. Manual command output is in the captured files. Use `inspect` for durable progress and errors. A community drain job has its own pod logs and request history. Remove temporary pod copies after verifying the transfer and follow your deployment’s evidence retention policy.
 
 ## 4. Approve the deletion and run it with a separate row file
 
@@ -216,7 +218,7 @@ Inspect even on a nonzero exit. A pending owned community can leave the user req
 
 ## 6. Verify what finished and tell the user what remains
 
-For a disposable Kubernetes deployment, retrieve `delete.ndjson` with `copy_report "$DELETE_REPORT"`. Continue after the checksum matches.
+If you ran the CLI in a Kubernetes pod, retrieve the deletion report with `copy_report "$DELETE_REPORT"`. Continue after the checksum matches.
 
 ```bash
 counts "$OUT/$DELETE_REPORT"
